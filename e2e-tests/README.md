@@ -74,4 +74,4 @@ QMux 経路 (`qmux`) は対象外です。これらのテストは実リレー�
 場合は `vars.TEST_MOQT_INSECURE` に `1` を設定します。公開 CA の証明書を使う場合は設定しません
 (未設定のままにします)。
 
-crates 配下の moq-pub / moq-sub は Video Toolbox / CoreAudio 系の macOS 専用依存を持つため、runner は `xcode-27` を使います (ci-client.yml と同じ)。
+crates 配下の moq-pub / moq-sub は macOS の Video Toolbox / CoreAudio 経路を検証するため、runner は `xcode-27` を使います (ci-client.yml と同じ)。

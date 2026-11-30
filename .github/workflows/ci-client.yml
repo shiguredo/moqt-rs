@@ -10,7 +10,7 @@
 #   Windows Server 2025 でビルドする。3 プラットフォームのデバイス API と
 #   prebuilt ライブラリの組み合わせを継続的に確認する。
 #   macOS では同じジョブで crates 配下の clippy とテスト、pbt も実行し、
-#   ビルド結果を共有する。別ジョブにすると同じコンパイルをやり直すため。
+#   テストと C 依存のビルド結果を共有する。clippy は check モードで別に走る。
 #   macOS 専用のテスト (Video Toolbox の H.264 / H.265 encode→decode など) は
 #   Ubuntu では cfg で除外されるため、macOS ランナーで実行する。
 #   pbt は happy-eyeballs に依存するため、ここでも実行して
@@ -63,18 +63,23 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-client-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: prek で整形・TOML・Markdown を検査する
         uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
         env:
           # clippy は build-clients の macOS ランナーで、プラットフォーム依存コードも含めて実行する
-          PREK_SKIP: cargo-clippy,cargo-test
+          PREK_SKIP: cargo-clippy
         with:
-          extra-args: "--all-files"
+          prek-version: "0.5.12"
 
   build-clients:
     strategy:
@@ -95,15 +100,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential libclang-dev libpulse-dev pkg-config linux-libc-dev
       - name: moq-pub / moq-sub とそのテストをビルドする
-        run: cargo build -p moq-pub -p moq-sub --all-targets
-      # macOS ではビルド結果を共有して clippy / テスト / pbt まで実行する。
-      # Linux / Windows はビルドのみ。
+        run: cargo build --locked -p moq-pub -p moq-sub --all-targets
       - name: crates 配下の clippy を実行する
         if: runner.os == 'macOS'
-        run: cargo clippy -p happy-eyeballs -p moq-codec -p tokio-moq -p moq-pub -p moq-sub --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --exclude shiguredo_moqt --exclude pbt --exclude e2e-tests --all-targets -- -D warnings
       - name: crates 配下のテストを実行する
         if: runner.os == 'macOS'
-        run: cargo test -p happy-eyeballs -p moq-codec -p tokio-moq -p moq-pub -p moq-sub
+        run: cargo test --locked --workspace --exclude shiguredo_moqt --exclude pbt --exclude e2e-tests
       - name: pbt を実行する
         if: runner.os == 'macOS'
-        run: cargo test -p pbt
+        run: cargo test --locked -p pbt

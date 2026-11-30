@@ -18,14 +18,8 @@
 #   共有の target ディレクトリを使えるよう 1 ジョブにまとめる。
 #   prek の cargo-clippy は workspace 全体を対象にするため skip する
 #   (crates 配下の crate はプラットフォーム依存のビルド依存を持つ)
-# - no-std-doc ジョブ: shiguredo_moqt は #![no_std] なので、std のないベアメタル
-#   ターゲット (thumbv7em-none-eabihf) でビルドできることを確認する。このターゲットは
-#   実機向けのビルドではなく、std 依存が混入していないことの検証用である。
-#   ここで行うのはテストの実行ではなく、コンパイルが通ることの確認である
-#   (ベアメタルターゲットのバイナリは runner 上では実行できない)。
-#   thumbv7em-none-eabihf は rust-toolchain.toml には含めず、このジョブだけで追加する
-#   (ホスト向けのジョブに不要なターゲットをインストールしないため)。
-#   rustdoc の警告も同じジョブで検査する
+# - no-std-doc ジョブ: std なしターゲット (thumbv7em-none-eabihf) でのビルドと
+#   rustdoc の警告を検査する。ターゲットの詳細はジョブ内のコメントに書く
 # - clients-check ジョブ: shiguredo_moqt の変更が下流 crate (moq-pub / moq-sub /
 #   tokio-moq / e2e-tests) のコンパイルを壊していないか、Ubuntu 上で型チェックする。
 #   これは 3 OS の検証ではなく、下流 crate の追随を早く検出するための確認である。
@@ -34,8 +28,8 @@
 # - e2e テストは e2e-test.yml が独立して実行する。e2e は src と crates の両方に依存する
 #   ため、どちらの CI にも含めない
 # - docs/ や issues/ などだけを変更した push / pull_request では workflow を起動しない
-# - MSRV 検証は含めない。crates 配下の crate が rust-version 1.95 を要求するため
-#   workspace 単位の 1.93 検証が構造的にできない
+# - MSRV 検証は含めない。workspace の rust-version は 1.95 で、crates 配下の crate も
+#   1.95 を要求するため、1.95 より前の toolchain では検証できない
 # - fuzz ターゲットの確認は CI では行わない (fuzz/ は独立 workspace のため
 #   cargo test の対象外だが、必要なときにローカルで実行する)
 
@@ -77,9 +71,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   clippy-and-test:
     runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: prek で整形・TOML・Markdown を検査する
@@ -87,28 +86,29 @@ jobs:
         env:
           # workspace 全体の clippy は crates 配下のビルド依存を必要とするため、
           # prek では実行せず、下のステップで対象を絞って実行する
-          PREK_SKIP: cargo-clippy,cargo-test
+          PREK_SKIP: cargo-clippy
         with:
-          extra-args: "--all-files"
+          prek-version: "0.5.12"
       - name: shiguredo_moqt の default feature のテストを実行する
-        run: cargo test -p shiguredo_moqt
+        run: cargo test --locked -p shiguredo_moqt
       - name: shiguredo_moqt の default feature の clippy を実行する
-        run: cargo clippy -p shiguredo_moqt --all-targets -- -D warnings
+        run: cargo clippy --locked -p shiguredo_moqt --all-targets -- -D warnings
       - name: pbt のテストを実行する
-        run: cargo test -p pbt
+        run: cargo test --locked -p pbt
       - name: pbt の clippy を実行する
-        run: cargo clippy -p pbt --all-targets -- -D warnings
+        run: cargo clippy --locked -p pbt --all-targets -- -D warnings
       - name: aws-lc-rs feature のテストを実行する
-        run: cargo test -p shiguredo_moqt --features aws-lc-rs
+        run: cargo test --locked -p shiguredo_moqt --features aws-lc-rs
       - name: aws-lc-rs feature の clippy を実行する
-        run: cargo clippy -p shiguredo_moqt --all-targets --features aws-lc-rs -- -D warnings
+        run: cargo clippy --locked -p shiguredo_moqt --all-targets --features aws-lc-rs -- -D warnings
       # aws-lc-rs feature のビルドを test / clippy と共有するため、このジョブで
       # rustdoc も検査する。no-std-doc に移すと aws-lc-rs をもう一度ビルドすることになる。
       - name: aws-lc-rs feature の rustdoc を検査する
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p shiguredo_moqt --features aws-lc-rs
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p shiguredo_moqt --features aws-lc-rs
 
   no-std-doc:
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # thumbv7em-none-eabihf は Cortex-M4F / Cortex-M7F 向けの std なしターゲット。
@@ -118,9 +118,9 @@ jobs:
         run: rustup target add thumbv7em-none-eabihf
       # std なしターゲットでコンパイルできることの確認。テストの実行ではない。
       - name: std なしターゲットでビルドできることを確認する
-        run: cargo build -p shiguredo_moqt --target thumbv7em-none-eabihf
+        run: cargo build --locked -p shiguredo_moqt --target thumbv7em-none-eabihf
       - name: rustdoc の警告を検査する
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p shiguredo_moqt
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p shiguredo_moqt
 
   clients-check:
     runs-on: ubuntu-26.04
@@ -132,4 +132,4 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential libclang-dev libpulse-dev pkg-config linux-libc-dev
       - name: 下流 crate の型チェックを実行する
-        run: cargo check -p moq-pub -p moq-sub -p tokio-moq -p e2e-tests --all-targets
+        run: cargo check --locked -p moq-pub -p moq-sub -p tokio-moq -p e2e-tests --all-targets
