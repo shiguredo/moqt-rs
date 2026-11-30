@@ -1,0 +1,109 @@
+# GitHub Actions によるクライアント (crates/) の CI
+#
+# - 対象は crates/ 配下の moq-pub / moq-sub と、それらが共有する crate
+#   (tokio-moq / moq-codec / happy-eyeballs)
+# - lint ジョブ: prek で fmt / tombi / markdownlint を実行する。
+#   clippy は macOS の build-clients で実行する。crates 配下の crate は
+#   Video Toolbox / CoreAudio 系の macOS 専用依存を持つため、macOS 上で
+#   cfg(target_os = "macos") のコードも含めて lint する
+# - build-clients ジョブ: moq-pub / moq-sub を Ubuntu 26.04 / Xcode 27 /
+#   Windows Server 2025 でビルドする。3 プラットフォームのデバイス API と
+#   prebuilt ライブラリの組み合わせを継続的に確認する。
+#   macOS では同じジョブで crates 配下の clippy とテスト、pbt も実行し、
+#   ビルド結果を共有する。別ジョブにすると同じコンパイルをやり直すため。
+#   macOS 専用のテスト (Video Toolbox の H.264 / H.265 encode→decode など) は
+#   Ubuntu では cfg で除外されるため、macOS ランナーで実行する。
+#   pbt は happy-eyeballs に依存するため、ここでも実行して
+#   crates/happy-eyeballs の変更で pbt が壊れていないことを確認する
+# - runner:
+#   - ubuntu-slim には Rust が入っていないため、Rust が必要なジョブは ubuntu-26.04 を使う。
+#     lint も cargo fmt のために Rust が必要
+#   - build-clients の Ubuntu では PulseAudio の開発パッケージと bindgen が参照する
+#     C ヘッダが必要なため、ジョブ内で apt からインストールする
+#   - Windows の映像キャプチャは COM の初期化スレッドに縛られて !Send だが、
+#     テスト側は LocalSet と spawn_local で受けるため、3 環境とも --all-targets でビルドする
+# - rustfmt / clippy は rust-toolchain.toml の components でインストールされるため、
+#   workflow 内では rustup component add しない
+# - トリガは crates 配下のコードと、workspace の manifest / toolchain に限定する。
+#   src 配下の変更では起動しない。src の変更が下流 crate を壊していないかは
+#   ci.yml の clients-check が Ubuntu 上で型チェックし、下流 crate の追随を確認する。
+#   公開 API を変更したときや 3 OS すべてで確認したいときは workflow_dispatch で
+#   手動実行する
+# - crates 配下の README だけを変更した場合は起動しない (paths の否定パターン)
+
+name: Client CI
+
+on:
+  # crates/ 配下のコードと、workspace の manifest / toolchain を対象にする。
+  # src/ 配下の変更は ci.yml の clients-check と e2e-test.yml が担当する
+  push:
+    branches:
+      - develop
+      - "feature/**"
+    paths:
+      - "crates/**"
+      - "!crates/**/*.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "prek.toml"
+      - ".github/workflows/ci-client.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "!crates/**/*.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "prek.toml"
+      - ".github/workflows/ci-client.yml"
+  # src の変更後に 3 OS すべてで確認したいときの入口
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: prek で整形・TOML・Markdown を検査する
+        uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+        env:
+          # clippy は build-clients の macOS ランナーで、プラットフォーム依存コードも含めて実行する
+          PREK_SKIP: cargo-clippy,cargo-test
+        with:
+          extra-args: "--all-files"
+
+  build-clients:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-26.04
+          - xcode-27
+          - windows-2025-vs2026
+    name: "Build moq-pub / moq-sub (${{ matrix.runner }})"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Linux のビルド依存をインストールする
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libclang-dev libpulse-dev pkg-config linux-libc-dev
+      - name: moq-pub / moq-sub とそのテストをビルドする
+        run: cargo build -p moq-pub -p moq-sub --all-targets
+      # macOS ではビルド結果を共有して clippy / テスト / pbt まで実行する。
+      # Linux / Windows はビルドのみ。
+      - name: crates 配下の clippy を実行する
+        if: runner.os == 'macOS'
+        run: cargo clippy -p happy-eyeballs -p moq-codec -p tokio-moq -p moq-pub -p moq-sub --all-targets -- -D warnings
+      - name: crates 配下のテストを実行する
+        if: runner.os == 'macOS'
+        run: cargo test -p happy-eyeballs -p moq-codec -p tokio-moq -p moq-pub -p moq-sub
+      - name: pbt を実行する
+        if: runner.os == 'macOS'
+        run: cargo test -p pbt

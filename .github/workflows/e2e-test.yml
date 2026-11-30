@@ -8,27 +8,54 @@
 # - relay が自己署名証明書を使う場合は vars.TEST_MOQT_INSECURE に 1 を設定し、
 #   MOQT_E2E_INSECURE として渡す。公開 CA の証明書を使う場合は設定しない (未設定なら
 #   システムルートストアで検証する)
-# - secrets.TEST_MOQT_URI が未設定の場合 (fork からの PR など) はテストを実行しない
-# - crates 配下の crate が macOS 専用依存 (Video Toolbox / CoreAudio 系の shiguredo_*_device 等) を
-#   持つため macos-15 を使う (ci.yml と同じ理由)
+# - secrets.TEST_MOQT_URI が未設定の場合 (fork からの PR など) は relay を必要とするテストを実行しない
+# - e2e は macOS の Video Toolbox / CoreAudio 経路を含めて検証するため、
+#   ci-client.yml のビルド / テストと同じ xcode-27 を使う
+# - rustfmt / clippy は rust-toolchain.toml の components でインストールされるため、
+#   workflow 内では rustup component add しない
 # - 公開ログに relay のホストやトークンを残さないよう、接続先 (host / authority) と
 #   fragment は ::add-mask:: でマスクする
-# - issues/ 配下だけを変更した push / pull_request では workflow を起動しない。
-#   issue ファイルはコードに影響しないため、実 relay を必要とする E2E テストを実行する意味がない
+# - src と crates の両方に依存するため、どちらかを変更したときに起動する。
+#   e2e は moqt 本体とクライアントの結合を検証するテストであり、片方だけの CI に
+#   含めるともう片方の変更で実行されなくなる
+# - docs/ や issues/ などだけを変更した push / pull_request では workflow を起動しない。
+#   実 relay を必要とする E2E テストを実行する意味がないため
+# - e2e-tests の fmt / clippy / relay を必要としないテストは secret の有無にかかわらず実行する。
+#   relay を必要とする 3 テストだけを TEST_MOQT_URI がある場合に --ignored で実行する。
+#   e2e-tests は crates 配下の clippy の対象外なので、ここで lint する
 
 name: E2E Test
 
 on:
-  # issues/ 配下だけの更新では E2E テストを起動しない (ci.yml と同じ paths-ignore を使う)
+  # src と crates の両方を対象にする。e2e は moqt 本体とクライアントの結合を検証するため、
+  # どちらの変更でも実行する必要がある
   push:
     branches:
       - develop
       - "feature/**"
-    paths-ignore:
-      - "issues/**"
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "!crates/**/*.md"
+      - "e2e-tests/**"
+      - "!e2e-tests/**/*.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/e2e-test.yml"
   pull_request:
-    paths-ignore:
-      - "issues/**"
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "!crates/**/*.md"
+      - "e2e-tests/**"
+      - "!e2e-tests/**/*.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/e2e-test.yml"
+  # パス条件に合わない変更を手動で検証するための入口
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -36,16 +63,25 @@ permissions:
 jobs:
   e2e:
     timeout-minutes: 60
-    runs-on: macos-15
+    runs-on: xcode-27
     env:
       TEST_MOQT_URI: ${{ secrets.TEST_MOQT_URI }}
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: TEST_MOQT_URI が未設定の場合はスキップする
+      - name: e2e-tests の整形を検査する
+        run: cargo fmt -p e2e-tests -- --check
+
+      - name: e2e-tests の clippy を実行する
+        run: cargo clippy -p e2e-tests --all-targets -- -D warnings
+
+      - name: relay を必要としない e2e-tests のテストを実行する
+        run: cargo test -p e2e-tests
+
+      - name: TEST_MOQT_URI が未設定の場合は relay テストをスキップする
         if: env.TEST_MOQT_URI == ''
-        run: echo "TEST_MOQT_URI is not set; skipping the E2E test"
+        run: echo "TEST_MOQT_URI is not set; skipping the relay E2E tests"
 
       - name: 接続先をマスクする
         if: env.TEST_MOQT_URI != ''
