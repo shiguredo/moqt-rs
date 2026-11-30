@@ -211,7 +211,8 @@ impl<'a> AnalysisSignal<'a> {
     fn input_at(&self, index: usize) -> f32 {
         if self.resample_44100 {
             // 解析用の信号だけを 48 kHz の格子へ移す。再生する音のサンプルは変更しない
-            sample_at(self.reference, index as f64 * 44_100.0 / 48_000.0)
+            // moqt-js も換算した値を Float32Array へ格納するため、ここで f32 へ丸める
+            sample_at(self.reference, index as f64 * 44_100.0 / 48_000.0) as f32
         } else {
             self.reference.get(index).copied().unwrap_or(0.0)
         }
@@ -302,7 +303,11 @@ fn is_silent<'a>(channels: impl Iterator<Item = &'a [f32]>) -> bool {
 /// 周期は 4 kHz の格子 (48 kHz で 12 サンプル) に乗らない端数になるため、繰り返しの生成や
 /// 継ぎ目の評価では 2 つのサンプルの間を読む。範囲の外は最後のサンプル (先頭より前は 0) を
 /// 返す。
-fn sample_at(signal: &[f32], position: f64) -> f32 {
+///
+/// 補間した値は f32 へ丸めずに倍精度のまま返す。moqt-js の `sampleAt` は倍精度の値を返し、
+/// 末尾をまたぐ読み出し ([`read_repeated`]) と継ぎ目の段差の評価でそのまま使う。途中で
+/// f32 へ丸めると、補間した波形と段差の判定が moqt-js と最下位桁でずれる。
+fn sample_at(signal: &[f32], position: f64) -> f64 {
     // 0 以上の値では整数への切り捨てが小数点以下の切り捨て (floor) と同じになる
     let index = position as usize;
     let fraction = position - index as f64;
@@ -311,7 +316,7 @@ fn sample_at(signal: &[f32], position: f64) -> f32 {
         .checked_add(1)
         .and_then(|next| signal.get(next).copied())
         .unwrap_or(before);
-    (f64::from(before) + (f64::from(after) - f64::from(before)) * fraction) as f32
+    f64::from(before) + (f64::from(after) - f64::from(before)) * fraction
 }
 
 /// 末尾の周期 1 つ分を繰り返して読む
@@ -328,11 +333,11 @@ fn read_repeated(signal: &[f32], start: f64, phase: f64) -> f32 {
         .checked_add(1)
         .and_then(|next| signal.get(next).copied())
     {
-        Some(sample) => sample,
-        // 末尾をまたぐときは周期の先頭を続きとして読む
+        Some(sample) => f64::from(sample),
+        // 末尾をまたぐときは周期の先頭を続きとして読む。補間した値は f32 へ丸めない
         None => sample_at(signal, start),
     };
-    (f64::from(before) + (f64::from(after) - f64::from(before)) * fraction) as f32
+    (f64::from(before) + (after - f64::from(before)) * fraction) as f32
 }
 
 /// 2 つの区間の正規化した相関 (-1 から 1) を、元のサンプルレートの信号から求める
@@ -1197,9 +1202,8 @@ fn is_channel_seam_smooth(channel: &[f32], period: f64) -> bool {
         natural_step =
             natural_step.max((f64::from(channel[index]) - f64::from(channel[index - 1])).abs());
     }
-    let seam_step = (f64::from(sample_at(channel, length as f64 - period))
-        - f64::from(channel[length - 1]))
-    .abs();
+    let seam_step =
+        (sample_at(channel, length as f64 - period) - f64::from(channel[length - 1])).abs();
     seam_step <= natural_step * TIME_STRETCH_MAX_SEAM_STEP_RATIO
 }
 
@@ -1363,6 +1367,22 @@ mod tests {
         assert_eq!(conceal_samples(0, 48_000), None);
         assert_eq!(conceal_samples(-1, 48_000), None);
         assert_eq!(conceal_samples(1_000, 0), None);
+    }
+
+    /// 末尾をまたぐ読み出しが、補間した値を f32 へ丸めずに使うこと
+    ///
+    /// 位置 3.1 は末尾 (3) の次をまたぐため、続きとして周期の先頭 (位置 1.5) を補間して
+    /// 読む。補間した 0.15 付近の値を f32 へ丸めてから使うと結果が最下位桁で 1 つずれる。
+    /// 期待値は同じ入力で moqt-js の `readRepeated` が返した値 (Float32Array へ格納した
+    /// ビット列) である。
+    #[test]
+    fn read_repeated_keeps_the_wrapped_interpolation_unrounded() {
+        let signal = [0.1f32, 0.1, 0.2, 0.3];
+        assert_eq!(
+            read_repeated(&signal, 1.5, 1.6).to_bits(),
+            0x3e91_eb85,
+            "moqt-js の readRepeated と同じビット列であること"
+        );
     }
 
     /// 四捨五入が moqt-js の `Math.round` と同じ値になること
