@@ -49,7 +49,8 @@ use shiguredo_moqt::{
     message_parameter::PARAM_RENDEZVOUS_TIMEOUT, message_parameter::PARAM_SUBSCRIBER_PRIORITY,
     msf::MSF_CATALOG_TRACK_NAME, msf::MsfCatalog, msf::MsfCompression, msf::MsfPackaging,
     msf::MsfTrack, msf::StreamMapping, msf::parse_catalog_namespace, name::serialize_namespace,
-    name::serialize_track_name, session::types::DataStreamId, session::types::SessionEvent,
+    name::serialize_track_name, session::types::DataStreamId, session::types::RequestKind,
+    session::types::SessionEvent, session::types::TerminationReason,
     stream::decoder::DecodedFetchEntry, stream::decoder::DecodedSubgroupObject,
     stream::decoder::FetchStreamDecoder, stream::decoder::SubgroupStreamDecoder,
     stream::fetch::FetchHeader, track_properties::TrackProperties,
@@ -6860,6 +6861,100 @@ async fn handle_goaway_received(
     }
 }
 
+/// Malformed Track で終端された request が、恒久終了させる購読かを返す
+///
+/// FETCH の終端は同じ Track の購読の終端と別のイベントで届くため、購読の終端だけを
+/// 恒久終了の対象にする。Request ID の照合は [`goaway_request_kind`] と同じ規則である。
+fn malformed_track_subscription_kind(
+    request_id: u64,
+    request_kind: RequestKind,
+    catalog_request_id: Option<u64>,
+    video_request_id: Option<u64>,
+    audio_request_id: Option<u64>,
+) -> Option<TrackKind> {
+    if request_kind != RequestKind::Subscribe {
+        return None;
+    }
+    goaway_request_kind(
+        request_id,
+        catalog_request_id,
+        video_request_id,
+        audio_request_id,
+    )
+}
+
+/// Malformed Track の検出で Session が request を cancel したことを処理する
+///
+/// draft-ietf-moq-transport-23 §12.1 (Malformed Tracks) は、Malformed Track を検出した
+/// 購読者に該当 Track の購読 / FETCH の cancel とアプリへのエラー通知を求める。Session は
+/// 既に cancel 済みであり、`tokio-moq` が `RequestTerminated { reason: MalformedTrack }` を
+/// アプリへ届ける。ここでは request を状態から外し、該当 Track を恒久終了として扱う。
+///
+/// `request_kind` が FETCH の場合は、同じ Track の購読の終端が別のイベントで届くため、
+/// FETCH の対応表だけを外して購読の終端を待つ。
+fn handle_malformed_track_terminated(
+    state: &mut PipelineState,
+    request_id: u64,
+    request_kind: RequestKind,
+    reason: &'static str,
+) -> Result<bool> {
+    tracing::warn!(
+        "Request terminated by a malformed track: request_id={request_id}, \
+         kind={request_kind:?}, reason={reason}"
+    );
+    // 終端済み request への STOP_SENDING を shutdown 時に送らないよう、先に外す。
+    state.active_requests.remove(&request_id);
+    if request_kind == RequestKind::Fetch {
+        lock_fetch_targets(&state.fetch_targets).remove(&request_id);
+        state.fetch_requests.remove(&request_id);
+        return Ok(false);
+    }
+    if request_kind != RequestKind::Subscribe {
+        return Ok(false);
+    }
+    let Some(kind) = malformed_track_subscription_kind(
+        request_id,
+        request_kind,
+        state.catalog_request_id,
+        state.video_request_id,
+        state.audio_request_id,
+    ) else {
+        // 既に終端した request。PUBLISH_DONE などで状態から外れた後に届いた場合は
+        // 何もしない。
+        return Ok(false);
+    };
+    // alias を track_map と datagram 受信タスクの表から外す。PUBLISH_DONE と同じ後始末を
+    // 使うが、Session が既に request を回収しているため drain 待ちは不要である。
+    detach_ended_subscription(state, request_id, kind);
+    match kind {
+        TrackKind::Catalog => {
+            state.catalog_request_id = None;
+            state.catalog_alias = None;
+        }
+        TrackKind::Video => {
+            state.video_request_id = None;
+            state.video_alias = None;
+            // 映像の FETCH は Session が同じ Track の sibling として cancel 済みである。
+            // 再発行に使う対応表も捨てる。
+            lock_fetch_targets(&state.fetch_targets)
+                .retain(|_, target| *target != FetchTarget::Video);
+            state.fetch_requests.clear();
+        }
+        TrackKind::Audio => {
+            state.audio_request_id = None;
+            state.audio_alias = None;
+        }
+        TrackKind::Discard => {}
+    }
+    Ok(record_ended_track(
+        state,
+        request_id,
+        kind,
+        PublishDoneDisposition::Error,
+        "malformed track",
+    ))
+}
+
 /// PUBLISH_DONE を受信した購読の終端を記録し、drain の完了を待つ
 ///
 /// `GOING_AWAY` は session 移行に伴う終端であり、移行後に購読を張り直す。
@@ -7408,6 +7503,11 @@ async fn handle_client_event(
                 )
                 .await
             }
+            Some(ClientEvent::Session(SessionEvent::RequestTerminated {
+                request_id,
+                kind,
+                reason: TerminationReason::MalformedTrack { reason },
+            })) => handle_malformed_track_terminated(state, request_id, kind, reason),
             Some(ClientEvent::Session(SessionEvent::CloseSession(err))) => {
                 handle_close_session(state, err).await
             }
@@ -8529,7 +8629,7 @@ fn finish_pending_subscription(
     disposition: PublishDoneDisposition,
 ) -> bool {
     detach_ended_subscription(state, request_id, kind);
-    record_ended_track(state, request_id, kind, disposition)
+    record_ended_track(state, request_id, kind, disposition, "PUBLISH_DONE")
 }
 
 /// cleanup の完了した購読を track_map と datagram 受信タスクの alias 表から外す
@@ -8589,11 +8689,15 @@ fn detach_ended_subscription(state: &mut PipelineState, request_id: u64, kind: T
 }
 
 /// 終了した購読を track 種別ごとに状態へ反映し、pipeline を終えるべきか返す
+///
+/// `cause` はログに出す終了理由 (`PUBLISH_DONE` / `malformed track`) である。終了理由に
+/// よらず、`TrackEnded` / `Error` は恒久終了、`GoingAway` は移行待ちとして扱う。
 fn record_ended_track(
     state: &mut PipelineState,
     request_id: u64,
     kind: TrackKind,
     disposition: PublishDoneDisposition,
+    cause: &'static str,
 ) -> bool {
     let PipelineState {
         permanently_ended_tracks,
@@ -8622,7 +8726,7 @@ fn record_ended_track(
                 }
             }
             tracing::info!(
-                "Catalog subscription ended by PUBLISH_DONE (disposition={:?}, request_id={request_id})",
+                "Catalog subscription ended by {cause} (disposition={:?}, request_id={request_id})",
                 disposition,
             );
         }
@@ -8630,14 +8734,14 @@ fn record_ended_track(
             PublishDoneDisposition::TrackEnded | PublishDoneDisposition::Error => {
                 permanently_ended_tracks.insert(kind);
                 tracing::info!(
-                    "Track ended permanently by PUBLISH_DONE: kind={kind:?}, \
+                    "Track ended permanently by {cause}: kind={kind:?}, \
                                  request_id={request_id}"
                 );
             }
             PublishDoneDisposition::GoingAway => {
                 migration_pending_tracks.insert(kind);
                 tracing::info!(
-                    "Track pending migration by PUBLISH_DONE: kind={kind:?}, \
+                    "Track pending migration by {cause}: kind={kind:?}, \
                                  request_id={request_id}"
                 );
             }
@@ -13438,6 +13542,29 @@ mod tests {
             goaway_request_kind(0, None, Some(0), None),
             Some(TrackKind::Video),
             "catalog が恒久終了している場合は照合対象から外すこと (移行先で media request id 0 との衝突を防ぐ)"
+        );
+    }
+
+    /// Malformed Track の終端では購読だけを恒久終了の対象にすること
+    ///
+    /// FETCH の終端は同じ Track の購読の終端と別のイベントで届く。FETCH を購読として
+    /// 扱うと、まだ処理していない購読の終端を先に記録してしまう。
+    #[test]
+    fn malformed_track_subscription_kind_matches_only_subscriptions() {
+        assert_eq!(
+            malformed_track_subscription_kind(2, RequestKind::Subscribe, Some(1), Some(2), Some(3)),
+            Some(TrackKind::Video),
+            "購読の Request ID を判定できること"
+        );
+        assert_eq!(
+            malformed_track_subscription_kind(4, RequestKind::Fetch, Some(1), Some(2), Some(3)),
+            None,
+            "FETCH は恒久終了の対象にしないこと"
+        );
+        assert_eq!(
+            malformed_track_subscription_kind(9, RequestKind::Subscribe, Some(1), Some(2), Some(3)),
+            None,
+            "既に状態から外れた Request ID は対象にしないこと"
         );
     }
 

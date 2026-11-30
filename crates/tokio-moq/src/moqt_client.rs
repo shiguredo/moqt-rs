@@ -36,10 +36,10 @@ use shiguredo_moqt::{
     message_parameter::PARAM_AUTHORIZATION_TOKEN, message_parameter::PARAM_SUBSCRIBER_PRIORITY,
     session::core::Session, session::types::DataStreamId, session::types::DataStreamResetReason,
     session::types::RequestStreamEnd, session::types::SessionError, session::types::SessionEvent,
-    session::types::SessionState, session::types::Transport as MoqtTransport,
-    stream::decoder::DecodedSubgroupObject, stream::encoder::FetchObjectInput,
-    stream::encoder::FetchStreamEncoder, stream::fetch::FetchHeader,
-    stream::fetch::FetchPriorContext, stream::fetch::FetchStreamEntry,
+    session::types::SessionState, session::types::TerminationReason,
+    session::types::Transport as MoqtTransport, stream::decoder::DecodedSubgroupObject,
+    stream::encoder::FetchObjectInput, stream::encoder::FetchStreamEncoder,
+    stream::fetch::FetchHeader, stream::fetch::FetchPriorContext, stream::fetch::FetchStreamEntry,
     stream::fetch::FetchStreamObject, stream::fetch::FetchSubgroupIdMode,
     stream::subgroup::SubgroupHeader, track_properties::TrackProperties,
 };
@@ -1351,6 +1351,14 @@ fn is_notable_event(event: &SessionEvent) -> bool {
             | SessionEvent::CloseSession(_)
             | SessionEvent::PeerClosed(_)
             | SessionEvent::PublishDoneReceived { .. }
+            // Malformed Track の検出による request の cancel は、draft §12.1 がアプリへの
+            // エラー通知を SHOULD とする終端である。Session は該当 Track の購読と FETCH を
+            // cancel 済みであり、アプリが後始末や再購読を判断できるよう配送する。
+            // その他の終端理由 (FIN / RESET_STREAM / 自側 cancel など) は従来どおり配送しない
+            | SessionEvent::RequestTerminated {
+                reason: TerminationReason::MalformedTrack { .. },
+                ..
+            }
             // ResetDataStream は「I/O 層が当該 uni data stream を RESET_STREAM で閉じる」指示であり、
             // ワイヤを閉じるのも Session へ終端を通知するのも I/O 層 (example) の責務である。
             // ここで捨てると保留 PUBLISH_DONE の flush 条件が満たされないため、アプリへ届ける
@@ -4043,6 +4051,20 @@ impl SessionDriver {
                     );
                     self.notable_events.push_back(ev);
                 }
+                ev @ SessionEvent::RequestTerminated {
+                    reason: TerminationReason::MalformedTrack { .. },
+                    ..
+                } => {
+                    // draft §12.1 (Malformed Tracks): Malformed Track を検出した購読者は、
+                    // 該当 Track の購読と FETCH を cancel し、アプリへエラーを通知する
+                    // SHOULD がある。Session はその終端を `RequestTerminated` で発行済みで
+                    // あるため、アプリが後始末や再購読を判断できるよう配送する。
+                    debug_assert!(
+                        is_notable_event(&ev),
+                        "notable event predicate is inconsistent with this arm"
+                    );
+                    self.notable_events.push_back(ev);
+                }
                 ev @ (SessionEvent::Established
                 | SessionEvent::RequestTerminated { .. }
                 | SessionEvent::RequestOkReceived { .. }
@@ -4320,6 +4342,7 @@ mod tests {
     use shiguredo_moqt::c4m::cat::{CatToken, MOQT_AUTH_TOKEN_TYPE_CAT};
     use shiguredo_moqt::c4m::{CLAIM_MOQT, MoqtAction, MoqtClaim, MoqtScope, cbor};
     use shiguredo_moqt::error::{SESSION_CONTROL_MESSAGE_TIMEOUT, SESSION_PROTOCOL_VIOLATION};
+    use shiguredo_moqt::session::types::RequestKind;
     use shiguredo_moqt::session::types::SessionError;
 
     /// 共通ヘルパが、渡したトークンをすべて入力順に付与すること
@@ -4649,6 +4672,40 @@ mod tests {
             error_details: shiguredo_moqt::message::ErrorDetails::new(),
         };
         assert!(is_notable_event(&event));
+    }
+
+    /// Malformed Track による request の終端はアプリが観測する notable イベントである
+    ///
+    /// draft-ietf-moq-transport-23 §12.1 (Malformed Tracks) は、Malformed Track を検出した
+    /// 購読者にアプリへのエラー通知を SHOULD とする。Session は該当 Track の購読 / FETCH を
+    /// cancel し、`RequestTerminated` を発行するため、これをアプリへ配送する。
+    #[test]
+    fn malformed_track_termination_is_notable_event() {
+        let event = SessionEvent::RequestTerminated {
+            request_id: 7,
+            kind: RequestKind::Subscribe,
+            reason: TerminationReason::MalformedTrack {
+                reason: "non-existent range covers a received object",
+            },
+        };
+        assert!(
+            is_notable_event(&event),
+            "MalformedTrack の終端は notable であること"
+        );
+    }
+
+    /// Malformed Track 以外の request 終端は従来どおり notable ではない
+    #[test]
+    fn other_termination_is_not_notable_event() {
+        let event = SessionEvent::RequestTerminated {
+            request_id: 7,
+            kind: RequestKind::Subscribe,
+            reason: TerminationReason::PeerStreamFin,
+        };
+        assert!(
+            !is_notable_event(&event),
+            "FIN による終端は notable ではないこと"
+        );
     }
 
     /// アプリが観測しないイベントは notable ではない
