@@ -4,8 +4,8 @@
 //! Group 単位で保持し、subscriber からの FETCH (draft-ietf-moq-transport-23 §3.2 (Fetch) /
 //! §9.11 (FETCH)) に配る Object と End of Unknown Range の位置を決める。
 //!
-//! 期限切れの判定は Object を保持した時刻 (publisher の壁時計、[`Instant`]) で行う。Group ID は
-//! 配信開始時に Unix epoch ミリ秒から払い出し、以降は 1 ずつ進むため
+//! 期限切れの判定は Group の最初の Object を保持した時刻 (publisher の壁時計、[`Instant`]) で
+//! 行う。Group ID は配信開始時に Unix epoch ミリ秒から払い出し、以降は 1 ずつ進むため
 //! (draft-ietf-moq-msf-02 §6.1 (Group numbering))、Group ID から経過時間は復元できない。
 //! 保持量の上限は時間窓だけで決める。Group 数やバイト数の上限を別に設けると、トラックごとに
 //! 実際に保持できる時間が変わり (音声は 1 Object = 1 Group で 20 ms 間隔)、
@@ -63,7 +63,7 @@ pub enum FetchPlan<'a> {
     /// 呼び出し側が `REQUEST_NOT_SUPPORTED` で拒否する。draft-ietf-moq-transport-23 §3.2.1 は
     /// 要求された group order で送る MUST を課すため、昇順の保持範囲を返さない。
     UnsupportedGroupOrder,
-    /// 要求 range の Object を 1 つも保持しておらず、その範囲が evict 済みである
+    /// 要求 range の Object を 1 つも保持しておらず、その範囲を不明として示す
     ///
     /// End of Unknown Range を 1 件だけ書く。evict 済みは
     /// 「存在しない」ではなく「不明」である (draft-ietf-moq-transport-23 §2.1.2 (Object States) / §10.3)。
@@ -102,12 +102,14 @@ pub enum FetchPlan<'a> {
 /// 1 つの Group の保持内容
 #[derive(Debug)]
 struct GroupCache {
-    /// この Group の Object を最後に保持した時刻
+    /// この Group の最初の Object を保持した時刻
     ///
-    /// Group 単位で evict するため、Group の保持期限はここから測る。Object ごとに
-    /// evict すると保持範囲の内部に欠落ができ、End of Unknown Range を区間の途中に
-    /// 置かなければならなくなる (時間窓で evict されるのは古い側だけである)。
-    retained_at: Instant,
+    /// Group 単位で evict するため、Group の保持期限はここから測る。最後の Object の
+    /// 保持時刻から測ると、Group の先頭の Object が自身の `MAX_CACHE_DURATION` を超えて
+    /// 配られる (draft-ietf-moq-transport-23 §10.3 (MAX CACHE DURATION))。最初の Object
+    /// から測れば、Group 内のどの Object も自身の保持から窓を超えて配られない。後続の
+    /// Object は窓より早く evict され得るが、同節は配布できる上限だけを定めるため許容される。
+    first_retained_at: Instant,
     /// Object ID ごとの保持 Object (Object ID の昇順)
     objects: BTreeMap<u64, CachedObject>,
 }
@@ -223,6 +225,10 @@ impl MediaCache {
     /// 期限切れの評価はここでも行う。FETCH 応答の判断時だけだと、窓を過ぎた Object を
     /// 保持し続けて告知した `MAX_CACHE_DURATION` と実際の保持が食い違う。
     ///
+    /// Group の保持期限は、その Group の最初の Object を保持した時刻から測る。Group の
+    /// 途中の Object で期限を延ばすと、Group の先頭の Object が自身の受信から窓を超えて
+    /// 配られる (draft-ietf-moq-transport-23 §10.3 (MAX CACHE DURATION))。
+    ///
     /// # Errors
     ///
     /// LOC Properties のエンコードに失敗した場合はエラーになる。
@@ -247,15 +253,15 @@ impl MediaCache {
             .or_default()
             .entry(track_name.to_vec())
             .or_default();
+        // Group の保持期限は最初に保持した時刻から測る。既存 Group の期限を延ばすと、
+        // その Group の先頭の Object が自身の保持期限を超えて配られる。
         let group = track
             .groups
             .entry(location.group_id)
             .or_insert_with(|| GroupCache {
-                retained_at: now,
+                first_retained_at: now,
                 objects: BTreeMap::new(),
             });
-        // Group の保持期限は最後に保持した時刻から測る
-        group.retained_at = now;
         group.objects.insert(
             location.object_id,
             CachedObject {
@@ -321,6 +327,16 @@ impl MediaCache {
             return FetchPlan::NoPublishedObjects;
         };
 
+        // 要求範囲の判断に使う境界を残す。last_evicted が要求の End より後ろにある場合は、
+        // 要求範囲全体が削除済みであるため、要求の End までを不明として示す必要がある。
+        tracing::debug!(
+            "Media FETCH plan input: track={}, start={start:?}, end={end:?}, largest={:?}, \
+             first_published={first_published:?}, last_evicted={:?}",
+            String::from_utf8_lossy(track_name),
+            track.largest,
+            track.last_evicted,
+        );
+
         // draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter) / §3.2.1 (Fetch):
         // 要求された group order で送る MUST があるため、Descending の要求に昇順の
         // 保持範囲を返さない
@@ -328,6 +344,11 @@ impl MediaCache {
             return FetchPlan::UnsupportedGroupOrder;
         }
         if end < first_published {
+            tracing::debug!(
+                "Media FETCH plan: empty range before the first published location: \
+                 track={}, start={start:?}, end={end:?}, first_published={first_published:?}",
+                String::from_utf8_lossy(track_name),
+            );
             return FetchPlan::EmptyRange;
         }
 
@@ -352,16 +373,28 @@ impl MediaCache {
         } else {
             None
         };
-        // evict 済みの範囲 [max(start, first_published), last_evicted] を不明として示す
+        // evict 済みの範囲 [max(start, first_published), min(end, last_evicted)] を不明として示す。
+        // last_evicted が要求の End より後ろにある場合は、要求範囲の終端までを不明にする。
+        // 下限より前の last_evicted は、要求範囲内に evict 済み Object が無いことを意味する
+        // ため、その場合は EmptyRange の判定に残す。
+        let evicted_lower = start.max(first_published);
         let evicted_end = track
             .last_evicted
-            .filter(|evicted| *evicted >= start.max(first_published) && *evicted <= end);
+            .filter(|evicted| *evicted >= evicted_lower)
+            .map(|evicted| evicted.min(end));
 
         // Group と Object は ID の昇順に保持しているため、この順で Location の昇順になる
         let Some(first) = objects.first() else {
             // 要求 range の Object を 1 つも保持していない
             let Some(evicted) = evicted_end else {
                 // 一度も publish していない範囲しか無い (まだ配信していない側)
+                tracing::debug!(
+                    "Media FETCH plan: empty range with no retained objects: track={}, \
+                     start={start:?}, end={end:?}, first_published={first_published:?}, \
+                     last_evicted={:?}",
+                    String::from_utf8_lossy(track_name),
+                    track.last_evicted,
+                );
                 return FetchPlan::EmptyRange;
             };
             // 要求 range の終端と evict 済みの終端の小さい方を不明の終端にする
@@ -388,15 +421,15 @@ impl MediaCache {
 
     /// 時間窓を過ぎた Group を track ごとに evict する
     ///
-    /// 古い側から順に、窓を過ぎた Group だけを落とす。時間窓で evict されるのは古い側だけ
-    /// であるため、期限切れでない Group に当たった時点で止める (保持範囲の内部に欠落を
-    /// 作らない)。
+    /// 窓は Group の最初の Object を保持した時刻から測る。古い側から順に、窓を過ぎた
+    /// Group だけを落とす。時間窓で evict されるのは古い側だけであるため、期限切れでない
+    /// Group に当たった時点で止める (保持範囲の内部に欠落を作らない)。
     fn evict_expired(&mut self) {
         let duration = Duration::from_millis(self.duration_ms);
         for tracks in self.tracks.values_mut() {
             for track in tracks.values_mut() {
                 while let Some((&group_id, group)) = track.groups.first_key_value() {
-                    if group.retained_at.elapsed() < duration {
+                    if group.first_retained_at.elapsed() < duration {
                         break;
                     }
                     // evict した Group の最後 (最も大きい) Location を覚える
@@ -689,6 +722,28 @@ mod tests {
         );
     }
 
+    /// evict の終端が要求範囲より前なら、その後の未公開 gap は空の応答にすること
+    ///
+    /// `last_evicted` を要求範囲へクランプするとき、下限の判定を落とすと、削除済みの
+    /// 範囲より後ろの一度も publish していない範囲まで不明にしてしまう。このテストは
+    /// 「クランプだけ」の実装を検出する。
+    #[test]
+    fn plan_keeps_a_gap_after_the_evicted_range_as_empty() {
+        let mut cache = MediaCache::new(SHORT_WINDOW_MS);
+        insert(&mut cache, loc(10, 0), b"a");
+        insert(&mut cache, loc(10, 1), b"b");
+        wait_for_expiry();
+        // 新しい Group の保持で古い Group が evict される
+        insert(&mut cache, loc(12, 0), b"c");
+
+        // last_evicted=(10,1) は要求 Start=(10,2) より前である
+        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 2), loc(10, 5));
+        assert!(
+            matches!(plan, FetchPlan::EmptyRange),
+            "evict 済みの範囲より後ろの未公開 gap は空の応答にすること: {plan:?}"
+        );
+    }
+
     /// 未 publish の範囲と evict 済みの範囲が混在する場合は境界を分けて示すこと
     ///
     /// End of Non-Existent Range は「存在しない範囲と不明な範囲に分割する」用途に限って
@@ -716,6 +771,32 @@ mod tests {
         );
     }
 
+    /// evict の終端が要求の End より後ろでも、未公開の範囲と不明な範囲を分けること
+    ///
+    /// `last_evicted` が要求の End より後ろにあると、修正前の `evicted_end` の条件では
+    /// `None` になり、`leading_non_existent` を組み立てる前に `EmptyRange` を返して
+    /// しまう。削除済みの範囲は不存在ではないため、Non-Existent と Unknown の 2 件を返す。
+    #[test]
+    fn plan_splits_non_existent_and_an_evicted_range_beyond_the_request() {
+        let mut cache = MediaCache::new(0);
+        insert(&mut cache, loc(10, 0), b"a");
+        insert(&mut cache, loc(11, 0), b"b");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(10, 0));
+        let (non_existent, unknown, objects) = serve_parts(plan);
+        assert!(objects.is_empty(), "保持は無いこと");
+        assert_eq!(
+            non_existent,
+            Some(loc(9, u64::MAX)),
+            "未 publish の範囲の境界を示すこと"
+        );
+        assert_eq!(
+            unknown,
+            Some(loc(10, 0)),
+            "evict 済みの範囲を要求の End まで不明として示すこと"
+        );
+    }
+
     /// 要求 range 全体が evict 済みである場合は不明として示すこと
     ///
     /// evict 済みは「存在しない」ではなく「不明」である (draft-ietf-moq-transport-23 §2.1.2 /
@@ -730,6 +811,73 @@ mod tests {
         match plan {
             FetchPlan::AllUnknown { end_location } => {
                 assert_eq!(end_location, loc(10, 1), "End Location に置くこと");
+            }
+            other => panic!("AllUnknown になること: {other:?}"),
+        }
+    }
+
+    /// 要求の End が最後に evict した位置より手前でも、要求の End まで不明にすること
+    ///
+    /// 要求範囲の Object をすべて evict 済みで、`last_evicted` が要求の End より後ろに
+    /// ある場合、修正前の `last_evicted <= end` の条件では空の応答になってしまう。
+    /// 削除済みの範囲は
+    /// 不存在ではなく不明であるため、要求の End まで End of Unknown Range を返す
+    /// (draft-ietf-moq-transport-23 §2.1.2 / §11.4.2)。
+    #[test]
+    fn plan_reports_an_evicted_range_ending_after_the_request_as_unknown() {
+        let mut cache = MediaCache::new(0);
+        insert(&mut cache, loc(10, 0), b"a");
+        insert(&mut cache, loc(11, 0), b"b");
+
+        for end in [loc(10, 0), loc(10, 5)] {
+            let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), end);
+            match plan {
+                FetchPlan::AllUnknown { end_location } => {
+                    assert_eq!(end_location, end, "要求の End までを不明にすること");
+                }
+                other => panic!("{end:?} までを AllUnknown にすること: {other:?}"),
+            }
+        }
+    }
+
+    /// 要求範囲の外にだけ保持 Object が残っている場合も、削除済みの範囲を不明にすること
+    ///
+    /// 現在の Group が cache に残っていても、要求範囲に Object が無ければ `objects` は
+    /// 空になる。この状態で `last_evicted` が要求の End より後ろにあると、修正前は
+    /// `EmptyRange` を返していた。削除済みの範囲は不存在ではないため Unknown を返す。
+    #[test]
+    fn plan_reports_an_evicted_range_as_unknown_with_only_out_of_range_objects() {
+        let mut cache = MediaCache::new(SHORT_WINDOW_MS);
+        insert(&mut cache, loc(10, 0), b"a");
+        insert(&mut cache, loc(10, 1), b"b");
+        wait_for_expiry();
+        // 古い Group を evict し、新しい Group を保持する
+        insert(&mut cache, loc(12, 0), b"c");
+
+        // last_evicted=(10,1) は要求の End=(10,0) より後ろ、保持は (12,0) のみ
+        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(10, 0));
+        match plan {
+            FetchPlan::AllUnknown { end_location } => {
+                assert_eq!(end_location, loc(10, 0), "要求の End までを不明にすること");
+            }
+            other => panic!("AllUnknown になること: {other:?}"),
+        }
+    }
+
+    /// 要求の End が evict の終端より後ろなら、evict の終端までを不明にすること
+    ///
+    /// 要求範囲の外まで削除が進んでいても、不明として示す終端は evict の終端であり、
+    /// 要求の End ではない。要求範囲の後半は暗黙の不存在として扱う。
+    #[test]
+    fn plan_reports_an_evicted_range_beyond_the_request_end_as_unknown() {
+        let mut cache = MediaCache::new(0);
+        insert(&mut cache, loc(10, 0), b"a");
+        insert(&mut cache, loc(11, 0), b"b");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(11, 5));
+        match plan {
+            FetchPlan::AllUnknown { end_location } => {
+                assert_eq!(end_location, loc(11, 0), "evict の終端までを不明にすること");
             }
             other => panic!("AllUnknown になること: {other:?}"),
         }
@@ -893,6 +1041,37 @@ mod tests {
             "evict した Group の最後の Location を覚えること"
         );
         assert_eq!(cache.duration_ms(), 0, "保持する時間窓を返すこと");
+    }
+
+    /// Group の保持期限を後続の Object の保持で延ばさないこと
+    ///
+    /// 最後の Object の保持時刻で期限を延ばすと、Group の先頭の Object が自身の保持から
+    /// 時間窓を超えて FETCH で配られる (draft-ietf-moq-transport-23 §10.3 (MAX CACHE
+    /// DURATION))。Group の最初の Object を保持した時刻を保持し続けることを内部状態で
+    /// 固定する。
+    #[test]
+    fn insert_does_not_extend_a_group_retention_with_later_objects() {
+        let mut cache = MediaCache::new(SHORT_WINDOW_MS);
+        insert(&mut cache, loc(1, 0), b"a");
+        let first = cache
+            .tracks
+            .get(&namespace())
+            .and_then(|tracks| tracks.get(TRACK))
+            .and_then(|track| track.groups.get(&1))
+            .map(|group| group.first_retained_at)
+            .expect("Group があること");
+
+        // 窓より短い待機の後に同じ Group の Object を追加する
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        insert(&mut cache, loc(1, 1), b"b");
+        let after = cache
+            .tracks
+            .get(&namespace())
+            .and_then(|tracks| tracks.get(TRACK))
+            .and_then(|track| track.groups.get(&1))
+            .map(|group| group.first_retained_at)
+            .expect("Group があること");
+        assert_eq!(after, first, "後続の Object で保持期限を延ばさないこと");
     }
 
     /// 保持する Properties が Properties Length varint を含む生バイト列であること

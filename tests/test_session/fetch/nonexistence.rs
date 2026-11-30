@@ -1693,3 +1693,77 @@ fn fetch_object_with_inconsistent_properties_length_reports_malformed_object() {
         "FETCH 応答の Object Properties の長さ不一致も MALFORMED_OBJECT (0x201) を返すこと"
     );
 }
+
+/// 空の FETCH 応答が受信済み Object を覆う場合に Malformed Track にすること
+///
+/// draft-ietf-moq-transport-23 §3.2.2 (Gaps in a Fetch Stream) は Range Filters の無い
+/// FETCH 応答の暗黙 gap を不存在と定め、§12.1 (Malformed Tracks) 条件 10 は不存在と
+/// 記録した後の Object 受信を Malformed Track とする。FETCH_HEADER の直後に FIN が届く
+/// 空の応答は要求範囲全体を不存在として記録するため、受信済み Object を覆うと購読を
+/// 終了する。
+#[test]
+fn empty_fetch_response_over_a_received_object_cancels_track_requests() {
+    let (mut client, mut server) = establish_pair();
+    let alias = 799;
+    let received = Location {
+        group_id: 2,
+        object_id: 0,
+    };
+    let sub_rid = establish_subscription(
+        &mut client,
+        &mut server,
+        MessageParameters::new(),
+        alias,
+        received,
+    );
+
+    // 購読で (2, 0) を受信済みにする
+    let live_stream = DataStreamId(298);
+    open_subgroup_stream(&mut client, alias, 2, 0, live_stream);
+    recv_subgroup_object(&mut client, live_stream, 0);
+
+    // 受信済み Object を覆わない空の応答は受理する
+    let other = Location {
+        group_id: 1,
+        object_id: 0,
+    };
+    let fetch_rid = establish_fetch(
+        &mut client,
+        &mut server,
+        fetch_range_params(other, other),
+        other,
+    );
+    let fetch_stream = DataStreamId(299);
+    open_fetch_stream(&mut client, fetch_rid, fetch_stream);
+    finish_fetch_stream(&mut client, fetch_stream);
+    assert_eq!(
+        client
+            .subscription(sub_rid)
+            .expect("subscription が存在する")
+            .state,
+        SubscriptionState::Established,
+        "受信済み Object を覆わない空の応答では購読を終端しないこと"
+    );
+
+    // 受信済み Object を覆う空の応答は Malformed Track にする
+    let fetch_rid = establish_fetch(
+        &mut client,
+        &mut server,
+        fetch_range_params(received, received),
+        received,
+    );
+    let fetch_stream = DataStreamId(300);
+    open_fetch_stream(&mut client, fetch_rid, fetch_stream);
+    let err = client
+        .recv_data_stream_closed(fetch_stream, RequestStreamEnd::Fin)
+        .expect_err("受信済み Object を覆う空の応答は Malformed Track になる");
+    assert_eq!(err.reason, "non-existent range covers a received object");
+    assert_eq!(client.state(), SessionState::Established);
+    assert_eq!(
+        client
+            .subscription(sub_rid)
+            .expect("subscription が存在する")
+            .state,
+        SubscriptionState::Terminated
+    );
+}

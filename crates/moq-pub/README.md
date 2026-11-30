@@ -136,7 +136,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--audio-subgroup` | | 音声トラックを datagram ではなく subgroup stream で配信する。既定は datagram である (draft-ietf-moq-loc-05 §4.1 は 1 audio frame = 1 Object = 1 Group と定める)。catalog と映像は常に subgroup stream である (§4.2) |
 | `--datagram-max-size` | `1160` | MOQT の object datagram (ヘッダ + Properties + payload) の上限サイズ (bytes)。上限を超える object は送信せず、実サイズと対処を示すエラーで終了する。既定は RFC 9000 §14 が定める経路の最小 datagram サイズ 1200 から QUIC のパケットヘッダと DATAGRAM frame のヘッダ分を引いた保守的な値である |
 | `--target-latency` | `200` | MSF カタログの `targetLatency` (ms)。受信側は符号化時刻からこの値ぶん遅らせて表示する (draft-ietf-moq-msf-02 §5.2.9)。音声と映像には同じ値を載せ、同じ `renderGroup` で同時に再生させる (同 §5.2.12) |
-| `--cache-duration` | `5000` | 映像 / 音声の Object を保持して FETCH で配る時間 (ms)。同じ値を Track Property の `MAX_CACHE_DURATION` (draft-ietf-moq-transport-23 §10.3) として PUBLISH と SUBSCRIBE_OK で告知する。保持は Group 単位で行い、窓を過ぎた Group は捨てる。`0` を指定すると保持せず、FETCH には常に不明として応答する |
+| `--cache-duration` | `5000` | 映像 / 音声の Object を保持して FETCH で配る時間の上限 (ms)。同じ値を `MAX_CACHE_DURATION` (draft-ietf-moq-transport-23 §10.3) として PUBLISH と SUBSCRIBE_OK で告知する。保持は Group 単位で、最初の Object を保持した時刻から窓を過ぎた Group を捨てる。後続の Object は自身の保持から窓を過ぎる前に捨てられることがある。`0` を指定すると保持せず、FETCH には常に不明として応答する |
 
 ## 注意事項
 
@@ -196,7 +196,7 @@ moq-pub はこの要求を次のように扱う。
 
 ## 購読者からの FETCH
 
-購読者は、購読より前に publish された Object を FETCH で取得できる。moq-pub は `--cache-duration` の時間窓だけ映像 / 音声の Object を Group 単位で保持し、FETCH に配る。
+購読者は、購読より前に publish された Object を FETCH で取得できる。moq-pub は `--cache-duration` の時間窓を上限として映像 / 音声の Object を Group 単位で保持し、FETCH に配る。窓は Group の最初の Object を保持した時刻から測るため、Group の後続の Object は自身の保持から窓を過ぎる前に捨てられることがある (§10.3 は配布できる上限だけを定める)。
 
 moq-pub は FETCH を次のように扱う。
 

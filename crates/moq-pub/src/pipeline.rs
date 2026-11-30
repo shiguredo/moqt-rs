@@ -7117,6 +7117,20 @@ fn fetch_request_range(
     (start, end)
 }
 
+/// FETCH 計画のログ用の種別名を返す
+///
+/// [`cache::FetchPlan::Serve`] は保持 Object の payload を `Debug` に含むため、
+/// ログには種別名だけを出す。
+fn fetch_plan_kind(plan: &cache::FetchPlan<'_>) -> &'static str {
+    match plan {
+        cache::FetchPlan::NoPublishedObjects => "no_published_objects",
+        cache::FetchPlan::UnsupportedGroupOrder => "unsupported_group_order",
+        cache::FetchPlan::EmptyRange => "empty_range",
+        cache::FetchPlan::AllUnknown { .. } => "all_unknown",
+        cache::FetchPlan::Serve { .. } => "serve",
+    }
+}
+
 /// メディア (映像 / 音声) の FETCH に応答する
 ///
 /// 配る Object と End of Unknown Range は [`cache::MediaCache::plan`] が決める。ここでは要求
@@ -7185,6 +7199,12 @@ async fn serve_media_fetch(
         start,
         end,
     );
+    tracing::debug!(
+        "Media FETCH plan selected: request_id={request_id}, track={}, start={start:?}, \
+         end={end:?}, plan={}",
+        String::from_utf8_lossy(track_name),
+        fetch_plan_kind(&plan),
+    );
     let entries = plan.entries();
     match &plan {
         cache::FetchPlan::NoPublishedObjects => {
@@ -7216,7 +7236,8 @@ async fn serve_media_fetch(
             let writer = client.open_fetch_response(request_id).await?;
             writer.finish().await?;
             tracing::info!(
-                "Served media FETCH with an empty range (request_id={request_id}, track={}, end={end:?})",
+                "Served media FETCH with an empty range (request_id={request_id}, track={}, \
+                 start={start:?}, end={end:?})",
                 String::from_utf8_lossy(track_name),
             );
         }
