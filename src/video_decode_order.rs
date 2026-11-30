@@ -29,9 +29,10 @@
 //! 1 Group の Object を 1 本の Subgroup で送る publisher では、Group 内の到着順は
 //! Subgroup 内の順序と一致する。1 Group を複数の Subgroup に分ける publisher (MSF の
 //! `streamMapping=object`) では Group 内の到着順が入れ替わりうるため、`object` モードの
-//! 受信側は [`crate::video_object_reorder::VideoObjectReorderBuffer`] で Object ID 順に
-//! 並べ替えてから本判定へ渡す。本判定の欠けの扱いは、並べ替えが間に合わなかった場合でも
-//! 順序の入れ替わりを欠落と誤認して以降の delta を捨て続けないようにするためのものである。
+//! 受信側は [`crate::video_object_reorder::VideoObjectReorderBuffer`] で短い期限の中で
+//! 順序を回復してから本判定へ渡す。本判定の欠けの扱いは、それ以外の経路 (FETCH 応答や、
+//! 複数の Subgroup に分ける Group モード) で順序の入れ替わりを欠落と誤認して以降の delta を
+//! 捨て続けないようにするためのものである。
 //!
 //! 判定に使うのは Object の位置と種別だけで、時刻も I/O も扱わない (sans I/O)。購読
 //! (decoder) ごとに [`VideoDecodeOrder`] を 1 つ持ち、decoder を作り直したら

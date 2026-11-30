@@ -53,9 +53,12 @@ use shiguredo_moqt::session::types::{
 use shiguredo_moqt::stream::datagram::ObjectDatagram;
 use shiguredo_moqt::stream::subgroup::SubgroupHeader;
 use shiguredo_moqt::video_decode_order::{
-    VideoDecodeOrder, VideoObjectAdmission, VideoObjectPosition, prior_object_id_gap_of,
+    VideoDecodeOrder, VideoObjectAdmission, VideoObjectPosition, VideoObjectSkipReason,
+    prior_object_id_gap_of,
 };
-use shiguredo_moqt::video_object_reorder::VideoObjectReorderBuffer;
+use shiguredo_moqt::video_object_reorder::{
+    VideoObjectReorderBuffer, VideoObjectReorderResult, VideoObjectToReorder,
+};
 use shiguredo_moqt::{
     message::ControlMessage, message::Publish, message::common::Location,
     message::common::TrackNamespace, message_parameter::MessageParameters,
@@ -10442,6 +10445,34 @@ async fn deliver_video_fetch_response(
         let _ = drain_registered_stream_to_end(stream, &ctx.data_plane, stream_id).await;
         return;
     };
+    let sink = FrameSink {
+        frame_tx: &ctx.frame_tx,
+        display_backlog: &ctx.display_backlog,
+    };
+    let delivery = VideoObjectDelivery {
+        video_decode_order: &ctx.video_decode_order,
+        video_delivery_order: &ctx.video_delivery_order,
+        sink: &sink,
+        recorder: ctx.recorder.as_ref(),
+        last_received_locations: &ctx.last_received_locations,
+        termination_tx: &ctx.termination_tx,
+    };
+    if ctx.object_mode_video.is_object_mode() {
+        // object モードでは、FETCH で取得した Group の続きがライブの Subgroup で届く。
+        // FETCH もライブと同じ復号器で復号し、ライブの delta が FETCH で復号した参照を
+        // 使えるようにする (ライブの object モードと同じく、表示待ちの超過でも復号を止めない)
+        read_video_fetch_stream(
+            stream,
+            &ctx.data_plane,
+            stream_id,
+            fetch_decoder,
+            ctx.stream_num,
+            VideoFetchDecoding::ObjectMode(&ctx.object_mode_video),
+            &delivery,
+        )
+        .await;
+        return;
+    }
     // 復号器は live の Subgroup stream と同じく stream ごとに作る。
     // 表示待ちが上限を超えているときは live と同じ規則でデコードだけを
     // スキップし、読み切って録画は続ける
@@ -10464,28 +10495,25 @@ async fn deliver_video_fetch_response(
             return;
         }
     };
-    let sink = FrameSink {
-        frame_tx: &ctx.frame_tx,
-        display_backlog: &ctx.display_backlog,
-    };
-    let delivery = VideoObjectDelivery {
-        video_decode_order: &ctx.video_decode_order,
-        video_delivery_order: &ctx.video_delivery_order,
-        sink: &sink,
-        recorder: ctx.recorder.as_ref(),
-        last_received_locations: &ctx.last_received_locations,
-        termination_tx: &ctx.termination_tx,
-    };
     read_video_fetch_stream(
         stream,
         &ctx.data_plane,
         stream_id,
         fetch_decoder,
         ctx.stream_num,
-        video_decoder.as_mut(),
+        VideoFetchDecoding::PerStream(video_decoder.as_mut()),
         &delivery,
     )
     .await;
+}
+
+/// 映像の FETCH 応答を復号する先
+enum VideoFetchDecoding<'a> {
+    /// FETCH 応答 stream ごとに作った復号器 (group モード)。再生しない場合と、表示待ちの
+    /// 超過で復号を省く場合は `None`
+    PerStream(Option<&'a mut decoder::VideoDecoder>),
+    /// ライブと共有する object モードの復号器と並べ替え
+    ObjectMode(&'a ObjectModeVideo),
 }
 
 /// catalog の fill fetch 応答をカタログの状態へ適用する
@@ -11469,6 +11497,36 @@ struct ObjectModeVideoObject {
     properties_bytes: Option<Vec<u8>>,
     /// Object の payload
     payload: Vec<u8>,
+    /// Object を受信した時刻 (受信側の壁時計、Unix epoch マイクロ秒)
+    ///
+    /// 欠けた Object を待つ期限は、並べ替えへ渡した時刻ではなくこの時刻から数える。
+    received_at_us: i64,
+}
+
+/// 並べ替えの判断に使う映像 Object の種別
+///
+/// キーフレームの判定は復号と録画と同じ規則 ([`is_video_keyframe`]) を使い、Prior Object ID
+/// Gap は Object Properties から読む (Property が無ければ 0)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VideoReorderMetadata {
+    /// キーフレームかどうか
+    is_key_frame: bool,
+    /// Prior Object ID Gap (draft-ietf-moq-transport-23 §10.9 (Prior Object ID Gap))
+    prior_object_id_gap: u64,
+}
+
+impl VideoReorderMetadata {
+    /// Object Properties から読む
+    ///
+    /// 書式違反は「キーフレームでない」「Gap 0」に潰さず、呼び出し側が
+    /// [`video_delivery_on_properties_error`] で扱う。
+    fn from_properties(properties_bytes: Option<&[u8]>) -> ExtractResult<Self> {
+        let video_config = extract_video_config(properties_bytes)?;
+        Ok(Self {
+            is_key_frame: is_video_keyframe(properties_bytes, video_config.as_deref())?,
+            prior_object_id_gap: prior_object_id_gap_of(properties_bytes)?,
+        })
+    }
 }
 
 /// 映像 Object の配送に使う購読の状態
@@ -11505,12 +11563,23 @@ struct VideoStreamContext<'a> {
 /// object モードの映像 Object の並べ替えと復号器の共有状態
 ///
 /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) の `object` モードでは、
-/// 1 Group が複数の Subgroup stream に分かれて届く。Group 内の Object を Object ID 順に
-/// 並べ替え (draft-ietf-moq-msf-02 §6.2 (Object Numbering))、購読で 1 つの復号器へ直列に
-/// 流す。Group モードでは使わない。
+/// 1 Group が複数の Subgroup stream に分かれて届く。Group 内の到着順の入れ替わりを
+/// [`VideoObjectReorderBuffer`] で短い期限の中で回復し、購読で 1 つの復号器へ直列に流す。
+/// キーフレームと、直前から連続する delta は待たずに渡し、欠けは最初に保留した Object の
+/// 受信から 20 ms (32 個 / 4 MiB) までだけ待つ。間に合わなかった delta は参照不明として
+/// 捨て、次のキーフレームから復号を再開する。Group モードでは使わない。
 ///
 /// 復号器を stream ごとに作ると、Group 内の複数 Subgroup の Object を同じ参照の連鎖で
-/// 復号できず、delta の参照フレームが失われる。そのため購読で 1 つだけ作る。
+/// 復号できず、delta の参照フレームが失われる。そのため購読で 1 つだけ作り、映像の FETCH
+/// 応答もこの復号器で復号する ([`ObjectModeVideo::deliver_fetched_object`])。
+///
+/// 保留の期限は次の受信 (ライブの Object と FETCH 応答の Object) の時点で確定する。期限を
+/// 過ぎた保留は復号へ渡さずに捨てるだけであり、確定がタイマーより遅れても、どの Object を
+/// 復号するかは変わらない (次の受信は最初に期限を確かめる)。保留はその間も件数と
+/// バイト数の上限の中に収まる。
+///
+/// 並べ替えで捨てた Object は録画しない。参照する Object が揃わない delta であり、録画に
+/// 残しても復号できない。
 struct ObjectModeVideo {
     /// カタログが通知した stream mapping
     mapping: StreamMapping,
@@ -11578,7 +11647,7 @@ impl ObjectModeVideo {
         self.state.lock().await.reorder.reset();
     }
 
-    /// Object を並べ替えバッファへ追加し、配送してよい Object を Object ID 順に流す
+    /// ライブの Object を並べ替えへ追加し、復号へ渡してよい Object を順に流す
     ///
     /// 戻り値は配送の結果である。`MalformedTrack` / `Terminated` は呼び出し側が読み取りを
     /// 打ち切る必要がある。
@@ -11587,21 +11656,124 @@ impl ObjectModeVideo {
         object: ObjectModeVideoObject,
         delivery: &VideoObjectDelivery<'_>,
     ) -> VideoDelivery {
+        // キーフレームと Gap を読めない Object は並べ替えへ入れない (書式違反は録画と復号の
+        // 経路と同じ扱いにする)
+        let metadata =
+            match VideoReorderMetadata::from_properties(object.properties_bytes.as_deref()) {
+                Ok(metadata) => metadata,
+                Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
+            };
         // 並べ替えと配送を同じロックで直列化する。配送中に別の stream task が Object を
-        // 追加しても、Object ID 順の配送が崩れない
+        // 追加しても、渡す順序が崩れない
         let mut state = self.state.lock().await;
-        let ready = state
-            .reorder
-            .insert(object.group_id, object.object_id, object);
-        let mut frames: u64 = 0;
-        for object in ready {
-            let location = Location {
+        let bytes = object
+            .payload
+            .len()
+            .saturating_add(object.properties_bytes.as_ref().map_or(0, Vec::len));
+        let result = state.reorder.push(
+            VideoObjectToReorder {
                 group_id: object.group_id,
                 object_id: object.object_id,
-            };
+                is_key_frame: metadata.is_key_frame,
+                prior_object_id_gap: metadata.prior_object_id_gap,
+                bytes,
+                received_at_us: object.received_at_us,
+                value: object,
+            },
+            crate::wall_clock_us(),
+        );
+        Self::release(&mut state, result, delivery, 0).await
+    }
+
+    /// 映像の FETCH 応答の Object を、ライブと同じ復号器で復号する
+    ///
+    /// FETCH 応答は Object ID 順に届く (draft-ietf-moq-transport-23 §2.3 / §11.4)。FETCH で
+    /// 渡した位置をライブの起点として記録し
+    /// ([`VideoObjectReorderBuffer::observe_fill`])、ライブの delta が FETCH の続きから
+    /// 復号できるようにする。FETCH より先に届いたライブの delta は、FETCH で参照が揃った
+    /// 時点で FETCH の Object の後に渡す。復号してよいかの最終判定は、ライブと同じく
+    /// 復号順の判定 ([`VideoDecodeOrder`]) が行う。
+    async fn deliver_fetched_object(
+        &self,
+        group_id: u64,
+        object_id: u64,
+        properties_bytes: Option<&[u8]>,
+        payload: &[u8],
+        delivery: &VideoObjectDelivery<'_>,
+    ) -> VideoDelivery {
+        let metadata = match VideoReorderMetadata::from_properties(properties_bytes) {
+            Ok(metadata) => metadata,
+            Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
+        };
+        let mut state = self.state.lock().await;
+        let result = state.reorder.observe_fill(
+            group_id,
+            object_id,
+            metadata.is_key_frame,
+            metadata.prior_object_id_gap,
+            crate::wall_clock_us(),
+        );
+        let frames = match deliver_video_object(
+            group_id,
+            object_id,
+            properties_bytes,
+            payload,
+            state.decoder.as_mut(),
+            delivery,
+        )
+        .await
+        {
+            VideoDelivery::Delivered(frames) => frames,
+            other => return other,
+        };
+        Self::release(&mut state, result, delivery, frames).await
+    }
+
+    /// 並べ替えの結果を配送する
+    ///
+    /// 渡してよい Object は順に復号する。捨てた Object は復号も録画もしない。どちらも
+    /// 移行後の再購読に使う位置は進める (捨てた Object を移行先から取り直しても、同じ理由で
+    /// 捨てることになるため)。`frames` はそれまでに復号したフレーム数である。
+    async fn release(
+        state: &mut ObjectModeVideoState,
+        result: VideoObjectReorderResult<ObjectModeVideoObject>,
+        delivery: &VideoObjectDelivery<'_>,
+        mut frames: u64,
+    ) -> VideoDelivery {
+        for object in &result.dropped {
+            record_last_location(
+                delivery.last_received_locations,
+                TrackKind::Video,
+                Location {
+                    group_id: object.group_id,
+                    object_id: object.object_id,
+                },
+            );
+            // 到着順の入れ替わりや欠落では毎 Object で起きうるため debug に留める
+            match object.reason {
+                VideoObjectSkipReason::Stale => tracing::debug!(
+                    "Dropping a stale or duplicated object mode video object (group={}, object={})",
+                    object.group_id,
+                    object.object_id,
+                ),
+                VideoObjectSkipReason::MissingReference => tracing::debug!(
+                    "Dropping an object mode video object whose reference did not arrive in time (group={}, object={})",
+                    object.group_id,
+                    object.object_id,
+                ),
+            }
+        }
+        for object in result.ready {
             // 移行後の再購読に使う位置は、復号順の判定より前に記録する (購読の境界以下でも
             // 受信済みとして再開位置を進める。既存の group モードと同じ規則)
-            record_last_location(delivery.last_received_locations, TrackKind::Video, location);
+            record_last_location(
+                delivery.last_received_locations,
+                TrackKind::Video,
+                Location {
+                    group_id: object.group_id,
+                    object_id: object.object_id,
+                },
+            );
             let result = deliver_video_object(
                 object.group_id,
                 object.object_id,
@@ -11689,6 +11861,7 @@ async fn decode_object_mode_video_stream(
                     object_id: object.object_id,
                     properties_bytes: object.properties_bytes.clone(),
                     payload,
+                    received_at_us: crate::wall_clock_us(),
                 },
                 delivery,
             )
@@ -12629,8 +12802,10 @@ fn log_fetch_boundary(stream_num: u64, entry: &DecodedFetchEntry) {
 
 /// メディア FETCH 応答 stream から映像 Object を読み、live と同じ配送経路へ流す
 ///
-/// `video_decoder` は stream ごとに作る復号器であり、キーフレームから復号を始める判定は
-/// live と共有する [`VideoDecodeOrder`] が持つ。FETCH で取得した Group が live で復号中の
+/// `decoding` は復号する先である。group モードでは stream ごとに作る復号器であり、
+/// キーフレームから復号を始める判定は live と共有する [`VideoDecodeOrder`] が持つ。object
+/// モードでは live と共有する復号器であり、FETCH で渡した位置を live の並べ替えの起点にする
+/// ([`ObjectModeVideo::deliver_fetched_object`])。FETCH で取得した Group が live で復号中の
 /// Group より古い場合、その Object は `Stale` として復号されない (録画は live の録画が
 /// 始まる前に届いた分だけが残る)。購読の境界の判定も live と共有する
 /// ([`VideoDeliveryOrder`])。
@@ -12640,7 +12815,7 @@ async fn read_video_fetch_stream(
     stream_id: DataStreamId,
     decoder: &mut FetchStreamDecoder,
     stream_num: u64,
-    mut video_decoder: Option<&mut decoder::VideoDecoder>,
+    mut decoding: VideoFetchDecoding<'_>,
     delivery: &VideoObjectDelivery<'_>,
 ) {
     loop {
@@ -12681,15 +12856,30 @@ async fn read_video_fetch_stream(
                 object_id: obj.object_id,
             },
         );
-        let outcome = deliver_video_object(
-            obj.group_id,
-            obj.object_id,
-            obj.properties_bytes.as_deref(),
-            &payload,
-            video_decoder.as_deref_mut(),
-            delivery,
-        )
-        .await;
+        let outcome = match &mut decoding {
+            VideoFetchDecoding::PerStream(video_decoder) => {
+                deliver_video_object(
+                    obj.group_id,
+                    obj.object_id,
+                    obj.properties_bytes.as_deref(),
+                    &payload,
+                    video_decoder.as_deref_mut(),
+                    delivery,
+                )
+                .await
+            }
+            VideoFetchDecoding::ObjectMode(object_mode_video) => {
+                object_mode_video
+                    .deliver_fetched_object(
+                        obj.group_id,
+                        obj.object_id,
+                        obj.properties_bytes.as_deref(),
+                        &payload,
+                        delivery,
+                    )
+                    .await
+            }
+        };
         if video_fetch_stream_needs_cleanup(outcome) {
             // malformed Track はセッション終了ではなく購読 / fetch の cancel で済ませるが
             // (draft-ietf-moq-transport-23 §12.1 (Malformed Tracks))、FETCH 応答 stream を
@@ -17400,7 +17590,8 @@ mod tests {
             };
             let group_id = 7;
 
-            // 後ろの Object (delta) を先に届ける。先頭 (キーフレーム) が届くまで保留する
+            // 後ろの Object (delta) を先に届ける。キーフレームが届くまで保留する。保留の期限
+            // (受信から 20 ms) がテストの実行時間で切れないよう、受信時刻を 10 秒先にする
             let inter_properties = video_loc_properties(1_000, 1_000, None, false)
                 .encode()
                 .expect("LOC プロパティを encode できること");
@@ -17411,6 +17602,7 @@ mod tests {
                         object_id: 1,
                         properties_bytes: Some(inter_properties),
                         payload: inter,
+                        received_at_us: crate::wall_clock_us() + 10_000_000,
                     },
                     &delivery,
                 )
@@ -17418,14 +17610,14 @@ mod tests {
             assert_eq!(
                 result,
                 VideoDelivery::Delivered(0),
-                "先頭が届くまでは復号せず保留すること"
+                "キーフレームが届くまでは復号せず保留すること"
             );
             assert!(
                 frame_rx.try_recv().is_err(),
                 "保留中の Object を先に復号しないこと"
             );
 
-            // 先頭 (キーフレーム) が届くと、同じ復号器で Object 0 → 1 の順に復号する
+            // キーフレームが届くと、同じ復号器で Object 0 → 1 の順に復号する
             let keyframe_properties = video_loc_properties(0, 1_000, None, true)
                 .encode()
                 .expect("LOC プロパティを encode できること");
@@ -17436,6 +17628,7 @@ mod tests {
                         object_id: 0,
                         properties_bytes: Some(keyframe_properties),
                         payload: keyframe,
+                        received_at_us: crate::wall_clock_us(),
                     },
                     &delivery,
                 )
@@ -17443,7 +17636,7 @@ mod tests {
             assert_eq!(
                 result,
                 VideoDelivery::Delivered(2),
-                "先頭が揃ったら Object ID 順に 2 フレームを復号すること"
+                "キーフレームが揃ったら Object ID 順に 2 フレームを復号すること"
             );
             let frames: Vec<DecodedVideoFrame> = frame_rx.try_iter().collect();
             assert_eq!(
@@ -17471,6 +17664,102 @@ mod tests {
                     object_id: 1,
                 }),
                 "配送した最後の Object の位置を記録すること"
+            );
+            assert!(
+                termination_rx.try_recv().is_err(),
+                "書式違反としてセッション終了を依頼しないこと"
+            );
+        }
+
+        /// object モードの FETCH 応答とライブを同じ復号器で続けて復号すること
+        ///
+        /// FETCH で Group の先頭 (キーフレーム) を取得し、その続きの delta がライブの Subgroup で
+        /// 届く場合を確かめる。ライブの delta が FETCH より先に届いても、FETCH で参照が揃った
+        /// 時点で FETCH の Object の後に復号する。FETCH を別の復号器で復号すると、ライブの
+        /// delta は参照フレームを持たない。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn object_mode_continues_live_objects_after_the_fetched_prefix() {
+            let (keyframe, inter) = encode_vp8_frames();
+            let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+            let display_backlog = std::sync::atomic::AtomicI64::new(0);
+            let sink = FrameSink {
+                frame_tx: &frame_tx,
+                display_backlog: &display_backlog,
+            };
+            let video_decode_order =
+                std::sync::Arc::new(tokio::sync::Mutex::new(VideoDecodeOrder::new()));
+            let video_delivery_order = delivery_order_with_boundary(None);
+            let last_received_locations =
+                std::sync::Arc::new(std::sync::Mutex::new(LastReceivedLocations {
+                    catalog: None,
+                    video: None,
+                    audio: None,
+                }));
+            let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
+            let object_mode_video = ObjectModeVideo::new(StreamMapping::Object, true, Some("vp8"));
+            let delivery = VideoObjectDelivery {
+                video_decode_order: &video_decode_order,
+                video_delivery_order: &video_delivery_order,
+                sink: &sink,
+                recorder: None,
+                last_received_locations: &last_received_locations,
+                termination_tx: &termination_tx,
+            };
+            let group_id = 9;
+
+            // ライブの delta が FETCH より先に届く。参照 (Object 0) が揃うまで保留する。保留の
+            // 期限 (受信から 20 ms) がテストの実行時間で切れないよう、受信時刻を 10 秒先にする
+            let inter_properties = video_loc_properties(1_000, 1_000, None, false)
+                .encode()
+                .expect("LOC プロパティを encode できること");
+            let result = object_mode_video
+                .deliver_object(
+                    ObjectModeVideoObject {
+                        group_id,
+                        object_id: 1,
+                        properties_bytes: Some(inter_properties),
+                        payload: inter,
+                        received_at_us: crate::wall_clock_us() + 10_000_000,
+                    },
+                    &delivery,
+                )
+                .await;
+            assert_eq!(
+                result,
+                VideoDelivery::Delivered(0),
+                "参照が揃うまではライブの delta を復号しないこと"
+            );
+
+            // FETCH 応答でキーフレームが届くと、同じ復号器でキーフレーム → ライブの delta の
+            // 順に復号する
+            let keyframe_properties = video_loc_properties(0, 1_000, None, true)
+                .encode()
+                .expect("LOC プロパティを encode できること");
+            let result = object_mode_video
+                .deliver_fetched_object(
+                    group_id,
+                    0,
+                    Some(&keyframe_properties),
+                    &keyframe,
+                    &delivery,
+                )
+                .await;
+            assert_eq!(
+                result,
+                VideoDelivery::Delivered(2),
+                "FETCH のキーフレームと、その続きのライブの delta を復号すること"
+            );
+            let frames: Vec<DecodedVideoFrame> = frame_rx.try_iter().collect();
+            assert_eq!(frames.len(), 2, "2 フレームが送出されること");
+            assert_eq!(
+                frames[0].timestamp_us,
+                Some(0),
+                "FETCH のキーフレームが先に送出されること"
+            );
+            assert_eq!(
+                frames[1].timestamp_us,
+                Some(1_000_000),
+                "ライブの delta が後に送出されること"
             );
             assert!(
                 termination_rx.try_recv().is_err(),

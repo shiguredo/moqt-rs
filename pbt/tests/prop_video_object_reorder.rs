@@ -1,237 +1,297 @@
-//! `VideoObjectReorderBuffer` の並べ替えの PBT
+//! `VideoObjectReorderBuffer` の順序回復の PBT
 //!
 //! object モード (draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping)) では、
 //! 1 Group の Object が Object ごとに別の Subgroup で届く。draft-ietf-moq-transport-23
 //! §2.2 (Subgroups) は順序を stream 内だけに保証するため、受信側には到着順の入れ替わりが
-//! 起きる。Group 内の最初の Object ID を 0 として 1 ずつ増やす規則
-//! (draft-ietf-moq-msf-02 §6.2 (Object Numbering)) を使い、Object ID の連続した範囲だけを
-//! 配送する。
+//! 起きる。並べ替えはキーフレームと、Prior Object ID Gap (§10.9) で非存在が示された欠けを
+//! 待たずに通し、それ以外の欠けは短い期限と容量の範囲でだけ待つ。
 //!
-//! 検証する性質は次の 2 つである。
+//! 検証する性質は次の 2 つである (moqt-js の `groupObjectOrderer.prop.ts` に対応する)。
 //!
-//! - 取り出した Object の Location は (Group ID, Object ID) の辞書順で厳密に増える
-//!   (重複を配送せず、遅着した古い Object も配送しない)
-//! - Group をまたいで昇順に届き、各 Group の Object がすべて揃っていれば、すべての Object を
-//!   Object ID 順に取り出す
-//!
-//! あわせて、到着順の入れ替わり・古い Group の保留分の取り出し・重複の廃棄の分岐に
-//! 到達したことを確かめる。
+//! - 期限と容量の範囲内で届いた完全な Group は、到着順によらず Object ID 順にすべて渡す
+//!   (非存在が明示された欠けは待たない)
+//! - 任意の受信と期限の確定の列で、渡した Object の位置は厳密に増え、すべて実際の復号順の
+//!   判定 (`VideoDecodeOrder`) を通る。受信した Object は渡すか捨てるか保留のどれかに
+//!   ちょうど 1 回だけ入り、保留は容量を超えず、期限は保留があるときだけ未来にある。
+//!   最後の受信の後に入力が無くても、期限で保留をすべて確定できる
 
 use std::cell::Cell;
 
 use pbt::common::test_runner;
-use shiguredo_moqt::video_object_reorder::VideoObjectReorderBuffer;
+use shiguredo_moqt::video_decode_order::{
+    VideoDecodeOrder, VideoObjectAdmission, VideoObjectPosition,
+};
+use shiguredo_moqt::video_object_reorder::{
+    VideoObjectReorderBuffer, VideoObjectReorderConfig, VideoObjectReorderResult,
+    VideoObjectToReorder,
+};
 
-/// Group 数の境界 (空にはしない)
-const GROUP_COUNT_BOUNDARIES: [usize; 3] = [1, 2, 4];
-
-/// Group 内の Object 数の境界
-const OBJECT_COUNT_BOUNDARIES: [usize; 3] = [1, 3, 8];
-
-/// 1 ケースの受信列の長さの境界
-const STEP_BOUNDARIES: [usize; 3] = [1, 8, 24];
-
-/// 到着順の入れ替えの分岐に到達した回数
-fn count_reordered(received: &[(u64, u64)], released: &[(u64, u64)], counter: &Cell<usize>) {
-    // 受信順と配送順が異なる Object があれば、入れ替えを吸収したことになる
-    for (index, location) in released.iter().enumerate() {
-        if received.get(index) != Some(location) {
-            counter.set(counter.get() + 1);
-            break;
-        }
-    }
+/// 並べ替えへ渡す値。キーフレームかどうかを渡された側で確かめるために持つ
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sample {
+    /// キーフレームかどうか
+    is_key_frame: bool,
 }
 
-/// 到着順を任意に入れ替えてよい受信列を生成する
+/// 完全な Group を表す Object の列 (Object ID 順) を作る
 ///
-/// 各要素は `(group_id, object_id)` である。Group は昇順に現れるが、Group 内の Object は
-/// 任意の順で届き、同じ Object が再度届くことがある。
-fn sample_received(ctx: &mut noprop::TestCaseContext) -> Vec<(u64, u64)> {
-    let group_count = noprop::sample_with_boundaries(
-        ctx,
-        &GROUP_COUNT_BOUNDARIES,
-        noprop::Ratio::one_nth(4),
-        |ctx| noprop::sample_usize_in(ctx, 1..=GROUP_COUNT_BOUNDARIES[2]),
-    );
-    let mut received = Vec::new();
-    for group_index in 0..group_count {
-        let group_id = 100 + group_index as u64;
-        let object_count = noprop::sample_with_boundaries(
-            ctx,
-            &OBJECT_COUNT_BOUNDARIES,
-            noprop::Ratio::one_nth(4),
-            |ctx| noprop::sample_usize_in(ctx, 1..=OBJECT_COUNT_BOUNDARIES[2]),
-        );
-        let mut objects: Vec<u64> = (0..object_count as u64).collect();
-        // Fisher-Yates で Group 内の到着順を入れ替える
-        for i in (1..objects.len()).rev() {
-            let j = noprop::sample_usize_in(ctx, 0..=i);
-            objects.swap(i, j);
-        }
-        // 同じ Object の再送を足す
-        if noprop::sample_ratio(ctx, noprop::Ratio::one_nth(4)) {
-            let index = noprop::sample_usize_in(ctx, 0..objects.len());
-            let at = noprop::sample_usize_in(ctx, 0..=objects.len());
-            let duplicate = objects[index];
-            objects.insert(at, duplicate);
-        }
-        received.extend(objects.into_iter().map(|object_id| (group_id, object_id)));
+/// 先頭はキーフレームで、後続の delta は直前の Object との間に 0〜3 個の非存在の Object を
+/// 置き、その数を Prior Object ID Gap として持つ。要素は (Object ID, Prior Object ID Gap,
+/// キーフレームか) である。
+fn sample_complete_group(ctx: &mut noprop::TestCaseContext) -> Vec<(u64, u64, bool)> {
+    let delta_count = noprop::sample_usize_in(ctx, 0..=20);
+    let mut object_id = 0u64;
+    let mut items = vec![(object_id, 0, true)];
+    for _ in 0..delta_count {
+        let gap = noprop::sample_u64_in(ctx, 0..=3);
+        object_id += gap + 1;
+        items.push((object_id, gap, false));
     }
-    received
+    items
 }
 
-/// 取り出した Object の Location が (Group ID, Object ID) の辞書順で厳密に増えること
+/// 期限と容量の範囲内の任意の到着順から、非存在が明示された完全な Group をすべて渡すこと
 #[test]
-fn released_locations_increase_strictly() -> noprop::TestResult {
-    // ゲート: 到着順の入れ替えを吸収したケースと、複数の Group を配送したケースの両方が
-    // 観測されること
+fn a_complete_group_is_released_in_order_from_any_arrival_order() -> noprop::TestResult {
+    // ゲート: 到着順が入れ替わったケースと、非存在が明示された欠けを含むケースを観測すること
     let reordered = Cell::new(0usize);
-    let multi_group = Cell::new(0usize);
+    let explicit_gap = Cell::new(0usize);
     let mut runner = test_runner()?;
     runner.run(256, |ctx| {
-        let received = sample_received(ctx);
-        let mut buffer = VideoObjectReorderBuffer::new();
-        let mut released = Vec::new();
-        for (group_id, object_id) in &received {
-            released.extend(buffer.insert(*group_id, *object_id, ()));
+        let items = sample_complete_group(ctx);
+        let mut arrival = items.clone();
+        // Fisher-Yates で到着順を入れ替える
+        for i in (1..arrival.len()).rev() {
+            let j = noprop::sample_usize_in(ctx, 0..=i);
+            arrival.swap(i, j);
         }
-        let locations: Vec<(u64, u64)> = released
-            .iter()
-            .map(|object| (object.group_id, object.object_id))
-            .collect();
-        for pair in locations.windows(2) {
+        // すべての Object が期限内に届き、保留の容量も足りる
+        let mut buffer = VideoObjectReorderBuffer::with_config(VideoObjectReorderConfig {
+            max_wait_us: 32_000,
+            ..VideoObjectReorderConfig::default()
+        });
+        let mut released = Vec::new();
+        for (clock, (object_id, gap, is_key_frame)) in arrival.iter().enumerate() {
+            let now_us = clock as i64 * 1_000;
+            let result = buffer.push(
+                VideoObjectToReorder {
+                    group_id: 12,
+                    object_id: *object_id,
+                    is_key_frame: *is_key_frame,
+                    prior_object_id_gap: *gap,
+                    bytes: 1,
+                    received_at_us: now_us,
+                    value: (),
+                },
+                now_us,
+            );
             assert!(
-                pair[0] < pair[1],
-                "取り出した Location は厳密に増えること: previous={:?} next={:?} received={received:?}",
-                pair[0],
-                pair[1],
+                result.dropped.is_empty(),
+                "期限内の Object を捨てないこと: arrival={arrival:?}"
+            );
+            released.extend(result.ready.iter().map(|object| object.object_id));
+        }
+        let expected: Vec<u64> = items.iter().map(|(object_id, _, _)| *object_id).collect();
+        assert_eq!(
+            released, expected,
+            "すべての Object を Object ID 順に渡すこと: arrival={arrival:?}"
+        );
+        assert_eq!(buffer.hold_deadline_us(), None, "保留を残さないこと");
+        assert_eq!(buffer.pending_len(), 0, "保留を残さないこと");
+        if arrival != items {
+            reordered.set(reordered.get() + 1);
+        }
+        if items.iter().any(|(_, gap, _)| *gap > 0) {
+            explicit_gap.set(explicit_gap.get() + 1);
+        }
+        Ok(())
+    })?;
+    assert!(
+        reordered.get() > 0,
+        "到着順の入れ替わりが観測されなかった\n{runner}"
+    );
+    assert!(
+        explicit_gap.get() > 0,
+        "非存在が明示された欠けが観測されなかった\n{runner}"
+    );
+    Ok(())
+}
+
+/// 1 回の操作の結果を確かめる検査器
+struct Verifier {
+    /// 実際の復号順の判定
+    decode_order: VideoDecodeOrder,
+    /// 最後に渡した位置
+    last_ready: Option<(u64, u64)>,
+    /// 受信した Object 数
+    received: usize,
+    /// 渡したか捨てた Object 数
+    resolved: usize,
+}
+
+impl Verifier {
+    /// 渡した位置の順序、復号順の判定、Object 数の保存、保留の上限と期限を確かめる
+    fn verify(
+        &mut self,
+        result: &VideoObjectReorderResult<Sample>,
+        buffer: &VideoObjectReorderBuffer<Sample>,
+        now_us: i64,
+        config: VideoObjectReorderConfig,
+    ) {
+        for object in &result.ready {
+            let location = (object.group_id, object.object_id);
+            if let Some(last_ready) = self.last_ready {
+                assert!(
+                    last_ready < location,
+                    "古い位置や同じ位置を再度渡さないこと: last={last_ready:?} next={location:?}"
+                );
+            }
+            self.last_ready = Some(location);
+            assert_eq!(
+                self.decode_order.admit(&VideoObjectPosition {
+                    group_id: object.group_id,
+                    object_id: object.object_id,
+                    is_key_frame: object.value.is_key_frame,
+                    prior_object_id_gap: 0,
+                }),
+                VideoObjectAdmission::Decode,
+                "実際の復号順の判定を通らない delta を渡さないこと: location={location:?}"
             );
         }
-        count_reordered(&received, &locations, &reordered);
-        if locations
-            .windows(2)
-            .any(|pair| pair[0].0 != pair[1].0)
-        {
-            multi_group.set(multi_group.get() + 1);
-        }
-        Ok(())
-    })?;
-    assert!(
-        reordered.get() > 0,
-        "到着順の入れ替えを吸収したケースが観測されなかった\n{runner}"
-    );
-    assert!(
-        multi_group.get() > 0,
-        "複数の Group を配送したケースが観測されなかった\n{runner}"
-    );
-    Ok(())
-}
-
-/// 各 Group の Object がすべて揃っていれば、すべて Object ID 順に取り出されること
-#[test]
-fn complete_groups_are_released_in_object_id_order() -> noprop::TestResult {
-    // ゲート: 到着順の入れ替えが起きたケースと、複数 Object を持つ Group が観測されること
-    let reordered = Cell::new(0usize);
-    let multi_object = Cell::new(0usize);
-    let mut runner = test_runner()?;
-    runner.run(256, |ctx| {
-        let received = sample_received(ctx);
-        let mut buffer = VideoObjectReorderBuffer::new();
-        let mut released = Vec::new();
-        for (group_id, object_id) in &received {
-            released.extend(buffer.insert(*group_id, *object_id, ()));
-        }
-        let locations: Vec<(u64, u64)> = released
-            .iter()
-            .map(|object| (object.group_id, object.object_id))
-            .collect();
-        // 受信列が持つ (Group ID, Object ID) の集合と、配送した集合が一致すること
-        let mut expected: Vec<(u64, u64)> = received.clone();
-        expected.sort_unstable();
-        expected.dedup();
+        self.resolved += result.ready.len() + result.dropped.len();
         assert_eq!(
-            locations, expected,
-            "すべての Object を Object ID 順に取り出すこと: received={received:?}"
+            self.resolved + buffer.pending_len(),
+            self.received,
+            "Object を失ったり二重に扱ったりしないこと"
         );
-        count_reordered(&received, &locations, &reordered);
-        if received.iter().filter(|(group, _)| *group == 100).count() > 1 {
-            multi_object.set(multi_object.get() + 1);
-        }
-        Ok(())
-    })?;
-    assert!(
-        reordered.get() > 0,
-        "到着順の入れ替えを吸収したケースが観測されなかった\n{runner}"
-    );
-    assert!(
-        multi_object.get() > 0,
-        "複数 Object を持つ Group が観測されなかった\n{runner}"
-    );
-    Ok(())
-}
-
-/// 古い Group の保留分が、新しい Group の到着で Object ID 順に取り出されること
-#[test]
-fn a_newer_group_flushes_the_pending_objects_of_the_older_group() -> noprop::TestResult {
-    // ゲート: 先頭 (Object ID 0) が欠けたまま次の Group が届くケースを観測すること
-    let flushed = Cell::new(0usize);
-    let mut runner = test_runner()?;
-    runner.run(256, |ctx| {
-        let object_id = noprop::sample_u64_in(ctx, 1..=8);
-        let mut buffer = VideoObjectReorderBuffer::new();
         assert!(
-            buffer.insert(10, object_id, ()).is_empty(),
-            "Group の先頭が届くまでは保留すること: object_id={object_id}"
+            buffer.pending_len() <= config.max_objects,
+            "保留の件数が上限を超えないこと"
         );
-        let released = buffer.insert(11, 0, ());
-        let locations: Vec<(u64, u64)> = released
-            .iter()
-            .map(|object| (object.group_id, object.object_id))
-            .collect();
-        assert_eq!(
-            locations,
-            vec![(10, object_id), (11, 0)],
-            "古い Group の保留分を先に、Object ID 順に取り出すこと"
+        assert!(
+            buffer.pending_bytes() <= config.max_bytes,
+            "保留のバイト数が上限を超えないこと"
         );
-        flushed.set(flushed.get() + 1);
-        Ok(())
-    })?;
-    assert!(
-        flushed.get() > 0,
-        "Group の保留分の取り出しが観測されなかった\n{runner}"
-    );
-    Ok(())
+        match buffer.hold_deadline_us() {
+            None => {
+                assert_eq!(buffer.pending_len(), 0, "期限が無いときは保留も無いこと");
+                assert_eq!(buffer.pending_bytes(), 0, "期限が無いときは保留も無いこと");
+            }
+            Some(deadline_us) => {
+                assert!(buffer.pending_len() > 0, "期限があるときは保留があること");
+                assert!(
+                    deadline_us > now_us,
+                    "期限を過ぎた保留を残さないこと: deadline={deadline_us} now={now_us}"
+                );
+            }
+        }
+    }
 }
 
-/// 受信列の長さの境界を使い、長い列でも Object を取りこぼさないこと
+/// 任意の受信と期限の確定で、参照を飛ばさず、資源の上限と Object の数を守ること
 #[test]
-fn long_received_sequences_use_every_object() -> noprop::TestResult {
+fn any_events_keep_references_limits_and_object_counts() -> noprop::TestResult {
+    // ゲート: 期限切れ、容量超過、参照が揃って渡したケースのそれぞれを観測すること
+    let expired = Cell::new(0usize);
+    let overflowed = Cell::new(0usize);
+    let resumed = Cell::new(0usize);
     let mut runner = test_runner()?;
-    runner.run(64, |ctx| {
-        let step_count = noprop::sample_with_boundaries(
-            ctx,
-            &STEP_BOUNDARIES,
-            noprop::Ratio::one_nth(4),
-            |ctx| noprop::sample_usize_in(ctx, 1..=STEP_BOUNDARIES[2]),
-        );
-        // 1 Group の Object を Object ID の昇順とは限らない順で step_count 個受信する。
-        // 各 Object ID は一意であり、配送した数が受信した数と一致することを確かめる
-        let mut object_ids: Vec<u64> = (0..step_count as u64).collect();
-        for i in (1..object_ids.len()).rev() {
-            let j = noprop::sample_usize_in(ctx, 0..=i);
-            object_ids.swap(i, j);
+    runner.run(256, |ctx| {
+        let config = VideoObjectReorderConfig {
+            max_wait_us: 10_000,
+            max_objects: 3,
+            max_bytes: 12,
+        };
+        let mut buffer = VideoObjectReorderBuffer::with_config(config);
+        let mut verifier = Verifier {
+            decode_order: VideoDecodeOrder::new(),
+            last_ready: None,
+            received: 0,
+            resolved: 0,
+        };
+        let mut now_us = 0i64;
+        let mut group_id = 0u64;
+        // 同じ Group で次に届く見込みの Object ID。ここから 1 つ先を先に送り、飛ばした
+        // Object ID を後から送ると、欠けを保留してから揃う到着順になる
+        let mut cursor = 0u64;
+        let mut skipped: Vec<u64> = Vec::new();
+        for _ in 0..noprop::sample_usize_in(ctx, 0..=100) {
+            // 期限 (10 ms) の手前、ちょうど、後の進みを混ぜる。同じ時刻のまま届く場合も含める
+            let advance_ms = noprop::sample_with_boundaries(
+                ctx,
+                &[0, 1, 9, 10, 11],
+                noprop::Ratio::new(1, 2),
+                |ctx| noprop::sample_u64_in(ctx, 0..=25),
+            );
+            now_us += advance_ms as i64 * 1_000;
+            if noprop::sample_ratio(ctx, noprop::Ratio::one_nth(4)) {
+                let before = buffer.pending_len();
+                let result = buffer.expire(now_us);
+                if before > 0 && !result.dropped.is_empty() {
+                    expired.set(expired.get() + 1);
+                }
+                verifier.verify(&result, &buffer, now_us, config);
+                continue;
+            }
+            // 多くは同じ Group の続きを受信し、ときどき前後の Group へ移る
+            if noprop::sample_ratio(ctx, noprop::Ratio::new(1, 6)) {
+                group_id = noprop::sample_u64_in(ctx, 0..=4);
+                cursor = 0;
+                skipped.clear();
+            }
+            let object_id = if !skipped.is_empty() && noprop::sample_bool(ctx) {
+                skipped.pop().expect("空でないことを確かめた")
+            } else {
+                let object_id = noprop::sample_with_boundaries(
+                    ctx,
+                    &[cursor, cursor + 1],
+                    noprop::Ratio::new(3, 4),
+                    |ctx| noprop::sample_u64_in(ctx, 0..=14),
+                );
+                if object_id == cursor + 1 {
+                    skipped.push(cursor);
+                }
+                object_id
+            };
+            cursor = cursor.max(object_id + 1);
+            let is_key_frame = noprop::sample_ratio(ctx, noprop::Ratio::new(1, 4));
+            let bytes = noprop::sample_usize_in(ctx, 1..=16);
+            let pending_before = buffer.pending_len();
+            verifier.received += 1;
+            let result = buffer.push(
+                VideoObjectToReorder {
+                    group_id,
+                    object_id,
+                    is_key_frame,
+                    prior_object_id_gap: 0,
+                    bytes,
+                    received_at_us: now_us,
+                    value: Sample { is_key_frame },
+                },
+                now_us,
+            );
+            if pending_before + 1 > config.max_objects || bytes > config.max_bytes {
+                overflowed.set(overflowed.get() + 1);
+            }
+            if pending_before > 0 && result.ready.len() > 1 {
+                resumed.set(resumed.get() + 1);
+            }
+            verifier.verify(&result, &buffer, now_us, config);
         }
-        let mut buffer = VideoObjectReorderBuffer::new();
-        let mut released = Vec::new();
-        for object_id in &object_ids {
-            released.extend(buffer.insert(0, *object_id, ()));
+        // 最後の受信の後に入力が無くても、期限で保留をすべて確定できる
+        if let Some(deadline_us) = buffer.hold_deadline_us() {
+            now_us = deadline_us;
+            let result = buffer.expire(now_us);
+            verifier.verify(&result, &buffer, now_us, config);
+            assert_eq!(buffer.hold_deadline_us(), None, "期限で保留を確定すること");
         }
-        assert_eq!(
-            released.len(),
-            step_count,
-            "受信した Object をすべて取り出すこと: object_ids={object_ids:?}"
-        );
         Ok(())
     })?;
+    assert!(expired.get() > 0, "期限切れが観測されなかった\n{runner}");
+    assert!(overflowed.get() > 0, "容量超過が観測されなかった\n{runner}");
+    assert!(
+        resumed.get() > 0,
+        "参照が揃って保留を渡したケースが観測されなかった\n{runner}"
+    );
     Ok(())
 }

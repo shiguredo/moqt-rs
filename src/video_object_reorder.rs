@@ -1,38 +1,114 @@
-//! object モードで受信した映像 Object を Group ごと / Object ID 順に並べ替えるバッファ
+//! object モードで受信した映像 Object の順序を、短い期限の中で回復する
 //!
 //! draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) の `object` モードでは、
 //! publisher は 1 Object を 1 Subgroup に載せ、Object ごとに別の data stream で送る。
 //! draft-ietf-moq-transport-23 §2.2 (Subgroups) が順序を保証するのは stream 内だけである
-//! ため、受信側には複数の Subgroup が到着順に入れ替わって届く。
+//! ため、同じ Group でも後続の Object が先に届き得る。
 //!
-//! §6.2 (Object Numbering) は Group 内の最初の Object ID を 0 とし、以降 1 ずつ増やすことを
-//! MUST とする。本バッファはこの規則を使い、Group ごとに Object ID の連続した範囲だけを
-//! 取り出す。届いていない Object ID がある間は後続を保留し、到着順の入れ替わりを吸収する。
+//! 本バッファは、復号へ渡してよい Object を次の規則で選ぶ。
 //!
-//! - 新しい Group を受信したら、それより古い Group の保留分は Object ID 順に取り出す。
-//!   Group の先頭 (Object ID 0) を受信しないまま次の Group へ進んだ場合 (購読を Group の
-//!   途中から始めた場合など) も、保留したままにせず取り出して復号順の判定へ渡す。
-//! - 同じ Group のうち、配送を始めた Object ID より小さい Object と、同じ Object ID の
-//!   重複は捨てる。
-//! - 保留量には上限を設け、超えたら最も古い Group の保留分を Object ID 順に取り出す。
-//!   Group の先頭が永久に届かない購読でもメモリ使用量を抑えるためである。
+//! - キーフレーム (他のフレームを参照しない Object) は、Object ID によらず届いた時点で
+//!   すぐに渡す。先に届いた Object ID は購読開始の根拠にならないため、Group の先頭
+//!   (Object ID 0) を待たない
+//! - 直前に渡した Object の次の Object ID の delta は、待たずに渡す。間の Object ID が
+//!   欠けていても、Prior Object ID Gap (draft-ietf-moq-transport-23 §10.9 (Prior Object ID
+//!   Gap)) がその分の非存在を示すときは連続とみなす。§2.1.2 は "A gap in the observed
+//!   Object IDs does not by itself convey any information about the skipped Objects" と
+//!   するため、示されない欠けは未着として扱う
+//! - 未着の Object がある間の delta は保留する。保留は最初に保留した Object の受信から
+//!   [`VIDEO_OBJECT_REORDER_MAX_WAIT_US`] までであり、後続の受信で期限を延ばさない。
+//!   期限に達するか、保留が [`VIDEO_OBJECT_REORDER_MAX_PENDING`] 個または
+//!   [`VIDEO_OBJECT_REORDER_MAX_PENDING_BYTES`] を超える場合は、参照が分からない delta
+//!   として保留をすべて捨て、次のキーフレームまで delta を通さない
+//! - 新しい Group の Object を受信したら、古い Group の保留を持ち越さずに捨てる。それより
+//!   古い Group の Object と、同じ Group で既に渡した Object ID 以前の Object (重複か遅着) は
+//!   捨てる
 //!
-//! 判定に使うのは Group ID と Object ID だけで、時刻も I/O も扱わない (sans I/O)。
-//! 保持する値の型 `T` は呼び出し側が決める。
+//! 既知の連続区間には待ちを入れない。Object の FIN は Group の完了を示さないため、期限は
+//! FIN に依存しない。保留の期限は受信側が Object を受信してからの時間であり、復号や表示
+//! までの遅延を保証する値ではない。
 //!
-//! 根拠の仕様はドラフトであり、将来変更される可能性がある。
+//! 時刻は呼び出し側が引数で渡し、時計もタイマーも持たない (sans I/O)。期限は保留中の
+//! Object が無くても [`VideoObjectReorderBuffer::expire`] で確定できる。次の
+//! [`VideoObjectReorderBuffer::push`] も最初に期限を確かめるため、期限の後に届いた Object で
+//! 保留を回復させることは無い。保持する値の型 `T` は呼び出し側が決める。
+//!
+//! moqt-js の `src/groupObjectOrderer.ts` (`6f70370e`) に対応する。根拠の仕様はドラフトで
+//! あり、将来変更される可能性がある。
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+use crate::video_decode_order::VideoObjectSkipReason;
+
+/// 欠けた Object を待つ期限 (マイクロ秒)
+///
+/// 最初に保留した Object の受信から数える。ライブの到着順の入れ替わりを吸収するための
+/// 受信側の上限であり、復号や表示までの遅延を保証する値ではない。moqt-js の
+/// `GROUP_OBJECT_MAX_WAIT_MS` (20 ms) と同じ値である。
+pub const VIDEO_OBJECT_REORDER_MAX_WAIT_US: i64 = 20_000;
+
 /// 保留する Object 数の上限
 ///
-/// Group 長は 1 GOP であり、映像のキーフレーム間隔が数秒なら Object 数は数百に収まる。
-/// 購読を Group の途中から始めた場合に次の Group まで保留し続けても、この上限で
-/// メモリ使用量を抑える。
-const MAX_PENDING_OBJECTS: usize = 1024;
+/// moqt-js の `GROUP_OBJECT_MAX_PENDING` と同じ値である。
+pub const VIDEO_OBJECT_REORDER_MAX_PENDING: usize = 32;
 
-/// 並べ替えた結果として取り出した Object
+/// 保留する Object のバイト数の上限
+///
+/// moqt-js の `GROUP_OBJECT_MAX_PENDING_BYTES` (4 MiB) と同じ値である。
+pub const VIDEO_OBJECT_REORDER_MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+
+/// 保留の上限の設定
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoObjectReorderConfig {
+    /// 欠けた Object を待つ期限 (マイクロ秒)。負の値は 0 として扱う
+    pub max_wait_us: i64,
+    /// 保留する Object 数の上限
+    pub max_objects: usize,
+    /// 保留する Object のバイト数の上限
+    pub max_bytes: usize,
+}
+
+impl Default for VideoObjectReorderConfig {
+    fn default() -> Self {
+        Self {
+            max_wait_us: VIDEO_OBJECT_REORDER_MAX_WAIT_US,
+            max_objects: VIDEO_OBJECT_REORDER_MAX_PENDING,
+            max_bytes: VIDEO_OBJECT_REORDER_MAX_PENDING_BYTES,
+        }
+    }
+}
+
+/// 並べ替えへ渡す映像 Object
+///
+/// 映像のサンプルを持つ Object だけを渡すこと。payload を持たない Object (Object Status
+/// だけの終端の通知など) は、キーフレームの代わりにも欠けの補完にもならない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoObjectToReorder<T> {
+    /// Object の Group ID
+    pub group_id: u64,
+    /// Group 内の Object ID
+    pub object_id: u64,
+    /// キーフレーム (他のフレームを参照しない) かどうか
+    pub is_key_frame: bool,
+    /// この Object の直前にあり、存在しない (今後も存在しない) Object の数
+    ///
+    /// PRIOR_OBJECT_ID_GAP (draft-ietf-moq-transport-23 §10.9 (Prior Object ID Gap)) の値。
+    /// Property が無い Object は 0 とする
+    /// ([`crate::video_decode_order::prior_object_id_gap_of`] で読む)。
+    pub prior_object_id_gap: u64,
+    /// 保留の上限に数えるバイト数 (payload と Properties の長さの和)
+    pub bytes: usize,
+    /// Object を受信した時刻 (マイクロ秒)。保留の期限はこの時刻から数える
+    ///
+    /// 受信してから並べ替えへ渡すまでに別の段で待った場合も、待った分を期限から差し引く
+    /// ため、渡した時刻ではなく受信した時刻を使う。
+    pub received_at_us: i64,
+    /// 呼び出し側が保持する値 (payload など)
+    pub value: T,
+}
+
+/// 復号へ渡してよい Object
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReorderedVideoObject<T> {
     /// Object の Group ID
@@ -43,366 +119,419 @@ pub struct ReorderedVideoObject<T> {
     pub value: T,
 }
 
-/// 1 Group 分の保留状態
-#[derive(Debug)]
-struct GroupBuffer<T> {
-    /// 次に取り出す Object ID
+/// 復号へ渡さずに捨てた Object
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedVideoObject<T> {
+    /// Object の Group ID
+    pub group_id: u64,
+    /// Group 内の Object ID
+    pub object_id: u64,
+    /// キーフレームかどうか
+    pub is_key_frame: bool,
+    /// 捨てた理由
     ///
-    /// §6.2 により Group の最初の Object ID は 0 である。
-    next_object_id: u64,
-    /// Object ID が `u64::MAX` の Object まで取り出し終えたか
-    ///
-    /// `u64::MAX + 1` は表現できないため、`next_object_id` を進める代わりにこの
-    /// フラグを立てる。以後この Group の Object はすべて重複または遅着として捨てる。
-    exhausted: bool,
-    /// 受信済みで、まだ取り出していない Object (Object ID 順)
-    pending: BTreeMap<u64, T>,
-    /// この Group より新しい Group を受信したため、欠けを待たずに取り出すかどうか
-    flushing: bool,
+    /// [`VideoObjectSkipReason::Stale`] は古い Group の Object、既に渡した Object ID 以前の
+    /// Object、保留中の Object と同じ Object ID の重複である。
+    /// [`VideoObjectSkipReason::MissingReference`] は参照する Object が期限までに揃わなかった
+    /// delta である。
+    pub reason: VideoObjectSkipReason,
+    /// 呼び出し側が保持していた値
+    pub value: T,
 }
 
-/// Object モードの映像 Object を Group ごと / Object ID 順に並べ替えるバッファ
+/// 1 回の操作の結果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoObjectReorderResult<T> {
+    /// 復号へ渡してよい Object (渡す順)
+    pub ready: Vec<ReorderedVideoObject<T>>,
+    /// 捨てた Object
+    pub dropped: Vec<DroppedVideoObject<T>>,
+}
+
+impl<T> VideoObjectReorderResult<T> {
+    /// 何も渡さず、何も捨てていない結果を作る
+    fn new() -> Self {
+        Self {
+            ready: Vec::new(),
+            dropped: Vec::new(),
+        }
+    }
+}
+
+/// 現在の Group の進み具合
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Group を始めたばかりで、まだ何も渡していない。キーフレームの到着も短く待つ
+    Joining,
+    /// 直前に渡した Object から連続する delta を通せる
+    Ready,
+    /// 参照が欠けたため、キーフレームを待つ。欠落を確定した後の delta には同じ待ちを
+    /// 繰り返さない
+    AwaitKey,
+}
+
+/// 保留中の Object
+#[derive(Debug)]
+struct PendingObject<T> {
+    /// Prior Object ID Gap
+    prior_object_id_gap: u64,
+    /// 保留の上限に数えるバイト数
+    bytes: usize,
+    /// 呼び出し側が保持する値
+    value: T,
+}
+
+/// object モードの映像 Object の順序を、短い期限の中で回復するバッファ
 ///
-/// 購読 (復号経路) ごとに 1 つ持つ。複数の stream task から受信した Object を
-/// [`VideoObjectReorderBuffer::insert`] へ渡し、戻り値の順に復号経路へ流す。
+/// 購読 (復号経路) ごとに 1 つ持つ。受信した Object を [`VideoObjectReorderBuffer::push`] へ
+/// 渡し、戻り値の `ready` の順に復号経路へ流す。購読や配信元を切り替えるときは
+/// [`VideoObjectReorderBuffer::reset`] で以前の位置と保留を捨てる。
 #[derive(Debug)]
 pub struct VideoObjectReorderBuffer<T> {
-    /// Group ID 順の保留状態。先頭の Group から取り出す
-    groups: BTreeMap<u64, GroupBuffer<T>>,
-    /// 受信した最新の Group ID
-    newest_group_id: Option<u64>,
-    /// 最後に取り出した Object の Group ID
+    /// 保留の上限
+    config: VideoObjectReorderConfig,
+    /// 現在の Group。まだ何も受信していなければ `None`
+    group_id: Option<u64>,
+    /// 現在の Group で最後に渡した Object ID。まだ渡していなければ `None`
+    last_released_id: Option<u64>,
+    /// 現在の Group の進み具合
+    phase: Phase,
+    /// 保留中の Object (現在の Group のもの、Object ID 順)
+    pending: BTreeMap<u64, PendingObject<T>>,
+    /// 保留中の Object のバイト数の和
+    pending_bytes: usize,
+    /// 保留の期限 (マイクロ秒)。保留が無ければ `None`
     ///
-    /// これより古い Group の Object は、既に次の Group を配送した後なので捨てる。
-    last_released_group_id: Option<u64>,
+    /// 保留を始めたときに決め、後続の受信でも、保留の一部を渡した後でも延ばさない。
+    deadline_us: Option<i64>,
 }
 
 impl<T> VideoObjectReorderBuffer<T> {
-    /// 保留の無い状態で作る
+    /// 既定の上限で、何も受信していない状態で作る
     pub fn new() -> Self {
+        Self::with_config(VideoObjectReorderConfig::default())
+    }
+
+    /// 上限を指定して作る
+    ///
+    /// 負の期限は 0 として扱う (欠けを待たない)。
+    pub fn with_config(mut config: VideoObjectReorderConfig) -> Self {
+        config.max_wait_us = config.max_wait_us.max(0);
         Self {
-            groups: BTreeMap::new(),
-            newest_group_id: None,
-            last_released_group_id: None,
-        }
-    }
-
-    /// 受信した Object を追加し、配送してよい Object を Object ID 順に返す
-    ///
-    /// 戻り値は配送してよい順に並んでいる。呼び出し側はこの順に復号経路へ流す。
-    /// 到着順が入れ替わっていても、Object ID の連続した範囲が揃うまで保留する。
-    pub fn insert(
-        &mut self,
-        group_id: u64,
-        object_id: u64,
-        value: T,
-    ) -> Vec<ReorderedVideoObject<T>> {
-        let mut ready = Vec::new();
-        // 既に後ろの Group を配送した後なら、この Object は古い (次の Group のキーフレームを
-        // 復号した後に前の Group の delta を復号すると参照が壊れる)
-        if self
-            .last_released_group_id
-            .is_some_and(|last| group_id < last)
-        {
-            return ready;
-        }
-
-        // 新しい Group を受信したら、それより古い Group の保留分はもう揃わないため、
-        // Object ID 順に取り出して次の Group の配送を妨げないようにする
-        if self.newest_group_id.is_none_or(|newest| group_id > newest) {
-            self.newest_group_id = Some(group_id);
-            for (_, group) in self.groups.range_mut(..group_id) {
-                group.flushing = true;
-            }
-        }
-
-        let group = self.groups.entry(group_id).or_insert_with(|| GroupBuffer {
-            // §6.2 (Object Numbering): Group 内の最初の Object ID は 0
-            next_object_id: 0,
-            exhausted: false,
+            config,
+            group_id: None,
+            last_released_id: None,
+            phase: Phase::Joining,
             pending: BTreeMap::new(),
-            flushing: false,
-        });
-        // 既に取り出した Object ID は重複か遅着であり、同じ Object ID の再受信は最初の
-        // 1 つを使う
-        if !group.exhausted && object_id >= group.next_object_id {
-            group.pending.entry(object_id).or_insert(value);
+            pending_bytes: 0,
+            deadline_us: None,
         }
-
-        self.drain(&mut ready);
-        // 保留量が上限を超えたら、最も古い Group の保留分を Object ID 順に取り出す。
-        // Group の先頭が永久に届かない購読でもメモリ使用量を抑えるための保険である
-        while self.pending_len() > MAX_PENDING_OBJECTS {
-            let Some(&oldest) = self
-                .groups
-                .iter()
-                .find(|(_, g)| !g.pending.is_empty())
-                .map(|(id, _)| id)
-            else {
-                break;
-            };
-            if let Some(group) = self.groups.get_mut(&oldest) {
-                group.flushing = true;
-            }
-            self.drain(&mut ready);
-        }
-        ready
     }
 
-    /// 保留をすべて捨てて初期状態に戻す
+    /// 保留の上限
+    pub fn config(&self) -> VideoObjectReorderConfig {
+        self.config
+    }
+
+    /// 保留の期限 (マイクロ秒)。保留が無ければ `None`
     ///
-    /// session 移行などで購読の状態を作り直すときに呼ぶ。旧 session の Object を配送すると、
-    /// 新しい session の復号順の判定を古い位置で汚すためである。
-    pub fn reset(&mut self) {
-        self.groups.clear();
-        self.newest_group_id = None;
-        self.last_released_group_id = None;
+    /// 呼び出し側は、この時刻に新しい受信が無くても [`VideoObjectReorderBuffer::expire`] を
+    /// 呼ぶと、保留を有限の時間で確定できる。
+    pub fn hold_deadline_us(&self) -> Option<i64> {
+        self.deadline_us
     }
 
     /// 保留している Object 数
-    fn pending_len(&self) -> usize {
-        self.groups.values().map(|group| group.pending.len()).sum()
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 
-    /// 配送してよい Object を取り出す
+    /// 保留している Object のバイト数の和
+    pub fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
+
+    /// FETCH などで既に順序どおりに復号へ渡した Object を、ライブの起点として記録する
     ///
-    /// Group ID の昇順に処理する。新しい Group を受信済みなら、それより古い Group は
-    /// `flushing` であり、欠けを待たずにすべて取り出す。
-    fn drain(&mut self, ready: &mut Vec<ReorderedVideoObject<T>>) {
-        let group_ids: Vec<u64> = self.groups.keys().copied().collect();
-        for group_id in group_ids {
-            let Some(group) = self.groups.get_mut(&group_id) else {
-                continue;
-            };
-            if group.flushing {
-                // この Group の後に別の Group が受信済みであり、欠けはもう揃わない。
-                // 受信済みの Object を Object ID 順に取り出す
-                let pending = core::mem::take(&mut group.pending);
-                for (object_id, value) in pending {
-                    ready.push(ReorderedVideoObject {
-                        group_id,
-                        object_id,
-                        value,
-                    });
-                    self.last_released_group_id = Some(group_id);
-                    // §6.2 (Object Numbering): 次の Object ID は u64 の範囲を超えない。
-                    // u64::MAX を取り出したら、この Group で取り出せる Object はもう無い。
-                    match object_id.checked_add(1) {
-                        Some(next_object_id) => group.next_object_id = next_object_id,
-                        None => {
-                            group.exhausted = true;
-                            break;
-                        }
-                    }
-                }
-                continue;
-            }
-            while let Some(value) = group.pending.remove(&group.next_object_id) {
-                let object_id = group.next_object_id;
-                ready.push(ReorderedVideoObject {
+    /// 渡した Object がキーフレームか、直前の位置から連続している (Prior Object ID Gap が
+    /// 欠けを覆う) 場合は、その位置からライブの delta を続けて通す。説明できない欠けが
+    /// あれば、ライブはキーフレームを待つ。古い位置の Object は何もしない。
+    ///
+    /// moqt-js の `observeFill` は保留を扱わない (初回補完の間はライブを別の段で止めて
+    /// いるため保留が無い)。本実装はライブと FETCH が並行して届く呼び出し側でも使えるよう、
+    /// 最初に `now_us` で期限を確かめ、新しい Group へ移るときは古い Group の保留を捨て、
+    /// 起点を進めた後に連続した保留を取り出して返す。保留と同じ位置を記録したときは、
+    /// 保留した方を重複として捨てる。
+    pub fn observe_fill(
+        &mut self,
+        group_id: u64,
+        object_id: u64,
+        is_key_frame: bool,
+        prior_object_id_gap: u64,
+        now_us: i64,
+    ) -> VideoObjectReorderResult<T> {
+        // 期限を過ぎた保留を、記録した位置の続きとして回復させない
+        let mut result = self.expire(now_us);
+        if self.is_stale(group_id, object_id) {
+            return result;
+        }
+        if self.group_id != Some(group_id) {
+            self.discard_pending(&mut result);
+            self.start_group(group_id);
+        }
+        if self.pending.contains_key(&object_id) {
+            // 同じ位置のライブの Object を保留している。FETCH で渡した方を正とし、保留した方を
+            // 重複として捨てる
+            if let Some(entry) = self.pending.remove(&object_id) {
+                self.pending_bytes = self.pending_bytes.saturating_sub(entry.bytes);
+                result.dropped.push(DroppedVideoObject {
                     group_id,
                     object_id,
-                    value,
+                    is_key_frame: false,
+                    reason: VideoObjectSkipReason::Stale,
+                    value: entry.value,
                 });
-                self.last_released_group_id = Some(group_id);
-                match object_id.checked_add(1) {
-                    Some(next_object_id) => group.next_object_id = next_object_id,
-                    None => {
-                        group.exhausted = true;
-                        break;
-                    }
-                }
             }
         }
-        // 配送を終えた古い Group の状態は、遅着 Object を捨てる判定に不要になったら捨てる。
-        // 最新の Group は、同じ Group の後続 Object を続けて取り出すために残す
-        let newest_group_id = self.newest_group_id;
-        self.groups.retain(|group_id, group| {
-            !group.pending.is_empty() || Some(*group_id) == newest_group_id
-        });
+        // 履歴に説明できない飛びがあれば、実際に復号へ渡せる連続区間だけを起点にする
+        if is_key_frame || self.is_continuous(object_id, prior_object_id_gap) {
+            self.last_released_id = Some(object_id);
+            self.phase = Phase::Ready;
+            self.drain(group_id, &mut result);
+        } else {
+            self.phase = Phase::AwaitKey;
+        }
+        if self.pending.is_empty() {
+            self.deadline_us = None;
+        }
+        result
+    }
+
+    /// 受信した Object を追加し、復号へ渡してよい Object と捨てた Object を返す
+    ///
+    /// `now_us` は今の時刻であり、最初に [`VideoObjectReorderBuffer::expire`] と同じ判定を
+    /// 行う。期限と同時、または期限の後に届いた Object では、期限を過ぎた保留を回復させない。
+    pub fn push(
+        &mut self,
+        object: VideoObjectToReorder<T>,
+        now_us: i64,
+    ) -> VideoObjectReorderResult<T> {
+        // 期限の確定が遅れて呼ばれても、期限を過ぎた参照で連続性を回復させない
+        let mut result = self.expire(now_us);
+        let VideoObjectToReorder {
+            group_id,
+            object_id,
+            is_key_frame,
+            prior_object_id_gap,
+            bytes,
+            received_at_us,
+            value,
+        } = object;
+        if self.is_stale(group_id, object_id) {
+            result.dropped.push(DroppedVideoObject {
+                group_id,
+                object_id,
+                is_key_frame,
+                reason: VideoObjectSkipReason::Stale,
+                value,
+            });
+            return result;
+        }
+        if self.group_id != Some(group_id) {
+            // 新しい Group を優先し、古い Group の保留を持ち越さない
+            self.discard_pending(&mut result);
+            self.start_group(group_id);
+        }
+        if self.pending.contains_key(&object_id) {
+            // 保留中の Object の重複は最初の 1 つを使う
+            result.dropped.push(DroppedVideoObject {
+                group_id,
+                object_id,
+                is_key_frame,
+                reason: VideoObjectSkipReason::Stale,
+                value,
+            });
+            return result;
+        }
+        if is_key_frame || self.is_continuous(object_id, prior_object_id_gap) {
+            self.phase = Phase::Ready;
+            self.last_released_id = Some(object_id);
+            result.ready.push(ReorderedVideoObject {
+                group_id,
+                object_id,
+                value,
+            });
+            self.drain(group_id, &mut result);
+            return result;
+        }
+        // 別の段で待った Object も、残った欠けの期限は元の受信から数える
+        let deadline_us = received_at_us.saturating_add(self.config.max_wait_us);
+        if self.phase == Phase::AwaitKey
+            || now_us >= deadline_us
+            || self.pending.len() >= self.config.max_objects
+            || self.pending_bytes.saturating_add(bytes) > self.config.max_bytes
+        {
+            // 参照が分からない delta は保留ごと捨て、次のキーフレームを待つ
+            self.discard_pending(&mut result);
+            self.phase = Phase::AwaitKey;
+            result.dropped.push(DroppedVideoObject {
+                group_id,
+                object_id,
+                is_key_frame: false,
+                reason: VideoObjectSkipReason::MissingReference,
+                value,
+            });
+            return result;
+        }
+        self.pending.insert(
+            object_id,
+            PendingObject {
+                prior_object_id_gap,
+                bytes,
+                value,
+            },
+        );
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        self.deadline_us = Some(
+            self.deadline_us
+                .map_or(deadline_us, |current| current.min(deadline_us)),
+        );
+        result
+    }
+
+    /// 新しい受信が無くても、期限を過ぎた保留を捨てる
+    ///
+    /// 期限と同時刻 (`now_us == 期限`) も期限切れとする。保留を捨てた後は、次の
+    /// キーフレームまで delta を通さない。
+    pub fn expire(&mut self, now_us: i64) -> VideoObjectReorderResult<T> {
+        let mut result = VideoObjectReorderResult::new();
+        if self
+            .deadline_us
+            .is_some_and(|deadline_us| now_us >= deadline_us)
+        {
+            self.discard_pending(&mut result);
+            self.phase = Phase::AwaitKey;
+        }
+        result
+    }
+
+    /// 以前の位置と保留をすべて捨てて初期状態に戻す
+    ///
+    /// 購読や配信元を切り替えるとき (session 移行など) に呼ぶ。旧 session の位置を持ち越すと、
+    /// 新しい購読の Object を古いとして捨ててしまう。捨てた保留は返さない。
+    pub fn reset(&mut self) {
+        self.clear_pending();
+        self.group_id = None;
+        self.last_released_id = None;
+        self.phase = Phase::Joining;
+    }
+
+    /// 新しい Group を始める
+    fn start_group(&mut self, group_id: u64) {
+        self.group_id = Some(group_id);
+        self.last_released_id = None;
+        self.phase = Phase::Joining;
+    }
+
+    /// 古い Group の Object か、現在の Group で既に渡した Object ID 以前の Object か
+    fn is_stale(&self, group_id: u64, object_id: u64) -> bool {
+        let Some(current_group_id) = self.group_id else {
+            return false;
+        };
+        group_id < current_group_id
+            || (group_id == current_group_id
+                && self
+                    .last_released_id
+                    .is_some_and(|last_released_id| object_id <= last_released_id))
+    }
+
+    /// 直前に渡した Object から連続しているか
+    ///
+    /// draft-ietf-moq-transport-23 §10.9 (Prior Object ID Gap): Object ID の飛びだけでは
+    /// 未着と非存在を区別できない。直前に非存在と明示された範囲が次の期待 ID まで届く
+    /// 場合だけ、保留せずに通す。この規則はドラフトの将来の版で変わり得る。
+    fn is_continuous(&self, object_id: u64, prior_object_id_gap: u64) -> bool {
+        if self.phase != Phase::Ready {
+            return false;
+        }
+        let Some(last_released_id) = self.last_released_id else {
+            return false;
+        };
+        // 既に渡した位置以前は連続ではない (呼び出し側の stale の判定で通常は届かない)。
+        // `object_id > last_released_id` のときだけ差を取るため、減算は桁あふれしない
+        object_id > last_released_id && object_id - last_released_id - 1 <= prior_object_id_gap
+    }
+
+    /// 連続した保留を Object ID 順に取り出す
+    ///
+    /// 後続のキーフレームから進んだ場合、それ以前に保留していた delta はもう使えないため
+    /// 参照不明として捨てる。保留が空になったら期限を消す。
+    fn drain(&mut self, group_id: u64, result: &mut VideoObjectReorderResult<T>) {
+        while let Some((&object_id, entry)) = self.pending.first_key_value() {
+            let prior_object_id_gap = entry.prior_object_id_gap;
+            let released_before = self
+                .last_released_id
+                .is_some_and(|last_released_id| object_id <= last_released_id);
+            if !released_before && !self.is_continuous(object_id, prior_object_id_gap) {
+                break;
+            }
+            let Some((_, pending)) = self.pending.pop_first() else {
+                break;
+            };
+            self.pending_bytes = self.pending_bytes.saturating_sub(pending.bytes);
+            if released_before {
+                result.dropped.push(DroppedVideoObject {
+                    group_id,
+                    object_id,
+                    is_key_frame: false,
+                    reason: VideoObjectSkipReason::MissingReference,
+                    value: pending.value,
+                });
+            } else {
+                self.last_released_id = Some(object_id);
+                result.ready.push(ReorderedVideoObject {
+                    group_id,
+                    object_id,
+                    value: pending.value,
+                });
+            }
+        }
+        if self.pending.is_empty() {
+            self.deadline_us = None;
+        }
+    }
+
+    /// 保留をすべて参照不明として捨てる
+    ///
+    /// 保留にはキーフレームが入らない (キーフレームは届いた時点で渡す) ため、捨てた Object は
+    /// すべて delta として返す。
+    fn discard_pending(&mut self, result: &mut VideoObjectReorderResult<T>) {
+        let Some(group_id) = self.group_id else {
+            return;
+        };
+        let pending = core::mem::take(&mut self.pending);
+        for (object_id, entry) in pending {
+            result.dropped.push(DroppedVideoObject {
+                group_id,
+                object_id,
+                is_key_frame: false,
+                reason: VideoObjectSkipReason::MissingReference,
+                value: entry.value,
+            });
+        }
+        self.clear_pending();
+    }
+
+    /// 保留と期限を消す
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.deadline_us = None;
     }
 }
 
 impl<T> Default for VideoObjectReorderBuffer<T> {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec;
-
-    use super::*;
-
-    /// 取り出した Object の (Group ID, Object ID) を返す
-    fn locations<T>(objects: &[ReorderedVideoObject<T>]) -> Vec<(u64, u64)> {
-        objects
-            .iter()
-            .map(|object| (object.group_id, object.object_id))
-            .collect()
-    }
-
-    /// 到着順が Object ID 順なら、受信した順に取り出されること
-    #[test]
-    fn releases_objects_in_order() {
-        let mut buffer = VideoObjectReorderBuffer::new();
-        assert_eq!(locations(&buffer.insert(10, 0, "a")), vec![(10, 0)]);
-        assert_eq!(locations(&buffer.insert(10, 1, "b")), vec![(10, 1)]);
-        assert_eq!(locations(&buffer.insert(10, 2, "c")), vec![(10, 2)]);
-    }
-
-    /// 先に後ろの Object が届いても、先頭が揃った時点で Object ID 順に取り出されること
-    #[test]
-    fn reorders_objects_within_a_group() {
-        let mut buffer = VideoObjectReorderBuffer::new();
-        assert!(
-            buffer.insert(10, 1, "b").is_empty(),
-            "Object 0 が届くまでは保留すること"
-        );
-        assert_eq!(
-            locations(&buffer.insert(10, 0, "a")),
-            vec![(10, 0), (10, 1)],
-            "先頭が揃ったら保留分を Object ID 順に取り出すこと"
-        );
-        // 2 より先に 3 が届いても、2 が揃えば 2 と 3 を続けて取り出す
-        assert!(
-            buffer.insert(10, 3, "d").is_empty(),
-            "Object 2 が届くまでは Object 3 も保留すること"
-        );
-        assert_eq!(
-            locations(&buffer.insert(10, 2, "c")),
-            vec![(10, 2), (10, 3)]
-        );
-    }
-
-    /// 新しい Group を受信したら、前の Group の保留分を Object ID 順に取り出すこと
-    ///
-    /// Group の先頭を受信しないまま次に進んだ場合 (購読を Group の途中から始めた場合) も、
-    /// 保留したままにしない。
-    #[test]
-    fn flushes_older_groups_when_a_newer_group_arrives() {
-        let mut buffer = VideoObjectReorderBuffer::new();
-        assert!(
-            buffer.insert(10, 2, "a").is_empty(),
-            "Group 10 の先頭が届くまでは保留すること"
-        );
-        assert_eq!(
-            locations(&buffer.insert(11, 0, "b")),
-            vec![(10, 2), (11, 0)],
-            "新しい Group の受信で古い Group の保留分を先に取り出すこと"
-        );
-        assert_eq!(locations(&buffer.insert(11, 1, "c")), vec![(11, 1)]);
-    }
-
-    /// 既に取り出した Object の重複と遅着を捨てること
-    #[test]
-    fn drops_duplicate_and_stale_objects() {
-        let mut buffer = VideoObjectReorderBuffer::new();
-        assert_eq!(locations(&buffer.insert(10, 0, "a")), vec![(10, 0)]);
-        assert!(
-            buffer.insert(10, 0, "duplicate").is_empty(),
-            "同じ Object ID の再受信は取り出さないこと"
-        );
-        assert!(
-            buffer.insert(10, 0, "stale").is_empty(),
-            "既に取り出した Object ID は捨てること"
-        );
-        // 次の Group を配送した後に前の Group の Object が届いても捨てる
-        assert_eq!(locations(&buffer.insert(11, 0, "b")), vec![(11, 0)]);
-        assert!(
-            buffer.insert(10, 1, "late").is_empty(),
-            "後ろの Group を配送した後に届いた古い Group の Object は捨てること"
-        );
-    }
-
-    /// 同じ Group の Object ID が飛んでいても、次の Group で打ち切られること
-    #[test]
-    fn missing_object_is_skipped_when_the_next_group_arrives() {
-        let mut buffer = VideoObjectReorderBuffer::new();
-        assert_eq!(locations(&buffer.insert(10, 0, "a")), vec![(10, 0)]);
-        assert!(
-            buffer.insert(10, 2, "c").is_empty(),
-            "Object 1 の到着を待つこと"
-        );
-        assert_eq!(
-            locations(&buffer.insert(11, 0, "b")),
-            vec![(10, 2), (11, 0)],
-            "欠けた Object は待たずに次の Group へ進むこと"
-        );
-    }
-
-    /// 保留量が上限を超えたら最も古い Group の保留分を取り出すこと
-    ///
-    /// Group の先頭が永久に届かない購読でメモリ使用量が増え続けないことを確かめる。
-    #[test]
-    fn releases_the_oldest_group_when_the_pending_limit_is_exceeded() {
-        let mut buffer = VideoObjectReorderBuffer::new();
-        // Group 10 の先頭 (Object 0) は届かないまま、上限を超える数の Object を受信する
-        let mut released = Vec::new();
-        for object_id in 1..=(MAX_PENDING_OBJECTS as u64 + 1) {
-            released.extend(buffer.insert(10, object_id, object_id));
-        }
-        assert!(!released.is_empty(), "上限を超えたら保留分を取り出すこと");
-        assert_eq!(
-            released.first().map(|object| object.object_id),
-            Some(1),
-            "取り出した Object は Object ID 順であること"
-        );
-        assert_eq!(
-            released.last().map(|object| object.object_id),
-            Some(MAX_PENDING_OBJECTS as u64 + 1),
-            "上限を超えた Object まで取り出すこと"
-        );
-    }
-
-    /// `u64::MAX` の Object を取り出した後、同じ Group の Object ID 0 を再受信しても
-    /// 重複として捨てること
-    ///
-    /// `next_object_id` を通常の `+ 1` で進めると `u64::MAX + 1` が 0 に折り返し、
-    /// 取り出し済みの Object 0 を受け付けてしまう。Object ID は u64 全域を表現できるため、
-    /// 上限では「これ以上取り出さない」状態へ遷移する必要がある。
-    #[test]
-    fn object_id_u64_max_is_terminal() {
-        let mut buffer = VideoObjectReorderBuffer::new();
-        // Object 0 は即座に取り出し、1 は欠けたまま 2..=1025 を保留して上限超過を作る
-        assert_eq!(locations(&buffer.insert(10, 0, 0u64)), vec![(10, 0)]);
-        let mut released = Vec::new();
-        for object_id in 2..=(MAX_PENDING_OBJECTS as u64 + 1) {
-            released.extend(buffer.insert(10, object_id, object_id));
-        }
-        assert!(released.is_empty(), "上限ちょうどではまだ取り出さないこと");
-
-        // u64::MAX を追加すると上限を超え、保留分を Object ID 順に取り出す。
-        // 最後に u64::MAX が来るため、この Group は「取り出し済みの終端」になる。
-        released.extend(buffer.insert(10, u64::MAX, u64::MAX));
-        assert_eq!(
-            released.last().map(|object| object.object_id),
-            Some(u64::MAX),
-            "u64::MAX まで取り出すこと"
-        );
-
-        // 折り返した 0 を受け付けると重複配送になる。終端後は捨てること。
-        assert!(
-            buffer.insert(10, 0, 999).is_empty(),
-            "u64::MAX の後に Object ID 0 を再受信しても重複として捨てること"
-        );
-        assert!(
-            buffer.insert(10, u64::MAX, 999).is_empty(),
-            "u64::MAX の再受信も重複として捨てること"
-        );
-    }
-
-    /// `reset` で保留と Group の状態が消えること
-    #[test]
-    fn reset_discards_pending_objects() {
-        let mut buffer = VideoObjectReorderBuffer::new();
-        assert!(buffer.insert(10, 1, "a").is_empty());
-        buffer.reset();
-        assert_eq!(
-            locations(&buffer.insert(10, 0, "b")),
-            vec![(10, 0)],
-            "reset 後は最初から Object ID 順に取り出すこと"
-        );
     }
 }

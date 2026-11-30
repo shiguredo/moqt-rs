@@ -261,7 +261,7 @@ SUBSCRIBE_TRACKS へは載せられない (§3.6.2) ため、受信すると `IN
 | `subgroup_tracker` | Subgroup 再オープン禁止の検証ユーティリティ |
 | `track_properties` | Track Properties の encode / decode |
 | `video_decode_order` | 映像 Object の復号順と表示順の管理 |
-| `video_object_reorder` | 映像 Object の到着順の並べ替え |
+| `video_object_reorder` | object モードの映像 Object の順序回復 (欠けは期限と容量の範囲でだけ待つ) |
 | `varint` | 可変長整数 (vi64) の encode / decode |
 | `moqt_uri` | `moqt://` URI と MSF fragment のパース、`ServerUrl`、`cat` トークンの抽出 |
 

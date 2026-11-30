@@ -72,7 +72,7 @@ use shiguredo_moqt::stream::SubgroupHeader;
 | `media_clock` | TIMESTAMP と受信側の時計を結ぶ基準時刻の推定 |
 | `pending_subgroup_buffer` | 未到着の Subgroup より前の Object を保留するバッファ |
 | `video_decode_order` | 映像 Object の復号順と表示順の管理 |
-| `video_object_reorder` | 映像 Object の到着順の並べ替え |
+| `video_object_reorder` | object モードの映像 Object の順序回復 (欠けは期限と容量の範囲でだけ待つ) |
 | `playout` | 到着の揺らぎと実出力の先行量からの再生予算、鳴らす時刻の決定、A/V 同期、共通の時間軸、時間圧縮 / 伸長と欠落の補間 |
 | `error` | エラー型とエラーコード定数、PUBLISH_DONE の分類 |
 | `fetch_cache` | publish 済み Object の保持と FETCH 応答の計画 |
