@@ -1720,6 +1720,7 @@ fn select_nearest(
     target_us: i64,
     tolerance_us: i64,
     max_late_us: i64,
+    selection_target_us: i64,
     timeline: &PlayoutTimeline,
 ) -> PlayoutNearestSelection<T>
 fn presentation_time_us(
@@ -1759,6 +1760,7 @@ fn commit(
     actual: AudioPlayoutCommit,
 ) -> Result<AudioPlayoutPlay, AudioPlayoutCommitError>
 fn record_rendered_concealment(&mut self, concealed_us: i64, count: u64)
+fn record_media_drop(&mut self)
 fn last_end_us(&self) -> Option<i64>
 fn note_underrun(&mut self, now_us: i64)
 fn rebases(&self) -> u64
@@ -1808,6 +1810,15 @@ fn record_presentation_with_target(
     target_wall_clock_us: Option<i64>,
 )
 fn skew_us(&self, now_us: i64) -> Option<i64>
+fn audio_output_skew(
+    &self,
+    now_us: i64,
+    position_at: impl FnOnce(i64) -> Option<AudioOutputMediaPosition>,
+) -> Option<AudioOutputSkew>
+fn record_untimed_video_presentation(&mut self)
+fn has_timestamp_discontinuity(&self, track: Track, wall_clock_us: i64, timestamp_us: i64) -> bool
+fn discard_audio_output_observations(&mut self)
+fn audio_presentation_epoch(&self) -> u64
 fn sharing_bases(&self) -> bool
 fn unshared_reason(&self) -> UnsharedReason
 fn delay_breakdown(&self) -> DelayBreakdown
@@ -1832,21 +1843,79 @@ fn playout_queue_cap_us(max_queued_frames: usize, frame_interval_us: Option<i64>
 // playout::timing
 use shiguredo_moqt::playout::scheduler::AudioPlayoutPlay;
 use shiguredo_moqt::playout::timing::{
-    AudioPlayoutGap, AudioPlayoutMiss, AudioPlayoutTimingSnapshot, AudioPlayoutTimingStats,
+    AudioPendingCapture, AudioPlayoutGap, AudioPlayoutMiss, AudioPlayoutTimingSnapshot,
+    AudioPlayoutTimingStats, MAX_PENDING_RESERVATIONS,
 };
 fn new() -> AudioPlayoutTimingStats
 fn with_window_us(window_us: i64) -> AudioPlayoutTimingStats
-fn record_play(&mut self, play: AudioPlayoutPlay)
+fn record_play(&mut self, play: AudioPlayoutPlay, output_position_us: i64)
+fn record_repair_scheduled(&mut self, repair_id: u64, play: AudioPlayoutPlay, output_position_us: i64)
+fn record_repair_result(&mut self, repair_id: u64, accepted: bool)
 fn record_miss(&mut self, miss: AudioPlayoutMiss)
-fn record_stopped(&mut self, now_us: i64)
+fn record_stopped(&mut self, at_us: i64, position_us: i64)
 fn record_stretch_unavailable(&mut self)
 fn record_gap(&mut self, gap: AudioPlayoutGap)
 fn record_rendered_gap(&mut self, uncovered_us: i64, count: u64, maximum_us: i64)
 fn record_rendered_boundary(&mut self, maximum: f32, count: u64)
-fn pending_end_us(&mut self, now_us: i64) -> Option<i64>
-fn pending_us(&mut self, now_us: i64) -> i64
+fn pending_end_us(&mut self, position_us: i64) -> Option<i64>
+fn pending_us(&mut self, position_us: i64) -> i64
+fn capture_pending_us(&mut self, position_us: i64) -> AudioPendingCapture
+fn captured_pending_us(&self, capture: &AudioPendingCapture) -> i64
+fn has_unconfirmed_repairs(&self) -> bool
+fn clear_reservations(&mut self)
+fn discard_unconfirmed_repairs(&mut self)
 fn record_underrun(&mut self, underrun_us: i64)
 fn snapshot(&mut self, now_us: i64) -> AudioPlayoutTimingSnapshot
+fn reset(&mut self)
+```
+
+```rust
+// playout::render_position / playout::output_sync
+use shiguredo_moqt::playout::output_sync::{
+    AUDIO_OUTPUT_HISTORY_US, AudioOutputMediaPosition, AudioOutputSkew, AudioOutputSync,
+    VIDEO_SELECTION_MAX_CORRECTION_US, video_selection_target_us,
+};
+use shiguredo_moqt::playout::render_position::{
+    AudioRenderMediaAnchor, AudioRenderPosition, AudioRenderPositionSource, AudioRenderedKind,
+    AudioRenderedPositionSpan,
+};
+fn new(sample_rate: NonZeroU32) -> AudioRenderPosition
+fn record(&mut self, source: AudioRenderPositionSource, first_frame: i64, end_frame: i64)
+fn take_positions(&mut self) -> Vec<AudioRenderedPositionSpan>
+fn reset(&mut self)
+fn new(output_sample_rate: NonZeroU32) -> AudioOutputSync
+fn record(&mut self, spans: &[AudioRenderedPositionSpan], epoch: u64)
+fn position_at(&self, frame: i64, epoch: u64) -> Option<AudioOutputMediaPosition>
+fn clear(&mut self, first_usable_frame: i64)
+fn video_selection_target_us(
+    base_target_us: i64,
+    audio_media_presentation_us: Option<i64>,
+    refresh_us: i64,
+) -> i64
+```
+
+```rust
+// playout::reservation_order
+use shiguredo_moqt::playout::reservation_order::{
+    AudioReservationOrder, AudioReservationPlacement, AudioReservationRepair,
+    AudioReservationRepairError, OrderedAudioMedia, OrderedAudioTimestampKind,
+};
+fn new() -> AudioReservationOrder
+fn plan(
+    &mut self,
+    media: Option<&OrderedAudioMedia>,
+    writable_from_us: i64,
+    timestamp_discontinuity: bool,
+) -> AudioReservationPlacement
+fn commit_append(
+    &mut self,
+    media: Option<&OrderedAudioMedia>,
+    start_at_us: i64,
+    played_us: i64,
+    basis: AudioPlayoutBasis,
+)
+fn commit_repair(&mut self, repair: AudioReservationRepair) -> Result<(), AudioReservationRepairError>
+fn reset_timestamp_order(&mut self)
 fn reset(&mut self)
 ```
 
@@ -1862,7 +1931,7 @@ fn reset(&mut self)
 履歴の先頭で重ねて周期 1 つ分を足す。`conceal` は末尾の周期で欠落を埋め、
 利得は末尾へ向けて `concealment_end_gain` まで下げる。
 
-`playout::expansion` は出力側で生成する最大 100 ms の続き音を作る。周期が確かな音では `stretch::conceal` の周期補間を使い、それ以外は `playout::predictor` の線形予測へ非周期の励振を入れて合成する。生成した音は最新の実音の RMS とピークを超えないように抑える。
+`playout::expansion` は出力側で生成する最大 100 ms の続き音を作る。周期が確かな音では `stretch::conceal` の周期補間を使い、それ以外は `playout::predictor` の線形予測へ非周期の励振を入れて合成する。末尾 5 ms が完全な無音なら続き音も無音にする。周期音の音量は周期全体を含む今回の実音で制限する。非周期音は長い履歴から係数を、末尾 5 ms の予測残差から励振の大きさを求め、直前の音量の傾きと既定の減衰 (6.25 ms で 0.9 倍) の小さい方で減衰させる (WebRTC NetEq Expand を参考にしたが、上流とのビット一致ではない)。
 `playout::predictor` の `generate_unvoiced` は moqt-js の Wasm カーネル (`audioPredictor.c`) を Rust へ移した数値カーネルであり、JavaScript と同じ演算順序で 12 次の積和を行う。
 
 `playout::resample` は出力のサンプルレートへの変換である。`resample_block` は同じレートとアップサンプリングを線形補間し、
@@ -1872,12 +1941,14 @@ fn reset(&mut self)
 (`AudioRenderQueue`) は持たない。
 
 `playout::gap` は再生の隙間を材料化する。出力が FIFO (積んだ順に鳴らす) の場合は隙間を積まないと後続が早く鳴って出力が枯れるため、`materialize` は要求した隙間の全長ぶんの音を必ず返す。隙間は先頭から `playout::expansion` の続き音で埋め、残りは無音にする。
-隙間の先頭は直前の音の最終サンプル (続き音があるときはその先頭の値) から 0 へ向かう重みで繋ぎ、続き音が隙間の後ろ 2 ms まで続くときは隙間の末尾を 0 へ落とさず `splice_fade::cross_fade_head` で今回の音の先頭へクロスフェードする。`current` の先頭は書き換わるため `&mut` で渡す。
+続き音は `splice_fade::smooth_splice_head` で直前の音へ接続し、末尾 2 ms を描画前に 0 へ減衰させる (欠落と復帰で同じ波形を読むため、100 ms 付近の欠落から戻る境界に段差を残さない)。続き音を作れないときは、直前の音の最終サンプルから 0 へ 2 ms で減衰させる。今回の音の先頭は、続き音の `[隙間の長さ, 隙間の長さ + 2 ms)` (範囲外は 0) から 2 ms でクロスフェードする。`current` の先頭は書き換わるため `&mut` で渡す。
+`MaterializedGap::predicted_samples` は隙間の先頭のうち予測した波形のサンプル数、`merged_head_samples` は今回の音の先頭で混合したサンプル数であり、媒体位置の記録 (`playout::render_position`) で予測した区間と混合した区間を分けるのに使う。`concealed_us` は計器へ渡す補間の長さである。
 
 `playout::splice_fade` は音声の境目をフェードで繋ぐ。`fade_splice_edge` / `fade_splice_edge_i16` は配信側で捨てたフレームの端を 2 ms で 0 へ落とす。
 出力側では `interpolate_splice_gap` (直前の末尾から次の先頭への直線)、`cross_fade_head` (補間の続きから実音の先頭へ 2 ms で移る)、`smooth_splice_head` (周期補間の先頭に段差があるときだけ接続を滑らかにする)、`merge_faded_planes` (チャンネルごとの音声をフェードして `f32-planar` へ戻す) を使う。
 
 `playout::scheduler` は目標の時刻に従って音を並べ、間に合わない音は時間圧縮で目標へ戻す。
+`AudioPlayoutInput::timestamp_us` が `None` の音 (TIMESTAMP が無い、時刻の候補を区別できない) は到着基準で直前の音の終わりへつなぎ、媒体時刻と再生時刻の対応を残さない。`AudioPlayoutDecision::Drop` は予約の上限を超えた音だけであり、順序が逆転した古い音を捨てるかは呼び出し側が `playout::reservation_order` で決め、捨てた数は `record_media_drop` で数える。
 `schedule` は計画 (`AudioPlayoutPlan`) を返すだけで、予約位置も統計も進めない。
 呼び出し側が時間圧縮、時間伸長、サンプルへの丸めを適用して出力へ積んだ後に、実際の
 開始位置と長さ (`AudioPlayoutCommit`) で `commit` する。`commit` は `AudioPlayoutPlay`
@@ -1889,8 +1960,12 @@ fn reset(&mut self)
 圧縮の不感帯は `AudioPlayoutInput::stretch_min_us` (無ければ `AUDIO_PLAYOUT_STRETCH_MIN_US` の 20 ms) であり、時刻基準と到着基準の両方が使う。呼び出し側が `PlayoutTimeline::compression_deadband_us` の値 (5〜20 ms) を渡す。低遅延の指定があるときは、学習前の不感帯も下限の半分 (5〜20 ms) に抑える。
 並べすぎの判定は、時刻基準では `delay_us` と `presentation_delay_us` の大きい方に、到着基準では `arrival_delay_us` に、`AUDIO_PLAYOUT_BACKLOG_US` (250 ms) を足した値を超えるかで行う (遅れが 50 ms のとき合計 300 ms = `AUDIO_PLAYOUT_MAX_DELAY_US`)。上限は時間圧縮の成否に関係なく、未加工の音の終端で検査する。
 
-`playout::buffer` は復号したフレームを目標表示時刻に合わせて選ぶキューである。`select_nearest` は、目標表示時刻から `max_late_us` より古いフレームを `dropped` として返し、`target - max_late` から `target + tolerance` の範囲で目標に最も近い 1 枚を `draw` として選ぶ (同距離なら先に積んだ方)。
-選んだフレームより前のフレームも `dropped` として返す。`draw_late` は選んだフレームの表示時刻が `target - tolerance` より古い場合に true になる (遅れて提示する逃げ道を使ったとき)。目標に合うフレームが無く未来のフレームだけなら `draw` は None になり、何も描かずに待つ。表示時刻を決められないフレームと、積んだときの世代が今と違うフレームは届いた順に 1 枚ずつ描く。上限 (`TimelineConfig::video_queue_limit`) を超えたフレームは `enqueue` が古い方から返す。
+`playout::buffer` は復号したフレームを目標表示時刻に合わせて選ぶキューである。
+`select_nearest` は、目標表示時刻から `max_late_us` より古いフレームを先に `dropped` として捨て、`target - max_late` から `selection_target + tolerance` の範囲で `selection_target_us` に最も近い 1 枚を `draw` として選ぶ (同距離なら先に積んだ方)。
+`selection_target_us` は鳴っている音声の媒体位置で補正した選択の目標であり、補正しないときは `target_us` と同じ値を渡す。破棄の期限と遅れの判定は補正前の `target_us` で行う。
+選んだフレームより前のフレームも `dropped` として返す。`draw_late` は選んだフレームの表示時刻が `target - tolerance` より古い場合に true になる (遅れて提示する逃げ道を使ったとき)。
+目標に合うフレームが無く未来のフレームだけなら `draw` は None になり、何も描かずに待つ。期限切れを捨てた後の先頭が表示時刻を決められないフレーム (積んだときの世代が今と違うフレームを含む) なら、それを同じ機会に描く (届いた順に 1 枚ずつ)。
+上限 (`TimelineConfig::video_queue_limit`) を超えたフレームは `enqueue` が古い方から返す。
 moqt-rs には vsync が無く、呼び出し側のループ周期 (example は 1 ms) ごとに 1 枚選ぶ。`MAX_PRESENTATION_LAG_US` (20 ms) は「表示時刻を過ぎたフレームを 20 ms まで遅れて描く」上限ではなく、表示できるフレームが無いときだけ遅れて提示する逃げ道の上限である。提示遅延がある出し先 (moqt-js の generator 経路に相当) では、その分を足した値を `max_late_us` へ渡す。
 
 `media_clock` はデバイスが返すメディア時刻を Unix epoch の壁時計へ換算する。`observe` で「壁時計 − メディア時刻」の最小値を目標にし、`to_wall_clock_us` でその目標へ向けて 1 回の換算につきメディア時刻の差の半分未満だけ動かす (換算した TIMESTAMP が戻らない)。
@@ -1912,6 +1987,9 @@ A/V 同期も `observe` のたびに動き、共有する表示時刻の下限�
 映像の表示実績は、呼び出し側が描画を観測した時刻 (example は `poll_events()` の後) で
 `record_presentation` へ記録する。write 時刻でも、画面に出た時刻でもない。
 `skew_us(now_us)` の鮮度は、実績の新しい方ではなく渡した現在時刻で測る。
+`audio_output_skew` は最後に提示した時刻付きの映像の提示時刻で、呼び出し側が引いた音声の媒体位置 (実音か補間か) と照合する (`record_untimed_video_presentation` の後は照合しない)。
+同期の根拠には、各トラックの新しい復号出力が必要である。寿命はフレーム間隔の 3 倍 (500〜5,000 ms、間隔が不明なら 5,000 ms) であり、どちらかが失効すると共有の判定は `Unobserved` になり、停止した相手に合わせた補償を失効の時刻から毎秒 20 ms で戻す。復帰した側は到着間隔と媒体時刻の進行が揃うまで同期に使わない。同期の時計は復号出力、出力の先行量、到着基準の深さの観測だけで進み、表示の実績では進まない。媒体時刻が進まない出力と、壁時計が戻った出力は学習しない。
+`has_timestamp_discontinuity` は観測を加えずに TIMESTAMP の段差を判定する。`discard_audio_output_observations` は出力の時計を取り直したときに音声の実績、残差、到着基準の深さ、実出力の先行量を捨てる。実出力の先行量は新しい観測が無くても 1 秒で失効する。
 moqt-js 0885 の `presentationLatencyTicks` (推定表示時刻) は移植しておらず、推定は
 選択の目標にだけ使う。表示の遅れの上限 (`MAX_PRESENTATION_LAG_US`) は映像が遅れて
 描かれる量の上限であり、A/V のずれ (`skew_us`) にそのまま現れる。
@@ -1923,8 +2001,13 @@ moqt-js 0885 の `presentationLatencyTicks` (推定表示時刻) は移植して
 受ける。
 (復号の出力の時刻 − TIMESTAMP) が基準から 2 秒以上離れると基準を取り直して `generation` が進む。
 
-`playout::timing` は再生の観測値を記録して分布と累積を返す。`record_play` でスケジューラが決めた音を、`record_miss` で鳴らさなかった音を、`record_stopped` で停止時に切った予約を記録し、`snapshot` で余裕、鳴り始め、遅れの p50 / p95 / max と累積を読む。
-`record_gap` は補間で埋まらなかった区間、`record_rendered_gap` と `record_rendered_boundary` は出力側が実際に描画した未補間区間とバッファ境界の段差を記録する。`pending_us` / `pending_end_us` で停止時に鳴らし切るまでの残りを読める。`stretch_unavailable_frames` は時間圧縮も補間も使えないサンプルレート (8 kHz / 16 kHz / 32 kHz / 48 kHz / 44.1 kHz 以外) の音の数である。
+`playout::timing` は再生の観測値を記録して分布と累積を返す。`record_play` でスケジューラが決めた音を、`record_miss` で鳴らさなかった音を、`record_stopped` で停止時に切った予約を記録し、`snapshot` で余裕、鳴り始め、遅れの p50 / p95 / max と累積を読む。鳴らさなかった理由は `Backlog` / `StaleMedia` (順序が逆転した古い音) / `CatchUp` / `Error` / `Stopped` である。
+停止台帳 (まだ鳴り終わっていない予約) は、記録時刻ではなく予約と同じ軸で出力が実際に鳴らした位置 (`output_position_us` / `position_us`) で刈る。刈る位置は戻らず、上限は `MAX_PENDING_RESERVATIONS` (2,048 件) である。既存の空きへの差し込みを持つ出力は `record_repair_scheduled` / `record_repair_result` で受理された分だけを台帳へ入れ、拒否を `repair_rejected_*` に数える。
+`record_gap` は補間で埋まらなかった区間 (moqt-rs の FIFO 出力で予約時に材料化する経路の計器)、`record_rendered_gap` と `record_rendered_boundary` は出力側が実際に描画した未補間区間とバッファ境界の段差を記録する。`pending_us` / `pending_end_us` で停止時に鳴らし切るまでの残りを読める。`stretch_unavailable_frames` は時間圧縮も補間も使えないサンプルレート (8 kHz / 16 kHz / 32 kHz / 48 kHz / 44.1 kHz 以外) の音の数である。
+
+`playout::render_position` と `playout::output_sync` は、実際に出力したサンプルの位置と音声の媒体時刻の対応を持つ。媒体時刻を持たせるのは未加工の実音と、実音の直後に連続する補間だけであり、未知の区間は補外しない。`AudioOutputSync::position_at` は出力の位置に鳴る媒体位置を返し、`video_selection_target_us` はそれを映像の提示時刻へ換算した値で選択の目標を補正する (表示周期の半分と 20 ms の小さい方まで)。
+
+`playout::reservation_order` は予約の出力順と媒体上の未確定区間を分ける。後続の音は未着の音を待たずに予約し、遅着した古い音は既に空いている区間に全体が入り、先頭をまだ書ける場合だけ差し込む (`Repair`)。差し込めない古い音は `Drop` であり、新しい音の後ろへ追記しない。FIFO の出力では書ける位置が直前の予約の終端以降になるため差し込みは起きない。
 
 `MessageError` は `Clone` 不可。後段へ持ち回る場合は再構築を検討する。
 

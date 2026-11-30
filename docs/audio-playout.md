@@ -2,9 +2,9 @@
 
 このドキュメントは、moqt-rs の `playout` モジュールの現在の設計と、moqt-js からの移植の履歴を残すものである。
 
-- 移植元: moqt-js。playout の実装は `f6a171e8` (2026-11-09) の状態を対象にした
+- 移植元: moqt-js。playout の実装は `6f70370e` (2026-11-30) の状態を対象にした
 - 移植先: moqt-rs
-- 履歴は 4 回に分かれる。2026-10-20 の見直し (qmux 経由の音声のプチプチ)、2026-10-22 の追加移植 (moqt-js 0879〜0883)、2026-11-01 の追加移植 (moqt-js `f770493d..6da25d10`)、2026-11-09 の追加移植 (moqt-js `6da25d10..f6a171e8`)
+- 履歴は 5 回に分かれる。2026-10-20 の見直し (qmux 経由の音声のプチプチ)、2026-10-22 の追加移植 (moqt-js 0879〜0883)、2026-11-01 の追加移植 (moqt-js `f770493d..6da25d10`)、2026-11-09 の追加移植 (moqt-js `6da25d10..f6a171e8`)、2026-11-30 の追加移植 (moqt-js `f6a171e8..6f70370e`)
 
 数値は特に断らない限り moqt-js 側の実リレー計測による。moqt-rs の実リレーでの計測はまだ行っていない。moqt-rs の実装は no_std + alloc の Sans I/O であり、時刻は i64 のマイクロ秒で扱う。moqt-js はミリ秒の浮動小数で計算するため、判定に影響し得るのは 1 マイクロ秒未満の差だけである。
 
@@ -42,13 +42,22 @@
 - 基準の差が、表示の遅れの上限から決まる閾値を超えるときと、50 ms (`TIMELINE_BASE_DRIFT_US`) を超えて動き続けている (TIMESTAMP が壁時計からずれている) ときは、基準を共有しない。解除は 30 秒保持するが、原因が去って差が戻った状態が 2 秒続いたら保持を待たずに戻す
 - 音声が基準を共有できないときは、同期を止めずに映像だけを音声の到着基準の遅れへ合わせる。止めると相対関係を見る相手がいなくなり、A/V がずれたまま残る
 - ドリフトした側の TIMESTAMP は使わず、`present_us` が None を返す。呼び出し側はそのトラックを到着基準で並べる
+- 同期の根拠には、両トラックの新しい復号出力が要る。観測の寿命はフレーム間隔の 3 倍を 500〜5,000 ms に切った値 (間隔が不明なら 5,000 ms) であり、どちらかが失効すると共有の判定は `Unobserved` になる。停止した相手に合わせて足した補償は、失効した時刻から毎秒 20 ms で戻す。復帰した側は、到着間隔と媒体時刻の間隔が揃う (2 倍以内) まで同期に使わない
+- 同期の制御の時計 (`sync_input_clock`) は、復号出力、実出力の先行量、到着基準の深さの観測だけで進め、戻らない。表示の実績 (`record_presentation*`) では進めない。過去に描画した音声の通知や、未来の推定提示時刻で減衰の予算を二重に使わないためである
+- 直前の観測より媒体時刻が進まない出力、壁時計が戻った出力、失効の後に期限より前の壁時計で届いた出力は学習しない。同じ媒体時刻の到着を窓へ入れ続けると、正常な最小値が窓から消えて復帰を時計の段差と取り違える
+- TIMESTAMP の段差は `has_timestamp_discontinuity` で観測を加えずに判定できる。同じか古い TIMESTAMP は、後退量に「経過時間とフレーム間隔の小さい方」を足した値が 2 秒未満なら段差とみなさない
+- 実出力の先行量は、新しい観測が無くても時刻の進む入口 (復号出力、到着基準の深さ) で 1 秒の窓から外し、窓が空なら未観測へ戻す
+- 出力の時計を取り直したときは `discard_audio_output_observations` で音声の実績、残差、到着基準の深さ、先行量を捨てる。`reset_track(Audio)` は音声の世代 (`audio_presentation_epoch`) を進める
+- 鳴っている音声の媒体位置で映像を選ぶ目標を補正する (`output_sync::video_selection_target_us`)。補正は表示周期の半分と 20 ms の小さい方までであり、共有の目標遅延、映像の破棄期限、音声の予約は変えない。`targetLatency` を指定しているとき、基準を共有していないとき、位置が分からないときは補正しない。最後に提示した時刻付きの映像と、その提示時刻に鳴っていた音声の媒体位置の差は `audio_output_skew` で読める
 
 ### 欠落と補間
 
 - moqt-rs の出力 (`raw_player`) は FIFO であり、隙間を積まないと後続が早く鳴って出力が枯れる。そのため隙間は書き込みの前に必ず材料化する (`gap::materialize`)。材料化するのは前の音の終わりから今回の開始までの全長であり、下限や上限で切り捨てない
 - 隙間は先頭から続き音で埋める。続き音は `expansion::expand_audio` が作る最大 100 ms の音であり、周期が確かな音では `stretch::conceal` の周期補間、それ以外は `predictor::generate_unvoiced` の線形予測へ非周期の励振を入れて合成する。生成した音は最新の実音の RMS とピークを超えないように抑える
 - 続き音の材料にする直前の実音の末尾 30 ms は `PlayedAudioHistory` として保持する (example の実装)。moqt-js の `AudioRenderConcealer` と同じく、隙間の材料化の `previous` と時間伸長の `history` へ渡す。履歴に入れるのは実音だけで、隙間の材料化で作った音は入れない。サンプルレートやチャンネル数が変わったときと、媒体時刻が 1 µs を超えて飛んだとき (欠落、配信元の切り替え、時刻の巻き戻り) は作り直す
-- 隙間の先頭は、直前の音の最終サンプル (続き音があるときはその先頭の値) から 0 へ向かう重みで繋ぐ。続き音が隙間の後ろ 2 ms まで続くときは、隙間の末尾を 0 へ落とさず、`splice_fade::cross_fade_head` で今回の音の先頭へクロスフェードする。続き音が届かないときだけ 2 ms のフェードで 0 へ落とす
+- 続き音は `splice_fade::smooth_splice_head` で直前の音へ接続し、末尾 2 ms を描画前に 0 へ減衰させる (moqt-js の `fadeExpansionTail`)。欠落と復帰で同じ波形を読むため、補間の上限付近 (約 99.75 ms) の欠落から戻る境界に段差を残さない。続き音を作れないときは、直前の最終サンプルを 2 ms 並べた音を同じく減衰させる (最終サンプルから 0 への線形の減衰になる)
+- 今回の音の先頭は、続き音の `[隙間の長さ, 隙間の長さ + 2 ms)` (続き音の範囲外は 0) から 2 ms でクロスフェードする (moqt-js の merge)。続き音が隙間を覆いきれないときも同じ式で 0 からの立ち上がりになる
+- 非周期音の続き音は、長い履歴 (最大 30 ms) から線形予測の係数を求め、実音の末尾 5 ms の予測残差から励振の大きさを求める。直前 5 ms からの音量の傾きと既定の減衰 (6.25 ms で 0.9 倍) の小さい方で、予測を続けるほど音量を下げる。末尾 5 ms が完全な無音なら続き音も無音にする。周期音の音量は、周期の谷を発声の終わりと誤認しないよう、周期全体を含む今回の実音で制限する (WebRTC NetEq Expand の `AnalyzeSignal` / `Process` を参考にした。ビット一致ではない)
 - 時間圧縮は波形のピッチ周期 1 つ分を削る操作である。周期は 4 kHz へ間引いた信号の自己相関から求めて放物線補間で端数を出し、削る位置はクロスフェードで波形を打ち消さない位置を探す (`stretch::compress`)。削る長さは周期で決まり、要求では選べない
 - 再同期で到着基準の深さが浅くなったときは、時間伸長で戻す。`stretch::preemptively_expand` は 20 ms 以上の音では直前の実音 10 ms と今回の実音を重ね、20 ms 未満の音では最大 30 ms の履歴で求めた周期を今回の音の先頭で重ねる (NetEq の PreemptiveExpand と同じ重ね合わせであり、上流全体の移植ではない)。scheduler は到着基準で予定が到着 + 再生の遅れより不感帯以上に前になっているときに `expand_us` を要求し、実際に伸ばした長さは確定する実際の長さに含める
 - 隙間の区間は、予約できる最も早い時刻より前の分 (補間できない)、補間してよい長さ、上限を超えて無音で残る分に分けて返す。補間の上限は 100 ms、最小は 500 µs である。500 µs 以下の隙間は補間せず、前の音の終わりへ揃えて 1〜2 サンプルの無音を作らない
@@ -64,7 +73,9 @@
 - 目標から 500 ms (`AUDIO_PLAYOUT_MAX_LATENESS_US`) を超えて離れ、かつ音が途切れているときは、目標を到着基準へ置き直す。音がまだ鳴っている間は並べ直さない (続きが前へずれる)
 - 到着基準では、最初の音の基準を「到着した音がまだ鳴っていない位置 + 再生の遅れ」に置き、以後は TIMESTAMP の間隔どおりに並べる。過ぎてから届いた音は今から鳴らせる最も早い時刻へずらし、目標の深さを再度足さない。予定が到着 + 再生の遅れより不感帯以上に前なら、時間伸長して深さを戻す
   - example はこの「到着した音がまだ鳴っていない位置」に、音を受け取った時点の壁時計 (`now_us`) を渡す。moqt-js の `arrivalSeconds` は `AudioContext` の出力位置であり、moqt-rs には出力時計との対応が無いため受信時刻で代用する。媒体の PTS は渡さない
-- 並べる音が溜まりすぎているときだけ捨てる (`Drop` の理由は `Backlog`)。timestamp 経路では `delay_us` と `presentation_delay_us` の大きい方に、到着基準では `arrival_delay_us` に、それぞれ 250 ms (`AUDIO_PLAYOUT_BACKLOG_US`) を足した値を上限とする。**上限は時間圧縮の成否に関係なく、未加工の音の終端で検査する。** 圧縮が成立しない波形でも保持量が増えすぎないようにするためである
+- TIMESTAMP の無い音と、時刻の候補を区別できない音 (`AudioPlayoutInput::timestamp_us` が None) は、到着基準で直前の音の終わりへつなぎ、確定しても媒体時刻と再生時刻の対応 (基準) を残さない。次の音に偽の時刻差の穴を作らない
+- 予約の前に、媒体の順序が逆転した古い音かを `reservation_order::AudioReservationOrder` で確かめる。遅着した古い音は既に空いている区間へ全体が入り、先頭をまだ書けるときだけ差し込む。moqt-rs の出力は FIFO であり、書ける位置が直前の予約の終端以降になるため差し込みは起きず、古い音は新しい音の後ろへ追記せずに `StaleMedia` として捨てる (媒体位置を戻さない)。捨てた音は時間軸へ観測しない。example の pipeline は送出済みより古い TIMESTAMP の Object を復号の前に捨てるため、ここで捨てるのは世代や形式をまたいだ逆転の取りこぼしである
+- 並べる音が溜まりすぎているときだけ捨てる (`AudioPlayoutDecision::Drop`)。timestamp 経路では `delay_us` と `presentation_delay_us` の大きい方に、到着基準では `arrival_delay_us` に、それぞれ 250 ms (`AUDIO_PLAYOUT_BACKLOG_US`) を足した値を上限とする。**上限は時間圧縮の成否に関係なく、未加工の音の終端で検査する。** 圧縮が成立しない波形でも保持量が増えすぎないようにするためである
 - moqt-rs の出力は FIFO であり、出力が枯れている間は前の音の終わりを今へ進める必要がある。そのため moqt-js には無い `note_underrun` を持つ
 
 ### 音声だけの購読
@@ -75,8 +86,9 @@
 
 ### 停止と drain
 
-- 再生を止めるときは、予約した音を鳴らし切るまで待つ (drain)。終える条件は「再生機器の再生サンプル数 >= 積んだサンプル数」かつ「今 >= 最後の予約の終端」であり、どちらかが満たされなくても待ち時間の上限に達したら終える
-- 待ち時間は「最後の予約の終端 − 今 + 余裕 100 ms」を上限 300 ms で切った値である。上限で切った分は、`record_stopped` が予約したまま鳴らなかった音として計器に残す
+- 再生を止めるときは、予約した音を鳴らし切るまで待つ (drain)。終える条件は「再生機器の再生サンプル数 >= 積んだサンプル数」かつ「出力が鳴らした位置 >= 最後の予約の終端」であり、どちらかが満たされなくても待ち時間の上限に達したら終える
+- 出力が鳴らした位置は、最後の予約の終端から積んだまま鳴っていない長さを引いた、予約と同じ軸の値である (example の `output_position_us`)。停止台帳 (`pending_us` / `pending_end_us` / `record_stopped`) もこの位置で刈る。壁時計で刈ると、出力が止まっている間も鳴ったことになる (moqt-js は `getOutputTimestamp()` の位置で刈る)
+- 待ち時間は「最後の予約の終端 − 出力が鳴らした位置 + 余裕 100 ms」を上限 300 ms で切った値である。上限で切った分は、`record_stopped` が予約したまま鳴らなかった音として計器に残す
 - 復号前遅延を移植していないため、flush した Object の復号出力を待つ条件は無い
 - `AudioPlayer::stop()` は `record_stopped` の後に呼ぶ。計器が読む値を失わないためである
 - 結果は停止時のログ (`Audio playout drained: pending=...ms requested=...ms waited=...ms cut=...ms`) と、5 秒ごとのログの `drain=pending_ms=... requested_ms=... waited_ms=... cut_ms=...` で読める。`pending_ms` は開始時に鳴り終わっていなかった長さ、`requested_ms` は待つと決めた時間、`waited_ms` は実際に待った時間、`cut_ms` は鳴り終わらずに切った長さである
@@ -92,7 +104,9 @@
 - `stretch_unavailable_frames` は時間圧縮、補間、伸長が使えないサンプルレートの音の数である。moqt-js の `sampleRateMismatchFrames` / `contextSampleRate` / `decodedSampleRate` は出力側の PCM キューのレート変換用の計器であり、moqt-rs は `playout::resample` を呼び出し側が使うかどうかを知らないため移植していない
 - 同期ずれの鮮度は、実績の新しい方ではなく、呼び出し側が渡す現在時刻 (`skew_us(now_us)`) で測る。両方の出力が止まった後も過去の値を返し続けないためである
 - 実際に描画した未補間区間とバッファ境界の段差は、`record_rendered_gap` と `record_rendered_boundary` で記録できる。停止時に鳴らし切るまでの残りは `pending_us` と `pending_end_us` で読める
-- 穴の計器は、材料化した隙間の全長から実際に補間した長さを引いた「補間で埋まらなかった長さ」を数える。moqt-js の `gapCount` / `gapMs` と同じ意味である。予約できる最も早い時刻より前だった前置きは `unrecoverable_gaps` として別に数える
+- 穴の計器は、材料化した隙間の全長から実際に補間した長さを引いた「補間で埋まらなかった長さ」を数える。moqt-js の `gapCount` / `gapMs` と同じ意味である。予約できる最も早い時刻より前だった前置きは `unrecoverable_gaps` として別に数える。moqt-js は予約時に隙間を判定する経路を無くしたため `unrecoverableGap*` を削除したが、moqt-rs は FIFO 出力の前に予約時に材料化するため残す (`record_rendered_gap` は描画済みの区間であり、`unrecoverable_*` には数えない)
+- 鳴らさなかった理由は `Backlog` / `StaleMedia` / `CatchUp` / `Error` / `Stopped` である。`StaleMedia` は順序が逆転した古い音を未確定の空きへ差し込めなかった数と長さである。`unplanned_frames` は moqt-js と同じく削除した
+- 既存の空きへの差し込みを持つ出力のために、`record_repair_scheduled` / `record_repair_result` と `repair_scheduled_frames` / `repair_rejected_frames` / `repair_rejected_us` を持つ。受理が分かった差し込みだけを停止台帳へ入れる。moqt-rs の example (FIFO) は差し込まないため使わない
 
 ## 移植の履歴
 
@@ -322,23 +336,120 @@ moqt-rs へ移したのは、予約の計画と確定、予約の上限、短い
   `minDelayMs` は moqt-rs ではライブラリの `TimelineConfig::audio_min_delay_us` と、
   example の `--audio-min-delay-ms` (0〜100 ms、既定 50 ms) で選ぶ
 
+### 2026-11-30 の追加移植 (moqt-js `f6a171e8..6f70370e`)
+
+moqt-js が、欠落中の A/V 同期 (2026-11-22)、低遅延再生の欠落回復と同期 (2026-11-30)、
+欠落補間の雑音 (2026-11-30) を調べて直した変更を移した。moqt-js の調査記録は
+`docs/investigations/playout-loss-av-sync-2026-11-22.md`、
+`playout-deadlines-and-sync-2026-11-30.md`、`playout-validation-2026-11-30.md`、
+`playout-audio-noise-2026-11-30.md` にある。対象は `src/playout` を変えた次のコミットである。
+
+- `6962a758`: 音声の出力先行量を新しい観測が無くても期限切れにする
+- `446fac28`: 同期補償の減衰で制御時刻が逆行しないようにする (最終版は観測時計に置き換わった)
+- `d478aa0f` / `13d1363c`: 可変長の音声でも直前の終端から欠落時間を計測する
+- `415f7938`: 欠落中も音声の媒体位置を観測し映像の選択へ反映する
+- `2b598b11`: 低遅延再生の欠落回復と A/V 同期を改善する
+- `6f70370e`: 音声の欠落補間で生じる雑音を抑制する
+- `src/audioPublishCatchUp.ts` (moqt-rs では `playout::publish_catch_up`) の `0f2d0eb8` / `2a8c27fc` / `97c2774d`
+
+#### 同期の相手の鮮度 (timeline)
+
+- 調査では、映像を 5 秒で止めて音声だけを 60 秒まで進めても基準の共有が真のままで、
+  音声の予算 50 ms に映像由来の 80 ms が残っていた。トラックが構成上あることと、同期に
+  使える新しい相手がいることを分けた
+- 各トラックの同期の根拠 (`SyncObservation`) に寿命を持たせ、どちらかが失効したら補償の
+  計算を止めて、失効した時刻から毎秒 20 ms で戻す。寿命と復帰の再確認は「現在の設計」に書いた
+- 同期の制御の時計を、復号出力と出力時計の観測だけで進む単調な時計にした。以前は音声の
+  実績を記録すると最後の到着時刻で、映像の実績を記録すると提示時刻で制御を進めており、
+  古い時刻で戻すと同じ区間の減衰予算を二度使っていた
+- 共有の解除は、読み出し専用の判定 (`drifted_stream` = 現在の判定 ?? 保持) と、保持を進める
+  判定 (`update_unshared_stream`) に分けた。保持の満了も観測時計で測る
+- `has_timestamp_discontinuity`、`audio_output_skew`、`record_untimed_video_presentation`、
+  `discard_audio_output_observations`、`audio_presentation_epoch` を追加した
+
+#### 予約の順序と古い媒体 (scheduler、reservation_order、timing)
+
+- 調査では、媒体時刻 0 / 40 / 20 ms の音が 50 / 90 / 110 ms に予約され、出力の位置が進む
+  のに媒体位置が約 40 ms 戻っていた。予約の出力順と媒体上の未確定区間を分ける
+  `AudioReservationOrder` を移植した (moqt-js の `audioReservationOrder.ts`)
+- 遅着した古い音は既に空いている区間に全体が入り、先頭をまだ書ける場合だけ差し込む。差し込め
+  ない古い音は `StaleMedia` として捨て、新しい音の後ろへ追記しない。正常時の待ちは増やさない
+- スケジューラは時刻の候補を区別できない音 (`timestamp_us: None`) を出力の末尾へつなぎ、
+  基準を残さない。捨てる理由は予約の上限だけになったため `AudioPlayoutDropReason` を削除し、
+  古い音を捨てた数は `record_media_drop` で数える。`AudioPlayoutConfig` の `backlog_us` と
+  `stretch_min_us` は moqt-js と同じく設定から外した (不感帯は音ごとに渡す)
+- 計器の停止台帳を、予約と同じ軸で実際に鳴った位置で刈るようにした。刈る位置は戻さず、
+  上限は 2,048 件である。差し込みの受理と拒否の計器も移した
+
+#### 欠落中の媒体位置と映像の選択 (render_position、output_sync、buffer)
+
+- 調査では、欠落中に新しい音声の実績が無く、`skew_us` が小さくても補間区間で同期を観測した
+  ことにならなかった。実際に出力したサンプルの位置と媒体時刻の対応を持つ
+  `AudioRenderPosition` と `AudioOutputSync` を移植した。媒体時刻を持たせるのは未加工の実音と、
+  実音の直後に連続する補間だけであり、時間伸縮や混合の区間、未知の区間は補外しない
+- `PlayoutBuffer::select_nearest` に選択の目標を足した。距離と未来側の許容幅にだけ補正後の
+  目標を使い、破棄の期限と遅れの判定は補正前の目標で行う。期限切れを先に捨ててから、残った
+  先頭が時刻なしならそれを同じ機会に描く
+- example (moq-sub) は、積んだ累積サンプル数を出力の位置とし、積んだ時点で区間を記録する。
+  映像の目標に鳴るサンプルの位置は「鳴らし終えたサンプル数 + (目標 − 今) × レート」で求める。
+  moqt-js の DevTools と同じく、直接出力どうしなので補正を常に有効にする
+
+#### 欠落補間の雑音 (expansion、gap)
+
+- 調査では、発話の末尾が 5 ms 無音へ戻っていても、直前 20 ms の音量で雑音を合成していた
+  (-29.79 dBFS)。非周期の長い欠落の最後 20 ms も -33.33 dBFS 残り、約 99.75 ms の欠落から
+  戻る境界に 0.124 の段差があった
+- 非周期音の励振を末尾 5 ms の予測残差から求め、減衰させる。末尾 5 ms が無音なら無音にする。
+  周期音の音量は周期全体を含む区間で制限する (5 ms の窓にすると 68 Hz の波形で補間全体が
+  弱くなったため、moqt-js は周期音を戻した)
+- 続き音の末尾 2 ms を描画前に減衰させ、復帰の混合でも同じ波形を読む。moqt-rs の材料化でも、
+  moqt-js の測定と同じ値になることを単体テストで確かめた (段差 44.1 kHz で 0.00144、
+  48 kHz で 0.00132。68 Hz の欠落中央の誤差電力比 -24.9 dB)
+- moqt-rs の `gap::materialize` は従来、100 ms を超える欠落で続き音の終わり (約 0.25) から
+  無音へ段差が残っていた。末尾の減衰で直った
+
+#### 追いつきの欠落の計測 (catch_up、publish_catch_up)
+
+- 受信側の追いつきで飛んだ音を、直前の timestamp ではなく直前の音の終端からの差で測る。
+  可変長の音声で 1 音の長さを引く計算がずれないようにする
+- 配信側の追いつきで、破棄区間を覆う出力を対応なしとして扱う。長さをミリ秒の切り捨てから
+  マイクロ秒の整数に変え、moqt-js の浮動小数の残差と同じ種類の対応のずれ (1 ms の記録が残る)
+  を直した。覆った範囲 (`covered`) を返す
+
+#### 移植しなかったもの
+
+- `AudioClockBridge` の停止検出と取り直しの保留、`audioDrainPositionMs`。moqt-rs は
+  `raw_player` の累積サンプル数から出力の位置を求める
+- `AudioRenderConcealer` の `insertRepairRange` と `AudioRenderQueue.insertRepair`。FIFO の
+  出力では積んだ区間へ差し込めない。差し込みの判定と計器はライブラリに移した
+- `decodeInputTimestamps` / `VideoDecodeInputs` の合成 timestamp と曖昧な時刻の判定。
+  moq-sub の復号は入力と 1 対 1 で対応し、曖昧な時刻が生じない
+- `mediaPlayout.ts` と `videoPlayoutSession.ts` の公開 API の整理 (`maxTrackedDecodeInputs`、
+  結果の型の統一、`syncToAudioOutput` の指定)。moqt-rs には相当する高レベル API の層が無く、
+  example が部品を組み立てる
+- `src/playout` の外 (`groupObjectOrderer.ts`、`videoDecodeOrder.ts`、`catchUpGate.ts` など) の
+  映像の順序待ちの期限、初回補完、キャッチアップ中の映像の非表示。moqt-rs の playout モジュールの
+  範囲外である
+
 ## 移植の範囲
 
 ### moqt-rs に移植したもの
 
 - `src/playout/timeline.rs`: 公開 API、基準の学習、音声の自動予算 (揺らぎの百分位 + 出力の先行量の clamp)、映像の表示の遅れ、遅延の内訳
-- `src/playout/timeline/sync.rs`: A/V 同期 (毎回の引き直し、補償上限、出力残差、共有の解除と復帰) と基準を共有しない判定
+- `src/playout/timeline/sync.rs`: A/V 同期 (毎回の引き直し、補償上限、出力残差、共有の解除と復帰、同期の相手の鮮度と停止した相手の補償の減衰) と基準を共有しない判定
 - `src/playout/timeline/config.rs`: 表示の遅れの上限を求める設定計算
-- `src/playout/scheduler.rs`: 鳴らす時刻の決定 (timestamp 経路と到着基準)、時間圧縮の要求、再同期後の時間伸長の要求、隙間の 3 分割、終端の確定、統計
+- `src/playout/scheduler.rs`: 鳴らす時刻の決定 (timestamp 経路と到着基準、時刻の候補を区別できない音)、時間圧縮の要求、再同期後の時間伸長の要求、隙間の 3 分割、終端の確定、統計
+- `src/playout/reservation_order.rs`: 予約の出力順と媒体上の未確定区間、遅着した古い音の差し込みと破棄の判定
+- `src/playout/render_position.rs` / `src/playout/output_sync.rs`: 実際に出力したサンプルの位置と媒体時刻の対応、映像の選択目標の補正
 - `src/playout/stretch.rs`: 時間圧縮 (端数周期、削る位置の選択、短いフレームの履歴解析)、時間伸長 (`preemptively_expand`)、周期補間 (`conceal`)、44.1 kHz の解析対応
 - `src/playout/expansion.rs`: 出力側で生成する最大 100 ms の続き音 (周期補間と非周期合成の使い分け、音量の制約)
 - `src/playout/predictor.rs`: 12 次の線形予測と非周期励振の数値カーネル
 - `src/playout/gap.rs`: FIFO 出力のための隙間の材料化
 - `src/playout/splice_fade.rs`: 端のフェード、隙間の直線補間、続き音から実音へのクロスフェード、`f32-planar` の統合
-- `src/playout/timing.rs`: 再生の観測値 (分布、累積、穴、境界の段差、枯れ、時間圧縮と補間を使えないサンプルレートの音) と、停止時の残りの計器
+- `src/playout/timing.rs`: 再生の観測値 (分布、累積、穴、境界の段差、枯れ、時間圧縮と補間を使えないサンプルレートの音、古い媒体、差し込み) と、出力の位置で刈る停止台帳
 - `src/playout/resample.rs`: ダウンサンプリングの Blackman 窓付き sinc と、1 ブロックのレート変換
 - `src/playout/catch_up.rs` / `src/playout/buffer.rs` / `src/playout/publish_catch_up.rs`: 追いつき (`AudioReceiveCatchUpObservation` は `now_us` / `lag_us` / `input_lag_us` / `duration_us` / `timestamp_us` をマイクロ秒で受ける)、表示待ちのキューと目標表示時刻に最も近いフレームの選択 (`select_nearest`)、配信側の追いつき
-- `crates/moq-sub`: 直前の実音 30 ms の履歴、実出力の先行量と到着基準の深さの観測、時間伸長と接続フェード、終端の確定と計器へ渡す順序、停止時の drain、映像の表示周期の実測と選択の目標、描画を観測した実績の記録、計器の出力
+- `crates/moq-sub`: 直前の実音 30 ms の履歴、実出力の先行量と到着基準の深さの観測、時間伸長と接続フェード、終端の確定と計器へ渡す順序、古い媒体の破棄と観測の順序、出力の位置で読む停止時の drain、積んだサンプルの媒体位置の記録、映像の表示周期の実測と選択の目標 (鳴っている音声の媒体位置で補正する)、描画を観測した実績の記録、計器の出力
 
 ### 移植対象外 (ブラウザ固有)
 
@@ -354,6 +465,7 @@ moqt-rs へ移したのは、予約の計画と確定、予約の上限、短い
 - `MediaPlayout` への入口の一本化。これはブラウザ向け公開 API の整理であり、moqt-rs には相当する入口クラスを追加していない。example が timeline / scheduler / timing / DSP を組み立てる
 - `PreDecodeDelayQueue` / `PreDecodeDelayStage` / `decodeInputTimestamps`。復号の手前で待つ制御と、復号入力の時刻の対応表を持たない
 - `timedValues` / `videoPlayoutSession`。moqt-rs には相当する高レベル API の層が無い
+- `audioPlayoutSession` の差し込み (`playReorderedAudio`)。FIFO の出力では積んだ区間へ書けないため、example は差し込まずに古い媒体として捨てる。判定と計器はライブラリにある
 
 ## 既知の差異と限界
 
@@ -367,7 +479,10 @@ moqt-rs へ移したのは、予約の計画と確定、予約の上限、短い
 - **穴の計器の意味は moqt-js に揃えた。** moqt-rs の `gaps` / `gap_total_us` は、材料化した隙間の全長 (`total_gap_us`) から実際に補間した長さを引いた「補間で埋まらなかった分」である。材料化した全長は補間の材料を作るための長さであり、穴としては数えない
 - **直前の実音の履歴は、欠落の直後だけ 30 ms 未満になり得る。** 媒体時刻が 1 µs を超えて飛んだら履歴を作り直すため、欠落や配信元の切り替えの直後は履歴が短くなる。moqt-js のリングバッファも実音だけを保つが、moqt-rs は媒体時刻の連続性で作り直す判定を明示的に行う
 - **TIMESCALE がある TIMESTAMP はメディア時刻として扱う。** LOC の TIMESTAMP は Timescale が無ければ Unix epoch からのマイクロ秒 (壁時計)、あれば (0 を含む) publisher のメディア時刻である。メディア時刻の音は壁時計と対応しないため、時間軸の基準の学習と到着基準の深さの観測には使わない
-- **基準の共有解除の保持の満了は、基準の差を記録した時刻から測る。** 片方のトラックが届かなくなると記録が止まり、満了の判断もその時点で止まる (moqt-js と同じ)。記録が再開すると、その間に経過した時間で判定する
+- **基準の共有解除の保持の満了は、同期の観測時計で測る。** 片方のトラックが届かなくなっても、もう片方の復号出力や出力時計の観測で時計は進み、保持は満了する (moqt-js と同じ)。ただし共有には両方の新しい観測が要るため、止まった側が戻るまでは `Unobserved` のままである
+- **出力の位置は積んだサンプル数から求める。** moqt-js は `AudioWorklet` が描画した範囲を出力時計で照合する。moqt-rs の example は FIFO へ積んだ時点で位置と媒体時刻の対応を記録し、映像の目標に鳴るサンプルを「鳴らし終えたサンプル数 + (目標 − 今) × レート」で求める。`total_samples_played` は SDL へ渡した位置であり、デバイスの出力遅延を含まない。そのため選択目標の補正は、moqt-js より出力遅延の分だけ音声の先の位置を引く
+- **TIMESTAMP の段差と配送順の逆転を区別しない。** moqt-js は Object の位置が分かるときに `has_timestamp_discontinuity` と位置の前進で区別する。moqt-rs の example は Object の位置を再生の経路へ渡していないため、TIMESTAMP の順だけで判定する。pipeline が送出済みより古い TIMESTAMP の Object を復号の前に捨てるため、再生の段で古い媒体として捨てることはまれである
+- **差し込みは起きない。** `AudioReservationOrder` は既存の空きへの差し込みを判定できるが、FIFO の出力では書ける位置が直前の予約の終端以降になるため、遅着した古い音は常に捨てる
 - **44.1 kHz は DSP が解析対応したが、実機の確認はしていない。** 操作できるのは 8 kHz / 16 kHz / 32 kHz / 48 kHz / 44.1 kHz であり、それ以外のレート (例: 96 kHz) の音は時間圧縮、補間、伸長が働かず、`stretch_unavailable_frames` に数える。44.1 kHz の AAC で時間圧縮、補間、伸長が動くことと、聴感 / 圧縮量は未確認である
 - **vsync が無いため、提示遅延が tick に量子化されない。** moqt-rs は `set_vsync(0)` で vsync を無効にしており、プログラムから見た表示周期は呼び出し側のループ周期 (example は 1 ms) である。moqt-js の `presentationLatencyTicks` に相当する値は持たない
 - **投入から描画を観測するまでの遅れは、まだ実測していない。** 1 ループ周期 (1〜3 ms と推定) の見込みである。example のログに分布を出す
@@ -395,10 +510,11 @@ moqt-rs へ移したのは、予約の計画と確定、予約の上限、短い
   ```bash
   rg -n "AudioDelayFeedback|AudioDelayManager|audio_only_arrival_delay|feedback_target|feedback_ceiling|arrival_delay_floor" src tests pbt crates docs README.md skills
   rg -n "confirm_stretch|confirm_expansion|confirm_concealment|confirm_playout_end|last_play\(|gap_start_us" src tests pbt crates README.md skills
+  rg -n "AudioPlayoutDropReason|unplanned_frames|refresh_unshared_state|clear_base_differences" src tests pbt crates README.md skills
   ```
 
   2 つ目は、moqt-js の計画と確定へ移した旧 API が残っていないことの確認である
-  (移植の履歴の記述は除く)。
+  (移植の履歴の記述は除く)。3 つ目は、2026-11-30 の追加移植で削除した型と計器の確認である。
 
 - 5 秒ごとの `Audio jitter buffer:` 行 (example) で次を読む。
   - `player_buffer` / `player_buffer_min`: 予算が足りているか。0 に張り付かない
@@ -409,8 +525,9 @@ moqt-rs へ移したのは、予約の計画と確定、予約の上限、短い
   - `unrecoverable_gaps` / `unrecoverable_gap_ms`: 予約できなかった前置き
   - `underruns` / `underrun_ms` / `underrun_max_ms`: 出力が枯れた回数と長さ
   - `skew_us`: A/V のずれが発散しない
+  - `audio_output_skew`: 最後に提示した映像と、その提示時刻に鳴っていた音声の媒体時刻の差 (音声が先行していれば正) と、照合に使った位置が実音 (`real`) か補間 (`concealed`) か。位置が分からないときは `none` であり、`none` の割合も読む
   - `slack_p50_p95` / `start_delay_p50_p95` / `lateness_p50_p95`: 予算を入れた後に悪化しない
-  - `missed_backlog` / `missed_stopped` ほかの理由別の捨て: 増えない
+  - `missed_backlog` / `missed_stale_media` / `missed_stopped` ほかの理由別の捨て: 増えない。`missed_stale_media` は順序が逆転した古い音を捨てた件数と長さである
   - `stretch_unavailable`: 時間圧縮も補間も使えないサンプルレートの音の数。8 kHz / 16 kHz / 32 kHz / 48 kHz / 44.1 kHz 以外 (例: 96 kHz) で増える
   - `audio_playout_correction`: 予約した予定に対する実際の出力の遅れ。先行量を予算へ入れた後に小さくなる
   - `played` / `played_ms`: `commit` で確定した、実際に鳴る長さの合計
@@ -423,7 +540,8 @@ moqt-rs へ移したのは、予約の計画と確定、予約の上限、短い
   - `presentation_residual=(p50=... p95=... max=...)`: 記録した表示時刻 − `present_us` が決めた表示時刻
   - `rendered` / `dropped` / `queue_full` / `late` / `resync` / `drain_recoveries` / `player_resyncs`: 再生機器が観測した描画、破棄、復帰の回数
 - `timeline.delay_breakdown` の `sharing_bases` / `unshared_reason` を、映像ありの購読で読む。共有が解除されたまま戻らないなら、基準の差かドリフトの判定を見る
-- A/V 同期の制御 (30 秒保持の満了と解除、skew の合成)、出力残差の平滑化 (四捨五入) は `tests/test_playout/timeline.rs` と `pbt/tests/prop_playout/timeline.rs` で固定している。直前の実音の 30 ms 履歴、時間伸長の適用、停止時の drain は `cargo test -p moq-sub` で固定している
+- A/V 同期の制御 (30 秒保持の満了と解除、skew の合成、停止した相手の補償の減衰と復帰の再確認)、出力残差の平滑化 (四捨五入) は `tests/test_playout/timeline.rs` と `pbt/tests/prop_playout/timeline.rs` で固定している。直前の実音の 30 ms 履歴、時間伸長の適用、停止時の drain、古い媒体の破棄、映像の選択目標の補正は `cargo test -p moq-sub` で固定している
+- 欠落補間の雑音の抑制 (無音へ戻った直後の欠落、非周期音の減衰、68 Hz の有声音の振幅、補間上限付近の復帰の段差) は `tests/test_playout/expansion.rs` と `tests/test_playout/gap.rs` で、moqt-js の Chromium での測定値と照合している
 - 映像の選択規則 (許容幅の境界、逃げ道で遅れて提示する上限、同じ目標に重なったとき、1 回 1 枚、未来のフレームだけなら描かない、世代の取り直し) は `tests/test_playout/buffer.rs` と `pbt/tests/prop_playout/buffer.rs` で固定している。選択の目標 (表示周期の実測への追随) と、描画を観測した分だけを実績に記録することは `cargo test -p moq-sub` で固定している
 - 同じ素材 / 同じリレーで qmux と QUIC 直接、映像あり / 映像なし、subgroup / datagram を比較する。qmux だけで `underruns` が増え、QMux の破棄警告が出ていなければ TCP の再送待ちによるバーストが原因である
 - moq-pub の `--target-latency` を 300〜500 ms にして症状が消えるかを見る。消えるなら遅延スパイクに対して目標遅延が不足している
@@ -447,3 +565,6 @@ moqt-rs へ移したのは、予約の計画と確定、予約の上限、短い
 - 120 fps 相当で同じ許容幅に 2 枚のフレームが入る頻度
 - 実リレーでの `skew_us` の実分布
 - 実リレーでの 90 秒以上の長時間の傾向
+- 鳴っている音声の媒体位置で映像の選択目標を補正したときの、欠落中と復帰後の A/V のずれ。`total_samples_played` がデバイスの出力遅延を含まないため、補正の向きと大きさを実機で確かめる必要がある。moqt-js も補正の有効 / 無効の比較はブラウザー内の測定だけである
+- 同期の相手の寿命 (フレーム間隔の 3 倍、500〜5,000 ms) が、実リレーの映像の停止や低 fps の配信で同期を不要に外さないこと
+- 欠落補間の雑音の抑制が、実際の発話 (摩擦音と有声音の混在) の聴感で効くこと。moqt-js の測定も合成音である

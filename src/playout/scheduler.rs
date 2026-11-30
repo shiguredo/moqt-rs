@@ -14,11 +14,17 @@
 //! マイクロ秒である。moqt-js は秒の浮動小数で計算するが、本実装はマイクロ秒の整数で計算し、
 //! 判定に影響しない 1 マイクロ秒未満の差だけを丸め誤差として許す。
 //!
-//! moqt-js の `src/playout/audioPlayout.ts` (HEAD `f6a171e8`) に対応する。moqt-js は出力側の
+//! moqt-js の `src/playout/audioPlayout.ts` (HEAD `6f70370e`) に対応する。moqt-js は出力側の
 //! `AudioWorklet` が実際の欠落を検出して補間するため、計画に補間の予約位置を持たない。
 //! moqt-rs の出力 (`raw_player`) は FIFO であり、隙間を書き込みの前に材料化しないと後続が
 //! 早く鳴って出力が枯れる。そのため計画には、材料化に使う隙間の全長と、補間してよい長さと、
 //! 予約できなかった前置きの長さを moqt-rs 側の追加情報として持たせる。
+//!
+//! TIMESTAMP が無い音と、時刻の候補を区別できなかった音
+//! ([`AudioPlayoutInput::timestamp_us`] が `None`) は、到着基準でいまの出力の末尾へつなぎ、
+//! 媒体時刻と再生時刻の対応 (基準) を残さない。逆順に届いた古い音を捨てるかどうか
+//! ([`crate::playout::reservation_order`]) は計画の前に呼び出し側が決め、捨てた音は
+//! [`AudioPlayoutScheduler::record_media_drop`] で数える。
 
 /// 再生の遅れの下限 (マイクロ秒)
 ///
@@ -64,8 +70,7 @@ pub const AUDIO_PLAYOUT_MIN_LEAD_US: i64 = 10_000;
 ///
 /// これは scheduler の既定値であり、時間軸が観測から求めた値
 /// ([`crate::playout::timeline::PlayoutTimeline::compression_deadband_us`]) を
-/// [`AudioPlayoutInput::stretch_min_us`] で渡すと、timestamp 経路だけそちらを使う。
-/// 到着基準の予約は経路の揺らぎを吸収するための余裕であり、この値のままにする。
+/// [`AudioPlayoutInput::stretch_min_us`] で渡すと、時刻基準と到着基準の両方でそちらを使う。
 pub const AUDIO_PLAYOUT_STRETCH_MIN_US: i64 = 20_000;
 
 /// 目標から離れすぎとみなす量 (マイクロ秒)
@@ -84,17 +89,29 @@ pub(crate) const AUDIO_PLAYOUT_MAX_LATENESS_US: i64 = 500_000;
 /// の半分未満のずれは、媒体時刻が跳んだとはみなさない (基準を取り直した回数に数えない)。
 pub(crate) const AUDIO_PLAYOUT_RESYNC_MIN_JUMP_US: i64 = 10_000;
 
+/// 連続予約の丸め誤差を吸収する範囲 (マイクロ秒)
+///
+/// 前の音の終わりとの差がこれ以下なら、その終わりへ揃えて 1〜2 サンプルの無音を作らない。
+/// 0.5 ms は 48 kHz で 24 サンプルである。前の音の終わりが今より過去なら、過去への予約に
+/// なるため揃えない。moqt-js の `AUDIO_PLAYOUT_SNAP_SECONDS` に対応する。
+pub const AUDIO_PLAYOUT_SNAP_US: i64 = 500;
+
 /// 補間する隙間の下限 (マイクロ秒)
 ///
-/// これ以下の隙間は補間せず、無音のまま残す。以前は 5 ms だったが、実リレーの収録では
-/// 5 ms 以下の無音が 27 個 (合計 62.9 ms) あり、その両端の段差がクリックとして聞こえて
-/// いた。0.5 ms は 48 kHz で 24 サンプルである。これ以下の隙間も無音として残さず、
-/// 前の音の終わりへ揃えて穴を作らない。
+/// これ以下の隙間は補間しない。以前は 5 ms だったが、実リレーの収録では 5 ms 以下の無音が
+/// 27 個 (合計 62.9 ms) あり、その両端の段差がクリックとして聞こえていた。これ以下の隙間は
+/// 多くの場合 [`AUDIO_PLAYOUT_SNAP_US`] で前の音の終わりへ揃えられ、穴にならない。
+///
+/// moqt-js は欠落の判断と補間を出力側 (`AudioWorklet`) が持つため、予約側にこの定数を
+/// 持たない。moqt-rs の出力は FIFO であり、隙間を書き込みの前に材料化するため、補間して
+/// よい長さを予約側が返す (moqt-rs 固有)。
 pub const AUDIO_PLAYOUT_MIN_CONCEAL_US: i64 = 500;
 
 /// 補間する隙間の上限 (マイクロ秒)
 ///
-/// これより長い欠落は補間で埋めきらず、超えた分は無音のまま残す。
+/// これより長い欠落は補間で埋めきらず、超えた分は無音のまま残す。出力側で生成する続き音の
+/// 長さ ([`crate::playout::expansion::AUDIO_EXPANSION_SECONDS`]、100 ms) と同じ値である
+/// (moqt-rs 固有。[`AUDIO_PLAYOUT_MIN_CONCEAL_US`] を参照)。
 pub const AUDIO_PLAYOUT_MAX_CONCEAL_US: i64 = 100_000;
 
 /// 1 つの音を鳴らすかを決める入力 (すべてマイクロ秒)
@@ -112,8 +129,12 @@ pub struct AudioPlayoutInput {
     /// 数えると、実際に鳴るのは「到着 + 到着基準の遅れ + 出力のバッファの分」になる。
     /// 時計の対応が無いときは `now_us` と同じ値を渡す。
     pub arrival_us: i64,
-    /// 音の TIMESTAMP
-    pub timestamp_us: i64,
+    /// 音の TIMESTAMP。時刻の候補を区別できない音と、TIMESTAMP の無い音は `None`
+    ///
+    /// `None` の音は時刻基準では並べず、到着基準で直前の音の終わり (まだ無ければ到着 +
+    /// 到着基準の遅れ) へつなぐ。確定しても媒体時刻と再生時刻の対応 (基準) を残さない。
+    /// 曖昧なラベルから到着順の予約に新たな穴を作らないためである。
+    pub timestamp_us: Option<i64>,
     /// 音の長さ (0 以上)
     pub duration_us: i64,
     /// 目標の開始時刻。無いこともある
@@ -153,13 +174,6 @@ pub enum AudioPlayoutBasis {
     Timestamp,
     /// 目標の時刻を使えない、または守れないため、到着から一定の遅れで鳴らす
     Arrival,
-}
-
-/// 音を捨てた理由
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioPlayoutDropReason {
-    /// 並べる音が溜まりすぎている (再生が追いついていない)
-    Backlog,
 }
 
 /// 鳴らすと決めた音の値 (すべてマイクロ秒)
@@ -273,30 +287,31 @@ pub enum AudioPlayoutDecision {
         /// 残すときだけ使う。
         unrecoverable_gap_us: i64,
     },
-    /// 捨てる
-    Drop {
-        /// 捨てた理由
-        reason: AudioPlayoutDropReason,
-    },
+    /// 並べる音が溜まりすぎている (再生が追いついていない) ため捨てる
+    ///
+    /// 予約の上限を超える音だけを捨てる。媒体の順序が逆転した古い音を捨てるかどうかは
+    /// 計画の前に呼び出し側が決める ([`crate::playout::reservation_order`])。
+    Drop,
 }
 
 /// 鳴らす時刻の決定の設定
+///
+/// 並べすぎの余裕は [`AUDIO_PLAYOUT_BACKLOG_US`]、圧縮の不感帯の既定値は
+/// [`AUDIO_PLAYOUT_STRETCH_MIN_US`] で固定であり、設定では変えない (moqt-js も設定から外した)。
+/// 不感帯は音ごとに [`AudioPlayoutInput::stretch_min_us`] で渡す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioPlayoutConfig {
-    /// 並べすぎとみなす余裕 (マイクロ秒)
-    pub backlog_us: i64,
     /// 鳴らす時刻の下限 (今からどれだけ先にするか、マイクロ秒)
+    ///
+    /// 実投入の直前に時計を読み直す場合は、計画と投入で同じ配送余裕を使う。別の余裕を
+    /// 足すと、不要な待ちが常に残る。
     pub min_lead_us: i64,
-    /// 目標ごとの指定が無いときの圧縮の不感帯 (マイクロ秒)
-    pub stretch_min_us: i64,
 }
 
 impl Default for AudioPlayoutConfig {
     fn default() -> Self {
         Self {
-            backlog_us: AUDIO_PLAYOUT_BACKLOG_US,
             min_lead_us: AUDIO_PLAYOUT_MIN_LEAD_US,
-            stretch_min_us: AUDIO_PLAYOUT_STRETCH_MIN_US,
         }
     }
 }
@@ -319,8 +334,8 @@ struct PendingPlayout {
     arrival_us: i64,
     /// 入力の目標の開始時刻
     target_start_us: Option<i64>,
-    /// 音の TIMESTAMP
-    timestamp_us: i64,
+    /// 音の TIMESTAMP。区別できない音と TIMESTAMP の無い音は None
+    timestamp_us: Option<i64>,
     /// 計画に使った音の長さ (0 以上)
     duration_us: i64,
     /// 目標にした時刻 (timestamp 経路なら目標の開始、到着基準なら到着 + 遅れ)
@@ -370,9 +385,7 @@ impl AudioPlayoutScheduler {
     ///
     /// 負の値は 0 として扱う。
     pub fn with_config(mut config: AudioPlayoutConfig) -> Self {
-        config.backlog_us = config.backlog_us.max(0);
         config.min_lead_us = config.min_lead_us.max(0);
-        config.stretch_min_us = config.stretch_min_us.max(0);
         Self {
             config,
             anchor: None,
@@ -396,8 +409,8 @@ impl AudioPlayoutScheduler {
 
     /// 音を鳴らす時刻の計画を作る
     ///
-    /// `target_start_us` が無い、または `enforce_target` が false のときは到着基準の
-    /// 並べ方を使う。目標から離れすぎた音も捨てず、直前の音がまだ鳴っている
+    /// `timestamp_us` か `target_start_us` が無い、または `enforce_target` が false のときは
+    /// 到着基準の並べ方を使う。目標から離れすぎた音も捨てず、直前の音がまだ鳴っている
     /// (`last_end_us > now_us`) 間は遅れたまま鳴らし続け、音が途切れているときだけ到着
     /// 基準へ並べ直す (並べ直すと媒体時刻が跳び、鳴っている音の続きが前へずれるため)。
     ///
@@ -406,8 +419,8 @@ impl AudioPlayoutScheduler {
     /// 失効する。計画を作っただけでは予約位置も統計も変わらない。
     ///
     /// 予約の上限は、時刻基準では「学習した遅れ」と「表示の遅れ」の大きい方に
-    /// [`AudioPlayoutConfig::backlog_us`] を足した値、到着基準では到着基準の遅れに同じ
-    /// 余裕を足した値である。時間圧縮できるかどうかに関係なく、未加工の音の終端がこの
+    /// [`AUDIO_PLAYOUT_BACKLOG_US`] を足した値、到着基準では到着基準の遅れに同じ余裕を
+    /// 足した値である。時間圧縮できるかどうかに関係なく、未加工の音の終端がこの
     /// 上限を超える音は捨てる。上限を「実際に詰めた後」ではなく「詰める前」で見るのは、
     /// 圧縮が成立しない波形でも保持量が増えすぎないようにするためである。
     pub fn schedule(&mut self, input: AudioPlayoutInput) -> AudioPlayoutPlan {
@@ -424,8 +437,12 @@ impl AudioPlayoutScheduler {
         // 到着した音がまだ鳴っていない位置から、到着基準の再生の遅れだけ後ろに置いた時刻
         let arrival_target_us = input.arrival_us.saturating_add(input.arrival_delay_us);
 
-        // 目標を守れるなら時刻基準、守れないなら到着基準で始める
-        let mut basis = if input.enforce_target && input.target_start_us.is_some() {
+        // 目標を守れるなら時刻基準、守れないなら到着基準で始める。時刻の候補を区別できない
+        // 音は目標の時刻を持っていても時刻基準で並べない
+        let mut basis = if input.timestamp_us.is_some()
+            && input.enforce_target
+            && input.target_start_us.is_some()
+        {
             AudioPlayoutBasis::Timestamp
         } else {
             AudioPlayoutBasis::Arrival
@@ -435,16 +452,18 @@ impl AudioPlayoutScheduler {
             AudioPlayoutBasis::Timestamp => input
                 .delay_us
                 .max(input.presentation_delay_us)
-                .saturating_add(self.config.backlog_us),
+                .saturating_add(AUDIO_PLAYOUT_BACKLOG_US),
             AudioPlayoutBasis::Arrival => input
                 .arrival_delay_us
-                .saturating_add(self.config.backlog_us),
+                .saturating_add(AUDIO_PLAYOUT_BACKLOG_US),
         };
 
         let mut rebased = false;
         let desired_us = match basis {
             AudioPlayoutBasis::Timestamp => {
-                let target_start_us = input.target_start_us.expect("分岐で確認済み");
+                let target_start_us = input
+                    .target_start_us
+                    .expect("the timestamp basis requires a target start");
                 // 共有時刻が大きく外れ、出力も途切れていた場合だけ到着の基準を取り直す
                 if earliest_us.saturating_sub(target_start_us) > AUDIO_PLAYOUT_MAX_LATENESS_US
                     && previous_end_us.is_none_or(|previous_end_us| previous_end_us <= input.now_us)
@@ -452,7 +471,7 @@ impl AudioPlayoutScheduler {
                     basis = AudioPlayoutBasis::Arrival;
                     limit_us = input
                         .arrival_delay_us
-                        .saturating_add(self.config.backlog_us);
+                        .saturating_add(AUDIO_PLAYOUT_BACKLOG_US);
                     rebased = true;
                     arrival_target_us
                 } else {
@@ -460,14 +479,17 @@ impl AudioPlayoutScheduler {
                 }
             }
             AudioPlayoutBasis::Arrival => {
-                // TIMESTAMP が進んだ音は、基準からの差でそのまま並べる。戻った音は前の音の
-                // すぐ後ろに置く (媒体時刻が巻き戻っても前の音へ重ねない)
-                let desired_us = match self.anchor {
-                    None => arrival_target_us,
-                    Some(anchor) if input.timestamp_us > anchor.timestamp_us => anchor
-                        .time_us
-                        .saturating_add(input.timestamp_us.saturating_sub(anchor.timestamp_us)),
-                    Some(_) => previous_end_us.unwrap_or(arrival_target_us),
+                // TIMESTAMP が進んだ音は、基準からの差でそのまま並べる。基準が無い音、戻った
+                // 音、時刻の候補を区別できなかった音は、いまの出力の末尾 (前の音のすぐ後ろ) へ
+                // つなぐ (媒体時刻が巻き戻っても前の音へ重ねない)。まだ何も鳴らしていなければ
+                // 到着 + 到着基準の遅れに置く
+                let desired_us = match (self.anchor, input.timestamp_us) {
+                    (Some(anchor), Some(timestamp_us)) if timestamp_us > anchor.timestamp_us => {
+                        anchor
+                            .time_us
+                            .saturating_add(timestamp_us.saturating_sub(anchor.timestamp_us))
+                    }
+                    _ => previous_end_us.unwrap_or(arrival_target_us),
                 };
                 if desired_us > input.now_us.saturating_add(limit_us) {
                     // TIMESTAMP が大きく飛んだ。確定するまでは基準を変更しない
@@ -492,11 +514,11 @@ impl AudioPlayoutScheduler {
 
         // 予定が過去でも、今から積める最も早い時刻へずらして鳴らす。音は捨てない
         let mut start_at_us = desired_us.max(earliest_us);
-        // 前の音の終わりとの差が下限以下なら、その終わりへ揃えて 1〜2 サンプルの無音を
+        // 前の音の終わりとの差が丸めの範囲なら、その終わりへ揃えて 1〜2 サンプルの無音を
         // 作らない。前の音の終わりが今より過去なら、過去への予約になるため揃えない
         if let Some(previous_end_us) = previous_end_us
             && previous_end_us >= input.now_us
-            && start_at_us.saturating_sub(previous_end_us) <= AUDIO_PLAYOUT_MIN_CONCEAL_US
+            && start_at_us.saturating_sub(previous_end_us) <= AUDIO_PLAYOUT_SNAP_US
         {
             start_at_us = previous_end_us;
         }
@@ -506,12 +528,10 @@ impl AudioPlayoutScheduler {
             .saturating_sub(input.now_us)
             > limit_us
         {
-            self.drop_count += 1;
+            self.drop_count = self.drop_count.saturating_add(1);
             return AudioPlayoutPlan {
                 sequence,
-                decision: AudioPlayoutDecision::Drop {
-                    reason: AudioPlayoutDropReason::Backlog,
-                },
+                decision: AudioPlayoutDecision::Drop,
             };
         }
 
@@ -533,11 +553,11 @@ impl AudioPlayoutScheduler {
                 .saturating_sub(self.config.min_lead_us)
                 .max(0)
         });
-        // 入力側の不感帯も設定値と同じく負値を 0 として扱う。負のまま `-deadband_us` を
-        // 計算すると i64::MIN で debug ビルドが overflow し、release では符号が反転する。
+        // 入力側の不感帯は負値を 0 として扱う。負のまま `-deadband_us` を計算すると
+        // i64::MIN で debug ビルドが overflow し、release では符号が反転する。
         let deadband_us = input
             .stretch_min_us
-            .unwrap_or(self.config.stretch_min_us)
+            .unwrap_or(AUDIO_PLAYOUT_STRETCH_MIN_US)
             .max(0);
         // 詰める量は「目標からの遅れ」「音の長さの半分」「キューの余裕」の最小値にする。
         // 到着基準では、隙間を挟む音 (遅れて届いた音) は詰めない。隙間を埋める音と重なると
@@ -616,14 +636,18 @@ impl AudioPlayoutScheduler {
         if actual.start_at_us < pending.decision_start_at_us() {
             return Err(AudioPlayoutCommitError::StartBeforePlan);
         }
-        let pending = self.pending.take().expect("直前に確認済み");
+        let pending = self
+            .pending
+            .take()
+            .expect("the pending plan was checked above");
         let last_end_us = actual.start_at_us.saturating_add(actual.played_us);
         self.last_end_us = Some(last_end_us);
         // 今の媒体先頭に、加工後の長さの差を加えた一点を持つ。次の媒体位置からの差分だけで、
-        // 圧縮・伸長・投入時の押し直しと本当の媒体欠落を同時に表せる
-        self.anchor = Some(PlayoutAnchor {
+        // 圧縮・伸長・投入時の押し直しと本当の媒体欠落を同時に表せる。時刻の候補を区別
+        // できなかった音では対応を残さない (次の音は出力の末尾へつなぐ)
+        self.anchor = pending.timestamp_us.map(|timestamp_us| PlayoutAnchor {
             time_us: last_end_us.saturating_sub(pending.duration_us),
-            timestamp_us: pending.timestamp_us,
+            timestamp_us,
         });
         self.compressed_us = self
             .compressed_us
@@ -642,8 +666,8 @@ impl AudioPlayoutScheduler {
             played_us: actual.played_us,
             basis: match pending.decision {
                 AudioPlayoutDecision::Play { basis, .. } => basis,
-                AudioPlayoutDecision::Drop { .. } => {
-                    unreachable!("確定待ちの計画は Play だけである")
+                AudioPlayoutDecision::Drop => {
+                    unreachable!("a pending plan is always a play decision")
                 }
             },
         })
@@ -659,6 +683,15 @@ impl AudioPlayoutScheduler {
         }
         self.concealed_us = self.concealed_us.saturating_add(concealed_us);
         self.conceal_count = self.conceal_count.saturating_add(count);
+    }
+
+    /// 未確定の区間へ戻せなかった古い音を、捨てた音として数える
+    ///
+    /// 媒体の順序が逆転した古い音は、新しい音の後ろへ追記しない (媒体位置が戻るため)。
+    /// 呼び出し側が [`crate::playout::reservation_order`] で捨てると決めた音を、通常の予約を
+    /// 進めずに [`AudioPlayoutScheduler::drops`] へだけ数える。確定待ちの計画は失効させない。
+    pub fn record_media_drop(&mut self) {
+        self.drop_count = self.drop_count.saturating_add(1);
     }
 
     /// 直前に確定した音の終わり (今と同じ軸のマイクロ秒)
@@ -721,6 +754,9 @@ impl AudioPlayoutScheduler {
     }
 
     /// 捨てた音の数
+    ///
+    /// 予約の上限を超えて捨てた音 ([`AudioPlayoutDecision::Drop`]) と、順序が逆転した古い音
+    /// ([`AudioPlayoutScheduler::record_media_drop`]) の合計である。
     pub fn drops(&self) -> u64 {
         self.drop_count
     }
@@ -803,8 +839,8 @@ impl PendingPlayout {
     fn decision_start_at_us(&self) -> i64 {
         match self.decision {
             AudioPlayoutDecision::Play { start_at_us, .. } => start_at_us,
-            AudioPlayoutDecision::Drop { .. } => {
-                unreachable!("確定待ちの計画は Play だけである")
+            AudioPlayoutDecision::Drop => {
+                unreachable!("a pending plan is always a play decision")
             }
         }
     }

@@ -261,17 +261,18 @@ fn skipped_audio_is_counted_only_during_the_catch_up() {
         "床から 100 ms を超えたら始めること"
     );
 
-    // 追いつきの間の跳び (730 ms) は数える。1 音 (20 ms) を引いた 710 ms が飛んだ分である
+    // 追いつきの間の跳びは数える。直前の音の終端 (7.04 s) から次の音の TIMESTAMP (7.75 s)
+    // までの 710 ms が飛んだ分である
     catch_up.observe(observation_at(6_550, 200, 7_750_000));
     let stats = catch_up.snapshot();
     assert_eq!(
         stats.last_skipped_ms,
         Some(710),
-        "跳びから 1 音を引いた長さを数えること"
+        "直前の音の終端からの欠落の長さを数えること"
     );
     assert_eq!(
         stats.skipped_frames, 36,
-        "跳びが 1 音の何個分かを四捨五入して 1 を引くこと"
+        "欠落が今回の音の何個分か (35.5) を四捨五入すること"
     );
     assert_eq!(stats.skipped_ms, 710, "飛んだ長さの合計を数えること");
 }
@@ -351,8 +352,7 @@ struct StuckDecoderRun {
 ///   Object がまとめて復号へ入り、復号器の中に 225 ms が溜まったままになる (実時間でしか
 ///   出てこない)。作り直すと捨てられ、出力の遅れは 30 ms へ戻る
 ///
-/// `use_input_lag` が `false` のときは入力の遅れを渡さず、導入前の挙動 (出力の遅れだけを
-/// 見る) を駆動する。
+/// `use_input_lag` が `false` のときは入力の遅れを渡さず、出力の遅れだけで判定させる。
 fn observe_stuck_decoder(
     catch_up: &mut AudioReceiveCatchUp,
     use_input_lag: bool,
@@ -457,9 +457,8 @@ fn a_stuck_decoder_is_rebuilt_when_the_receiver_recovers() {
     );
 }
 
-/// 入力の遅れを渡さない (導入前の挙動) と同じ入力では、出力の遅れが 250 ms のまま 5 秒続いた
-/// 時点で床が 250 ms へ追いつき、それ以降は作り直しを求めなくなる。20 秒に受信側が直っても、
-/// 復号器に溜まった音は実時間でしか出てこないため、40 秒間 250 ms のまま固定される。
+/// 入力の遅れを測れない状態では、長く続く出力の遅れを新しい床とする。同じ遅れに対して
+/// 作り直しを繰り返さない (出力の遅れだけでは経路と復号器を区別できないため)。
 #[test]
 fn without_the_input_lag_the_floor_catches_up_to_the_output_lag() {
     let mut catch_up = AudioReceiveCatchUp::new();
@@ -489,7 +488,7 @@ fn without_the_input_lag_the_floor_catches_up_to_the_output_lag() {
 
 /// 経路が恒久的に悪化した状態 (入力の遅れも出力の遅れも同じだけ上がる) では、作り直しを
 /// 求めない。復号器の中に溜まっていないため、作り直しても遅れは戻らず、音を飛ばすだけに
-/// なる。入力の遅れを渡さない場合は、同じ入力でも段差として作り直しを求める (導入前の挙動)。
+/// なる。
 #[test]
 fn a_permanently_worse_path_does_not_start_the_catch_up() {
     let frames = STUCK_SCENARIO_MS / FRAME_INTERVAL_MS;
@@ -541,30 +540,10 @@ fn a_permanently_worse_path_does_not_start_the_catch_up() {
         Some(HEALTHY_DECODE_LAG_MS),
         "床は「復号が足している遅れ」の最小値であること"
     );
-
-    // 入力の遅れを渡さない場合は、同じ入力でも段差として作り直しを求める (導入前の挙動)。
-    // 床が出力の遅れへ追いつくまで、クールダウンごとに繰り返す
-    let mut legacy = AudioReceiveCatchUp::new();
-    let mut legacy_starts = Vec::new();
-    for index in 0..frames {
-        let now_ms = index * FRAME_INTERVAL_MS;
-        let lag_ms = if index < 5 {
-            HEALTHY_INPUT_LAG_MS + HEALTHY_DECODE_LAG_MS
-        } else {
-            BLOCKED_INPUT_LAG_MS + HEALTHY_DECODE_LAG_MS
-        };
-        if legacy.observe(observation(now_ms, lag_ms)).rebuild_decoder {
-            legacy_starts.push(now_ms);
-        }
-    }
-    assert!(
-        legacy_starts.len() > 1,
-        "導入前は段差で作り直しを繰り返すこと: {legacy_starts:?}"
-    );
 }
 
-/// 入力の遅れが測れないとき (TIMESTAMP が無い、Timescale がある) は、出力の遅れをそのまま
-/// 使う。入力の遅れを導入する前と同じ挙動であり、測れないことを理由に作り直しを止めない。
+/// 入力の遅れが測れないとき (TIMESTAMP が無い、Timescale がある) も、出力の遅れの急増から
+/// 追いつきを始められる。
 #[test]
 fn an_unmeasurable_input_lag_uses_the_output_lag() {
     let mut catch_up = AudioReceiveCatchUp::new();
@@ -651,41 +630,53 @@ fn the_stats_keep_the_output_lag_and_judge_by_the_decode_lag() {
     );
 }
 
-/// ミリ秒で割り切れない音の長さでも、飛んだ音の数と長さをマイクロ秒で計算すること
+/// ミリ秒で割り切れない音の長さでも、直前の音の終端と飛んだ音の数と長さをマイクロ秒で
+/// 計算すること
 ///
 /// AAC の 1024 サンプル / 44.1 kHz は 23.22 ms であり、ミリ秒の整数に丸めると 0.22 ms の
-/// 切り捨てが起きる。跳びが 1 音の 2.5 倍になる場合は、丸めた音の長さだと飛んだ音の数が
-/// 1 つ多く数えられる。
+/// 切り捨てが起きる。直前の音の終端が 0.22 ms 早く見えるため、欠落の長さが 0.22 ms 長く
+/// なり、丸めの許容 (1 ms) の境目や、欠落が音の 1.5 倍の境目で数え方が変わる。
 #[test]
 fn skipped_audio_uses_microseconds_for_fractional_frame_lengths() {
     let mut catch_up = AudioReceiveCatchUp::new();
     observe_healthy_run(&mut catch_up);
 
-    // 床 + JUMP を超える遅れで追いつきを始める (この観測の跳びは追いつきの前なので数えない)
+    // 床 + JUMP を超える遅れで 23.22 ms の音を観測して追いつきを始める (この観測の跳びは
+    // 追いつきの前なので数えない)。この音の終端は 6.27322 s である
     assert!(
         catch_up
-            .observe(observation_at(6_250, 200, 6_250_000))
+            .observe(observation_with_duration(6_250, 200, 23_220, 6_250_000))
             .rebuild_decoder,
         "床から 100 ms を超えたら始めること"
     );
 
-    // 23.22 ms の音が 57.5 ms 後に届く。跳びは 57.5 − 23.22 = 34.28 ms であり、
-    // 丸めた 23 ms で数えると 34.5 ms になる
-    catch_up.observe(observation_with_duration(6_300, 200, 23_220, 6_307_500));
+    // 直前の音の終端からちょうど 1 ms 後に次の音が届く。丸めの許容 (1 ms) 以内なので数え
+    // ない。音の長さを 23 ms に切り捨てると 1.22 ms の欠落に見えて数えてしまう
+    catch_up.observe(observation_with_duration(6_300, 200, 23_220, 6_274_220));
+    assert_eq!(
+        catch_up.snapshot().skipped_frames,
+        0,
+        "直前の音の終端から 1 ms 以内の差は丸めとして数えないこと"
+    );
+
+    // 直前の音の終端 (6.29744 s) から 34.8 ms 後に次の音が届く。34.8 ms は 1 音
+    // (23.22 ms) の 1.4987 倍であり、飛んだ音は 1 つである。音の長さを 23 ms に切り捨てると
+    // 欠落は 35.02 ms (23 ms の 1.52 倍) になり、2 つと数えてしまう
+    catch_up.observe(observation_with_duration(6_350, 200, 23_220, 6_332_240));
     let stats = catch_up.snapshot();
     assert_eq!(
         stats.skipped_frames, 1,
-        "57.5 ms は 1 音 (23.22 ms) の 2.5 倍ではなく 2.48 倍であり、飛んだ音は 1 つであること"
+        "34.8 ms は 1 音 (23.22 ms) の 1.5 倍に届かず、飛んだ音は 1 つであること"
     );
     assert_eq!(
         stats.last_skipped_ms,
-        Some(34),
-        "跳びから 1 音の長さを引いた 34.28 ms を丸めること"
+        Some(35),
+        "直前の音の終端からの 34.8 ms を丸めること"
     );
 
-    // もう 1 つの跳びが 24.72 ms のとき、飛んだ長さは 1.50 ms であり、切り捨てると 1 ms に
-    // なる。丸めると 2 ms である
-    catch_up.observe(observation_with_duration(6_350, 200, 23_220, 6_332_220));
+    // 直前の音の終端 (6.35546 s) から 1.5 ms 後に次の音が届く。切り捨てると 1 ms になるが、
+    // 丸めると 2 ms である。1 音より短い欠落でも、確認できた欠落は 1 つと数える
+    catch_up.observe(observation_with_duration(6_400, 200, 23_220, 6_356_960));
     let stats = catch_up.snapshot();
     assert_eq!(
         stats.last_skipped_ms,
@@ -694,7 +685,7 @@ fn skipped_audio_uses_microseconds_for_fractional_frame_lengths() {
     );
     assert_eq!(
         stats.skipped_ms, 36,
-        "累積はマイクロ秒で足してから丸めること (1 件目の 34 ms + 2 件目の 2 ms)"
+        "累積はマイクロ秒で足してから丸めること (34.8 ms + 1.5 ms = 36.3 ms。1 件ずつ丸めると 37 ms)"
     );
     assert_eq!(stats.skipped_frames, 2, "飛んだ音の合計を数えること");
 }

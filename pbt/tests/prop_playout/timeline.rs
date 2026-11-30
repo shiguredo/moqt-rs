@@ -3,17 +3,22 @@
 //! moqt-js の `timeline.prop.ts` / `timelineLowLatency.prop.ts` の意図を、マイクロ秒の
 //! 整数で動く [`PlayoutTimeline`] に対して固定する。観測の順序と揺らぎの任意の列に対して、
 //! 表示時刻の式・遅延の上限・音声予算の範囲・同期の補償の上限・共有の判定の整合を確かめる。
+//! 同期の根拠の寿命 (フレーム間隔から決まる期限) と、逆行する入力や古い描画の通知を
+//! 挟んでも補償を戻す時間を重複して数えないことも確かめる。
 //! 個別の規則 (基準の差が閾値を超えたときのフォールバック、ドリフトの持続判定、保持、
-//! 切り下げの計器、TIMESTAMP の飛び) は `tests/test_playout/timeline.rs` の単体テストが
-//! 固定する。
+//! 切り下げの計器、TIMESTAMP の飛び、失効から戻ったトラックの確かめ直し) は
+//! `tests/test_playout/timeline.rs` の単体テストが固定する。
 
 use pbt::common::test_runner;
 use shiguredo_moqt::playout::timeline::{
     PlayoutTimeline, TIMELINE_ARRIVAL_DELAY_US, TIMELINE_AUDIO_DELAY_FLOOR_US,
-    TIMELINE_BASE_DRIFT_US, TIMELINE_BASE_UNSHARED_RELEASE_US, TIMELINE_DISCONTINUITY_US,
-    TIMELINE_MAX_COMPENSATED_DIFFERENCE_US, TIMELINE_MAX_PRESENTATION_DELAY_MS,
-    TIMELINE_MIN_BASE_DIFFERENCE_MS, TIMELINE_QUEUE_HEADROOM_FRAMES, TIMELINE_SYNC_MIN_DELTA_US,
-    TIMELINE_WINDOW_US, TimelineConfig, Track, UnsharedReason, playout_queue_cap_us,
+    TIMELINE_BASE_DRIFT_US, TIMELINE_BASE_UNSHARED_RELEASE_US, TIMELINE_DELAY_DECAY_US_PER_SECOND,
+    TIMELINE_DISCONTINUITY_US, TIMELINE_MAX_COMPENSATED_DIFFERENCE_US,
+    TIMELINE_MAX_PRESENTATION_DELAY_MS, TIMELINE_MIN_BASE_DIFFERENCE_MS,
+    TIMELINE_QUEUE_HEADROOM_FRAMES, TIMELINE_SYNC_MIN_DELTA_US,
+    TIMELINE_SYNC_OBSERVATION_LIFETIME_FRAMES, TIMELINE_SYNC_OBSERVATION_MAX_LIFETIME_US,
+    TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US, TIMELINE_WINDOW_US, TimelineConfig, Track,
+    UnsharedReason, playout_queue_cap_us,
 };
 
 /// 送信側の壁時計 (Unix epoch マイクロ秒)。メディア時刻 0 の TIMESTAMP にする
@@ -571,6 +576,133 @@ fn the_unshared_hold_is_released_after_the_return_streak() -> noprop::TestResult
             released_at_us <= timeout_us,
             "解除の条件が続いた後に共有へ戻ること: released={released_at_us} timeout={timeout_us}"
         );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// 同期の根拠は、相手の最後の観測から寿命の直前まで保ち、寿命に達したら失効すること
+///
+/// 寿命は「フレーム間隔 × [`TIMELINE_SYNC_OBSERVATION_LIFETIME_FRAMES`]」を
+/// [`TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US`] 〜 [`TIMELINE_SYNC_OBSERVATION_MAX_LIFETIME_US`]
+/// に切った長さである。音声は 20 ms ごとに届き続け、映像は任意の周期で届く。定常状態で
+/// 映像が 1 枚欠けても共有をやめず、映像が止まったら寿命の 1 µs 前までは共有し、寿命に
+/// 達したら共有をやめる。
+#[test]
+fn sync_observation_lifetime_follows_the_frame_interval() -> noprop::TestResult {
+    let mut runner = test_runner()?;
+    runner.run(32, |ctx| {
+        // 映像の周期は音声の 20 ms の倍数にし、同じ時刻の観測を音声、映像の順に渡す。
+        // 1 枚欠けた間隔 (2 周期) が寿命の上限より短い範囲にする
+        let period_us = noprop::sample_u64_in(ctx, 1..=124) as i64 * 20_000;
+        let lifetime_us = period_us
+            .saturating_mul(TIMELINE_SYNC_OBSERVATION_LIFETIME_FRAMES)
+            .clamp(
+                TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US,
+                TIMELINE_SYNC_OBSERVATION_MAX_LIFETIME_US,
+            );
+        let mut timeline = PlayoutTimeline::new();
+        let observe = |timeline: &mut PlayoutTimeline, track: Track, at_us: i64| {
+            timeline.observe(track, EPOCH_US + at_us, timestamp_of(at_us));
+        };
+        // 映像は 0〜4 周期目に届き、3 周期目の 1 枚だけ欠ける
+        let last_video_us = period_us * 4;
+        for at_us in (0..=last_video_us).step_by(20_000) {
+            observe(&mut timeline, Track::Audio, at_us);
+            if at_us % period_us == 0 && at_us != period_us * 3 {
+                observe(&mut timeline, Track::Video, at_us);
+            }
+            if at_us >= period_us {
+                assert!(
+                    timeline.sharing_bases(),
+                    "1 枚欠けても共有をやめないこと: period={period_us} at={at_us}"
+                );
+            }
+        }
+        // 映像が止まった後も、寿命の 1 µs 前までは共有する
+        let expires_at_us = last_video_us + lifetime_us;
+        for at_us in (last_video_us + 20_000..expires_at_us).step_by(20_000) {
+            observe(&mut timeline, Track::Audio, at_us);
+        }
+        observe(&mut timeline, Track::Audio, expires_at_us - 1);
+        assert!(
+            timeline.sharing_bases(),
+            "寿命の前は共有を保つこと: period={period_us} lifetime={lifetime_us}"
+        );
+        observe(&mut timeline, Track::Audio, expires_at_us);
+        assert_eq!(
+            timeline.unshared_reason(),
+            UnsharedReason::Unobserved,
+            "寿命に達したら失効すること: period={period_us} lifetime={lifetime_us}"
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// 逆行する観測や古い描画の通知を挟んでも、同期の補償を戻す時間を重複して数えないこと
+///
+/// 補償を戻す量は、同期の観測時計が到達した最大の時刻からだけ決まる (毎秒
+/// [`TIMELINE_DELAY_DECAY_US_PER_SECOND`])。観測時計は逆行する入力では進まず、描画の通知
+/// では動かない。共有を解除した後に同期の根拠が失効しても、解除の時点から数えた予算を
+/// 数え直さない。
+#[test]
+fn stale_notifications_do_not_double_count_the_decay_time() -> noprop::TestResult {
+    let mut runner = test_runner()?;
+    runner.run(64, |ctx| {
+        let offsets_len = noprop::sample_usize_in(ctx, 2..=40);
+        let offsets_us: Vec<i64> = (0..offsets_len)
+            .map(|_| noprop::sample_usize_in(ctx, 0..=600) as i64 * 1_000)
+            .collect();
+        let mut timeline = PlayoutTimeline::with_config(TimelineConfig {
+            audio_min_delay_us: 100_000,
+            ..TimelineConfig::default()
+        });
+        // 同期の補償 100 ms を作り、最後の到着の後も予約済みの音声が出力される状態にする。
+        // 音声は 20 ms ごと、映像は 40 ms ごとに届き、映像の基準だけが 200 ms 遅い
+        for now_us in (5_000_000..=6_000_000).step_by(20_000) {
+            timeline.observe(Track::Audio, now_us, now_us);
+            if now_us % 40_000 == 0 {
+                timeline.observe(Track::Video, now_us, now_us - 200_000);
+            }
+        }
+        assert_eq!(
+            timeline.delay_breakdown().audio.sync_extra_delay_us,
+            100_000
+        );
+        // 共有中にも新しい出力の観測と古い到着を交互に渡す。共有を解除する入口でも、最後に
+        // 到達した制御の時刻 (6100 ms) より前へ起点を戻さない
+        let start_us = 6_100_000;
+        timeline.observe_audio_output_lead(3_000, start_us);
+        timeline.record_presentation_with_target(Track::Audio, 5_900_000, start_us, Some(start_us));
+        timeline.set_target_latency_ms(400);
+        assert!(!timeline.sharing_bases(), "閾値を超えたら共有をやめること");
+        let mut peak_us = start_us;
+        for offset_us in offsets_us {
+            let now_us = start_us + offset_us;
+            peak_us = peak_us.max(now_us);
+            timeline.observe_audio_output_lead(3_000, now_us);
+            // 出力時計を観測した直後に、描画した音声の通知を渡す
+            timeline.record_presentation_with_target(
+                Track::Audio,
+                now_us - 200_000,
+                now_us,
+                Some(now_us),
+            );
+            // 経過時間はミリ秒の倍数であり、戻す量に丸めは生じない
+            let expected_us =
+                100_000 - (peak_us - start_us) * TIMELINE_DELAY_DECAY_US_PER_SECOND / 1_000_000;
+            assert_eq!(
+                timeline.delay_breakdown().audio.sync_extra_delay_us,
+                expected_us,
+                "到達した最大の時刻からだけ戻すこと: now={now_us} peak={peak_us}"
+            );
+            assert_eq!(
+                timeline.present_us(Track::Audio, 6_000_000),
+                Some(6_400_000 + expected_us),
+                "目標表示時刻も経過時間に対応する速さで戻すこと: now={now_us} peak={peak_us}"
+            );
+        }
         Ok(())
     })?;
     Ok(())

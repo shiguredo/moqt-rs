@@ -6,6 +6,11 @@
 //! A/V の同期はトラックごとの遅れの差だけで決まる。時計もデバイスも触らず、時刻は
 //! すべて呼び出し側が引数で渡す。
 //!
+//! 同じ render group の track は同じ `targetLatency` を持ち (draft-ietf-moq-msf-02 §5.2.9)、
+//! 同時に描画するよう設計されている (§5.2.12)。LOC の TIMESTAMP は Timescale が無ければ
+//! Unix epoch マイクロ秒の壁時計である (draft-ietf-moq-loc-05 §2.3.1.1)。どちらも draft で
+//! あり、節番号と規定は将来変わり得る。
+//!
 //! - 基準の遅れ: トラックごとの (復号の出力の時刻 − TIMESTAMP) の直近 10 秒の最小値。
 //!   受信側と送信側の時計のずれと、経路と復号の最小遅延を含む。遅れは到着ではなく
 //!   復号の出力の時刻で測る (表示できる時刻には復号の時間も含まれるため)
@@ -23,6 +28,12 @@
 //!   (観測のたび)。合わせる量は「基準の遅れ + 表示の遅れ」の差そのものであり、過去に
 //!   足した補償を下限として保持しない。基準を共有できない場合だけ、音声の到着予算へ
 //!   [`TIMELINE_SYNC_MIN_DELTA_US`] の許容幅を残して映像を合わせる
+//! - 同期の根拠: どちらの合わせ方も、両方のトラックに新しい復号の出力の観測が要る。観測は
+//!   フレーム間隔から決まる寿命 ([`TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US`] 〜
+//!   [`TIMELINE_SYNC_OBSERVATION_MAX_LIFETIME_US`]) で失効し、失効から戻ったトラックは
+//!   通常の周期で届くことを確かめ直すまで使わない。停止した相手に向けて足した補償は、
+//!   失効した時刻から毎秒 [`TIMELINE_DELAY_DECAY_US_PER_SECOND`] までで戻す。鮮度と保持は、
+//!   復号の出力と音声の出力時計の観測だけで進む単調な観測時計で測る
 //! - 基準を共有しない判定: 2 つのトラックの基準の差が、表示の遅れの上限から求まる
 //!   閾値を超えたときと、差が [`TIMELINE_BASE_DRIFT_US`] を超えて動き続けている
 //!   (TIMESTAMP が壁時計からずれている) ときである。共有しない間は、その時点までに
@@ -45,6 +56,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use crate::playout::output_sync::{AudioOutputMediaPosition, AudioOutputSkew};
 use crate::playout::window::TimedWindow;
 
 mod config;
@@ -107,6 +119,23 @@ pub const TIMELINE_MIN_BASE_DIFFERENCE_MS: i64 = 100;
 
 /// フレーム間隔の中央値を求めるために保持する TIMESTAMP の差の数
 pub(crate) const TIMELINE_FRAME_INTERVAL_SAMPLES: usize = 32;
+
+/// 同期の根拠に使う観測の寿命の下限 (マイクロ秒)
+///
+/// 観測の寿命は「フレーム間隔 × [`TIMELINE_SYNC_OBSERVATION_LIFETIME_FRAMES`]」を
+/// この値と [`TIMELINE_SYNC_OBSERVATION_MAX_LIFETIME_US`] の間に切った長さである。
+/// 一時的に 1〜2 枚欠けても同期を外さないため、通常は最大の表示予算
+/// ([`TIMELINE_MAX_PRESENTATION_DELAY_MS`]) まで待つ。
+pub const TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US: i64 = 500_000;
+
+/// 同期の根拠に使う観測の寿命の上限 (マイクロ秒)
+///
+/// 低 fps のときも数周期を許すが、長い無着の許容には上限を置く。フレーム間隔がまだ
+/// 分からない 1 枚目もこの長さを許し、低 fps の最初の間隔を測れるようにする。
+pub const TIMELINE_SYNC_OBSERVATION_MAX_LIFETIME_US: i64 = 5_000_000;
+
+/// 同期の根拠に使う観測の寿命に含めるフレーム間隔の数
+pub const TIMELINE_SYNC_OBSERVATION_LIFETIME_FRAMES: i64 = 3;
 
 /// 実績を A/V のずれの推定に使う期間 (マイクロ秒)
 pub const TIMELINE_SKEW_WINDOW_US: i64 = 1_000_000;
@@ -340,7 +369,8 @@ impl Track {
 pub enum UnsharedReason {
     /// 共有している (どちらも TIMESTAMP を使えている)
     None,
-    /// 基準がまだ足りない (どちらかを観測していない、表示の遅れがまだ決まっていない)
+    /// 現在の基準が足りない (どちらかを観測していない、観測が失効したか失効から戻った
+    /// 直後である、表示の遅れがまだ決まっていない)
     Unobserved,
     /// 基準の差が表示の遅れの上限を超えている (上限では合わせられない)
     Difference,
@@ -396,7 +426,9 @@ pub struct DelayBreakdown {
     pub video: TrackBreakdown,
     /// 音声の予定から実際の出力までの残差 (マイクロ秒)。映像の合わせ先にだけ足す
     pub audio_playout_correction_us: i64,
-    /// 基準の差「音声 − 映像」(マイクロ秒)。どちらかを観測していなければ None
+    /// 基準の差「音声 − 映像」(マイクロ秒)。どちらかに新しい観測が無ければ None
+    ///
+    /// 新しい観測の条件は [`UnsharedReason::Unobserved`] と同じである。
     pub base_difference_us: Option<i64>,
     /// 直近の窓 ([`TIMELINE_BASE_DIFFERENCE_RECENT_WINDOW_US`]) の最小値で見た基準の差
     /// (マイクロ秒)
@@ -524,9 +556,6 @@ pub fn playout_queue_cap_us(max_queued_frames: usize, frame_interval_us: Option<
         .saturating_mul(frame_interval_us)
 }
 
-/// 表示の遅れの上限 (マイクロ秒)
-///
-/// 「表示の遅れの上限 (設定値)」と「表示待ちのキューが吸収できる長さ」の小さい方である。
 /// 追いつき中の確認点
 #[derive(Debug, Clone, Copy)]
 struct CatchUpCheckpoint {
@@ -614,6 +643,8 @@ struct TrackState {
     last_arrival_us: Option<i64>,
     /// 直近の観測の TIMESTAMP (マイクロ秒)
     last_timestamp_us: Option<i64>,
+    /// 他のトラックと合わせる根拠に使える、直近の観測。まだ観測していなければ None
+    sync_observation: Option<SyncObservation>,
     /// 直近のフレーム間隔 (TIMESTAMP の差、マイクロ秒) の窓
     frame_intervals_us: VecDeque<i64>,
     /// live に追いつくまでの間か
@@ -632,6 +663,7 @@ impl TrackState {
             delay_us: None,
             last_arrival_us: None,
             last_timestamp_us: None,
+            sync_observation: None,
             frame_intervals_us: VecDeque::new(),
             catching_up: true,
             catch_up_checkpoint: None,
@@ -648,6 +680,22 @@ impl TrackState {
         sorted.sort_unstable();
         Some(sorted[percentile_index(sorted.len(), 500)])
     }
+}
+
+/// 他のトラックと合わせる根拠に使える、媒体時刻が進んだ観測
+///
+/// 同期の根拠は両方のトラックの観測が新しいときだけ使う
+/// ([`PlayoutTimeline::sync_observations_fresh`])。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncObservation {
+    /// 観測した時刻 (復号の出力の時刻、マイクロ秒)
+    at_us: i64,
+    /// 同期の根拠として使える期限 (マイクロ秒)。観測時計がこの時刻に達したら失効する
+    expires_at_us: i64,
+    /// 観測した TIMESTAMP (マイクロ秒)
+    timestamp_us: i64,
+    /// 失効から戻った後で、通常の周期で届くことをまだ確かめていないか
+    recovering: bool,
 }
 
 /// 直近に表示すると決めた実績
@@ -690,6 +738,17 @@ pub struct PlayoutTimeline {
     audio_output_lead_us: Option<i64>,
     /// 実出力の先行量の窓 (直近 1 秒)
     audio_output_leads: TimedWindow,
+    /// 同期の観測時計 (マイクロ秒)。まだ観測していなければ None
+    ///
+    /// 復号の出力 ([`PlayoutTimeline::observe`]) と、現在の時刻で採った音声の観測
+    /// (実出力の先行量と到着基準の深さ) だけで進め、逆行する入力では進めない。過去や
+    /// 未来の表示の実績では動かさない。観測の鮮度、共有解除の保持、補償を戻す速さは
+    /// この時計で測る。
+    sync_input_clock_us: Option<i64>,
+    /// 同期の相手を失って補償を戻し始める時刻 (マイクロ秒)。同期の根拠があれば None
+    ///
+    /// 観測が疎でも、同期していた間の時間を補償を戻す予算に使わない。
+    sync_decay_not_before_us: Option<i64>,
     /// 同期の制御が各トラックへ足した遅延 (マイクロ秒)。0 以上
     sync_extra_us: [i64; 2],
     /// 直前に同期の制御を行った時刻 (マイクロ秒)。まだ行っていなければ None
@@ -734,8 +793,14 @@ pub struct PlayoutTimeline {
     limited_us: i64,
     /// 基準を取り直した回数
     generation: u64,
+    /// 音声の表示の世代。音声のトラックを消すたびに進む
+    audio_presentation_epoch: u64,
     /// 直近の表示の実績
     presented: [Option<PresentationRecord>; 2],
+    /// 最後に提示した映像が時刻付きか
+    ///
+    /// 時刻なしで提示した映像は、音声の出力位置との照合に使わない。
+    latest_video_presentation_is_timed: bool,
     /// 予約時の予定と実際の出力の差 (マイクロ秒)
     ///
     /// 予定そのものを測り直すと、補償した分が再び残差へ入るため、平滑化した値だけを
@@ -771,6 +836,8 @@ impl PlayoutTimeline {
             audio_arrival_delay_observation: None,
             audio_output_lead_us: None,
             audio_output_leads: TimedWindow::default(),
+            sync_input_clock_us: None,
+            sync_decay_not_before_us: None,
             sync_extra_us: [0, 0],
             last_sync_us: None,
             last_unshared_at_us: None,
@@ -791,7 +858,9 @@ impl PlayoutTimeline {
             target_latency_ms,
             limited_us: 0,
             generation: 0,
+            audio_presentation_epoch: 0,
             presented: [None, None],
+            latest_video_presentation_is_timed: false,
             audio_playout_correction_us: 0,
             audio_playout_correction_at_us: None,
         };
@@ -809,18 +878,39 @@ impl PlayoutTimeline {
     /// 復号の出力を 1 つ記録する
     ///
     /// `wall_clock_us` は復号の出力の時刻 (受信側の壁時計)、`timestamp_us` はその
-    /// データの TIMESTAMP (どちらもマイクロ秒)。TIMESTAMP と壁時計の関係が基準から
-    /// [`TIMELINE_DISCONTINUITY_US`] 以上離れたときは、配信元の切り替えとみなして
+    /// データの TIMESTAMP (どちらもマイクロ秒)。TIMESTAMP が飛んだとき
+    /// ([`PlayoutTimeline::has_timestamp_discontinuity`]) は、配信元の切り替えとみなして
     /// 基準を取り直す (世代を進める)。
+    ///
+    /// 直前に学習した観測より媒体時刻が進んでいない出力と、壁時計が戻った出力は学習に
+    /// 使わず、同期の根拠の期限も延ばさない。失効した後に、期限より前の壁時計で届いた
+    /// 出力も同じである。
     pub fn observe(&mut self, track: Track, wall_clock_us: i64, timestamp_us: i64) {
+        // 戻ってきたフレームで観測を更新する前に、直前の期限が既に過ぎていないか確かめる
+        self.advance_sync_input_clock(wall_clock_us);
         let offset_us = wall_clock_us.saturating_sub(timestamp_us);
-        if let Some(base_us) = self.tracks[track.index()].base_us
-            && offset_us.saturating_sub(base_us).saturating_abs() >= TIMELINE_DISCONTINUITY_US
-        {
+        if self.has_timestamp_discontinuity(track, wall_clock_us, timestamp_us) {
             // 共有の時間軸ごと取り直す。両方のトラックが同じだけ動くため同期は保たれる
             self.reset();
         }
+        // 出力時計が代用へ切り替わると、実出力の先行量の新しい観測は届かない。フレームの
+        // 到着で時刻が進む場合も、古い観測を窓から外して予算へ反映する
+        self.refresh_audio_output_lead(wall_clock_us);
         let index = track.index();
+        // 時計の段差を取り直した後で、古い復号の出力を学習から外す。同じ媒体時刻の到着を
+        // 窓へ入れ続けると、正常な最小値が窓から消え、戻ってきた出力を時計の段差と
+        // 取り違える。他の入力で観測時計が期限を過ぎた後に、期限より前の壁時計で届いた
+        // 出力も、失効したトラックが戻ってきた根拠にしない
+        if let Some(previous) = self.tracks[index].sync_observation
+            && (timestamp_us <= previous.timestamp_us
+                || wall_clock_us < previous.at_us
+                || (self.sync_input_clock_us.unwrap_or(wall_clock_us) >= previous.expires_at_us
+                    && wall_clock_us < previous.expires_at_us))
+        {
+            self.update_sync_delays();
+            self.update_limited_us();
+            return;
+        }
 
         // フレーム間隔を更新し、揺らぎの学習に使うかを決める
         let mut learns = false;
@@ -848,19 +938,25 @@ impl PlayoutTimeline {
                     && arrival_interval_us <= interval_us.saturating_mul(2);
             }
         }
-        {
+        let frame_interval_us = {
             let state = &mut self.tracks[index];
             state.last_timestamp_us = Some(timestamp_us);
             state.last_arrival_us = Some(wall_clock_us);
+            state.frame_interval_us()
+        };
+        self.record_sync_observation(track, wall_clock_us, timestamp_us, frame_interval_us);
+        let base_us = {
+            let state = &mut self.tracks[index];
             // 基準の遅れ (直近 10 秒の最小値) を更新する
             state.offsets.push(wall_clock_us, offset_us);
             state
                 .offsets
                 .prune(wall_clock_us.saturating_sub(TIMELINE_WINDOW_US));
-        }
-        let Some(base_us) = self.tracks[index].offsets.min_value() else {
-            // 窓の外の観測だけになった (呼び出し側が時刻を戻したなど)。基準は更新しない
-            return;
+            // 今入れた観測は窓の端 (`wall_clock_us`) にあり、切り捨てられない
+            state
+                .offsets
+                .min_value()
+                .expect("the offsets window keeps the observation just pushed")
         };
         self.tracks[index].base_us = Some(base_us);
         self.record_base_difference(wall_clock_us);
@@ -893,7 +989,6 @@ impl PlayoutTimeline {
                 *jitter_us <= TIMELINE_MAX_PRESENTATION_DELAY_MS.saturating_mul(1_000)
             })
             .collect();
-        let frame_interval_us = state.frame_interval_us();
         let percentile = playout_delay_percentile(frame_interval_us);
         let jitter_us = percentile_ppm(&jitters, percentile);
         if track == Track::Audio {
@@ -919,37 +1014,101 @@ impl PlayoutTimeline {
             self.tracks[index].delay_us = Some(target_us.min(self.delay_cap_us(frame_interval_us)));
         }
 
-        self.update_sync_delays(wall_clock_us);
+        self.update_sync_delays();
         self.update_limited_us();
+    }
+
+    /// 復号の出力を観測として加えずに、現在の基準から TIMESTAMP が飛んだかを判定する
+    ///
+    /// [`PlayoutTimeline::observe`] が基準を取り直す (世代を進める) 条件と同じである。
+    /// 呼び出し側が観測の前に、予約済みの音声の扱いを決めるために使う。次の順に判定する。
+    ///
+    /// - 直前に学習した観測より前の壁時計の出力は、飛びとみなさない
+    /// - 直前に学習した観測と同じか古い TIMESTAMP は、TIMESTAMP の後退量に「直前の観測
+    ///   からの経過時間とフレーム間隔の小さい方」を足した値が [`TIMELINE_DISCONTINUITY_US`]
+    ///   未満なら飛びとみなさない。同じ媒体位置が届き続けても、到着と TIMESTAMP の差が
+    ///   開くだけで時計は変わっていないため、逆向きの取り直しには TIMESTAMP 自体の段差を
+    ///   求める
+    /// - それ以外は、(壁時計 − TIMESTAMP) が基準から [`TIMELINE_DISCONTINUITY_US`] 以上
+    ///   離れていれば飛びとみなす。基準がまだ無ければ飛びではない
+    pub fn has_timestamp_discontinuity(
+        &self,
+        track: Track,
+        wall_clock_us: i64,
+        timestamp_us: i64,
+    ) -> bool {
+        let state = &self.tracks[track.index()];
+        if let Some(previous) = state.sync_observation {
+            if wall_clock_us < previous.at_us {
+                return false;
+            }
+            if timestamp_us <= previous.timestamp_us {
+                let backwards_us = previous.timestamp_us.saturating_sub(timestamp_us);
+                // 1 周期後に 2 秒戻す補正なら、TIMESTAMP の差は実際の補正量より 1 周期短い。
+                // その 1 周期分だけを媒体の進行として足し、長い無着の時間の全体は足さない。
+                // 経過時間は上で直前の観測より後に限っているため 0 以上である
+                let step_us = wall_clock_us
+                    .saturating_sub(previous.at_us)
+                    .min(state.frame_interval_us().unwrap_or(0));
+                if backwards_us == 0
+                    || backwards_us.saturating_add(step_us) < TIMELINE_DISCONTINUITY_US
+                {
+                    return false;
+                }
+            }
+        }
+        state.base_us.is_some_and(|base_us| {
+            wall_clock_us
+                .saturating_sub(timestamp_us)
+                .saturating_sub(base_us)
+                .saturating_abs()
+                >= TIMELINE_DISCONTINUITY_US
+        })
     }
 
     /// 実出力の時計から、今予約できる最早時刻までの先行量を記録する
     ///
-    /// moqt-js の `observeAudioOutputLead` に対応する。負の値は 0 として扱う。
+    /// moqt-js の `observeAudioOutputLead` に対応する。負の値は 0 として扱う。先行量は
+    /// 直近 1 秒の p95 を使い、観測が窓から消えたら未観測へ戻す (新しい観測が無くても、
+    /// 時刻の進む入口で古い観測を捨てる)。
     pub fn observe_audio_output_lead(&mut self, lead_us: i64, wall_clock_us: i64) {
+        self.advance_sync_input_clock(wall_clock_us);
         self.audio_output_leads.push(wall_clock_us, lead_us.max(0));
+        self.refresh_audio_output_lead(wall_clock_us);
+        self.update_sync_delays();
+    }
+
+    /// 実出力の先行量の窓と、そこから求める値を同時に更新する
+    ///
+    /// 時刻が進む入口で呼ぶ。窓が空になったら未観測 (None) へ戻し、音声の自動予算を
+    /// 求め直す。
+    fn refresh_audio_output_lead(&mut self, wall_clock_us: i64) {
         self.audio_output_leads
             .prune(wall_clock_us.saturating_sub(TIMELINE_AUDIO_OUTPUT_LEAD_WINDOW_US));
-        self.audio_output_lead_us = Some(percentile_ppm(
-            &self.audio_output_leads.sorted_values(),
-            TIMELINE_P95_PERCENTILE_PPM,
-        ));
+        let values = self.audio_output_leads.sorted_values();
+        self.audio_output_lead_us = if values.is_empty() {
+            None
+        } else {
+            Some(percentile_ppm(&values, TIMELINE_P95_PERCENTILE_PPM))
+        };
         self.update_audio_delay();
-        self.update_sync_delays(wall_clock_us);
     }
 
     /// 到着基準で予約した実出力の深さを記録する
     ///
     /// 目標の予算と混同せず、映像の同期先へ使う。`None` を渡すと観測を捨てる
     /// (出力を止めたときなど)。moqt-js の `observeAudioArrivalDelay` に対応する。
+    /// 同期の観測時計を進め、古い実出力の先行量を窓から外す。
     pub fn observe_audio_arrival_delay(&mut self, delay_us: Option<i64>, wall_clock_us: i64) {
+        self.advance_sync_input_clock(wall_clock_us);
+        self.refresh_audio_output_lead(wall_clock_us);
         self.audio_arrival_delay_observation =
             delay_us.map(|delay_us| AudioArrivalDelayObservation {
                 delay_us: delay_us
                     .clamp(0, TIMELINE_MAX_PRESENTATION_DELAY_MS.saturating_mul(1_000)),
                 at_us: wall_clock_us,
             });
-        self.update_sync_delays(wall_clock_us);
+        self.update_sync_delays();
     }
 
     /// 到着の分布が揃うまでは既存の不感帯を保ち、静かな経路だけ細かく回復する
@@ -1015,7 +1174,7 @@ impl PlayoutTimeline {
     /// 使う `targetLatency` を決める (ミリ秒。使わないときは 0)
     ///
     /// 同じ render group の track は同じ値でなければならない (draft-ietf-moq-msf-02
-    /// §5.2.8) ため、音声と映像で 1 つの値を使う。解決の規則は呼び出し側が持ち、ここへは
+    /// §5.2.9) ため、音声と映像で 1 つの値を使う。解決の規則は呼び出し側が持ち、ここへは
     /// 確定した値だけを渡す。値は同期の基準の遅延になり、2 つのトラックの表示の遅れの
     /// 下限になる。0 以下は「下限にしない」の意味であり、moqt-js の null に相当する。
     /// 設定した値は [`PlayoutTimeline::config`] の `target_latency_ms` にも反映する。
@@ -1031,13 +1190,16 @@ impl PlayoutTimeline {
         let target_latency_ms = target_latency_ms.max(0);
         self.target_latency_ms = target_latency_ms;
         self.config.target_latency_ms = target_latency_ms;
-        // moqt-js は同期の自然な表示の遅れを求める中で解除の判定も更新する。同じ順序で
-        // 保持の状態を先に更新する
-        self.refresh_unshared_state();
         // 基準の遅延は 2 つのトラックの表示の遅れの下限になる。片方だけがこの下限に当たる
         // ことがあるため、差が開いていればその場で合わせ直す (次の観測を待つと、その間だけ
-        // 表示時刻の差が開いたままになる)。過去の補償を保持せず、現在の必要量を計算する
-        if let Some(natural_us) = self.sync_natural_presentation_us() {
+        // 表示時刻の差が開いたままになる)。過去の補償を保持せず、現在の必要量を計算する。
+        // 下限が変わると閾値も動くため、合わせる前に共有をやめる側の判定を更新する
+        let natural_us = if self.update_unshared_stream().is_none() {
+            self.sync_natural_presentation_us()
+        } else {
+            None
+        };
+        if let Some(natural_us) = natural_us {
             self.align_sync_extras(natural_us);
         }
         self.update_limited_us();
@@ -1123,7 +1285,8 @@ impl PlayoutTimeline {
     /// `timestamp_us` は表示した (鳴らし始めた) TIMESTAMP (Unix epoch マイクロ秒)、
     /// `presented_wall_clock_us` は実際に表示した (鳴らし始めた) 時刻 (Unix epoch
     /// マイクロ秒)。音声では、予約した時刻ではなく、出力が実際にその音を鳴らし始めた
-    /// 位置を渡すこと。
+    /// 位置を渡すこと。映像では時刻付きの提示として記録する
+    /// ([`PlayoutTimeline::audio_output_skew`] の照合に使う)。
     pub fn record_presentation(
         &mut self,
         track: Track,
@@ -1141,6 +1304,9 @@ impl PlayoutTimeline {
     /// [`TIMELINE_MAX_PRESENTATION_DELAY_MS`] 以下) を 250 ms の時定数で平滑化し、
     /// [`PlayoutTimeline::delay_breakdown`] の `audio_playout_correction_us` と、映像の
     /// 合わせ先へ反映する。
+    ///
+    /// 実績は同期の目標に反映するが、同期の観測時計は進めない。過去に描画した音声の通知や、
+    /// 次の表示の機会に映る映像の時刻は、現在の時刻ではないためである。
     pub fn record_presentation_with_target(
         &mut self,
         track: Track,
@@ -1193,15 +1359,11 @@ impl PlayoutTimeline {
             presented_wall_clock_us,
         };
         self.presented[track.index()] = Some(record);
-        // 音声の実績は未来の予約なので、制御の時刻には今回の到着を使う
-        let observed_wall_clock_us = if track == Track::Audio {
-            self.tracks[Track::Audio.index()].last_arrival_us
-        } else {
-            Some(presented_wall_clock_us)
-        };
-        if let Some(observed_wall_clock_us) = observed_wall_clock_us {
-            self.update_sync_delays(observed_wall_clock_us);
+        if track == Track::Video {
+            self.latest_video_presentation_is_timed = true;
         }
+        // 実績の時刻は過去にも未来にもなり得るため、鮮度や補償を戻す予算の時計を進めない
+        self.update_sync_delays();
     }
 
     /// 同期ずれの推定値 (マイクロ秒)。映像の表示が音声より遅れていれば正
@@ -1232,9 +1394,57 @@ impl PlayoutTimeline {
         Some(video_offset_us.saturating_sub(audio_offset_us))
     }
 
+    /// 最後に提示した映像と、その提示時刻に対応する音声の媒体時刻を照合する
+    ///
+    /// `position_at` は映像の提示時刻 (受信側の壁時計、Unix epoch マイクロ秒) を受け取り、
+    /// その時刻に出力した音声の媒体位置を返す (分からなければ None)。返り値の
+    /// [`AudioOutputSkew::skew_us`] は「音声の媒体時刻 − 映像の TIMESTAMP」であり、正なら
+    /// 音声が先行している。`now_us` は受信側の壁時計の現在時刻である。
+    ///
+    /// 次のときは None を返す (`position_at` は呼ばない)。
+    ///
+    /// - 映像の実績が無い、または最後に提示した映像が時刻なしである
+    ///   ([`PlayoutTimeline::record_untimed_video_presentation`])
+    /// - 映像の提示時刻が `now_us` より未来である
+    /// - 映像の提示時刻が `now_us` から [`TIMELINE_SKEW_WINDOW_US`] より前である
+    ///
+    /// `position_at` が None を返したときも None を返す。[`PlayoutTimeline::skew_us`] が
+    /// 別々の実績の差を取るのに対し、こちらは同じ提示時刻での対応を取る。どちらも物理
+    /// 出力の測定ではない。
+    pub fn audio_output_skew(
+        &self,
+        now_us: i64,
+        position_at: impl FnOnce(i64) -> Option<AudioOutputMediaPosition>,
+    ) -> Option<AudioOutputSkew> {
+        if !self.latest_video_presentation_is_timed {
+            return None;
+        }
+        let video = self.presented[Track::Video.index()]?;
+        if video.presented_wall_clock_us > now_us
+            || now_us.saturating_sub(video.presented_wall_clock_us) > TIMELINE_SKEW_WINDOW_US
+        {
+            return None;
+        }
+        let audio = position_at(video.presented_wall_clock_us)?;
+        Some(AudioOutputSkew {
+            skew_us: audio.timestamp_us.saturating_sub(video.timestamp_us),
+            audio_kind: audio.kind,
+        })
+    }
+
+    /// 時刻なしで映像を提示したことを記録する
+    ///
+    /// 時刻なしの映像 (TIMESTAMP を使わず到着順に出したフレーム) は音声の出力位置との
+    /// 照合に使わない。次に時刻付きの映像を記録するまで
+    /// [`PlayoutTimeline::audio_output_skew`] は None を返す。[`PlayoutTimeline::skew_us`]
+    /// が使う実績は変えない (最後に時刻付きで提示した値を残す)。
+    pub fn record_untimed_video_presentation(&mut self) {
+        self.latest_video_presentation_is_timed = false;
+    }
+
     /// 2 つのトラックで基準を共有しているか
     ///
-    /// 共有できないのは、どちらかをまだ観測していないときと、基準の差が
+    /// 共有できないのは、どちらかに新しい観測が無いときと、基準の差が
     /// 「遅い側を待つ」ことで合わせられないときである (差が表示の遅れの上限を超えている、
     /// または差が動き続けている = TIMESTAMP が壁時計からずれている)。理由は
     /// [`PlayoutTimeline::delay_breakdown`] の `unshared_reason` に出る。
@@ -1244,14 +1454,20 @@ impl PlayoutTimeline {
 
     /// 基準を共有できていない理由
     ///
-    /// 未観測 (どちらかの基準か表示の遅れがまだ無い) を先に見る。差と動きの判定は基準が
-    /// そろってから意味を持つ (差が 0 であるとも、動きが無いとも言えない)。動きは差より
-    /// 先に見る。動き続けている差は経路の遅れではなく時計のずれであり、合わせることを
-    /// やめる原因そのものであるため、差の大きさより先に知りたい。
+    /// 未観測 (どちらかに新しい観測が無い、どちらかの基準か表示の遅れがまだ無い) を先に
+    /// 見る。差と動きの判定は基準がそろってから意味を持つ (差が 0 であるとも、動きが
+    /// 無いとも言えない)。動きは差より先に見る。動き続けている差は経路の遅れではなく
+    /// 時計のずれであり、合わせることをやめる原因そのものであるため、差の大きさより先に
+    /// 知りたい。
+    ///
+    /// 新しい観測とは、フレーム間隔から決まる寿命 ([`TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US`]
+    /// 〜 [`TIMELINE_SYNC_OBSERVATION_MAX_LIFETIME_US`]) の内にあり、失効から戻った後なら
+    /// 通常の周期で届くことを確かめ直した観測である。
     pub fn unshared_reason(&self) -> UnsharedReason {
         let audio = &self.tracks[Track::Audio.index()];
         let video = &self.tracks[Track::Video.index()];
-        if audio.base_us.is_none()
+        if !self.sync_observations_fresh()
+            || audio.base_us.is_none()
             || video.base_us.is_none()
             || audio.delay_us.is_none()
             || video.delay_us.is_none()
@@ -1285,11 +1501,16 @@ impl PlayoutTimeline {
         // 動きの判定に使っている水準と、そこからの隔たり。水準がまだ無ければ隔たりも無い
         let settled_us = self.settled_base_difference_us;
         let value_us = self.base_difference_value_us;
+        let reason = self.unshared_reason();
         DelayBreakdown {
             audio: self.track_breakdown(Track::Audio),
             video: self.track_breakdown(Track::Video),
             audio_playout_correction_us: self.audio_playout_correction_us,
-            base_difference_us: self.current_base_difference_us(),
+            base_difference_us: if self.sync_observations_fresh() {
+                self.current_base_difference_us()
+            } else {
+                None
+            },
             base_difference_recent_us: value_us,
             base_difference_settled_us: settled_us,
             base_difference_deviation_us: match (settled_us, value_us) {
@@ -1298,8 +1519,8 @@ impl PlayoutTimeline {
                 }
                 _ => None,
             },
-            sharing_bases: self.sharing_bases(),
-            unshared_reason: self.unshared_reason(),
+            sharing_bases: reason == UnsharedReason::None,
+            unshared_reason: reason,
             base_drift_us_per_second: self.base_drift_us_per_second(),
             base_drift_limit_us: TIMELINE_BASE_DRIFT_US,
             base_unshared_return_us: self.base_unshared_return_us(),
@@ -1326,21 +1547,28 @@ impl PlayoutTimeline {
     /// 残ったトラックの値だけで決まるようになる。世代を進めると、既に積んでいる映像
     /// フレームの表示時刻が決められなくなり、到着順に落ちてしまう。
     ///
+    /// 音声を消すと [`PlayoutTimeline::audio_presentation_epoch`] を進め、出力時計に
+    /// 結び付いた観測も捨てる ([`PlayoutTimeline::discard_audio_output_observations`])。
+    /// 映像を消すと、最後の提示を時刻なしとして扱う
+    /// ([`PlayoutTimeline::record_untimed_video_presentation`])。
+    ///
     /// 同期が足していた分は即座に 0 に戻す。残ったトラックの表示時刻が前に動くため、その
     /// トラックのキューに積んだフレームは表示時刻を過ぎ、目標表示時刻に最も近い 1 枚以外が
     /// 捨てられ得る。
     /// 消えたトラックの遅延を引きずり続けるより、この副作用を受け入れる。
     pub fn reset_track(&mut self, track: Track) {
         self.tracks[track.index()] = TrackState::new();
-        self.presented[track.index()] = None;
-        if track == Track::Audio {
-            self.audio_playout_correction_us = 0;
-            self.audio_playout_correction_at_us = None;
-            self.audio_jitter_us = None;
-            self.audio_learning_since_us = None;
-            self.audio_arrival_delay_observation = None;
-            self.audio_output_lead_us = None;
-            self.audio_output_leads.clear();
+        match track {
+            Track::Audio => {
+                self.audio_presentation_epoch = self.audio_presentation_epoch.saturating_add(1);
+                self.audio_jitter_us = None;
+                self.audio_learning_since_us = None;
+                self.discard_audio_output_observations();
+            }
+            Track::Video => {
+                self.presented[Track::Video.index()] = None;
+                self.record_untimed_video_presentation();
+            }
         }
         // 同期の制御の状態も、そのトラックの観測が無い状態に戻す。基準の遅延
         // (target_latency) は呼び出し側が決めた値であり、残す。もう片方に足した分は、
@@ -1349,15 +1577,41 @@ impl PlayoutTimeline {
         self.sync_extra_us = [0, 0];
         self.last_sync_us = None;
         self.last_own_floor_us = None;
+        self.sync_decay_not_before_us = None;
         // 基準の差の履歴も消す (片方の基準が無い状態の差に意味は無い)
-        self.clear_base_differences();
+        self.clear_base_difference_observations();
         // 学習を消すとキューの上限 (フレーム間隔) も変わるため、切り下げた分を取り直す
         self.update_limited_us();
     }
 
+    /// 音声の出力時計を取り直したとき、古い対応で求めた観測を捨てる
+    ///
+    /// 音声の表示の実績、出力の残差、到着基準の深さ、実出力の先行量を捨て、音声の自動
+    /// 予算を求め直す。到着の揺らぎの学習と基準は残す (トラックごと消すときは
+    /// [`PlayoutTimeline::reset_track`] を使う)。
+    pub fn discard_audio_output_observations(&mut self) {
+        self.presented[Track::Audio.index()] = None;
+        self.audio_playout_correction_us = 0;
+        self.audio_playout_correction_at_us = None;
+        self.audio_arrival_delay_observation = None;
+        self.audio_output_lead_us = None;
+        self.audio_output_leads.clear();
+        self.update_audio_delay();
+    }
+
+    /// 音声の表示の世代
+    ///
+    /// [`PlayoutTimeline::reset_track`] で音声を消すたびに 1 進む
+    /// ([`PlayoutTimeline::reset`] と、TIMESTAMP の飛びによる取り直しを含む)。非同期に
+    /// 届く音声の描画の通知が、消す前の基準へ戻さないように、通知を作ったときの世代と
+    /// 比べるために使う。moqt-js の `audioPresentationEpoch` に対応する。
+    pub fn audio_presentation_epoch(&self) -> u64 {
+        self.audio_presentation_epoch
+    }
+
     /// 基準と学習をすべて消す。次の観測で作り直す (TIMESTAMP の飛び、購読のやり直し)
     ///
-    /// 世代を進める。
+    /// 世代と音声の表示の世代を進める。
     pub fn reset(&mut self) {
         self.generation = self.generation.saturating_add(1);
         for track in [Track::Audio, Track::Video] {

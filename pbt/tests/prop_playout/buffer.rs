@@ -3,10 +3,14 @@
 //! moqt-js の `src/playout/buffer.prop.ts` の意図を、マイクロ秒の整数で動く
 //! [`PlayoutBuffer`] に対して固定する。任意の到着列と選択の列に対して、次の性質を確かめる。
 //!
-//! - フレームを並べ替えない (描く・捨てる順は積んだ順であり、各フレームは 1 回だけ出る)
-//! - 描くフレームは目標表示時刻から許容幅以内、または遅れてよい上限以内であり、遅れたときだけ
+//! - フレームを並べ替えない (描く・捨てる順は積んだ順であり、各フレームは 1 回だけ出る)。
+//!   時刻なしのフレームが混ざっても変わらない
+//! - 描くフレームは補正前の目標表示時刻から遅れてよい上限以内で、同期補正後の選択目標から
+//!   許容幅より未来ではなく、補正前の目標表示時刻から許容幅を超えて遅れたときだけ
 //!   `draw_late` が真になる
-//! - 描いたフレームの表示時刻は、目標表示時刻から遅れてよい上限より古くない
+//! - 同期補正後の選択目標が何であっても、期限内の候補のうち選択目標に最も近いフレームを
+//!   描き、それより前のフレームと期限切れのフレームだけを捨てる (moqt-js の
+//!   `audioOutputSync.prop.ts` の映像選択の性質)
 //! - 揺らぎの p95 が最大の到着列でも、表示間隔が半分にならない
 
 use pbt::common::test_runner;
@@ -32,13 +36,25 @@ fn timestamp_of(media_us: i64) -> i64 {
     EPOCH_US + media_us
 }
 
+/// 同期補正後の選択目標を作る
+///
+/// 補正しない場合 (補正前の目標と同じ) を混ぜ、補正の上限 (20 ms) を超える目標も含める。
+/// 選択の性質は選択目標の値によらず成り立つためである。
+fn sample_selection_target_us(ctx: &mut noprop::TestCaseContext, target_us: i64) -> i64 {
+    if noprop::sample_bool(ctx) {
+        return target_us;
+    }
+    target_us + noprop::sample_usize_in(ctx, 0..=80_000) as i64 - 40_000
+}
+
 /// 任意の操作の列で、描く・捨てる順が積んだ順のままであり、各フレームが 1 回だけ出ること
 #[test]
 fn selection_conserves_frames_and_keeps_order() -> noprop::TestResult {
     let mut runner = test_runner()?;
     runner.run(128, |ctx| {
-        // 壁時計の TIMESTAMP を持つ場合と持たない場合を試す
-        let with_timestamp = noprop::sample_bool(ctx);
+        // 壁時計の TIMESTAMP を持つ場合、持たない場合、フレームごとに混ざる場合を試す
+        // (0: すべて持つ、1: すべて持たない、2: 混ざる)
+        let timestamp_mode = noprop::sample_usize_in(ctx, 0..=2);
         let mut timeline = PlayoutTimeline::new();
         let max_queued_frames = noprop::sample_usize_in(ctx, 1..=max_queued_frames());
         let mut buffer = PlayoutBuffer::new(max_queued_frames, Track::Video);
@@ -52,6 +68,11 @@ fn selection_conserves_frames_and_keeps_order() -> noprop::TestResult {
                 media_us += FRAME_US;
                 // 復号の出力の時刻は前のフレームより早くならない
                 local_us = (local_us + FRAME_US).max(LOCAL_ORIGIN_US + media_us);
+                let with_timestamp = match timestamp_mode {
+                    0 => true,
+                    1 => false,
+                    _ => noprop::sample_bool(ctx),
+                };
                 if with_timestamp {
                     timeline.observe(Track::Video, EPOCH_US + local_us, timestamp_of(media_us));
                     removed.extend(buffer.enqueue(
@@ -76,8 +97,14 @@ fn selection_conserves_frames_and_keeps_order() -> noprop::TestResult {
                 let tolerance_us = noprop::sample_usize_in(ctx, 0..=FRAME_US as usize) as i64;
                 let max_late_us =
                     noprop::sample_usize_in(ctx, 0..=MAX_PRESENTATION_LAG_US as usize) as i64;
-                let selection =
-                    buffer.select_nearest(target_us, tolerance_us, max_late_us, &timeline);
+                let selection_target_us = sample_selection_target_us(ctx, target_us);
+                let selection = buffer.select_nearest(
+                    target_us,
+                    tolerance_us,
+                    max_late_us,
+                    selection_target_us,
+                    &timeline,
+                );
                 removed.extend(selection.dropped);
                 if let Some(draw) = selection.draw {
                     removed.push(draw);
@@ -95,8 +122,9 @@ fn selection_conserves_frames_and_keeps_order() -> noprop::TestResult {
     Ok(())
 }
 
-/// 描くフレームは目標表示時刻から許容幅以内、または遅れてよい上限以内であり、遅れた
-/// ときだけ `draw_late` が真になること
+/// 描くフレームは補正前の目標表示時刻から遅れてよい上限以内で、選択目標から許容幅より
+/// 未来ではなく、補正前の目標表示時刻から許容幅を超えて遅れたときだけ `draw_late` が真に
+/// なること
 #[test]
 fn drawn_frames_stay_within_the_tolerance_or_the_lag_limit() -> noprop::TestResult {
     let mut runner = test_runner()?;
@@ -125,30 +153,32 @@ fn drawn_frames_stay_within_the_tolerance_or_the_lag_limit() -> noprop::TestResu
                 let tolerance_us = noprop::sample_usize_in(ctx, 0..=FRAME_US as usize) as i64;
                 let max_late_us =
                     noprop::sample_usize_in(ctx, 0..=MAX_PRESENTATION_LAG_US as usize) as i64;
-                let selection =
-                    buffer.select_nearest(target_us, tolerance_us, max_late_us, &timeline);
+                let selection_target_us = sample_selection_target_us(ctx, target_us);
+                let selection = buffer.select_nearest(
+                    target_us,
+                    tolerance_us,
+                    max_late_us,
+                    selection_target_us,
+                    &timeline,
+                );
                 if let Some(presentation_us) = selection.draw_presentation_us {
-                    // 逃げ道でも、目標から遅れてよい上限より古いフレームは描かない
+                    // 逃げ道でも、補正前の目標から遅れてよい上限より古いフレームは描かない
+                    // (同期補正で期限は変わらない)
                     assert!(
                         presentation_us >= target_us.saturating_sub(max_late_us),
                         "遅れてよい上限より古いフレームを描いた: presentation={presentation_us} target={target_us} max_late={max_late_us}"
                     );
-                    let distance_us = presentation_us.saturating_sub(target_us).saturating_abs();
-                    if selection.draw_late {
-                        assert!(
-                            presentation_us < target_us.saturating_sub(tolerance_us),
-                            "遅れたと返したフレームが許容幅の中にある: presentation={presentation_us} target={target_us} tolerance={tolerance_us}"
-                        );
-                        assert!(
-                            distance_us <= max_late_us,
-                            "遅れてよい上限を超えたフレームを描いた: distance={distance_us} max_late={max_late_us}"
-                        );
-                    } else {
-                        assert!(
-                            distance_us <= tolerance_us,
-                            "許容幅を超えたフレームを遅れずに描いた: distance={distance_us} tolerance={tolerance_us}"
-                        );
-                    }
+                    // 選択目標から許容幅より未来のフレームは描かない
+                    assert!(
+                        presentation_us <= selection_target_us.saturating_add(tolerance_us),
+                        "選択目標から許容幅より未来のフレームを描いた: presentation={presentation_us} selection={selection_target_us} tolerance={tolerance_us}"
+                    );
+                    // 遅れたかどうかは補正前の目標で決まる
+                    assert_eq!(
+                        selection.draw_late,
+                        presentation_us < target_us.saturating_sub(tolerance_us),
+                        "遅れたかどうかが補正前の目標との関係と一致しない: presentation={presentation_us} target={target_us} tolerance={tolerance_us}"
+                    );
                 }
             }
         }
@@ -197,6 +227,7 @@ fn jittery_arrivals_do_not_halve_the_presentation_interval() -> noprop::TestResu
                 EPOCH_US + tick_us,
                 FRAME_US / 4,
                 MAX_PRESENTATION_LAG_US,
+                EPOCH_US + tick_us,
                 &timeline,
             );
             if next >= 30 && !selection.dropped.is_empty() {
@@ -243,6 +274,90 @@ fn jittery_arrivals_do_not_halve_the_presentation_interval() -> noprop::TestResu
             (playout_delay_us - jitter_us).saturating_abs() <= 1_000,
             "再生遅延が揺らぎと一致しない: {playout_delay_us} jitter={jitter_us}"
         );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// 同期補正後の選択目標が何であっても、期限内の候補のうち選択目標に最も近いフレームを描くこと
+///
+/// moqt-js の `audioOutputSync.prop.ts` の「映像選択は許容した候補の中で距離を最小にする」に
+/// 対応する。候補は、補正前の目標表示時刻から遅れてよい上限以内 (破棄の期限) で、選択目標から
+/// 許容幅より未来ではないフレームである。候補を独立に並べて、選択目標との距離が最小で、同じ
+/// 距離なら先に積んだものを期待値にする。キューは媒体時刻の順で、同じ時刻も許す。
+///
+/// 捨てるフレームは、描いたフレームより前のフレームすべて (描かなければ期限切れのフレーム
+/// だけ) であることも確かめる。映像を遅らせる補正でも期限切れのフレームは戻らず、早める
+/// 補正でも期限内のフレームを早く捨てないこと (moqt-js の buffer.test.ts の
+/// 「音声に合わせる選択目標は映像の破棄期限を変えない」) を含む。
+#[test]
+fn selection_picks_the_candidate_nearest_to_the_selection_target() -> noprop::TestResult {
+    let mut runner = test_runner()?;
+    runner.run(512, |ctx| {
+        let mut timeline = PlayoutTimeline::new();
+        timeline.observe(Track::Video, EPOCH_US + LOCAL_ORIGIN_US, timestamp_of(0));
+        let mut buffer = PlayoutBuffer::new(max_queued_frames(), Track::Video);
+        let count = noprop::sample_usize_in(ctx, 1..=max_queued_frames());
+        let mut media_times: Vec<i64> = (0..count)
+            .map(|_| noprop::sample_usize_in(ctx, 0..=100_000) as i64)
+            .collect();
+        media_times.sort_unstable();
+        let mut presentations = Vec::new();
+        for (index, media_us) in media_times.iter().enumerate() {
+            buffer.enqueue(index, Some(timestamp_of(*media_us)), &timeline);
+            presentations.push(
+                buffer
+                    .presentation_time_us(Some(timestamp_of(*media_us)), &timeline)
+                    .expect("観測済みのトラックの表示時刻が決まる"),
+            );
+        }
+        let origin_us = presentations[0] - media_times[0];
+        // 補正前の目標、選択目標、許容幅、遅れてよい上限を独立に選ぶ
+        let target_us = origin_us + noprop::sample_usize_in(ctx, 0..=120_000) as i64 - 10_000;
+        let selection_target_us = sample_selection_target_us(ctx, target_us);
+        let tolerance_us = noprop::sample_usize_in(ctx, 0..=34_000) as i64;
+        let max_late_us = noprop::sample_usize_in(ctx, 0..=67_000) as i64;
+
+        let expected = presentations
+            .iter()
+            .enumerate()
+            .filter(|(_, presentation_us)| {
+                target_us - max_late_us <= **presentation_us
+                    && **presentation_us <= selection_target_us + tolerance_us
+            })
+            .min_by_key(|(index, presentation_us)| {
+                ((**presentation_us - selection_target_us).abs(), *index)
+            })
+            .map(|(index, _)| index);
+        let selection = buffer.select_nearest(
+            target_us,
+            tolerance_us,
+            max_late_us,
+            selection_target_us,
+            &timeline,
+        );
+        assert_eq!(
+            selection.draw, expected,
+            "選択目標に最も近い候補を描かなかった: target={target_us} selection={selection_target_us} tolerance={tolerance_us} max_late={max_late_us} presentations={presentations:?}"
+        );
+        let expected_dropped: Vec<usize> = match expected {
+            Some(index) => (0..index).collect(),
+            None => (0..count)
+                .filter(|index| presentations[*index] < target_us - max_late_us)
+                .collect(),
+        };
+        assert_eq!(
+            selection.dropped, expected_dropped,
+            "捨てるフレームが期限と選んだ位置から決まらない: target={target_us} selection={selection_target_us} max_late={max_late_us} presentations={presentations:?}"
+        );
+        if let Some(index) = expected {
+            assert_eq!(selection.draw_presentation_us, Some(presentations[index]));
+            assert_eq!(
+                selection.draw_late,
+                presentations[index] < target_us - tolerance_us,
+                "遅れたかどうかは補正前の目標で決まること"
+            );
+        }
         Ok(())
     })?;
     Ok(())

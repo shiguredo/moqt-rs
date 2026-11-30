@@ -272,7 +272,8 @@ fn authorize_bearer<C: CoseCrypto>(
 - 音声は、到着の揺らぎ (直近 2 秒の百分位) と実出力の先行量 (直近 1 秒の p95) から、再生開始までの遅延を設定した下限 (既定 50 ms) 〜100 ms の範囲で決めます。間に合わない音は波形の周期で少しずつ詰め、再同期で浅くなった深さは周期の重ね合わせで伸ばして戻します
 - 欠けた区間は、直前の音の周期補間と線形予測で埋めます
 - 映像は、表示したい時刻に合わせて、表示待ちのキューから最も近いフレームを選びます
-- 音声と映像は、表示時刻のずれを補正し、ライブ配信から遅れたら追いつきます
+- 音声と映像は、表示時刻のずれを補正し、ライブ配信から遅れたら追いつきます。片方の出力が止まったら、その相手に合わせた補正は徐々に戻します
+- 欠落中も、鳴っている音声の媒体位置 (補間の推定を含む) で映像を選ぶ目標を補正できます
 
 ```rust,no_run
 use shiguredo_moqt::playout::buffer::{MAX_PRESENTATION_LAG_US, PlayoutBuffer};
@@ -289,13 +290,15 @@ fn main() {
     let play_at_us = timeline.present_us(Track::Audio, timestamp_us);
 
     // 映像: 復号したフレームを積み、表示したい時刻に最も近いものを 1 枚取り出す。
-    // 第 2 引数は目標からの許容幅、第 3 引数は遅れて提示してよい上限 (マイクロ秒)
+    // 第 2 引数は目標からの許容幅、第 3 引数は遅れて提示してよい上限、第 4 引数は鳴っている
+    // 音声に合わせて補正した選択の目標 (補正しないときは第 1 引数と同じ値、マイクロ秒)
     let mut buffer: PlayoutBuffer<u32> = PlayoutBuffer::new(TimelineConfig::default().video_queue_limit, Track::Video);
     let _ = buffer.enqueue(0, Some(timestamp_us), &timeline);
     let selection = buffer.select_nearest(
         wall_clock_us,
         5_000,
         MAX_PRESENTATION_LAG_US,
+        wall_clock_us,
         &timeline,
     );
 

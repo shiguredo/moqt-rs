@@ -8,13 +8,18 @@
 //! - 呼び出し側が表示の機会ごとに [`PlayoutBuffer::select_nearest`] を 1 回呼び、目標表示
 //!   時刻に最も近いフレームを 1 枚選ぶ (moqt-rs に vsync は無く、表示の機会は呼び出し側の
 //!   ループ周期である。1 ms ループなら 1〜3 ms 程度で回る)
+//! - 選ぶときの距離と未来側の許容幅は、同期補正後の選択目標
+//!   ([`crate::playout::output_sync::video_selection_target_us`]) で測る。遅れの判定と
+//!   破棄の期限は補正前の目標表示時刻で測り、補正では変えない
 //! - 目標表示時刻から [`MAX_PRESENTATION_LAG_US`] より古いフレームは提示せず、捨てる
 //!   フレームとして返す。この上限は「表示できるフレームが無いときだけ遅れて提示する逃げ道」
 //!   の上限であり、通常の表示の遅れ (呼び出し側のループ周期) とは別である。逃げ道でも
 //!   提示しないフレームは捨てる (表示を止めないが、遅れたフレームを溜めない)
 //! - 提示しないフレームは呼び出し側が破棄し、計器へ記録する
 //! - 表示時刻を決められないフレーム (壁時計の TIMESTAMP を持たない、または時間軸が
-//!   そのトラックの TIMESTAMP を使わない) は、届いた順に 1 回の選択で 1 枚ずつ描く
+//!   そのトラックの TIMESTAMP を使わない) は、届いた順に 1 回の選択で 1 枚ずつ描く。
+//!   期限切れのフレームを先に捨て、残った先頭が表示時刻を決められないフレームなら、同じ
+//!   選択でそれを描く (次の選択まで待たせない)
 //!
 //! 時刻は呼び出し側が引数で渡す (すべてマイクロ秒)。現在時刻と時間軸は呼び出し側が渡し、
 //! ブラウザ API には依存しない。moqt-js の `src/playout/buffer.ts` に対応する
@@ -25,14 +30,12 @@ use alloc::vec::Vec;
 
 use crate::playout::timeline::{PlayoutTimeline, Track};
 
-/// 表示待ちのキューの上限 (枚)
-///
-/// 保持しているフレームは復号器のメモリを占める。30 fps で再生遅延の上限 (500 ms) を
 /// 表示の機会に表示できるフレームが無いときに限って、表示時刻を過ぎたフレームを遅れて
 /// 提示してよい上限 (マイクロ秒)
 ///
 /// 目標表示時刻に合うフレームがキューに無く、かつ遅れがこの範囲なら、1 枚だけ遅れて提示する。
 /// 表示を止めないための逃げ道の上限であり、通常は目標に最も近いフレームを提示する。
+/// 遅れは補正前の目標表示時刻から測る (同期補正後の選択目標では測らない)。
 ///
 /// moqt-js は rAF (vsync) の周期と提示遅延から `max(20 ms, 表示周期) + 提示遅延` へ広げるが、
 /// moqt-rs に vsync は無い。表示の機会は呼び出し側のループ周期 (1 ms ループなら 1〜3 ms
@@ -58,8 +61,8 @@ pub struct PlayoutNearestSelection<T> {
     pub draw: Option<T>,
     /// 提示せずに捨てるフレーム
     ///
-    /// 目標表示時刻から `max_late_us` より古いフレームと、同じ目標表示時刻に重なったため
-    /// 選ばれなかったフレームである。呼び出し側が破棄し、計器へ記録する。
+    /// 補正前の目標表示時刻から `max_late_us` より古いフレームと、選んだフレームより前に
+    /// あったため選ばれなかったフレームである。呼び出し側が破棄し、計器へ記録する。
     pub dropped: Vec<T>,
     /// 描くフレームの表示時刻 (受信側の壁時計、マイクロ秒)。表示時刻を決めずに届いた順に
     /// 描く (壁時計の TIMESTAMP を持たない) フレームと、描くフレームが無いときは `None`
@@ -130,14 +133,24 @@ impl<T> PlayoutBuffer<T> {
 
     /// 目標表示時刻に最も近いフレームを 1 枚選ぶ (表示の機会ごとに呼ぶ)
     ///
-    /// 先頭が表示時刻を決められないフレームなら、それを描く (届いた順に 1 枚ずつ)。
-    /// 表示時刻を決められるフレームでは、目標表示時刻から許容幅以内で最も近いものを描く。
-    /// 許容幅を超えて古いフレームでも、遅れが `max_late_us` 以内なら 1 枚だけ遅れて描く
-    /// ([`PlayoutNearestSelection::draw_late`])。それより古いフレームは捨てるフレームとして
-    /// 返す。許容幅より未来のフレームしかない場合は何も描かない。
+    /// まず、補正前の目標表示時刻 (`target_us`) から `max_late_us` より古いフレームを先頭から
+    /// 捨てる。残った先頭が表示時刻を決められないフレームなら、それを描く (届いた順に 1 枚
+    /// ずつ。先に捨てたフレームも捨てるフレームとして返す)。表示時刻を決められるフレームでは、
+    /// 選択目標 (`selection_target_us`) から許容幅以内の未来までのうち、選択目標に最も近い
+    /// ものを描く。距離が同じなら先に積んだフレームを選ぶ。補正前の目標表示時刻から許容幅を
+    /// 超えて古いフレームを描いたときは、遅れて描いたことを返す
+    /// ([`PlayoutNearestSelection::draw_late`])。許容幅より未来のフレームしかない場合は
+    /// 何も描かない。
     ///
     /// 選んだフレームより前にあるフレームは、この表示の機会でも次の機会でも提示できない
     /// ため、捨てるフレームとして返す。
+    ///
+    /// 選択目標は、音声の出力位置に合わせる同期補正
+    /// ([`crate::playout::output_sync::video_selection_target_us`]) の後の値であり、距離と
+    /// 未来側の許容幅にだけ使う。遅れの判定と破棄の期限は補正前の `target_us` で行うため、
+    /// 映像を遅らせる補正でも期限を過ぎたフレームは戻らず、映像を早める補正でも期限内の
+    /// フレームを早く捨てない。補正しないときは `selection_target_us` に `target_us` と同じ
+    /// 値を渡す (moqt-js の既定値)。
     ///
     /// moqt-js は非有限の引数と負の許容幅・負の上限を例外で拒否する。本実装の引数は i64 で
     /// あり非有限の値は表現できないが、負の値は呼び出し側の誤りである。debug ビルドでは
@@ -147,18 +160,21 @@ impl<T> PlayoutBuffer<T> {
     ///
     /// # 引数
     ///
-    /// - `target_us`: この選択で表示したい時刻 ([`PlayoutTimeline::present_us`] と同じ軸の
-    ///   受信側の壁時計、Unix epoch マイクロ秒)
+    /// - `target_us`: この表示の機会の補正前の提示時刻 ([`PlayoutTimeline::present_us`] と
+    ///   同じ軸の受信側の壁時計、Unix epoch マイクロ秒)
     /// - `tolerance_us`: 目標表示時刻からの許容幅 (マイクロ秒)。負は呼び出し側の誤り
     /// - `max_late_us`: 遅れて提示してよい上限 (マイクロ秒)。負は呼び出し側の誤り。指定
     ///   しない場合に相当する値は [`MAX_PRESENTATION_LAG_US`] であり、表示の機会の周期が
     ///   分かるならその周期を下限として広げてよい
+    /// - `selection_target_us`: 同期補正後の選択目標 (`target_us` と同じ軸)。距離と未来側の
+    ///   許容幅にだけ使う
     /// - `timeline`: 表示時刻を決める共有の時間軸
     pub fn select_nearest(
         &mut self,
         target_us: i64,
         tolerance_us: i64,
         max_late_us: i64,
+        selection_target_us: i64,
         timeline: &PlayoutTimeline,
     ) -> PlayoutNearestSelection<T> {
         // moqt-js は負の許容幅と遅れの上限を例外で拒否する。i64 では非有限を表現できない
@@ -175,35 +191,24 @@ impl<T> PlayoutBuffer<T> {
         let tolerance_us = tolerance_us.max(0);
         let max_late_us = max_late_us.max(0);
         let oldest_allowed_us = target_us.saturating_sub(max_late_us);
-        let newest_allowed_us = target_us.saturating_add(tolerance_us);
+        let newest_allowed_us = selection_target_us.saturating_add(tolerance_us);
 
-        let Some(head) = self.queue.front() else {
-            return PlayoutNearestSelection {
-                draw: None,
-                dropped: Vec::new(),
-                draw_presentation_us: None,
-                draw_late: false,
-            };
-        };
-        if self.frame_presentation_us(head, timeline).is_none() {
-            let frame = self
-                .queue
-                .pop_front()
-                .expect("front frame exists because the queue was checked");
-            return PlayoutNearestSelection {
-                draw: Some(frame.item),
-                dropped: Vec::new(),
-                draw_presentation_us: None,
-                draw_late: false,
-            };
-        }
-
-        // 表示時刻を過ぎて久しいフレームは、目標表示時刻に合うフレームが無いときの逃げ道
-        // (max_late_us) にも使えないため、先に捨てる
+        // 期限切れを除いてから、残った先頭の時刻の種類に従う。表示時刻を過ぎて久しい
+        // フレームは、目標表示時刻に合うフレームが無いときの逃げ道 (max_late_us) にも使えない。
+        // 期限切れの後ろにある時刻なしのフレームは、次の表示の機会まで待たせずに描く
         let mut dropped = Vec::new();
         while let Some(frame) = self.queue.front() {
             let Some(presentation_us) = self.frame_presentation_us(frame, timeline) else {
-                break;
+                let frame = self
+                    .queue
+                    .pop_front()
+                    .expect("front frame exists because the queue was checked");
+                return PlayoutNearestSelection {
+                    draw: Some(frame.item),
+                    dropped,
+                    draw_presentation_us: None,
+                    draw_late: false,
+                };
             };
             if presentation_us >= oldest_allowed_us {
                 break;
@@ -215,7 +220,7 @@ impl<T> PlayoutBuffer<T> {
             dropped.push(frame.item);
         }
 
-        // 許容幅の中から目標表示時刻に最も近いフレームを探す。距離が同じなら先に積んだ
+        // 許容幅の中から選択目標に最も近いフレームを探す。距離が同じなら先に積んだ
         // フレームを選ぶ (moqt-js と同じ)
         let mut best_index = None;
         let mut best_distance_us = i64::MAX;
@@ -227,7 +232,9 @@ impl<T> PlayoutBuffer<T> {
             if presentation_us > newest_allowed_us {
                 break;
             }
-            let distance_us = presentation_us.saturating_sub(target_us).saturating_abs();
+            let distance_us = presentation_us
+                .saturating_sub(selection_target_us)
+                .saturating_abs();
             if distance_us < best_distance_us {
                 best_index = Some(index);
                 best_distance_us = distance_us;
@@ -256,6 +263,7 @@ impl<T> PlayoutBuffer<T> {
             .queue
             .pop_front()
             .expect("frame to draw exists because the selection was made");
+        // 遅れたかどうかは補正前の目標表示時刻で判定する
         let draw_late = best_presentation_us < target_us.saturating_sub(tolerance_us);
         PlayoutNearestSelection {
             draw: Some(drawn.item),

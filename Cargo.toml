@@ -29,8 +29,9 @@ aws-lc-rs = { version = "1.19", optional = true }
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
 # no_std 環境向けハッシュマップ / ハッシュセット
 hashbrown = "0.17"
-# no_std 環境向け三角関数 (ダウンサンプリングの窓付き sinc の係数生成に使用する)
-# std の f64::sin / f64::cos は no_std では使えないため、libm を使う
+# no_std 環境向け数学関数 (std の f64::sin / f64::powf などは no_std では使えないため、libm を使う)
+# - ダウンサンプリングの窓付き sinc の係数生成 (sin / cos / floor / ceil)
+# - 欠落時の続き音の音量と減衰 (sqrt / pow / round)
 libm = "0.2"
 # no_std 環境向け DEFLATE / GZIP 圧縮・展開 (MSF Timeline の payload 圧縮に使用する)
 # draft-ietf-moq-msf-02 §7.1 (Media Timeline track payload) / §8.2 (Event Timeline data format)

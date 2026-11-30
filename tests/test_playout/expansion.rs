@@ -1,8 +1,9 @@
 //! 出力側で生成する続き音 (expandAudio) と、その数値カーネルのテスト
 //!
 //! moqt-js の `audioExpansion.test.ts` と `audioPredictorKernel.test.ts` が固定する規則を
-//! 移植する。周期が確かな音では周期補間を使い、それ以外は線形予測フィルターへ非周期の
-//! 励振を入れて合成する。生成した音は必ず最新の実音の RMS とピークを超えない。
+//! 移植する。周期が確かな音では周期補間を使い、周期全体を含む今回の実音の音量で制限する。
+//! それ以外は線形予測フィルターへ非周期の励振を入れて合成し、末尾 5 ms の音量と励振を使って
+//! 欠落が長引くほど減衰させる。
 //! カーネルは固定 12 次の積和を JavaScript と同じ計算順序で行い、Float32 へ丸める。
 
 use shiguredo_moqt::playout::expansion::{ExpandAudioError, expand_audio};
@@ -21,18 +22,6 @@ fn noise(length: usize) -> Vec<f32> {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             previous = previous * 0.6 + (f64::from(state) / 4_294_967_295.0 - 0.5) * 0.1;
             previous as f32
-        })
-        .collect()
-}
-
-/// 正弦波を作る
-fn sine(length: usize, frequency_hz: f64, sample_rate: u32, amplitude: f64) -> Vec<f32> {
-    (0..length)
-        .map(|index| {
-            (amplitude
-                * (2.0 * std::f64::consts::PI * frequency_hz * index as f64
-                    / f64::from(sample_rate))
-                .sin()) as f32
         })
         .collect()
 }
@@ -68,34 +57,59 @@ fn conceal_generated(channels: &[&[f32]], sample_rate: u32, conceal_us: i64) -> 
     conceal(channels, &mut outputs, sample_rate, conceal_us)
 }
 
+/// 低い有声音の静かな位相を発声の終わりとみなさず、周期音の振幅を保つこと
+///
+/// 68 Hz の周期 (約 15 ms) に対して、末尾 5 ms は周期の一部にすぎない。倍音の山を含まない
+/// 位相の音量で周期補間を制限すると、波形の一部だけで補間全体が弱くなる。周期音の音量は
+/// 周期全体を含む今回の実音から求めるため、欠落の中央で真の続きと比べた誤差電力比が
+/// -15 dB を下回る (moqt-js の実測は 44.1 / 48 kHz とも約 -24.9 dB)。
 #[test]
-fn expand_audio_conceals_a_low_voice_from_the_history() {
-    // 80 Hz の低い有声音を、連続する 30 ms の履歴から周期補間する
+fn expand_audio_keeps_the_level_of_a_low_voice() {
+    let frequency_hz = 68.0;
     for sample_rate in [44_100u32, 48_000] {
-        let history = sine(
-            (f64::from(sample_rate) * 0.03).round() as usize,
-            80.0,
-            sample_rate,
-            0.2,
-        );
-        let result =
-            expand_audio(&[history.as_slice()], sample_rate, None).expect("有限の音声は受け付ける");
-        let expected_length = (f64::from(sample_rate) * 0.1).round() as usize;
+        let rate = f64::from(sample_rate);
+        let available_frames = (rate * 0.04).round() as usize;
+        let history_frames = (rate * 0.03).round() as usize;
+        let current_frames = (rate * 0.02).round() as usize;
+        // 基本波に第 2 / 第 3 倍音を足した有声音の `frame` 番目のサンプル
+        let sample_at = |frame: usize| -> f64 {
+            let phase = 2.0 * std::f64::consts::PI * frequency_hz * frame as f64 / rate;
+            0.2 * phase.sin() + 0.06 * (2.0 * phase).sin() + 0.03 * (3.0 * phase).sin()
+        };
+        // 40 ms 鳴った音の末尾 30 ms を履歴、その末尾 20 ms を今回の音にする
+        let history: Vec<f32> = (0..history_frames)
+            .map(|index| sample_at(available_frames - history_frames + index) as f32)
+            .collect();
+        let current = &history[history_frames - current_frames..];
+        let result = expand_audio(&[current], sample_rate, Some(&[history.as_slice()]))
+            .expect("有限の音声は受け付ける");
+        let predicted = &result[0];
         assert_eq!(
-            result[0].len(),
-            expected_length,
+            predicted.len(),
+            (rate * 0.1).round() as usize,
             "100 ms ぶんの続き音を生成すること: sample_rate={sample_rate}"
         );
+        let last = history[history_frames - 1];
         assert!(
-            rms(&result[0]) > 0.04,
-            "生成した音の音量が残ること: sample_rate={sample_rate} rms={}",
-            rms(&result[0])
-        );
-        let last = history[history.len() - 1];
-        assert!(
-            (f64::from(result[0][0]) - f64::from(last)).abs() < 0.01,
+            (f64::from(predicted[0]) - f64::from(last)).abs() < 0.01,
             "補間の先頭が急に跳ばないこと: sample_rate={sample_rate} first={} last={last}",
-            result[0][0]
+            predicted[0]
+        );
+        // 欠落の 2〜18 ms で、欠落が無かった場合の続きと比べる
+        let mut reference_energy = 0.0f64;
+        let mut error_energy = 0.0f64;
+        let start = (rate * 0.002).round() as usize;
+        let end = (rate * 0.018).round() as usize;
+        for (index, sample) in predicted.iter().enumerate().take(end).skip(start) {
+            let expected = sample_at(available_frames + index);
+            reference_energy += expected * expected;
+            let error = f64::from(*sample) - expected;
+            error_energy += error * error;
+        }
+        let ratio_db = 10.0 * (error_energy / reference_energy).log10();
+        assert!(
+            ratio_db < -15.0,
+            "低い周期の波形を保つこと: sample_rate={sample_rate} ratio_db={ratio_db}"
         );
     }
 }
@@ -116,19 +130,21 @@ fn expand_audio_generates_unvoiced_sound_when_the_period_is_unknown() {
         expanded.iter().all(|sample| sample.is_finite()),
         "生成した音は有限であること"
     );
-    let input_rms = rms(&input);
-    let expanded_rms = rms(expanded);
+    // 単発の欠落の接続に使う最初の 20 ms は残すが、予測が長引いても同じ強さの非周期音を
+    // 鳴らし続けない (moqt-js の実測では最後の 20 ms が約 7.6 dB 下がる)
+    let first_level = rms(&expanded[..960]);
     assert!(
-        expanded_rms > input_rms * 0.2,
-        "無音にせず元の音量を残すこと: {} 対 {}",
-        expanded_rms,
-        input_rms
+        first_level > rms(&input) * 0.5,
+        "短い欠落を無音で置き換えないこと: {} 対 {}",
+        first_level,
+        rms(&input)
     );
+    let last_level = rms(&expanded[expanded.len() - 960..]);
     assert!(
-        expanded_rms < input_rms * 1.2,
-        "元の音量より大きくしないこと: {} 対 {}",
-        expanded_rms,
-        input_rms
+        last_level < first_level * 0.3,
+        "長い欠落では短い欠落より予測の非周期音を減衰させること: {} 対 {}",
+        last_level,
+        first_level
     );
     assert!(
         peak(expanded) <= peak(&input) + 1e-6,
@@ -170,29 +186,51 @@ fn expand_audio_keeps_channel_relations() {
     }
 }
 
+/// 摩擦音のあとに末尾 5 ms だけ静かになったチャンネルから、欠落時に雑音を作り直さないこと
+///
+/// 20 ms と 30 ms の解析範囲には摩擦音が残っている。解析範囲全体の音量で励振を決めると、
+/// 無音に入った直後の欠落で過去の摩擦音の音量が戻る (moqt-js の実測で -29.79 dBFS)。
+/// 非周期音の音量と励振は末尾 5 ms から求めるため、静かになったチャンネルは末尾の音量を
+/// 超えず、完全な無音なら無音のままになる。もう片方で続いている非周期音は消さない。
 #[test]
-fn expand_audio_does_not_raise_the_recent_level() {
-    // 過去が大きな音でも、静かになった末尾の音量を再び持ち上げない
-    let older: Vec<f32> = noise(480).iter().map(|sample| sample * 5.0).collect();
-    let current: Vec<f32> = noise(960).iter().map(|sample| sample * 0.1).collect();
-    let mut history = vec![0.0f32; 1_440];
-    history[..480].copy_from_slice(&older);
-    history[480..].copy_from_slice(&current);
-    let result = expand_audio(&[current.as_slice()], 48_000, Some(&[history.as_slice()]))
+fn expand_audio_does_not_recreate_noise_after_the_tail_falls_silent() {
+    let sample_rate = 48_000;
+    let recent_frames = 240;
+    let packet_frames = 960;
+    let active = noise(1_440);
+    let length = active.len();
+    for quiet_gain in [0.0f64, 0.01] {
+        let mut fading = active.clone();
+        for sample in &mut fading[length - recent_frames..] {
+            *sample = (f64::from(*sample) * quiet_gain) as f32;
+        }
+        let tail = &fading[length - recent_frames..];
+        let result = expand_audio(
+            &[
+                &fading[length - packet_frames..],
+                &active[length - packet_frames..],
+            ],
+            sample_rate,
+            Some(&[fading.as_slice(), active.as_slice()]),
+        )
         .expect("有限の音声は受け付ける");
-    let output = &result[0];
-    assert!(
-        rms(output) < rms(&current) * 1.1,
-        "過去の強い発声を補間へ戻さないこと: {} 対 {}",
-        rms(output),
-        rms(&current)
-    );
-    assert!(
-        peak(output) <= peak(&current) + 1e-6,
-        "静かになった末尾のピークを超えないこと: {} 対 {}",
-        peak(output),
-        peak(&current)
-    );
+        let (quiet, unchanged) = (&result[0], &result[1]);
+        assert_eq!(
+            quiet.len(),
+            unchanged.len(),
+            "片側の静音で出力の長さを変えないこと"
+        );
+        assert!(
+            rms(&quiet[..packet_frames]) <= rms(tail),
+            "静音に入った直後の欠落で過去の音量を戻さないこと: quiet_gain={quiet_gain} {} 対 {}",
+            rms(&quiet[..packet_frames]),
+            rms(tail)
+        );
+        assert!(
+            rms(&unchanged[..packet_frames]) > rms(&active[length - recent_frames..]) * 0.5,
+            "もう片側で続く非周期音まで消さないこと: quiet_gain={quiet_gain}"
+        );
+    }
 }
 
 #[test]
@@ -219,6 +257,17 @@ fn expand_audio_does_not_create_sound_from_silence() {
     let invalid_rate_input = noise(1_440);
     assert_eq!(
         expand_audio(&[invalid_rate_input.as_slice()], 0, None),
+        Err(ExpandAudioError::InvalidInput)
+    );
+    // 解析に使う履歴に有限でないサンプルがあるときも拒否する
+    let current = noise(960);
+    let broken_history = vec![f32::INFINITY; 1_440];
+    assert_eq!(
+        expand_audio(
+            &[current.as_slice()],
+            48_000,
+            Some(&[broken_history.as_slice()])
+        ),
         Err(ExpandAudioError::InvalidInput)
     );
 }

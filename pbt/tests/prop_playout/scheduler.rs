@@ -9,8 +9,9 @@
 use pbt::common::test_runner;
 use shiguredo_moqt::playout::scheduler::{
     AUDIO_PLAYOUT_DELAY_US, AUDIO_PLAYOUT_MAX_CONCEAL_US, AUDIO_PLAYOUT_MIN_CONCEAL_US,
-    AUDIO_PLAYOUT_MIN_LEAD_US, AUDIO_PLAYOUT_STRETCH_MIN_US, AudioPlayoutBasis, AudioPlayoutCommit,
-    AudioPlayoutDecision, AudioPlayoutDropReason, AudioPlayoutInput, AudioPlayoutScheduler,
+    AUDIO_PLAYOUT_MIN_LEAD_US, AUDIO_PLAYOUT_SNAP_US, AUDIO_PLAYOUT_STRETCH_MIN_US,
+    AudioPlayoutBasis, AudioPlayoutCommit, AudioPlayoutDecision, AudioPlayoutInput,
+    AudioPlayoutScheduler,
 };
 use shiguredo_moqt::playout::timeline::{TIMELINE_ARRIVAL_DELAY_US, TIMELINE_AUDIO_DELAY_FLOOR_US};
 
@@ -26,6 +27,7 @@ fn play_decisions_are_bounded_and_commits_match_the_actual_values() -> noprop::T
     let compressed_seen = std::cell::Cell::new(0usize);
     let expanded_seen = std::cell::Cell::new(0usize);
     let partial_concealment_seen = std::cell::Cell::new(0usize);
+    let untimed_seen = std::cell::Cell::new(0usize);
     let mut runner = test_runner()?;
     runner.run(256, |ctx| {
         let mut scheduler = AudioPlayoutScheduler::new();
@@ -38,7 +40,12 @@ fn play_decisions_are_bounded_and_commits_match_the_actual_values() -> noprop::T
         let mut previous_end_us: Option<i64> = None;
         for _ in 0..noprop::sample_usize_in(ctx, 1..16) {
             now_us += noprop::sample_usize_in(ctx, 0..100) as i64 * 1_000;
-            let timestamp_us = noprop::sample_usize_in(ctx, 0..1_000_000) as i64;
+            // 時刻の候補を区別できない音 (None) もときどき混ぜる
+            let timestamp_us = if noprop::sample_usize_in(ctx, 0..8) == 0 {
+                None
+            } else {
+                Some(noprop::sample_usize_in(ctx, 0..1_000_000) as i64)
+            };
             let duration_us = noprop::sample_usize_in(ctx, 1..50) as i64 * 1_000;
             // 目標は今の時刻の前後の幅から選ぶ。過去にある目標は鳴り遅れの分岐 (到着基準へ
             // 並べ直す分岐と、音が鳴っている間は遅れたまま鳴らす分岐) を、先にある目標は
@@ -72,7 +79,7 @@ fn play_decisions_are_bounded_and_commits_match_the_actual_values() -> noprop::T
                 noprop::Ratio::one_nth(4),
                 |ctx| noprop::sample_usize_in(ctx, 0..200) as i64 * 1_000,
             );
-            // 目標ごとの不感帯。timestamp 経路だけが使う
+            // 目標ごとの不感帯。時刻基準と到着基準の両方が使う
             let stretch_min_us = if noprop::sample_bool(ctx) {
                 Some(noprop::sample_usize_in(ctx, 0..=30_000) as i64)
             } else {
@@ -111,20 +118,25 @@ fn play_decisions_are_bounded_and_commits_match_the_actual_values() -> noprop::T
                             arrival_basis_seen.set(arrival_basis_seen.get() + 1);
                         }
                     }
-                    // 目標を守ると指定していても、目標が無ければ到着基準になる。また、
-                    // 目標から離れすぎて音が途切れていれば、到着基準へ並べ直す
-                    if !input.enforce_target || input.target_start_us.is_none() {
+                    // 目標を守ると指定していても、目標か TIMESTAMP が無ければ到着基準になる。
+                    // また、目標から離れすぎて音が途切れていれば、到着基準へ並べ直す
+                    if !input.enforce_target
+                        || input.target_start_us.is_none()
+                        || input.timestamp_us.is_none()
+                    {
                         assert_eq!(
                             basis,
                             AudioPlayoutBasis::Arrival,
                             "目標を使えないときは到着基準で並べる: start_at_us={start_at_us}"
                         );
                     }
-                    // snap は開始を前の音の終わりへ最大 AUDIO_PLAYOUT_MIN_CONCEAL_US だけ
-                    // 手前へ戻すことがある
+                    if input.timestamp_us.is_none() {
+                        untimed_seen.set(untimed_seen.get() + 1);
+                    }
+                    // snap は開始を前の音の終わりへ最大 AUDIO_PLAYOUT_SNAP_US だけ手前へ
+                    // 戻すことがある
                     assert!(
-                        start_at_us
-                            >= now_us + AUDIO_PLAYOUT_MIN_LEAD_US - AUDIO_PLAYOUT_MIN_CONCEAL_US,
+                        start_at_us >= now_us + AUDIO_PLAYOUT_MIN_LEAD_US - AUDIO_PLAYOUT_SNAP_US,
                         "鳴らす時刻が今 + 下限より大きく前になった: start_at_us={start_at_us} now_us={now_us}"
                     );
                     // 時刻基準で目標が残っているときは、snap の分だけ手前までに留まる
@@ -132,7 +144,7 @@ fn play_decisions_are_bounded_and_commits_match_the_actual_values() -> noprop::T
                         && let Some(target_start_us) = input.target_start_us
                     {
                         assert!(
-                            start_at_us >= target_start_us - AUDIO_PLAYOUT_MIN_CONCEAL_US,
+                            start_at_us >= target_start_us - AUDIO_PLAYOUT_SNAP_US,
                             "snap で目標より大きく手前に鳴った: start_at_us={start_at_us} target_start_us={target_start_us}"
                         );
                     }
@@ -259,12 +271,7 @@ fn play_decisions_are_bounded_and_commits_match_the_actual_values() -> noprop::T
                         scheduler.record_rendered_concealment(concealed_us, 1);
                     }
                 }
-                AudioPlayoutDecision::Drop { reason } => {
-                    assert_eq!(
-                        reason,
-                        AudioPlayoutDropReason::Backlog,
-                        "捨てる理由は並べすぎだけである"
-                    );
+                AudioPlayoutDecision::Drop => {
                     assert_eq!(
                         scheduler.drops(),
                         drops_before + 1,
@@ -316,6 +323,10 @@ fn play_decisions_are_bounded_and_commits_match_the_actual_values() -> noprop::T
     assert!(
         partial_concealment_seen.get() > 0,
         "予約できない隙間を含む決定に到達していない\n{runner}"
+    );
+    assert!(
+        untimed_seen.get() > 0,
+        "時刻の無い音を並べる決定に到達していない\n{runner}"
     );
     Ok(())
 }

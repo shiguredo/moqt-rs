@@ -8,8 +8,8 @@ use shiguredo_moqt::playout::scheduler::{
 };
 use shiguredo_moqt::playout::timing::{
     AUDIO_PLAYOUT_TIMING_WINDOW_US, AudioMissReason, AudioMissTotal, AudioPlayoutGap,
-    AudioPlayoutMiss, AudioPlayoutTimingSnapshot, AudioPlayoutTimingStats, MAX_RECENT_AUDIO_MISSES,
-    TimingSummary, summarize_timings,
+    AudioPlayoutMiss, AudioPlayoutTimingSnapshot, AudioPlayoutTimingStats,
+    MAX_PENDING_RESERVATIONS, MAX_RECENT_AUDIO_MISSES, TimingSummary, summarize_timings,
 };
 
 /// 鳴らすと決めた音の値を作る
@@ -50,29 +50,38 @@ fn miss(
 fn record_play_returns_recent_values_and_distributions() {
     let mut stats = AudioPlayoutTimingStats::new();
     // 余裕 80 ms (予定 180 - 到着 100)、鳴るまで 90 ms、予定から 10 ms 遅れ
-    stats.record_play(play(
-        100_000,
-        Some(180_000),
-        190_000,
-        20_000,
-        AudioPlayoutBasis::Timestamp,
-    ));
+    stats.record_play(
+        play(
+            100_000,
+            Some(180_000),
+            190_000,
+            20_000,
+            AudioPlayoutBasis::Timestamp,
+        ),
+        0,
+    );
     // 余裕 20 ms、鳴るまで 30 ms、予定から 10 ms 遅れ
-    stats.record_play(play(
-        200_000,
-        Some(220_000),
-        230_000,
-        20_000,
-        AudioPlayoutBasis::Timestamp,
-    ));
+    stats.record_play(
+        play(
+            200_000,
+            Some(220_000),
+            230_000,
+            20_000,
+            AudioPlayoutBasis::Timestamp,
+        ),
+        0,
+    );
     // 予定を過ぎて届いた音 (余裕 -20 ms)。鳴るまで 10 ms、予定から 30 ms 遅れ
-    stats.record_play(play(
-        300_000,
-        Some(280_000),
-        310_000,
-        20_000,
-        AudioPlayoutBasis::Timestamp,
-    ));
+    stats.record_play(
+        play(
+            300_000,
+            Some(280_000),
+            310_000,
+            20_000,
+            AudioPlayoutBasis::Timestamp,
+        ),
+        0,
+    );
 
     let snapshot = stats.snapshot(400_000);
     assert_eq!(
@@ -145,7 +154,6 @@ fn record_play_returns_recent_values_and_distributions() {
         snapshot.arrival_planned_frames, 0,
         "時間軸の予定で鳴らした音を数えないこと"
     );
-    assert_eq!(snapshot.unplanned_frames, 0);
     assert_eq!(snapshot.missed_frames, 0);
     assert_eq!(snapshot.missed_us, 0);
 }
@@ -156,13 +164,10 @@ fn record_play_counts_arrival_basis_frames() {
     // トラックの基準が共有されていない) は、予定を持たないため余裕と遅れを分布へ入れず、
     // arrival_planned_frames に数える
     let mut stats = AudioPlayoutTimingStats::new();
-    stats.record_play(play(
-        100_000,
-        None,
-        110_000,
-        20_000,
-        AudioPlayoutBasis::Arrival,
-    ));
+    stats.record_play(
+        play(100_000, None, 110_000, 20_000, AudioPlayoutBasis::Arrival),
+        0,
+    );
 
     let snapshot = stats.snapshot(200_000);
     assert_eq!(snapshot.last_target_us, None);
@@ -189,32 +194,8 @@ fn record_play_counts_arrival_basis_frames() {
     );
     assert_eq!(snapshot.lateness_us, None);
     assert_eq!(snapshot.arrival_planned_frames, 1);
-    assert_eq!(
-        snapshot.unplanned_frames, 0,
-        "計画に載っているため数えないこと"
-    );
     assert_eq!(snapshot.played_frames, 1);
     assert_eq!(snapshot.played_us, 20_000);
-}
-
-#[test]
-fn record_play_counts_unplanned_frames() {
-    // 到着基準の計画も持たないまま鳴らした音は unplanned_frames に数える。時間軸の予定も
-    // 到着基準の計画も渡さなかった呼び出し側の取りこぼしであり、通常は 0 になる
-    let mut stats = AudioPlayoutTimingStats::new();
-    stats.record_play(play(
-        100_000,
-        None,
-        110_000,
-        20_000,
-        AudioPlayoutBasis::Timestamp,
-    ));
-
-    let snapshot = stats.snapshot(200_000);
-    assert_eq!(snapshot.arrival_planned_frames, 0);
-    assert_eq!(snapshot.unplanned_frames, 1);
-    assert_eq!(snapshot.played_frames, 1);
-    assert_eq!(snapshot.last_target_us, None);
 }
 
 #[test]
@@ -354,7 +335,7 @@ fn record_miss_clamps_a_negative_length() {
 fn record_play_clamps_a_negative_length() {
     // 長さが負の音は 0 として数える (累積が減らないこと)
     let mut stats = AudioPlayoutTimingStats::new();
-    stats.record_play(play(0, None, 10_000, -5_000, AudioPlayoutBasis::Arrival));
+    stats.record_play(play(0, None, 10_000, -5_000, AudioPlayoutBasis::Arrival), 0);
 
     let snapshot = stats.snapshot(20_000);
     assert_eq!(
@@ -390,10 +371,16 @@ fn record_miss_drops_the_oldest_recent_events_over_the_limit() {
 fn record_stopped_counts_only_the_sounds_that_did_not_finish() {
     let mut stats = AudioPlayoutTimingStats::new();
     // 100 から 120 まで鳴る音 (止めたときには鳴り終わっている) と、200 から 220 まで鳴る音
-    stats.record_play(play(0, None, 100_000, 20_000, AudioPlayoutBasis::Arrival));
-    stats.record_play(play(0, None, 200_000, 20_000, AudioPlayoutBasis::Arrival));
+    stats.record_play(
+        play(0, None, 100_000, 20_000, AudioPlayoutBasis::Arrival),
+        0,
+    );
+    stats.record_play(
+        play(0, None, 200_000, 20_000, AudioPlayoutBasis::Arrival),
+        0,
+    );
     // 130 で止める。既に鳴り終わった 1 つ目は数えず、2 つ目は 20 ms すべてが鳴らなかった
-    stats.record_stopped(130_000);
+    stats.record_stopped(130_000, 130_000);
 
     let snapshot = stats.snapshot(200_000);
     assert_eq!(snapshot.missed_frames, 1, "鳴り終わった音を数えないこと");
@@ -406,7 +393,7 @@ fn record_stopped_counts_only_the_sounds_that_did_not_finish() {
         }
     );
     // 一覧を消した後の停止では数えない (二重に数えないこと)
-    stats.record_stopped(300_000);
+    stats.record_stopped(300_000, 300_000);
     assert_eq!(
         stats.snapshot(300_000).missed_frames,
         1,
@@ -419,8 +406,11 @@ fn record_stopped_counts_only_the_remaining_length_of_a_started_sound() {
     // 鳴り始めている音は、止めた時点からの残りだけを数える。既に聞こえた分は鳴らなかった
     // とはみなさない
     let mut stats = AudioPlayoutTimingStats::new();
-    stats.record_play(play(0, None, 250_000, 20_000, AudioPlayoutBasis::Arrival));
-    stats.record_stopped(260_000);
+    stats.record_play(
+        play(0, None, 250_000, 20_000, AudioPlayoutBasis::Arrival),
+        0,
+    );
+    stats.record_stopped(260_000, 260_000);
 
     assert_eq!(
         stats.snapshot(300_000).missed_us,
@@ -433,8 +423,8 @@ fn record_stopped_counts_only_the_remaining_length_of_a_started_sound() {
 fn record_stopped_ignores_a_sound_with_no_length() {
     // 長さ 0 の音は、まだ鳴り始めていなくても数える分が無い
     let mut stats = AudioPlayoutTimingStats::new();
-    stats.record_play(play(0, None, 200_000, 0, AudioPlayoutBasis::Arrival));
-    stats.record_stopped(150_000);
+    stats.record_play(play(0, None, 200_000, 0, AudioPlayoutBasis::Arrival), 0);
+    stats.record_stopped(150_000, 150_000);
 
     assert_eq!(
         stats.snapshot(300_000).missed_frames,
@@ -448,20 +438,26 @@ fn snapshot_drops_records_out_of_the_window_but_keeps_totals() {
     // 分布は直近の窓の値から求める。窓より古い記録は分布から落ちるが、累積の数と直近の
     // 値は残る
     let mut stats = AudioPlayoutTimingStats::with_window_us(1_000_000);
-    stats.record_play(play(
+    stats.record_play(
+        play(
+            0,
+            Some(10_000),
+            20_000,
+            20_000,
+            AudioPlayoutBasis::Timestamp,
+        ),
         0,
-        Some(10_000),
-        20_000,
-        20_000,
-        AudioPlayoutBasis::Timestamp,
-    ));
-    stats.record_play(play(
-        500_000,
-        Some(510_000),
-        520_000,
-        20_000,
-        AudioPlayoutBasis::Timestamp,
-    ));
+    );
+    stats.record_play(
+        play(
+            500_000,
+            Some(510_000),
+            520_000,
+            20_000,
+            AudioPlayoutBasis::Timestamp,
+        ),
+        0,
+    );
 
     let snapshot = stats.snapshot(2_000_000);
     assert_eq!(
@@ -481,13 +477,16 @@ fn snapshot_drops_records_out_of_the_window_but_keeps_totals() {
 fn snapshot_keeps_a_record_on_the_window_boundary() {
     // 窓の境目 (今 - 窓) の記録は、窓の中として残る
     let mut stats = AudioPlayoutTimingStats::with_window_us(1_000_000);
-    stats.record_play(play(
-        1_000_000,
-        Some(1_010_000),
-        1_020_000,
-        20_000,
-        AudioPlayoutBasis::Timestamp,
-    ));
+    stats.record_play(
+        play(
+            1_000_000,
+            Some(1_010_000),
+            1_020_000,
+            20_000,
+            AudioPlayoutBasis::Timestamp,
+        ),
+        0,
+    );
 
     let snapshot = stats.snapshot(2_000_000);
     assert_eq!(
@@ -515,13 +514,16 @@ fn snapshot_keeps_an_empty_window_when_nothing_is_recorded() {
 #[test]
 fn reset_returns_to_the_initial_state() {
     let mut stats = AudioPlayoutTimingStats::new();
-    stats.record_play(play(
+    stats.record_play(
+        play(
+            0,
+            Some(10_000),
+            20_000,
+            20_000,
+            AudioPlayoutBasis::Timestamp,
+        ),
         0,
-        Some(10_000),
-        20_000,
-        20_000,
-        AudioPlayoutBasis::Timestamp,
-    ));
+    );
     stats.record_miss(miss(
         30_000,
         AudioMissReason::Error,
@@ -529,13 +531,32 @@ fn reset_returns_to_the_initial_state() {
         Some(10_000),
         Some(0),
     ));
-    stats.record_stopped(40_000);
+    stats.record_stopped(40_000, 40_000);
     stats.record_gap(AudioPlayoutGap {
         uncovered_us: 20_000,
         unrecoverable_us: 0,
     });
     stats.record_underrun(10_000);
+    // 差し込みの計器も reset で消えること (記録していないと、消し忘れても 0 のままで
+    // 通ってしまう)。1 件目は拒否を数え、2 件目は応答を待ったまま reset する
+    stats.record_repair_scheduled(
+        1,
+        play(50_000, None, 60_000, 20_000, AudioPlayoutBasis::Arrival),
+        50_000,
+    );
+    stats.record_repair_result(1, false);
+    stats.record_repair_scheduled(
+        2,
+        play(60_000, None, 80_000, 20_000, AudioPlayoutBasis::Arrival),
+        60_000,
+    );
     stats.reset();
+    // reset の前の出力の応答が後から届いても、reset 前の差し込みを持ち越さない
+    stats.record_repair_result(2, false);
+    assert!(
+        !stats.has_unconfirmed_repairs(),
+        "reset の後は応答を待つ差し込みが無いこと"
+    );
 
     assert_eq!(
         stats.snapshot(100_000),
@@ -652,14 +673,20 @@ fn record_gap_counts_the_uncovered_total_and_maximum() {
 #[test]
 fn record_rendered_gap_and_boundary_follow_the_output() {
     let mut stats = AudioPlayoutTimingStats::new();
-    // 出力側が描画した未補間区間は、補間の要求とは別に数える
+    // 出力側が描画した未補間区間は、補間の要求とは別に数える。予約の時点の判定ではない
+    // ため、予約できなかった区間の計器には数えない
     stats.record_rendered_gap(30_000, 2, 20_000);
+    // 同じ未補間区間が続いた通知では、回数を増やさずに長さと最大だけを更新する
+    stats.record_rendered_gap(4_000, 0, 24_000);
     let snapshot = stats.snapshot(1_000_000);
     assert_eq!(snapshot.gaps, 2);
-    assert_eq!(snapshot.gap_total_us, 30_000);
-    assert_eq!(snapshot.gap_max_us, 20_000);
-    assert_eq!(snapshot.unrecoverable_gaps, 2);
-    assert_eq!(snapshot.unrecoverable_gap_total_us, 30_000);
+    assert_eq!(snapshot.gap_total_us, 34_000);
+    assert_eq!(snapshot.gap_max_us, 24_000, "継続した穴の最大を数えること");
+    assert_eq!(
+        snapshot.unrecoverable_gaps, 0,
+        "描画した穴を予約できなかった区間に数えないこと"
+    );
+    assert_eq!(snapshot.unrecoverable_gap_total_us, 0);
 
     // 負の長さは数えない
     stats.record_rendered_gap(-1, 1, 0);
@@ -681,7 +708,7 @@ fn record_rendered_gap_and_boundary_follow_the_output() {
     stats.reset();
     let snapshot = stats.snapshot(2_000_000);
     assert_eq!(snapshot.gaps, 0);
-    assert_eq!(snapshot.unrecoverable_gaps, 0);
+    assert_eq!(snapshot.gap_total_us, 0);
     assert_eq!(snapshot.boundary_step_count, 0);
     assert_eq!(snapshot.boundary_step_max, 0.0);
 }
@@ -689,16 +716,19 @@ fn record_rendered_gap_and_boundary_follow_the_output() {
 #[test]
 fn pending_tracks_the_reserved_sounds() {
     let mut stats = AudioPlayoutTimingStats::new();
-    // 20 ms の音を 3 つ並べる (0 ms、20 ms、40 ms から鳴り始める)。到着はすべて 0 ms
+    // 20 ms の音を 3 つ並べる (0 ms、20 ms、40 ms から鳴り始める)。出力の位置はすべて 0 ms
     // として、記録のたびに前の予約が落とされないようにする
     for start_us in [0, 20_000, 40_000] {
-        stats.record_play(play(
+        stats.record_play(
+            play(
+                0,
+                Some(start_us),
+                start_us,
+                20_000,
+                AudioPlayoutBasis::Timestamp,
+            ),
             0,
-            Some(start_us),
-            start_us,
-            20_000,
-            AudioPlayoutBasis::Timestamp,
-        ));
+        );
     }
     assert_eq!(
         stats.pending_end_us(0),
@@ -713,6 +743,65 @@ fn pending_tracks_the_reserved_sounds() {
     // 30 ms の時点では、1 つ目は鳴り終わっており、残りは 10 ms と 20 ms
     assert_eq!(stats.pending_us(30_000), 30_000);
     assert_eq!(stats.pending_end_us(70_000), None);
+}
+
+/// 出力の位置を観測できない長い再生でも、停止台帳と応答を待つ差し込みを上限の数に保つ
+///
+/// 出力の位置が 0 のまま進まないと、鳴り終わった区間を刈れない。上限が無いと再生時間に
+/// 比例して増える。上限で捨てるのは古い方であり、直近の確定した予約と応答を待つ差し込みは
+/// 残る。PBT の操作列では上限に届かないため、ここで確かめる。
+#[test]
+fn the_ledger_and_the_awaiting_repairs_stay_bounded_without_the_output_position() {
+    let mut stats = AudioPlayoutTimingStats::new();
+    let records = MAX_PENDING_RESERVATIONS as i64 * 2;
+    for index in 1..=records {
+        // 40 ms ごとに、20 ms の通常の音と、その直後の 20 ms の空きへの差し込みを送る
+        let start_us = index * 40_000;
+        stats.record_play(
+            play(start_us, None, start_us, 20_000, AudioPlayoutBasis::Arrival),
+            0,
+        );
+        stats.record_repair_scheduled(
+            index as u64,
+            play(
+                start_us,
+                None,
+                start_us + 20_000,
+                20_000,
+                AudioPlayoutBasis::Arrival,
+            ),
+            0,
+        );
+    }
+    assert!(
+        stats.pending_us(0) <= MAX_PENDING_RESERVATIONS as i64 * 20_000,
+        "停止台帳が上限の数を超えないこと"
+    );
+
+    // 最も古い差し込みは上限を超えて捨てたため、拒否が届いても数えない
+    stats.record_repair_result(1, false);
+    // 最も新しい差し込みは応答を待ったまま残っており、受理すると台帳へ入る
+    stats.record_repair_result(records as u64, true);
+    let last_end_us = records * 40_000 + 40_000;
+    assert_eq!(
+        stats.pending_end_us(0),
+        Some(last_end_us),
+        "直近の差し込みの受理を台帳へ入れること"
+    );
+    assert_eq!(
+        stats.pending_us(last_end_us - 40_000),
+        40_000,
+        "直近の通常の音と差し込みが台帳に残ること"
+    );
+    let snapshot = stats.snapshot(last_end_us);
+    assert_eq!(
+        snapshot.repair_rejected_frames, 0,
+        "捨てた差し込みへの拒否を数えないこと"
+    );
+    assert_eq!(
+        snapshot.repair_scheduled_frames, records as u64,
+        "送った差し込みは上限に関係なく数えること"
+    );
 }
 
 #[test]
@@ -789,7 +878,7 @@ fn scheduler_play_is_recorded_without_conversion() {
     let decision = scheduler.schedule(AudioPlayoutInput {
         now_us: 0,
         arrival_us: 100_000,
-        timestamp_us: 5_000,
+        timestamp_us: Some(5_000),
         duration_us: 20_000,
         target_start_us: Some(180_000),
         enforce_target: true,
@@ -829,7 +918,7 @@ fn scheduler_play_is_recorded_without_conversion() {
     );
     assert_eq!(play.basis, AudioPlayoutBasis::Timestamp);
 
-    stats.record_play(play);
+    stats.record_play(play, 100_000);
     let snapshot = stats.snapshot(200_000);
     assert_eq!(
         snapshot.last_slack_us,
@@ -860,7 +949,7 @@ fn confirmed_play_length_reaches_the_stats() {
     let first = scheduler.schedule(AudioPlayoutInput {
         now_us: 0,
         arrival_us: 0,
-        timestamp_us: 0,
+        timestamp_us: Some(0),
         duration_us: 20_000,
         target_start_us: None,
         enforce_target: false,
@@ -886,7 +975,7 @@ fn confirmed_play_length_reaches_the_stats() {
     let decision = scheduler.schedule(AudioPlayoutInput {
         now_us: 200_000,
         arrival_us: 200_000,
-        timestamp_us: 40_000,
+        timestamp_us: Some(40_000),
         duration_us: 20_000,
         target_start_us: None,
         enforce_target: false,
@@ -915,8 +1004,8 @@ fn confirmed_play_length_reaches_the_stats() {
         "20 ms の音に 20 ms の伸長を確定すると 40 ms になること"
     );
 
-    // 確定した値のまま計器へ渡す
-    stats.record_play(play);
+    // 確定した値のまま計器へ渡す。出力はまだ 200 ms までしか鳴らしていない
+    stats.record_play(play, 200_000);
     let snapshot = stats.snapshot(210_000);
     assert_eq!(snapshot.played_us, 40_000, "実際に鳴った長さを数えること");
     assert_eq!(
@@ -930,8 +1019,9 @@ fn confirmed_play_length_reaches_the_stats() {
         "鳴り終わっていない長さが伸びた分を含むこと"
     );
 
-    // 220 ms で停止すると、残りの 30 ms が鳴らなかった長さとして数えられる
-    stats.record_stopped(220_000);
+    // 出力が 220 ms まで鳴らした時点で停止すると、残りの 30 ms が鳴らなかった長さとして
+    // 数えられる
+    stats.record_stopped(220_000, 220_000);
     let snapshot = stats.snapshot(220_000);
     assert_eq!(
         snapshot.missed_us, 30_000,

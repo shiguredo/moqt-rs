@@ -19,7 +19,9 @@
 //!   ない限り戻らない。これがこの判定が直す状態である
 //!
 //! 入力の遅れが測れないとき (TIMESTAMP が無い、Timescale がある) は、出力の遅れをそのまま
-//! 使う。入力の遅れを導入する前と同じ挙動であり、測れないことを理由に作り直しを止めない。
+//! 使い、入力の遅れが測れない場合も受信側の詰まりを解消できるようにする。ただし出力の遅れ
+//! だけでは経路と復号器を区別できないため、長く続く出力の遅れは新しい床になり、同じ遅れに
+//! 対して作り直しを繰り返さない。
 //!
 //! - 健全な遅れ (床) は直近 [`AUDIO_RECEIVE_CATCH_UP_FLOOR_WINDOW_MS`] の最小値である。
 //!   経路の遅延はここへ吸収され、その上での増加だけを見る。床を求める値も「復号が足している
@@ -35,7 +37,7 @@
 //!   ときは、A/V の同期では合わせられない状態であり、その場で始める。超えないときは
 //!   [`AUDIO_RECEIVE_CATCH_UP_CONFIRM_MS`] 続いた場合に始める。どちらも直近に始めていれば
 //!   [`AUDIO_RECEIVE_CATCH_UP_COOLDOWN_MS`] たっていることを要求する
-//! - 追いつきの間だけ、TIMESTAMP の跳びから飛んだ音を数える
+//! - 追いつきの間だけ、直前の音の終端から次の音の TIMESTAMP までの跳びから飛んだ音を数える
 //!
 //! 判定だけを行い、復号器には触れない。時刻と値は呼び出し側が引数で渡す。
 
@@ -89,10 +91,10 @@ pub const AUDIO_RECEIVE_CATCH_UP_CONFIRM_MS: i64 =
 pub const AUDIO_RECEIVE_CATCH_UP_COOLDOWN_MS: i64 =
     crate::playout::catch_up_limit::CATCH_UP_COOLDOWN_MS;
 
-/// 追いつきで音が飛んだとみなす、1 音の長さを超える最小の跳び (ミリ秒)
+/// 追いつきで音が飛んだとみなす、直前の音の終端からの最小の跳び (ミリ秒)
 ///
-/// 復号の出力の TIMESTAMP は投入の順に進むため、飛びが無ければ 1 音の長さずつ進む。
-/// これより小さい差は TIMESTAMP の丸めとみなし、捨てた音として数えない。
+/// 復号の出力の TIMESTAMP は投入の順に進むため、飛びが無ければ直前の音の長さだけ進む。
+/// 直前の音の終端からの差がこれ以下なら TIMESTAMP の丸めとみなし、捨てた音として数えない。
 pub(crate) const AUDIO_RECEIVE_CATCH_UP_SKIP_MIN_MS: i64 = 1;
 
 /// ミリ秒の定数をマイクロ秒へ換算する (内部の計算用)
@@ -140,7 +142,7 @@ pub struct AudioReceiveCatchUpObservation {
     /// Object の到着の壁時計 − LOC TIMESTAMP である。判定は、この値を `lag_us` から引いた
     /// 「復号が足している遅れ」で行う (このモジュールの先頭のコメントを参照)。TIMESTAMP が
     /// 無い / Timescale がある (メディア時刻である) 音では測れないため、呼び出し側が `None`
-    /// を渡す。`None` のときは `lag_us` をそのまま使う (入力の遅れを導入する前と同じ挙動)。
+    /// を渡す。`None` のときは `lag_us` をそのまま使う。
     ///
     /// moqt-js の `intentionalDelayMs` (復号を意図的に遅らせた分) は、moqt-rs に復号前の
     /// 遅延 (PreDecodeDelay) の段が無いため持たない。復号前の遅延を移植するときは、
@@ -149,6 +151,8 @@ pub struct AudioReceiveCatchUpObservation {
     /// 詰まっていると誤判定し、クールダウンごとに復号器の作り直しを要求する
     pub input_lag_us: Option<i64>,
     /// 音の長さ (マイクロ秒)
+    ///
+    /// この音の終端 (TIMESTAMP + 長さ) を、次の音との間の欠落を測る起点にする。
     pub duration_us: i64,
     /// 復号の出力の TIMESTAMP (マイクロ秒)。追いつきで飛んだ長さを測る
     pub timestamp_us: i64,
@@ -191,10 +195,14 @@ pub struct AudioReceiveCatchUpStats {
     pub catch_up_starts: u64,
     /// 追いつきで飛んだ音の数
     ///
-    /// 跳びが 1 音の長さの何個分かを四捨五入して 1 を引いた数である
-    /// (TIMESTAMP の格子が音の長さと一致しない環境でも 1 以上になる)。
+    /// 欠落した音の長さは分からないため、直前の音の終端から次の音の TIMESTAMP までの
+    /// 欠落が、次の音の長さの何個分かを四捨五入して推定する (TIMESTAMP の格子が音の長さと
+    /// 一致しない環境でも、欠落を確認できた跳びは 1 以上として数える)。
     pub skipped_frames: u64,
     /// 追いつきで飛んだ音の長さの合計 (ミリ秒)
+    ///
+    /// 直前の音の終端から次の音の TIMESTAMP までの、媒体上の欠落の長さの合計である。音の
+    /// 長さが途中で変わっても、欠落の長さだけを数える。
     pub skipped_ms: i64,
     /// 直近に飛んだ音の長さ (ミリ秒)。飛んでいなければ `None`
     pub last_skipped_ms: Option<i64>,
@@ -228,8 +236,9 @@ pub struct AudioReceiveCatchUp {
     catching_up: bool,
     /// 直近に追いつきを始めた時刻 (マイクロ秒)
     started_at_us: Option<i64>,
-    /// 直近に観測した TIMESTAMP (マイクロ秒)
-    last_timestamp_us: Option<i64>,
+    /// 直近に観測した音の終端 (TIMESTAMP + 長さ、マイクロ秒)。次の開始との差から飛んだ
+    /// 長さを測る
+    last_end_timestamp_us: Option<i64>,
     /// 直近に観測した時刻 (マイクロ秒)
     last_observed_at_us: Option<i64>,
     /// 観測が途切れたときに保つ、途切れる前の床 (マイクロ秒)
@@ -257,7 +266,7 @@ impl AudioReceiveCatchUp {
             over_limit_since_us: None,
             catching_up: false,
             started_at_us: None,
-            last_timestamp_us: None,
+            last_end_timestamp_us: None,
             last_observed_at_us: None,
             held_floor_us: None,
             held_floor_until_us: None,
@@ -300,7 +309,8 @@ impl AudioReceiveCatchUp {
         self.update_floor(observation.now_us, decode_lag_us);
         let limit_us = self.limit_us();
 
-        // 追いつきで飛んだ音を、TIMESTAMP の跳びから測る (遅れが戻る判定より先に行う)
+        // 追いつきで飛んだ音を、直前の音の終端からの TIMESTAMP の跳びから測る (遅れが戻る
+        // 判定より先に行う)
         self.measure_skip(observation);
 
         if decode_lag_us <= limit_us {
@@ -360,7 +370,7 @@ impl AudioReceiveCatchUp {
         self.over_limit_since_us = None;
         self.catching_up = false;
         self.started_at_us = None;
-        self.last_timestamp_us = None;
+        self.last_end_timestamp_us = None;
         self.last_observed_at_us = None;
         self.held_floor_us = None;
         self.held_floor_until_us = None;
@@ -445,51 +455,55 @@ impl AudioReceiveCatchUp {
         self.floor_us = Some(floor_us);
     }
 
-    /// 追いつきで飛んだ音の長さを、TIMESTAMP の跳びから測る
+    /// 追いつきで飛んだ音の長さを、直前の音の終端からの TIMESTAMP の跳びから測る
     ///
     /// 復号器を作り直すと、中に溜まっていた投入が捨てられる。捨てられた分は、次に復号された
-    /// 音の TIMESTAMP が前の音から跳ぶことで現れる。跳びから 1 音の長さを引いた分が鳴らなかった
-    /// 音である。数えるのは追いつきの最中だけであり、それ以外の跳び (配信側の欠落、relay の
-    /// cache の再送など) は数えない。
+    /// 音の TIMESTAMP が前の音の終端 (TIMESTAMP + その音の長さ) から跳ぶことで現れる。次の
+    /// 音の長さが前の音と違っても、この終端と次の開始の間だけが欠落である。数えるのは
+    /// 追いつきの最中だけであり、それ以外の跳び (配信側の欠落、relay の cache の再送など) は
+    /// 数えない。
     ///
-    /// 1 音の長さと跳びはマイクロ秒で扱う。ミリ秒の整数で計算すると、23.22 ms のフレームで
+    /// 欠落した音の長さは分からないため、飛んだ音の数だけは今回の音の長さを使って
+    /// `max(1, round(欠落 / 今回の音の長さ))` と推定する。今回の音の長さが 0 以下のときは
+    /// 数を推定できないため数えない (終端の更新だけを行う)。
+    ///
+    /// 音の長さと欠落はマイクロ秒で扱う。ミリ秒の整数で計算すると、23.22 ms のフレームで
     /// 0.22 ms の切り捨てが起き、飛んだ音の数と長さの統計が moqt-js とずれる。
     ///
-    /// 判定は、TIMESTAMP の更新、TIMESTAMP が無い場合、1 音の長さが 0 の場合、跳びの判定、
-    /// 追いつき中かの判定の順に行う。どこで打ち切っても数える値は変わらないため、順序自体は
-    /// 観測される値に影響しない。跳びの判定を追いつき中かの判定より先に置くのは、数える対象を
+    /// 判定は、終端の更新、前の終端が無い場合、音の長さが 0 の場合、跳びの判定、追いつき中
+    /// かの判定の順に行う。どこで打ち切っても数える値は変わらないため、順序自体は観測される
+    /// 値に影響しない。跳びの判定を追いつき中かの判定より先に置くのは、数える対象を
     /// 「追いつきの最中に起きた跳び」として読めるようにするためである。
     fn measure_skip(&mut self, observation: AudioReceiveCatchUpObservation) {
-        let previous_us = self.last_timestamp_us;
-        self.last_timestamp_us = Some(observation.timestamp_us);
-        let Some(previous_us) = previous_us else {
+        let frame_us = observation.duration_us.max(0);
+        let previous_end_us = self.last_end_timestamp_us;
+        self.last_end_timestamp_us = Some(observation.timestamp_us.saturating_add(frame_us));
+        let Some(previous_end_us) = previous_end_us else {
             return;
         };
-        let frame_us = observation.duration_us.max(0);
         if frame_us == 0 {
             return;
         }
-        let step_us = observation.timestamp_us.saturating_sub(previous_us);
-        if step_us.saturating_sub(frame_us) <= ms_to_us(AUDIO_RECEIVE_CATCH_UP_SKIP_MIN_MS) {
+        let gap_us = observation.timestamp_us.saturating_sub(previous_end_us);
+        if gap_us <= ms_to_us(AUDIO_RECEIVE_CATCH_UP_SKIP_MIN_MS) {
             return;
         }
         if !self.catching_up {
             return;
         }
-        let skipped_us = step_us.saturating_sub(frame_us);
-        // 飛んだ音の数は、跳びが 1 音の長さの何個分かを四捨五入して 1 を引いた数にする
-        // (TIMESTAMP の格子が 1 音の長さと一致しない環境でも 1 以上になる)。四捨五入は
-        // 0.5 を正の無限大の側へ丸める (JS の Math.round と同じ向き)
-        let step_us = i128::from(step_us);
-        let frame_us = i128::from(frame_us);
-        let rounded_ratio = (step_us * 2 + frame_us) / (frame_us * 2);
-        let frames = rounded_ratio.saturating_sub(1).max(1);
+        // 飛んだ音の数は、欠落が今回の音の長さの何個分かを四捨五入した数にする。媒体の
+        // 欠落を確認できた跳びに限り、TIMESTAMP の格子が音の長さと一致しない環境でも 1 以上
+        // として数える。四捨五入は 0.5 を正の無限大の側へ丸める (JS の Math.round と同じ
+        // 向き)。欠落も音の長さも正であるため、整数の除算の切り捨てが床関数になる
+        let gap = i128::from(gap_us);
+        let frame = i128::from(frame_us);
+        let frames = ((gap * 2 + frame) / (frame * 2)).max(1);
         let Ok(frames) = u64::try_from(frames) else {
             return;
         };
         self.skipped_frames = self.skipped_frames.saturating_add(frames);
-        self.skipped_us = self.skipped_us.saturating_add(skipped_us);
-        self.last_skipped_us = Some(skipped_us);
+        self.skipped_us = self.skipped_us.saturating_add(gap_us);
+        self.last_skipped_us = Some(gap_us);
     }
 }
 

@@ -11,10 +11,16 @@ mod catch_up;
 mod expansion;
 #[path = "test_playout/gap.rs"]
 mod gap;
+#[path = "test_playout/output_sync.rs"]
+mod output_sync;
 #[path = "test_playout/publish_catch_up.rs"]
 mod publish_catch_up;
+#[path = "test_playout/render_position.rs"]
+mod render_position;
 #[path = "test_playout/resample.rs"]
 mod resample;
+#[path = "test_playout/reservation_order.rs"]
+mod reservation_order;
 #[path = "test_playout/scheduler.rs"]
 mod scheduler;
 #[path = "test_playout/splice_fade.rs"]

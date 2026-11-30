@@ -15,6 +15,11 @@
 //!   1 フレームだけ超過することがあり、その場で始めると遅れが減らないまま状態が往復する
 //! - 投入の記録は FIFO で持ち、符号化の出力とは順番で対応づける。出力の TIMESTAMP は
 //!   「符号化したサンプル数」から作る連続値であり、捨てた分だけ投入より古くなるためである
+//! - 出力が返らないまま時間で捨てた記録は、その長さを破棄区間として残す。後から届いた
+//!   出力のうち破棄区間を覆う分は対応なしとして扱い、後ろの記録に当てない
+//! - 長さはマイクロ秒の整数で持つ。ミリ秒へ切り捨てて持つと、ミリ秒で割り切れない
+//!   フレーム (2.5 ms など) や出力で、記録と出力の長さが少しずつずれて対応づけが崩れる
+//!   (moqt-js はミリ秒の浮動小数で持ち、加減算の残差を許容幅で吸収している)
 //!
 //! 判定だけを行い、符号化器には触れない。時刻と値は呼び出し側が引数で渡す。
 
@@ -60,8 +65,16 @@ pub const AUDIO_PUBLISH_CATCH_UP_COOLDOWN_MS: i64 =
 /// 出力が返らない記録を捨てるまでの時間 (ミリ秒)
 ///
 /// 符号化の失敗や配信の停止で完了が返らない記録が残り続けると、キューの長さが実際より
-/// 大きく見えたままになる。
+/// 大きく見えたままになる。捨てた記録の長さは破棄区間として残し、後から届いた出力の
+/// うち、その長さの分を対応なしとして扱う。
 pub(crate) const AUDIO_PUBLISH_CATCH_UP_PENDING_TIMEOUT_MS: i64 = 5_000;
+
+/// ミリ秒の定数をマイクロ秒へ換算する (内部の計算用)
+///
+/// 公開定数は moqt-js と同じミリ秒のまま残し、長さの比較だけをマイクロ秒で行う。
+const fn ms_to_us(ms: i64) -> i64 {
+    ms.saturating_mul(1_000)
+}
 
 /// 追いつきの方針
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +105,10 @@ pub struct AudioPublishCatchUpFrame {
 pub struct AudioPublishCatchUpChunk {
     /// 出力の TIMESTAMP (マイクロ秒。対応づけには使わない)
     pub timestamp_us: i64,
-    /// 出力が覆う長さ (マイクロ秒)。分からなければ `None` (1 フレーム分とみなす)
+    /// 出力が覆う長さ (マイクロ秒)。分からなければ `None`
+    ///
+    /// `None` の出力は、先頭の記録の残り 1 つ分を覆うとみなす。破棄区間を覆っている間は、
+    /// 直前に読んだフレームの長さとみなす。0 以下は長さ 0 として扱い、記録を消費しない。
     pub duration_us: Option<i64>,
 }
 
@@ -100,7 +116,30 @@ pub struct AudioPublishCatchUpChunk {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioPublishCatchUpChunkResult {
     /// この出力が覆う最初の投入の TIMESTAMP (マイクロ秒)。対応づけられなければ `None`
+    ///
+    /// 部分的に覆われた投入の続きを覆う出力では、その投入の元の TIMESTAMP である。時間で
+    /// 捨てた区間 (破棄区間) を覆う出力は、覆った最初の投入を決められないため `None` になる。
     pub timestamp_us: Option<i64>,
+    /// この出力が投入の記録から消費した範囲 (マイクロ秒)。記録を消費しなければ `None`
+    ///
+    /// 部分的に覆われた投入の続きを覆う出力では、投入の元の先頭ではなく残りの先頭から
+    /// 始まる。破棄区間を覆う出力では、破棄区間を越えて記録を消費した部分だけを返す
+    /// (`timestamp_us` は `None` になる)。長さ 0 の出力は、記録を消費せずに先頭の位置を
+    /// 開始と終端の両方に返す (破棄区間を覆っている間は `None`)。出力の長さが分からない
+    /// ときの長さの計算と、末尾の統計に使う。
+    pub covered: Option<AudioPublishCatchUpCoveredRange>,
+}
+
+/// 符号化の出力が投入の記録から消費した範囲 (投入の TIMESTAMP の軸のマイクロ秒)
+///
+/// moqt-js の `coveredStartMicros` / `coveredEndMicros` に対応する。2 つが同時に有るか
+/// 無いかであるため、1 つの値にまとめて [`Option`] で持つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioPublishCatchUpCoveredRange {
+    /// 消費した範囲の開始
+    pub start_us: i64,
+    /// 消費した範囲の終端
+    pub end_us: i64,
 }
 
 /// 送信キューへ入れたことの記録
@@ -134,7 +173,7 @@ pub struct AudioPublishCatchUpStats {
     pub policy: AudioPublishCatchUpPolicy,
     /// 捨てたフレームの数
     pub dropped_frames: u64,
-    /// 捨てたフレームの長さの合計 (ミリ秒)
+    /// 捨てたフレームの長さの合計 (ミリ秒。マイクロ秒で足した合計を切り捨てる)
     pub dropped_ms: i64,
     /// 直近に観測した遅れ (読み出し + キュー、ミリ秒)。まだ観測していなければ `None`
     pub lag_ms: Option<i64>,
@@ -142,7 +181,9 @@ pub struct AudioPublishCatchUpStats {
     pub floor_ms: Option<i64>,
     /// 観測した最大の遅れ (ミリ秒)
     pub max_lag_ms: Option<i64>,
-    /// 符号化のキューに残っている音声の長さ (ミリ秒)
+    /// 符号化のキューに残っている音声の長さ (ミリ秒。マイクロ秒の長さを切り捨てる)
+    ///
+    /// 時間で捨てた記録 (破棄区間) の長さは含まない。
     pub pending_ms: i64,
     /// 直近に観測した読み出しの遅れ (ミリ秒)
     pub read_lag_ms: i64,
@@ -169,10 +210,14 @@ pub struct AudioPublishCatchUpStats {
 struct PendingFrame {
     /// 投入したフレームの TIMESTAMP (マイクロ秒)
     timestamp_us: i64,
+    /// 残りの先頭 (マイクロ秒)。出力が部分的に覆うと進む
+    start_us: i64,
+    /// 投入の終端 (マイクロ秒)。部分的に覆われても変えない
+    end_us: i64,
     /// 読み出した時刻 (ミリ秒)
     read_at_ms: i64,
-    /// 残っている長さ (ミリ秒)。出力が覆った分だけ減る
-    duration_ms: i64,
+    /// 残っている長さ (マイクロ秒)。出力が覆った分だけ減る
+    duration_us: i64,
 }
 
 /// 送信のキューへ入れたまま完了が返っていないフレーム
@@ -196,8 +241,14 @@ pub struct AudioPublishCatchUp {
     policy: AudioPublishCatchUpPolicy,
     /// 符号化へ渡したまま出力が返っていないフレーム (投入した順)
     pending: VecDeque<PendingFrame>,
-    /// 符号化のキューに残っている長さ (ミリ秒)
-    pending_ms: i64,
+    /// 符号化のキューに残っている長さ (マイクロ秒)
+    pending_us: i64,
+    /// 時間で捨てた区間 (破棄区間) のうち、まだ出力が覆っていない残り (マイクロ秒)
+    ///
+    /// 出力が返らないまま捨てた記録の長さを積み、出力の長さの分だけ減らす。捨てた記録の
+    /// 出力が後から届いても、残りの長さの分は記録を消費せずに対応なしとして扱う (区間を
+    /// 越えた分だけ記録を消費する)。
+    pruned_us: i64,
     /// 送信のキューへ入れたまま完了が返っていないフレーム (TIMESTAMP ごと、古い順)
     pending_sends: BTreeMap<i64, VecDeque<PendingSend>>,
     /// 送信のキューに残っているフレームの数
@@ -228,10 +279,11 @@ pub struct AudioPublishCatchUp {
     catch_up_starts: u64,
     /// 捨てたフレームの数
     dropped_frames: u64,
-    /// 捨てたフレームの長さの合計 (ミリ秒)
-    dropped_ms: i64,
-    /// 直前に読み出したフレームの長さ (ミリ秒)。長さが分からないフレームに使う
-    last_frame_duration_ms: i64,
+    /// 捨てたフレームの長さの合計 (マイクロ秒)
+    dropped_us: i64,
+    /// 直前に読み出したフレームの長さ (マイクロ秒)。長さが分からないフレームと、破棄区間を
+    /// 覆う長さが分からない出力に使う
+    last_frame_duration_us: i64,
 }
 
 impl AudioPublishCatchUp {
@@ -245,7 +297,8 @@ impl AudioPublishCatchUp {
         Self {
             policy,
             pending: VecDeque::new(),
-            pending_ms: 0,
+            pending_us: 0,
+            pruned_us: 0,
             pending_sends: BTreeMap::new(),
             pending_send_frames: 0,
             pending_send_ms: 0,
@@ -261,8 +314,8 @@ impl AudioPublishCatchUp {
             resumed_at_ms: None,
             catch_up_starts: 0,
             dropped_frames: 0,
-            dropped_ms: 0,
-            last_frame_duration_ms: 0,
+            dropped_us: 0,
+            last_frame_duration_us: 0,
         }
     }
 
@@ -277,7 +330,7 @@ impl AudioPublishCatchUp {
     /// 記録する。偽なら符号化せずに捨てる (呼び出し側がフレームを閉じる)。
     pub fn evaluate(&mut self, frame: AudioPublishCatchUpFrame) -> bool {
         let read_lag_ms = self.read_lag_ms(&frame);
-        let lag_ms = read_lag_ms.saturating_add(self.pending_ms);
+        let lag_ms = read_lag_ms.saturating_add(self.pending_ms());
         self.last_read_lag_ms = read_lag_ms;
         self.last_lag_ms = Some(lag_ms);
         self.max_lag_ms = Some(
@@ -291,8 +344,8 @@ impl AudioPublishCatchUp {
 
         // 長さが分からないフレームは、直前のフレームと同じ長さとみなす (捨てた長さと
         // キューの長さの集計用)
-        let duration_ms = self.duration_ms(&frame);
-        self.last_frame_duration_ms = duration_ms;
+        let duration_us = self.duration_us(&frame);
+        self.last_frame_duration_us = duration_us;
 
         // 出力が返らなかった記録を捨てる (記録が増え続けないようにする)
         self.prune_pending(frame.now_ms);
@@ -300,58 +353,68 @@ impl AudioPublishCatchUp {
 
         if self.should_drop(lag_ms, read_lag_ms, frame.now_ms) {
             self.dropped_frames = self.dropped_frames.saturating_add(1);
-            self.dropped_ms = self.dropped_ms.saturating_add(duration_ms);
+            self.dropped_us = self.dropped_us.saturating_add(duration_us);
             return false;
         }
         self.pending.push_back(PendingFrame {
             timestamp_us: frame.timestamp_us,
+            start_us: frame.timestamp_us,
+            end_us: frame.timestamp_us.saturating_add(duration_us),
             read_at_ms: frame.now_ms,
-            duration_ms,
+            duration_us,
         });
-        self.pending_ms = self.pending_ms.saturating_add(duration_ms);
+        self.pending_us = self.pending_us.saturating_add(duration_us);
         true
     }
 
-    /// 符号化の出力を記録し、この出力が覆う最初の投入の TIMESTAMP を返す
+    /// 符号化の出力を記録し、この出力が覆う最初の投入の TIMESTAMP と、記録から消費した
+    /// 範囲を返す
     ///
     /// 出力は 1 つ以上の投入を覆いうる (10 ms のフレームが 20 ms のパケットにまとまるなど)。
     /// 出力の TIMESTAMP で対応づけないのは、それが「符号化したサンプル数」から作る連続した
     /// 値であり、フレームを捨てた分だけ投入より古くなるためである。出力は投入の順に返る
     /// ため、順番で対応づける。
+    ///
+    /// 出力が返らないまま時間で捨てた記録 (破棄区間) があるときは、後から届いた出力が先に
+    /// その区間を覆う。破棄区間を覆う出力は、覆った最初の投入を決められないため
+    /// TIMESTAMP を `None` にし、区間を越えて記録を消費した範囲だけを返す。
     pub fn record_encoded_chunk(
         &mut self,
         chunk: AudioPublishCatchUpChunk,
     ) -> AudioPublishCatchUpChunkResult {
-        let Some(first) = self.pending.front() else {
-            // 対応づけられる投入が無い (配信を始める前の出力、記録を捨てた後など)
-            return AudioPublishCatchUpChunkResult { timestamp_us: None };
-        };
-        let first_timestamp_us = first.timestamp_us;
-        // 消費する長さ。長さが分からない出力は 1 フレーム分だけ消費する
-        let mut remain_ms = match chunk.duration_us {
-            Some(duration_us) if duration_us > 0 => duration_us / 1_000,
-            _ => first.duration_ms,
-        };
-        while remain_ms > 0 {
-            let Some(frame) = self.pending.front_mut() else {
-                // 記録より長い出力 (捨てた分を覆った、配信の停止をまたいだなど)。残りは捨てる
-                break;
+        // 長さ 0 以下の出力は投入を覆わない
+        let chunk_us = chunk.duration_us.map(|duration_us| duration_us.max(0));
+        if self.pruned_us > 0 {
+            // 破棄区間を覆う出力。長さが分からない出力は直前に読んだフレームと同じ長さと
+            // みなし、区間を先に充てる。区間を越えた分だけ記録を消費する
+            let chunk_us = chunk_us.unwrap_or(self.last_frame_duration_us);
+            let from_pruned_us = chunk_us.min(self.pruned_us);
+            self.pruned_us = self.pruned_us.saturating_sub(from_pruned_us);
+            // 区間をちょうど覆った出力は記録を消費しない (長さは整数であり、残差は出ない)
+            let remaining_us = chunk_us.saturating_sub(from_pruned_us);
+            let covered = if remaining_us > 0 {
+                self.consume_pending(remaining_us)
+            } else {
+                None
             };
-            if frame.duration_ms <= remain_ms {
-                let duration_ms = frame.duration_ms;
-                self.pending.pop_front();
-                self.pending_ms = self.pending_ms.saturating_sub(duration_ms);
-                remain_ms -= duration_ms;
-                continue;
-            }
-            // 1 つの投入が 2 つの出力にまたがる場合は、残りを次に持ち越す
-            frame.duration_ms -= remain_ms;
-            self.pending_ms = self.pending_ms.saturating_sub(remain_ms);
-            remain_ms = 0;
+            return AudioPublishCatchUpChunkResult {
+                timestamp_us: None,
+                covered,
+            };
         }
-        self.pending_ms = self.pending_ms.max(0);
+        let Some(first) = self.pending.front().copied() else {
+            // 対応づけられる投入が無い (配信を始める前の出力、記録を捨てた後など)
+            return AudioPublishCatchUpChunkResult {
+                timestamp_us: None,
+                covered: None,
+            };
+        };
+        // 消費する長さ。長さが分からない出力は先頭の記録の残り 1 つ分だけ消費する
+        let consume_us = chunk_us.unwrap_or(first.duration_us);
+        let covered = self.consume_pending(consume_us);
         AudioPublishCatchUpChunkResult {
-            timestamp_us: Some(first_timestamp_us),
+            timestamp_us: Some(first.timestamp_us),
+            covered,
         }
     }
 
@@ -413,11 +476,11 @@ impl AudioPublishCatchUp {
         AudioPublishCatchUpStats {
             policy: self.policy,
             dropped_frames: self.dropped_frames,
-            dropped_ms: self.dropped_ms,
+            dropped_ms: self.dropped_us / 1_000,
             lag_ms: self.last_lag_ms,
             floor_ms: self.floor_ms,
             max_lag_ms: self.max_lag_ms,
-            pending_ms: self.pending_ms,
+            pending_ms: self.pending_ms(),
             read_lag_ms: self.last_read_lag_ms,
             limit_ms: self.limit_ms(),
             pending_frames: self.pending_frames(),
@@ -433,7 +496,9 @@ impl AudioPublishCatchUp {
     /// 配信のやり直しで観測と累積を消す
     pub fn reset(&mut self) {
         self.pending.clear();
-        self.pending_ms = 0;
+        self.pending_us = 0;
+        // 前の配信の破棄区間を持ち越すと、次の配信の先頭の出力が対応なしになり音声が欠ける
+        self.pruned_us = 0;
         self.pending_sends.clear();
         self.pending_send_frames = 0;
         self.pending_send_ms = 0;
@@ -449,8 +514,8 @@ impl AudioPublishCatchUp {
         self.resumed_at_ms = None;
         self.catch_up_starts = 0;
         self.dropped_frames = 0;
-        self.dropped_ms = 0;
-        self.last_frame_duration_ms = 0;
+        self.dropped_us = 0;
+        self.last_frame_duration_us = 0;
     }
 
     /// いまの遅れの上限 (ミリ秒)
@@ -484,8 +549,8 @@ impl AudioPublishCatchUp {
             self.over_limit_since_ms = None;
         }
         // 符号化のキューが単独で上限を超えているか (読み出しの遅れによらない、実時間に
-        // 追いつかない状態の証拠)
-        self.queue_over_frames = if self.pending_ms > start_ms {
+        // 追いつかない状態の証拠)。長さはマイクロ秒のまま比べる
+        self.queue_over_frames = if self.pending_us > ms_to_us(start_ms) {
             self.queue_over_frames.saturating_add(1)
         } else {
             0
@@ -497,7 +562,9 @@ impl AudioPublishCatchUp {
             // キューが 1 パケット以下まで減ったら投入を再開する。記録が 1 つも無いときも同じ
             // 扱いにするのは、追いつきの間は投入しないため符号化の出力も返らず、長さの集計が
             // ずれたまま残ると解除できないためである
-            if self.pending_ms <= AUDIO_PUBLISH_CATCH_UP_RESUME_MS || self.pending_frames() == 0 {
+            if self.pending_us <= ms_to_us(AUDIO_PUBLISH_CATCH_UP_RESUME_MS)
+                || self.pending_frames() == 0
+            {
                 self.catching_up = false;
                 self.resumed_at_ms = Some(now_ms);
                 // やめた時点から数え直す (続いていた超過をそのまま次の開始の条件に使わない)
@@ -544,12 +611,20 @@ impl AudioPublishCatchUp {
         lag_us.max(0) / 1_000
     }
 
-    /// フレームの長さ (ミリ秒)。分からなければ直前のフレームの長さを使う
-    fn duration_ms(&self, frame: &AudioPublishCatchUpFrame) -> i64 {
+    /// フレームの長さ (マイクロ秒)。分からなければ直前のフレームの長さを使う
+    fn duration_us(&self, frame: &AudioPublishCatchUpFrame) -> i64 {
         match frame.duration_us {
-            Some(duration_us) if duration_us > 0 => duration_us / 1_000,
-            _ => self.last_frame_duration_ms,
+            Some(duration_us) if duration_us > 0 => duration_us,
+            _ => self.last_frame_duration_us,
         }
+    }
+
+    /// 符号化のキューに残っている長さ (ミリ秒、切り捨て)
+    ///
+    /// 統計と遅れ (読み出しの遅れ + キュー) はミリ秒で扱うため、マイクロ秒の長さを
+    /// 切り捨てる。
+    fn pending_ms(&self) -> i64 {
+        self.pending_us / 1_000
     }
 
     /// 符号化へ渡したまま出力が返っていないフレームの数
@@ -557,20 +632,62 @@ impl AudioPublishCatchUp {
         u64::try_from(self.pending.len()).unwrap_or(u64::MAX)
     }
 
+    /// 記録の先頭から `length_us` を消費し、消費した範囲を返す
+    ///
+    /// 1 つの投入が 2 つの出力にまたがる場合は、先頭の記録の残りを次に持ち越す。記録より
+    /// 長い出力 (破棄区間を越えた、配信の停止をまたいだなど) の残りは捨てる。長さが 0 の
+    /// ときは消費せずに先頭の位置を返す。記録が無ければ `None` を返す。
+    ///
+    /// 長さはマイクロ秒の整数であるため、moqt-js が浮動小数の残差を吸収するために持つ
+    /// 許容幅 (`AUDIO_PUBLISH_CATCH_UP_LENGTH_EPSILON_MS`) は要らない。投入をちょうど
+    /// 覆った出力は記録を残さず、長さが実質 0 の記録も生まれない。
+    fn consume_pending(&mut self, length_us: i64) -> Option<AudioPublishCatchUpCoveredRange> {
+        let start_us = self.pending.front()?.start_us;
+        let mut end_us = start_us;
+        let mut remain_us = length_us;
+        while remain_us > 0 {
+            let Some(frame) = self.pending.front_mut() else {
+                // 記録より長い出力。残りは捨てる
+                break;
+            };
+            if frame.duration_us <= remain_us {
+                let duration_us = frame.duration_us;
+                end_us = frame.end_us;
+                self.pending.pop_front();
+                self.pending_us = self.pending_us.saturating_sub(duration_us);
+                remain_us -= duration_us;
+                continue;
+            }
+            // 1 つの投入が 2 つの出力にまたがる場合は、残りを次に持ち越す
+            end_us = frame.start_us.saturating_add(remain_us);
+            frame.start_us = end_us;
+            frame.duration_us -= remain_us;
+            self.pending_us = self.pending_us.saturating_sub(remain_us);
+            remain_us = 0;
+        }
+        self.pending_us = self.pending_us.max(0);
+        Some(AudioPublishCatchUpCoveredRange { start_us, end_us })
+    }
+
     /// 出力が返らないままになった記録を捨てる
     ///
     /// 記録は読み出した順に入るため、古い方から見て残っていれば以降も残っている。
+    ///
+    /// 捨てた記録の残りの長さは破棄区間 (`pruned_us`) に積む。捨てた記録の出力が後から
+    /// 届いても、[`AudioPublishCatchUp::record_encoded_chunk`] がその長さの分を対応なしと
+    /// して扱うため、後ろの記録に当たらない (破棄区間を越えた分だけ記録を消費する)。
     fn prune_pending(&mut self, now_ms: i64) {
         let oldest_ms = now_ms.saturating_sub(AUDIO_PUBLISH_CATCH_UP_PENDING_TIMEOUT_MS);
         while let Some(frame) = self.pending.front() {
             if frame.read_at_ms >= oldest_ms {
                 break;
             }
-            let duration_ms = frame.duration_ms;
+            let duration_us = frame.duration_us;
             self.pending.pop_front();
-            self.pending_ms = self.pending_ms.saturating_sub(duration_ms);
+            self.pending_us = self.pending_us.saturating_sub(duration_us);
+            self.pruned_us = self.pruned_us.saturating_add(duration_us);
         }
-        self.pending_ms = self.pending_ms.max(0);
+        self.pending_us = self.pending_us.max(0);
     }
 
     /// 送信が終わらないままになった記録を捨てる

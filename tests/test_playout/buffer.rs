@@ -3,14 +3,17 @@
 //! 公開 API (`PlayoutBuffer`) の契約を確認する。moqt-js の `src/playout/buffer.test.ts` の
 //! 意図 (目標表示時刻に最も近いフレームの選択、許容幅と遅れてよい上限、表示時刻を決められない
 //! フレームの到着順、キューの上限、引数の負値の扱い (debug ビルドでは誤りとして停止し、
-//! release ビルドでは 0 として扱う)、学習した再生遅延への追随) を移植する。
+//! release ビルドでは 0 として扱う)、学習した再生遅延への追随、期限切れを捨てた直後の
+//! 時刻なしフレーム) を移植する。
 //!
 //! 時刻はすべてマイクロ秒である。時間軸へ渡す観測の時刻は受信側の壁時計 (Unix epoch) であり、
 //! 選択へ渡す目標表示時刻も同じ軸 (Unix epoch) である。moqt-js は選択を
 //! `performance.now()` の軸で行うが、本実装は `present_us` が返す epoch の軸で行うため、
 //! 原点の変換は要らない。
 
-use shiguredo_moqt::playout::buffer::{MAX_PRESENTATION_LAG_US, PlayoutBuffer};
+use shiguredo_moqt::playout::buffer::{
+    MAX_PRESENTATION_LAG_US, PlayoutBuffer, PlayoutNearestSelection,
+};
 use shiguredo_moqt::playout::timeline::{PlayoutTimeline, TimelineConfig, Track};
 
 /// テストで使うキューの上限 (TimelineConfig の既定値)
@@ -64,6 +67,20 @@ fn presentation_us(buffer: &PlayoutBuffer<i64>, timeline: &PlayoutTimeline, medi
         .expect("観測済みのトラックの表示時刻が決まる")
 }
 
+/// 同期補正をせずに選ぶ (選択目標を補正前の目標表示時刻と同じにする)
+///
+/// 同期補正後の選択目標を使う選択は `pbt/tests/prop_playout/buffer.rs` で検証する。ここでは
+/// 補正しないときの選択規則を確かめる。
+fn select_at_target<T>(
+    buffer: &mut PlayoutBuffer<T>,
+    target_us: i64,
+    tolerance_us: i64,
+    max_late_us: i64,
+    timeline: &PlayoutTimeline,
+) -> PlayoutNearestSelection<T> {
+    buffer.select_nearest(target_us, tolerance_us, max_late_us, target_us, timeline)
+}
+
 /// 目標表示時刻に最も近いフレームを 1 枚描く
 #[test]
 fn select_nearest_draws_the_frame_nearest_to_the_target() {
@@ -76,13 +93,25 @@ fn select_nearest_draws_the_frame_nearest_to_the_target() {
     let second_us = presentation_us(&buffer, &timeline, FRAME_US);
 
     // 目標表示時刻をちょうど 1 枚目の表示時刻にすると、1 枚目を描く
-    let first = buffer.select_nearest(first_us, 1_000, MAX_PRESENTATION_LAG_US, &timeline);
+    let first = select_at_target(
+        &mut buffer,
+        first_us,
+        1_000,
+        MAX_PRESENTATION_LAG_US,
+        &timeline,
+    );
     assert_eq!(first.draw, Some(0), "1 枚目を描くこと");
     assert!(first.dropped.is_empty(), "捨てるフレームは無いこと");
     assert_eq!(first.draw_presentation_us, Some(first_us));
     assert!(!first.draw_late, "目標どおりであること");
     // 目標表示時刻を 2 枚目の表示時刻にすると、2 枚目を描く
-    let second = buffer.select_nearest(second_us, 1_000, MAX_PRESENTATION_LAG_US, &timeline);
+    let second = select_at_target(
+        &mut buffer,
+        second_us,
+        1_000,
+        MAX_PRESENTATION_LAG_US,
+        &timeline,
+    );
     assert_eq!(second.draw, Some(1), "2 枚目を描くこと");
     assert_eq!(second.draw_presentation_us, Some(second_us));
 }
@@ -98,7 +127,13 @@ fn select_nearest_drops_frames_older_than_the_tolerance_and_draws_the_latest() {
     }
     // 3 枚目の表示時刻を目標にする。1 枚目と 2 枚目は許容幅 (1 ms) より古い
     let target_us = presentation_us(&buffer, &timeline, 2 * FRAME_US);
-    let selection = buffer.select_nearest(target_us, 1_000, MAX_PRESENTATION_LAG_US, &timeline);
+    let selection = select_at_target(
+        &mut buffer,
+        target_us,
+        1_000,
+        MAX_PRESENTATION_LAG_US,
+        &timeline,
+    );
     assert_eq!(selection.draw, Some(2));
     assert_eq!(selection.dropped, vec![0, 1]);
     assert_eq!(selection.draw_presentation_us, Some(target_us));
@@ -115,7 +150,8 @@ fn select_nearest_waits_for_future_frames_and_drops_old_frames() {
 
     let first_us = presentation_us(&buffer, &timeline, 0);
     // 表示時刻より十分前なら、未来のフレームしかないため何も描かない
-    let waiting = buffer.select_nearest(
+    let waiting = select_at_target(
+        &mut buffer,
         first_us - 100_000,
         1_000,
         MAX_PRESENTATION_LAG_US,
@@ -125,7 +161,8 @@ fn select_nearest_waits_for_future_frames_and_drops_old_frames() {
     assert!(waiting.dropped.is_empty());
     // 2 枚とも許容幅より古い目標なら、両方とも捨てる
     let second_us = presentation_us(&buffer, &timeline, FRAME_US);
-    let old = buffer.select_nearest(
+    let old = select_at_target(
+        &mut buffer,
         second_us + 100_000,
         1_000,
         MAX_PRESENTATION_LAG_US,
@@ -147,12 +184,18 @@ fn select_nearest_chooses_the_nearest_frame_inside_the_tolerance() {
     let second_us = presentation_us(&buffer, &timeline, FRAME_US);
     // 2 枚の表示時刻の中間より 1 ms だけ 1 枚目寄りの目標にする
     let target_us = (first_us + second_us) / 2 - 1_000;
-    let selection =
-        buffer.select_nearest(target_us, FRAME_US / 2, MAX_PRESENTATION_LAG_US, &timeline);
+    let selection = select_at_target(
+        &mut buffer,
+        target_us,
+        FRAME_US / 2,
+        MAX_PRESENTATION_LAG_US,
+        &timeline,
+    );
     assert_eq!(selection.draw, Some(0), "近い方のフレームを選ぶこと");
     assert!(selection.dropped.is_empty());
     // 続けて次の表示周期では 2 枚目を選ぶ
-    let next = buffer.select_nearest(
+    let next = select_at_target(
+        &mut buffer,
         target_us + FRAME_US,
         FRAME_US / 2,
         MAX_PRESENTATION_LAG_US,
@@ -172,9 +215,16 @@ fn select_nearest_draws_one_frame_per_tick_when_two_frames_share_a_target() {
     let first_us = presentation_us(&buffer, &timeline, 0);
     let second_us = presentation_us(&buffer, &timeline, FRAME_US / 2);
     let target_us = (first_us + second_us) / 2;
-    let first = buffer.select_nearest(target_us, FRAME_US / 2, MAX_PRESENTATION_LAG_US, &timeline);
+    let first = select_at_target(
+        &mut buffer,
+        target_us,
+        FRAME_US / 2,
+        MAX_PRESENTATION_LAG_US,
+        &timeline,
+    );
     assert!(first.draw.is_some(), "1 tick 目で 1 枚描くこと");
-    let second = buffer.select_nearest(
+    let second = select_at_target(
+        &mut buffer,
         target_us + 1_000_000 / 60,
         FRAME_US / 2,
         MAX_PRESENTATION_LAG_US,
@@ -200,8 +250,13 @@ fn select_nearest_drops_window_frames_before_the_chosen_one() {
     // 許容幅 (8.33 ms) の外側。2 枚目が選ばれ、1 枚目は窓内だが古いため捨てられる
     let target_us = second_us - 6_670;
     assert!(first_us < target_us - tolerance_us);
-    let selection =
-        buffer.select_nearest(target_us, tolerance_us, MAX_PRESENTATION_LAG_US, &timeline);
+    let selection = select_at_target(
+        &mut buffer,
+        target_us,
+        tolerance_us,
+        MAX_PRESENTATION_LAG_US,
+        &timeline,
+    );
     assert_eq!(selection.draw, Some(1));
     assert_eq!(selection.dropped, vec![0]);
 }
@@ -214,7 +269,7 @@ fn select_nearest_rejects_a_negative_tolerance_in_debug_builds() {
     let timeline = create_timeline();
     let mut buffer = PlayoutBuffer::<i64>::new(max_queued_frames(), Track::Video);
     buffer.enqueue(0, None, &timeline);
-    let _ = buffer.select_nearest(0, -1, MAX_PRESENTATION_LAG_US, &timeline);
+    let _ = select_at_target(&mut buffer, 0, -1, MAX_PRESENTATION_LAG_US, &timeline);
 }
 
 /// 負の遅れの上限は呼び出し側の誤りとして debug ビルドでは停止する
@@ -225,7 +280,7 @@ fn select_nearest_rejects_a_negative_lag_limit_in_debug_builds() {
     let timeline = create_timeline();
     let mut buffer = PlayoutBuffer::<i64>::new(max_queued_frames(), Track::Video);
     buffer.enqueue(0, None, &timeline);
-    let _ = buffer.select_nearest(0, 0, -1, &timeline);
+    let _ = select_at_target(&mut buffer, 0, 0, -1, &timeline);
 }
 
 /// release ビルドでは、負の許容幅と負の遅れの上限を 0 として扱う
@@ -241,7 +296,13 @@ fn select_nearest_clamps_negative_arguments_in_release_builds() {
     let mut buffer = PlayoutBuffer::new(max_queued_frames(), Track::Video);
     buffer.enqueue(0, Some(timestamp_of(0)), &timeline);
     let first_us = presentation_us(&buffer, &timeline, 0);
-    let selection = buffer.select_nearest(first_us, -1, MAX_PRESENTATION_LAG_US, &timeline);
+    let selection = select_at_target(
+        &mut buffer,
+        first_us,
+        -1,
+        MAX_PRESENTATION_LAG_US,
+        &timeline,
+    );
     assert_eq!(
         selection.draw,
         Some(0),
@@ -255,7 +316,7 @@ fn select_nearest_clamps_negative_arguments_in_release_builds() {
     let mut buffer = PlayoutBuffer::new(max_queued_frames(), Track::Video);
     buffer.enqueue(0, Some(timestamp_of(0)), &timeline);
     let first_us = presentation_us(&buffer, &timeline, 0);
-    let dropped = buffer.select_nearest(first_us + 10_000, 0, -1, &timeline);
+    let dropped = select_at_target(&mut buffer, first_us + 10_000, 0, -1, &timeline);
     assert_eq!(
         dropped.draw, None,
         "遅れてよい上限 0 では古いフレームを描かないこと"
@@ -276,7 +337,13 @@ fn select_nearest_never_draws_older_than_the_lag_limit() {
         buffer.enqueue(0, Some(timestamp_of(0)), &timeline);
         let frame_presentation_us = presentation_us(&buffer, &timeline, 0);
         let target_us = frame_presentation_us + late_us;
-        let selection = buffer.select_nearest(target_us, 0, MAX_PRESENTATION_LAG_US, &timeline);
+        let selection = select_at_target(
+            &mut buffer,
+            target_us,
+            0,
+            MAX_PRESENTATION_LAG_US,
+            &timeline,
+        );
         if let Some(presentation_us) = selection.draw_presentation_us {
             assert!(
                 presentation_us >= target_us.saturating_sub(MAX_PRESENTATION_LAG_US),
@@ -305,7 +372,8 @@ fn select_nearest_draws_a_frame_late_only_within_the_lag_limit() {
     let mut buffer = PlayoutBuffer::new(max_queued_frames(), Track::Video);
     buffer.enqueue(0, Some(timestamp_of(0)), &timeline);
     let frame_presentation_us = presentation_us(&buffer, &timeline, 0);
-    let within = buffer.select_nearest(
+    let within = select_at_target(
+        &mut buffer,
         frame_presentation_us + 19_900,
         1_000,
         MAX_PRESENTATION_LAG_US,
@@ -319,7 +387,8 @@ fn select_nearest_draws_a_frame_late_only_within_the_lag_limit() {
     let mut buffer = PlayoutBuffer::new(max_queued_frames(), Track::Video);
     buffer.enqueue(0, Some(timestamp_of(0)), &timeline);
     let frame_presentation_us = presentation_us(&buffer, &timeline, 0);
-    let beyond = buffer.select_nearest(
+    let beyond = select_at_target(
+        &mut buffer,
         frame_presentation_us + 20_100,
         1_000,
         MAX_PRESENTATION_LAG_US,
@@ -339,8 +408,13 @@ fn select_nearest_draws_late_when_no_frame_matches_the_target() {
     buffer.enqueue(1, Some(timestamp_of(FRAME_US)), &timeline);
     let second_us = presentation_us(&buffer, &timeline, FRAME_US);
     // 2 枚目の表示時刻を 3 ms 過ぎた目標にする。許容幅 1 ms には合わないが、遅れは 3 ms
-    let selection =
-        buffer.select_nearest(second_us + 3_000, 1_000, MAX_PRESENTATION_LAG_US, &timeline);
+    let selection = select_at_target(
+        &mut buffer,
+        second_us + 3_000,
+        1_000,
+        MAX_PRESENTATION_LAG_US,
+        &timeline,
+    );
     assert_eq!(selection.draw, Some(1));
     assert!(selection.draw_late, "遅れて描いたことを返すこと");
     assert_eq!(selection.dropped, vec![0]);
@@ -355,14 +429,48 @@ fn select_nearest_draws_frames_without_timestamp_in_arrival_order() {
     buffer.enqueue(1, None, &timeline);
     buffer.enqueue(2, None, &timeline);
     for expected in 0..3 {
-        let selection = buffer.select_nearest(0, 1_000, MAX_PRESENTATION_LAG_US, &timeline);
+        let selection = select_at_target(&mut buffer, 0, 1_000, MAX_PRESENTATION_LAG_US, &timeline);
         assert_eq!(selection.draw, Some(expected), "届いた順に描くこと");
         assert!(selection.dropped.is_empty());
         assert_eq!(selection.draw_presentation_us, None);
         assert!(!selection.draw_late);
     }
-    let empty = buffer.select_nearest(0, 1_000, MAX_PRESENTATION_LAG_US, &timeline);
+    let empty = select_at_target(&mut buffer, 0, 1_000, MAX_PRESENTATION_LAG_US, &timeline);
     assert_eq!(empty.draw, None);
+}
+
+/// 期限切れを捨てた直後の時刻なしフレームを、同じ表示の機会に描く
+///
+/// 先頭の期限切れを捨てた後は、残った先頭の時刻の種類で選ぶ。時刻なしのフレームを次の
+/// 表示の機会まで待たせず、捨てたフレームも同じ結果で返す。
+#[test]
+fn select_nearest_draws_an_untimed_frame_right_after_dropping_expired_frames() {
+    let timeline = create_shared_timeline();
+    let mut buffer = PlayoutBuffer::new(max_queued_frames(), Track::Video);
+    buffer.enqueue(0, Some(timestamp_of(0)), &timeline);
+    buffer.enqueue(1, None, &timeline);
+    // 1 枚目の表示時刻から 100 ms 後を目標にする。1 枚目は遅れてよい上限を過ぎている
+    let target_us = presentation_us(&buffer, &timeline, 0) + 100_000;
+    let selection = select_at_target(
+        &mut buffer,
+        target_us,
+        1_000,
+        MAX_PRESENTATION_LAG_US,
+        &timeline,
+    );
+    assert_eq!(
+        selection.draw,
+        Some(1),
+        "期限切れの後ろの時刻なしフレームを同じ機会に描くこと"
+    );
+    assert_eq!(
+        selection.dropped,
+        vec![0],
+        "先に捨てた期限切れのフレームも返すこと"
+    );
+    assert_eq!(selection.draw_presentation_us, None);
+    assert!(!selection.draw_late);
+    assert!(buffer.is_empty(), "キューに何も残らないこと");
 }
 
 /// 基準を取り直した後に残っているフレームは届いた順に描く
@@ -382,13 +490,15 @@ fn select_nearest_draws_arrival_order_after_generation_change() {
 
     // 取り直す前に積んだフレームは新しい基準では表示時刻を決められないため、届いた順に描く
     for expected in [0, 1] {
-        let selection = buffer.select_nearest(now_us, 0, MAX_PRESENTATION_LAG_US, &timeline);
+        let selection =
+            select_at_target(&mut buffer, now_us, 0, MAX_PRESENTATION_LAG_US, &timeline);
         assert_eq!(selection.draw, Some(expected));
         assert_eq!(selection.draw_presentation_us, None);
     }
     // 取り直した後のフレームは、新しい基準の表示時刻を過ぎたら描く
     let jumped_presentation_us = presentation_us(&buffer, &timeline, jumped_media_us);
-    let selection = buffer.select_nearest(
+    let selection = select_at_target(
+        &mut buffer,
         jumped_presentation_us,
         1_000,
         MAX_PRESENTATION_LAG_US,
@@ -419,15 +529,21 @@ fn presentation_time_comes_from_the_timeline() {
     let frame_presentation_us = presentation_us(&buffer, &timeline, 0);
     assert_eq!(frame_presentation_us, EPOCH_US + LOCAL_ORIGIN_US);
     // 時間軸が決めた表示時刻 (epoch) の前は描かず、目標に選ぶと描く
-    let waiting = buffer.select_nearest(
+    let waiting = select_at_target(
+        &mut buffer,
         frame_presentation_us - 1,
         0,
         MAX_PRESENTATION_LAG_US,
         &timeline,
     );
     assert_eq!(waiting.draw, None);
-    let selection =
-        buffer.select_nearest(frame_presentation_us, 0, MAX_PRESENTATION_LAG_US, &timeline);
+    let selection = select_at_target(
+        &mut buffer,
+        frame_presentation_us,
+        0,
+        MAX_PRESENTATION_LAG_US,
+        &timeline,
+    );
     assert_eq!(selection.draw, Some(0));
     assert_eq!(selection.draw_presentation_us, Some(frame_presentation_us));
 }
@@ -489,8 +605,13 @@ fn select_nearest_keeps_every_30fps_frame_at_60hz_with_any_phase() {
         let mut draws = Vec::new();
         let mut tick_us = EPOCH_US + LOCAL_ORIGIN_US + phase_us;
         while tick_us < EPOCH_US + LOCAL_ORIGIN_US + frames * FRAME_US + 100_000 {
-            let selection =
-                buffer.select_nearest(tick_us, refresh_us / 2, MAX_PRESENTATION_LAG_US, &timeline);
+            let selection = select_at_target(
+                &mut buffer,
+                tick_us,
+                refresh_us / 2,
+                MAX_PRESENTATION_LAG_US,
+                &timeline,
+            );
             if let Some(draw) = selection.draw {
                 draws.push(draw);
             }
@@ -536,7 +657,8 @@ fn select_nearest_draws_each_frame_at_the_nearest_tick() {
             }
             let mut draws: Vec<(i64, i64)> = Vec::new();
             for tick_us in &ticks {
-                let selection = buffer.select_nearest(
+                let selection = select_at_target(
+                    &mut buffer,
                     *tick_us,
                     refresh_us / 2,
                     MAX_PRESENTATION_LAG_US,

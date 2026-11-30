@@ -541,7 +541,7 @@ datagram で届いた Object を処理するのは音声だけで (`pipeline.rs`
 
 ### 6.15 playout の適用層と復号前遅延を移植していない
 
-moqt-js (HEAD `f6a171e8`) の playout のうち、次の 2 つは移植していない。
+moqt-js (HEAD `6f70370e`) の playout のうち、次の 2 つは移植していない。
 
 moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 44.1 kHz に対応する。
 44.1 kHz は解析用の信号だけを 48 kHz の格子へ換算し、求めた周期を元のサンプルレートへ戻す。
@@ -554,6 +554,9 @@ example 側の `crates/moq-sub` が `playout::buffer` と `playout::timeline` �
   (到着側) ため、適用層が違う。補間に使う純粋な DSP (周期補間、線形予測による非周期
   合成、時間伸長、接続フェード) は `playout::{stretch, expansion, predictor,
   splice_fade, gap}` に移植した
+  - 同じ理由で、遅着した古い音を予約済みの空きへ差し込む経路も example では使えない
+    (積んだ区間へ書けない)。差し込みの判定と計器は `playout::{reservation_order,
+    timing}` に移植し、example は古い音を `StaleMedia` として捨てる
 - 復号前遅延 (`PreDecodeDelayQueue` / `PreDecodeDelayStage`) と、復号の入力 Timestamp の
   対応表 (`decodeInputTimestamps`)。復号の手前で待つ制御と、復号入力の時刻の対応を
   持たない

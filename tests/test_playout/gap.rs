@@ -1,9 +1,9 @@
 //! 再生の隙間を材料化するモジュールのテスト
 //!
 //! 公開 API (`gap::materialize`) の契約を確認する。隙間が要求した長さちょうどで作られる
-//! こと、周期補間できた分だけが補間され、周期を推定できない音では線形予測の続き音で埋まる
-//! こと、残りが無音で埋まること、境界のフェードで隙間の最初と最後、および今回の音の先頭が
-//! 連続することを確かめる。
+//! こと、周期補間できる音では周期補間の、周期を推定できない音では線形予測の続き音で埋まる
+//! こと、予測できないときは直前の音の最終サンプルから 0 へ 2 ms で落ちること、予測の末尾を
+//! 減衰させてから写すため、続き音の終わりと今回の音への復帰が段差にならないことを確かめる。
 
 use shiguredo_moqt::playout::gap::{AUDIO_GAP_FADE_US, materialize};
 use shiguredo_moqt::playout::stretch;
@@ -126,12 +126,17 @@ fn materialize_fills_the_requested_length() {
         "20 ms は 48 kHz で 960 サンプル"
     );
     assert_eq!(gap.concealed_us, 0, "直前の音が無ければ補間しないこと");
+    assert_eq!(gap.predicted_samples, 0, "直前の音が無ければ予測しないこと");
     assert!(
         gap.channels[0].iter().all(|sample| *sample == 0.0),
         "補間しない隙間は無音で埋まること"
     );
-    assert_eq!(gap.channels[0][959], 0.0, "隙間の最後は 0 になること");
     assert_eq!(current[0][0], 0.0, "今回の音の先頭は 0 から始まること");
+    assert_eq!(
+        gap.merged_head_samples,
+        fade_samples(48_000),
+        "今回の音の先頭 2 ms を書き換えたこと"
+    );
 }
 
 /// 作れない入力では空を返すこと
@@ -154,6 +159,10 @@ fn materialize_returns_nothing_for_unusable_inputs() {
     let mut empty: [&mut [f32]; 0] = [];
     let gap = materialize(None, &mut empty, 48_000, 20_000, 20_000);
     assert!(gap.channels.is_empty(), "チャンネル数 0 なら空を返すこと");
+    assert_eq!(
+        current[0], [1.0f32; 10],
+        "空を返すときは今回の音を書き換えないこと"
+    );
 }
 
 /// 1 サンプルに満たない隙間も 1 サンプルとして材料化すること
@@ -231,32 +240,79 @@ fn materialize_conceals_from_the_previous_tail() {
     assert_ne!(current[0][0], 0.0, "今回の音の先頭を続き音から繋ぐこと");
 }
 
-/// 補間しない隙間の先頭が直前の音の最終サンプルから 0 へ落ちること
+/// 予測できないときは、直前の音の最終サンプルから 0 へ 2 ms で落とし、その減衰の途中から
+/// 今回の音へ戻ること
+///
+/// 補間を要求しないとき (`conceal_us` が 0) と、履歴が 10 ms 未満で続き音を作れないときは、
+/// moqt-js と同じく直前の最終サンプルを 2 ms 並べた音を予測の代わりにし、末尾の減衰で
+/// 最終サンプルから 0 への直線にする。この 2 ms は予測した波形ではないため、補間した長さにも
+/// 予測のサンプル数にも数えない。1 ms で復帰したときは、0.3 ではなく減衰の途中の 0.15 から
+/// 今回の音へ繋ぐ (moqt-js の `audioRenderConcealer.test.ts` と同じ値)。
 #[test]
-fn materialize_fades_the_gap_head_from_the_previous_last_sample() {
+fn materialize_decays_from_the_previous_last_sample_without_a_prediction() {
     let sample_rate = 48_000;
-    // 最終サンプルが 1.0 の音 (補間は要求しない)
-    let previous = vec![vec![1.0f32; 480]];
-    let mut current = [vec![0.5f32; 480]];
-    let mut channel_slices: Vec<&mut [f32]> = current
-        .iter_mut()
-        .map(|channel| channel.as_mut_slice())
-        .collect();
-    let gap = materialize(Some(&previous), &mut channel_slices, sample_rate, 10_000, 0);
-    assert_eq!(gap.concealed_us, 0);
     let fade = fade_samples(sample_rate);
     assert_eq!(fade, 96, "2 ms は 48 kHz で 96 サンプル");
-    // 先頭は直前の最終サンプルから始まり、fade サンプルで 0 へ落ちる
-    assert!(
-        (gap.channels[0][0] - (1.0 - 1.0 / fade as f32)).abs() < 1e-6,
-        "先頭が直前の音の最終サンプルから始まること: {}",
-        gap.channels[0][0]
-    );
-    assert_eq!(gap.channels[0][fade - 1], 0.0, "フェードの終わりは 0");
-    assert!(
-        gap.channels[0][fade..].iter().all(|sample| *sample == 0.0),
-        "フェードの後は無音であること"
-    );
+    // 2.5 ms の履歴では続き音を作れない
+    let previous = vec![vec![0.3f32; 120]];
+    for conceal_us in [0, 1_000] {
+        // 10 ms の隙間: 最終サンプルから 0 へ落ちて、そのあとは無音になる
+        let mut current = [vec![0.0f32; 480]];
+        let mut channel_slices: Vec<&mut [f32]> = current
+            .iter_mut()
+            .map(|channel| channel.as_mut_slice())
+            .collect();
+        let gap = materialize(
+            Some(&previous),
+            &mut channel_slices,
+            sample_rate,
+            10_000,
+            conceal_us,
+        );
+        assert_eq!(gap.concealed_us, 0, "減衰は補間した長さに数えないこと");
+        assert_eq!(gap.predicted_samples, 0, "減衰は予測に数えないこと");
+        assert_eq!(
+            gap.channels[0][0], 0.3,
+            "先頭は直前の音の最終サンプルから始まること: conceal_us={conceal_us}"
+        );
+        for (index, sample) in gap.channels[0].iter().enumerate().take(fade) {
+            // 残りのサンプル数 / 2 ms の重みを最終サンプル (Float32) に掛ける
+            let expected = (f64::from(0.3f32) * ((fade - index) as f64 / fade as f64)) as f32;
+            assert_eq!(
+                *sample, expected,
+                "{index} 番目が 0 への直線上にあること: conceal_us={conceal_us}"
+            );
+        }
+        assert!(
+            gap.channels[0][fade..].iter().all(|sample| *sample == 0.0),
+            "減衰の後は無音であること: conceal_us={conceal_us}"
+        );
+
+        // 1 ms (48 サンプル) の隙間: 減衰の途中で今回の音 (無音) へ戻る
+        let mut current = [vec![0.0f32; 128]];
+        let mut channel_slices: Vec<&mut [f32]> = current
+            .iter_mut()
+            .map(|channel| channel.as_mut_slice())
+            .collect();
+        let gap = materialize(
+            Some(&previous),
+            &mut channel_slices,
+            sample_rate,
+            1_000,
+            conceal_us,
+        );
+        assert_eq!(gap.channels[0].len(), 48);
+        assert_eq!(gap.concealed_us, 0);
+        assert_eq!(
+            gap.merged_head_samples, fade,
+            "今回の音の先頭 2 ms を混ぜること"
+        );
+        assert!(
+            (current[0][0] - 0.15).abs() < 1e-6,
+            "減衰前の 0.3 ではなく減衰した 0.15 から繋ぐこと: conceal_us={conceal_us} {}",
+            current[0][0]
+        );
+    }
 }
 
 /// 今回の音の先頭が 0 から立ち上がること
@@ -301,9 +357,9 @@ fn materialize_clamps_the_concealment_to_the_gap() {
     assert_eq!(gap.concealed_us, 10_000, "隙間の長さに切ること");
 }
 
-/// チャンネル数が合わない直前の音は補間に使わないこと
+/// チャンネル数が合わない直前の音と、有限でないサンプルを含む直前の音は補間に使わないこと
 #[test]
-fn materialize_ignores_a_previous_sound_with_a_different_channel_count() {
+fn materialize_ignores_unusable_previous_sounds() {
     let sample_rate = 48_000;
     let previous = vec![periodic_audio(120, 4_800), periodic_audio(120, 4_800)];
     let mut current = [vec![0.5f32; 960]];
@@ -323,6 +379,28 @@ fn materialize_ignores_a_previous_sound_with_a_different_channel_count() {
         gap.channels[0].iter().all(|sample| *sample == 0.0),
         "補間しない隙間は無音で埋まること"
     );
+    // 有限でないサンプルを含む直前の音も使わない。最終サンプルからの減衰も作らず、隙間を
+    // 無音にして今回の音を 0 から立ち上げる
+    let mut previous = vec![periodic_audio(120, 4_800)];
+    previous[0][4_799] = f32::NAN;
+    let mut current = [vec![0.5f32; 960]];
+    let mut channel_slices: Vec<&mut [f32]> = current
+        .iter_mut()
+        .map(|channel| channel.as_mut_slice())
+        .collect();
+    let gap = materialize(
+        Some(&previous),
+        &mut channel_slices,
+        sample_rate,
+        20_000,
+        20_000,
+    );
+    assert_eq!(gap.concealed_us, 0, "有限でない音は補間に使わないこと");
+    assert!(
+        gap.channels[0].iter().all(|sample| *sample == 0.0),
+        "有限でない音からは無音で埋めること"
+    );
+    assert_eq!(current[0][0], 0.0, "今回の音の先頭は 0 から始まること");
 }
 
 /// チャンネル数が今回の音と同じときは全チャンネルを補間すること
@@ -355,25 +433,6 @@ fn materialize_conceals_all_channels() {
             "続き音が今回の音の手前まで続くこと (全チャンネル)"
         );
     }
-}
-
-/// 短い隙間でも先頭と末尾のフェードが段差を作らないこと
-#[test]
-fn materialize_fades_a_short_gap() {
-    let sample_rate = 48_000;
-    // 1 ms (48 サンプル) の隙間。末尾のフェードは長さの半分 (24 サンプル) までにする
-    let mut current = [vec![1.0f32; 480]];
-    let mut channel_slices: Vec<&mut [f32]> = current
-        .iter_mut()
-        .map(|channel| channel.as_mut_slice())
-        .collect();
-    let gap = materialize(None, &mut channel_slices, sample_rate, 1_000, 0);
-    assert_eq!(gap.channels[0].len(), 48);
-    assert_eq!(
-        gap.channels[0][47], 0.0,
-        "短い隙間でも最後のサンプルは 0 へ落ちること"
-    );
-    assert_eq!(current[0][0], 0.0, "今回の音の先頭は 0 から始まること");
 }
 
 /// 隙間の先頭フェードが補間した続き音の先頭を歪めないこと
@@ -430,8 +489,8 @@ fn materialize_keeps_the_continuation_head_unfaded() {
 /// 続き音が今回の音の手前まで続くときは、隙間の末尾を 0 にせずクロスフェードで今回の音へ
 /// 戻ること
 ///
-/// 両方を 0 へ落とす方式だと 2 ms の谷ができる。moqt-js の HEAD は続き音のまま実音の先頭へ
-/// クロスフェードする (2.6 の設計意図)。
+/// 両方を 0 へ落とす方式だと 2 ms の谷ができる。moqt-js の実音への復帰と同じく、続き音の
+/// うち隙間の直後に当たる部分から今回の音の先頭へクロスフェードする。
 #[test]
 fn materialize_cross_fades_into_the_current_sound() {
     let sample_rate = 48_000;
@@ -452,6 +511,11 @@ fn materialize_cross_fades_into_the_current_sound() {
     );
     assert_eq!(gap.concealed_us, 20_000);
     let fade = fade_samples(sample_rate);
+    assert_eq!(gap.predicted_samples, 960, "隙間の全体が予測であること");
+    assert_eq!(
+        gap.merged_head_samples, fade,
+        "今回の音の先頭 2 ms を混ぜること"
+    );
     assert_ne!(gap.channels[0][959], 0.0, "隙間の末尾を 0 へ落とさないこと");
     // クロスフェードの終わりでは今回の音がそのまま残る
     assert_eq!(
@@ -470,9 +534,13 @@ fn materialize_cross_fades_into_the_current_sound() {
     );
 }
 
-/// 続き音が隙間を埋めきれない (100 ms を超える欠落) ときは、従来どおり両端を 0 へ落とすこと
+/// 続き音が隙間を埋めきれない (100 ms を超える欠落) ときは、続き音の終わりを段差なく 0 へ
+/// 落として無音へ移り、今回の音は 0 から立ち上がること
+///
+/// 続き音の末尾 2 ms を写す前に減衰させるため、100 ms の位置で振幅 0.25 (周期補間の末尾の
+/// 振幅 0.5 の矩形波) から無音へ跳ばない。
 #[test]
-fn materialize_zeroes_the_edges_when_the_continuation_is_too_short() {
+fn materialize_fades_out_the_continuation_before_an_uncovered_gap() {
     let sample_rate = 48_000;
     let previous = vec![periodic_audio(120, 4_800)];
     let original_current = vec![0.5f32; 960];
@@ -490,11 +558,92 @@ fn materialize_zeroes_the_edges_when_the_continuation_is_too_short() {
         120_000,
     );
     assert_eq!(gap.channels[0].len(), 5_760);
+    assert_eq!(gap.predicted_samples, 4_800, "先頭 100 ms が予測であること");
     assert_eq!(
-        gap.channels[0][5_759], 0.0,
-        "隙間の最後のサンプルは 0 へ落ちること"
+        gap.concealed_us, 100_000,
+        "補間した長さは続き音の長さであること"
+    );
+    // 続き音の最後のサンプルは 1/96 まで落ちている (矩形波の振幅 0.25 の 1/96)
+    assert!(
+        gap.channels[0][4_799].abs() <= 0.25 / 96.0 + 1e-6,
+        "続き音の終わりは 0 の手前まで落ちること: {}",
+        gap.channels[0][4_799]
+    );
+    assert!(
+        gap.channels[0][4_800..].iter().all(|sample| *sample == 0.0),
+        "続き音の後ろは無音であること"
     );
     assert_eq!(current[0][0], 0.0, "今回の音の先頭は 0 から始まること");
+}
+
+/// 補間の上限の直前 (約 99.75 ms) で復帰しても、減衰前の予測値へ跳ばないこと
+///
+/// 予測の末尾の減衰を隙間へ写す前に掛けるため、今回の音の先頭は、欠落が続いた場合に鳴る
+/// 減衰済みの予測値から始まる。moqt-js の実測では、200 Hz の正弦波から 99.75 ms の欠落の
+/// 後に復帰した境界の段差が 0.124 から 0.0013 (48 kHz) / 0.0014 (44.1 kHz) になった。
+#[test]
+fn materialize_resumes_from_the_faded_prediction_near_the_limit() {
+    for sample_rate in [44_100u32, 48_000] {
+        let rate = f64::from(sample_rate);
+        let fade = fade_samples(sample_rate);
+        // 200 Hz、振幅 0.3 の 30 ms の音
+        let previous = vec![
+            (0..(rate * 0.03).round() as usize)
+                .map(|index| {
+                    (0.3 * (2.0 * std::f64::consts::PI * 200.0 * index as f64 / rate).cos()) as f32
+                })
+                .collect::<Vec<f32>>(),
+        ];
+        let resumed = vec![0.07f32; 128];
+        let mut current = [resumed.clone()];
+        let mut channel_slices: Vec<&mut [f32]> = current
+            .iter_mut()
+            .map(|channel| channel.as_mut_slice())
+            .collect();
+        let gap = materialize(
+            Some(&previous),
+            &mut channel_slices,
+            sample_rate,
+            99_750,
+            99_750,
+        );
+        let length = gap.channels[0].len();
+        assert_eq!(length, (rate * 0.099_75).round() as usize);
+        assert_eq!(gap.predicted_samples, length, "隙間の全体が予測であること");
+        assert_eq!(gap.concealed_us, 99_750);
+        // 欠落が続いた場合 (120 ms の隙間) に鳴る音
+        let mut continued_current = [resumed.clone()];
+        let mut continued_slices: Vec<&mut [f32]> = continued_current
+            .iter_mut()
+            .map(|channel| channel.as_mut_slice())
+            .collect();
+        let continued = materialize(
+            Some(&previous),
+            &mut continued_slices,
+            sample_rate,
+            120_000,
+            99_750,
+        );
+        assert_eq!(
+            gap.channels[0][..],
+            continued.channels[0][..length],
+            "隙間の長さで予測が変わらないこと: sample_rate={sample_rate}"
+        );
+        assert_eq!(
+            current[0][0], continued.channels[0][length],
+            "既に始まった減衰を復帰側でも続けること: sample_rate={sample_rate}"
+        );
+        let step = (current[0][0] - gap.channels[0][length - 1]).abs();
+        assert!(
+            step < 0.004,
+            "復帰の境界に段差を作らないこと: sample_rate={sample_rate} step={step}"
+        );
+        assert_eq!(
+            current[0][fade..],
+            resumed[fade..],
+            "クロスフェードの外は今回の音のままであること: sample_rate={sample_rate}"
+        );
+    }
 }
 
 /// 20 ms の窓では周期を推定できないが、30 ms の履歴なら推定できる音でも補間すること

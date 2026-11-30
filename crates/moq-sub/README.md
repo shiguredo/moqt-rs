@@ -232,5 +232,7 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
   - `draw_late`: 目標に合うフレームが無く、遅れて提示した回数
   - `enqueue_to_render=(p50=... p95=... max=...)`: 投入から描画を観測するまでの遅れ
   - `presentation_residual=(p50=... p95=... max=...)`: 記録した表示時刻 − 時間軸が決めた表示時刻
-- `Audio jitter buffer:` 行 (5 秒ごと) と `Audio playout drained:` / `Audio playout stopped:` 行: 音声の予算 (`jitter_ms` / `output_lead_ms` / `target_ms`)、不感帯、詰め・補間・伸長の量、穴とアンダーラン、停止時の drain の結果
+- `Audio jitter buffer:` 行 (5 秒ごと) と `Audio playout drained:` / `Audio playout stopped:` 行: 音声の予算 (`jitter_ms` / `output_lead_ms` / `target_ms`)、不感帯、詰め・補間・伸長の量、穴とアンダーラン、理由別に鳴らさなかった音 (`missed_stale_media` は順序が逆転した古い音)、停止時の drain の結果
+  - `audio_output_skew`: 最後に提示した映像と、その提示時刻に鳴っていた音声の媒体時刻の差 (音声が先行していれば正、マイクロ秒)。括弧内は照合した音声の位置が実音 (`real`) か欠落中の補間 (`concealed`) か。位置が分からないときは `none`
+- 映像を選ぶ目標は、その提示時刻に鳴る音声の媒体位置 (欠落中の補間の位置を含む) で、表示周期の半分と 20 ms の小さい方まで補正する。catalog の `targetLatency` があるとき、音声と映像の基準を共有していないとき、音声の出力が止まっているときは補正しない
 - 映像の分布 (`enqueue_to_render` / `presentation_residual`) は、表示や同期の判定には使わない。計測値としてだけ出す

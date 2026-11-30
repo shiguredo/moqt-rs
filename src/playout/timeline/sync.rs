@@ -1,6 +1,7 @@
-//! A/V 同期と基準の差の判定・解除
+//! A/V 同期と基準の差の判定・解除、同期の根拠の鮮度
 //!
 //! 2 トラックの表示時刻の差を不感帯へ収める制御、基準の差の履歴と共有解除の判定を担う。
+//! 同期の根拠に使う観測の鮮度と、それを測る単調な観測時計もここで扱う。
 //! 公開 API は `timeline.rs` に置き、ここでは `PlayoutTimeline` の内部状態だけを扱う。
 
 use super::*;
@@ -37,9 +38,15 @@ impl PlayoutTimeline {
     /// 窓は経路と復号の乱れでも動くため、待たずに判定するときは窓全体の差 (参照) を
     /// 確かめる。
     pub(super) fn record_base_difference(&mut self, now_us: i64) {
-        if let Some(last_base_difference_at_us) = self.last_base_difference_at_us
-            && now_us.saturating_sub(last_base_difference_at_us)
-                < TIMELINE_BASE_DIFFERENCE_SAMPLE_INTERVAL_US
+        // 両方に新しい観測が無い間 (失効中、戻ってきた直後) の差は、途切れる前後をつなぐ
+        // 証拠にならないため記録しない
+        if !self.sync_observations_fresh()
+            || self
+                .last_base_difference_at_us
+                .is_some_and(|last_base_difference_at_us| {
+                    now_us.saturating_sub(last_base_difference_at_us)
+                        < TIMELINE_BASE_DIFFERENCE_SAMPLE_INTERVAL_US
+                })
         {
             return;
         }
@@ -236,8 +243,15 @@ impl PlayoutTimeline {
     ///
     /// - 先行側だけ不感帯を残し、現在の必要量をキューの上限まで補償する
     /// - 過去の共有の下限を保持しない。音声キューの回復は実際の予約の残差から追従する
-    /// - 音声と映像の両方を観測していて、基準の差が閾値の中にあるときだけ行う
-    pub(super) fn update_sync_delays(&mut self, now_us: i64) {
+    /// - 音声と映像の両方に新しい観測があり、基準の差が閾値の中にあるときだけ行う
+    /// - どちらかの観測が失効したら新しい補償を計算せず、足した分を失効した時刻から
+    ///   毎秒 [`TIMELINE_DELAY_DECAY_US_PER_SECOND`] までで戻す
+    ///
+    /// 時刻は同期の観測時計 (`sync_input_clock_us`) を使う。まだ観測が無ければ何もしない。
+    pub(super) fn update_sync_delays(&mut self) {
+        let Some(now_us) = self.sync_input_clock_us else {
+            return;
+        };
         // 音声が止まった後に、最後の予約の残差だけを映像へ掛け続けない
         if let Some(correction_at_us) = self.audio_playout_correction_at_us
             && now_us.saturating_sub(correction_at_us) > TIMELINE_SKEW_WINDOW_US
@@ -245,21 +259,40 @@ impl PlayoutTimeline {
             self.audio_playout_correction_us = 0;
             self.audio_playout_correction_at_us = None;
         }
+        if !self.sync_observations_fresh() {
+            // 補償の計算だけを止める。壁時計の基準へ合わせる経路も、音声の到着基準へ
+            // 合わせる経路も、新しく足さない。失効より前の時間は戻す予算に数えない
+            if let Some(decay_not_before_us) = self.sync_decay_not_before_us {
+                self.last_sync_us = Some(
+                    self.last_sync_us
+                        .map_or(decay_not_before_us, |last_sync_us| {
+                            last_sync_us.max(decay_not_before_us)
+                        }),
+                );
+            }
+            self.decay_sync_extras(now_us, |_| 0);
+            return;
+        }
+        self.sync_decay_not_before_us = None;
         // 差と動きから共有をやめた側を記録する (観測のたびに判定し直す)
-        self.refresh_unshared_state();
-
-        if self.drifted_stream() == Some(Track::Audio) {
+        let unshared_track = self.update_unshared_stream();
+        if unshared_track == Some(Track::Audio) {
             // 音声の TIMESTAMP が信用できず、到着基準で鳴っている。基準は共有できないが、
             // 音声の並べ方は分かっているため、映像だけをその時刻へ合わせる
             self.update_sync_delays_to_arrival_audio(now_us);
             return;
         }
-        let Some(natural_us) = self.sync_natural_presentation_us() else {
-            // 2 つのトラックの基準を共有できない (基準がずれている、またはまだ観測して
-            // いない)。合わせる相手がいないため、足した分を自分の基準だけの表示時刻へ
-            // 戻す。戻さないと、ずれたトラックへ合わせて足した分がそのまま残り (観測の
-            // たびに増え続けて上限で頭打ちになる)、その分だけ 2 つの表示時刻が離れた
-            // ままになる
+        let natural_us = if unshared_track.is_none() {
+            self.sync_natural_presentation_us()
+        } else {
+            None
+        };
+        let Some(natural_us) = natural_us else {
+            // 2 つのトラックの基準を共有できない (映像の基準がずれている、または表示の
+            // 遅れがまだ決まっていない)。合わせる相手がいないため、足した分を自分の基準
+            // だけの表示時刻へ戻す。戻さないと、ずれたトラックへ合わせて足した分がその
+            // まま残り (観測のたびに増え続けて上限で頭打ちになる)、その分だけ 2 つの表示
+            // 時刻が離れたままになる
             self.decay_sync_extras(now_us, |_| 0);
             return;
         };
@@ -405,20 +438,46 @@ impl PlayoutTimeline {
     ///   上限まで伸びる
     ///
     /// 大きい側 (遅れて届いている側) が、TIMESTAMP が壁時計からずれている側である。
-    /// 一度やめた側は [`TIMELINE_BASE_UNSHARED_HOLD_US`] の間は保持する。
+    /// 今の判定 ([`PlayoutTimeline::current_unshared_stream`]) が無ければ、保持している側
+    /// ([`PlayoutTimeline::held_unshared_stream`]) を返す。読み出し専用であり、保持の
+    /// 記録は進めない (進めるのは [`PlayoutTimeline::update_unshared_stream`])。
     pub(super) fn drifted_stream(&self) -> Option<Track> {
+        self.current_unshared_stream()
+            .or_else(|| self.held_unshared_stream())
+    }
+
+    /// 今の基準の差と動きから決まる、共有できないトラック。無ければ None
+    ///
+    /// 両方の観測が新しくなければ判定しない (None)。停止した相手との差は、今の基準の
+    /// ずれの根拠にならないためである。読み出しだけでは時計も保持も進めない。
+    fn current_unshared_stream(&self) -> Option<Track> {
+        if !self.sync_observations_fresh() {
+            return None;
+        }
         let difference_us = self.current_base_difference_us()?;
-        let track = if difference_us > 0 {
-            Track::Audio
-        } else {
-            Track::Video
-        };
         if difference_us.saturating_abs() > self.base_difference_limit_us()
             || self.base_difference_drifted()
         {
-            return Some(track);
+            return Some(if difference_us > 0 {
+                Track::Audio
+            } else {
+                Track::Video
+            });
         }
-        self.held_unshared_stream()
+        None
+    }
+
+    /// 共有できないトラックを判定し、今の判定があれば保持の記録を進める
+    ///
+    /// 今の判定 ([`PlayoutTimeline::current_unshared_stream`]) があればその側を保持して
+    /// 返す。無ければ保持している側を返す。制御の入口 (`update_sync_delays` と
+    /// `set_target_latency_ms`) から呼ぶ。
+    pub(super) fn update_unshared_stream(&mut self) -> Option<Track> {
+        let Some(track) = self.current_unshared_stream() else {
+            return self.held_unshared_stream();
+        };
+        self.hold_unshared_stream(track);
+        Some(track)
     }
 
     /// 共有をやめた側を保持する (解除を早めてよいかの判断に使う、解除の時刻も記録する)
@@ -436,32 +495,8 @@ impl PlayoutTimeline {
             self.previous_unshared_at_us = self.last_unshared_at_us;
             self.unshared_returned_since_us = None;
         }
-        self.last_unshared_at_us = self.last_base_difference_at_us;
+        self.last_unshared_at_us = self.sync_input_clock_us;
         self.last_unshared_track = Some(track);
-    }
-
-    /// 共有をやめた側の記録を更新する
-    ///
-    /// moqt-js は `driftedStream()` の中でこの更新を行う。Rust では `&self` の getter から
-    /// 状態を変えられないため、制御の入口 (`update_sync_delays` と
-    /// `set_target_latency_ms`) でまとめて更新する。解除のタイミングは
-    /// `last_base_difference_at_us` を基準にするため、更新を 1 回の観測の中へ遅らせても
-    /// 結果は変わらない。
-    pub(super) fn refresh_unshared_state(&mut self) {
-        let Some(difference_us) = self.current_base_difference_us() else {
-            return;
-        };
-        if difference_us.saturating_abs() <= self.base_difference_limit_us()
-            && !self.base_difference_drifted()
-        {
-            return;
-        }
-        let track = if difference_us > 0 {
-            Track::Audio
-        } else {
-            Track::Video
-        };
-        self.hold_unshared_stream(track);
     }
 
     /// 解除を早めてよいかを見る (基準の差を記録するたびに 1 回)
@@ -543,16 +578,14 @@ impl PlayoutTimeline {
     /// 恐れが無いため [`PlayoutTimeline::update_unshared_release`] が保持を解除する
     /// (そのときは None になる)。
     ///
-    /// 満了は基準の差を記録した時刻 (`last_base_difference_at_us`) から測る。片方の
-    /// トラックが届かなくなると記録が止まり、満了の判断もその時点で止まる (moqt-js も
-    /// 同じ)。記録が再開すると、その間に経過した時間で判定する。
+    /// 満了は同期の観測時計 (`sync_input_clock_us`) で測る。片方のトラックが届かなく
+    /// なっても、もう片方の観測で時計は進み、保持は満了する。満了しても、同期には両方の
+    /// 新しい観測が要る ([`PlayoutTimeline::sync_observations_fresh`])。
     pub(super) fn held_unshared_stream(&self) -> Option<Track> {
         let last_unshared_track = self.last_unshared_track?;
         let last_unshared_at_us = self.last_unshared_at_us?;
-        let last_base_difference_at_us = self.last_base_difference_at_us?;
-        if last_base_difference_at_us.saturating_sub(last_unshared_at_us)
-            >= TIMELINE_BASE_UNSHARED_HOLD_US
-        {
+        let clock_us = self.sync_input_clock_us?;
+        if clock_us.saturating_sub(last_unshared_at_us) >= TIMELINE_BASE_UNSHARED_HOLD_US {
             return None;
         }
         Some(last_unshared_track)
@@ -580,16 +613,17 @@ impl PlayoutTimeline {
     ///
     /// 基準の遅れと、同期が足した分を除いた表示の遅れ (自分の jitter buffer の遅延と
     /// `target_latency` の大きい方) の和である。2 つのトラックのこの値の差が、同期で
-    /// 合わせる対象になる。どちらかが未観測、または基準がずれているときは None を返す。
+    /// 合わせる対象になる。どちらかに新しい観測が無いとき、または基準か表示の遅れが
+    /// まだ無いときは None を返す。基準を共有できるか (ずれていないか) は呼び出し側が
+    /// 確かめる。
     pub(super) fn sync_natural_presentation_us(&self) -> Option<[i64; 2]> {
+        if !self.sync_observations_fresh() {
+            return None;
+        }
         let audio_base_us = self.tracks[Track::Audio.index()].base_us?;
         let video_base_us = self.tracks[Track::Video.index()].base_us?;
         let audio_delay_us = self.natural_delay_us_of(Track::Audio)?;
         let video_delay_us = self.natural_delay_us_of(Track::Video)?;
-        if self.drifted_stream().is_some() {
-            // TIMESTAMP が壁時計からずれているトラックがある。同期の制御は行わない
-            return None;
-        }
         let cap_us = self.presentation_cap_us();
         let audio_own_us = audio_delay_us
             .min(cap_us)
@@ -616,8 +650,11 @@ impl PlayoutTimeline {
         }
     }
 
-    /// 2 つのトラックの基準の差の履歴を消す
-    pub(super) fn clear_base_differences(&mut self) {
+    /// 2 つのトラックの基準の差の観測の履歴を消す
+    ///
+    /// 相手が再び届いても、途切れる前後の差を連続したドリフトの証拠にしない。
+    /// トラックを消したときと、同期の根拠が失効したときに使う。
+    pub(super) fn clear_base_difference_observations(&mut self) {
         self.base_differences.clear();
         self.last_base_difference_at_us = None;
         self.base_difference_value_us = None;
@@ -632,5 +669,109 @@ impl PlayoutTimeline {
         // (解除の時刻と側) は残す (基準を取り直しても、原因が去ったかどうかの判断は
         // 続ける)
         self.unshared_returned_since_us = None;
+    }
+
+    /// 同期の観測時計を進め、同期の根拠の失効を検出する
+    ///
+    /// 観測時計より前の時刻では進めない (逆行する入力は時計を戻さない)。両方のトラックの
+    /// 観測の期限の早い方に達したら、補償を戻し始める時刻を記録し、基準の差の観測の履歴を
+    /// 消す。各トラックの表示時刻や予約は捨てない。
+    pub(super) fn advance_sync_input_clock(&mut self, wall_clock_us: i64) {
+        if self
+            .sync_input_clock_us
+            .is_some_and(|clock_us| wall_clock_us < clock_us)
+        {
+            return;
+        }
+        if self.sync_decay_not_before_us.is_none()
+            && let (Some(audio), Some(video)) = (
+                self.tracks[Track::Audio.index()].sync_observation,
+                self.tracks[Track::Video.index()].sync_observation,
+            )
+        {
+            let expires_at_us = audio.expires_at_us.min(video.expires_at_us);
+            if wall_clock_us >= expires_at_us {
+                // 映像の基準をずれとみなして既に両方の補償を戻していた場合、その戻す予算
+                // (直前の時計から今まで) は失わない。判定は時計を進める前の状態で行う
+                self.sync_decay_not_before_us =
+                    Some(if self.drifted_stream() == Some(Track::Video) {
+                        self.sync_input_clock_us.unwrap_or(expires_at_us)
+                    } else {
+                        expires_at_us
+                    });
+                self.clear_base_difference_observations();
+            }
+        }
+        self.sync_input_clock_us = Some(wall_clock_us);
+    }
+
+    /// 同期の根拠に使う観測を記録する
+    ///
+    /// 失効した後の観測は「戻ってきたばかり」として記録する。戻ってきた後は、媒体時刻が
+    /// 進み、出力の間隔が媒体の間隔に見合う (半分以上 2 倍以下) ことを確かめ直すまで
+    /// 同期の根拠に使わない。まとめて届いた出力だけで共有を戻さないためである。
+    ///
+    /// 寿命は「フレーム間隔 × [`TIMELINE_SYNC_OBSERVATION_LIFETIME_FRAMES`]」を
+    /// [`TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US`] 〜
+    /// [`TIMELINE_SYNC_OBSERVATION_MAX_LIFETIME_US`] に切った長さであり、フレーム間隔が
+    /// まだ分からなければ上限を使う。
+    pub(super) fn record_sync_observation(
+        &mut self,
+        track: Track,
+        wall_clock_us: i64,
+        timestamp_us: i64,
+        frame_interval_us: Option<i64>,
+    ) {
+        let now_us = self.sync_input_clock_us.unwrap_or(wall_clock_us);
+        let recovering = self.tracks[track.index()]
+            .sync_observation
+            .is_some_and(|previous| {
+                if now_us >= previous.expires_at_us {
+                    return true;
+                }
+                if !previous.recovering {
+                    return false;
+                }
+                // JS の `arrival < timestamp / 2 || arrival > timestamp * 2` を、除算を
+                // 使わずに整数で比べる (2 倍しても大小関係は変わらないため丸めは無い)
+                let arrival_interval_us = wall_clock_us.saturating_sub(previous.at_us);
+                let timestamp_interval_us = timestamp_us.saturating_sub(previous.timestamp_us);
+                arrival_interval_us.saturating_mul(2) < timestamp_interval_us
+                    || arrival_interval_us > timestamp_interval_us.saturating_mul(2)
+            });
+        let lifetime_us = frame_interval_us.map_or(
+            TIMELINE_SYNC_OBSERVATION_MAX_LIFETIME_US,
+            |frame_interval_us| {
+                frame_interval_us
+                    .saturating_mul(TIMELINE_SYNC_OBSERVATION_LIFETIME_FRAMES)
+                    .clamp(
+                        TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US,
+                        TIMELINE_SYNC_OBSERVATION_MAX_LIFETIME_US,
+                    )
+            },
+        );
+        self.tracks[track.index()].sync_observation = Some(SyncObservation {
+            at_us: wall_clock_us,
+            expires_at_us: wall_clock_us.saturating_add(lifetime_us),
+            timestamp_us,
+            recovering,
+        });
+    }
+
+    /// 両方のトラックに、同期の根拠に使える新しい観測があるか
+    ///
+    /// 両方の観測が観測時計で失効しておらず、どちらも戻ってきたばかりではないときだけ
+    /// true を返す。
+    pub(super) fn sync_observations_fresh(&self) -> bool {
+        let Some(now_us) = self.sync_input_clock_us else {
+            return false;
+        };
+        [Track::Audio, Track::Video].into_iter().all(|track| {
+            self.tracks[track.index()]
+                .sync_observation
+                .is_some_and(|observation| {
+                    !observation.recovering && now_us < observation.expires_at_us
+                })
+        })
     }
 }

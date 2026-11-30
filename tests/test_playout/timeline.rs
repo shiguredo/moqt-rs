@@ -4,10 +4,14 @@
 //! 整数で動く [`PlayoutTimeline`] の公開 API に対して固定する。表示時刻の式
 //! (TIMESTAMP + 基準の遅れ + 表示の遅れ)、音声の自動予算 (直近 2 秒の揺らぎの百分位 +
 //! 直近 1 秒の実出力先行量の p95 を 50〜100 ms に切る)、A/V 同期の不感帯と補償の上限、
-//! 基準を共有しない判定 (差・ドリフト・保持)、追いつきの除外を確かめる。
+//! 基準を共有しない判定 (差・ドリフト・保持)、追いつきの除外、同期の根拠の鮮度 (失効、
+//! 戻ってきたトラックの確かめ直し、停止した相手への補償の戻し方)、音声の出力位置との
+//! 照合を確かめる。
 //!
 //! PBT (観測の任意の列に対する不変条件) は `pbt/tests/prop_playout/timeline.rs` が固定する。
 
+use shiguredo_moqt::playout::output_sync::{AudioOutputMediaPosition, AudioOutputSkew};
+use shiguredo_moqt::playout::render_position::AudioRenderedKind;
 use shiguredo_moqt::playout::timeline::{
     PlayoutTimeline, TIMELINE_ARRIVAL_DELAY_US, TIMELINE_AUDIO_DELAY_FLOOR_US,
     TIMELINE_BASE_DIFFERENCE_RECENT_WINDOW_US, TIMELINE_BASE_DRIFT_CONFIRM_US,
@@ -15,8 +19,9 @@ use shiguredo_moqt::playout::timeline::{
     TIMELINE_DISCONTINUITY_US, TIMELINE_JITTER_WINDOW_US, TIMELINE_MAX_COMPENSATED_DIFFERENCE_US,
     TIMELINE_MAX_PRESENTATION_DELAY_MS, TIMELINE_MIN_BASE_DIFFERENCE_MS,
     TIMELINE_MIN_COMPRESSION_DEADBAND_US, TIMELINE_MIN_PLAYOUT_DELAY_PERCENTILE_PPM,
-    TIMELINE_QUEUE_HEADROOM_FRAMES, TIMELINE_SYNC_MIN_DELTA_US, TIMELINE_WINDOW_US, TimelineConfig,
-    Track, UnsharedReason, audio_arrival_delay_us, playout_delay_percentile, playout_queue_cap_us,
+    TIMELINE_QUEUE_HEADROOM_FRAMES, TIMELINE_SKEW_WINDOW_US, TIMELINE_SYNC_MIN_DELTA_US,
+    TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US, TIMELINE_WINDOW_US, TimelineConfig, Track,
+    UnsharedReason, audio_arrival_delay_us, playout_delay_percentile, playout_queue_cap_us,
     sync_compensation_limit_us,
 };
 
@@ -326,9 +331,14 @@ fn sync_raises_the_late_video_to_the_audio_delay() {
 }
 
 /// 音声が先行していても、映像と同じ表示時刻へ揃えること
+///
+/// 映像は 5 枚に 1 枚が 100 ms 遅れて出力される。復号の出力は前のフレームを追い越さない
+/// ため、遅れたフレームの後ろの 3 枚は遅れたフレームの直後にまとめて出力される (まとめた
+/// 出力は学習しない)。後ろのフレームに追い越させると、遅れたフレームは媒体時刻の戻った
+/// 出力として学習から外れ、映像の遅れが生じない。
 #[test]
 fn sync_raises_the_leading_audio_to_the_video_delay() {
-    // 音声は揺らぎ 0 (予算は下限の 50 ms)、映像は 5 枚に 1 枚が 100 ms 遅れて届く
+    // 音声は揺らぎ 0 (予算は下限の 50 ms)、映像は 5 枚に 1 枚が 100 ms 遅れて出力される
     let mut arrivals: Vec<(i64, Track, i64)> = Vec::new();
     let mut index = 0i64;
     while index * 20_000 < 12_000_000 {
@@ -337,10 +347,13 @@ fn sync_raises_the_leading_audio_to_the_video_delay() {
         index += 1;
     }
     let mut index = 0i64;
+    // 直前の映像の出力時刻。出力の順を保ち、まとめた出力は 100 µs ずつ空ける
+    let mut available_us = 0i64;
     while index * FRAME_US < 12_000_000 {
         let media_us = index * FRAME_US;
         let jitter_us = if index % 5 == 4 { 100_000 } else { 0 };
-        arrivals.push((EPOCH_US + media_us + jitter_us, Track::Video, media_us));
+        available_us = (available_us + 100).max(media_us + jitter_us);
+        arrivals.push((EPOCH_US + available_us, Track::Video, media_us));
         index += 1;
     }
     arrivals.sort_by_key(|(at_us, _, _)| *at_us);
@@ -710,9 +723,13 @@ fn transient_basis_move_does_not_unshare() {
     assert!(timeline.sharing_bases(), "観測の後も基準を共有していること");
 }
 
-/// 一過性の動きが去って差が戻ったら、保持を待たずに共有を戻すこと
+/// cache 由来の音声が古い媒体位置から追いつく間は同期を失効させ、再観測から共有を戻すこと
+///
+/// CI の実リレーでは、購読直後のまとめた復号が済むと音声と映像の基準の差は 5 ms 前後へ
+/// 戻った。媒体位置が巻き戻った音声は、巻き戻る前の位置を越えるまで学習せず、同期の根拠も
+/// 失効する。追いついた後に、古い差を根拠にした解除の保持で共有を妨げないこと。
 #[test]
-fn difference_return_releases_the_hold() {
+fn stale_audio_positions_expire_and_reobservation_restores_sharing() {
     let mut timeline = create_timeline();
     // 5 秒目に音声の基準が 900 ms 開き、3 秒かけて実時間に追いつく。音声の TIMESTAMP を
     // 古い側へずらすと、受信側の「到着 - TIMESTAMP」= 基準の遅れはその分だけ大きくなる
@@ -750,21 +767,32 @@ fn difference_return_releases_the_hold() {
         wall_us += audio_frame_us;
     }
 
-    // 動いている間は解除する (差が閾値を超えている、または離れた幅が続いている) ため、
-    // 一過性の動きでも解除のきっかけで保持に入る
+    // 媒体時刻が進まない期間は、壁時計のずれによる解除の保持ではなく観測の失効になる
     assert!(
         samples
             .iter()
-            .any(|(_, reason)| *reason == UnsharedReason::Hold),
-        "一過性の動きで解除の保持に入ること"
+            .any(|(_, reason)| *reason == UnsharedReason::Unobserved),
+        "古い媒体位置を復号し続けても同期が失効すること"
     );
+    assert!(
+        !samples
+            .iter()
+            .any(|(_, reason)| *reason == UnsharedReason::Hold),
+        "古い差を根拠に解除を保持しないこと"
+    );
+    // 追いついた後は共有を戻す。戻さないと、30 秒の保持が満了するまで音声が共有の時間軸で
+    // 並ばない (実リレーの観測は 25 秒であり、すべて解除のままになる)
     assert!(
         timeline.sharing_bases(),
         "一過性の動きが去った後は共有を戻すこと"
     );
-    let released_at_us = samples
+    let expired_index = samples
         .iter()
-        .find(|(at_us, reason)| *at_us > excursion_start_us && *reason == UnsharedReason::None)
+        .position(|(_, reason)| *reason == UnsharedReason::Unobserved)
+        .expect("同期が失効すること");
+    let released_at_us = samples[expired_index + 1..]
+        .iter()
+        .find(|(_, reason)| *reason == UnsharedReason::None)
         .map(|(at_us, _)| *at_us)
         .expect("観測の間に共有が戻ること");
     assert!(
@@ -781,40 +809,54 @@ fn difference_return_releases_the_hold() {
     );
 }
 
+/// 2 つのトラックの到着列を作り、映像の復号の出力だけを遅らせる
+///
+/// 音声は 20 ms ごと (Opus)、映像は 30 fps で、映像の復号の出力だけが `lag_us_of` の分だけ
+/// 遅れる。遅れは映像の基準 (復号の出力 − TIMESTAMP) を大きくする。遅れたフレームの
+/// 追い越しも含め、両トラックを実際の出力時刻の順に観測する。返り値は 1 秒ごとの共有
+/// できない理由である。
+fn observe_video_decoder_lag(
+    timeline: &mut PlayoutTimeline,
+    duration_us: i64,
+    lag_us_of: impl Fn(i64) -> i64,
+) -> Vec<UnsharedReason> {
+    let mut arrivals: Vec<(i64, Track, i64)> = Vec::new();
+    let mut media_us = 0i64;
+    while media_us < duration_us {
+        arrivals.push((media_us, Track::Audio, media_us));
+        media_us += 20_000;
+    }
+    let mut index = 0i64;
+    while index * FRAME_US < duration_us {
+        let media_us = index * FRAME_US;
+        arrivals.push((media_us + lag_us_of(media_us), Track::Video, media_us));
+        index += 1;
+    }
+    // 出力時刻の順に並べる。同じ時刻は追加した順 (音声が先) のままにする (安定ソート)
+    arrivals.sort_by_key(|(at_us, _, _)| *at_us);
+    let mut arrivals = arrivals.into_iter().peekable();
+    let mut reasons = Vec::new();
+    let mut sample_us = 0i64;
+    while sample_us < duration_us {
+        while let Some((at_us, track, media_us)) =
+            arrivals.next_if(|(at_us, _, _)| *at_us <= sample_us)
+        {
+            timeline.observe(track, EPOCH_US + at_us, timestamp_of(media_us));
+        }
+        reasons.push(timeline.unshared_reason());
+        sample_us += 1_000_000;
+    }
+    reasons
+}
+
 /// 映像の復号がのこぎり波で遅れても共有をやめないこと
 #[test]
 fn decoder_sawtooth_does_not_unshare() {
     let mut timeline = create_timeline();
-    let mut reasons = Vec::new();
-    let mut next_video_us = 0i64;
-    let mut next_audio_us = 0i64;
-    let mut next_sample_us = 0i64;
-    let mut wall_us = 0i64;
-    while wall_us < 40_000_000 {
-        while next_video_us <= wall_us {
-            // 5 秒ごとに 1000 ms まで遅れ、次の観測で戻る (のこぎり波)
-            let lag_us = (next_video_us % 5_000_000) * 1_000_000 / 5_000_000;
-            timeline.observe(
-                Track::Video,
-                EPOCH_US + next_video_us + lag_us,
-                timestamp_of(next_video_us),
-            );
-            next_video_us += FRAME_US;
-        }
-        while next_audio_us <= wall_us {
-            timeline.observe(
-                Track::Audio,
-                EPOCH_US + next_audio_us,
-                timestamp_of(next_audio_us),
-            );
-            next_audio_us += 20_000;
-        }
-        while next_sample_us <= wall_us {
-            reasons.push(timeline.unshared_reason());
-            next_sample_us += 1_000_000;
-        }
-        wall_us += 5_000;
-    }
+    // 5 秒ごとに 1000 ms まで遅れ、次の観測で戻る (のこぎり波)
+    let reasons = observe_video_decoder_lag(&mut timeline, 40_000_000, |media_us| {
+        (media_us % 5_000_000) * 1_000_000 / 5_000_000
+    });
     let unshared = reasons
         .iter()
         .filter(|reason| **reason != UnsharedReason::None)
@@ -827,41 +869,15 @@ fn decoder_sawtooth_does_not_unshare() {
 #[test]
 fn decoder_lag_gone_leaves_no_unshared_hold() {
     let mut timeline = create_timeline();
-    let mut reasons = Vec::new();
-    let mut next_video_us = 0i64;
-    let mut next_audio_us = 0i64;
-    let mut next_sample_us = 0i64;
-    let mut wall_us = 0i64;
-    while wall_us < 60_000_000 {
-        while next_video_us <= wall_us {
-            // 10 秒目まではのこぎり波で遅れ (判定を始める水準の決定がこの期間に入る)、
-            // 以後は遅れない
-            let lag_us = if next_video_us >= 10_000_000 {
-                0
-            } else {
-                (next_video_us % 5_000_000) * 1_000_000 / 5_000_000
-            };
-            timeline.observe(
-                Track::Video,
-                EPOCH_US + next_video_us + lag_us,
-                timestamp_of(next_video_us),
-            );
-            next_video_us += FRAME_US;
+    // 10 秒目まではのこぎり波で遅れ (判定を始める水準の決定がこの期間に入る)、以後は
+    // 遅れない
+    let reasons = observe_video_decoder_lag(&mut timeline, 60_000_000, |media_us| {
+        if media_us >= 10_000_000 {
+            0
+        } else {
+            (media_us % 5_000_000) * 1_000_000 / 5_000_000
         }
-        while next_audio_us <= wall_us {
-            timeline.observe(
-                Track::Audio,
-                EPOCH_US + next_audio_us,
-                timestamp_of(next_audio_us),
-            );
-            next_audio_us += 20_000;
-        }
-        while next_sample_us <= wall_us {
-            reasons.push(timeline.unshared_reason());
-            next_sample_us += 1_000_000;
-        }
-        wall_us += 5_000;
-    }
+    });
     let after_settled = reasons
         .iter()
         .skip(10)
@@ -1606,9 +1622,15 @@ fn reset_clears_everything_but_the_target_latency() {
     timeline.record_presentation(Track::Video, timestamp_us, presented_us);
     assert_eq!(timeline.skew_us(presented_us), Some(0));
     let generation = timeline.generation();
+    let epoch = timeline.audio_presentation_epoch();
 
     timeline.reset();
     assert_eq!(timeline.generation(), generation + 1);
+    assert_eq!(
+        timeline.audio_presentation_epoch(),
+        epoch + 1,
+        "音声の表示の世代も進めること"
+    );
     assert_eq!(timeline.presentation_delay_us(), None);
     assert_eq!(timeline.playout_delay_us(), None);
     assert_eq!(timeline.skew_us(presented_us), None);
@@ -1642,6 +1664,7 @@ fn reset_stream_keeps_the_other_track_and_the_generation() {
     timeline.record_presentation(Track::Video, timestamp_us, presented_us);
     assert_eq!(timeline.skew_us(presented_us), Some(0));
     let generation = timeline.generation();
+    let epoch = timeline.audio_presentation_epoch();
 
     timeline.reset_track(Track::Audio);
 
@@ -1658,6 +1681,15 @@ fn reset_stream_keeps_the_other_track_and_the_generation() {
     assert_eq!(timeline.skew_us(presented_us), None, "音声の実績を消すこと");
     // 世代は進めない
     assert_eq!(timeline.generation(), generation, "世代を進めないこと");
+    // 音声の表示の世代は進め、古い描画の通知を新しい基準と区別できるようにする
+    assert_eq!(
+        timeline.audio_presentation_epoch(),
+        epoch + 1,
+        "音声の表示の世代を進めること"
+    );
+    // 映像を消しても音声の表示の世代は進めない
+    timeline.reset_track(Track::Video);
+    assert_eq!(timeline.audio_presentation_epoch(), epoch + 1);
 }
 
 /// TIMESTAMP が飛んだら基準を取り直すこと
@@ -1681,6 +1713,51 @@ fn timestamp_jump_starts_a_new_generation() {
             .present_us(Track::Audio, timestamp_of(2 * FRAME_US + jump_us))
             .is_some()
     );
+}
+
+/// 戻った TIMESTAMP の飛びは、TIMESTAMP の後退量に 1 フレーム分の進行だけを足して判定すること
+///
+/// 1 フレーム後に壁時計からのずれをちょうど 2 秒戻す補正では、TIMESTAMP の差は補正量より
+/// 1 フレーム分短い。その 1 フレームは媒体の進行として足すが、長い無着の時間の全体は
+/// 足さない。判定は観測を加えないため、何度呼んでも状態は変わらない。
+#[test]
+fn backward_timestamp_counts_only_one_frame_of_progress() {
+    let mut timeline = PlayoutTimeline::new();
+    timeline.observe(Track::Audio, 3_000_000, 3_000_000);
+    timeline.observe(Track::Audio, 3_020_000, 3_020_000);
+    // TIMESTAMP の差は 1,980 ms だが、壁時計からのずれはちょうど 2 秒変わる
+    assert!(
+        timeline.has_timestamp_discontinuity(Track::Audio, 3_040_000, 1_040_000),
+        "1 フレームの進行を含めて 2 秒戻った時刻を飛びとみなすこと"
+    );
+    assert!(
+        !timeline.has_timestamp_discontinuity(Track::Audio, 3_040_000, 1_040_001),
+        "2 秒に 1 µs 足りない戻りは飛びとみなさないこと"
+    );
+    // 500 ms の無着の後は壁時計からのずれが 2 秒を超えるが、足す進行は 1 フレーム (20 ms)
+    // までであり、TIMESTAMP 自体の後退量で判定する
+    assert!(
+        !timeline.has_timestamp_discontinuity(Track::Audio, 3_520_000, 1_041_000),
+        "長い無着の時間を媒体の進行とみなさないこと"
+    );
+    assert!(timeline.has_timestamp_discontinuity(Track::Audio, 3_520_000, 1_040_000));
+    // 同じ媒体位置が届き続けても、到着と TIMESTAMP の差が開くだけで時計は変わっていない
+    assert!(
+        !timeline.has_timestamp_discontinuity(Track::Audio, 13_020_000, 3_020_000),
+        "同じ媒体位置を飛びとみなさないこと"
+    );
+    // 直前の観測より前の壁時計の出力は飛びとみなさない
+    assert!(
+        !timeline.has_timestamp_discontinuity(Track::Audio, 3_019_999, 1_000_000_000),
+        "壁時計の戻った出力を飛びとみなさないこと"
+    );
+
+    // 判定どおりに観測すると基準を取り直し、音声の表示の世代も進む
+    let generation = timeline.generation();
+    let epoch = timeline.audio_presentation_epoch();
+    timeline.observe(Track::Audio, 3_040_000, 1_040_000);
+    assert_eq!(timeline.generation(), generation + 1, "基準を取り直すこと");
+    assert_eq!(timeline.audio_presentation_epoch(), epoch + 1);
 }
 
 /// 負の設定値は 0 として扱うこと
@@ -1941,7 +2018,7 @@ fn build_jittered_arrivals() -> Vec<(i64, Track, i64)> {
 
 /// 時計の対応付けの不感帯と表示の遅れを与えても、同期ずれの推定がその予算に収まること
 ///
-/// moqt-js の `timeline.test.ts` の「recordPresentation: 不感帯を含めても skewMs が予算内に
+/// moqt-js の `timeline.test.ts` の「recordPresentation: 出力観測が揺れても skewMs が予算内に
 /// 収まる」を、moqt-rs の実装に合わせて導出し直したものである。moqt-rs の記録値は最初から
 /// 「描画を観測した時刻」であり write 時刻ではないため、moqt-js のような write の系統誤差は
 /// 無い。代わりに、映像の実績には 1 回の表示の機会の遅れ (呼び出し側のループ周期) が乗る。
@@ -2165,6 +2242,505 @@ fn with_config_and_setter_apply_target_latency_identically() {
             from_config.audio_delay_stats().target_us,
             from_setter.audio_delay_stats().target_us,
             "audio_delay_stats().target_us が一致すること: target={target}"
+        );
+    }
+}
+
+/// 同期の根拠の鮮度 (失効、戻ってきたトラックの確かめ直し、停止した相手への補償の戻し方)
+///
+/// moqt-js の `timelineLowLatency.test.ts` と `timeline.test.ts` の同期の鮮度のテストに
+/// 対応する。両方のトラックの観測は、フレーム間隔から決まる寿命
+/// ([`TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US`] 〜) で失効し、失効したら新しい補償を
+/// 足さずに、足した分を失効した時刻から毎秒 20 ms までで戻す。寿命の長さそのものは PBT
+/// (`sync_observation_lifetime_follows_the_frame_interval`) が固定する。
+mod freshness {
+    use super::*;
+
+    /// 復号の出力を観測する (`at_us` は出力の時刻、`media_us` は媒体時刻。どちらも EPOCH
+    /// からのマイクロ秒)
+    fn observe_at(timeline: &mut PlayoutTimeline, track: Track, at_us: i64, media_us: i64) {
+        timeline.observe(track, EPOCH_US + at_us, timestamp_of(media_us));
+    }
+
+    /// 映像が止まったら、音声へ足した補償は失効した時刻から毎秒の速さで戻すこと
+    ///
+    /// 次の表示の機会に映る映像の実績は観測時計を進めず、期限も延ばさない。失効した時点で
+    /// 予約を急に詰めず、失効より前の時間は戻す予算に数えない。
+    #[test]
+    fn stopped_video_decays_the_audio_compensation_from_the_expiry() {
+        let mut timeline = create_timeline();
+        // 基準が音声 0 ms、映像 130 ms の定常状態を作り、5 秒を最後に映像を止める
+        for at_us in (0..=5_000_000).step_by(20_000) {
+            observe_at(&mut timeline, Track::Audio, at_us, at_us);
+            observe_at(&mut timeline, Track::Video, at_us, at_us - 130_000);
+        }
+        assert_eq!(
+            timeline.delay_breakdown().audio.sync_extra_delay_us,
+            80_000,
+            "音声を映像と同じ表示時刻まで遅らせること"
+        );
+
+        // 映像の最後の観測の寿命は 500 ms (20 ms 間隔の 3 倍を下限へ切った値) である
+        let expires_at_us = 5_000_000 + TIMELINE_SYNC_OBSERVATION_MIN_LIFETIME_US;
+        observe_at(
+            &mut timeline,
+            Track::Audio,
+            expires_at_us - 1_000,
+            expires_at_us - 1_000,
+        );
+        timeline.record_presentation(
+            Track::Video,
+            timestamp_of(4_870_000),
+            EPOCH_US + expires_at_us + 15_000,
+        );
+        assert!(
+            timeline.sharing_bases(),
+            "期限に達する前は同期を保ち、未来の表示の実績で期限を過ぎたとみなさないこと"
+        );
+        observe_at(&mut timeline, Track::Audio, expires_at_us, expires_at_us);
+        assert!(
+            !timeline.sharing_bases(),
+            "期限に達したら新たな同期の補償を止めること"
+        );
+        assert_eq!(
+            timeline.delay_breakdown().audio.sync_extra_delay_us,
+            80_000,
+            "失効した時点で予約を急に詰めないこと"
+        );
+
+        // 失効から次の制御までの 500 ms だけ、毎秒 20 ms の予算を使う
+        observe_at(&mut timeline, Track::Audio, 6_000_000, 6_000_000);
+        assert_eq!(timeline.delay_breakdown().audio.sync_extra_delay_us, 70_000);
+        for at_us in (6_020_000..=60_000_000).step_by(20_000) {
+            observe_at(&mut timeline, Track::Audio, at_us, at_us);
+        }
+        let breakdown = timeline.delay_breakdown();
+        assert!(!breakdown.sharing_bases);
+        assert_eq!(breakdown.audio.sync_extra_delay_us, 0, "補償を戻し切ること");
+        assert_eq!(
+            breakdown.audio.presentation_delay_us,
+            Some(TIMELINE_AUDIO_DELAY_FLOOR_US),
+            "音声だけの予算へ戻ること"
+        );
+    }
+
+    /// 音声が止まっても映像に明示した待ちは保持し、戻ってきたばかりの音声では増やさないこと
+    #[test]
+    fn explicit_video_wait_is_kept_and_recovering_audio_adds_no_wait() {
+        let mut timeline = create_timeline();
+        timeline.set_target_latency_ms(90);
+        for at_us in (0..=1_000_000).step_by(20_000) {
+            observe_at(&mut timeline, Track::Audio, at_us, at_us - 80_000);
+            observe_at(&mut timeline, Track::Video, at_us, at_us);
+        }
+        assert_eq!(timeline.delay_breakdown().video.sync_extra_delay_us, 80_000);
+
+        // 音声の観測は 1.5 秒で失効する。そこから 1 秒分 (20 ms) だけ戻す。利用者が指定した
+        // 90 ms は同期のための余分な待ちではないため戻さない
+        for at_us in (1_020_000..=2_500_000).step_by(20_000) {
+            observe_at(&mut timeline, Track::Video, at_us, at_us);
+        }
+        assert_eq!(timeline.delay_breakdown().video.sync_extra_delay_us, 60_000);
+        assert!(!timeline.sharing_bases());
+        for at_us in (2_520_000..=5_500_000).step_by(20_000) {
+            observe_at(&mut timeline, Track::Video, at_us, at_us);
+        }
+        observe_at(&mut timeline, Track::Video, 5_510_000, 5_510_000);
+        assert_eq!(
+            timeline.video_delay_us(),
+            Some(90_000),
+            "明示した待ちを保つこと"
+        );
+        assert_eq!(timeline.target_latency_ms(), 90);
+        assert_eq!(timeline.target_latency_limited_us(), 0);
+
+        // 古い描画の実績が届いても、音声のトラックが続けて復号されている証拠にはならない
+        timeline.record_presentation(Track::Audio, timestamp_of(920_000), EPOCH_US + 1_200_000);
+        assert!(!timeline.sharing_bases());
+        // まとめて届いた復号の出力だけでは共有を戻さず、通常の周期を確かめ直す
+        observe_at(&mut timeline, Track::Audio, 5_520_000, 5_420_000);
+        observe_at(&mut timeline, Track::Audio, 5_520_000, 5_440_000);
+        assert!(
+            !timeline.sharing_bases(),
+            "まとめて届いた出力で共有を戻さないこと"
+        );
+        assert_eq!(
+            timeline.video_delay_us(),
+            Some(90_000),
+            "戻ってきたばかりの音声に合わせて待ちを増やさないこと"
+        );
+        observe_at(&mut timeline, Track::Audio, 5_540_000, 5_460_000);
+        assert!(
+            timeline.sharing_bases(),
+            "戻ってきた後の通常の到着で基準を共有すること"
+        );
+        assert_eq!(timeline.delay_breakdown().video.sync_extra_delay_us, 80_000);
+    }
+
+    /// 音声の到着基準へ合わせていた映像も、音声の観測が失効したら待ちを増やさないこと
+    #[test]
+    fn expired_audio_does_not_raise_the_arrival_aligned_video() {
+        let mut timeline = PlayoutTimeline::with_config(TimelineConfig {
+            max_presentation_delay_ms: 150,
+            ..TimelineConfig::default()
+        });
+        // 大きい基準の差で音声を到着基準にし、映像には初期の到着予算 (下限の 50 ms) から
+        // 許容幅を引いた待ちが入る
+        for at_us in (0..=1_000_000).step_by(20_000) {
+            timeline.observe(Track::Audio, at_us, at_us - 200_000);
+            timeline.observe(Track::Video, at_us, at_us);
+        }
+        assert_eq!(timeline.unshared_reason(), UnsharedReason::Difference);
+        assert_eq!(
+            timeline.delay_breakdown().video.sync_extra_delay_us,
+            TIMELINE_AUDIO_DELAY_FLOOR_US - TIMELINE_SYNC_MIN_DELTA_US
+        );
+        timeline.observe(Track::Video, 1_500_000, 1_500_000);
+        assert_eq!(timeline.unshared_reason(), UnsharedReason::Unobserved);
+
+        // 古い予約の観測と現在の時計を混ぜても、止まった音声を同期の相手として戻さない。
+        // 戻す速さは毎秒 20 ms であり、失効 (1.5 秒) から 300 ms で 6 ms 戻る
+        timeline.observe_audio_arrival_delay(Some(130_000), 1_800_000);
+        assert_eq!(
+            timeline.delay_breakdown().video.sync_extra_delay_us,
+            39_000,
+            "深い到着基準の観測に合わせて待ちを増やさないこと"
+        );
+        timeline.observe_audio_arrival_delay(Some(130_000), 1_600_000);
+        assert_eq!(
+            timeline.delay_breakdown().video.sync_extra_delay_us,
+            39_000,
+            "観測時計を戻さないこと"
+        );
+        timeline.observe(Track::Video, 1_900_000, 1_900_000);
+        assert_eq!(timeline.delay_breakdown().video.sync_extra_delay_us, 37_000);
+    }
+
+    /// 失効した映像を、古い観測や描画の通知で同期へ戻さないこと
+    #[test]
+    fn expired_video_is_not_revived_by_old_outputs_or_presentations() {
+        let mut timeline = create_timeline();
+        for at_us in (0..=1_000_000).step_by(20_000) {
+            observe_at(&mut timeline, Track::Audio, at_us, at_us);
+            observe_at(&mut timeline, Track::Video, at_us, at_us);
+        }
+        for at_us in (1_020_000..=1_600_000).step_by(20_000) {
+            observe_at(&mut timeline, Track::Audio, at_us, at_us);
+        }
+        // 失効したトラックに、期限 (1.5 秒) より前の壁時計で未観測の媒体時刻を渡しても、
+        // 戻ってきたとは扱わない
+        observe_at(&mut timeline, Track::Video, 1_499_000, 1_499_000);
+        assert!(!timeline.sharing_bases(), "期限より前の出力で戻さないこと");
+        observe_at(&mut timeline, Track::Video, 1_600_000, 1_600_000);
+        timeline.record_presentation(Track::Video, timestamp_of(1_600_000), EPOCH_US + 1_630_000);
+        assert!(
+            !timeline.sharing_bases(),
+            "戻ってきた 1 枚と未来の表示の実績だけで共有を戻さないこと"
+        );
+        observe_at(&mut timeline, Track::Video, 1_620_000, 1_620_000);
+        assert!(
+            timeline.sharing_bases(),
+            "通常の周期を確かめ直したら共有を戻すこと"
+        );
+    }
+
+    /// 媒体時刻が同じか戻った出力では、同期の相手の期限を延ばさず、時計の段差ともみなさないこと
+    #[test]
+    fn stuck_media_time_does_not_extend_the_sync_deadline() {
+        let mut timeline = create_timeline();
+        for at_us in (0..=1_000_000).step_by(20_000) {
+            observe_at(&mut timeline, Track::Audio, at_us, at_us);
+            observe_at(&mut timeline, Track::Video, at_us, at_us);
+        }
+        // 音声の出力が届いても、媒体時刻が進まなければ共有の根拠は 1 秒目の観測のままである
+        let stuck_media_us = |at_us: i64| {
+            if at_us % 40_000 == 0 {
+                1_000_000
+            } else {
+                999_000
+            }
+        };
+        for at_us in (1_020_000..1_500_000).step_by(20_000) {
+            observe_at(&mut timeline, Track::Audio, at_us, stuck_media_us(at_us));
+            observe_at(&mut timeline, Track::Video, at_us, at_us);
+        }
+        assert!(timeline.sharing_bases(), "期限の前は共有を保つこと");
+        observe_at(&mut timeline, Track::Audio, 1_500_000, 1_000_000);
+        observe_at(&mut timeline, Track::Video, 1_500_000, 1_500_000);
+        assert!(!timeline.sharing_bases(), "期限を延ばさないこと");
+        assert_eq!(timeline.unshared_reason(), UnsharedReason::Unobserved);
+
+        // 基準の窓 (10 秒) を超えても、進まない出力で正常な基準を置き換えない
+        let generation = timeline.generation();
+        let epoch = timeline.audio_presentation_epoch();
+        for at_us in (1_520_000..=14_000_000).step_by(20_000) {
+            observe_at(&mut timeline, Track::Audio, at_us, stuck_media_us(at_us));
+            observe_at(&mut timeline, Track::Video, at_us, at_us);
+        }
+        assert_eq!(
+            timeline.audio_presentation_epoch(),
+            epoch,
+            "同じ位置に留まっても時計の段差としないこと"
+        );
+        assert_eq!(timeline.generation(), generation);
+        assert_eq!(timeline.unshared_reason(), UnsharedReason::Unobserved);
+        observe_at(&mut timeline, Track::Audio, 14_020_000, 14_020_000);
+        observe_at(&mut timeline, Track::Video, 14_020_000, 14_020_000);
+        assert_eq!(
+            timeline.audio_presentation_epoch(),
+            epoch,
+            "戻ってきた出力を時計の段差と取り違えないこと"
+        );
+        assert!(
+            !timeline.sharing_bases(),
+            "1 回の進行で戻ったと確定しないこと"
+        );
+        observe_at(&mut timeline, Track::Audio, 14_040_000, 14_040_000);
+        assert!(timeline.sharing_bases(), "通常の周期で戻ったら共有すること");
+    }
+
+    /// 片側が止まっている間に保持が満了しても、両側を観測し直してから共有すること
+    ///
+    /// 保持の満了は同期の観測時計で測るため、音声だけの観測でも満了する。満了しても、
+    /// 止まった相手とは同期しない。
+    #[test]
+    fn hold_expires_while_one_track_stops_but_sharing_needs_both() {
+        let mut timeline = PlayoutTimeline::with_config(TimelineConfig {
+            max_presentation_delay_ms: 150,
+            ..TimelineConfig::default()
+        });
+        // 5 秒: 両方を観測して基準を揃える
+        for media_us in (0..5_000_000).step_by(FRAME_US as usize) {
+            observe_at(&mut timeline, Track::Video, media_us, media_us);
+            observe_at(&mut timeline, Track::Audio, media_us, media_us);
+        }
+        // 12 秒: 音声の TIMESTAMP だけ 130 ms 古くする。窓 (10 秒) が埋まると差が現れ、持続の
+        // 確認 (6 秒) も過ぎるため、共有をやめて保持が始まる
+        for media_us in (5_000_000..17_000_000).step_by(FRAME_US as usize) {
+            observe_at(&mut timeline, Track::Video, media_us, media_us);
+            observe_at(&mut timeline, Track::Audio, media_us, media_us - 130_000);
+        }
+        // 2 秒: 戻す。差は閾値の内側へ戻るが、保持はまだ残っている
+        for media_us in (17_000_000..19_000_000).step_by(FRAME_US as usize) {
+            observe_at(&mut timeline, Track::Video, media_us, media_us);
+            observe_at(&mut timeline, Track::Audio, media_us, media_us);
+        }
+        assert!(!timeline.sharing_bases(), "保持の間は共有しないこと");
+        assert_eq!(timeline.unshared_reason(), UnsharedReason::Hold);
+
+        // 音声の観測で観測時計は進み保持は満了するが、同期には両側の新しい観測が要る
+        let silent_until_us = 19_000_000 + TIMELINE_BASE_UNSHARED_HOLD_US + 100_000;
+        for media_us in (19_000_000..silent_until_us).step_by(FRAME_US as usize) {
+            observe_at(&mut timeline, Track::Audio, media_us, media_us);
+        }
+        assert_eq!(timeline.unshared_reason(), UnsharedReason::Unobserved);
+        assert!(
+            !timeline.sharing_bases(),
+            "保持が満了しても止まった相手とは同期しないこと"
+        );
+        for media_us in [silent_until_us, silent_until_us + FRAME_US] {
+            observe_at(&mut timeline, Track::Audio, media_us, media_us);
+            observe_at(&mut timeline, Track::Video, media_us, media_us);
+        }
+        assert!(
+            timeline.sharing_bases(),
+            "過去の保持を戻ってきた後の同期へ残さないこと"
+        );
+    }
+}
+
+/// 音声の出力時計に結び付いた観測 (実出力の先行量、出力位置との照合、観測の破棄)
+mod audio_output {
+    use super::*;
+
+    /// 出力時計の観測が止まっても、時刻の進む入口で実出力の先行量の 1 秒窓を更新すること
+    ///
+    /// 出力時計を代用して新しい先行量が得られない間も、フレームは通常の周期で届く。音声と
+    /// 映像の復号の出力と、到着基準の深さの観測のどれでも、古い先行量を失効させる。
+    #[test]
+    fn output_lead_expires_without_new_observations() {
+        // `Some` は復号の出力、`None` は到着基準の深さの観測で時刻を進める
+        for entry in [Some(Track::Audio), Some(Track::Video), None] {
+            let mut timeline = create_timeline();
+            timeline.observe(Track::Audio, EPOCH_US, timestamp_of(0));
+            timeline.observe_audio_output_lead(80_000, EPOCH_US);
+            let advance = |timeline: &mut PlayoutTimeline, elapsed_us: i64| match entry {
+                Some(track) => {
+                    timeline.observe(track, EPOCH_US + elapsed_us, timestamp_of(elapsed_us))
+                }
+                None => timeline.observe_audio_arrival_delay(None, EPOCH_US + elapsed_us),
+            };
+            for elapsed_us in (40_000..=1_000_000).step_by(40_000) {
+                advance(&mut timeline, elapsed_us);
+            }
+            assert_eq!(
+                timeline.audio_delay_stats().output_lead_us,
+                Some(80_000),
+                "{entry:?}: 窓の端の観測は保持すること"
+            );
+            advance(&mut timeline, 1_040_000);
+            assert_eq!(
+                timeline.audio_delay_stats().output_lead_us,
+                None,
+                "{entry:?}: 新しい観測が無くても古い値を失効させること"
+            );
+            assert_eq!(
+                timeline.audio_delay_stats().target_us,
+                TIMELINE_AUDIO_DELAY_FLOOR_US,
+                "{entry:?}: 古い先行量のための待ちを残さないこと"
+            );
+            timeline.observe_audio_output_lead(30_000, EPOCH_US + 1_040_000);
+            assert_eq!(
+                timeline.audio_delay_stats().output_lead_us,
+                Some(30_000),
+                "{entry:?}: 戻ってきた後の窓へ古い値を混ぜないこと"
+            );
+        }
+    }
+
+    /// 最後に提示した映像の提示時刻で音声の出力位置を引き、同じ時刻での A/V の差を返すこと
+    #[test]
+    fn audio_output_skew_matches_the_audio_at_the_video_presentation() {
+        let mut timeline = create_timeline();
+        // 出力時計の位置ごとの音声の媒体位置。EPOCH から 40 ms は実音、次の 20 ms は補間、
+        // その後の 20 ms は実音であり、媒体時刻は出力の時刻と一致する。それ以外は分からない
+        let position_at = |at_us: i64| {
+            let kind = match at_us - EPOCH_US {
+                0..40_000 => AudioRenderedKind::Real,
+                40_000..60_000 => AudioRenderedKind::Concealed,
+                60_000..80_000 => AudioRenderedKind::Real,
+                _ => return None,
+            };
+            Some(AudioOutputMediaPosition {
+                kind,
+                timestamp_us: at_us,
+            })
+        };
+        assert_eq!(
+            timeline.audio_output_skew(EPOCH_US + 70_000, position_at),
+            None,
+            "映像の実績が無ければ照合しないこと"
+        );
+
+        // TIMESTAMP が 43 ms の映像を 50 ms に提示した。その時刻の音声は媒体時刻 50 ms の補間
+        // であり、音声が 7 ms 先行している
+        timeline.record_presentation(Track::Video, timestamp_of(43_000), EPOCH_US + 50_000);
+        let expected = Some(AudioOutputSkew {
+            skew_us: 7_000,
+            audio_kind: AudioRenderedKind::Concealed,
+        });
+        assert_eq!(
+            timeline.audio_output_skew(EPOCH_US + 70_000, position_at),
+            expected
+        );
+        assert_eq!(
+            timeline.audio_output_skew(EPOCH_US + 49_999, position_at),
+            None,
+            "未来の映像を照合しないこと"
+        );
+        let window_end_us = EPOCH_US + 50_000 + TIMELINE_SKEW_WINDOW_US;
+        assert_eq!(
+            timeline.audio_output_skew(window_end_us, position_at),
+            expected,
+            "1 秒ちょうど前の提示は照合すること"
+        );
+        assert_eq!(
+            timeline.audio_output_skew(window_end_us + 1, position_at),
+            None,
+            "1 秒より前の提示は照合しないこと"
+        );
+        assert_eq!(
+            timeline.audio_output_skew(EPOCH_US + 70_000, |_| None),
+            None,
+            "音声の位置が分からなければ照合しないこと"
+        );
+
+        // 時刻なしの映像を提示した後は照合しない。別々の実績の差は、最後に時刻付きで提示した
+        // 映像の値を残す
+        timeline.record_presentation(Track::Audio, timestamp_of(40_000), EPOCH_US + 40_000);
+        timeline.record_untimed_video_presentation();
+        assert_eq!(
+            timeline.audio_output_skew(EPOCH_US + 70_000, position_at),
+            None,
+            "時刻なしの映像を照合しないこと"
+        );
+        assert_eq!(timeline.skew_us(EPOCH_US + 70_000), Some(7_000));
+        // 時刻付きの映像を提示し直したら照合を再開する
+        timeline.record_presentation(Track::Video, timestamp_of(65_000), EPOCH_US + 65_000);
+        assert_eq!(
+            timeline.audio_output_skew(EPOCH_US + 66_000, position_at),
+            Some(AudioOutputSkew {
+                skew_us: 0,
+                audio_kind: AudioRenderedKind::Real,
+            })
+        );
+    }
+
+    /// 出力時計に結び付いた観測だけを捨て、到着の学習と基準は残すこと
+    #[test]
+    fn discarding_output_observations_keeps_the_arrival_learning() {
+        let mut timeline = create_timeline();
+        // 20 ms ごとに届き、5 個に 1 個が 40 ms 遅れて届く (揺らぎの百分位が 40 ms)
+        for index in 0..200i64 {
+            let media_us = index * 20_000;
+            let jitter_us = if index % 5 == 4 { 40_000 } else { 0 };
+            timeline.observe(
+                Track::Audio,
+                EPOCH_US + media_us + jitter_us,
+                timestamp_of(media_us),
+            );
+        }
+        let now_us = EPOCH_US + 200 * 20_000;
+        timeline.observe_audio_output_lead(43_000, now_us);
+        timeline.observe_audio_arrival_delay(Some(10_000), now_us);
+        let timestamp_us = timestamp_of(199 * 20_000);
+        let target_us = timeline
+            .present_us(Track::Audio, timestamp_us)
+            .expect("音声の表示時刻が決まること");
+        timeline.record_presentation_with_target(
+            Track::Audio,
+            timestamp_us,
+            target_us + 20_000,
+            Some(target_us),
+        );
+        assert_eq!(timeline.audio_delay_stats().target_us, 83_000);
+        assert_eq!(timeline.audio_arrival_delay_us(), Some(10_000));
+        assert_eq!(
+            timeline.delay_breakdown().audio_playout_correction_us,
+            20_000
+        );
+        let epoch = timeline.audio_presentation_epoch();
+
+        timeline.discard_audio_output_observations();
+        let stats = timeline.audio_delay_stats();
+        assert_eq!(stats.output_lead_us, None, "実出力の先行量を捨てること");
+        assert_eq!(
+            stats.jitter_us,
+            Some(40_000),
+            "到着の揺らぎの学習は残すこと"
+        );
+        assert_eq!(
+            stats.target_us, TIMELINE_AUDIO_DELAY_FLOOR_US,
+            "先行量の分の待ちを残さないこと"
+        );
+        assert_eq!(
+            timeline.delay_breakdown().audio_playout_correction_us,
+            0,
+            "出力の残差を捨てること"
+        );
+        assert_eq!(
+            timeline.audio_arrival_delay_us(),
+            Some(TIMELINE_AUDIO_DELAY_FLOOR_US),
+            "到着基準の深さを捨て、予算へ戻ること"
+        );
+        assert!(
+            timeline.present_us(Track::Audio, timestamp_us).is_some(),
+            "基準は残すこと"
+        );
+        assert_eq!(
+            timeline.audio_presentation_epoch(),
+            epoch,
+            "トラックを消さないため音声の表示の世代は進めないこと"
         );
     }
 }

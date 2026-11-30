@@ -7,8 +7,8 @@
 use shiguredo_moqt::playout::scheduler::{
     AUDIO_PLAYOUT_BACKLOG_US, AUDIO_PLAYOUT_DELAY_US, AUDIO_PLAYOUT_MAX_CONCEAL_US,
     AUDIO_PLAYOUT_MAX_DELAY_US, AudioPlayoutBasis, AudioPlayoutCommit, AudioPlayoutCommitError,
-    AudioPlayoutConfig, AudioPlayoutDecision, AudioPlayoutDropReason, AudioPlayoutInput,
-    AudioPlayoutPlan, AudioPlayoutPlay, AudioPlayoutScheduler,
+    AudioPlayoutConfig, AudioPlayoutDecision, AudioPlayoutInput, AudioPlayoutPlan,
+    AudioPlayoutPlay, AudioPlayoutScheduler,
 };
 use shiguredo_moqt::playout::timeline::{
     TIMELINE_ARRIVAL_DELAY_US, audio_arrival_delay_us_with_min,
@@ -27,7 +27,7 @@ fn input(
     AudioPlayoutInput {
         now_us,
         arrival_us: now_us,
-        timestamp_us,
+        timestamp_us: Some(timestamp_us),
         duration_us,
         target_start_us,
         enforce_target: target_start_us.is_some(),
@@ -70,8 +70,8 @@ fn play(plan: AudioPlayoutPlan) -> Play {
             conceal_us,
             unrecoverable_gap_us,
         },
-        AudioPlayoutDecision::Drop { reason } => {
-            panic!("再生の計画を期待したが、捨てる計画になった (理由 {reason:?})")
+        AudioPlayoutDecision::Drop => {
+            panic!("再生の計画を期待したが、捨てる計画になった")
         }
     }
 }
@@ -476,8 +476,7 @@ fn a_batch_of_old_sounds_keeps_the_unprocessed_end_within_the_limit() {
             };
             let decision =
                 scheduler.schedule(input(now_us, index * 10_000, 10_000, target_start_us));
-            if let AudioPlayoutDecision::Drop { reason } = decision.decision() {
-                assert_eq!(reason, AudioPlayoutDropReason::Backlog);
+            if decision.decision() == AudioPlayoutDecision::Drop {
                 continue;
             }
             let planned = play(decision);
@@ -512,9 +511,7 @@ fn a_dropped_sound_does_not_move_the_arrival_anchor() {
     request.arrival_us = 240_000;
     assert_eq!(
         scheduler.schedule(request).decision(),
-        AudioPlayoutDecision::Drop {
-            reason: AudioPlayoutDropReason::Backlog,
-        },
+        AudioPlayoutDecision::Drop,
         "上限を超える音は捨てること"
     );
     assert_eq!(scheduler.rebases(), 0, "捨てた音は基準を動かさないこと");
@@ -709,9 +706,7 @@ fn arrival_based_drops_when_the_rebase_cannot_fit() {
     request.arrival_us = 280_000;
     assert_eq!(
         scheduler.schedule(request).decision(),
-        AudioPlayoutDecision::Drop {
-            reason: AudioPlayoutDropReason::Backlog,
-        },
+        AudioPlayoutDecision::Drop,
         "並べ直しても上限を超える音は捨てること"
     );
 }
@@ -777,9 +772,7 @@ fn the_limit_boundary_is_played_and_one_microsecond_over_is_dropped() {
     request.arrival_us = 0;
     assert_eq!(
         scheduler.schedule(request).decision(),
-        AudioPlayoutDecision::Drop {
-            reason: AudioPlayoutDropReason::Backlog,
-        },
+        AudioPlayoutDecision::Drop,
         "終端が上限を超える音は捨てること"
     );
 }
@@ -915,14 +908,12 @@ fn negative_duration_does_not_panic() {
 
 #[test]
 fn custom_config_clamps_negative_values() {
-    let scheduler = AudioPlayoutScheduler::with_config(AudioPlayoutConfig {
-        backlog_us: -1,
-        min_lead_us: -1,
-        stretch_min_us: -1,
-    });
-    assert_eq!(scheduler.config().backlog_us, 0);
-    assert_eq!(scheduler.config().min_lead_us, 0);
-    assert_eq!(scheduler.config().stretch_min_us, 0);
+    let scheduler = AudioPlayoutScheduler::with_config(AudioPlayoutConfig { min_lead_us: -1 });
+    assert_eq!(
+        scheduler.config().min_lead_us,
+        0,
+        "負の先行量は 0 として扱うこと"
+    );
 }
 
 #[test]
@@ -978,11 +969,10 @@ fn a_lateness_beyond_the_maximum_is_still_played_when_the_sound_is_continuous() 
     ));
 }
 
-/// 入力の不感帯が負でも、設定値と同じく 0 として扱い panic しないこと
+/// 入力の不感帯が負でも 0 として扱い panic しないこと
 ///
-/// `AudioPlayoutInput::stretch_min_us` は設定値 [`AudioPlayoutConfig::stretch_min_us`] の
-/// 上書きであり、設定値は負値を 0 に clamp する。上書きだけを負のまま使うと
-/// `-deadband_us` が i64::MIN で overflow する。
+/// `AudioPlayoutInput::stretch_min_us` を負のまま使うと `-deadband_us` が i64::MIN で
+/// overflow する。
 #[test]
 fn the_stretch_deadband_clamps_negative_input() {
     for deadband in [i64::MIN, -1] {
@@ -1000,4 +990,53 @@ fn the_stretch_deadband_clamps_negative_input() {
             "timestamp 経路では伸ばさないこと: deadband={deadband}"
         );
     }
+}
+
+/// 時刻の候補を区別できない音は出力の末尾へつなぎ、次の音に時刻差の穴を残さないこと
+///
+/// moqt-js の「曖昧な音は出力の末尾へ並べ、次の音に時刻差の穴を残さない」に対応する。
+#[test]
+fn an_untimed_sound_is_chained_to_the_output_end_without_an_anchor() {
+    let mut scheduler = AudioPlayoutScheduler::new();
+    let first = scheduler.schedule(input(1_000_000, 0, 20_000, None));
+    assert_eq!(play(first).start_at_us, 1_050_000);
+    commit_as_planned(&mut scheduler, first, 20_000);
+
+    // 時刻の無い音は目標の時刻を渡されても時刻基準で並べず、直前の音の終わりへつなぐ
+    let mut request = input(1_000_000, 0, 20_000, Some(900_000));
+    request.timestamp_us = None;
+    let untimed = scheduler.schedule(request);
+    let planned = play(untimed);
+    assert_eq!(
+        planned.basis,
+        AudioPlayoutBasis::Arrival,
+        "時刻の無い音は時刻基準で並べないこと"
+    );
+    assert_eq!(
+        planned.start_at_us, 1_070_000,
+        "時刻の無い音は直前の音の終わりへつなぐこと"
+    );
+    assert_eq!(planned.total_gap_us, 0, "隙間を作らないこと");
+    // 加工せずに積んだものとして確定する
+    commit_as_planned(&mut scheduler, untimed, 20_000);
+
+    // 直前の音とどの媒体区間が連続するかは分からない。偽の時刻を起点に穴を予約しない
+    let next = play(scheduler.schedule(input(1_040_000, 100_000, 20_000, None)));
+    assert_eq!(next.start_at_us, 1_090_000, "出力の末尾へつなぐこと");
+    assert_eq!(next.total_gap_us, 0, "時刻差の穴を作らないこと");
+}
+
+/// 順序が逆転した古い音を捨てた数は、予約を進めず確定待ちの計画も失効させないこと
+#[test]
+fn a_media_drop_is_counted_without_touching_the_pending_plan() {
+    let mut scheduler = AudioPlayoutScheduler::new();
+    let plan = scheduler.schedule(input(0, 0, 20_000, None));
+    scheduler.record_media_drop();
+    assert_eq!(scheduler.drops(), 1, "捨てた音として数えること");
+    assert_eq!(scheduler.last_end_us(), None, "予約の位置を進めないこと");
+    let played = commit_as_planned(&mut scheduler, plan, 20_000);
+    assert_eq!(
+        played.start_at_us, 50_000,
+        "確定待ちの計画はそのまま確定できること"
+    );
 }
