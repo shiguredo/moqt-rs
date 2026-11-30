@@ -1,0 +1,83 @@
+# GitHub Actions によるクライアント (crates/) の CI
+#
+# crates/ 配下の 3 OS ビルドと macOS での clippy / テスト / pbt を実行する。
+# src/ 配下の変更では起動しない。公開 API を変更したときは workflow_dispatch で
+# 手動実行する。
+
+name: Client CI
+
+on:
+  push:
+    branches:
+      - develop
+      - "feature/**"
+    paths:
+      - "crates/**"
+      - "!crates/**/*.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "prek.toml"
+      - ".github/workflows/ci-client.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "!crates/**/*.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "prek.toml"
+      - ".github/workflows/ci-client.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-client-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: prek で整形・TOML・Markdown を検査する
+        uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+        env:
+          # clippy は build-clients の macOS で実行する
+          PREK_SKIP: cargo-clippy
+        with:
+          prek-version: "0.5.12"
+
+  build-clients:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-26.04
+          - xcode-27
+          - windows-2025-vs2026
+    name: "Build moq-pub / moq-sub (${{ matrix.runner }})"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Linux のビルド依存をインストールする
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libclang-dev libpulse-dev pkg-config linux-libc-dev
+      - name: moq-pub / moq-sub とそのテストをビルドする
+        run: cargo build --locked -p moq-pub -p moq-sub --all-targets
+      # macOS ではビルド結果を共有し、clippy / テスト / pbt も実行する
+      - name: crates 配下の clippy を実行する
+        if: runner.os == 'macOS'
+        run: cargo clippy --locked --workspace --exclude shiguredo_moqt --exclude pbt --exclude e2e-tests --all-targets -- -D warnings
+      - name: crates 配下のテストを実行する
+        if: runner.os == 'macOS'
+        run: cargo test --locked --workspace --exclude shiguredo_moqt --exclude pbt --exclude e2e-tests
+      - name: pbt を実行する
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p pbt

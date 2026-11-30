@@ -1,104 +1,97 @@
-# GitHub Actions による CI
+# GitHub Actions による MOQT 本体の CI
 #
-# - prek ジョブ: prek.toml のフック (fmt / clippy / tombi 等) を実行する
-# - test ジョブ: cargo test --workspace を実行する (pre-push フックと同範囲)。
-#   C4M の暗号実装は optional feature のため、aws-lc-rs feature の clippy / test / rustdoc も実行する
-# - build-clients ジョブ: moq-pub / moq-sub を Ubuntu 26.04 / Xcode 27 / Windows Server 2025 で
-#   ビルドする。3 プラットフォームのデバイス API と prebuilt ライブラリの組み合わせを
-#   継続的に確認する
-# - no-std-doc ジョブ: no_std ビルドと rustdoc の警告を検査する
-# - runner:
-#   - prek / test は workspace 全体を対象にするため macos-15 を使う。crates 配下の crate が
-#     macOS 専用依存 (Video Toolbox / CoreAudio 系の shiguredo_*_device 等) を持ち、
-#     Linux runner では workspace 全体をビルドできない (ubuntu-slim には Rust 自体がなく、
-#     ubuntu-latest では shiguredo_audio_device のビルドスクリプトが失敗する)。
-#     crates 配下の crate の単体テストは純粋なロジックのためヘッドレスでも実行できる
-#   - build-clients は moq-pub / moq-sub だけを対象に、Ubuntu 26.04 / Xcode 27 /
-#     Windows Server 2025 の 3 つでビルドする。Ubuntu では PulseAudio の開発パッケージと
-#     bindgen が参照する C ヘッダが必要なため、ジョブ内で apt からインストールする。
-#     Windows の映像キャプチャは COM の初期化スレッドに縛られて !Send だが、テスト側は
-#     LocalSet と spawn_local で受けるため、3 環境とも --all-targets でビルドする
-#   - no-std-doc は shiguredo_moqt のみを対象にするため crates 配下の crate の macOS 専用依存を
-#     ビルドせず、ubuntu-latest を使う (ubuntu-slim には Rust が無い)
-# - MSRV 検証は含めない。crates 配下の crate が rust-version 1.95 を要求するため
-#   workspace 単位の 1.93 検証が構造的にできない
-# - fuzz ターゲットの確認は CI では行わない (fuzz/ は独立 workspace のため
-#   cargo test --workspace の対象外だが、必要なときにローカルで実行する)
-# - issues/ 配下だけを変更した push / pull_request では workflow を起動しない。
-#   issue ファイルはコードに影響せず、markdownlint はコミット時の prek フックで検査済みのため、
-#   コードを変更しない issue 更新で macOS runner を消費しない
+# src/ 配下の shiguredo_moqt、tests/、pbt/ を Ubuntu 26.04 で検証する。
+# クライアントは ci-client.yml、e2e は e2e-test.yml が担当する。
 
 name: CI
 
 on:
-  # issues/ 配下だけの更新では CI を起動しない (paths-ignore)。
-  # pull_request でも同じ条件を適用し、issue ファイルだけの PR では CI を走らせない
   push:
     branches:
       - develop
       - "feature/**"
-    paths-ignore:
-      - "issues/**"
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "pbt/**"
+      # README.md は src/lib.rs の doctest として取り込まれるため、変更時も CI を起動する
+      - "README.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "prek.toml"
+      - ".github/workflows/ci.yml"
   pull_request:
-    paths-ignore:
-      - "issues/**"
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "pbt/**"
+      - "README.md"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "prek.toml"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  prek:
-    runs-on: macos-15
+  clippy-and-test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust ツールチェーンのコンポーネントを追加する
-        run: rustup component add rustfmt clippy
-      - uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
-
-  test:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: 全テストを実行する
-        run: cargo test --workspace
-      - name: aws-lc-rs feature の clippy を実行する
-        run: cargo clippy -p shiguredo_moqt --all-targets --features aws-lc-rs -- -D warnings
+      - name: prek で整形・TOML・Markdown を検査する
+        uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+        env:
+          # workspace 全体の clippy は crates のビルド依存が必要なため skip する
+          PREK_SKIP: cargo-clippy
+        with:
+          prek-version: "0.5.12"
+      # pbt が aws-lc-rs を有効にするため、default feature と pbt を分けて実行する
+      - name: shiguredo_moqt の default feature のテストを実行する
+        run: cargo test --locked -p shiguredo_moqt
+      - name: shiguredo_moqt の default feature の clippy を実行する
+        run: cargo clippy --locked -p shiguredo_moqt --all-targets -- -D warnings
+      - name: pbt のテストを実行する
+        run: cargo test --locked -p pbt
+      - name: pbt の clippy を実行する
+        run: cargo clippy --locked -p pbt --all-targets -- -D warnings
       - name: aws-lc-rs feature のテストを実行する
-        run: cargo test -p shiguredo_moqt --features aws-lc-rs
+        run: cargo test --locked -p shiguredo_moqt --features aws-lc-rs
+      - name: aws-lc-rs feature の clippy を実行する
+        run: cargo clippy --locked -p shiguredo_moqt --all-targets --features aws-lc-rs -- -D warnings
+      # aws-lc-rs feature のビルドを共有するため、ここで rustdoc も検査する
       - name: aws-lc-rs feature の rustdoc を検査する
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p shiguredo_moqt --features aws-lc-rs
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p shiguredo_moqt --features aws-lc-rs
 
-  build-clients:
-    name: "Build moq-pub / moq-sub (${{ matrix.name }})"
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: ubuntu-26.04
-            runner: ubuntu-26.04
-          - name: xcode-27
-            runner: xcode-27
-          - name: windows-2025-vs2026
-            runner: windows-2025-vs2026
+  no-std-doc:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # std なしターゲットのビルド確認用。rust-toolchain.toml には含めない。
+      - name: thumbv7em-none-eabihf ターゲットを追加する
+        run: rustup target add thumbv7em-none-eabihf
+      - name: std なしターゲットでビルドできることを確認する
+        run: cargo build --locked -p shiguredo_moqt --target thumbv7em-none-eabihf
+      - name: rustdoc の警告を検査する
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p shiguredo_moqt
+
+  clients-check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Linux のビルド依存をインストールする
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential libclang-dev libpulse-dev pkg-config linux-libc-dev
-      - name: moq-pub / moq-sub とそのテストをビルドする
-        run: cargo build -p moq-pub -p moq-sub --all-targets
-
-  no-std-doc:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: thumbv7em-none-eabihf ターゲットを追加する
-        run: rustup target add thumbv7em-none-eabihf
-      - name: no_std ビルドを確認する
-        run: cargo build -p shiguredo_moqt --target thumbv7em-none-eabihf
-      - name: rustdoc の警告を検査する
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p shiguredo_moqt
+      - name: 下流 crate の型チェックを実行する
+        run: cargo check --locked -p moq-pub -p moq-sub -p tokio-moq -p e2e-tests --all-targets

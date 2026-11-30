@@ -67,6 +67,11 @@ QMux 経路 (`qmux`) は対象外です。これらのテストは実リレー�
 
 ## CI
 
-`.github/workflows/e2e-test.yml` がこのテストを実行します。接続先は `secrets.TEST_MOQT_URI`、トランスポートは `vars.TEST_MOQT_TRANSPORT` から渡し、`secrets.TEST_MOQT_URI` が未設定の場合はテストを実行しません (fork からの PR など)。relay が自己署名証明書を使う場合は `vars.TEST_MOQT_INSECURE` に `1` を設定します。公開 CA の証明書を使う場合は設定しません (未設定のままにします)。
+`.github/workflows/e2e-test.yml` がこのテストを実行します。接続先は `secrets.TEST_MOQT_URI`、
+トランスポートは `vars.TEST_MOQT_TRANSPORT` から渡し、`secrets.TEST_MOQT_URI` が未設定の
+場合は relay を必要とする 3 テストを実行しません (fork からの PR など)。relay を必要としない
+テストと fmt / clippy は secret の有無にかかわらず実行します。relay が自己署名証明書を使う
+場合は `vars.TEST_MOQT_INSECURE` に `1` を設定します。公開 CA の証明書を使う場合は設定しません
+(未設定のままにします)。
 
-crates 配下の moq-pub / moq-sub は Video Toolbox / CoreAudio 系の macOS 専用依存を持つため、runner は `macos-15` を使います。
+crates 配下の moq-pub / moq-sub は macOS の Video Toolbox / CoreAudio 経路を検証するため、runner は `xcode-27` を使います (ci-client.yml と同じ)。
