@@ -21798,6 +21798,8 @@ mod tests {
                     .expect("移行先のサーバーを起動できること");
                 let peer2_uri = new_session_uri(server2.local_addr());
                 let pipeline = RunningPipeline::start(server1.local_addr());
+                let (old_stream_ended_tx, old_stream_ended_rx) =
+                    tokio::sync::oneshot::channel::<()>();
 
                 let peer2 = tokio::spawn(async move {
                     let mut peer = server2
@@ -21882,6 +21884,9 @@ mod tests {
                         }
                         Err(error) => panic!("旧 FETCH request stream を読めること: {error}"),
                     }
+                    old_stream_ended_tx
+                        .send(())
+                        .expect("旧 FETCH request stream の終端をテストへ通知できること");
                     let code = peer
                         .recv_close_code()
                         .await
@@ -21894,6 +21899,14 @@ mod tests {
                     .await
                     .expect("上限時間内に移行先の session を確立できること")
                     .expect("peer2 のタスクが panic しないこと");
+                // 移行元が旧 request stream の終端を観測してから shutdown する。移行の成功と
+                // 旧 request stream の終端は main ループの中で前後し得るため、先に shutdown すると
+                // 旧 request stream が RESET ではなく接続の終了 (CONNECTION_CLOSE) で閉じ、
+                // 移行元が終端の種類を観測できない
+                tokio::time::timeout(EVENT_WAIT_TIMEOUT, old_stream_ended_rx)
+                    .await
+                    .expect("移行元が旧 FETCH request stream の終端を上限時間内に観測すること")
+                    .expect("移行元のタスクが旧 FETCH request stream の終端を通知すること");
                 let audio_rx = std::sync::Arc::clone(&pipeline.audio_rx);
                 pipeline.finish().await.expect("run が正常終了すること");
                 assert!(
@@ -22067,6 +22080,8 @@ mod tests {
                 let pipeline = RunningPipeline::start(server1.local_addr());
                 let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
                 let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+                let (old_stream_ended_tx, old_stream_ended_rx) =
+                    tokio::sync::oneshot::channel::<()>();
 
                 let peer2 = tokio::spawn(async move {
                     let mut peer = server2
@@ -22159,6 +22174,9 @@ mod tests {
                         }
                         Err(error) => panic!("旧音声 request stream を読めること: {error}"),
                     }
+                    old_stream_ended_tx
+                        .send(())
+                        .expect("旧音声 request stream の終端をテストへ通知できること");
                     peer.recv_close_code()
                         .await
                         .expect("メイン session の終了コードを観測できること")
@@ -22172,6 +22190,14 @@ mod tests {
                     migrated.pts_us, 20_000,
                     "side session の音声が音声チャネルへ 1 度だけ流れること"
                 );
+                // 移行元が旧 request stream の終端を観測してから shutdown する。移行の成功と
+                // 旧 request stream の終端は main ループの中で前後し得るため、先に shutdown すると
+                // 旧 request stream が RESET ではなく接続の終了 (CONNECTION_CLOSE) で閉じ、
+                // 移行元が終端の種類を観測できない
+                tokio::time::timeout(EVENT_WAIT_TIMEOUT, old_stream_ended_rx)
+                    .await
+                    .expect("移行元が旧音声 request stream の終端を上限時間内に観測すること")
+                    .expect("移行元のタスクが旧音声 request stream の終端を通知すること");
                 let audio_rx = std::sync::Arc::clone(&pipeline.audio_rx);
                 pipeline.finish().await.expect("run が正常終了すること");
                 assert!(
