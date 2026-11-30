@@ -1,43 +1,11 @@
 # GitHub Actions による MOQT 本体の CI
 #
-# - 対象は src/ 配下の shiguredo_moqt、そのテスト (tests/)、PBT (pbt/)、
-#   および下流 crate の型チェック
-# - runner は Ubuntu 26.04 のみ。ubuntu-slim には Rust が入っていないため、
-#   Rust が必要なジョブは ubuntu-26.04 を使う。shiguredo_moqt は Sans I/O の純 Rust で、
-#   プラットフォーム依存のデバイス API や prebuilt ライブラリを持たないため、
-#   マルチプラットフォーム検証は行わない。3 OS の検証は ci-client.yml が担当する
-# - rustfmt / clippy は rust-toolchain.toml の components でインストールされるため、
-#   workflow 内では rustup component add しない
-# - clippy-and-test ジョブ: prek で fmt / tombi / markdownlint を実行したあと、
-#   shiguredo_moqt の default feature と pbt をそれぞれテスト / clippy する。
-#   pbt が aws-lc-rs feature を有効にするため、shiguredo_moqt と pbt を
-#   同じ cargo 呼び出しにまとめると default feature が検証されない。
-#   C4M の暗号実装は optional feature のため、aws-lc-rs feature の
-#   test / clippy / rustdoc も別途実行する。
-#   ジョブを分けると cargo の download / compile がジョブごとに重複するため、
-#   共有の target ディレクトリを使えるよう 1 ジョブにまとめる。
-#   prek の cargo-clippy は workspace 全体を対象にするため skip する
-#   (crates 配下の crate はプラットフォーム依存のビルド依存を持つ)
-# - no-std-doc ジョブ: std なしターゲット (thumbv7em-none-eabihf) でのビルドと
-#   rustdoc の警告を検査する。ターゲットの詳細はジョブ内のコメントに書く
-# - clients-check ジョブ: shiguredo_moqt の変更が下流 crate (moq-pub / moq-sub /
-#   tokio-moq / e2e-tests) のコンパイルを壊していないか、Ubuntu 上で型チェックする。
-#   これは 3 OS の検証ではなく、下流 crate の追随を早く検出するための確認である。
-#   3 OS のビルドと macOS でのテストは ci-client.yml が crates 配下や manifest の
-#   変更時に実行する
-# - e2e テストは e2e-test.yml が独立して実行する。e2e は src と crates の両方に依存する
-#   ため、どちらの CI にも含めない
-# - docs/ や issues/ などだけを変更した push / pull_request では workflow を起動しない
-# - MSRV 検証は含めない。workspace の rust-version は 1.95 で、crates 配下の crate も
-#   1.95 を要求するため、1.95 より前の toolchain では検証できない
-# - fuzz ターゲットの確認は CI では行わない (fuzz/ は独立 workspace のため
-#   cargo test の対象外だが、必要なときにローカルで実行する)
+# src/ 配下の shiguredo_moqt、tests/、pbt/ を Ubuntu 26.04 で検証する。
+# クライアントは ci-client.yml、e2e は e2e-test.yml が担当する。
 
 name: CI
 
 on:
-  # src/ 配下のライブラリとそのテストだけを対象にする。
-  # crates/ 配下のクライアントは ci-client.yml、e2e は e2e-test.yml が担当する
   push:
     branches:
       - develop
@@ -58,14 +26,12 @@ on:
       - "src/**"
       - "tests/**"
       - "pbt/**"
-      # README.md は src/lib.rs の doctest として取り込まれるため、変更時も CI を起動する
       - "README.md"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "prek.toml"
       - ".github/workflows/ci.yml"
-  # パス条件に合わない変更を手動で検証するための入口
   workflow_dispatch:
 
 permissions:
@@ -84,11 +50,11 @@ jobs:
       - name: prek で整形・TOML・Markdown を検査する
         uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
         env:
-          # workspace 全体の clippy は crates 配下のビルド依存を必要とするため、
-          # prek では実行せず、下のステップで対象を絞って実行する
+          # workspace 全体の clippy は crates のビルド依存が必要なため skip する
           PREK_SKIP: cargo-clippy
         with:
           prek-version: "0.5.12"
+      # pbt が aws-lc-rs を有効にするため、default feature と pbt を分けて実行する
       - name: shiguredo_moqt の default feature のテストを実行する
         run: cargo test --locked -p shiguredo_moqt
       - name: shiguredo_moqt の default feature の clippy を実行する
@@ -101,8 +67,7 @@ jobs:
         run: cargo test --locked -p shiguredo_moqt --features aws-lc-rs
       - name: aws-lc-rs feature の clippy を実行する
         run: cargo clippy --locked -p shiguredo_moqt --all-targets --features aws-lc-rs -- -D warnings
-      # aws-lc-rs feature のビルドを test / clippy と共有するため、このジョブで
-      # rustdoc も検査する。no-std-doc に移すと aws-lc-rs をもう一度ビルドすることになる。
+      # aws-lc-rs feature のビルドを共有するため、ここで rustdoc も検査する
       - name: aws-lc-rs feature の rustdoc を検査する
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p shiguredo_moqt --features aws-lc-rs
 
@@ -111,12 +76,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # thumbv7em-none-eabihf は Cortex-M4F / Cortex-M7F 向けの std なしターゲット。
-      # 実機で動かすためではなく、std に依存していないことをビルドで確認するために使う。
-      # rust-toolchain.toml に含めると全ジョブでインストールされるため、ここで追加する。
+      # std なしターゲットのビルド確認用。rust-toolchain.toml には含めない。
       - name: thumbv7em-none-eabihf ターゲットを追加する
         run: rustup target add thumbv7em-none-eabihf
-      # std なしターゲットでコンパイルできることの確認。テストの実行ではない。
       - name: std なしターゲットでビルドできることを確認する
         run: cargo build --locked -p shiguredo_moqt --target thumbv7em-none-eabihf
       - name: rustdoc の警告を検査する
