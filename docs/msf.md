@@ -11,7 +11,8 @@
   - deltaUpdate (operation object の配列：`op` = "add" / "remove" / "clone" / "update") / generatedAt (必須)。delta update は他の Root Catalog フィールド (`version` / `isComplete` / `tracks` / `publishTracks` / `initDataList`) を持たず、未知フィールドは無視する
   - Full / Delta の判別は `MsfCatalogDocument` が行う
   - Catalog の encode / decode は `MsfCompression` を引数に取る。`Gzip` のときだけ gzip 圧縮 / 展開し、`None` では magic byte があっても自動展開しない (§5.5 / §12.1.1)
-  - `crates/moq-sub` の `CatalogObject::decode_with_compression` は、購読の Track Property から解決した `MsfCompression` を catalog Object のデコードへ渡す
+  - `msf::receiver::MsfCatalogObject::decode_with_compression` は、購読の Track Property から解決した `MsfCompression` を catalog Object のデコードへ渡す
+  - `msf::receiver::MsfCatalogObject::decode_with_object_properties` は、Track Property と Object Property の併用を §12.1 の MUST NOT として拒否する (`MalformedTrack`)
 - Delta 適用 (`MsfCatalog::apply_delta`)
   - clone の継承解決 (`MsfCloneTrack::into_track`) と add / remove / clone / update の順次適用
   - 途中で失敗した場合は適用済みの変更を逆順に巻き戻し、呼び出し前のカタログ (tracks / removedTracks / generatedAt) を保つ
@@ -25,7 +26,7 @@
   - 共通：name / namespace / packaging / packagingMetadata / eventType / role / isLive / label / lang / targetLatency / buffers / trackDuration / renderGroup / altGroup / initRef / depends / parentName / template / maxGopDuration / maxGroupDuration
   - `packagingMetadata` は `;` 区切りの `key=value`。key / value の whitespace、`=`、`;`、空要素、空の key / value を拒否する (§5.2.5)。`packaging_metadata_value(key)` で最初の出現を取得する
   - `streamMapping` は `group` / `object` を表し、`MsfTrack::stream_mapping()` で解釈する (§4.1.1)。キーがない場合は `group`。moq-pub は `--stream-mapping` で選択し、カタログの `packagingMetadata` に明示する。object モードは 1 Object を 1 Subgroup に載せ、subscriber は Group 内の複数 Subgroup を Object ID 順に並べ替えて同じ復号器へ流す
-  - `keyframeSpacing` は keyframe 間隔 (フレーム数) を保持する (§5.2.46)。multi-variant switching の publisher 検証 API は `crates/moq-pub/src/variant.rs` にあり、全 variant の keyframeSpacing、共有開始 Group ID、Group ID の +1、Group 先頭のキーフレームと 1 Group 1 キーフレームを検証する。Object 境界の time-alignment は複数 variant encoder が未実装のため対象外である
+  - `keyframeSpacing` は keyframe 間隔 (フレーム数) を保持する (§5.2.46)。multi-variant switching の publisher 検証 API は `msf::variant::validate_multi_variant_packaging` にあり、全 variant の keyframeSpacing、共有開始 Group ID、Group ID の +1、Group 先頭のキーフレームと 1 Group 1 キーフレームを検証する。Object 境界の time-alignment は複数 variant encoder が未実装のため対象外である
   - `accessibleWindowTime` は DVR ウィンドウを wallclock ms で表す (§5.2.45)。同じ altGroup の track は、すべて値を持たないか、すべて同じ値を持つこと。isLive による例外はない。timeline の trim と subscriber の取得制約は timeline 経路の実装に依存するため未実装である
   - `depends` は track name (JSON String) または renderGroup (JSON Number) の配列 (§5.2.15)。String は依存元以外の track にちょうど 1 つ、Number はカタログ内の renderGroup に一致しなければならず、未解決、同名複数、自己参照を拒否する。公開型は `MsfDependency` で、`Vec<String>` からの破壊的変更である
   - `name` は空文字列と NUL を拒否する (§5.2.3 / §11.2.1)。`depends` の String 要素、`parentName`、`parentNamespace` も同じ写像規則で検証する
@@ -51,7 +52,7 @@
   - 両 timeline とも mimeType の値を要求しない。renderGroup の一部だけが対象という判定は catalog からできないため publisher の責務である
   - 削除用 `MsfRemoveTrack`
   - `MsfInitData` / `MsfBuffers` / `MsfPackaging` (loc / mediatimeline / eventtimeline / moqlog / moqmetrics / catalog / cmaf)
-- multi-variant switching: `crates/moq-sub/src/track_switch.rs` の `select_initial_variant` が帯域と keyframeSpacing から初期購読先を選び、`switch_target` が `(G - G0) * S + N` の switch point 判定と target Group ID を返す。`TrackSwitchState::switch_to` は旧購読の解除、target の Object 0 からの受信、decoder 再初期化を含む action を返す (§6.3)
+- multi-variant switching: `msf::variant` の `select_initial_variant` が帯域と keyframeSpacing から初期購読先を選び、`switch_target` が `(G - G0) * S + N` の switch point 判定と target Group ID を返す。`TrackSwitchState::switch_to` は旧購読の解除、target の Object 0 からの受信、decoder 再初期化を含む action を返す (§6.3)
 - 優先度: カタログの publisher priority は 64、カタログ購読の SUBSCRIBER_PRIORITY は 64 とし、media の既定値 128 より高くする (Appendix A.1.3 の SHOULD)
 - 検証規則
   - targetLatency / buffers のグループ内一致 (宣言値のみ。isLive=false は無視)
@@ -157,6 +158,14 @@ CMSF-01 が規範参照しているのは MSF-01 / MoQT-18 / LOC-02 だが、本
 - Gzip 圧縮と signal に基づく展開 (`msf::MsfCompression` / `encode_media_timeline` 等)
   - Timeline の encode / decode 関数は `MsfCompression` を引数に取る。これは MSF_COMPRESSION property (0x78) の値であり、`Gzip` のときだけ gzip 圧縮 / 展開する
   - property が無い場合 (`MsfCompression::None`) は payload を非圧縮として扱い、gzip の magic byte があっても自動展開しない (draft-ietf-moq-msf-02 §12.1.1)
+
+## ライブラリが提供する構築と選択
+
+- `msf::catalog_builder` が publisher 側のカタログ組み立て (`build_catalog_json`) を持つ。サンプル側は送信だけを行う
+- `msf::receiver::MsfCatalogReceiver` が受信したカタログ Object の適用状態を持つ。Group / Object の配置規則と Location の重複・逆戻りの判定を 1 箇所に閉じる
+- `msf::selection` が LOC packaging / 予約 role / namespace 継承 / renderGroup と targetLatency の規則を持つ
+- `msf::variant` が §4.3 の packaging 検証と §6.3 の switch point 判定を持つ
+- `msf::group` が GOP の境界 (`NEW_GROUP_REQUEST` を含む) と Group ID の採番規則を持つ
 
 ## URI
 

@@ -1,4 +1,4 @@
-//! MSF カタログの購読状態
+//! MSF カタログの受信状態 (draft-ietf-moq-msf-02 §5 (Catalog))
 //!
 //! catalog track を SUBSCRIBE して受信した Object を、draft-ietf-moq-msf-02 §5 (Catalog) の
 //! 配置規則で適用する状態を持つ。
@@ -12,29 +12,34 @@
 //! 購読前に配られた分は FETCH 応答で、購読後に配られた分は SUBSCRIBE で届くため、
 //! 同じ Location の Object が両方に現れうる。適用時に Location の重複と逆戻りを
 //! 弾くことで、delta の二重適用を防ぐ。
+//!
+//! Sans I/O である。時刻も I/O も持たず、受信した Object を順に渡すだけで状態が進む。
 
-use shiguredo_moqt::message::common::{Location, TrackNamespace};
-use shiguredo_moqt::msf::{MsfCatalog, MsfCatalogDocument, MsfCatalogTracker, MsfCompression};
-use shiguredo_moqt::object_properties::ObjectProperties;
+use alloc::string::String;
+use alloc::vec::Vec;
 
-use crate::error::{Error, Result};
+use crate::error::MessageError;
+use crate::message::common::{Location, TrackNamespace};
+use crate::msf::compression;
+use crate::msf::{MsfCatalog, MsfCatalogDocument, MsfCatalogTracker, MsfCompression};
+use crate::object_properties::ObjectProperties;
 
 /// catalog track から受信した 1 Object
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CatalogObject {
+pub struct MsfCatalogObject {
     /// Object の Location
-    pub(crate) location: Location,
+    pub location: Location,
     /// デコードしたカタログドキュメント
-    pub(crate) document: MsfCatalogDocument,
+    pub document: MsfCatalogDocument,
 }
 
-impl CatalogObject {
+impl MsfCatalogObject {
     /// Object の payload を非圧縮のカタログとしてデコードする
     ///
     /// MSF_COMPRESSION Track Property がある場合は
     /// [`Self::decode_with_compression`] を使う。
     #[cfg(test)]
-    pub(crate) fn decode(location: Location, payload: &[u8]) -> Result<Self> {
+    pub fn decode(location: Location, payload: &[u8]) -> Result<Self, MessageError> {
         Self::decode_with_compression(location, payload, MsfCompression::None)
     }
 
@@ -43,26 +48,27 @@ impl CatalogObject {
     /// draft-ietf-moq-msf-02 §5.5 / §12.1.2: catalog の一部だけを圧縮する場合は、圧縮した
     /// Object に MSF_COMPRESSION Object Property を載せる。値 2 以上は未サポートとして
     /// エラーにする (payload を処理しない)。
-    pub(crate) fn decode_with_object_properties(
+    ///
+    /// draft-ietf-moq-msf-02 §12.1: publisher は Track Property と Object Property の
+    /// 両方を使ってはならない (MUST NOT)。両方に MSF_COMPRESSION がある場合は
+    /// `MalformedTrack` を返す。
+    pub fn decode_with_object_properties(
         location: Location,
         payload: &[u8],
         properties_bytes: Option<&[u8]>,
-        track_compression: MsfCompression,
-    ) -> Result<Self> {
-        let compression = match properties_bytes {
+        track_compression: Option<MsfCompression>,
+    ) -> Result<Self, MessageError> {
+        let object_compression = match properties_bytes {
             Some(bytes) => {
-                let (properties, _) = ObjectProperties::decode(bytes).map_err(|e| {
-                    Error::Other(format!("failed to parse catalog object properties: {e}"))
-                })?;
-                match properties.msf_compression() {
-                    Some(value) => MsfCompression::try_from(value).map_err(|e| {
-                        Error::Other(format!("unsupported catalog compression: {e}"))
-                    })?,
-                    None => track_compression,
-                }
+                let (properties, _) = ObjectProperties::decode(bytes)?;
+                properties
+                    .msf_compression()
+                    .map(MsfCompression::try_from)
+                    .transpose()?
             }
-            None => track_compression,
+            None => None,
         };
+        let compression = compression::resolve(track_compression, object_compression)?;
         Self::decode_with_compression(location, payload, compression)
     }
 
@@ -70,24 +76,19 @@ impl CatalogObject {
     ///
     /// draft-ietf-moq-msf-02 §5.5 / §12.1: Track Property が Gzip なら全 Object が
     /// 圧縮されている。呼び出し側が購読の Track Property から解決した値を渡す。
-    pub(crate) fn decode_with_compression(
+    pub fn decode_with_compression(
         location: Location,
         payload: &[u8],
         compression: MsfCompression,
-    ) -> Result<Self> {
-        let document = MsfCatalogDocument::decode(payload, compression).map_err(|e| {
-            Error::Other(format!(
-                "failed to parse MSF catalog: {e}, raw={}",
-                String::from_utf8_lossy(payload),
-            ))
-        })?;
+    ) -> Result<Self, MessageError> {
+        let document = MsfCatalogDocument::decode(payload, compression)?;
         Ok(Self { location, document })
     }
 }
 
 /// catalog Object を適用した結果
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CatalogApplyOutcome {
+pub enum MsfCatalogApplyOutcome {
     /// 独立したカタログで置き換えた (Object ID 0)
     Replaced,
     /// delta update を適用した (Object ID >= 1)
@@ -98,7 +99,7 @@ pub(crate) enum CatalogApplyOutcome {
 
 /// 受信した catalog Object を順に適用する状態
 #[derive(Debug)]
-pub(crate) struct CatalogState {
+pub struct MsfCatalogReceiver {
     /// catalog track の MOQT Track Namespace
     ///
     /// delta update の track object は add / remove / clone のいずれも namespace を省略できるため
@@ -116,12 +117,12 @@ pub(crate) struct CatalogState {
     tracker: MsfCatalogTracker,
 }
 
-impl CatalogState {
+impl MsfCatalogReceiver {
     /// catalog track の namespace を受け取って空の状態を作る
     ///
     /// 継承先が不明な状態 (namespace を省略した delta を解決できない状態) を作らないため、
     /// 接続時に確定している catalog track の MOQT Track Namespace を必須で受け取る。
-    pub(crate) fn new(catalog_namespace: TrackNamespace) -> Self {
+    pub fn new(catalog_namespace: TrackNamespace) -> Self {
         Self {
             catalog_namespace,
             catalog: None,
@@ -132,23 +133,26 @@ impl CatalogState {
     }
 
     /// 適用済みのカタログを返す
-    pub(crate) fn catalog(&self) -> Option<&MsfCatalog> {
+    pub fn catalog(&self) -> Option<&MsfCatalog> {
         self.catalog.as_ref()
     }
 
     /// 受信した 1 Object を適用する
     ///
-    /// 適用しなかった場合は理由付きの [`CatalogApplyOutcome::Ignored`] を返す。delta の適用に
+    /// 適用しなかった場合は理由付きの [`MsfCatalogApplyOutcome::Ignored`] を返す。delta の適用に
     /// 失敗した場合 (属性の不変条件違反など) は `Err` を返し、カタログは変更しない
     /// (`MsfCatalog::apply_delta` が失敗時に変更を巻き戻すため)。
-    pub(crate) fn apply(&mut self, object: &CatalogObject) -> Result<CatalogApplyOutcome> {
+    pub fn apply(
+        &mut self,
+        object: &MsfCatalogObject,
+    ) -> Result<MsfCatalogApplyOutcome, MessageError> {
         let location = object.location;
         // 最新 Group の最初の Object より前の catalog update は無視する
         // (draft-ietf-moq-msf-02 §5 (Catalog))
         if let Some(latest) = self.latest_group
             && location.group_id < latest
         {
-            return Ok(CatalogApplyOutcome::Ignored(
+            return Ok(MsfCatalogApplyOutcome::Ignored(
                 "catalog object precedes the latest group",
             ));
         }
@@ -157,7 +161,7 @@ impl CatalogState {
         if let Some(last) = self.last_applied
             && location <= last
         {
-            return Ok(CatalogApplyOutcome::Ignored(
+            return Ok(MsfCatalogApplyOutcome::Ignored(
                 "duplicate or out-of-order catalog object",
             ));
         }
@@ -165,44 +169,39 @@ impl CatalogState {
             MsfCatalogDocument::Full(full) => {
                 // 独立したカタログは各 Group の最初の Object (Object ID 0) だけ
                 if location.object_id != 0 {
-                    return Ok(CatalogApplyOutcome::Ignored(
+                    return Ok(MsfCatalogApplyOutcome::Ignored(
                         "independent catalog without the first object of a group",
                     ));
                 }
                 // namespace を省略した track は catalog track の namespace を継承するため、
                 // 継承を解決した Full Track Name の一意性を適用前に検査する。
-                full.validate_track_names(Some(&self.catalog_namespace))
-                    .map_err(|e| Error::Other(format!("failed to validate MSF catalog: {e}")))?;
+                full.validate_track_names(Some(&self.catalog_namespace))?;
                 // 独立した Full catalog をまたいだ isComplete / isLive の履歴を検証する
                 // (draft-ietf-moq-msf-02 §5.1.3 / §5.2.8)。失敗時は tracker と catalog の
                 // どちらも変更しない。
                 let mut tracker = self.tracker.clone();
-                tracker
-                    .observe(full, Some(&self.catalog_namespace))
-                    .map_err(|e| {
-                        Error::Other(format!("failed to validate MSF catalog history: {e}"))
-                    })?;
+                tracker.observe(full, Some(&self.catalog_namespace))?;
                 self.tracker = tracker;
                 self.catalog = Some(full.clone());
                 self.latest_group = Some(location.group_id);
                 self.last_applied = Some(location);
-                Ok(CatalogApplyOutcome::Replaced)
+                Ok(MsfCatalogApplyOutcome::Replaced)
             }
             MsfCatalogDocument::Delta(delta) => {
                 // Object ID 0 は独立した完全なカタログでなければならない
                 if location.object_id == 0 {
-                    return Ok(CatalogApplyOutcome::Ignored(
+                    return Ok(MsfCatalogApplyOutcome::Ignored(
                         "delta at the first object of a group",
                     ));
                 }
                 if self.catalog.is_none() {
-                    return Ok(CatalogApplyOutcome::Ignored(
+                    return Ok(MsfCatalogApplyOutcome::Ignored(
                         "delta without an independent catalog",
                     ));
                 }
                 // 直前の Group の delta は、その Group の独立したカタログにだけ適用できる
                 if self.latest_group != Some(location.group_id) {
-                    return Ok(CatalogApplyOutcome::Ignored(
+                    return Ok(MsfCatalogApplyOutcome::Ignored(
                         "delta from a group without its first object",
                     ));
                 }
@@ -215,27 +214,21 @@ impl CatalogState {
                 // 継承する (§5.2.2 の MUST)。継承先を渡さないと、namespace を宣言した track と
                 // 省略した操作が一致せず、remove / clone は対象が見つからず失敗し、add は
                 // 重複を検出できず同じ Full Track Name の track が二重に登録される
-                updated
-                    .apply_delta(delta, Some(&self.catalog_namespace))
-                    .map_err(|e| Error::Other(format!("failed to apply MSF delta catalog: {e}")))?;
+                updated.apply_delta(delta, Some(&self.catalog_namespace))?;
                 // delta で isLive=false になった track / 削除された track も履歴へ反映する
                 let mut tracker = self.tracker.clone();
-                tracker
-                    .observe(&updated, Some(&self.catalog_namespace))
-                    .map_err(|e| {
-                        Error::Other(format!("failed to validate MSF catalog history: {e}"))
-                    })?;
+                tracker.observe(&updated, Some(&self.catalog_namespace))?;
                 self.catalog = Some(updated);
                 self.tracker = tracker;
                 self.last_applied = Some(location);
-                Ok(CatalogApplyOutcome::DeltaApplied)
+                Ok(MsfCatalogApplyOutcome::DeltaApplied)
             }
         }
     }
 }
 
 /// カタログが持つ track 名をログ用に並べた文字列を返す
-pub(crate) fn track_names(catalog: &MsfCatalog) -> String {
+pub fn track_names(catalog: &MsfCatalog) -> String {
     catalog
         .tracks
         .iter()
@@ -247,6 +240,8 @@ pub(crate) fn track_names(catalog: &MsfCatalog) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
+    use alloc::{format, vec};
 
     /// テストで使う catalog track の namespace (v02 の `/` 区切り表現)
     const TEST_NAMESPACE: &str = "moq-example";
@@ -311,8 +306,8 @@ mod tests {
     /// 独立した完全なカタログ。
     #[test]
     fn apply_full_replaces_the_catalog() {
-        let mut state = CatalogState::new(test_namespace());
-        let object = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let object = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -322,7 +317,7 @@ mod tests {
         .expect("カタログをデコードできること");
         assert_eq!(
             state.apply(&object).expect("適用結果が返ること"),
-            CatalogApplyOutcome::Replaced,
+            MsfCatalogApplyOutcome::Replaced,
             "Object ID 0 の Full はカタログを置き換えること"
         );
         assert_eq!(
@@ -336,8 +331,8 @@ mod tests {
     /// draft-ietf-moq-msf-02 §5 (Catalog): 同じ Group の以降の Object は delta update。
     #[test]
     fn apply_delta_updates_the_catalog() {
-        let mut state = CatalogState::new(test_namespace());
-        let full = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -347,7 +342,7 @@ mod tests {
         .expect("カタログをデコードできること");
         state.apply(&full).expect("Full を適用できること");
 
-        let delta = CatalogObject::decode(
+        let delta = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 1,
@@ -357,7 +352,7 @@ mod tests {
         .expect("delta をデコードできること");
         assert_eq!(
             state.apply(&delta).expect("適用結果が返ること"),
-            CatalogApplyOutcome::DeltaApplied,
+            MsfCatalogApplyOutcome::DeltaApplied,
             "Object ID 1 の delta を適用すること"
         );
         assert_eq!(
@@ -373,8 +368,8 @@ mod tests {
     /// 先に来ていないため適用しない。
     #[test]
     fn apply_delta_from_another_group_is_ignored() {
-        let mut state = CatalogState::new(test_namespace());
-        let full = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -384,7 +379,7 @@ mod tests {
         .expect("カタログをデコードできること");
         state.apply(&full).expect("Full を適用できること");
 
-        let delta = CatalogObject::decode(
+        let delta = MsfCatalogObject::decode(
             Location {
                 group_id: 101,
                 object_id: 1,
@@ -394,7 +389,7 @@ mod tests {
         .expect("delta をデコードできること");
         assert_eq!(
             state.apply(&delta).expect("適用結果が返ること"),
-            CatalogApplyOutcome::Ignored("delta from a group without its first object"),
+            MsfCatalogApplyOutcome::Ignored("delta from a group without its first object"),
             "独立したカタログを持たない Group の delta は適用しないこと"
         );
         assert_eq!(
@@ -410,8 +405,8 @@ mod tests {
     /// catalog update は無視する (MUST)。
     #[test]
     fn apply_full_from_an_older_group_is_ignored() {
-        let mut state = CatalogState::new(test_namespace());
-        let full = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -421,7 +416,7 @@ mod tests {
         .expect("カタログをデコードできること");
         state.apply(&full).expect("Full を適用できること");
 
-        let older = CatalogObject::decode(
+        let older = MsfCatalogObject::decode(
             Location {
                 group_id: 99,
                 object_id: 0,
@@ -431,7 +426,7 @@ mod tests {
         .expect("カタログをデコードできること");
         assert_eq!(
             state.apply(&older).expect("適用結果が返ること"),
-            CatalogApplyOutcome::Ignored("catalog object precedes the latest group"),
+            MsfCatalogApplyOutcome::Ignored("catalog object precedes the latest group"),
             "最新 Group より前の Full は無視すること"
         );
         assert_eq!(
@@ -447,8 +442,8 @@ mod tests {
     /// カタログが壊れるため、適用済みの Location は弾く。
     #[test]
     fn apply_duplicate_location_is_ignored() {
-        let mut state = CatalogState::new(test_namespace());
-        let full = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -457,7 +452,7 @@ mod tests {
         )
         .expect("カタログをデコードできること");
         state.apply(&full).expect("Full を適用できること");
-        let delta = CatalogObject::decode(
+        let delta = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 1,
@@ -469,7 +464,7 @@ mod tests {
 
         assert_eq!(
             state.apply(&delta).expect("適用結果が返ること"),
-            CatalogApplyOutcome::Ignored("duplicate or out-of-order catalog object"),
+            MsfCatalogApplyOutcome::Ignored("duplicate or out-of-order catalog object"),
             "同じ Location の再受信は適用しないこと"
         );
         assert_eq!(
@@ -485,8 +480,8 @@ mod tests {
     /// 届きうる。適用先が無いため無視し、次の Full を待つ。
     #[test]
     fn apply_delta_without_full_is_ignored() {
-        let mut state = CatalogState::new(test_namespace());
-        let delta = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let delta = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 1,
@@ -496,7 +491,7 @@ mod tests {
         .expect("delta をデコードできること");
         assert_eq!(
             state.apply(&delta).expect("適用結果が返ること"),
-            CatalogApplyOutcome::Ignored("delta without an independent catalog"),
+            MsfCatalogApplyOutcome::Ignored("delta without an independent catalog"),
             "独立したカタログが無いときの delta は適用しないこと"
         );
         assert!(state.catalog().is_none(), "カタログが生まれないこと");
@@ -552,8 +547,8 @@ mod tests {
     /// namespace を省略するため、継承先を解決できないと削除対象を引き当てられず失敗する。
     #[test]
     fn apply_delta_removes_a_track_that_inherits_the_catalog_namespace() {
-        let mut state = CatalogState::new(test_namespace());
-        let full = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -563,7 +558,7 @@ mod tests {
         .expect("カタログをデコードできること");
         state.apply(&full).expect("Full を適用できること");
 
-        let delta = CatalogObject::decode(
+        let delta = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 1,
@@ -573,7 +568,7 @@ mod tests {
         .expect("delta をデコードできること");
         assert_eq!(
             state.apply(&delta).expect("適用結果が返ること"),
-            CatalogApplyOutcome::DeltaApplied,
+            MsfCatalogApplyOutcome::DeltaApplied,
             "namespace を省略した remove を適用すること"
         );
         assert_eq!(
@@ -590,8 +585,8 @@ mod tests {
     /// namespace と仮定するため、継承先を解決できないと親トラックを引き当てられない。
     #[test]
     fn apply_delta_clones_a_track_that_inherits_the_catalog_namespace() {
-        let mut state = CatalogState::new(test_namespace());
-        let full = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -601,7 +596,7 @@ mod tests {
         .expect("カタログをデコードできること");
         state.apply(&full).expect("Full を適用できること");
 
-        let delta = CatalogObject::decode(
+        let delta = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 1,
@@ -611,7 +606,7 @@ mod tests {
         .expect("delta をデコードできること");
         assert_eq!(
             state.apply(&delta).expect("適用結果が返ること"),
-            CatalogApplyOutcome::DeltaApplied,
+            MsfCatalogApplyOutcome::DeltaApplied,
             "namespace を省略した clone を適用すること"
         );
         assert_eq!(
@@ -628,8 +623,8 @@ mod tests {
     /// 同じ名前の track は重複として拒否する。
     #[test]
     fn apply_delta_rejects_an_add_that_duplicates_an_inherited_track() {
-        let mut state = CatalogState::new(test_namespace());
-        let full = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -639,7 +634,7 @@ mod tests {
         .expect("カタログをデコードできること");
         state.apply(&full).expect("Full を適用できること");
 
-        let delta = CatalogObject::decode(
+        let delta = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 1,
@@ -667,8 +662,8 @@ mod tests {
     /// namespace を宣言した track は削除対象にならない。
     #[test]
     fn apply_delta_does_not_remove_a_track_from_another_namespace() {
-        let mut state = CatalogState::new(test_namespace());
-        let full = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -679,7 +674,7 @@ mod tests {
         .expect("カタログをデコードできること");
         state.apply(&full).expect("Full を適用できること");
 
-        let delta = CatalogObject::decode(
+        let delta = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 1,
@@ -689,7 +684,7 @@ mod tests {
         .expect("delta をデコードできること");
         assert_eq!(
             state.apply(&delta).expect("適用結果が返ること"),
-            CatalogApplyOutcome::DeltaApplied,
+            MsfCatalogApplyOutcome::DeltaApplied,
             "namespace を省略した remove を適用すること"
         );
         let catalog = state.catalog().expect("カタログがあること");
@@ -704,7 +699,7 @@ mod tests {
     /// パースできない payload がエラーになること
     #[test]
     fn decode_rejects_invalid_payload() {
-        let result = CatalogObject::decode(
+        let result = MsfCatalogObject::decode(
             Location {
                 group_id: 1,
                 object_id: 0,
@@ -716,7 +711,7 @@ mod tests {
 
     /// カタログの namespace を v02 の `/` 区切り表現から解決する
     fn test_namespace_from(value: &str) -> TrackNamespace {
-        shiguredo_moqt::msf::parse_catalog_namespace(value)
+        crate::msf::parse_catalog_namespace(value)
             .expect("テスト用 namespace は v02 の制約を満たすこと")
     }
 
@@ -728,10 +723,10 @@ mod tests {
     #[test]
     fn apply_delta_resolves_multi_field_catalog_namespace() {
         let namespace = "customer/livestream/123";
-        let mut state = CatalogState::new(test_namespace_from(namespace));
+        let mut state = MsfCatalogReceiver::new(test_namespace_from(namespace));
 
         // Full カタログの track は namespace を省略して catalog track の namespace を継承する
-        let full = CatalogObject::decode(
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -741,11 +736,11 @@ mod tests {
         .expect("カタログをデコードできること");
         assert_eq!(
             state.apply(&full).expect("適用結果が返ること"),
-            CatalogApplyOutcome::Replaced
+            MsfCatalogApplyOutcome::Replaced
         );
 
         // namespace を省略した remove が継承先の Full Track Name を解決する
-        let remove = CatalogObject::decode(
+        let remove = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 1,
@@ -755,7 +750,7 @@ mod tests {
         .expect("delta をデコードできること");
         assert_eq!(
             state.apply(&remove).expect("適用結果が返ること"),
-            CatalogApplyOutcome::DeltaApplied,
+            MsfCatalogApplyOutcome::DeltaApplied,
             "継承した namespace で remove できること"
         );
         assert_eq!(
@@ -765,7 +760,7 @@ mod tests {
         );
 
         // namespace を省略した add と clone も同じ namespace を継承する
-        let add = CatalogObject::decode(
+        let add = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 2,
@@ -774,7 +769,7 @@ mod tests {
         )
         .expect("delta をデコードできること");
         state.apply(&add).expect("add を適用できること");
-        let clone = CatalogObject::decode(
+        let clone = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 3,
@@ -794,18 +789,18 @@ mod tests {
     ///
     /// draft-ietf-moq-msf-02 §5.2.3 (Track name): Full Track Name の一意性は継承を解決した
     /// 後の値で判定する。カタログトラックの namespace は受信側だけが知るため、
-    /// `CatalogObject::decode` ではなく `CatalogState::apply` が検証する。
+    /// `MsfCatalogObject::decode` ではなく `MsfCatalogReceiver::apply` が検証する。
     #[test]
     fn apply_full_rejects_duplicate_full_track_name_across_inheritance() {
         let namespace = "customer/livestream/123";
-        let mut state = CatalogState::new(test_namespace_from(namespace));
+        let mut state = MsfCatalogReceiver::new(test_namespace_from(namespace));
         let json = format!(
             r#"{{"version":"draft-02","tracks":[
                 {{"name":"video","namespace":"{namespace}","packaging":"loc","isLive":true}},
                 {{"name":"video","packaging":"loc","isLive":true}}
             ]}}"#
         );
-        let full = CatalogObject::decode(
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -826,7 +821,7 @@ mod tests {
     /// v02 の不正な namespace を持つカタログを decode で拒否すること
     #[test]
     fn decode_rejects_invalid_v02_namespace() {
-        let full = CatalogObject::decode(
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -848,8 +843,8 @@ mod tests {
     fn apply_full_rejects_overlong_inherited_catalog_namespace() {
         let namespace = TrackNamespace::new(vec!["a".repeat(4096).into_bytes()])
             .expect("テスト用 namespace を作れること");
-        let mut state = CatalogState::new(namespace);
-        let full = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(namespace);
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -873,8 +868,8 @@ mod tests {
     /// draft-ietf-moq-msf-02 §5.2.8 (Is Live): "A True value MUST never follow a False value."
     #[test]
     fn full_catalog_is_live_cannot_follow_false() {
-        let mut state = CatalogState::new(test_namespace());
-        let vod = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let vod = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -884,7 +879,7 @@ mod tests {
         .expect("カタログをデコードできること");
         state.apply(&vod).expect("VOD カタログを適用できること");
 
-        let live = CatalogObject::decode(
+        let live = MsfCatalogObject::decode(
             Location {
                 group_id: 101,
                 object_id: 0,
@@ -901,8 +896,8 @@ mod tests {
     /// delta で isLive=false になった track は、後続の Full catalog で true にできないこと
     #[test]
     fn delta_is_live_false_blocks_later_true() {
-        let mut state = CatalogState::new(test_namespace());
-        let full = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let full = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -912,7 +907,7 @@ mod tests {
         .expect("カタログをデコードできること");
         state.apply(&full).expect("Full を適用できること");
 
-        let delta = CatalogObject::decode(
+        let delta = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 1,
@@ -922,7 +917,7 @@ mod tests {
         .expect("delta をデコードできること");
         state.apply(&delta).expect("delta を適用できること");
 
-        let live = CatalogObject::decode(
+        let live = MsfCatalogObject::decode(
             Location {
                 group_id: 101,
                 object_id: 0,
@@ -942,8 +937,8 @@ mod tests {
     /// catalog once it has been added."
     #[test]
     fn is_complete_must_not_be_removed() {
-        let mut state = CatalogState::new(test_namespace());
-        let complete = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let complete = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -955,7 +950,7 @@ mod tests {
             .apply(&complete)
             .expect("isComplete=true のカタログを適用できること");
 
-        let incomplete = CatalogObject::decode(
+        let incomplete = MsfCatalogObject::decode(
             Location {
                 group_id: 101,
                 object_id: 0,
@@ -971,8 +966,8 @@ mod tests {
     /// isComplete=true の後に新しい track を追加する Full カタログを拒否すること
     #[test]
     fn is_complete_rejects_new_tracks() {
-        let mut state = CatalogState::new(test_namespace());
-        let first = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let first = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -982,10 +977,10 @@ mod tests {
         .expect("最初の Full カタログをデコードできること");
         assert_eq!(
             state.apply(&first).expect("最初のカタログを適用できること"),
-            CatalogApplyOutcome::Replaced
+            MsfCatalogApplyOutcome::Replaced
         );
 
-        let second = CatalogObject::decode(
+        let second = MsfCatalogObject::decode(
             Location {
                 group_id: 101,
                 object_id: 0,
@@ -1013,9 +1008,9 @@ mod tests {
     /// isComplete=true を維持し、track を追加しない Full カタログを受理すること
     #[test]
     fn is_complete_allows_unchanged_tracks() {
-        let mut state = CatalogState::new(test_namespace());
+        let mut state = MsfCatalogReceiver::new(test_namespace());
         for group_id in [100, 101] {
-            let full = CatalogObject::decode(
+            let full = MsfCatalogObject::decode(
                 Location {
                     group_id,
                     object_id: 0,
@@ -1025,7 +1020,7 @@ mod tests {
             .expect("Full カタログをデコードできること");
             assert_eq!(
                 state.apply(&full).expect("同じ track なら適用できること"),
-                CatalogApplyOutcome::Replaced
+                MsfCatalogApplyOutcome::Replaced
             );
         }
     }
@@ -1033,8 +1028,8 @@ mod tests {
     /// isLive=true→false と isComplete=false→true の遷移を受理すること
     #[test]
     fn is_live_true_to_false_and_complete_false_to_true_are_accepted() {
-        let mut state = CatalogState::new(test_namespace());
-        let first = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let first = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -1044,7 +1039,7 @@ mod tests {
         .expect("Full カタログをデコードできること");
         state.apply(&first).expect("最初のカタログを適用できること");
 
-        let second = CatalogObject::decode(
+        let second = MsfCatalogObject::decode(
             Location {
                 group_id: 101,
                 object_id: 0,
@@ -1056,15 +1051,15 @@ mod tests {
             state
                 .apply(&second)
                 .expect("true→false と false→true は受理すること"),
-            CatalogApplyOutcome::Replaced
+            MsfCatalogApplyOutcome::Replaced
         );
     }
 
     /// namespace を省略した track と catalog namespace を明示した track を同じキーにすること
     #[test]
     fn tracker_uses_the_catalog_namespace_for_omitted_tracks() {
-        let mut state = CatalogState::new(test_namespace());
-        let omitted = CatalogObject::decode(
+        let mut state = MsfCatalogReceiver::new(test_namespace());
+        let omitted = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
                 object_id: 0,
@@ -1077,7 +1072,7 @@ mod tests {
             .expect("最初のカタログを適用できること");
 
         let explicit = br#"{"version":"draft-02","tracks":[{"name":"a","namespace":"moq-example","packaging":"loc","isLive":true}]}"#;
-        let explicit = CatalogObject::decode(
+        let explicit = MsfCatalogObject::decode(
             Location {
                 group_id: 101,
                 object_id: 0,
@@ -1103,7 +1098,7 @@ mod compression_tests {
         let encoded = document
             .encode(MsfCompression::Gzip)
             .expect("catalog を gzip 圧縮できること");
-        let object = CatalogObject::decode_with_compression(
+        let object = MsfCatalogObject::decode_with_compression(
             Location {
                 group_id: 1,
                 object_id: 0,
@@ -1118,8 +1113,8 @@ mod compression_tests {
     /// Object Properties の Gzip signal で catalog をデコードできること
     #[test]
     fn decode_with_object_properties_reads_gzip_catalog() {
-        use shiguredo_moqt::object_properties::{ObjectProperty, ObjectPropertyValue};
-        use shiguredo_moqt::track_properties::PROP_MSF_COMPRESSION;
+        use crate::object_properties::{ObjectProperty, ObjectPropertyValue};
+        use crate::track_properties::PROP_MSF_COMPRESSION;
 
         let document = MsfCatalogDocument::Full(MsfCatalog::new());
         let encoded = document
@@ -1134,14 +1129,14 @@ mod compression_tests {
         properties
             .encode(&mut property_bytes)
             .expect("Object Properties をエンコードできること");
-        let object = CatalogObject::decode_with_object_properties(
+        let object = MsfCatalogObject::decode_with_object_properties(
             Location {
                 group_id: 1,
                 object_id: 0,
             },
             &encoded,
             Some(&property_bytes),
-            MsfCompression::None,
+            None,
         )
         .expect("Object Property の Gzip signal でデコードできること");
         assert_eq!(object.document, document);
@@ -1154,14 +1149,14 @@ mod compression_tests {
         let encoded = document
             .encode(MsfCompression::Gzip)
             .expect("catalog を gzip 圧縮できること");
-        CatalogObject::decode_with_object_properties(
+        MsfCatalogObject::decode_with_object_properties(
             Location {
                 group_id: 1,
                 object_id: 0,
             },
             &encoded,
             None,
-            MsfCompression::None,
+            None,
         )
         .expect_err("signal なしの gzip は catalog として受理しないこと");
     }
@@ -1169,8 +1164,8 @@ mod compression_tests {
     /// Object Properties の未サポート値は拒否すること
     #[test]
     fn decode_with_object_properties_rejects_unsupported_value() {
-        use shiguredo_moqt::object_properties::{ObjectProperty, ObjectPropertyValue};
-        use shiguredo_moqt::track_properties::PROP_MSF_COMPRESSION;
+        use crate::object_properties::{ObjectProperty, ObjectPropertyValue};
+        use crate::track_properties::PROP_MSF_COMPRESSION;
 
         let document = MsfCatalogDocument::Full(MsfCatalog::new());
         let encoded = document
@@ -1185,14 +1180,14 @@ mod compression_tests {
         properties
             .encode(&mut property_bytes)
             .expect("Object Properties をエンコードできること");
-        CatalogObject::decode_with_object_properties(
+        MsfCatalogObject::decode_with_object_properties(
             Location {
                 group_id: 1,
                 object_id: 0,
             },
             &encoded,
             Some(&property_bytes),
-            MsfCompression::None,
+            None,
         )
         .expect_err("未サポートの値は拒否すること");
     }
@@ -1204,24 +1199,24 @@ mod compression_tests {
         let encoded = document
             .encode(MsfCompression::Gzip)
             .expect("catalog を gzip 圧縮できること");
-        let object = CatalogObject::decode_with_object_properties(
+        let object = MsfCatalogObject::decode_with_object_properties(
             Location {
                 group_id: 1,
                 object_id: 0,
             },
             &encoded,
             None,
-            MsfCompression::Gzip,
+            Some(MsfCompression::Gzip),
         )
         .expect("Track Property の Gzip signal でデコードできること");
         assert_eq!(object.document, document);
     }
 
-    /// Object Property の signal が Track Property より優先されること
+    /// Track Property と Object Property の併用は §12.1 の MUST NOT として拒否すること
     #[test]
-    fn object_property_overrides_track_compression() {
-        use shiguredo_moqt::object_properties::{ObjectProperty, ObjectPropertyValue};
-        use shiguredo_moqt::track_properties::PROP_MSF_COMPRESSION;
+    fn object_property_and_track_property_together_are_rejected() {
+        use crate::object_properties::{ObjectProperty, ObjectPropertyValue};
+        use crate::track_properties::PROP_MSF_COMPRESSION;
 
         let document = MsfCatalogDocument::Full(MsfCatalog::new());
         let encoded = document
@@ -1236,17 +1231,20 @@ mod compression_tests {
         properties
             .encode(&mut property_bytes)
             .expect("Object Properties をエンコードできること");
-        let object = CatalogObject::decode_with_object_properties(
-            Location {
-                group_id: 1,
-                object_id: 0,
-            },
-            &encoded,
-            Some(&property_bytes),
-            MsfCompression::Gzip,
-        )
-        .expect("Object Property の値 0 が Track の Gzip より優先されること");
-        assert_eq!(object.document, document);
+        assert_eq!(
+            MsfCatalogObject::decode_with_object_properties(
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+                &encoded,
+                Some(&property_bytes),
+                Some(MsfCompression::Gzip),
+            ),
+            Err(MessageError::MalformedTrack(
+                "track and object MSF_COMPRESSION are both set"
+            ))
+        );
     }
 
     /// 非圧縮の catalog Object を decode できること
@@ -1256,7 +1254,7 @@ mod compression_tests {
         let encoded = document
             .encode(MsfCompression::None)
             .expect("非圧縮でエンコードできること");
-        let object = CatalogObject::decode(
+        let object = MsfCatalogObject::decode(
             Location {
                 group_id: 1,
                 object_id: 0,
@@ -1274,7 +1272,7 @@ mod compression_tests {
         let encoded = document
             .encode(MsfCompression::Gzip)
             .expect("catalog を gzip 圧縮できること");
-        CatalogObject::decode_with_compression(
+        MsfCatalogObject::decode_with_compression(
             Location {
                 group_id: 1,
                 object_id: 0,

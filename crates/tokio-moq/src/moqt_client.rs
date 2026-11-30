@@ -21,6 +21,9 @@ use bytes::Bytes;
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, oneshot, watch};
 
 use shiguredo_moqt::decoder::MessageDecoder;
+use shiguredo_moqt::session::pending_fetch_headers::{
+    PendingFetchHeader as PendingFetchHeaderEntry, PendingFetchHeaders,
+};
 use shiguredo_moqt::session::types::{
     DatagramAcceptance, FetchHeaderAcceptance, FetchState, NamespaceRequestState,
     RecvDataStreamError, RecvRequestError, SendRequestError, SubscriptionState,
@@ -44,7 +47,6 @@ use shiguredo_moqt::{
     stream::subgroup::SubgroupHeader, track_properties::TrackProperties,
 };
 
-use crate::c4m_authorization_token;
 use crate::error::{Result, TransportError, normalize_request_error_code, session_error_code};
 use crate::qmux::QmuxSession;
 use crate::quic::{StopSendingObserved, StopSendingReceiver};
@@ -569,11 +571,11 @@ impl ControlStream {
 /// fill だけを開き続ける peer で無制限に増えないよう件数の上限を設ける。
 const MAX_PENDING_FILL_HEADERS: usize = 64;
 
-/// 保留した FETCH_HEADER の期限
+/// 保留した FETCH_HEADER の期限 (ミリ秒)
 ///
 /// 期限を過ぎた保留は stream を破棄して Session の会計を解放する。PUBLISH と初回 fill は
 /// 同じ接続の別 stream であり、通常は制御メッセージ数往復の間に到達するため数秒で十分である。
-const PENDING_FILL_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const PENDING_FILL_HEADER_TIMEOUT_MS: u64 = 5_000;
 
 /// 保留中の FETCH_HEADER の解決結果
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,63 +620,55 @@ pub struct PendingFetchHeader {
     receiver: oneshot::Receiver<FetchHeaderResolution>,
 }
 
-/// 保留中の FETCH_HEADER
-#[derive(Debug)]
-struct PendingFillHeader {
-    /// fill fetch stream の stream id
-    stream_id: DataStreamId,
-    /// decode 済みの FETCH_HEADER
-    ///
-    /// 再通知に使うため、decode 済みの値をそのまま保持する (stream のバイト列は保持しない)。
-    header: FetchHeader,
-    /// 保留の期限
-    deadline: tokio::time::Instant,
-    /// 解決結果の送信半
-    ///
-    /// 待機側が先に諦めた場合は送信に失敗するが、その場合も保留の破棄は完了している。
-    resolution: oneshot::Sender<FetchHeaderResolution>,
-}
-
-impl PendingFillHeader {
-    /// 解決結果を待機側へ渡す
-    fn resolve(self, resolution: FetchHeaderResolution) {
-        // 待機側が既に期限超過で諦めている場合は送信できない。結果を捨てるだけでよい
-        // (呼び出し側は会計の解放を済ませている)。
-        let _ = self.resolution.send(resolution);
-    }
-}
-
 /// 対応 PUBLISH の受理待ちで保留している FETCH_HEADER の集合
+///
+/// 上限件数・期限・entry の集合は sans I/O な [`PendingFetchHeaders`] が管理する。この型は
+/// その集合を共有ロック越しに保持し、transport 固有の解決結果の送信半と、tokio の時計から
+/// `now_ms` を求めるための起点を持つ。
 ///
 /// `DataPlaneHandle` (data plane の受信側) と `MoqtClient` (制御メッセージの受信側) の
 /// 両方から更新する必要があるため `Arc<StdMutex<...>>` で共有する。状態の所有者を 1 タスクに
 /// 寄せる mpsc 構成は、fill の到着と PUBLISH の受理という 2 つの独立した入力のどちらからも
 /// 同じ保留集合を読み書きする必要があり、往復の遅延が保留の期限に影響するため採らない。
 /// Session 自体も同じ粒度の `StdMutex` で共有しており、ロック中に await しない規則も揃える。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PendingFillHeaders {
-    /// Request ID → 保留エントリ
-    entries: HashMap<u64, PendingFillHeader>,
+    /// 保留の状態 (上限件数・期限・entry) を管理する sans I/O の集合
+    state: PendingFetchHeaders,
+    /// 期限判定の起点
+    ///
+    /// tokio の時計を起点とする。`std::time::Instant` を起点にすると、`tokio::time::pause` /
+    /// `advance` で時間を止めたテストの仮想時計と実時計が混ざるため、`tokio::time::Instant`
+    /// 同士の差から経過ミリ秒を求める。
+    start: tokio::time::Instant,
+    /// Request ID → 解決結果の送信半
+    ///
+    /// `oneshot` は transport 固有の待機機構であり、ルートの sans I/O な集合には置かない。
+    /// 保留の entry と同じロックで更新し、entry と送信半の対応がずれないようにする。
+    senders: HashMap<u64, oneshot::Sender<FetchHeaderResolution>>,
 }
 
 impl PendingFillHeaders {
-    /// Request ID の保留を取り出す
-    fn remove_entry(&mut self, request_id: u64) -> Option<PendingFillHeader> {
-        self.entries.remove(&request_id)
+    /// 上限件数と期限を既定値で初期化する
+    fn new() -> Self {
+        Self {
+            state: PendingFetchHeaders::new(
+                MAX_PENDING_FILL_HEADERS,
+                PENDING_FILL_HEADER_TIMEOUT_MS,
+            ),
+            start: tokio::time::Instant::now(),
+            senders: HashMap::new(),
+        }
     }
 
-    /// 期限切れの保留をすべて取り出す
-    fn take_expired(&mut self, now: tokio::time::Instant) -> Vec<PendingFillHeader> {
-        let expired: Vec<u64> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.deadline <= now)
-            .map(|(request_id, _)| *request_id)
-            .collect();
-        expired
-            .into_iter()
-            .filter_map(|request_id| self.entries.remove(&request_id))
-            .collect()
+    /// 起点から現在までの経過ミリ秒
+    ///
+    /// tokio の時計を止めたテストでも同じ経過を観測できるよう、`tokio::time::Instant` 同士の
+    /// 差を使う。経過ミリ秒が `u64` に収まらないのは現実的ではないが、期限判定を panic
+    /// させないため飽和させる。
+    fn now_ms(&self) -> u64 {
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(self.start);
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
     }
 }
 
@@ -690,11 +684,19 @@ fn lock_pending_fill_headers(
 /// `AwaitingHeader` の受信 data stream を Session から除去する
 /// ([`Session::send_data_stream_stop_sending`])。これにより stream の open 数の会計と
 /// DATA_STREAM_TIMEOUT の監視が残らない。
-fn discard_pending_fill_header(data_plane: &DataPlaneHandle, pending: PendingFillHeader) {
+fn discard_pending_fill_header(
+    data_plane: &DataPlaneHandle,
+    entry: PendingFetchHeaderEntry,
+    resolution: Option<oneshot::Sender<FetchHeaderResolution>>,
+) {
     // Session が既に閉じている場合は会計も不要である。エラーは無視する。
     let _ =
-        data_plane.with_session(|session| session.send_data_stream_stop_sending(pending.stream_id));
-    pending.resolve(FetchHeaderResolution::Discarded);
+        data_plane.with_session(|session| session.send_data_stream_stop_sending(entry.stream_id));
+    // 待機側が既に期限超過で諦めている場合は送信できない。結果を捨てるだけでよい
+    // (呼び出し側は会計の解放を済ませている)。
+    if let Some(resolution) = resolution {
+        let _ = resolution.send(FetchHeaderResolution::Discarded);
+    }
 }
 
 /// PUBLISH が受理されたことを、対応する保留中の FETCH_HEADER へ通知する
@@ -706,9 +708,16 @@ fn discard_pending_fill_header(data_plane: &DataPlaneHandle, pending: PendingFil
 /// PUBLISH を処理した後もまだ要求が登録されていない場合 (PUBLISH が REQUEST_ERROR で
 /// 拒否された等) は、対応する subscription が存在しないため保留を破棄する。
 fn resolve_pending_fill_header(data_plane: &DataPlaneHandle, publish_request_id: u64) {
-    let entry = {
+    let (entry, resolution) = {
         let mut pending = lock_pending_fill_headers(&data_plane.pending_fill_headers);
-        pending.remove_entry(publish_request_id)
+        let entry = pending.state.resolve(publish_request_id);
+        // entry と送信半は同じロック内で対で取り出す。entry が無ければ送信半も無い
+        let resolution = if entry.is_some() {
+            pending.senders.remove(&publish_request_id)
+        } else {
+            None
+        };
+        (entry, resolution)
     };
     let Some(entry) = entry else {
         return;
@@ -716,15 +725,20 @@ fn resolve_pending_fill_header(data_plane: &DataPlaneHandle, publish_request_id:
     let result = data_plane
         .with_session(|session| session.recv_fetch_header(entry.stream_id, &entry.header));
     match result {
-        Ok(FetchHeaderAcceptance::Accepted) => entry.resolve(FetchHeaderResolution::Accepted),
+        Ok(FetchHeaderAcceptance::Accepted) => {
+            if let Some(resolution) = resolution {
+                // 待機側が期限超過で諦めている場合は送信できない。結果は捨てるだけでよい
+                let _ = resolution.send(FetchHeaderResolution::Accepted);
+            }
+        }
         // PUBLISH の受理後も要求が未登録である。PUBLISH が拒否された等で fill の帰属先が
         // 存在しないため、保留を破棄して会計を解放する
         Ok(FetchHeaderAcceptance::RequestNotRegistered) => {
-            discard_pending_fill_header(data_plane, entry);
+            discard_pending_fill_header(data_plane, entry, resolution);
         }
         // Session が closing へ遷移した。会計は Session の終了とともに不要になるが、
         // stream を残さないため同じ経路で破棄する
-        Err(_) => discard_pending_fill_header(data_plane, entry),
+        Err(_) => discard_pending_fill_header(data_plane, entry, resolution),
     }
 }
 
@@ -1017,13 +1031,22 @@ impl DataPlaneHandle {
         header: &FetchHeader,
     ) -> Result<FetchHeaderRegistration> {
         // 期限切れの保留を先に片付ける。待機側が期限を観測できないまま (タスクが停止した等)
-        // 残った保留で会計とメモリが残らないようにする
+        // 残った保留で会計とメモリが残らないようにする。entry の状態はルートの
+        // `PendingFetchHeaders` が持ち、transport は対になる送信半を取り出して破棄する
         let expired = {
             let mut pending = lock_pending_fill_headers(&self.pending_fill_headers);
-            pending.take_expired(tokio::time::Instant::now())
+            let now_ms = pending.now_ms();
+            let expired = pending.state.take_expired(now_ms);
+            expired
+                .into_iter()
+                .map(|entry| {
+                    let resolution = pending.senders.remove(&entry.header.request_id);
+                    (entry, resolution)
+                })
+                .collect::<Vec<_>>()
         };
-        for entry in expired {
-            discard_pending_fill_header(self, entry);
+        for (entry, resolution) in expired {
+            discard_pending_fill_header(self, entry, resolution);
         }
         let acceptance = self
             .with_session(|session| session.recv_fetch_header(stream_id, header))
@@ -1040,27 +1063,31 @@ impl DataPlaneHandle {
         // 逆順 (Session → pending) に取る経路は無いため deadlock しない。
         let mut pending = lock_pending_fill_headers(&self.pending_fill_headers);
         // 同じ Request ID の保留が既にある場合 (peer が同じ要求に対して 2 本目を開いた) は、
-        // 古い方を破棄する。Request ID をキーに 1 件だけ保持するため、後着を残す
-        if let Some(old) = pending.remove_entry(header.request_id) {
-            discard_pending_fill_header(self, old);
+        // 古い方を破棄する。Request ID をキーに 1 件だけ保持するため、後着を残す。古い entry の
+        // stream を Session の会計からも外すため、挿入前に取り出す
+        if let Some(old) = pending.state.resolve(header.request_id) {
+            let old_resolution = pending.senders.remove(&header.request_id);
+            discard_pending_fill_header(self, old, old_resolution);
         }
-        if pending.entries.len() >= MAX_PENDING_FILL_HEADERS {
+        let now_ms = pending.now_ms();
+        if let Err(rejected) = pending.state.insert(now_ms, stream_id, header.clone()) {
             drop(pending);
-            // 上限超過。保留せずに会計だけ解放し、呼び出し側に破棄させる
-            let _ = self.with_session(|session| session.send_data_stream_stop_sending(stream_id));
+            // 上限超過。保留せずに会計だけ解放し、呼び出し側に破棄させる。返った entry は
+            // 集合に加わっていないため、その stream をそのまま解放する
+            let _ = self
+                .with_session(|session| session.send_data_stream_stop_sending(rejected.stream_id));
             return Ok(FetchHeaderRegistration::Rejected);
         }
         let (resolution, receiver) = oneshot::channel();
-        let deadline = tokio::time::Instant::now() + PENDING_FILL_HEADER_TIMEOUT;
-        pending.entries.insert(
-            header.request_id,
-            PendingFillHeader {
-                stream_id,
-                header: header.clone(),
-                deadline,
-                resolution,
-            },
-        );
+        pending.senders.insert(header.request_id, resolution);
+        // 待機側のタイムアウトもルートが持つ期限に揃える。保留の期限を 2 箇所で計算すると、
+        // 期限切れの判定 (ルート) と待機の打ち切り (transport) がずれるためである
+        let deadline_ms = pending
+            .state
+            .get(header.request_id)
+            .map(|entry| entry.deadline_ms)
+            .expect("entry inserted just above");
+        let deadline = pending.start + Duration::from_millis(deadline_ms);
         // 挿入後に Session へ再通知する。挿入までに PUBLISH が受理されていれば、ここで
         // FETCH_HEADER が受理されて保留は不要になる (受理されずに通知だけが先に走った
         // 場合も、この再通知が拾う)。再通知の結果を受け取るまで pending ロックを保持する
@@ -1070,7 +1097,8 @@ impl DataPlaneHandle {
         match retry {
             Ok(FetchHeaderAcceptance::Accepted) => {
                 // Session が受理したため保留は不要である。待機側は作らない
-                pending.remove_entry(header.request_id);
+                pending.state.resolve(header.request_id);
+                let _ = pending.senders.remove(&header.request_id);
                 Ok(FetchHeaderRegistration::Accepted)
             }
             Ok(FetchHeaderAcceptance::RequestNotRegistered) => {
@@ -1084,7 +1112,8 @@ impl DataPlaneHandle {
             }
             Err(e) => {
                 // Session が closing へ遷移した。保留は解決されないため取り下げる
-                pending.remove_entry(header.request_id);
+                pending.state.resolve(header.request_id);
+                let _ = pending.senders.remove(&header.request_id);
                 Err(TransportError::Internal(format!("recv_fetch_header: {e}")))
             }
         }
@@ -1120,17 +1149,22 @@ impl DataPlaneHandle {
             return resolution;
         }
         // 保留を取り出せた場合だけ表から外す。取り出せない場合は `notify_publish_accepted` 側が
-        // 取り出して処理中であり、その結果は使わない (呼び出し側は stream を破棄する)
-        let removed = {
-            let mut entries = lock_pending_fill_headers(&self.pending_fill_headers);
-            match entries.entries.get(&request_id) {
-                Some(entry) if entry.stream_id == stream_id => entries.remove_entry(request_id),
-                _ => None,
+        // 取り出して処理中であり、その結果は使わない (呼び出し側は stream を破棄する)。
+        // 同じ Request ID の後着 fill で置き換えられている場合は、その entry を消さないよう
+        // stream id を確認する
+        {
+            let mut pending = lock_pending_fill_headers(&self.pending_fill_headers);
+            let is_own = pending
+                .state
+                .get(request_id)
+                .is_some_and(|entry| entry.stream_id == stream_id);
+            if is_own {
+                // 待機する entry と送信半を表から外す。送信半を残すと解決されない送信半が
+                // セッション終了まで溜まる
+                pending.state.resolve(request_id);
+                let _ = pending.senders.remove(&request_id);
             }
-        };
-        // 送信半を破棄する。解決側が同時に進んでいても、どちらの経路でも stream は破棄され、
-        // 結果は呼び出し側に届かない
-        drop(removed);
+        }
         // Session の会計を解放する。未登録なら no-op であり、競合して解決側が受理済みでも
         // fill fetch stream の会計と DATA_STREAM_TIMEOUT の監視が戻る。逆にここが先に通った
         // 場合、解決側の再通知は未知 stream id のエラーとなり受理されない (セッションは閉じない)
@@ -1239,7 +1273,7 @@ pub struct MoqtClient {
     ///
     /// PUBLISH / SUBSCRIBE / FETCH / REQUEST_UPDATE には [`with_auth_parameters`] が
     /// この一覧をすべて載せる。SETUP に載せる分はここではなく、`establish_*` の
-    /// `cat_tokens` 引数から `crate::build_setup_options` が別に組み立てる。
+    /// `cat_tokens` 引数から `shiguredo_moqt::parameter::build_client_setup_options` が別に組み立てる。
     auth_tokens: Vec<AuthorizationToken>,
     /// `tick` / `tick_now` の時刻起点
     ///
@@ -1307,10 +1341,6 @@ struct SessionDriver {
     /// `send_fetch_response` が登録し、request の回収 (`forget_ready_requests` と
     /// `finish_forgotten`) で破棄する。
     outgoing_fetch_streams: HashMap<u64, u64>,
-    /// peer 起点の bidi request stream の終端を Session へ通知済みの記録
-    ///
-    /// 詳細は [`TerminatedRequestStreams`] を参照する。
-    terminated_request_streams: TerminatedRequestStreams,
     /// peer から届いた未処理の要求 (relay が転送した SUBSCRIBE / FETCH など)
     incoming_requests: VecDeque<IncomingRequest>,
     /// peer から届いた未処理の REQUEST_UPDATE
@@ -1412,24 +1442,6 @@ fn peer_session_close_from_error(error: &TransportError) -> Option<PeerSessionCl
     }
 }
 
-/// 終端済み subscription を破棄してよいか
-///
-/// `Session::forget_subscription` は保留中の PUBLISH_DONE も破棄するため、送出すべき
-/// PUBLISH_DONE が残っている間は呼んではならない。draft-ietf-moq-transport-23 §9.5.1
-/// (Updating Subscriptions) は REQUEST_UPDATE が失敗した場合に publisher が PUBLISH_DONE
-/// (UPDATE_FAILED) を送ることを MUST で要求するため、保留中の PUBLISH_DONE を失うと
-/// この MUST を果たせない。
-///
-/// `Session::subscription_cleanup_ready` は `cleanup_ready` だけを見て
-/// `pending_publish_done` を見ないため本判定には使えない。`Session::subscription` から
-/// `Subscription` を取り出して両方を見る。
-///
-/// `Subscription` 全体ではなく判定に必要な値だけを受け取る (`Subscription` は pub
-/// フィールドが多く、テストで組むと壊れやすいため)。
-fn should_forget_subscription(cleanup_ready: bool, pending_publish_done: Option<u64>) -> bool {
-    cleanup_ready && pending_publish_done.is_none()
-}
-
 /// `SessionEvent::SendOnStream` の処理方法
 ///
 /// 送信半がある場合は、メッセージと必要な FIN の送出を試みる。FIN が失敗した場合は、
@@ -1461,34 +1473,6 @@ fn plan_send_on_stream(send_present: bool, fin: bool) -> SendOnStreamStep {
 
 /// peer 起点の bidi request stream の終端を Session へ通知済みの記録
 ///
-/// peer の cancel (draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and
-/// Rejection)) では、RESET_STREAM (受信方向) と STOP_SENDING (送信方向) が対で届く。
-/// 同じ cancel で request の終端を 2 回 Session へ通知すると、subscription では未知 id
-/// としてセッションを閉じ、fetch / track_status では `RequestTerminated` が重複するため、
-/// 必ず 1 回に抑える。
-/// 記録は request の回収 (`closed_request_streams` からの削除) 後も保持する。
-/// 回収後に遅れて届く STOP_SENDING で再通知しないためである。
-/// 長寿命セッションでは request 数に比例して増えるが、1 件あたり 8 バイトであり、
-/// 二重通知でセッションを閉じさせないことを優先して上限は設けない。
-#[derive(Debug, Default)]
-struct TerminatedRequestStreams {
-    notified: HashSet<u64>,
-}
-
-impl TerminatedRequestStreams {
-    /// 終端を Session へ通知済みか
-    fn is_notified(&self, request_id: u64) -> bool {
-        self.notified.contains(&request_id)
-    }
-
-    /// 終端を Session へ通知済みとして記録する
-    ///
-    /// 記録は通知に成功したときだけ行う (失敗した場合は後着の close 通知で再試行する)。
-    fn mark_notified(&mut self, request_id: u64) {
-        self.notified.insert(request_id);
-    }
-}
-
 /// WebTransport セッションの終了を待つ
 ///
 /// QUIC 直接接続と QMux は WebTransport のセッションを持たないため、完了しない future を
@@ -1746,7 +1730,7 @@ fn request_id_of(message: &ControlMessage) -> Option<u64> {
 
 /// Token 構造を AUTHORIZATION_TOKEN (0x03) のメッセージパラメータへ変換する (変換の 2 段目)
 ///
-/// Token 構造の組み立ては [`c4m_authorization_token`] が行う (1 段目)。
+/// Token 構造の組み立ては [`AuthorizationToken::cat_use_value`] が行う (1 段目)。
 /// SETUP の AUTHORIZATION_TOKEN は option、メッセージのそれはパラメータであり、
 /// 2 段目は共有できない。
 fn authorization_parameter(token: &AuthorizationToken) -> MessageParameter {
@@ -1783,7 +1767,7 @@ fn authorization_parameter(token: &AuthorizationToken) -> MessageParameter {
 /// PUBLISH (`publish_track`) / SUBSCRIBE (`subscribe_track_inner`) / FETCH (`fetch`) /
 /// REQUEST_UPDATE (`send_request_update`) は本関数の単一経路でトークンを付与する。
 /// 送信経路を追加するときも本関数を通すこと。なお SETUP は `establish_*` の `cat_tokens`
-/// 引数から `crate::build_setup_options` が option として組み立てる別経路である。
+/// 引数から `shiguredo_moqt::parameter::build_client_setup_options` が option として組み立てる別経路である。
 fn with_auth_parameters(
     mut parameters: MessageParameters,
     tokens: &[AuthorizationToken],
@@ -1846,8 +1830,12 @@ impl MoqtClient {
         let mut control_send = handle.open_send_stream().await?;
 
         // Session を生成 (初期の SendControl(Setup) イベントが積まれる)
-        let options =
-            crate::build_setup_options(Some(path), Some(authority), impl_name, cat_tokens);
+        let options = shiguredo_moqt::parameter::build_client_setup_options(
+            Some(path),
+            Some(authority),
+            impl_name,
+            cat_tokens,
+        );
         let mut session = Session::new_client(MoqtTransport::Quic, options)?;
 
         // SETUP を取り出して送信する
@@ -1926,8 +1914,12 @@ impl MoqtClient {
         let mut control_send = handle.open_send_stream().await?;
 
         // Session を生成 (初期の SendControl(Setup) イベントが積まれる)
-        let options =
-            crate::build_setup_options(Some(path), Some(authority), impl_name, cat_tokens);
+        let options = shiguredo_moqt::parameter::build_client_setup_options(
+            Some(path),
+            Some(authority),
+            impl_name,
+            cat_tokens,
+        );
         let mut session = Session::new_client(MoqtTransport::Qmux, options)?;
 
         // SETUP を取り出して送信する
@@ -1997,7 +1989,9 @@ impl MoqtClient {
         };
         let mut control_send = SendStream::WtH3(wt_send);
 
-        let options = crate::build_setup_options(None, None, impl_name, cat_tokens);
+        let options = shiguredo_moqt::parameter::build_client_setup_options(
+            None, None, impl_name, cat_tokens,
+        );
         let mut session = Session::new_client(MoqtTransport::WebTransport, options)?;
 
         let setup_msg = pop_send_control(&mut session)?;
@@ -2089,7 +2083,9 @@ impl MoqtClient {
         };
         let mut control_send = SendStream::WtH2(wt_send);
 
-        let options = crate::build_setup_options(None, None, impl_name, cat_tokens);
+        let options = shiguredo_moqt::parameter::build_client_setup_options(
+            None, None, impl_name, cat_tokens,
+        );
         let mut session = Session::new_client(MoqtTransport::WebTransport, options)?;
 
         let setup_msg = pop_send_control(&mut session)?;
@@ -2245,7 +2241,7 @@ impl MoqtClient {
         let data_plane = DataPlaneHandle::new(
             Arc::clone(&session),
             Arc::new(StopSendingSignals::default()),
-            Arc::new(StdMutex::new(PendingFillHeaders::default())),
+            Arc::new(StdMutex::new(PendingFillHeaders::new())),
         );
         let driver = Box::new(SessionDriver {
             session: Arc::clone(&session),
@@ -2258,7 +2254,6 @@ impl MoqtClient {
             stop_sending_rx,
             data_plane: data_plane.clone(),
             outgoing_fetch_streams: HashMap::new(),
-            terminated_request_streams: TerminatedRequestStreams::default(),
             incoming_requests: VecDeque::new(),
             incoming_updates: VecDeque::new(),
             notable_events: VecDeque::new(),
@@ -2271,7 +2266,7 @@ impl MoqtClient {
         Ok(Self {
             auth_tokens: cat_tokens
                 .iter()
-                .map(|token_value| c4m_authorization_token(token_value.as_slice()))
+                .map(|token_value| AuthorizationToken::cat_use_value(token_value.as_slice()))
                 .collect(),
             tick_epoch: Instant::now(),
             wt_session_state,
@@ -3487,19 +3482,14 @@ impl SessionDriver {
                                 self.drain_events().await?;
                             }
                             StreamRead::Closed(end) => {
-                                // peer の RESET_STREAM / FIN による終端。
-                                // STOP_SENDING 側の検知が先に Session へ終端を通知している場合
-                                // (同じ cancel に対して RESET_STREAM と STOP_SENDING が
-                                // 対で届く) は、2 回目の通知を no-op にする。
-                                let first_notification =
-                                    !self.terminated_request_streams.is_notified(rid);
+                                // peer の RESET_STREAM / FIN による終端。同じ cancel に対する
+                                // RESET_STREAM と STOP_SENDING の 2 回目の通知は Session が
+                                // no-op で吸収する。
                                 // 回収済み request (malformed 終端後など) への遅延 close は Session が
                                 // no-op 吸収するため、回収対象として登録しない (登録すると誰も除去できない)
                                 let register_for_cleanup = {
                                     let mut session = lock_session(&self.session);
-                                    if first_notification
-                                        && session.recv_request_stream_closed(rid, end).is_err()
-                                    {
+                                    if session.recv_request_stream_closed(rid, end).is_err() {
                                         false
                                     } else {
                                         // 正常に終端した request と、STOP_SENDING 側で終端済みの
@@ -3744,8 +3734,7 @@ impl SessionDriver {
     /// Session が request を保持している場合に限り通知する。回収済みの request への
     /// `recv_request_stream_closed` は未知 id としてセッションを閉じるため、
     /// peer の STOP_SENDING だけでセッションを終わらせない。
-    /// RESET_STREAM と対で届いた場合の二重通知は
-    /// [`TerminatedRequestStreams`] で防ぐ。
+    /// 同じ cancel の RESET_STREAM と対で届いた場合の二重通知は Session が no-op で吸収する。
     async fn terminate_request_stream_by_stop_sending(
         &mut self,
         request_id: u64,
@@ -3757,32 +3746,25 @@ impl SessionDriver {
                 || session.fetch(request_id).is_some()
                 || session.track_status_request(request_id).is_some()
         };
-        if !known || self.terminated_request_streams.is_notified(request_id) {
+        if !known {
             return Ok(());
         }
-        let notified = {
+        {
             let mut session = lock_session(&self.session);
             // 受信方向の RESET_STREAM と同じ終端として扱う。STOP_SENDING には
-            // Reliable Size が無いため `reliable_size` は None を渡す
-            match session.recv_request_stream_closed(
+            // Reliable Size が無いため `reliable_size` は None を渡す。
+            // 同じ cancel の 2 回目の通知は Session が no-op で吸収する
+            if let Err(e) = session.recv_request_stream_closed(
                 request_id,
                 RequestStreamEnd::Reset {
                     error_code,
                     reliable_size: None,
                 },
             ) {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to terminate the request stream for STOP_SENDING (request_id={request_id}): {e}"
-                    );
-                    false
-                }
+                tracing::warn!(
+                    "Failed to terminate the request stream for STOP_SENDING (request_id={request_id}): {e}"
+                );
             }
-        };
-        if notified {
-            // 通知に成功したときだけ記録する。失敗した場合は後着の close 通知で再試行する
-            self.terminated_request_streams.mark_notified(request_id);
         }
         // 回収対象 (`closed_request_streams`) への登録は bidi request stream の close 通知
         // (`pump_once` の Closed 分岐) に委ねる。仕様適合な cancel は相手の送信方向を
@@ -4156,15 +4138,8 @@ impl SessionDriver {
 fn forget_ready_requests(session: &mut Session, closed_request_streams: &HashSet<u64>) -> Vec<u64> {
     let mut forgotten = Vec::new();
     for request_id in closed_request_streams.iter().copied() {
-        let subscription_forgettable =
-            session
-                .subscription(request_id)
-                .is_some_and(|subscription| {
-                    should_forget_subscription(
-                        subscription.cleanup_ready(),
-                        subscription.pending_publish_done,
-                    )
-                });
+        // 保留中の PUBLISH_DONE がある間は Session が cleanup 不可を返す
+        let subscription_forgettable = session.subscription_cleanup_ready(request_id) == Some(true);
         if subscription_forgettable && session.forget_subscription(request_id).is_some() {
             forgotten.push(request_id);
             continue;
@@ -4365,8 +4340,8 @@ mod tests {
             );
         }
         let tokens = vec![
-            c4m_authorization_token(&[0xff, 0x00]),
-            c4m_authorization_token(&[0x01, 0x02, 0x03]),
+            AuthorizationToken::cat_use_value(&[0xff, 0x00]),
+            AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
         ];
         let mut base = MessageParameters::new();
         base.push(MessageParameter {
@@ -4508,7 +4483,7 @@ mod tests {
         // 送信経路の共通ヘルパはクレームで選別せず付与する
         let parameters = with_auth_parameters(
             MessageParameters::new(),
-            &[c4m_authorization_token(&token_value)],
+            &[AuthorizationToken::cat_use_value(&token_value)],
         );
         assert_eq!(
             parameters.len(),
@@ -4714,50 +4689,6 @@ mod tests {
         assert!(!is_notable_event(&SessionEvent::Established));
     }
 
-    /// 保留中の PUBLISH_DONE がある subscription は破棄しない
-    ///
-    /// `Session::forget_subscription` は保留中の PUBLISH_DONE も破棄するため、破棄すると
-    /// REQUEST_UPDATE を拒否した publisher が §9.5.1 の MUST で送る PUBLISH_DONE
-    /// (UPDATE_FAILED) を失う。保留が無ければ Session の cleanup 判定に従う。
-    #[test]
-    fn pending_publish_done_blocks_subscription_cleanup() {
-        let stream_count = 3;
-        assert!(
-            !should_forget_subscription(true, Some(stream_count)),
-            "保留中の PUBLISH_DONE がある間は破棄しないこと"
-        );
-        assert!(
-            !should_forget_subscription(false, Some(stream_count)),
-            "保留中は cleanup_ready が true でも破棄しないこと"
-        );
-        assert!(
-            should_forget_subscription(true, None),
-            "保留が無ければ cleanup_ready に従って破棄すること"
-        );
-        assert!(
-            !should_forget_subscription(false, None),
-            "cleanup_ready が false なら破棄しないこと"
-        );
-    }
-
-    /// 終端通知済みの記録は request_id 単位で独立している
-    ///
-    /// peer の cancel では RESET_STREAM (受信方向) と STOP_SENDING (送信方向) が対で届く
-    /// (draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection))。
-    /// 2 回目の通知でセッションを閉じさせないため、記録済みの request だけを
-    /// 通知済みとして扱うことを固定する。記録は通知に成功したときだけ行う。
-    #[test]
-    fn terminated_request_streams_notifies_once() {
-        let mut streams = TerminatedRequestStreams::default();
-        assert!(!streams.is_notified(7), "記録前は未通知であること");
-        streams.mark_notified(7);
-        assert!(streams.is_notified(7), "記録後は通知済みであること");
-        assert!(
-            !streams.is_notified(8),
-            "別の request は独立して未通知のままであること"
-        );
-    }
-
     /// fill 配信の指示がアプリへ配送されること
     ///
     /// `SessionEvent::OpenFillFetchStream` は「FILL_PARAMETERS 付き SUBSCRIBE / REQUEST_UPDATE
@@ -4867,7 +4798,7 @@ mod tests {
 
     fn test_data_plane() -> (DataPlaneHandle, Arc<StdMutex<PendingFillHeaders>>) {
         let session = established_client_session();
-        let pending = Arc::new(StdMutex::new(PendingFillHeaders::default()));
+        let pending = Arc::new(StdMutex::new(PendingFillHeaders::new()));
         let handle = DataPlaneHandle::new(
             session,
             Arc::new(StopSendingSignals::default()),
@@ -4906,7 +4837,7 @@ mod tests {
             other => panic!("PUBLISH の受理待ちとして保留すること: {other:?}"),
         };
         assert_eq!(
-            lock_pending_fill_headers(&pending).entries.len(),
+            lock_pending_fill_headers(&pending).state.len(),
             1,
             "保留が 1 件登録されること"
         );
@@ -4933,7 +4864,7 @@ mod tests {
             "PUBLISH の受理後に FETCH_HEADER が受理されること"
         );
         assert!(
-            lock_pending_fill_headers(&pending).entries.is_empty(),
+            lock_pending_fill_headers(&pending).state.is_empty(),
             "受理した保留は残らないこと"
         );
         handle
@@ -4971,7 +4902,7 @@ mod tests {
             "期限超過で破棄されること"
         );
         assert!(
-            lock_pending_fill_headers(&pending).entries.is_empty(),
+            lock_pending_fill_headers(&pending).state.is_empty(),
             "破棄した保留は残らないこと"
         );
         // Session の会計から外れているため、終端通知は unknown stream id になる
@@ -5011,7 +4942,7 @@ mod tests {
             );
         }
         assert_eq!(
-            lock_pending_fill_headers(&pending).entries.len(),
+            lock_pending_fill_headers(&pending).state.len(),
             MAX_PENDING_FILL_HEADERS,
             "上限まで保留されること"
         );
@@ -5027,7 +4958,7 @@ mod tests {
             "上限超過では保留せず破棄させること"
         );
         assert_eq!(
-            lock_pending_fill_headers(&pending).entries.len(),
+            lock_pending_fill_headers(&pending).state.len(),
             MAX_PENDING_FILL_HEADERS,
             "上限超過分は保留に加えないこと"
         );
@@ -5067,7 +4998,7 @@ mod tests {
             "未登録のままなら破棄されること"
         );
         assert!(
-            lock_pending_fill_headers(&pending).entries.is_empty(),
+            lock_pending_fill_headers(&pending).state.is_empty(),
             "破棄した保留は残らないこと"
         );
         assert!(
@@ -5195,7 +5126,7 @@ mod tests {
             control.await.expect("制御側のタスクが正常に終了すること");
         }
         assert!(
-            lock_pending_fill_headers(&pending).entries.is_empty(),
+            lock_pending_fill_headers(&pending).state.is_empty(),
             "解決済みの保留が残らないこと"
         );
         assert_eq!(

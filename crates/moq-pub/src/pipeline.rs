@@ -8,16 +8,15 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shiguredo_audio_device::AudioFrameOwned;
+use shiguredo_moqt::fetch_cache::{FetchPlan, FetchResponseEntry, MediaCache};
+use shiguredo_moqt::moqt_uri::{ServerUrl, same_session_url};
 use shiguredo_moqt::{
     audio_clock::{AudioTimestampClock, AudioTimestampOffsetStats},
     error::{
         REQUEST_DOES_NOT_EXIST, REQUEST_INVALID_FILTER, REQUEST_INVALID_RANGE,
         REQUEST_NOT_SUPPORTED,
     },
-    loc::{
-        LocProperties, LocProperty, LocPropertyValue, PROP_AUDIO_CONFIG, PROP_TIMESCALE,
-        PROP_TIMESTAMP, PROP_VIDEO_CONFIG, PROP_VIDEO_FRAME_MARKING,
-    },
+    loc::LocProperties,
     media_clock::WallClockMapper,
     message::ControlMessage,
     message::Fetch,
@@ -37,11 +36,20 @@ use shiguredo_moqt::{
         TrackPropertyValue,
     },
 };
+// テストのフィクスチャ (URL のパース) だけで使う
+#[cfg(test)]
+use shiguredo_moqt::moqt_uri::parse_url;
+use shiguredo_moqt::msf::catalog_builder::{
+    AudioTrackParams, CATALOG_PUBLISHER_PRIORITY, CatalogSyncParams, VideoTrackParams,
+    build_catalog_json,
+};
+use shiguredo_moqt::msf::group::{
+    GopTracker, accepts_new_group_request, catalog_max_duration_ms, keyframe_interval_frames,
+};
 use shiguredo_video_device::VideoFrameOwned;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::audio_capture;
-use crate::cache;
 use crate::capture;
 use crate::catalog;
 use crate::cli::{Config, VideoCodec};
@@ -57,7 +65,6 @@ use crate::encoder::{self, EncodedFrame};
 use crate::error::{Error, Result};
 use crate::fake_audio_capture;
 use crate::fake_capture;
-use crate::gop;
 use crate::group_id;
 use crate::mp4;
 use crate::stream_writer::SubgroupWriter;
@@ -69,8 +76,8 @@ use tokio_moq::moqt_client::{
 use tokio_moq::transport::{self, StreamHandle};
 use tokio_moq::webtransport::WtSessionState;
 use tokio_moq::{
-    ConnectParams, MigrationDeadline, MigrationLimiter, MigrationScope, RetryPolicy, ServerUrl,
-    Transport, connect_with_retry,
+    ConnectParams, MigrationDeadline, MigrationLimiter, MigrationScope, RetryPolicy, Transport,
+    connect_with_retry,
 };
 
 /// 映像キャプチャの寿命管理
@@ -347,7 +354,7 @@ fn subscribe_ok_properties(
 /// トラック宛てであっても、キーフレームを強制できない経路 (MP4 パススルー) では扱わない。
 /// 値が 0 (購読者が Group の情報を持たない) か、現在の Group より大きいときだけ受け付ける
 /// (draft-ietf-moq-transport-23 §9.19.19)。受け付けない要求は debug ログに残す。
-/// 呼び出し側は購読が成立した後に [`gop::GopTracker::request_new_group`] を呼ぶ。
+/// 呼び出し側は購読が成立した後に [`GopTracker::request_new_group`] を呼ぶ。
 fn accepted_new_group_request(
     can_force_keyframe: bool,
     parameters: &MessageParameters,
@@ -361,7 +368,7 @@ fn accepted_new_group_request(
         );
         return None;
     }
-    if gop::accepts_new_group_request(next_group_id, started_video_group_id) {
+    if accepts_new_group_request(next_group_id, started_video_group_id) {
         return Some(next_group_id);
     }
     tracing::debug!(
@@ -383,7 +390,7 @@ struct CatalogContext {
     /// 映像トラック名
     track_name: String,
     /// 音声・映像で共通の同期用メタデータ
-    sync: catalog::CatalogSyncParams,
+    sync: CatalogSyncParams,
     /// カタログに載せる映像トラック (映像を配信しない場合は `None`)
     video: Option<CatalogVideoTrack>,
     /// カタログに載せる音声トラック (音声を配信しない場合は `None`)
@@ -430,15 +437,10 @@ struct CatalogAudioTrack {
 impl CatalogContext {
     /// カタログの track パラメータを組み立てる
     ///
-    /// 戻り値は [`catalog::VideoTrackParams`] と [`catalog::AudioTrackParams`] であり、
+    /// 戻り値は [`VideoTrackParams`] と [`AudioTrackParams`] であり、
     /// どちらも `self` の文字列を借用する。
-    fn track_params(
-        &self,
-    ) -> (
-        Option<catalog::VideoTrackParams<'_>>,
-        Option<catalog::AudioTrackParams<'_>>,
-    ) {
-        let video = self.video.as_ref().map(|video| catalog::VideoTrackParams {
+    fn track_params(&self) -> (Option<VideoTrackParams<'_>>, Option<AudioTrackParams<'_>>) {
+        let video = self.video.as_ref().map(|video| VideoTrackParams {
             track_name: &self.track_name,
             namespace: &self.namespace_text,
             codec: &video.codec,
@@ -450,7 +452,7 @@ impl CatalogContext {
             stream_mapping: video.stream_mapping,
             video_config_in_objects: video.video_config_in_objects,
         });
-        let audio = self.audio.as_ref().map(|audio| catalog::AudioTrackParams {
+        let audio = self.audio.as_ref().map(|audio| AudioTrackParams {
             track_name: AUDIO_TRACK_NAME,
             namespace: &self.namespace_text,
             codec: &audio.codec,
@@ -468,7 +470,8 @@ impl CatalogContext {
     /// 送信は行わない (送信は [`catalog::send_catalog`] / [`republish_catalog_at_group`])。
     fn json(&self, cat_tokens: &[Vec<u8>]) -> Result<Vec<u8>> {
         let (video, audio) = self.track_params();
-        catalog::build_catalog_json(video.as_ref(), audio.as_ref(), self.sync, cat_tokens)
+        build_catalog_json(video.as_ref(), audio.as_ref(), self.sync, cat_tokens)
+            .map_err(Error::from)
     }
 }
 
@@ -476,7 +479,7 @@ impl CatalogContext {
 ///
 /// キーフレームを時間ベースで要求する経路では、Group が 1 キーフレーム間隔で進む。
 /// Group 長の宣言は、時間ベースの判定が境界のフレームで行われることを踏まえた
-/// [`gop::catalog_max_duration_ms`] の値にし、`maxGopDuration` と `maxGroupDuration` の
+/// [`catalog_max_duration_ms`] の値にし、`maxGopDuration` と `maxGroupDuration` の
 /// 両方へ同じ値を載せる (draft-ietf-moq-msf-02 §5.2.25 / §5.2.26)。
 ///
 /// `stream_mapping` は配信設定 `--stream-mapping` の値であり、Group 長の宣言とは独立して
@@ -505,7 +508,7 @@ fn catalog_video_track(
         bitrate,
         // 時間ベースの判定は入力フレームの Timestamp の差分で行うため、宣言は公称 fps で
         // 境界の 1 フレーム分を見込んだ値にする
-        max_group_duration_ms: Some(gop::catalog_max_duration_ms(fps, gop_duration_ms)),
+        max_group_duration_ms: Some(catalog_max_duration_ms(fps, gop_duration_ms)),
         stream_mapping,
         video_config_in_objects,
     }
@@ -1184,7 +1187,7 @@ struct PublisherPipelineState<'a> {
     video_object_id: &'a mut u64,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     next_peer_alias: &'a mut u64,
-    gop_tracker: &'a mut gop::GopTracker,
+    gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,
     audio_pcm_buf: &'a mut Vec<i16>,
     audio_fade_pending: &'a mut Option<(Vec<i16>, u64)>,
@@ -1195,7 +1198,7 @@ struct PublisherPipelineState<'a> {
     audio_timeline: &'a mut AudioCaptureTimeline,
     pending_video_timestamps: &'a mut VecDeque<u64>,
     audio_stats_logged_ms: &'a mut u64,
-    media_cache: &'a mut cache::MediaCache,
+    media_cache: &'a mut MediaCache,
     tick_interval: &'a mut tokio::time::Interval,
     catalog_republish_interval: &'a mut tokio::time::Interval,
     migration_rx: &'a mut Option<
@@ -1326,7 +1329,6 @@ async fn handle_wt_session_state(
 struct TickContext<'a> {
     client: &'a mut MoqtClient,
     config: &'a mut Config,
-    start: &'a mut Instant,
     audio_stats_logged_ms: &'a mut u64,
     audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     video_group_id: &'a mut u64,
@@ -1334,10 +1336,13 @@ struct TickContext<'a> {
 }
 /// 100 ms tick の定期処理
 fn handle_tick(state: &mut PublisherPipelineState<'_>) {
+    // 保持の期限判定に使う時計を進める。保持の追加と FETCH 応答の判断は、その間に
+    // 届く入力と同じループで行うため、tick の時刻で十分な粒度になる
+    let now_ms = Instant::now().duration_since(*state.start).as_millis() as u64;
+    state.media_cache.tick(now_ms);
     let context = TickContext {
         client: &mut *state.client,
         config: &mut *state.config,
-        start: &mut *state.start,
         audio_stats_logged_ms: &mut *state.audio_stats_logged_ms,
         audio_publish_catch_up: &mut *state.audio_publish_catch_up,
         video_group_id: &mut *state.video_group_id,
@@ -1346,13 +1351,11 @@ fn handle_tick(state: &mut PublisherPipelineState<'_>) {
     let TickContext {
         client,
         config,
-        start,
         audio_stats_logged_ms,
         audio_publish_catch_up,
         video_group_id,
         audio_frame_count,
     } = context;
-    let now_ms = Instant::now().duration_since(*start).as_millis() as u64;
     client.tick_now();
     // 音声の遅れがどの段で溜まっているかを定期的に 1 行で出す。遅れが伸びている
     // 途中でも読めるようにするため、チャンクを捨てたときのログとは別に出す
@@ -1473,12 +1476,12 @@ struct VideoInputContext<'a> {
     current_video_writer: &'a mut Option<SubgroupWriter>,
     video_object_id: &'a mut u64,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
-    gop_tracker: &'a mut gop::GopTracker,
+    gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,
     video_clock: &'a mut WallClockMapper,
     capture_residuals: &'a mut CaptureClockResiduals,
     pending_video_timestamps: &'a mut VecDeque<u64>,
-    media_cache: &'a mut cache::MediaCache,
+    media_cache: &'a mut MediaCache,
     video_publish_target: &'a mut Option<PublishTarget>,
     video_request_id: &'a mut Option<u64>,
     data_plane: &'a mut DataPlaneHandle,
@@ -1975,7 +1978,7 @@ struct AudioInputContext<'a> {
     audio_clock: &'a mut AudioTimestampClock,
     capture_residuals: &'a mut CaptureClockResiduals,
     audio_timeline: &'a mut AudioCaptureTimeline,
-    media_cache: &'a mut cache::MediaCache,
+    media_cache: &'a mut MediaCache,
     audio_publish_target: &'a mut Option<PublishTarget>,
     audio_request_id: &'a mut Option<u64>,
     data_plane: &'a mut DataPlaneHandle,
@@ -1997,7 +2000,7 @@ struct AudioFadeContext<'a> {
     audio_request_id: &'a mut Option<u64>,
     audio_group_id: &'a mut u64,
     namespace: &'a mut TrackNamespace,
-    media_cache: &'a mut cache::MediaCache,
+    media_cache: &'a mut MediaCache,
     audio_config: &'a mut Option<Vec<u8>>,
     client: &'a mut MoqtClient,
 }
@@ -2166,7 +2169,7 @@ struct AudioProcessContext<'a> {
     audio_fade_pending: &'a mut Option<(Vec<i16>, u64)>,
     audio_fade_next_head: &'a mut bool,
     audio_timeline: &'a mut AudioCaptureTimeline,
-    media_cache: &'a mut cache::MediaCache,
+    media_cache: &'a mut MediaCache,
     audio_publish_target: &'a mut Option<PublishTarget>,
     audio_request_id: &'a mut Option<u64>,
     data_plane: &'a mut DataPlaneHandle,
@@ -2353,7 +2356,7 @@ struct AudioSendContext<'a> {
     config: &'a mut Config,
     namespace: &'a mut TrackNamespace,
     audio_config_sent: &'a mut bool,
-    media_cache: &'a mut cache::MediaCache,
+    media_cache: &'a mut MediaCache,
     audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     audio_publish_target: &'a mut Option<PublishTarget>,
     audio_request_id: &'a mut Option<u64>,
@@ -2511,7 +2514,7 @@ struct AudioDatagramContext<'a> {
     config: &'a mut Config,
     namespace: &'a mut TrackNamespace,
     audio_config_sent: &'a mut bool,
-    media_cache: &'a mut cache::MediaCache,
+    media_cache: &'a mut MediaCache,
     audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     audio_publish_target: &'a mut Option<PublishTarget>,
     audio_request_id: &'a mut Option<u64>,
@@ -2523,7 +2526,7 @@ struct AudioDatagramContext<'a> {
 struct AudioStreamContext<'a> {
     namespace: &'a mut TrackNamespace,
     audio_config_sent: &'a mut bool,
-    media_cache: &'a mut cache::MediaCache,
+    media_cache: &'a mut MediaCache,
     audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     audio_publish_target: &'a mut Option<PublishTarget>,
     audio_request_id: &'a mut Option<u64>,
@@ -2693,7 +2696,7 @@ struct AudioDeliverContext<'a> {
     config: &'a mut Config,
     namespace: &'a mut TrackNamespace,
     audio_config_sent: &'a mut bool,
-    media_cache: &'a mut cache::MediaCache,
+    media_cache: &'a mut MediaCache,
     audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     audio_publish_target: &'a mut Option<PublishTarget>,
     audio_request_id: &'a mut Option<u64>,
@@ -3112,9 +3115,9 @@ struct NextEventContext<'a> {
     current_video_writer: &'a mut Option<SubgroupWriter>,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     next_peer_alias: &'a mut u64,
-    gop_tracker: &'a mut gop::GopTracker,
+    gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,
-    media_cache: &'a mut cache::MediaCache,
+    media_cache: &'a mut MediaCache,
     migration_task: &'a mut Option<tokio::task::JoinHandle<()>>,
     request_migration_tx: &'a mut tokio::sync::mpsc::Sender<RequestMigrationEvent>,
     request_migration_tasks: &'a mut Vec<tokio::task::JoinHandle<()>>,
@@ -3494,7 +3497,7 @@ async fn handle_goaway_event(
         Ok(Some(target)) => {
             match goaway_action(
                 target.scope,
-                tokio_moq::same_session_url(&target.url, &context.config.url),
+                same_session_url(&target.url, &context.config.url),
             ) {
                 GoawayAction::RepublishRequest(request_id) => {
                     republish_request_on_goaway(context, request_id).await
@@ -3683,7 +3686,7 @@ async fn handle_publisher_session_event(
                             location.group_id,
                             location.object_id,
                             context.catalog_json,
-                            catalog::CATALOG_PUBLISHER_PRIORITY,
+                            CATALOG_PUBLISHER_PRIORITY,
                         )
                         .await
                     {
@@ -3833,7 +3836,7 @@ struct MigrationResultContext<'a> {
     catalog_json: &'a mut Vec<u8>,
     current_video_writer: &'a mut Option<SubgroupWriter>,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
-    gop_tracker: &'a mut gop::GopTracker,
+    gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,
     migration_task: &'a mut Option<tokio::task::JoinHandle<()>>,
     request_migration_rx: &'a mut tokio::sync::mpsc::Receiver<RequestMigrationEvent>,
@@ -4156,7 +4159,7 @@ struct RequestMigrationContext<'a> {
     catalog_json: &'a mut Vec<u8>,
     current_video_writer: &'a mut Option<SubgroupWriter>,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
-    gop_tracker: &'a mut gop::GopTracker,
+    gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,
     request_migration_sessions: &'a mut HashMap<String, SideSessionSlot>,
     migrating_tracks: &'a mut Vec<PublishTrack>,
@@ -4601,8 +4604,7 @@ fn prepare_video_encoder(config: &Config, inputs: &PreparedInputs) -> Result<Pre
     let encoder = if config.video_enabled && inputs.mp4_reader.is_none() {
         // エンコーダへ渡すキーフレーム間隔は、時間ベースの要求が効かない場合の安全弁として
         // `--gop-duration` から逆算する
-        let keyframe_interval_frames =
-            gop::keyframe_interval_frames(encode_fps, config.gop_duration_ms);
+        let keyframe_interval_frames = keyframe_interval_frames(encode_fps, config.gop_duration_ms);
         let enc = match config.video_codec {
             VideoCodec::Av1 => encoder::VideoEncoder::Av1(Box::new(encoder::av1::Av1Encoder::new(
                 encode_width,
@@ -4892,7 +4894,7 @@ async fn prepare_catalog(
         namespace_text: std::mem::take(&mut connected.namespace_text),
         track_name: config.track_name.clone(),
         // 音声と映像を同じ時間軸で再生するため、両トラックへ同じ値を載せる
-        sync: catalog::CatalogSyncParams {
+        sync: CatalogSyncParams {
             render_group: CATALOG_RENDER_GROUP,
             target_latency_ms: u64::from(config.target_latency_ms),
         },
@@ -5075,7 +5077,7 @@ struct PublisherLoopState {
     ///
     /// キーフレームの要求はエンコーダを使う経路 (live capture / MP4 再エンコード) でだけ
     /// 行い、MP4 パススルーでは Group 長の観測 (debug ログ) にだけ使う。
-    gop_tracker: gop::GopTracker,
+    gop_tracker: GopTracker,
     /// セッション終了を観測してループを抜けたかどうか
     ///
     /// 後始末の失敗をセッション終了に伴う失敗として扱うために使う。セッション終了後の
@@ -5128,7 +5130,7 @@ struct PublisherLoopState {
     /// subscriber の FETCH に配る Object と End of Unknown Range を決めるために使う
     /// (draft-ietf-moq-transport-23 §3.2 (Fetch))。GOAWAY で session を移行しても保持は
     /// 続ける (移行先の購読者も直近の Object を FETCH で取得できる)。
-    media_cache: cache::MediaCache,
+    media_cache: MediaCache,
     /// ループの tick
     tick_interval: tokio::time::Interval,
     /// カタログの送り直しの tick
@@ -5210,7 +5212,7 @@ impl PublisherLoopState {
             video_object_id: 0,
             peer_subscriptions: Vec::new(),
             next_peer_alias: AUDIO_TRACK_ALIAS + 1,
-            gop_tracker: gop::GopTracker::new(gop_duration_ms),
+            gop_tracker: GopTracker::new(gop_duration_ms),
             session_ended: false,
             audio_pcm_buf: Vec::new(),
             audio_fade_pending: None,
@@ -5224,7 +5226,7 @@ impl PublisherLoopState {
             audio_stats_logged_ms: 0,
             audio_publish_catch_up: AudioPublishCatchUp::new(),
             audio_catch_up_logged_dropped_frames: 0,
-            media_cache: cache::MediaCache::new(cache_duration_ms),
+            media_cache: MediaCache::new(cache_duration_ms),
             tick_interval: new_tick_interval(),
             catalog_republish_interval: new_catalog_republish_interval(),
             migration_rx: None,
@@ -5595,7 +5597,7 @@ fn track_migrated(
 /// 同じ side session を共有する移行先 URL のキーを作る
 ///
 /// 1 本の side session を共有できるのは、接続先が同じ URL の PUBLISH だけである。
-/// [`tokio_moq::same_session_url`] と同じく authority、path、fragment で識別する。
+/// [`shiguredo_moqt::moqt_uri::same_session_url`] と同じく authority、path、fragment で識別する。
 /// fragment まで含めるのは、MSF fragment が track の namespace と認可トークン (cat) を
 /// 変えうるためである。path は空か `/` で始まるため、authority との境界は曖昧にならない。
 ///
@@ -6095,7 +6097,7 @@ async fn republish_request_on_current_session(
     audio_request_id: &mut Option<u64>,
     catalog_request_id: &mut u64,
     current_video_writer: &mut Option<SubgroupWriter>,
-    gop_tracker: &mut gop::GopTracker,
+    gop_tracker: &mut GopTracker,
 ) -> Result<PublishTrack> {
     match kind {
         PublishTrack::Video => {
@@ -6877,9 +6879,9 @@ async fn serve_peer_request(
     request: IncomingRequest,
     config: &Config,
     catalog: CatalogState<'_>,
-    gop_tracker: &mut gop::GopTracker,
+    gop_tracker: &mut GopTracker,
     started_video_group_id: Option<u64>,
-    media_cache: &mut cache::MediaCache,
+    media_cache: &mut MediaCache,
     next_peer_alias: &mut u64,
 ) -> Result<Option<AcceptedPeerSubscribe>> {
     let request_id = request.request_id;
@@ -7014,7 +7016,7 @@ async fn serve_peer_request(
                                 catalog.location.object_id,
                                 catalog.json,
                                 None,
-                                catalog::CATALOG_PUBLISHER_PRIORITY,
+                                CATALOG_PUBLISHER_PRIORITY,
                             )
                             .await?;
                         tracing::info!(
@@ -7087,7 +7089,7 @@ fn fetch_ok_parameters(largest_in_range: Option<Location>) -> MessageParameters 
 ///
 /// Largest Object が無い (まだ 1 件も publish していない) track でも、境界の解決を Session と
 /// 揃えて先頭側に解決する。この場合に配れる Object は無く、応答は
-/// [`cache::FetchPlan::NoPublishedObjects`] として決まり、呼び出し側が
+/// [`FetchPlan::NoPublishedObjects`] として決まり、呼び出し側が
 /// `REQUEST_INVALID_RANGE` で拒否する (draft-ietf-moq-transport-23 §3.2 (Fetch))。
 ///
 /// 戻り値の `end` は Largest Object でクランプ済みなので、`largest == end` が
@@ -7119,21 +7121,21 @@ fn fetch_request_range(
 
 /// FETCH 計画のログ用の種別名を返す
 ///
-/// [`cache::FetchPlan::Serve`] は保持 Object の payload を `Debug` に含むため、
+/// [`FetchPlan::Serve`] は保持 Object の payload を `Debug` に含むため、
 /// ログには種別名だけを出す。
-fn fetch_plan_kind(plan: &cache::FetchPlan<'_>) -> &'static str {
+fn fetch_plan_kind(plan: &FetchPlan<'_>) -> &'static str {
     match plan {
-        cache::FetchPlan::NoPublishedObjects => "no_published_objects",
-        cache::FetchPlan::UnsupportedGroupOrder => "unsupported_group_order",
-        cache::FetchPlan::EmptyRange => "empty_range",
-        cache::FetchPlan::AllUnknown { .. } => "all_unknown",
-        cache::FetchPlan::Serve { .. } => "serve",
+        FetchPlan::NoPublishedObjects => "no_published_objects",
+        FetchPlan::UnsupportedGroupOrder => "unsupported_group_order",
+        FetchPlan::EmptyRange => "empty_range",
+        FetchPlan::AllUnknown { .. } => "all_unknown",
+        FetchPlan::Serve { .. } => "serve",
     }
 }
 
 /// メディア (映像 / 音声) の FETCH に応答する
 ///
-/// 配る Object と End of Unknown Range は [`cache::MediaCache::plan`] が決める。ここでは要求
+/// 配る Object と End of Unknown Range は [`MediaCache::plan`] が決める。ここでは要求
 /// range の解決と、FETCH_OK と 1 本の FETCH 応答ストリームの書き出しを行う
 /// (draft-ietf-moq-transport-23 §3.2 (Fetch) / §11.4 (Fetch Streams))。
 /// 応答は「End of Unknown Range (必要なら) → Object → (全滅なら End of Unknown Range)」を
@@ -7147,7 +7149,7 @@ async fn serve_media_fetch(
     request_id: u64,
     fetch: &Fetch,
     config: &Config,
-    media_cache: &mut cache::MediaCache,
+    media_cache: &mut MediaCache,
 ) -> Result<()> {
     let track_name = fetch.track_name.as_slice();
     // draft-ietf-moq-transport-23 §3.3.3 (Combining Filters) は publisher に「すべてのフィルタを
@@ -7207,7 +7209,7 @@ async fn serve_media_fetch(
     );
     let entries = plan.entries();
     match &plan {
-        cache::FetchPlan::NoPublishedObjects => {
+        FetchPlan::NoPublishedObjects => {
             // draft-ietf-moq-transport-23 §3.2 は「Object が publish されていない track への
             // FETCH」に INVALID_RANGE を返す MUST を課す
             tracing::warn!(
@@ -7222,7 +7224,7 @@ async fn serve_media_fetch(
                 )
                 .await?;
         }
-        cache::FetchPlan::EmptyRange => {
+        FetchPlan::EmptyRange => {
             // 要求 range に存在する Object が無い。FETCH_OK を返し、FETCH_HEADER だけの
             // stream を FIN で閉じる (draft-ietf-moq-transport-23 §3.2.1 (Fetch Object
             // Delivery))
@@ -7241,7 +7243,7 @@ async fn serve_media_fetch(
                 String::from_utf8_lossy(track_name),
             );
         }
-        cache::FetchPlan::UnsupportedGroupOrder => {
+        FetchPlan::UnsupportedGroupOrder => {
             // draft-ietf-moq-transport-23 §3.2.1 (Fetch) は要求された group order で送る MUST を
             // 課す。降順で返す実装を持たないため、昇順で返さず拒否する
             tracing::warn!(
@@ -7256,7 +7258,7 @@ async fn serve_media_fetch(
                 )
                 .await?;
         }
-        cache::FetchPlan::AllUnknown { .. } => {
+        FetchPlan::AllUnknown { .. } => {
             // 要求 range 全体が不明である。End of Unknown Range を 1 件だけ書く
             // (draft-ietf-moq-transport-23 §11.4.2 (End of Range))。応答範囲の終端は要求と
             // LARGEST_OBJECT から Session が決めるため、ここでは要求 range の終端を渡す
@@ -7270,7 +7272,7 @@ async fn serve_media_fetch(
             )
             .await?;
         }
-        cache::FetchPlan::Serve { .. } => {
+        FetchPlan::Serve { .. } => {
             // 応答範囲の終端は要求 range の終端 (Largest Object でクランプ済み)
             serve_fetch_entries(
                 client,
@@ -7288,7 +7290,7 @@ async fn serve_media_fetch(
 
 /// FETCH_OK を返し、entry を 1 本の応答 stream に書いて FIN する
 ///
-/// entry の並びは [`cache::FetchPlan::entries`] が決める。End of Range は位置に意味を持つ
+/// entry の並びは [`FetchPlan::entries`] が決める。End of Range は位置に意味を持つ
 /// ため、並びの決定と書き出しを分けてある (並びは単体テストで固定する)。
 ///
 /// `end_location` は応答範囲の終端 (ログ用)、`largest_in_range` は要求範囲内にある
@@ -7301,7 +7303,7 @@ async fn serve_fetch_entries(
     track_name: &[u8],
     end_location: Location,
     largest_in_range: Option<Location>,
-    entries: &[cache::FetchResponseEntry<'_>],
+    entries: &[FetchResponseEntry<'_>],
 ) -> Result<()> {
     client
         .send_fetch_ok(
@@ -7313,13 +7315,13 @@ async fn serve_fetch_entries(
     let mut writer = client.open_fetch_response(request_id).await?;
     for entry in entries {
         match entry {
-            cache::FetchResponseEntry::NonExistent(location) => {
+            FetchResponseEntry::NonExistent(location) => {
                 writer.write_end_of_non_existent_range(*location).await?;
             }
-            cache::FetchResponseEntry::Unknown(location) => {
+            FetchResponseEntry::Unknown(location) => {
                 writer.write_end_of_unknown_range(*location).await?;
             }
-            cache::FetchResponseEntry::Object(object) => {
+            FetchResponseEntry::Object(object) => {
                 // Publisher Priority は元の配送と同じ固定値にする。FETCH 応答では同じ Subgroup の
                 // Priority を変えられない (draft-ietf-moq-transport-23 §12.1 (Malformed Tracks))。
                 // 元の配送が datagram でも、応答は 1 本の stream に載せるため Subgroup ID 0 の
@@ -7394,7 +7396,7 @@ fn frame_timestamp_us(timestamp: u64, timescale: Option<u64>) -> u64 {
 
 /// 出力フレーム列から Group の開始を観測する
 ///
-/// キーフレームを出力したフレームで [`gop::GopTracker::observe_keyframe`] を呼び、次の
+/// キーフレームを出力したフレームで [`GopTracker::observe_keyframe`] を呼び、次の
 /// キーフレーム要求の基準を進める。戻り値は観測したキーフレームごとの直前 Group 長
 /// (マイクロ秒) であり、最初のキーフレームは `None` になる。`run` はこの戻り値を
 /// キーフレームごとの debug ログに使う。
@@ -7407,7 +7409,7 @@ fn frame_timestamp_us(timestamp: u64, timescale: Option<u64>) -> u64 {
 /// トラックの timescale 単位である。時間ベースの判定は入力フレームのマイクロ秒と比較する
 /// ため、[`frame_timestamp_us`] で単位を揃えてから観測する。
 fn observe_encoded_frames(
-    tracker: &mut gop::GopTracker,
+    tracker: &mut GopTracker,
     frames: &[EncodedFrame],
     timescale: Option<u64>,
 ) -> Vec<Option<u64>> {
@@ -7424,7 +7426,7 @@ fn observe_encoded_frames(
 
 /// 1 つの入力フレームをエンコードする
 ///
-/// 映像 Group の長さを時間ベースで決めるため、[`gop::GopTracker::request_keyframe_if_due`]
+/// 映像 Group の長さを時間ベースで決めるため、[`GopTracker::request_keyframe_if_due`]
 /// の判定とエンコーダへのキーフレーム強制の受け渡しをここにまとめる。live capture と
 /// MP4 再エンコードの両経路が本関数を通るため、どちらか一方だけ配線が外れた場合も
 /// テストで検出できる。
@@ -7433,7 +7435,7 @@ fn observe_encoded_frames(
 /// フレームへこの値を載せる。
 fn encode_video_input(
     encoder: &mut encoder::VideoEncoder,
-    tracker: &mut gop::GopTracker,
+    tracker: &mut GopTracker,
     frame: &VideoFrameOwned,
     timestamp_us: u64,
 ) -> Result<Vec<EncodedFrame>> {
@@ -7904,72 +7906,24 @@ impl ReencodeChunkTimeline {
 /// (§6.1 Table 1)、Object ごとに付与できる。この節番号はドラフト由来であり将来変更される
 /// 可能性がある。
 fn build_video_loc_properties(frame: &EncodedFrame, timescale: Option<u64>) -> LocProperties {
-    let mut props = LocProperties::new();
-    // RFC 9626 §3.2 (Short Extension for Non-Scalable Streams) の 1 octet 形式は
-    // |S|E|I|D|0 0 0 0| (bit 7: S, bit 6: E, bit 5: I, bit 4: D、下位 4 bit は送信時 0)。
-    // 1 object = 1 frame のため S と E は常に 1。I は keyframe のときのみ 1。
-    // D (Discardable) は現状情報がないため 0。
-    // refs/rfc9626.txt の §3.1 (Long Extension for Scalable Streams) / §3.2 を参照。
-    // この節番号・ビット割当は RFC 由来であり将来変更される可能性がある。
-    let frame_marking: u8 = if frame.is_keyframe { 0xE0 } else { 0xC0 };
-    props.push(LocProperty {
-        prop_id: PROP_VIDEO_FRAME_MARKING,
-        value: LocPropertyValue::Bytes(vec![frame_marking]),
-    });
-    props.push(LocProperty {
-        prop_id: PROP_TIMESTAMP,
-        value: LocPropertyValue::VarInt(frame.timestamp),
-    });
-    if let Some(timescale) = timescale {
-        props.push(LocProperty {
-            prop_id: PROP_TIMESCALE,
-            value: LocPropertyValue::VarInt(timescale),
-        });
-    }
-    // Video Config はデコーダの構成情報であり、キーフレームにだけ付ける
-    if frame.is_keyframe
-        && let Some(sh) = frame.video_config.as_deref()
-    {
-        props.push(LocProperty {
-            prop_id: PROP_VIDEO_CONFIG,
-            value: LocPropertyValue::Bytes(sh.to_vec()),
-        });
-    }
-    props
+    LocProperties::video_object(
+        frame.timestamp,
+        timescale,
+        frame.is_keyframe,
+        frame.video_config.as_deref(),
+    )
 }
 
 /// 音声 LOC プロパティを構築する
 ///
-/// `timescale` は入力ファイル由来のメディア時刻を送るときだけ渡す。live capture は
-/// Unix epoch マイクロ秒を送るため `None` にし、`PROP_TIMESCALE` を付けない
-/// (draft-ietf-moq-loc-05 §2.3.1.1 の既定)。
-///
-/// `audio_config` に codec 固有の configuration bytes (Opus は OpusHead、AAC-LC は
-/// AudioSpecificConfig) を渡すと Audio Config プロパティ (0x0F) として付与する。
-/// Opus は全フレームが独立してデコード可能なため、最初の audio object だけに付与すればよい。
+/// 組み立ての規則は [`LocProperties::audio_object`] が持つ。この関数は example の
+/// `AudioFrameOwned` 由来の値を受けて呼ぶだけである。
 fn build_audio_loc_properties(
     timestamp: u64,
     timescale: Option<u64>,
     audio_config: Option<&[u8]>,
 ) -> LocProperties {
-    let mut props = LocProperties::new();
-    props.push(LocProperty {
-        prop_id: PROP_TIMESTAMP,
-        value: LocPropertyValue::VarInt(timestamp),
-    });
-    if let Some(timescale) = timescale {
-        props.push(LocProperty {
-            prop_id: PROP_TIMESCALE,
-            value: LocPropertyValue::VarInt(timescale),
-        });
-    }
-    if let Some(config) = audio_config {
-        props.push(LocProperty {
-            prop_id: PROP_AUDIO_CONFIG,
-            value: LocPropertyValue::Bytes(config.to_vec()),
-        });
-    }
-    props
+    LocProperties::audio_object(timestamp, timescale, audio_config)
 }
 
 /// `AudioFrameOwned` から i16 PCM を取り出す
@@ -7996,6 +7950,9 @@ fn extract_pcm_i16(frame: &AudioFrameOwned) -> Result<Vec<i16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use shiguredo_moqt::fetch_cache::CachedObject;
+    use shiguredo_moqt::loc::{LocProperty, LocPropertyValue, PROP_TIMESTAMP};
 
     // `--cache-duration` の既定値は告知値の期待に使う
     use crate::cli::DEFAULT_CACHE_DURATION_MS;
@@ -8355,7 +8312,7 @@ mod tests {
 
         /// テスト用の URL をパースする
         fn url(text: &str) -> ServerUrl {
-            tokio_moq::parse_url(text).expect("テスト用の URL をパースできること")
+            parse_url(text).expect("テスト用の URL をパースできること")
         }
 
         /// authority、path、fragment が同じ URL は同じキーになること
@@ -8456,7 +8413,7 @@ mod tests {
             CatalogContext {
                 namespace_text: "moq-example".to_string(),
                 track_name: "video".to_string(),
-                sync: catalog::CatalogSyncParams {
+                sync: CatalogSyncParams {
                     render_group: CATALOG_RENDER_GROUP,
                     target_latency_ms: 200,
                 },
@@ -8509,7 +8466,7 @@ mod tests {
             let context = CatalogContext {
                 namespace_text: "moq-example".to_string(),
                 track_name: "video".to_string(),
-                sync: catalog::CatalogSyncParams {
+                sync: CatalogSyncParams {
                     render_group: CATALOG_RENDER_GROUP,
                     target_latency_ms: 200,
                 },
@@ -8635,7 +8592,7 @@ mod tests {
                 encoder::av1::Av1Encoder::new(64, 48, 30, 500, 600)
                     .expect("AV1 エンコーダを作成できること"),
             ));
-            let mut tracker = gop::GopTracker::new(2_000);
+            let mut tracker = GopTracker::new(2_000);
 
             // 先頭フレームで Group を開始する (エンコーダは先頭フレームを必ずキーフレームにする)
             let first =
@@ -8686,7 +8643,7 @@ mod tests {
                 encoded_frame(90_000, false),
                 encoded_frame(180_000, true),
             ];
-            let mut tracker = gop::GopTracker::new(2_000);
+            let mut tracker = GopTracker::new(2_000);
             let durations = observe_encoded_frames(&mut tracker, &frames, Some(90_000));
             assert_eq!(
                 durations,
@@ -8718,7 +8675,7 @@ mod tests {
                 encoded_frame(2_000_000, false),
                 encoded_frame(3_000_000, true),
             ];
-            let mut tracker = gop::GopTracker::new(2_000);
+            let mut tracker = GopTracker::new(2_000);
             let durations = observe_encoded_frames(&mut tracker, &frames, None);
             assert_eq!(
                 durations,
@@ -8755,7 +8712,7 @@ mod tests {
             );
             assert_eq!(
                 track.max_group_duration_ms,
-                Some(gop::catalog_max_duration_ms(30, 2_000)),
+                Some(catalog_max_duration_ms(30, 2_000)),
                 "最大 Group 長を宣言すること"
             );
             assert_eq!(
@@ -9410,7 +9367,7 @@ mod tests {
     /// MP4 の経路では入力ファイルのメディア時刻を入力トラックの timescale で送る。
     #[test]
     fn build_audio_loc_properties_with_audio_config() {
-        let opus_head = crate::encoder::opus::build_opus_head(48_000, 1);
+        let opus_head = shiguredo_moqt::loc::audio_config::OpusHead::new(48_000, 1).encode();
         let props = build_audio_loc_properties(960, Some(48_000), Some(&opus_head));
         assert_eq!(props.timestamp(), Some(960), "Timestamp が付与されること");
         assert_eq!(
@@ -10328,7 +10285,7 @@ mod tests {
             config: &Config,
         ) -> (TestPeer, MoqtClient) {
             let task_monitor = tokio_metrics::TaskMonitor::new();
-            let url = tokio_moq::parse_url(&format!("moqt://{}", server.local_addr()))
+            let url = parse_url(&format!("moqt://{}", server.local_addr()))
                 .expect("テスト用 peer サーバーの URL をパースできること");
             let params = publisher_connect_params(config, &url);
             let (connected, peer) = tokio::join!(
@@ -10463,8 +10420,8 @@ mod tests {
         /// catalog の FETCH 応答は中身を解釈せずバイト列のまま返すため、実装が組み立てる
         /// MSF カタログと同じ経路 (`build_catalog_json`) で作る。
         fn test_catalog_json() -> Vec<u8> {
-            crate::catalog::build_catalog_json(
-                Some(&crate::catalog::VideoTrackParams {
+            build_catalog_json(
+                Some(&VideoTrackParams {
                     track_name: "video",
                     namespace: "moq-example",
                     codec: "av01.0.08M.08",
@@ -10477,7 +10434,7 @@ mod tests {
                     video_config_in_objects: true,
                 }),
                 None,
-                crate::catalog::CatalogSyncParams {
+                CatalogSyncParams {
                     render_group: CATALOG_RENDER_GROUP,
                     target_latency_ms: u64::from(crate::cli::DEFAULT_TARGET_LATENCY_MS),
                 },
@@ -10496,11 +10453,11 @@ mod tests {
             /// カタログ Object の Location
             catalog_location: Location,
             /// 映像 Group の追跡
-            gop_tracker: gop::GopTracker,
+            gop_tracker: GopTracker,
             /// 直前に開始した映像 Group の ID
             started_video_group_id: Option<u64>,
             /// publish 済みメディアの保持
-            media_cache: cache::MediaCache,
+            media_cache: MediaCache,
             /// 受信 SUBSCRIBE に割り当てる次の Track Alias
             next_peer_alias: u64,
         }
@@ -10514,9 +10471,9 @@ mod tests {
                         group_id: 5,
                         object_id: 0,
                     },
-                    gop_tracker: gop::GopTracker::new(config.gop_duration_ms),
+                    gop_tracker: GopTracker::new(config.gop_duration_ms),
                     started_video_group_id: None,
-                    media_cache: cache::MediaCache::new(config.cache_duration_ms),
+                    media_cache: MediaCache::new(config.cache_duration_ms),
                     next_peer_alias: AUDIO_TRACK_ALIAS + 1,
                 }
             }
@@ -11614,21 +11571,21 @@ mod tests {
                 .await;
                 let request_id = request.request_id;
 
-                let object = cache::CachedObject {
+                let object = CachedObject {
                     location: end_location,
                     properties_data: vec![0x00],
                     payload: b"entry".to_vec(),
                 };
                 let entries = [
-                    cache::FetchResponseEntry::NonExistent(Location {
+                    FetchResponseEntry::NonExistent(Location {
                         group_id: 0,
                         object_id: u64::MAX,
                     }),
-                    cache::FetchResponseEntry::Unknown(Location {
+                    FetchResponseEntry::Unknown(Location {
                         group_id: 1,
                         object_id: 0,
                     }),
-                    cache::FetchResponseEntry::Object(&object),
+                    FetchResponseEntry::Object(&object),
                 ];
                 wait_for(serve_fetch_entries(
                     &mut client,

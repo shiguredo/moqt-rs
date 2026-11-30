@@ -2206,7 +2206,7 @@ impl Subscription {
     ) -> Result<MsfCompression, MessageError> {
         let track = self.peer_msf_compression()?;
         let object = crate::session::compression::object_compression(properties)?;
-        crate::session::compression::resolve(track, object)
+        crate::msf::compression::resolve(track, object)
     }
 
     /// header 明示値 → Track Property → 既定値 128 の順で解決する (draft §10.4 (DEFAULT PUBLISHER PRIORITY))
@@ -2663,6 +2663,6 @@ impl Fetch {
     ) -> Result<MsfCompression, MessageError> {
         let track = self.peer_msf_compression()?;
         let object = crate::session::compression::object_compression(properties)?;
-        crate::session::compression::resolve(track, object)
+        crate::msf::compression::resolve(track, object)
     }
 }

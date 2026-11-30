@@ -83,14 +83,18 @@ impl Session {
 
     /// 指定 Request ID の subscription が cleanup 可能か返す
     ///
-    /// `bool` は [`Subscription::cleanup_ready`] の結果である。同メソッドは保留中の
-    /// PUBLISH_DONE (`Subscription::pending_publish_done`) を見ないため、`Some(true)` でも
-    /// 破棄してよいとは限らない。保留が `Some` の間は [`Session::forget_subscription`] を
-    /// 呼んではならない (同関数の doc の順序契約を参照する)。
+    /// 保留中の PUBLISH_DONE (`Subscription::pending_publish_done`) がある間は、まだ送る
+    /// べき PUBLISH_DONE が残っているため `false` を返す。保留が解消すると
+    /// [`Subscription::cleanup_ready`] の結果を返す。
+    ///
+    /// draft-ietf-moq-transport-23 §9.5.1 (Updating Subscriptions) は REQUEST_UPDATE が
+    /// 失敗した場合に publisher が PUBLISH_DONE を送ることを MUST とし、§9.9 (PUBLISH_DONE)
+    /// は "A sender MUST NOT destroy subscription state until it sends PUBLISH_DONE" と定める。
+    /// `true` を返した時点で [`Session::forget_subscription`] を呼んでよい。
     pub fn subscription_cleanup_ready(&self, request_id: u64) -> Option<bool> {
-        self.subscriptions
-            .get(&request_id)
-            .map(Subscription::cleanup_ready)
+        self.subscriptions.get(&request_id).map(|subscription| {
+            subscription.cleanup_ready() && subscription.pending_publish_done.is_none()
+        })
     }
 
     /// Terminated 状態の subscription をセッションから除去する

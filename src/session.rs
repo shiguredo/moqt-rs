@@ -79,6 +79,7 @@
 //! - `subscription`: SUBSCRIBE / PUBLISH / REQUEST_UPDATE / PUBLISH_DONE /
 //!   STOP_SENDING 関連
 //! - `fetch`: FETCH 関連
+//! - `pending_fetch_headers`: 対応 PUBLISH の受理を待つ fill FETCH_HEADER の保留集合
 //! - `namespace`: namespace 発見・告知 (PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS)
 //! - `track_status`: TRACK_STATUS 関連
 //! - `track_history`: peer publisher から観測した Track 単位の Object 存在・不存在履歴
@@ -91,6 +92,7 @@ pub mod data;
 pub mod fetch;
 pub mod goaway;
 pub mod namespace;
+pub mod pending_fetch_headers;
 pub mod request_id;
 pub mod subscription;
 pub(crate) mod track_history;

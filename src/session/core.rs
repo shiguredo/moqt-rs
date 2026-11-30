@@ -556,6 +556,18 @@ pub struct Session {
     /// 相手発行 `handle_peer_*`) に insert され、`forget_*` 系、および Subscribe / Publish の
     /// bidi stream 終端 (`close_subscription_on_stream_end`) で remove される。
     pub(super) request_streams: HashMap<u64, RequestKind>,
+    /// 終端を確定した bidi request stream の request id の集合
+    ///
+    /// draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection) の cancel は
+    /// 受信方向の RESET_STREAM と送信方向の STOP_SENDING が対で届くため、同じ request の
+    /// 終端通知が 2 回 `recv_request_stream_closed` へ届きうる。1 回目の通知で request が
+    /// 終端して `request_streams` から除去された後、2 回目を未知 id として
+    /// `PROTOCOL_VIOLATION` にしないよう、終端済みの id を記録する。I/O 層が二重通知を
+    /// 抑止する必要はない。
+    ///
+    /// 記録はセッション終了まで保持するため、id 数はセッション中に終端した request 数に
+    /// 比例する。`forget_*` で state を破棄した後の遅延 close も吸収できる。
+    pub(super) terminated_request_streams: HashSet<u64>,
     /// REQUEST_ERROR で拒否した、peer のクローズ通知前に状態を破棄した、または drain 中の
     /// malformed 終端で request stream を残したまま終端した request id の集合 (`request_streams`
     /// 未登録のものと、drain 中の malformed 終端で登録したものを含む)
@@ -832,6 +844,7 @@ impl Session {
             peer_subgroups: SubgroupTracker::new(),
             my_subgroups: SubgroupTracker::new(),
             request_streams: HashMap::new(),
+            terminated_request_streams: HashSet::new(),
             rejected_request_ids: HashSet::new(),
             peer_fin_received: HashSet::new(),
             local_fin_sent: HashSet::new(),
@@ -1603,6 +1616,11 @@ impl Session {
         // 行う。`Session::send_fetch_ok` は送信方向を閉じないため、FETCH responder が
         // peer FIN を受けた場合は deadline が残る)。
         let Some(kind) = self.request_streams.get(&request_id).copied() else {
+            // 同じ cancel の RESET_STREAM と STOP_SENDING で 2 回通知された場合は、
+            // 1 回目の通知で終端済みのため no-op にする
+            if self.terminated_request_streams.contains(&request_id) {
+                return Ok(());
+            }
             // REQUEST_ERROR 拒否済み request id のクローズは通常フローであり
             // (draft §6.4.2.2: bidi の各方向は独立に閉じる。拒否する側は REQUEST_ERROR +
             // FIN を送る (SHOULD, §6.4.2.3) ため peer も自分の送信方向を閉じる)、
@@ -1668,6 +1686,7 @@ impl Session {
             self.events
                 .push_back(SessionEvent::FinishRequestStream { request_id });
         }
+        self.terminated_request_streams.insert(request_id);
         self.events.push_back(SessionEvent::RequestTerminated {
             request_id,
             kind,
@@ -1727,6 +1746,7 @@ impl Session {
             kind,
             reason: TerminationReason::PeerStreamFin,
         });
+        self.terminated_request_streams.insert(request_id);
     }
 
     /// 自側が送信方向を最終メッセージとともに FIN で閉じたことを記録する

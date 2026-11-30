@@ -17,20 +17,7 @@ use crate::error::{Error, Result};
 pub(crate) mod aac;
 pub(crate) mod vpx;
 
-/// LOC の TIMESTAMP の種類
-///
-/// 表示時刻を時間軸から決められるかは、TIMESTAMP が壁時計の時刻かどうかで決まる。
-/// moqt-js の `PlayoutTimestampKind` と同じ 3 値である。TIMESTAMP が無い音と、TIMESCALE を
-/// 持つ (メディア時刻の) 音は、受信側の壁時計と対応しないため時間軸へ観測しない。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimestampKind {
-    /// TIMESTAMP が無い
-    None,
-    /// TIMESTAMP があり TIMESCALE が無い (Unix epoch からのマイクロ秒)
-    WallClock,
-    /// TIMESTAMP と TIMESCALE がある (publisher のメディア時刻)
-    MediaTime,
-}
+use shiguredo_moqt::loc::TimestampKind;
 
 /// デコード済みビデオフレーム (I420)
 ///

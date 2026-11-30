@@ -4,13 +4,14 @@
 //! (`crate::message_parameter`) に置き、本モジュールはその `impl` だけを持つ。
 //! 外部へは公開しない。
 use super::AuthorizationToken;
+use crate::c4m::cat::MOQT_AUTH_TOKEN_TYPE_CAT;
 use crate::{error::MessageError, varint};
 use alloc::vec::Vec;
 
 impl core::fmt::Debug for AuthorizationToken {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // Token Value は認可情報そのものであり、ログに残ると漏えいになる。前例
-        // (`MsfFragmentParameter` / `MsfUri` / `tokio_moq::ServerUrl`) に揃え、実値の代わりに
+        // (`MsfFragmentParameter` / `MsfUri` / `ServerUrl`) に揃え、実値の代わりに
         // バイト長を表示する
         // フィールドを追加したときに表示漏れをコンパイラが検出できるよう、`..` を使わずに分解する
         match self {
@@ -183,5 +184,39 @@ impl AuthorizationToken {
             }
         }
         buf
+    }
+}
+
+impl AuthorizationToken {
+    /// C4M (CAT) のトークン値を USE_VALUE として包む
+    ///
+    /// draft-ietf-moq-c4m-02 §8.2.1: SETUP と制御メッセージの AUTHORIZATION_TOKEN に載せる
+    /// Token Type は CAT (0x01) である。alias の登録・参照を行わないため、USE_VALUE
+    /// (Alias Type 0x3) を使う (draft-ietf-moq-transport-23 §8.9 (Authorization Token
+    /// Compression))。
+    pub fn cat_use_value(token_value: &[u8]) -> Self {
+        Self::UseValue {
+            token_type: MOQT_AUTH_TOKEN_TYPE_CAT,
+            token_value: token_value.to_vec(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// C4M のトークン値を CAT の USE_VALUE として包むこと
+    ///
+    /// draft-ietf-moq-c4m-02 §8.2.1 / draft-ietf-moq-transport-23 §8.9。
+    #[test]
+    fn cat_use_value_wraps_the_token() {
+        assert_eq!(
+            AuthorizationToken::cat_use_value(&[0x01, 0x02]),
+            AuthorizationToken::UseValue {
+                token_type: MOQT_AUTH_TOKEN_TYPE_CAT,
+                token_value: Vec::from([0x01, 0x02]),
+            }
+        );
     }
 }

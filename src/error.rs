@@ -275,6 +275,55 @@ impl MessageError {
             | Self::UnsupportedCompression(_) => None,
         }
     }
+
+    /// data stream の復号エラーでセッションを閉じる場合の終了コードを返す
+    ///
+    /// draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header) / §11.1.2 (Object Properties)
+    /// は、不正な Subgroup Header / Object ID delta overflow / 非 Normal status への
+    /// Properties 付与にセッション終了を MUST とする。一方、[`Self::UnexpectedEof`] は
+    /// `try_decode_*` がデータ不足として `Ok(None)` に吸収するため通常は届かず、届いても
+    /// mid-object FIN として別に扱うためセッション終了の対象外とする。
+    /// [`Self::MalformedTrack`] は draft §12.1 (Malformed Tracks) が該当 Track の
+    /// subscription / FETCH の cancel を MUST とするものであり、セッション終了の対象外とする。
+    pub fn data_stream_termination_code(&self) -> Option<u64> {
+        match self {
+            Self::UnexpectedEof | Self::MalformedTrack(_) => None,
+            // セッション終了を伴わない variant は PROTOCOL_VIOLATION にフォールバックする
+            other => Some(
+                other
+                    .session_termination_code()
+                    .unwrap_or(SESSION_PROTOCOL_VIOLATION),
+            ),
+        }
+    }
+}
+
+/// PUBLISH_DONE の status code から決める購読の種類
+///
+/// draft-ietf-moq-transport-23 §12.4 (Publish Done Codes)。`TRACK_ENDED` (0x2) は publisher 側
+/// track の正常終端、`GOING_AWAY` (0x4) は session 移行に伴う終端を示し、それ以外 (未知 code を
+/// 含む) はエラーの終端である。未知 code は §13 (Grease) の MUST により
+/// `INTERNAL_ERROR` 相当に正規化され、分類もエラーになる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishDoneKind {
+    /// publisher 側 track の正常終端 (`TRACK_ENDED` = 0x2)
+    TrackEnded,
+    /// session 移行に伴う終端 (`GOING_AWAY` = 0x4)
+    GoingAway,
+    /// エラーによる終端 (未知 code を含む)
+    Error,
+}
+
+/// PUBLISH_DONE の status code を [`PublishDoneKind`] に分類する
+///
+/// 呼び出し側がログ表示のために [`normalize_publish_done_code`] を通しても分類結果は
+/// 変わらない (未知 code はどのみちエラーになる)。
+pub fn publish_done_kind(status_code: u64) -> PublishDoneKind {
+    match status_code {
+        PUBLISH_DONE_TRACK_ENDED => PublishDoneKind::TrackEnded,
+        PUBLISH_DONE_GOING_AWAY => PublishDoneKind::GoingAway,
+        _ => PublishDoneKind::Error,
+    }
 }
 
 // ─── ローカル専用エラーコード (wire には出ない) ──────────────────
@@ -687,5 +736,77 @@ pub fn normalize_stream_reset_code(code: u64) -> u64 {
         code
     } else {
         STREAM_INTERNAL_ERROR
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    /// PUBLISH_DONE の既知の status code を分類できること
+    ///
+    /// draft-ietf-moq-transport-23 §12.4 (Publish Done Codes)。
+    #[test]
+    fn publish_done_kind_classifies_known_codes() {
+        assert_eq!(
+            publish_done_kind(PUBLISH_DONE_TRACK_ENDED),
+            PublishDoneKind::TrackEnded
+        );
+        assert_eq!(
+            publish_done_kind(PUBLISH_DONE_GOING_AWAY),
+            PublishDoneKind::GoingAway
+        );
+    }
+
+    /// PUBLISH_DONE の未知の status code はエラーとして分類すること
+    ///
+    /// 未知 code は draft-ietf-moq-transport-23 §13 (Grease) の MUST で
+    /// `INTERNAL_ERROR` 相当に正規化されるため、分類もエラーになる。
+    #[test]
+    fn publish_done_kind_classifies_unknown_codes_as_errors() {
+        for code in [0x0, 0x1, 0x3, 0xFF] {
+            assert_eq!(
+                publish_done_kind(code),
+                PublishDoneKind::Error,
+                "未知 code {code:#x} はエラーとして扱うこと"
+            );
+        }
+    }
+
+    /// data stream の復号エラーの終了コードを返すこと
+    ///
+    /// draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header) の MUST。
+    #[test]
+    fn data_stream_termination_code_classifies_errors() {
+        assert_eq!(
+            MessageError::InvalidStreamHeader("test").data_stream_termination_code(),
+            Some(SESSION_INVALID_STREAM_HEADER)
+        );
+        assert_eq!(
+            MessageError::MalformedObject("test").data_stream_termination_code(),
+            Some(SESSION_MALFORMED_OBJECT)
+        );
+        // セッション終了を伴わない variant は PROTOCOL_VIOLATION にフォールバックする
+        assert_eq!(
+            MessageError::InvalidCatalog("test".to_string()).data_stream_termination_code(),
+            Some(SESSION_PROTOCOL_VIOLATION)
+        );
+    }
+
+    /// セッション終了の対象外の data stream エラーは `None` を返すこと
+    ///
+    /// `UnexpectedEof` は mid-object FIN として別に扱い、`MalformedTrack` は
+    /// draft-ietf-moq-transport-23 §12.1 (Malformed Tracks) の cancel である。
+    #[test]
+    fn data_stream_termination_code_returns_none_for_non_fatal_errors() {
+        assert_eq!(
+            MessageError::UnexpectedEof.data_stream_termination_code(),
+            None
+        );
+        assert_eq!(
+            MessageError::MalformedTrack("test").data_stream_termination_code(),
+            None
+        );
     }
 }

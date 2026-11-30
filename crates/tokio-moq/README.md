@@ -2,7 +2,12 @@
 
 `moq-pub` / `moq-sub` が共有するトランスポート層のライブラリ。crates.io へは公開しない (`publish = false`)。
 
-QUIC / WebTransport over HTTP/3 / WebTransport over HTTP/2 / QMux の接続確立と、Sans I/O な `shiguredo_moqt::session::core::Session` を Tokio の I/O と結線する `MoqtClient` を提供する。`--url` と `--transport` の解釈もこのクレートが担う。`--transport auto` では、候補の経路を Happy Eyeballs v3 (draft-ietf-happy-happyeyeballs-v3-05) の考え方で競争させ、最初に確立した経路を使う。
+QUIC / WebTransport over HTTP/3 / WebTransport over HTTP/2 / QMux の接続確立と、
+Sans I/O な `shiguredo_moqt::session::core::Session` を Tokio の I/O と結線する
+`MoqtClient` を提供する。`--url` の MOQT URI のパースは `shiguredo_moqt::moqt_uri` が、
+`--transport` の解釈はこのクレートが担う。`--transport auto` では、候補の経路を
+Happy Eyeballs v3 (draft-ietf-happy-happyeyeballs-v3-05) の考え方で競争させ、
+最初に確立した経路を使う。
 
 ネイティブ QUIC と WebTransport over HTTP/3 は tobi-quic を使う。tobi-quic は Linux /
 macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では使えない。
@@ -10,10 +15,10 @@ macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では�
 ## 提供する範囲
 
 - URL の解釈と接続パラメータの解決
-  - `parse_url`：`moqt://` URI を `ServerUrl` にパースする。fragment は draft-ietf-moq-transport-23 §6.1.1 の構文で検証し、`msf` fragment は MSF fragment (`track-identifier [ "&" parameter-list ]`) として検証する
+  - `shiguredo_moqt::moqt_uri::parse_url`：`moqt://` URI を `ServerUrl` にパースする。fragment は draft-ietf-moq-transport-23 §6.1.1 の構文で検証し、`msf` fragment は MSF fragment (`track-identifier [ "&" parameter-list ]`) として検証する
   - `resolve_transport`：`--transport` の指定と `msf` fragment の `connection` から `Transport` を解決する。`auto` は候補の展開を `connect` に委ねる
   - `resolve_namespace`：`--namespace` の指定と `msf` fragment の track-identifier から Track Namespace を解決する
-  - `ServerUrl`：authority / path / fragment / MSF fragment の解釈結果 / C4M 認可トークン (`cat_tokens`) を保持する
+  - `shiguredo_moqt::moqt_uri::ServerUrl`：authority / path / fragment / MSF fragment の解釈結果 / C4M 認可トークン (`cat_tokens`) を保持する
 - 接続確立：`quic` / `webtransport_h3` / `webtransport_h2` / `qmux` の各モジュールが TLS とハンドシェイクを行う。`happy-eyeballs` クレートの Sans I/O スケジューラが `--transport auto` の候補の並びと開始時刻を決め、`tokio-moq` のアダプタが接続 future とタイマーを駆動する
 - `transport`：4 経路を統一的に扱う `SendStream` / `RecvStream` / `StreamHandle` / `StreamAcceptor` / `BidiStreamAcceptor`
 - `happy_eyeballs::Config`：`--transport auto` と複数アドレスの競争に使う Connection Attempt Delay、最小値、最大値、倍率、Preferred Address Family Count を設定する
@@ -46,7 +51,7 @@ RFC 3986 §3.2.2 の host に一致しない authority は名前解決の前に�
 userinfo を含まない authority の拒否メッセージには、拒否理由と入力した authority が含まれる。
 userinfo を含む authority はパスワードなどの機密値を含み得るため、メッセージに authority を含めない。
 
-`ServerUrl` の `Debug` も authority の userinfo (最後の `@` より前) を実値で表示しない。authority に `@` を含む場合 (空の userinfo を含む) は `authority` に `@` より後ろの host と port を表示し、`userinfo_bytes` に userinfo のバイト長を表示する。
+`shiguredo_moqt::moqt_uri::ServerUrl` の `Debug` も authority の userinfo (最後の `@` より前) を実値で表示しない。authority に `@` を含む場合 (空の userinfo を含む) は `authority` に `@` より後ろの host と port を表示し、`userinfo_bytes` に userinfo のバイト長を表示する。
 
 URL と MSF fragment の構文検証エラーのメッセージには、入力 URL 全体とパラメータ値を含めない。query と fragment は認可トークンを含み得るため (draft-ietf-moq-msf-02 §11.5.2 / §11.1.1)、原因を特定できる非機密の成分 (scheme、authority / path などの成分名、track-identifier、パラメータ名、パラメータ位置) だけを示す。
 `connection` や range の値変換エラーは機密値でないため、従来どおり値を示す。
@@ -58,10 +63,19 @@ DNS 名が複数のアドレスに解決される場合は、Happy Eyeballs v3 �
 
 query (`?key=value`) は SETUP の PATH option と WebTransport の `:path` にそのまま引き継がれる。
 
-fragment (`#type:value`) は draft-ietf-moq-transport-23 §6.1.1 に従いサーバーへ送信せず、SETUP の PATH option と WebTransport の `:path` には含めない。§6.2.1 が WebTransport の https:// URI を moqt URI の scheme 置換と定め、§16.2 が application/moqt の fragment identifier を同節に従わせるため、WebTransport 経路でも同じ規則で扱う。
-`type` は ASCII 小文字 / 数字 / ハイフンに限り、`:` を含まない fragment、空または規則に一致しない `type`、fragment 内の 2 個目の `#` (RFC 3986 §3.5 により `%23` が必要) はエラーになる。
+fragment (`#type:value`) は draft-ietf-moq-transport-23 §6.1.1 に従いサーバーへ送信せず、
+SETUP の PATH option と WebTransport の `:path` には含めない。§6.2.1 が WebTransport の
+https:// URI を moqt URI の scheme 置換と定め、§16.2 が application/moqt の fragment
+identifier を同節に従わせるため、WebTransport 経路でも同じ規則で扱う。
+`type` は ASCII 小文字 / 数字 / ハイフンに限り、`:` を含まない fragment、空または規則に
+一致しない `type`、fragment 内の 2 個目の `#` (RFC 3986 §3.5 により `%23` が必要) は
+エラーになる。
 
-`parse_url` は `type` が `msf` のときだけ値を MSF fragment (`track-identifier [ "&" parameter-list ]`) として検証し、`resolve_namespace` が track-identifier の示す namespace を `--namespace` 省略時の Track Namespace として使う。予約パラメータ `cat` の認可トークンは `ServerUrl::cat_tokens` に取り出す ([C4M 認可トークン](#c4m-認可トークン) を参照)。
+`shiguredo_moqt::moqt_uri::parse_url` は `type` が `msf` のときだけ値を MSF fragment
+(`track-identifier [ "&" parameter-list ]`) として検証し、`resolve_namespace` が
+track-identifier の示す namespace を `--namespace` 省略時の Track Namespace として使う。
+予約パラメータ `cat` の認可トークンは `shiguredo_moqt::moqt_uri::ServerUrl::cat_tokens` に
+取り出す ([C4M 認可トークン](#c4m-認可トークン) を参照)。
 
 予約パラメータ `connection` は `--transport` 省略時の接続種別として使い、`--transport` と矛盾する場合はエラーになる ([トランスポート](#トランスポート) を参照)。`msf` 以外の `type` の値は構文 (§6.1.1) の検証だけを行い、解釈しない。
 

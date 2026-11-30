@@ -174,7 +174,7 @@ Idle
 - 論理 track ごとに「最後にアプリへ渡した Location」(`delivered_watermark: HashMap<TrackKind, Location>`) を
   保持する。移行中は新旧 session の両方から Object が届き得るため、受信 Object の Location が watermark
   以下ならアプリへ渡さず破棄する。watermark はアプリへ渡した時点で更新する。
-- catalog の適用は `CatalogState` へ到着順に適用する既存経路を維持し、重複 Object は watermark で落とす。
+- catalog の適用は `MsfCatalogReceiver` へ到着順に適用する既存経路を維持し、重複 Object は watermark で落とす。
   catalog の delta は Location 順に届くため watermark による重複排除で十分である。
 - 映像 / 音声の decode order は論理 track 単位で維持する。移行直後は watermark より後の Object だけを復号へ
   渡すため、`VideoDecodeOrder` / `AudioDeliveryOrder` は session をまたいで共有する。

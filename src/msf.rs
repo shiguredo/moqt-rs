@@ -30,6 +30,26 @@ pub mod log;
 /// MOQMETRICS の Metrics track payload (draft-jennings-moq-metrics-03)
 pub mod metrics;
 
+/// MSF_COMPRESSION property の解決 (draft-ietf-moq-msf-02 §12.1)
+pub mod compression;
+
+/// publisher 側のカタログ組み立て (draft-ietf-moq-msf-02 §5)
+pub mod catalog_builder;
+
+/// 映像 Group の境界と Group ID の採番
+/// (draft-ietf-moq-transport-23 §9.19.19 / draft-ietf-moq-msf-02 §6.1)
+pub mod group;
+
+/// 受信したカタログ Object の適用状態 (draft-ietf-moq-msf-02 §5)
+pub mod receiver;
+
+/// カタログから購読する track を選ぶ規則 (draft-ietf-moq-msf-02 §4.1 / §5.2)
+pub mod selection;
+
+/// multi-variant track switching の packaging 検証と切替判定
+/// (draft-ietf-moq-msf-02 §4.3 / §6.3)
+pub mod variant;
+
 /// 対応 MSF バージョン (draft-ietf-moq-msf-02 §5.1.1 (MSF version))
 ///
 /// draft-ietf-moq-msf-02 §5.1.1 (MSF version): version は JSON Type: String である。

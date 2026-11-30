@@ -46,6 +46,9 @@
 
 pub mod video_payload;
 
+/// OpusHead の構築とパース (RFC 7845 §5.1)
+pub mod audio_config;
+
 use crate::object_properties::ObjectPropertyValue;
 use crate::property::validate_codec_string_utf8;
 use crate::track_properties::PROP_IMMUTABLE_PROPERTIES;
@@ -768,6 +771,163 @@ impl LocProperties {
     }
 }
 
+/// LOC の TIMESTAMP の種類
+///
+/// 表示時刻を時間軸から決められるかは、TIMESTAMP が壁時計の時刻かどうかで決まる。
+/// TIMESTAMP が無い音と、TIMESCALE を持つ (メディア時刻の) 音は、受信側の壁時計と対応しない
+/// ため時間軸へ観測しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimestampKind {
+    /// TIMESTAMP が無い
+    None,
+    /// TIMESTAMP があり TIMESCALE が無い (Unix epoch からのマイクロ秒)
+    WallClock,
+    /// TIMESTAMP と TIMESCALE がある (publisher のメディア時刻)
+    MediaTime,
+}
+
+/// LOC の Timestamp と Timescale から表示時刻をマイクロ秒で求める
+///
+/// [`LocProperties::timestamp_us`] と同じ規則である。Properties をデコードせずに値だけを
+/// 持っている呼び出し側のために、フリー関数としても提供する。
+/// draft-ietf-moq-loc-05 §2.3.1.1 (Timestamp): Timestamp は Timescale が無いか 0 のとき
+/// Unix epoch からのマイクロ秒、Timescale があるときは publisher のメディア時刻であり、
+/// `Timestamp * 1_000_000 / Timescale` でマイクロ秒へ直す。桁あふれは `i64::MAX` で飽和させる。
+pub fn timestamp_us(timestamp: Option<u64>, timescale: Option<u64>) -> Option<i64> {
+    let timestamp = timestamp?;
+    let micros = match timescale {
+        Some(timescale) if timescale > 0 => {
+            u128::from(timestamp) * 1_000_000 / u128::from(timescale)
+        }
+        _ => u128::from(timestamp),
+    };
+    Some(i64::try_from(micros).unwrap_or(i64::MAX))
+}
+
+/// LOC の TIMESTAMP の種類を返す
+///
+/// [`LocProperties::timestamp_kind`] と同じ規則である。
+/// TIMESTAMP が無ければ [`TimestampKind::None`]、TIMESCALE が無ければ TIMESTAMP は
+/// Unix epoch からのマイクロ秒 ([`TimestampKind::WallClock`])、TIMESCALE があれば
+/// publisher のメディア時刻 ([`TimestampKind::MediaTime`]) である
+/// (draft-ietf-moq-loc-05 §2.3.1.1)。TIMESCALE が 0 のときも「TIMESCALE がある」ものとして
+/// メディア時刻にする。
+pub fn timestamp_kind(timestamp: Option<u64>, timescale: Option<u64>) -> TimestampKind {
+    match timestamp {
+        None => TimestampKind::None,
+        Some(_) if timescale.is_none() => TimestampKind::WallClock,
+        Some(_) => TimestampKind::MediaTime,
+    }
+}
+
+impl LocProperties {
+    /// 映像 Object の LOC Properties を組み立てる
+    ///
+    /// RFC 9626 §3.2 (Short Extension for Non-Scalable Streams) の 1 octet 形式の
+    /// Video Frame Marking を載せる。1 Object = 1 frame のため S と E は常に 1、I は
+    /// `is_keyframe` のときだけ 1、D (Discardable) は 0 である。
+    /// `TIMESCALE` はメディア時刻を送るときだけ載せる (draft-ietf-moq-loc-05 §2.3.1.1 /
+    /// §2.3.1.2)。`VIDEO_CONFIG` はデコーダの構成情報であり、キーフレームにだけ載せる。
+    pub fn video_object(
+        timestamp: u64,
+        timescale: Option<u64>,
+        is_keyframe: bool,
+        video_config: Option<&[u8]>,
+    ) -> Self {
+        let mut props = Self::new();
+        let frame_marking: u8 = if is_keyframe { 0xE0 } else { 0xC0 };
+        props.push(LocProperty {
+            prop_id: PROP_VIDEO_FRAME_MARKING,
+            value: LocPropertyValue::Bytes(Vec::from([frame_marking])),
+        });
+        props.push(LocProperty {
+            prop_id: PROP_TIMESTAMP,
+            value: LocPropertyValue::VarInt(timestamp),
+        });
+        if let Some(timescale) = timescale {
+            props.push(LocProperty {
+                prop_id: PROP_TIMESCALE,
+                value: LocPropertyValue::VarInt(timescale),
+            });
+        }
+        if is_keyframe && let Some(video_config) = video_config {
+            props.push(LocProperty {
+                prop_id: PROP_VIDEO_CONFIG,
+                value: LocPropertyValue::Bytes(video_config.to_vec()),
+            });
+        }
+        props
+    }
+
+    /// 音声 Object の LOC Properties を組み立てる
+    ///
+    /// `TIMESCALE` は入力ファイル由来のメディア時刻を送るときだけ載せる
+    /// (draft-ietf-moq-loc-05 §2.3.1.1 の既定)。`AUDIO_CONFIG` は codec 固有の configuration
+    /// bytes (Opus は OpusHead、AAC-LC は AudioSpecificConfig) であり、Opus は全フレームが
+    /// 独立してデコード可能なため最初の Object にだけ載せればよい
+    /// (§2.3.3.1 (Audio Config))。
+    pub fn audio_object(
+        timestamp: u64,
+        timescale: Option<u64>,
+        audio_config: Option<&[u8]>,
+    ) -> Self {
+        let mut props = Self::new();
+        props.push(LocProperty {
+            prop_id: PROP_TIMESTAMP,
+            value: LocPropertyValue::VarInt(timestamp),
+        });
+        if let Some(timescale) = timescale {
+            props.push(LocProperty {
+                prop_id: PROP_TIMESCALE,
+                value: LocPropertyValue::VarInt(timescale),
+            });
+        }
+        if let Some(audio_config) = audio_config {
+            props.push(LocProperty {
+                prop_id: PROP_AUDIO_CONFIG,
+                value: LocPropertyValue::Bytes(audio_config.to_vec()),
+            });
+        }
+        props
+    }
+
+    /// LOC の Timestamp と Timescale から表示時刻をマイクロ秒で求める
+    ///
+    /// draft-ietf-moq-loc-05 §2.3.1.1 (Timestamp): Timestamp は Timescale が無いか 0 のとき
+    /// Unix epoch からのマイクロ秒、Timescale があるときは publisher のメディア時刻であり、
+    /// `Timestamp * 1_000_000 / Timescale` でマイクロ秒へ直す。桁あふれは `i64::MAX` で
+    /// 飽和させる。Timestamp が無い場合は `None`。
+    pub fn timestamp_us(&self) -> Option<i64> {
+        timestamp_us(self.timestamp(), self.timescale())
+    }
+
+    /// LOC の TIMESTAMP の種類を返す
+    ///
+    /// TIMESTAMP が無ければ [`TimestampKind::None`]、TIMESCALE が無ければ TIMESTAMP は
+    /// Unix epoch からのマイクロ秒 ([`TimestampKind::WallClock`])、TIMESCALE があれば
+    /// publisher のメディア時刻 ([`TimestampKind::MediaTime`]) である
+    /// (draft-ietf-moq-loc-05 §2.3.1.1)。
+    ///
+    /// TIMESCALE が 0 のときも「TIMESCALE がある」ものとしてメディア時刻にする
+    /// ([`LocProperties::timestamp_us`] は 0 をマイクロ秒として扱うが、この判定だけは
+    /// 「TIMESCALE が無い」という条件で分ける)。
+    pub fn timestamp_kind(&self) -> TimestampKind {
+        timestamp_kind(self.timestamp(), self.timescale())
+    }
+
+    /// Video Frame Marking (0x09) の I ビットからキーフレームかどうかを返す
+    ///
+    /// RFC 9626 §3.2 (Short Extension for Non-Scalable Streams) の 1 octet 形式は
+    /// `|S|E|I|D|0 0 0 0|` であり、I ビット (0x20) が独立フレーム (キーフレーム) を表す。
+    /// このビット割当は RFC 由来であり、将来変更される可能性がある。
+    /// property が無い、または長さが 0 の場合は `None` を返す。
+    pub fn video_frame_marking_is_keyframe(&self) -> Option<bool> {
+        self.video_frame_marking()
+            .and_then(|marking| marking.first())
+            .map(|byte| byte & 0x20 != 0)
+    }
+}
+
 /// [`LocProperties::find_property`] が探す値の形式
 ///
 /// LOC プロパティは偶数 ID が varint 値、奇数 ID が長さ付きバイト列であるため、ID と値形式の
@@ -1223,5 +1383,146 @@ mod tests {
             LocProperties::decode(&encoded).expect("未知 ID の重複は decode できること");
         assert_eq!(consumed, encoded.len());
         assert_eq!(decoded, props);
+    }
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+    use alloc::vec;
+
+    /// Timestamp だけを持つ Properties を作る
+    fn properties(timestamp: Option<u64>, timescale: Option<u64>) -> LocProperties {
+        let mut props = LocProperties::new();
+        if let Some(timestamp) = timestamp {
+            props.push(LocProperty {
+                prop_id: PROP_TIMESTAMP,
+                value: LocPropertyValue::VarInt(timestamp),
+            });
+        }
+        if let Some(timescale) = timescale {
+            props.push(LocProperty {
+                prop_id: PROP_TIMESCALE,
+                value: LocPropertyValue::VarInt(timescale),
+            });
+        }
+        props
+    }
+
+    /// Timescale が無い Timestamp をマイクロ秒として返すこと
+    #[test]
+    fn timestamp_us_treats_a_missing_timescale_as_microseconds() {
+        assert_eq!(properties(Some(1_234), None).timestamp_us(), Some(1_234));
+    }
+
+    /// Timescale がある Timestamp をメディア時刻からマイクロ秒へ直すこと
+    #[test]
+    fn timestamp_us_converts_a_media_time() {
+        assert_eq!(
+            properties(Some(96_000), Some(48_000)).timestamp_us(),
+            Some(2_000_000)
+        );
+    }
+
+    /// Timescale 0 はマイクロ秒として扱うこと
+    #[test]
+    fn timestamp_us_treats_a_zero_timescale_as_microseconds() {
+        assert_eq!(properties(Some(1_234), Some(0)).timestamp_us(), Some(1_234));
+    }
+
+    /// Timestamp が無ければ `None` を返すこと
+    #[test]
+    fn timestamp_us_returns_none_without_a_timestamp() {
+        assert_eq!(properties(None, Some(48_000)).timestamp_us(), None);
+    }
+
+    /// 巨大な Timestamp は `i64::MAX` で飽和させること
+    #[test]
+    fn timestamp_us_saturates_on_a_huge_timestamp() {
+        assert_eq!(
+            properties(Some(u64::MAX), Some(1)).timestamp_us(),
+            Some(i64::MAX)
+        );
+    }
+
+    /// TIMESTAMP の種類を Timescale の有無で分けること
+    #[test]
+    fn timestamp_kind_uses_the_timescale_presence() {
+        assert_eq!(properties(None, None).timestamp_kind(), TimestampKind::None);
+        assert_eq!(
+            properties(Some(1), None).timestamp_kind(),
+            TimestampKind::WallClock
+        );
+        assert_eq!(
+            properties(Some(1), Some(48_000)).timestamp_kind(),
+            TimestampKind::MediaTime
+        );
+        // Timescale 0 でも「Timescale がある」ものとしてメディア時刻にする
+        assert_eq!(
+            properties(Some(1), Some(0)).timestamp_kind(),
+            TimestampKind::MediaTime
+        );
+    }
+
+    /// 映像 Object の LOC Properties を組み立てること
+    ///
+    /// RFC 9626 §3.2 (Short Extension for Non-Scalable Streams) の I ビットと、
+    /// Keyframe にだけ Video Config を載せる規則を固定する。
+    #[test]
+    fn video_object_builds_the_properties() {
+        let props = LocProperties::video_object(3_000, Some(90_000), true, Some(&[0x01, 0x02]));
+        assert_eq!(props.video_frame_marking(), Some([0xE0u8].as_slice()));
+        assert_eq!(props.timestamp(), Some(3_000));
+        assert_eq!(props.timescale(), Some(90_000));
+        assert_eq!(props.video_config(), Some([0x01u8, 0x02].as_slice()));
+        assert!(
+            props
+                .video_frame_marking_is_keyframe()
+                .expect("I ビットがあること")
+        );
+
+        // 非キーフレームには Video Config を載せず、I ビットも 0 になる
+        let props = LocProperties::video_object(3_001, None, false, Some(&[0x01, 0x02]));
+        assert_eq!(props.video_frame_marking(), Some([0xC0u8].as_slice()));
+        assert_eq!(props.video_config(), None);
+        assert_eq!(props.timescale(), None);
+        assert!(
+            !props
+                .video_frame_marking_is_keyframe()
+                .expect("I ビットがあること")
+        );
+    }
+
+    /// 音声 Object の LOC Properties を組み立てること
+    ///
+    /// draft-ietf-moq-loc-05 §2.3.1.1 / §2.3.3.1。
+    #[test]
+    fn audio_object_builds_the_properties() {
+        let props = LocProperties::audio_object(1_234, None, Some(&[0x4F]));
+        assert_eq!(props.timestamp(), Some(1_234));
+        assert_eq!(props.timescale(), None);
+        assert_eq!(props.audio_config(), Some([0x4Fu8].as_slice()));
+
+        let props = LocProperties::audio_object(1_235, Some(48_000), None);
+        assert_eq!(props.timescale(), Some(48_000));
+        assert_eq!(props.audio_config(), None);
+    }
+
+    /// Video Frame Marking の I ビットでキーフレームを判定すること
+    #[test]
+    fn video_frame_marking_reads_the_i_bit() {
+        let mut props = LocProperties::new();
+        assert_eq!(props.video_frame_marking_is_keyframe(), None);
+        props.push(LocProperty {
+            prop_id: PROP_VIDEO_FRAME_MARKING,
+            value: LocPropertyValue::Bytes(vec![0xE0]),
+        });
+        assert_eq!(props.video_frame_marking_is_keyframe(), Some(true));
+        let mut props = LocProperties::new();
+        props.push(LocProperty {
+            prop_id: PROP_VIDEO_FRAME_MARKING,
+            value: LocPropertyValue::Bytes(vec![0xC0]),
+        });
+        assert_eq!(props.video_frame_marking_is_keyframe(), Some(false));
     }
 }

@@ -570,9 +570,8 @@ fn incoming_range_filters_exceed_local_max() {
 ///
 /// `emit_request_error` の拒否 id 記録は `request_streams` 未登録の場合のみ行う。
 /// 登録済み request への REQUEST_ERROR (REQUEST_UPDATE 拒否等) を記録すると、
-/// クローズ通知時に集合から削除されずに残り続ける (リーク) 上、
-/// `forget_*` 後の遅延クローズが no-op で吸収され、2 回目以降のクローズを
-/// unknown id として fail させる保護が失われる。
+/// クローズ通知時に集合から削除されずに残り続ける (リーク) ため、登録済みの request は
+/// 通常の終端経路だけで処理する。
 /// `emit_request_error` を通る subscriber 側 (PUBLISH で確立) の拒否で検証する。
 /// publisher 側の拒否は `send_request_error` 経路になり、この規則を通らない。
 #[test]
@@ -600,14 +599,16 @@ fn request_update_rejection_close_goes_through_request_streams() {
         terminated,
         "登録済み request のクローズで RequestTerminated が発行されること"
     );
-    // forget 後の 2 回目のクローズ通知は従来どおり unknown id として fail する
+    // forget 後の 2 回目のクローズ通知も、同じ cancel の RESET_STREAM と STOP_SENDING が
+    // 対で届いた正当な通知として no-op で吸収する
+    // (draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection))。
+    // I/O 層が二重通知を抑止する必要はない。
     server
         .forget_subscription(rid)
         .expect("Terminated 状態の subscription は破棄できること");
-    let err = server
+    server
         .recv_request_stream_closed(rid, RequestStreamEnd::Fin)
-        .unwrap_err();
-    assert_eq!(err.code, SESSION_PROTOCOL_VIOLATION);
+        .expect("forget 後の 2 回目のクローズ通知は no-op であること");
 }
 
 /// MAX_FILTER_RANGES=1 で Range 1 個の REQUEST_UPDATE は受理され、状態に反映される

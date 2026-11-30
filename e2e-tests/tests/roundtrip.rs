@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::time::Duration;
 use std::time::Instant;
 
-use moq_sub::{DecodedAudioFrame, DecodedVideoFrame, TimestampKind};
+use moq_sub::{DecodedAudioFrame, DecodedVideoFrame};
+use shiguredo_moqt::loc::TimestampKind;
 use tokio_utils::ShutdownController;
 
 /// テスト中のログを有効にする

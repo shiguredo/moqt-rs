@@ -2638,3 +2638,57 @@ fn send_subgroup_object_rejects_expired_resend_before_tick() {
         .send_data_stream_closed(stream_id, RequestStreamEnd::Fin)
         .expect("reset 後の終端通知は受理されること");
 }
+
+/// 同じ cancel の 2 回目の request stream 終端通知は no-op にすること
+///
+/// draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection) の cancel は
+/// 受信方向の RESET_STREAM と送信方向の STOP_SENDING が対で届く。I/O 層が二重通知を
+/// 抑止しなくても、2 回目でセッションを閉じないことを固定する。
+#[test]
+fn duplicate_request_stream_close_is_absorbed() {
+    use crate::message::{ControlMessage, Setup};
+    use crate::parameter::SetupOptions;
+    use crate::session::types::RequestStreamEnd;
+
+    let mut client = Session::new_client(Transport::Quic, SetupOptions::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    client
+        .recv_control(ControlMessage::Setup(Setup {
+            options: SetupOptions::new(),
+        }))
+        .expect("テストフィクスチャの前提条件を満たす");
+    let request_id = client
+        .send_fetch(
+            TrackNamespace::new(vec![b"live".to_vec()])
+                .expect("テストフィクスチャの前提条件を満たす"),
+            b"cam".to_vec(),
+            fetch_range_params(
+                Location {
+                    group_id: 0,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 10,
+                    object_id: 0,
+                },
+            ),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+
+    let end = RequestStreamEnd::Reset {
+        error_code: Some(0x1),
+        reliable_size: None,
+    };
+    client
+        .recv_request_stream_closed(request_id, end)
+        .expect("1 回目の終端通知は成功すること");
+    client
+        .recv_request_stream_closed(request_id, end)
+        .expect("2 回目の終端通知は no-op であること");
+
+    // 一度も登録していない request の終端通知は従来どおり違反である
+    let err = client
+        .recv_request_stream_closed(9_999, end)
+        .expect_err("未知の request id の終端通知は違反になること");
+    assert_eq!(err.code, crate::error::SESSION_PROTOCOL_VIOLATION);
+}

@@ -5,12 +5,13 @@
 use std::time::Duration;
 
 use shiguredo_moqt::message::common::TrackNamespace;
+use shiguredo_moqt::moqt_uri::{ServerUrl, parse_url};
 use shiguredo_moqt::msf::{MSF_CATALOG_TRACK_NAME, StreamMapping};
+use tokio_moq::Transport;
 use tokio_moq::multipath::{
     DataScheduler, InterfaceFilter, LossDetection, MultipathMode, MultipathOptions,
     RetransmissionPolicy, parse_interface_names,
 };
-use tokio_moq::{ServerUrl, Transport};
 
 use crate::pipeline::AUDIO_TRACK_NAME;
 
@@ -276,8 +277,8 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
     if url_value.is_empty() {
         return Err(noargs::Error::other(&args, "--url is required"));
     }
-    let url: ServerUrl = tokio_moq::parse_url(&url_value)
-        .map_err(|e| noargs::Error::other(&args, format!("--url: {e}")))?;
+    let url: ServerUrl =
+        parse_url(&url_value).map_err(|e| noargs::Error::other(&args, format!("--url: {e}")))?;
 
     // `--transport` が省略された場合は `--url` の msf fragment の `connection` を使う
     // (draft-ietf-moq-msf-02 §11.1.1)。解決の規則は `tokio_moq::resolve_transport` を参照

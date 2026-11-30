@@ -522,6 +522,7 @@ version = "0.0.0"
 dependencies = [
  "moq-pub",
  "moq-sub",
+ "shiguredo_moqt",
  "tokio",
  "tokio-metrics",
  "tokio-utils",

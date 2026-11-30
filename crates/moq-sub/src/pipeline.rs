@@ -19,13 +19,29 @@ use std::time::Instant;
 use crate::group_switch::{GroupSwitchHandle, SharedGroupSwitchGate};
 use bytes::Bytes;
 use shiguredo_moqt::error::{MessageError, STREAM_CANCELLED};
+use shiguredo_moqt::moqt_uri::{ServerUrl, same_session_url};
+// テストのフィクスチャ (URL のパース) だけで使う
 use shiguredo_moqt::loc::LocProperties;
+#[cfg(test)]
+use shiguredo_moqt::moqt_uri::parse_url;
 // 抽出関数は LocProperties の accessor 経由で値を読むため、pipeline 本体ではプロパティ ID と
 // 値型を使わない。テストのフィクスチャ構築だけで使う。
+use shiguredo_moqt::loc::TimestampKind;
 #[cfg(test)]
 use shiguredo_moqt::loc::{
     LocPropertyValue, PROP_AUDIO_CONFIG, PROP_AUDIO_LEVEL, PROP_TIMESCALE, PROP_TIMESTAMP,
     PROP_VIDEO_CONFIG, PROP_VIDEO_FRAME_MARKING,
+};
+use shiguredo_moqt::message_parameter::{
+    audio_subscribe_parameters, catalog_subscribe_parameters, fetch_range_parameters,
+    plan_fetch_range, video_subscribe_parameters, with_rendezvous_timeout,
+};
+use shiguredo_moqt::msf::receiver::{
+    MsfCatalogApplyOutcome, MsfCatalogObject, MsfCatalogReceiver, track_names,
+};
+use shiguredo_moqt::msf::selection::{
+    SubscribedTrackLatency, TrackRole, catalog_target_latency_ms, resolve_track_namespace,
+    select_track,
 };
 use shiguredo_moqt::pending_subgroup_buffer::{
     DEFAULT_PENDING_SUBGROUP_BUFFER_OPTIONS, PendingNotifyReason, PendingSubgroupBuffer,
@@ -42,26 +58,20 @@ use shiguredo_moqt::video_decode_order::{
 use shiguredo_moqt::video_object_reorder::VideoObjectReorderBuffer;
 use shiguredo_moqt::{
     message::ControlMessage, message::Publish, message::common::Location,
-    message::common::TrackNamespace, message_parameter::LocationFilter,
-    message_parameter::MessageParameter, message_parameter::MessageParameterValue,
-    message_parameter::MessageParameters, message_parameter::PARAM_FILL_PARAMETERS,
-    message_parameter::PARAM_LOCATION_FILTER, message_parameter::PARAM_NEW_GROUP_REQUEST,
-    message_parameter::PARAM_RENDEZVOUS_TIMEOUT, message_parameter::PARAM_SUBSCRIBER_PRIORITY,
-    msf::MSF_CATALOG_TRACK_NAME, msf::MsfCatalog, msf::MsfCompression, msf::MsfPackaging,
-    msf::MsfTrack, msf::StreamMapping, msf::parse_catalog_namespace, name::serialize_namespace,
-    name::serialize_track_name, session::types::DataStreamId, session::types::RequestKind,
-    session::types::SessionEvent, session::types::TerminationReason,
+    message::common::TrackNamespace, message_parameter::MessageParameters,
+    msf::MSF_CATALOG_TRACK_NAME, msf::MsfCompression, msf::MsfTrack, msf::StreamMapping,
+    name::serialize_namespace, name::serialize_track_name, session::types::DataStreamId,
+    session::types::RequestKind, session::types::SessionEvent, session::types::TerminationReason,
     stream::decoder::DecodedFetchEntry, stream::decoder::DecodedSubgroupObject,
     stream::decoder::FetchStreamDecoder, stream::decoder::SubgroupStreamDecoder,
     stream::fetch::FetchHeader, track_properties::TrackProperties,
 };
 
-use crate::catalog;
 use crate::cli::Config;
-use crate::decoder::{self, AudioDecoder, DecodedAudioFrame, DecodedVideoFrame, TimestampKind};
+use crate::decoder::{self, AudioDecoder, DecodedAudioFrame, DecodedVideoFrame};
 use crate::error::{Error, Result};
 use crate::mp4::{
-    self, AudioSample, AudioSetup, Recorder, RecorderSender, Setup, VideoSample, VideoSetup,
+    AudioSample, AudioSetup, Recorder, RecorderSender, Setup, VideoSample, VideoSetup,
 };
 use crate::stream_reader::{self, StreamType};
 
@@ -542,7 +552,7 @@ impl AudioDelivery<'_> {
         };
         // TIMESTAMP の種類を求める。壁時計の TIMESTAMP を持つ音だけが、受信側の時間軸へ
         // 観測して表示時刻を決められる (TIMESCALE を持つ音はメディア時刻である)
-        let timestamp_kind = timestamp_kind_of(timestamp, timescale);
+        let timestamp_kind = shiguredo_moqt::loc::timestamp_kind(timestamp, timescale);
         // 重複の判定と購読の境界の判定は録画より前に行う。境界以下の音声は購読より前に
         // publish された分であり、送出も録画も復号もしない (境界の位置の Object が live と
         // relay の replay の両方で届いても、どちらもここで落ちるため二重にならない)。
@@ -595,7 +605,7 @@ impl AudioDelivery<'_> {
             )
         {
             if self.is_opus_codec {
-                match parse_opus_head(config_bytes) {
+                match shiguredo_moqt::loc::audio_config::OpusHead::parse(config_bytes) {
                     Some(head) => {
                         for warning in validate_audio_config(
                             &head,
@@ -634,7 +644,7 @@ impl AudioDelivery<'_> {
         let Some(decoder) = decoder else {
             return true;
         };
-        let pts_us = loc_timestamp_us(timestamp, timescale);
+        let pts_us = shiguredo_moqt::loc::timestamp_us(timestamp, timescale);
         // 送出順の判定はデコードの前に行う。送出済みの TIMESTAMP より古い音声で復号器の
         // 状態を進めると、次に届く live の音声が不連続になるためである。ロックは await を
         // またがない (判定だけの同期処理)
@@ -822,22 +832,19 @@ const SIDE_SESSION_COMMAND_CHANNEL_SIZE: usize = 8;
 /// デコードが CPU を使い切り、同じ runtime で動く QUIC エンドポイントの I/O が
 /// 飢えて受信パケットが落ちる。
 const MAX_CONCURRENT_STREAMS: usize = 4;
+use shiguredo_moqt::error::{PublishDoneKind, publish_done_kind};
 use tokio_moq::MigrationDeadline;
 use tokio_moq::MigrationLimiter;
 use tokio_moq::MigrationScope;
 use tokio_moq::RetryPolicy;
 use tokio_moq::Transport;
 use tokio_moq::error::TransportError;
-use tokio_moq::error::{
-    PUBLISH_DONE_GOING_AWAY, PUBLISH_DONE_TRACK_ENDED, data_stream_termination_code,
-    normalize_publish_done_code, session_error_code,
-};
+use tokio_moq::error::{normalize_publish_done_code, session_error_code};
 use tokio_moq::moqt_client::{
     ClientEvent, DataPlaneHandle, FetchHeaderRegistration, FetchHeaderResolution, MoqtClient,
     StreamRead, SubscribeResult,
 };
 use tokio_moq::multipath::MultipathOptions;
-use tokio_moq::same_session_url;
 use tokio_moq::transport;
 use tokio_moq::webtransport::WtSessionState;
 
@@ -1046,13 +1053,13 @@ fn skip_object_on_properties_error(
 /// draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header) / §11.1.2 (Object Properties) の
 /// MUST に従い、不正な header / Object / Properties はセッション終了を要求する。
 /// `UnexpectedEof` と `MalformedTrack` は
-/// [`tokio_moq::error::data_stream_termination_code`] が `None` を返すため依頼しない
+/// [`shiguredo_moqt::error::MessageError::data_stream_termination_code`] が `None` を返すため依頼しない
 /// (前者はデータ不足として decoder が吸収し、後者は §12.1 の cancel 対象である)。
 fn request_session_termination_for_decode_error(
     termination_tx: &tokio::sync::mpsc::Sender<SessionError>,
     error: &MessageError,
 ) {
-    let Some(code) = data_stream_termination_code(error) else {
+    let Some(code) = error.data_stream_termination_code() else {
         return;
     };
     let reason = error.reason();
@@ -1236,9 +1243,9 @@ struct StreamTaskContext {
     /// 書式違反によるセッション終了を main ループへ依頼するチャネル
     termination_tx: tokio::sync::mpsc::Sender<SessionError>,
     /// カタログの Object を main ループへ渡すチャネル
-    catalog_tx: tokio::sync::mpsc::Sender<catalog::CatalogObject>,
+    catalog_tx: tokio::sync::mpsc::Sender<MsfCatalogObject>,
     /// catalog の圧縮方式
-    catalog_compression: MsfCompression,
+    catalog_compression: Option<MsfCompression>,
     /// Track Alias 未確立の Subgroup ストリームの保留バッファ
     pending_subgroups: SharedPendingSubgroupBuffer,
     /// 再生するか
@@ -1277,7 +1284,7 @@ enum TrackKind {
     ///
     /// 購読は LARGEST_OBJECT の取得と、以後に配られるカタログ (独立カタログと delta) の
     /// 受信に使う (draft-ietf-moq-msf-02 §5 (Catalog))。購読で届くカタログは、stream task が
-    /// 読み出した Object を main ループへ渡し、`CatalogState` を所有する main ループが
+    /// 読み出した Object を main ループへ渡し、`MsfCatalogReceiver` を所有する main ループが
     /// MSF の配置規則で適用する。
     Catalog,
     /// SUBSCRIBE_TRACKS の結果として受理した PUBLISH の購読
@@ -1286,31 +1293,6 @@ enum TrackKind {
     /// 購読で増えた track の Object は再生・録画に使わない。alias の解決と stream の会計は
     /// Session に任せ、受信した Object は読み捨てる。
     Discard,
-}
-
-/// PUBLISH_DONE の status code から決める購読の disposition
-///
-/// draft-ietf-moq-transport-23 §12.4 (Publish Done Codes)。`TRACK_ENDED` (0x2) は
-/// publisher 側 track の正常終端、`GOING_AWAY` (0x4) は session 移行に伴う終端を示し、
-/// それ以外 (未知 code を含む) はエラーの終端である。未知 code は §13 (Grease) の MUST
-/// により INTERNAL_ERROR 相当に正規化され、分類もエラーになる。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PublishDoneDisposition {
-    TrackEnded,
-    GoingAway,
-    Error,
-}
-
-/// status code から [`PublishDoneDisposition`] を決める
-///
-/// 呼び出し側はログ表示のために `normalize_publish_done_code` を通すが、分類結果には
-/// 影響しない (未知 code はどのみちエラーになる)。本関数内では正規化しない。
-fn publish_done_disposition(status_code: u64) -> PublishDoneDisposition {
-    match status_code {
-        PUBLISH_DONE_TRACK_ENDED => PublishDoneDisposition::TrackEnded,
-        PUBLISH_DONE_GOING_AWAY => PublishDoneDisposition::GoingAway,
-        _ => PublishDoneDisposition::Error,
-    }
 }
 
 /// 移行先の session で張り直す購読の指定
@@ -1397,7 +1379,7 @@ struct Resubscribed {
 fn plan_for_migration(
     base: &ResubscribePlan,
     permanently_ended_tracks: &HashSet<TrackKind>,
-    pending: &HashMap<u64, (TrackKind, PublishDoneDisposition)>,
+    pending: &HashMap<u64, (TrackKind, PublishDoneKind)>,
 ) -> (ResubscribePlan, Vec<(u64, TrackKind)>) {
     // cleanup 完了済みの恒久終了と、終了待ち entry の TrackEnded / Error を plan から
     // 外す対象として集める
@@ -1414,14 +1396,14 @@ fn plan_for_migration(
             continue;
         }
         match disposition {
-            PublishDoneDisposition::TrackEnded | PublishDoneDisposition::Error => {
+            PublishDoneKind::TrackEnded | PublishDoneKind::Error => {
                 // 新たに恒久終了扱いにする track (既に恒久終了済みなら 2 つ目以降の
                 // PUBLISH_DONE で解消だけ起こる) を解消対象に載せる。cleanup 完了を
                 // 待たずに plan から外す
                 exclude_kinds.insert(*kind);
                 resolve_as_ended.push((*request_id, *kind));
             }
-            PublishDoneDisposition::GoingAway => {
+            PublishDoneKind::GoingAway => {
                 // plan に含める (base が恒久終了でなければ載る)
             }
         }
@@ -1462,15 +1444,15 @@ fn plan_for_migration(
 ///   (Established または tick 解消済みの移行待ち) は再発行する
 fn reissue_request_target(
     kind: TrackKind,
-    pending: Option<PublishDoneDisposition>,
+    pending: Option<PublishDoneKind>,
     permanently_ended_tracks: &HashSet<TrackKind>,
 ) -> Option<TrackKind> {
     if permanently_ended_tracks.contains(&kind) {
         return None;
     }
     match pending {
-        Some(PublishDoneDisposition::TrackEnded) | Some(PublishDoneDisposition::Error) => None,
-        Some(PublishDoneDisposition::GoingAway) | None => Some(kind),
+        Some(PublishDoneKind::TrackEnded) | Some(PublishDoneKind::Error) => None,
+        Some(PublishDoneKind::GoingAway) | None => Some(kind),
     }
 }
 
@@ -1482,7 +1464,7 @@ fn reissue_request_target(
 /// 再発行では送る。`permanently_ended_tracks` に含まれる track は再発行しないため
 /// 判定対象外である (安全側として送らない)。
 fn reissue_send_stop_sending(
-    pending: Option<PublishDoneDisposition>,
+    pending: Option<PublishDoneKind>,
     permanently_ended_tracks: &HashSet<TrackKind>,
     migration_pending_tracks: &HashSet<TrackKind>,
     kind: TrackKind,
@@ -1493,8 +1475,8 @@ fn reissue_send_stop_sending(
     // 移行待ち (tick 解消済み) の subscription は PUBLISH_DONE 受信時点で Terminated に
     // 遷移しているため、送っても拒否される
     match pending {
-        Some(PublishDoneDisposition::TrackEnded) | Some(PublishDoneDisposition::Error) => false,
-        Some(PublishDoneDisposition::GoingAway) => false,
+        Some(PublishDoneKind::TrackEnded) | Some(PublishDoneKind::Error) => false,
+        Some(PublishDoneKind::GoingAway) => false,
         None if migration_pending_tracks.contains(&kind) => false,
         None => true,
     }
@@ -1667,7 +1649,7 @@ async fn resubscribe_tracks(
                     namespace.clone(),
                     MSF_CATALOG_TRACK_NAME.to_vec(),
                     with_rendezvous_timeout(
-                        catalog_subscribe_parameters(),
+                        catalog_subscribe_parameters(CATALOG_SUBSCRIBER_PRIORITY),
                         plan.rendezvous_timeout_ms,
                     ),
                 )
@@ -1763,123 +1745,6 @@ async fn resubscribe_tracks(
         fetch_targets,
         fetch_requests,
     })
-}
-
-/// 映像トラックの SUBSCRIBE に載せるメッセージパラメータ
-///
-/// 購読の確立と同時に新しい Group の開始を要求する。`NEW_GROUP_REQUEST=0` は「購読者が
-/// Group の情報を持たない」ことを示し、publisher はできるだけ早く新しい Group を開始する
-/// (draft-ietf-moq-transport-23 §9.19.19)。Group の途中で参加した購読者は、次の周期
-/// キーフレームを待たずに復号を始められる。同節は DYNAMIC_GROUPS の告知が無くても
-/// SUBSCRIBE に載せてよいと定める。
-///
-/// `last` は前の session で最後に受信した Object の位置である。移行後の再購読では
-/// Location Filter の Absolute Start (Table 6 の Type 0x02) として載せ、移行中に publish
-/// された Object を取得し直す (§3.3.1 (Location Filters) / §9.19.9 (LOCATION FILTER
-/// Parameter))。フィルタは境界の位置の Object を含むため同じ Object が再送されうるが、
-/// 映像の復号順の判定 ([`VideoDecodeOrder`]) が復号済みの位置を捨てる。draft 由来の
-/// 仕様であり、将来変更される可能性がある。
-fn video_subscribe_parameters(last: Option<Location>) -> MessageParameters {
-    let mut parameters = MessageParameters::new();
-    if let Some(last) = last {
-        parameters.push(MessageParameter {
-            param_type: PARAM_LOCATION_FILTER,
-            value: MessageParameterValue::LocationFilter(LocationFilter::AbsoluteStart {
-                start: last,
-            }),
-        });
-    }
-    parameters.push(MessageParameter {
-        param_type: PARAM_NEW_GROUP_REQUEST,
-        value: MessageParameterValue::VarInt(0),
-    });
-    parameters
-}
-
-/// 音声トラックの SUBSCRIBE に載せるメッセージパラメータ
-///
-/// 起動時の購読は「購読後の live のみ」でありパラメータを載せない。移行後の再購読では、
-/// [`video_subscribe_parameters`] と同じ理由で Location Filter の Absolute Start (0x02)
-/// を載せ、移行中に publish された音声を取得し直す
-/// (draft-ietf-moq-transport-23 §3.3.1 / §9.19.9 Table 6)。音声も境界の位置の Object が
-/// 再送されうるが、[`AudioDeliveryOrder`] が直近に届いた Object の重複を捨てる。
-/// draft 由来の仕様であり、将来変更される可能性がある。
-fn audio_subscribe_parameters(last: Option<Location>) -> MessageParameters {
-    let mut parameters = MessageParameters::new();
-    if let Some(last) = last {
-        parameters.push(MessageParameter {
-            param_type: PARAM_LOCATION_FILTER,
-            value: MessageParameterValue::LocationFilter(LocationFilter::AbsoluteStart {
-                start: last,
-            }),
-        });
-    }
-    parameters
-}
-
-/// SUBSCRIBE のメッセージパラメータへ RENDEZVOUS_TIMEOUT を追加する
-///
-/// draft-ietf-moq-transport-23 §9.19.6 (RENDEZVOUS TIMEOUT Parameter): relay が
-/// publisher の居ない Track への購読を保持する時間 (ミリ秒) を指定する。パラメータが
-/// 無い場合の既定は 0 であり、relay は publisher が居なければ即座に
-/// DOES_NOT_EXIST を返すため、publisher の起動が購読より遅れると購読を失う。
-///
-/// このパラメータは単一 Track の SUBSCRIBE にだけ意味を持つため、SUBSCRIBE_TRACKS には
-/// 載せない (§3.6.2 (Parameters on SUBSCRIBE_TRACKS))。
-fn with_rendezvous_timeout(
-    mut parameters: MessageParameters,
-    rendezvous_timeout_ms: u64,
-) -> MessageParameters {
-    parameters.push(MessageParameter {
-        param_type: PARAM_RENDEZVOUS_TIMEOUT,
-        value: MessageParameterValue::VarInt(rendezvous_timeout_ms),
-    });
-    parameters
-}
-
-/// 購読した映像 track の直近 Group を FETCH で要求する range を決める
-///
-/// `largest` は SUBSCRIBE_OK が運んだ Largest Object (draft-ietf-moq-transport-23
-/// §3.1.4 (Largest Object) / §9.19.17 (LARGEST_OBJECT Parameter)) である。購読より前に
-/// publish された Object の存在はこれでしか分からないため、無い場合は FETCH しない。
-/// 開始 Location は Largest Object の Group を含む `groups` 個の Group の先頭
-/// (Largest Object の Group が G なら G - (groups - 1))、終端は Largest Object とする。
-/// 両端を含む range であり (§3.3.1 (Location Filters): "an inclusive range of Locations")、
-/// Group 数が足りない場合は Group 0 で飽和させる。
-///
-/// 根拠の仕様は draft であり、将来変更される可能性がある。
-fn plan_fetch_range(largest: Option<Location>, groups: u64) -> Option<(Location, Location)> {
-    let largest = largest?;
-    // `groups` は Largest Object の Group を含めた数である。1 以下なら直近の Group だけを
-    // 要求する (0 を渡されても underflow させない)
-    let start = Location {
-        group_id: largest.group_id.saturating_sub(groups.saturating_sub(1)),
-        object_id: 0,
-    };
-    Some((start, largest))
-}
-
-/// メディア FETCH のメッセージパラメータを組み立てる
-///
-/// 要求 range は LOCATION_FILTER (draft-ietf-moq-transport-23 §9.19.9 (LOCATION FILTER
-/// Parameter)) の Type 0x04 (Absolute Range) で指定する。Start は絶対 Location、End は
-/// StartGroup からの差分 (EndGroupDelta) と EndObject で表す (同節 Table 6)。
-/// `start.group_id <= end.group_id` は [`plan_fetch_range`] が保証するため差分は
-/// underflow しない。
-///
-/// INCLUDE_PROPERTIES (§9.19.22) は載せない。同節が指定するのは OK メッセージに載る
-/// Track Properties であり、応答 Object の Object Properties は常に運ばれるためである。
-fn fetch_range_parameters(start: Location, end: Location) -> MessageParameters {
-    let mut parameters = MessageParameters::new();
-    parameters.push(MessageParameter {
-        param_type: PARAM_LOCATION_FILTER,
-        value: MessageParameterValue::LocationFilter(LocationFilter::AbsoluteRangeWithEnd {
-            start,
-            end_group_delta: end.group_id.saturating_sub(start.group_id),
-            end_object: end.object_id,
-        }),
-    });
-    parameters
 }
 
 /// メディアの購読の track 種別を FETCH の配送先へ写す
@@ -2031,7 +1896,7 @@ fn goaway_request_target(
 /// side session の接続先をキーにする
 ///
 /// side session は接続先 (authority / path / query / fragment) ごとに 1 本にする。
-/// [`tokio_moq::same_session_url`] は authority / path (query を含む) / fragment を比較する
+/// [`shiguredo_moqt::moqt_uri::same_session_url`] は authority / path (query を含む) / fragment を比較する
 /// ため、キーも同じ範囲を区別できなければならない。
 ///
 /// query と fragment は認可トークンを含み得る (draft-ietf-moq-msf-02 §11.5.2 / §11.1.1)。
@@ -2043,7 +1908,7 @@ fn goaway_request_target(
 /// 64 bit のハッシュなので、query と fragment だけが異なる URL が衝突すると別の接続先を
 /// 同じ side session にまとめてしまう。衝突は side session の共有にとどまり、認可の判断には
 /// 使わない。ログにはこのキーを直接出さず、[`side_session_url_display`] を通す。
-fn side_session_url_key(url: &tokio_moq::ServerUrl) -> String {
+fn side_session_url_key(url: &ServerUrl) -> String {
     use std::hash::{Hash, Hasher};
     let (path, query) = match url.path.split_once('?') {
         Some((path, query)) => (path, Some(query)),
@@ -2150,7 +2015,7 @@ fn migration_retry_delay(attempt: u32, remaining: std::time::Duration) -> std::t
 /// バックグラウンドの移行タスクへ渡す要求
 struct MigrationRequest {
     /// 移行先の URL
-    url: tokio_moq::ServerUrl,
+    url: ServerUrl,
     /// 接続経路 (現在の接続と同じものを使う)
     transport: Transport,
     /// TLS の CA 証明書パス (現在の接続と同じものを使う)
@@ -2178,7 +2043,7 @@ struct MigrationOutcome {
     /// 移行先で張り直した購読
     resubscribed: Resubscribed,
     /// 移行先の URL
-    url: tokio_moq::ServerUrl,
+    url: ServerUrl,
 }
 
 /// 移行の失敗理由
@@ -2463,7 +2328,7 @@ async fn reissue_request(
                     namespace.clone(),
                     MSF_CATALOG_TRACK_NAME.to_vec(),
                     with_rendezvous_timeout(
-                        catalog_subscribe_parameters(),
+                        catalog_subscribe_parameters(CATALOG_SUBSCRIBER_PRIORITY),
                         plan.rendezvous_timeout_ms,
                     ),
                 )
@@ -2753,7 +2618,7 @@ struct SideSessionSlot {
 /// side session タスクへ渡す接続の指定
 struct SideSessionRequest {
     /// 移行先の URL (GOAWAY の New Session URI)
-    url: tokio_moq::ServerUrl,
+    url: ServerUrl,
     /// 接続経路 (現在の接続と同じものを使う)
     transport: Transport,
     /// TLS の CA 証明書パス (現在の接続と同じものを使う)
@@ -2780,7 +2645,7 @@ struct RequestMigrationShared {
     /// デコード済み音声フレームの送り先 (main ループと同じプレイヤーへ渡す)
     audio_tx: std::sync::mpsc::Sender<DecodedAudioFrame>,
     /// catalog の更新を main ループへ渡すチャネル (state は main ループが所有する)
-    catalog_tx: tokio::sync::mpsc::Sender<catalog::CatalogObject>,
+    catalog_tx: tokio::sync::mpsc::Sender<MsfCatalogObject>,
     /// 書式違反によるセッション終了を main ループへ依頼するチャネル
     termination_tx: tokio::sync::mpsc::Sender<SessionError>,
     /// 音声デコーダ (購読で 1 つ共有する)
@@ -2953,7 +2818,7 @@ fn build_side_session_shared(state: &PipelineState) -> RequestMigrationShared {
 /// 新しい世代を払い出す。
 fn start_side_session(
     runtime: &mut SideSessionRuntime<'_>,
-    url: tokio_moq::ServerUrl,
+    url: ServerUrl,
     initial: SideSessionCommand,
     shared: RequestMigrationShared,
 ) {
@@ -3001,7 +2866,7 @@ fn start_side_session(
 /// あるため、相乗りする場合は現在の世代を消費しない。
 async fn dispatch_side_session_command(
     runtime: &mut SideSessionRuntime<'_>,
-    url: tokio_moq::ServerUrl,
+    url: ServerUrl,
     command: SideSessionCommand,
     session_generation: &mut u64,
     mut shared: RequestMigrationShared,
@@ -3414,7 +3279,7 @@ async fn run_side_session(
                     last_received_locations: std::sync::Arc::clone(&shared.last_received_locations),
                     termination_tx: side_termination_tx.clone(),
                     catalog_tx: shared.catalog_tx.clone(),
-                    catalog_compression: MsfCompression::None,
+                    catalog_compression: None,
                     pending_subgroups: std::sync::Arc::clone(&shared.pending_subgroups),
                     playback: shared.playback,
                     recorder: shared.recorder.clone(),
@@ -3946,9 +3811,9 @@ struct CatalogSession {
     /// catalog 購読の結果
     catalog_sub: SubscribeResult,
     /// 起動時の catalog の圧縮方式
-    initial_catalog_compression: MsfCompression,
+    initial_catalog_compression: Option<MsfCompression>,
     /// 適用済みのカタログ状態
-    catalog_state: catalog::CatalogState,
+    catalog_state: MsfCatalogReceiver,
     /// catalog から解決したビデオトラック情報
     video_info: Option<VideoTrackInfo>,
     /// catalog から解決したオーディオトラック情報
@@ -3960,7 +3825,7 @@ struct CatalogSession {
     /// 現在受信前提の購読の request id
     active_requests: HashSet<u64>,
     /// PUBLISH_DONE の終端待ち
-    publish_done_pending: HashMap<u64, (TrackKind, PublishDoneDisposition)>,
+    publish_done_pending: HashMap<u64, (TrackKind, PublishDoneKind)>,
     /// 恒久的に終了した track
     permanently_ended_tracks: HashSet<TrackKind>,
     /// 移行待ち (GOING_AWAY) の track
@@ -4113,7 +3978,7 @@ async fn subscribe_catalog(
     // `peer_ended` を立ててパイプライン全体を終了させるのではなく、終了待ちの
     // request を Session の cleanup_ready の完了まで追い、cleanup できた track だけを
     // 終了させる
-    let publish_done_pending: HashMap<u64, (TrackKind, PublishDoneDisposition)> = HashMap::new();
+    let publish_done_pending: HashMap<u64, (TrackKind, PublishDoneKind)> = HashMap::new();
     // 恒久的に終了した track (media に加えて catalog も) と、移行待ち
     // (GOING_AWAY) の track。全 media 終了の判定は video / audio のみを見るため、
     // catalog がこの集合に載っても media の終了判定には影響しない
@@ -4125,7 +3990,7 @@ async fn subscribe_catalog(
     let migration_pending_tracks: HashSet<TrackKind> = HashSet::new();
 
     // fill fetch stream と購読で届くカタログを読み、MSF の配置規則で適用する
-    let initial_catalog_compression = resolve_catalog_compression(&catalog_sub.track_properties);
+    let initial_catalog_compression = catalog_track_compression(&catalog_sub.track_properties)?;
     let CatalogResolution {
         state: catalog_state,
         video: video_info,
@@ -4184,7 +4049,7 @@ async fn subscribe_catalog(
 ///    現在 Group の先頭から埋める Relative Start (Type 0x01 の StartGroup=1) にする
 /// 2. publisher は fill range を fill fetch stream (§3.4) で送る。購読より前に publish
 ///    された独立カタログがこれで届き、以後の delta は購読で届く。どちらも同じ
-///    `CatalogState` へ到着順に適用する
+///    `MsfCatalogReceiver` へ到着順に適用する
 ///
 /// Group ID を 0 と仮定してはならない。publisher は再起動時に以前 publish したどの
 /// Group ID よりも大きい値から始める MUST があり (draft-ietf-moq-msf-02 §6.1
@@ -4197,8 +4062,10 @@ async fn subscribe_catalog_track(
     config: &Config,
     namespace: &TrackNamespace,
 ) -> Result<SubscribeResult> {
-    let catalog_params =
-        with_rendezvous_timeout(catalog_subscribe_parameters(), config.rendezvous_timeout_ms);
+    let catalog_params = with_rendezvous_timeout(
+        catalog_subscribe_parameters(CATALOG_SUBSCRIBER_PRIORITY),
+        config.rendezvous_timeout_ms,
+    );
     let catalog_sub = client
         .subscribe_track_with_parameters(
             namespace.clone(),
@@ -4221,7 +4088,7 @@ async fn resolve_initial_catalog(
     data_plane: &DataPlaneHandle,
     catalog_sub: &SubscribeResult,
     namespace: TrackNamespace,
-    compression: MsfCompression,
+    compression: Option<MsfCompression>,
 ) -> Result<CatalogResolution> {
     receive_catalog(
         recv_acceptor,
@@ -4295,10 +4162,10 @@ fn select_subscription_targets(
 /// 適用しない。draft-ietf-moq-msf-02 §5.2.9 は同じ render group の track が同一の
 /// targetLatency を持つことを MUST とする)。
 fn apply_catalog_target_latency(
-    catalog_state: &catalog::CatalogState,
+    catalog_state: &MsfCatalogReceiver,
     target_latency_ms: &std::sync::Arc<std::sync::atomic::AtomicI64>,
-    video_latency: Option<SelectedTrackLatency>,
-    audio_latency: Option<SelectedTrackLatency>,
+    video_latency: Option<SubscribedTrackLatency>,
+    audio_latency: Option<SubscribedTrackLatency>,
     subscribe_video: bool,
     subscribe_audio: bool,
 ) {
@@ -4764,9 +4631,9 @@ struct StreamChannels {
     /// 書式違反によるセッション終了の依頼の受信
     termination_rx: tokio::sync::mpsc::Receiver<SessionError>,
     /// catalog Object を main ループへ渡すチャネル
-    catalog_tx: tokio::sync::mpsc::Sender<catalog::CatalogObject>,
+    catalog_tx: tokio::sync::mpsc::Sender<MsfCatalogObject>,
     /// catalog Object の受信
-    catalog_rx: tokio::sync::mpsc::Receiver<catalog::CatalogObject>,
+    catalog_rx: tokio::sync::mpsc::Receiver<MsfCatalogObject>,
     /// track ごとに最後に受信した Object の位置
     last_received_locations: std::sync::Arc<std::sync::Mutex<LastReceivedLocations>>,
     /// datagram 受信タスクへ session を差し替える通知
@@ -4846,9 +4713,9 @@ struct StreamLoopState {
     /// 書式違反によるセッション終了の依頼の受信
     termination_rx: tokio::sync::mpsc::Receiver<SessionError>,
     /// catalog Object を main ループへ渡すチャネル
-    catalog_tx: tokio::sync::mpsc::Sender<catalog::CatalogObject>,
+    catalog_tx: tokio::sync::mpsc::Sender<MsfCatalogObject>,
     /// catalog Object の受信
-    catalog_rx: tokio::sync::mpsc::Receiver<catalog::CatalogObject>,
+    catalog_rx: tokio::sync::mpsc::Receiver<MsfCatalogObject>,
     /// peer が購読 / session を終了させたか
     peer_ended: bool,
     /// GOAWAY を受信したか
@@ -5041,7 +4908,7 @@ fn prepare_loop_state(track_map: &HashMap<u64, TrackKind>) -> StreamLoopState {
     // catalog の更新は状態を所有する main ループが適用する。stream task は読み出した
     // Object をこのチャネルへ渡す
     let (catalog_tx, catalog_rx) =
-        tokio::sync::mpsc::channel::<catalog::CatalogObject>(CATALOG_CHANNEL_SIZE);
+        tokio::sync::mpsc::channel::<MsfCatalogObject>(CATALOG_CHANNEL_SIZE);
 
     // peer が subscription / session を終了させて受信ループを抜けたか。
     // この場合の subscription は Terminated であり、STOP_SENDING は不要である
@@ -5246,7 +5113,7 @@ struct CatalogSubscriptionState {
     /// catalog 購読の track alias
     catalog_alias: Option<u64>,
     /// catalog の圧縮方式
-    catalog_compression: MsfCompression,
+    catalog_compression: Option<MsfCompression>,
 }
 
 /// トラックを購読し、録画器・デコーダ・チャネルを用意して受信ループの状態を組み立てる
@@ -5499,7 +5366,7 @@ fn prepare_catalog_subscription(
     config: &Config,
 ) -> CatalogSubscriptionState {
     // catalog は移行時に読み直さない。購読済みの指定をそのまま使えば、移行先の session で
-    // 届く Object から同じ `CatalogState` が再び更新される。catalog が PUBLISH_DONE で
+    // 届く Object から同じ `MsfCatalogReceiver` が再び更新される。catalog が PUBLISH_DONE で
     // 恒久終了した場合は catalog_namespace を `None` にして張り直さない
     // (`permanently_ended_tracks` は本時点では空のため初期は購読を継続する)
     let resubscribe_plan = ResubscribePlan {
@@ -5644,7 +5511,7 @@ fn build_pipeline_state(
 /// この型を返す段階ごとの構造体の集まりとして扱えるよう、状態を 1 か所にまとめている。
 struct PipelineState {
     /// 接続先 URL (session 移行で移行先に差し替わる)
-    url: tokio_moq::ServerUrl,
+    url: ServerUrl,
     /// 接続経路
     transport: Transport,
     /// TLS の CA 証明書パス
@@ -5680,7 +5547,7 @@ struct PipelineState {
     /// 現在受信前提の購読の request id
     active_requests: HashSet<u64>,
     /// PUBLISH_DONE の終端待ち
-    publish_done_pending: HashMap<u64, (TrackKind, PublishDoneDisposition)>,
+    publish_done_pending: HashMap<u64, (TrackKind, PublishDoneKind)>,
     /// 恒久的に終了した track
     permanently_ended_tracks: HashSet<TrackKind>,
     /// 移行待ち (GOING_AWAY) の track
@@ -5691,7 +5558,7 @@ struct PipelineState {
     subscribe_audio: bool,
     /// Track Alias から track 種別を引く表
     /// 適用済みのカタログ状態 (購読で届く更新の適用に引き継ぐ)
-    catalog_state: catalog::CatalogState,
+    catalog_state: MsfCatalogReceiver,
     track_map: std::sync::Arc<std::sync::RwLock<HashMap<u64, TrackKind>>>,
     /// 自側が発行した FETCH の配送先
     fetch_targets: SharedFetchTargets,
@@ -5730,7 +5597,7 @@ struct PipelineState {
     /// catalog 購読の track alias
     catalog_alias: Option<u64>,
     /// catalog の圧縮方式
-    catalog_compression: MsfCompression,
+    catalog_compression: Option<MsfCompression>,
     /// 音声デコーダ (購読で 1 つ共有する)
     audio_decoder: Option<std::sync::Arc<tokio::sync::Mutex<AudioDecoder>>>,
     /// 録画先の録画器 (`--mp4` 指定時のみ)
@@ -5766,9 +5633,9 @@ struct PipelineState {
     /// 書式違反によるセッション終了の依頼の受信
     termination_rx: tokio::sync::mpsc::Receiver<SessionError>,
     /// catalog Object を main ループへ渡すチャネル
-    catalog_tx: tokio::sync::mpsc::Sender<catalog::CatalogObject>,
+    catalog_tx: tokio::sync::mpsc::Sender<MsfCatalogObject>,
     /// catalog Object の受信
-    catalog_rx: tokio::sync::mpsc::Receiver<catalog::CatalogObject>,
+    catalog_rx: tokio::sync::mpsc::Receiver<MsfCatalogObject>,
     /// track ごとに最後に受信した Object の位置
     last_received_locations: std::sync::Arc<std::sync::Mutex<LastReceivedLocations>>,
     /// datagram 受信タスクへ session を差し替える通知
@@ -6038,7 +5905,7 @@ fn handle_accepted_stream(
 /// 購読で届いた catalog の更新を状態へ適用する
 ///
 /// 移行後の再購読の Location Filter に使うため、配送した catalog Object の位置も記録する。
-fn handle_catalog_object(state: &mut PipelineState, object: catalog::CatalogObject) -> LoopFlow {
+fn handle_catalog_object(state: &mut PipelineState, object: MsfCatalogObject) -> LoopFlow {
     let PipelineState {
         catalog_state,
         last_received_locations,
@@ -6950,7 +6817,7 @@ fn handle_malformed_track_terminated(
         state,
         request_id,
         kind,
-        PublishDoneDisposition::Error,
+        PublishDoneKind::Error,
         "malformed track",
     ))
 }
@@ -6979,7 +6846,7 @@ async fn handle_publish_done_received(
     // 停止させない。Session は終端済み subscription を drain timer
     // と Stream Count の完了条件を持って回収するため、example 側は
     // それを待ってから track を終端させる
-    let disposition = publish_done_disposition(normalize_publish_done_code(status_code));
+    let disposition = publish_done_kind(normalize_publish_done_code(status_code));
     tracing::info!(
         "Received PUBLISH_DONE (status_code={status_code}, \
                                  normalized_status_code={}, stream_count={stream_count}, \
@@ -7046,7 +6913,7 @@ async fn handle_publish_done_received(
 /// エラーだけを warn にし、正常終端と移行待ちは info にする。PUBLISH_DONE の直後に
 /// GOAWAY が届くことがあるため、PUBLISH_DONE を移行のトリガーにはしない。
 fn log_publish_done_pending(
-    publish_done_pending: &HashMap<u64, (TrackKind, PublishDoneDisposition)>,
+    publish_done_pending: &HashMap<u64, (TrackKind, PublishDoneKind)>,
     request_id: u64,
 ) {
     let Some((_, disposition)) = publish_done_pending.get(&request_id) else {
@@ -7054,14 +6921,14 @@ fn log_publish_done_pending(
         return;
     };
     let message = match disposition {
-        PublishDoneDisposition::Error => "error status; the track will end after drain".to_string(),
-        PublishDoneDisposition::TrackEnded => "the track ended".to_string(),
-        PublishDoneDisposition::GoingAway => {
+        PublishDoneKind::Error => "error status; the track will end after drain".to_string(),
+        PublishDoneKind::TrackEnded => "the track ended".to_string(),
+        PublishDoneKind::GoingAway => {
             "the session is going away; the track will be re-established after a migration"
                 .to_string()
         }
     };
-    if PublishDoneDisposition::Error == *disposition {
+    if PublishDoneKind::Error == *disposition {
         tracing::warn!("PUBLISH_DONE error: {message}");
     } else {
         tracing::info!("PUBLISH_DONE: {message}");
@@ -7082,16 +6949,7 @@ async fn handle_request_ok_received(
     // catalog 購読の SUBSCRIBE_OK が MSF_COMPRESSION を運んだ場合、
     // catalog の data stream を正しくデコードするために保持する。
     if *catalog_request_id == Some(request_id) {
-        *catalog_compression = match track_properties.msf_compression() {
-            Some(value) => match MsfCompression::try_from(value) {
-                Ok(compression) => compression,
-                Err(e) => {
-                    tracing::warn!("Unsupported catalog MSF_COMPRESSION: {e}");
-                    MsfCompression::None
-                }
-            },
-            None => MsfCompression::None,
-        };
+        *catalog_compression = catalog_track_compression(&track_properties)?;
     }
     Ok(false)
 }
@@ -7797,7 +7655,7 @@ fn close_old_after_migration(state: &mut PipelineState, new_client: MoqtClient) 
 /// 旧 session の値と混ざらないようにする。
 fn apply_migrated_session_state(
     state: &mut PipelineState,
-    new_url: tokio_moq::ServerUrl,
+    new_url: ServerUrl,
     recv_acceptor: transport::StreamAcceptor,
     data_plane: DataPlaneHandle,
     resubscribed: Resubscribed,
@@ -7995,7 +7853,7 @@ async fn detach_migrated_subscription(
     state: &mut PipelineState,
     kind: TrackKind,
     old_request_id: u64,
-) -> Option<PublishDoneDisposition> {
+) -> Option<PublishDoneKind> {
     let PipelineState {
         client,
         active_requests,
@@ -8077,7 +7935,7 @@ fn apply_migrated_subscription_state(
     url_display: &str,
     old_request_id: u64,
     new_request_id: u64,
-    pending_disposition: Option<PublishDoneDisposition>,
+    pending_disposition: Option<PublishDoneKind>,
 ) -> LoopFlow {
     let PipelineState {
         client,
@@ -8093,7 +7951,7 @@ fn apply_migrated_subscription_state(
         ..
     } = state;
     match pending_disposition {
-        Some(PublishDoneDisposition::TrackEnded | PublishDoneDisposition::Error) => {
+        Some(PublishDoneKind::TrackEnded | PublishDoneKind::Error) => {
             tracing::warn!("The {kind:?} track ended permanently during the request migration");
             permanently_ended_tracks.insert(kind);
             if all_media_tracks_ended(
@@ -8107,7 +7965,7 @@ fn apply_migrated_subscription_state(
                 return LoopFlow::Break;
             }
         }
-        Some(PublishDoneDisposition::GoingAway) | None => {}
+        Some(PublishDoneKind::GoingAway) | None => {}
     }
     // datagram 受信タスクへ新しい alias 表を渡す。旧 session の
     // 遅延した datagram を移行後の track として配送しないためである
@@ -8297,7 +8155,7 @@ fn handle_side_session_publish_done(
         peer_ended,
         ..
     } = state;
-    let disposition = publish_done_disposition(normalize_publish_done_code(status_code));
+    let disposition = publish_done_kind(normalize_publish_done_code(status_code));
     tracing::info!(
         "Received PUBLISH_DONE on the request migration side session: \
                              *url={url_display}, kind={kind:?}, request_id={request_id}, \
@@ -8308,7 +8166,7 @@ fn handle_side_session_publish_done(
         normalize_publish_done_code(status_code),
     );
     match (kind, disposition) {
-        (Some(kind), PublishDoneDisposition::TrackEnded | PublishDoneDisposition::Error) => {
+        (Some(kind), PublishDoneKind::TrackEnded | PublishDoneKind::Error) => {
             permanently_ended_tracks.insert(kind);
             // 全 media track が終了したら pipeline を終える
             // (main ループの tick の終了判定と同じ規則)
@@ -8325,7 +8183,7 @@ fn handle_side_session_publish_done(
                 return LoopFlow::Break;
             }
         }
-        (Some(kind), PublishDoneDisposition::GoingAway) => {
+        (Some(kind), PublishDoneKind::GoingAway) => {
             // request stream の GOAWAY は受けるが、side session の
             // 購読をさらに移行する経路は持たない
             tracing::info!(
@@ -8594,13 +8452,13 @@ fn resolve_publish_done_pending(state: &mut PipelineState) -> bool {
     // PUBLISH_DONE で Terminated になった購読の cleanup 状態を 100 ms tick で
     // 観測する。`Some(true)` (drain timer 満了または Stream Count 超過かつ open
     // stream 0) または `None` (Session が回収済み) になった時点で track を終了させる
-    let ready_to_end: Vec<(u64, TrackKind, PublishDoneDisposition)> = {
+    let ready_to_end: Vec<(u64, TrackKind, PublishDoneKind)> = {
         let PipelineState {
             client,
             publish_done_pending,
             ..
         } = state;
-        let mut ready_to_end: Vec<(u64, TrackKind, PublishDoneDisposition)> = Vec::new();
+        let mut ready_to_end: Vec<(u64, TrackKind, PublishDoneKind)> = Vec::new();
         for (request_id, (kind, disposition)) in publish_done_pending.iter() {
             match client.subscription_cleanup_ready(*request_id) {
                 Some(true) | None => {
@@ -8626,7 +8484,7 @@ fn finish_pending_subscription(
     state: &mut PipelineState,
     request_id: u64,
     kind: TrackKind,
-    disposition: PublishDoneDisposition,
+    disposition: PublishDoneKind,
 ) -> bool {
     detach_ended_subscription(state, request_id, kind);
     record_ended_track(state, request_id, kind, disposition, "PUBLISH_DONE")
@@ -8696,7 +8554,7 @@ fn record_ended_track(
     state: &mut PipelineState,
     request_id: u64,
     kind: TrackKind,
-    disposition: PublishDoneDisposition,
+    disposition: PublishDoneKind,
     cause: &'static str,
 ) -> bool {
     let PipelineState {
@@ -8718,10 +8576,10 @@ fn record_ended_track(
             // 外れる。全 media 終了の判定は video / audio のみを見るため
             // catalog の登録は media の終了判定に影響しない)
             match disposition {
-                PublishDoneDisposition::TrackEnded | PublishDoneDisposition::Error => {
+                PublishDoneKind::TrackEnded | PublishDoneKind::Error => {
                     permanently_ended_tracks.insert(kind);
                 }
-                PublishDoneDisposition::GoingAway => {
+                PublishDoneKind::GoingAway => {
                     migration_pending_tracks.insert(kind);
                 }
             }
@@ -8731,14 +8589,14 @@ fn record_ended_track(
             );
         }
         TrackKind::Video | TrackKind::Audio => match disposition {
-            PublishDoneDisposition::TrackEnded | PublishDoneDisposition::Error => {
+            PublishDoneKind::TrackEnded | PublishDoneKind::Error => {
                 permanently_ended_tracks.insert(kind);
                 tracing::info!(
                     "Track ended permanently by {cause}: kind={kind:?}, \
                                  request_id={request_id}"
                 );
             }
-            PublishDoneDisposition::GoingAway => {
+            PublishDoneKind::GoingAway => {
                 migration_pending_tracks.insert(kind);
                 tracing::info!(
                     "Track pending migration by {cause}: kind={kind:?}, \
@@ -9667,24 +9525,15 @@ async fn drain_registered_stream_to_end(
 /// カタログの取得結果
 struct CatalogResolution {
     /// 適用済みのカタログ状態 (購読で届く更新の適用に引き継ぐ)
-    state: catalog::CatalogState,
+    state: MsfCatalogReceiver,
     /// catalog から解決したビデオトラック情報
     video: Option<VideoTrackInfo>,
     /// catalog から解決したオーディオトラック情報
     audio: Option<AudioTrackInfo>,
     /// 解決した映像 track の targetLatency の決定に使う情報
-    video_latency: Option<SelectedTrackLatency>,
+    video_latency: Option<SubscribedTrackLatency>,
     /// 解決した音声 track の targetLatency の決定に使う情報
-    audio_latency: Option<SelectedTrackLatency>,
-}
-
-/// `targetLatency` の決定に使う、購読する track の情報
-#[derive(Clone, Copy)]
-struct SelectedTrackLatency {
-    /// 宣言された render group (宣言が無ければ `None`)
-    render_group: Option<u64>,
-    /// track 自身の `targetLatency` (ミリ秒)
-    target_latency: Option<u64>,
+    audio_latency: Option<SubscribedTrackLatency>,
 }
 
 /// カタログが届くまで待つ上限
@@ -9699,38 +9548,6 @@ const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// subscriber priority を使うこと (SHOULD)。MOQT §5.1 は値が小さいほど優先度が高いため、
 /// media の既定値 128 より小さい 64 を使う。
 const CATALOG_SUBSCRIBER_PRIORITY: u8 = 64;
-
-/// カタログ購読のメッセージパラメータを組み立てる
-///
-/// draft-ietf-moq-transport-23 §3.5 (Joining an Ongoing Track) の購読パターンに従い、
-/// 購読の Location Filter を Next Object (§9.19.9 Table 6 の Type 0x05) にしつつ、
-/// FILL_PARAMETERS (§9.19.15) で現在 Group の先頭から埋める fill を要求する
-/// (内側の Location Filter は Relative Start の StartGroup=1)。
-/// 内側を省略すると購読の Next Object を継承してしまい、購読より前に publish された
-/// 独立カタログが fill range に入らない。
-fn catalog_subscribe_parameters() -> MessageParameters {
-    let mut parameters = MessageParameters::new();
-    parameters.push(MessageParameter {
-        param_type: PARAM_SUBSCRIBER_PRIORITY,
-        value: MessageParameterValue::Uint8(CATALOG_SUBSCRIBER_PRIORITY),
-    });
-    parameters.push(MessageParameter {
-        param_type: PARAM_LOCATION_FILTER,
-        value: MessageParameterValue::LocationFilter(LocationFilter::NextObject),
-    });
-    let mut fill_params = MessageParameters::new();
-    fill_params.push(MessageParameter {
-        param_type: PARAM_LOCATION_FILTER,
-        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
-            start_group: 1,
-        }),
-    });
-    parameters.push(MessageParameter {
-        param_type: PARAM_FILL_PARAMETERS,
-        value: MessageParameterValue::FillParameters(fill_params),
-    });
-    parameters
-}
 
 /// カタログを取得する
 ///
@@ -9751,22 +9568,18 @@ fn catalog_subscribe_parameters() -> MessageParameters {
 /// するため、本 example は fill 非対応の publisher を対象にしない)。
 ///
 /// これにより draft-ietf-moq-msf-02 §5 (Catalog) が求める「最新の完全なカタログと、
-/// それに続く delta update」を 1 つの状態 [`catalog::CatalogState`] へまとめて適用できる。
-/// Track Properties から MSF_COMPRESSION を解決する
+/// それに続く delta update」を 1 つの状態 [`MsfCatalogReceiver`] へまとめて適用できる。
+/// catalog の Track Properties から MSF_COMPRESSION を解決する
 ///
-/// 未サポート値は警告して非圧縮として扱う。catalog のデコードは後段で失敗するため、
-/// payload を圧縮済みとして処理することはない。
-fn resolve_catalog_compression(properties: &TrackProperties) -> MsfCompression {
-    match properties.msf_compression() {
-        Some(value) => match MsfCompression::try_from(value) {
-            Ok(compression) => compression,
-            Err(e) => {
-                tracing::warn!("Unsupported catalog MSF_COMPRESSION: {e}");
-                MsfCompression::None
-            }
-        },
-        None => MsfCompression::None,
-    }
+/// Track Property が無ければ `None` を返す。Object Property との併用を検出できるよう、
+/// 「property が無い」と「値 0 (非圧縮)」を区別する。未サポート値は
+/// draft-ietf-moq-msf-02 §12.1 の MUST NOT attempt to process に従いエラーにする。
+fn catalog_track_compression(properties: &TrackProperties) -> Result<Option<MsfCompression>> {
+    properties
+        .msf_compression()
+        .map(MsfCompression::try_from)
+        .transpose()
+        .map_err(Error::from)
 }
 
 async fn receive_catalog(
@@ -9775,12 +9588,12 @@ async fn receive_catalog(
     fill_request_id: u64,
     catalog_alias: u64,
     catalog_namespace: TrackNamespace,
-    compression: MsfCompression,
+    compression: Option<MsfCompression>,
 ) -> Result<CatalogResolution> {
     let deadline = tokio::time::Instant::now() + CATALOG_TIMEOUT;
     // 継承の解決と比較は MOQT の Track Namespace のバイト値で行うため、catalog track の
     // namespace をそのまま状態へ渡す (draft-ietf-moq-msf-02 §5.2.2 / §11.2)
-    let mut state = catalog::CatalogState::new(catalog_namespace.clone());
+    let mut state = MsfCatalogReceiver::new(catalog_namespace.clone());
     while state.catalog().is_none() {
         let accepted =
             match tokio::time::timeout_at(deadline, recv_acceptor.accept_recv_stream()).await {
@@ -9912,13 +9725,13 @@ async fn receive_catalog(
     };
     // targetLatency は再生側の時間軸が表示の遅れの下限に使う。どの track を購読するかは
     // 呼び出し側が決めるため、ここでは選択した track の情報だけを返し、値の決定は呼び出し側で行う
-    let video_track = select_video_track(catalog);
+    let video_track = select_track(catalog, TrackRole::Video, decoder::is_supported_video_codec);
     // 音声トラックは本 example がデコードできる codec (opus / mp4a.* (AAC)) から選ぶ。
     // codec の文字列は draft-ietf-moq-msf-02 §5.2.19 (Codec) が定める RFC 6381 の表記である。
     // デコードできない codec を購読すると、録画中でも再生時にデコーダを生成できずに失敗する。
-    let audio_track = select_audio_track(catalog);
+    let audio_track = select_track(catalog, TrackRole::Audio, decoder::is_supported_audio_codec);
     let selected_latency = |track: Option<&MsfTrack>| {
-        track.map(|track| SelectedTrackLatency {
+        track.map(|track| SubscribedTrackLatency {
             render_group: track.render_group,
             target_latency: track.target_latency,
         })
@@ -10029,8 +9842,8 @@ async fn read_catalog_fetch_stream(
     stream_id: DataStreamId,
     buf: &[u8],
     expected_request_id: u64,
-    compression: MsfCompression,
-) -> Result<Vec<catalog::CatalogObject>> {
+    compression: Option<MsfCompression>,
+) -> Result<Vec<MsfCatalogObject>> {
     let mut decoder = FetchStreamDecoder::new();
     decoder.push(buf);
     let fetch_header = loop {
@@ -10077,8 +9890,8 @@ async fn read_catalog_fetch_objects(
     data_plane: &DataPlaneHandle,
     stream_id: DataStreamId,
     decoder: &mut FetchStreamDecoder,
-    compression: MsfCompression,
-) -> Result<Vec<catalog::CatalogObject>> {
+    compression: Option<MsfCompression>,
+) -> Result<Vec<MsfCatalogObject>> {
     let mut objects = Vec::new();
     loop {
         let entry = match decoder.try_decode_entry()? {
@@ -10125,7 +9938,7 @@ async fn read_catalog_fetch_objects(
             group_id: obj.group_id,
             object_id: obj.object_id,
         };
-        objects.push(catalog::CatalogObject::decode_with_object_properties(
+        objects.push(MsfCatalogObject::decode_with_object_properties(
             location,
             &payload,
             obj.properties_bytes.as_deref(),
@@ -10144,8 +9957,8 @@ async fn read_catalog_subgroup_stream(
     stream_id: DataStreamId,
     buf: &[u8],
     catalog_alias: u64,
-    compression: MsfCompression,
-) -> Result<Vec<catalog::CatalogObject>> {
+    compression: Option<MsfCompression>,
+) -> Result<Vec<MsfCatalogObject>> {
     let mut decoder = SubgroupStreamDecoder::new();
     decoder.push(buf);
     let header = loop {
@@ -10212,8 +10025,8 @@ async fn read_catalog_objects(
     stream_id: DataStreamId,
     decoder: &mut SubgroupStreamDecoder,
     header: &SubgroupHeader,
-    compression: MsfCompression,
-) -> Result<Vec<catalog::CatalogObject>> {
+    compression: Option<MsfCompression>,
+) -> Result<Vec<MsfCatalogObject>> {
     let mut objects = Vec::new();
     loop {
         let object = match decoder.try_decode_object()? {
@@ -10254,7 +10067,7 @@ async fn read_catalog_objects(
             group_id: header.group_id,
             object_id: object.object_id,
         };
-        objects.push(catalog::CatalogObject::decode_with_object_properties(
+        objects.push(MsfCatalogObject::decode_with_object_properties(
             location,
             &payload,
             object.properties_bytes.as_deref(),
@@ -10294,35 +10107,32 @@ async fn read_catalog_payload(
 
 /// 受信した catalog Object を状態へ適用し、結果をログに出す
 ///
-/// draft-ietf-moq-msf-02 §5 (Catalog) の配置規則の判定は [`catalog::CatalogState::apply`]
+/// draft-ietf-moq-msf-02 §5 (Catalog) の配置規則の判定は [`MsfCatalogReceiver::apply`]
 /// が行う。適用しなかった Object は理由付きで debug に出す。
-fn apply_catalog_object(
-    state: &mut catalog::CatalogState,
-    object: &catalog::CatalogObject,
-) -> Result<()> {
+fn apply_catalog_object(state: &mut MsfCatalogReceiver, object: &MsfCatalogObject) -> Result<()> {
     let location = object.location;
     match state.apply(object)? {
-        catalog::CatalogApplyOutcome::Replaced => {
+        MsfCatalogApplyOutcome::Replaced => {
             if let Some(catalog) = state.catalog() {
                 tracing::info!(
                     "Applied MSF catalog (group={}, object={}): tracks=[{}]",
                     location.group_id,
                     location.object_id,
-                    catalog::track_names(catalog),
+                    track_names(catalog),
                 );
             }
         }
-        catalog::CatalogApplyOutcome::DeltaApplied => {
+        MsfCatalogApplyOutcome::DeltaApplied => {
             if let Some(catalog) = state.catalog() {
                 tracing::info!(
                     "Applied MSF catalog delta (group={}, object={}): tracks=[{}]",
                     location.group_id,
                     location.object_id,
-                    catalog::track_names(catalog),
+                    track_names(catalog),
                 );
             }
         }
-        catalog::CatalogApplyOutcome::Ignored(reason) => {
+        MsfCatalogApplyOutcome::Ignored(reason) => {
             tracing::debug!(
                 "Ignored MSF catalog object (group={}, object={}): {reason}",
                 location.group_id,
@@ -10337,11 +10147,11 @@ fn apply_catalog_object(
 ///
 /// 購読しない track は対象から外す (`--no-video` / `--no-audio` の指定を反映する)。
 fn subscribed_track_latencies(
-    video: Option<SelectedTrackLatency>,
-    audio: Option<SelectedTrackLatency>,
+    video: Option<SubscribedTrackLatency>,
+    audio: Option<SubscribedTrackLatency>,
     subscribe_video: bool,
     subscribe_audio: bool,
-) -> Vec<SelectedTrackLatency> {
+) -> Vec<SubscribedTrackLatency> {
     [
         if subscribe_video { video } else { None },
         if subscribe_audio { audio } else { None },
@@ -10349,143 +10159,6 @@ fn subscribed_track_latencies(
     .into_iter()
     .flatten()
     .collect()
-}
-
-/// カタログの track から、購読する track の `targetLatency` (ミリ秒) を求める
-///
-/// 対象は購読する track の `renderGroup` に属する track に限る。`renderGroup` は
-/// 「一緒に描画される track の集合」であり (draft-ietf-moq-msf-02 §5.2.12)、同じ group の
-/// track は同じ `targetLatency` を持たなければならない (§5.2.8 の MUST)。購読する group が
-/// 複数あるときは、時間軸が持てる値が 1 つだけであるため最大値をすべての購読 track に掛ける
-/// (track ごとの値の適用は本 example の範囲外)。
-///
-/// 購読する track が `renderGroup` を宣言していないときはその track 自身を対象に含める。
-/// 購読する track が 1 つも宣言していないとき (および `subscribed` が空のとき) は group が
-/// 分からないため、従来どおり全 track を対象にする (`run` は購読する track が 1 つも無ければ
-/// 先にエラーにするため、空にはならない)。値が無い track は無視し、複数の値があるときは
-/// 安全側に倒して大きい方を採る。対象のどの track も持たないときは `None` (時間軸は自分の
-/// 揺らぎから求めた遅れだけを使う)。
-fn catalog_target_latency_ms(
-    tracks: &[MsfTrack],
-    subscribed: &[SelectedTrackLatency],
-) -> Option<i64> {
-    let values: Vec<u64> = if subscribed.iter().all(|s| s.render_group.is_none()) {
-        tracks.iter().filter_map(|t| t.target_latency).collect()
-    } else {
-        let mut values = Vec::new();
-        for s in subscribed {
-            match s.render_group {
-                Some(group) => values.extend(
-                    tracks
-                        .iter()
-                        .filter(|t| t.render_group == Some(group))
-                        .filter_map(|t| t.target_latency),
-                ),
-                None => values.extend(s.target_latency),
-            }
-        }
-        values
-    };
-    values
-        .into_iter()
-        .max()
-        .and_then(|value| i64::try_from(value).ok())
-}
-
-/// track の購読に使う namespace を解決する
-///
-/// draft-ietf-moq-msf-02 §5.2.2 (Track namespace) は「track が宣言した namespace は継承した
-/// namespace を上書きする」と定める。宣言が無ければ catalog track の namespace を継承する
-/// (MSF の継承の規則。delta 適用時の継承は [`catalog::CatalogState`] が扱う)。
-///
-/// 宣言された namespace は draft-ietf-moq-msf-02 §5.2.2 / §11.2 (Mapping catalog strings to
-/// MOQT byte values) の `/` 区切り表現として [`parse_catalog_namespace`] で解決する。JSON
-/// デコード後の文字列を `/` で分割した各 substring が Track Namespace Field の UTF-8
-/// バイト列になる。
-///
-/// 解決に失敗した場合はエラーにする。カタログは publisher の契約であり、本 example の契約では
-/// 解決できない namespace を publisher のバグとして扱う。黙って catalog track の namespace を
-/// 継承すると、ユーザーが期待した track ではなく別の track を購読して気づかない誤動作になる。
-/// 空の namespace (0 フィールド) も、example が 1 つ以上のフィールドを持つ namespace を扱う前提
-/// (`tokio_moq::resolve_namespace` と同じ) から解決失敗として扱う。
-///
-/// 解決は `--no-video` / `--no-audio` で無効化した track でも行う (既存の必須フィールドの検証と
-/// 同じ扱い)。無効化した側の解決に失敗しても example は起動しない。
-fn resolve_track_namespace(track: &MsfTrack, inherited: &TrackNamespace) -> Result<TrackNamespace> {
-    let namespace = match track.namespace.as_deref() {
-        Some(declared) => parse_catalog_namespace(declared).map_err(|e| {
-            Error::Other(format!(
-                "catalog media track {:?} has an invalid namespace {declared:?}: {e} \
-                 ('/' separates namespace fields in the draft-ietf-moq-msf-02 form)",
-                track.name
-            ))
-        })?,
-        None => inherited.clone(),
-    };
-    if namespace.fields().is_empty() {
-        return Err(Error::Other(format!(
-            "catalog media track {:?} has an empty namespace",
-            track.name
-        )));
-    }
-    Ok(namespace)
-}
-
-/// media として購読してよい LOC packaging の track か
-///
-/// draft-ietf-moq-msf-02 §4.1 (LOC packaging) / §5.2.4 (Packaging): media track は
-/// `packaging: "loc"` で配送する。timeline / moqlog / moqmetrics / catalog の track を
-/// LOC として購読すると payload をデコードできない。
-fn is_loc_packaging(track: &MsfTrack) -> bool {
-    matches!(track.packaging, MsfPackaging::Loc)
-}
-
-/// 映像として購読してよい予約 role か
-///
-/// draft-ietf-moq-msf-02 §5.2.7 (Track role): `video` と `signlanguage` は映像、
-/// `audio` / `audiodescription` は音声、`data` はどちらでもない。予約外の role は
-/// アプリケーション定義のため、codec と packaging が合えば購読する。
-fn role_allows_video(track: &MsfTrack) -> bool {
-    match track.role.as_deref() {
-        None | Some("video" | "signlanguage") => true,
-        Some("audio" | "audiodescription" | "data") => false,
-        Some(_) => true,
-    }
-}
-
-/// 映像として購読する track を選ぶ
-///
-/// library の codec 種別判定と example のデコード可否の両方を満たす最初の track を返す。
-fn select_video_track(catalog: &MsfCatalog) -> Option<&MsfTrack> {
-    catalog.tracks.iter().find(|track| {
-        is_loc_packaging(track)
-            && role_allows_video(track)
-            && track.codec.as_deref().is_some_and(|codec| {
-                shiguredo_moqt::msf::is_video_codec(codec)
-                    && decoder::is_supported_video_codec(codec)
-            })
-    })
-}
-
-/// 音声として購読する track を選ぶ
-fn select_audio_track(catalog: &MsfCatalog) -> Option<&MsfTrack> {
-    catalog.tracks.iter().find(|track| {
-        is_loc_packaging(track)
-            && role_allows_audio(track)
-            && track.codec.as_deref().is_some_and(|codec| {
-                shiguredo_moqt::msf::is_audio_codec(codec)
-                    && decoder::is_supported_audio_codec(codec)
-            })
-    })
-}
-
-/// 音声として購読してよい予約 role か
-fn role_allows_audio(track: &MsfTrack) -> bool {
-    match track.role.as_deref() {
-        None | Some("audio" | "audiodescription") => true,
-        Some("video" | "signlanguage" | "data") => false,
-        Some(_) => true,
-    }
 }
 
 fn extract_video_info(
@@ -10817,7 +10490,7 @@ async fn deliver_video_fetch_response(
 
 /// catalog の fill fetch 応答をカタログの状態へ適用する
 ///
-/// fill fetch stream で届く完全な catalog を、購読で届く catalog と同じ `CatalogState` へ
+/// fill fetch stream で届く完全な catalog を、購読で届く catalog と同じ `MsfCatalogReceiver` へ
 /// 適用するため main ループへ渡す (draft-ietf-moq-msf-02 §5 (Catalog))。
 async fn deliver_catalog_fetch_response(
     stream: &mut transport::RecvStream,
@@ -11230,7 +10903,7 @@ async fn handle_subgroup_audio_stream(
 
 /// Subgroup stream で届くカタログを main ループへ渡す
 ///
-/// 購読の確立後に配られたカタログを読み、状態 (`CatalogState`) を所有する main ループへ
+/// 購読の確立後に配られたカタログを読み、状態 (`MsfCatalogReceiver`) を所有する main ループへ
 /// 渡す。状態を stream task 側に持たせないのは、複数の Group の stream が同時に
 /// 走りうるためである。ヘッダは既に登録済みであるため、ヘッダ登録を含む
 /// `read_catalog_subgroup_stream` は呼ばない (同じ stream への再登録は session error 0x3 に
@@ -12229,8 +11902,8 @@ async fn deliver_video_object(
     // (書式違反は配送の有無や処理済みフラグに関わらず毎 Object で検出する)
     let (timestamp_us, timestamp_kind) = match extract_timestamp_timescale(properties_bytes) {
         Ok((timestamp, timescale)) => (
-            loc_timestamp_us(timestamp, timescale),
-            timestamp_kind_of(timestamp, timescale),
+            shiguredo_moqt::loc::timestamp_us(timestamp, timescale),
+            shiguredo_moqt::loc::timestamp_kind(timestamp, timescale),
         ),
         Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
     };
@@ -12432,9 +12105,7 @@ fn extract_video_keyframe(properties_bytes: Option<&[u8]>) -> ExtractResult<Opti
         return Ok(None);
     };
     let (props, _) = LocProperties::decode(bytes)?;
-    Ok(props
-        .video_frame_marking()
-        .map(|b| b.first().is_some_and(|v| v & 0x20 != 0)))
+    Ok(props.video_frame_marking_is_keyframe())
 }
 
 /// video object がキーフレームかどうかを判定する
@@ -12487,7 +12158,7 @@ fn record_audio_object(
     payload: &[u8],
 ) {
     let config = if is_opus_codec {
-        audio_config.and_then(parse_opus_head)
+        audio_config.and_then(shiguredo_moqt::loc::audio_config::OpusHead::parse)
     } else {
         None
     };
@@ -12497,46 +12168,6 @@ fn record_audio_object(
         config,
         data: payload.to_vec(),
     });
-}
-
-/// LOC の Timestamp と Timescale から表示に使う時刻 (マイクロ秒) を計算する
-///
-/// Timestamp は `u64` 全域を取りうるため、`as i64` キャストや `* 1_000_000` の乗算で
-/// オーバーフローしないよう `u128` で中間計算し、結果が `i64` に収まらない場合は
-/// `i64::MAX` に飽和させる。
-///
-/// `Timescale` が無いときの Timestamp は Unix epoch からのマイクロ秒である
-/// (draft-ietf-moq-loc-05 §2.3.1.1)。音声のサンプル数でもフレーム数でもないため、
-/// サンプルレートを仮定した換算はしない。Timescale が 0 のときも同じ扱いにする。
-/// `timestamp` が無いときは `None` を返す。
-fn loc_timestamp_us(timestamp: Option<u64>, timescale: Option<u64>) -> Option<i64> {
-    let timestamp = timestamp?;
-    let micros = match timescale {
-        Some(timescale) if timescale > 0 => {
-            u128::from(timestamp) * 1_000_000 / u128::from(timescale)
-        }
-        _ => u128::from(timestamp),
-    };
-    Some(i64::try_from(micros).unwrap_or(i64::MAX))
-}
-
-/// LOC の Timestamp と Timescale から TIMESTAMP の種類を求める
-///
-/// moqt-js の `createMediaSubscriber` と同じ規則である。TIMESTAMP が無ければ
-/// [`TimestampKind::None`]、TIMESCALE が無ければ TIMESTAMP は Unix epoch からの
-/// マイクロ秒 ([`TimestampKind::WallClock`])、TIMESCALE があれば publisher のメディア時刻
-/// ([`TimestampKind::MediaTime`]) である (draft-ietf-moq-loc-05 §2.3.1.1)。
-/// 受信側の時間軸へ観測して表示時刻を決められるのは壁時計の TIMESTAMP だけである。
-///
-/// TIMESCALE が 0 のときも「TIMESCALE がある」ものとしてメディア時刻にする
-/// ([`loc_timestamp_us`] は 0 をマイクロ秒として扱うが、この判定だけは
-/// 「TIMESCALE が無い」という条件で分ける)。
-fn timestamp_kind_of(timestamp: Option<u64>, timescale: Option<u64>) -> TimestampKind {
-    match timestamp {
-        None => TimestampKind::None,
-        Some(_) if timescale.is_none() => TimestampKind::WallClock,
-        Some(_) => TimestampKind::MediaTime,
-    }
 }
 
 /// 受信の入口で測った入力の遅れ (マイクロ秒) を求める
@@ -12613,33 +12244,6 @@ fn receive_input_lag_us(
     Some(arrival_us.saturating_sub(pts_us))
 }
 
-/// OpusHead (RFC 7845 §5.1) をパースする
-///
-/// magic "OpusHead"・ version 1 ・ 19 バイト以上・ Channel Count > 0 を検証する。
-/// パース失敗 (magic 不一致・ version ≠ 1 ・ 19 バイト未満・ Channel Count = 0 等) は
-/// `None` を返す (呼び出し側で警告して検証をスキップする)。
-/// RFC 7845 §5.1 は "SHOULD accept any stream with a version number of '15' or less" と
-/// 後方互換受理を推奨するが、現行 publisher は version 1 のみ送信するため、ここでは
-/// version ≠ 1 をパース失敗として扱う (厳格化)。
-fn parse_opus_head(bytes: &[u8]) -> Option<mp4::OpusHeadConfig> {
-    if bytes.len() < 19 || &bytes[0..8] != b"OpusHead" || bytes[8] != 1 {
-        return None;
-    }
-    let channel_count = bytes[9];
-    if channel_count == 0 {
-        return None;
-    }
-    let pre_skip = u16::from_le_bytes([bytes[10], bytes[11]]);
-    let input_sample_rate = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    let output_gain = i16::from_le_bytes([bytes[16], bytes[17]]);
-    Some(mp4::OpusHeadConfig {
-        channel_count,
-        pre_skip,
-        input_sample_rate,
-        output_gain,
-    })
-}
-
 /// object の properties バイト列から PROP_AUDIO_CONFIG のバイト列を取り出す
 ///
 /// `Ok(None)` は「Properties が無い、または PROP_AUDIO_CONFIG を持たない」を意味する。
@@ -12672,7 +12276,7 @@ fn extract_audio_config(properties_bytes: Option<&[u8]>) -> ExtractResult<Option
 /// - Channel Count の不一致: libopus が自動でチャンネル変換して再生を継続するため
 ///   エラーにはならないが、原因不明の音質変化になるため警告で知らせる
 fn validate_audio_config(
-    head: &mp4::OpusHeadConfig,
+    head: &shiguredo_moqt::loc::audio_config::OpusHead,
     catalog_sample_rate: u32,
     catalog_channels: u8,
 ) -> Vec<String> {
@@ -13121,6 +12725,11 @@ fn video_fetch_stream_needs_cleanup(delivery: VideoDelivery) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shiguredo_moqt::error::{PUBLISH_DONE_GOING_AWAY, PUBLISH_DONE_TRACK_ENDED};
+    use shiguredo_moqt::message_parameter::{
+        LocationFilter, MessageParameter, MessageParameterValue, PARAM_RENDEZVOUS_TIMEOUT,
+    };
+    use shiguredo_moqt::msf::{MsfCatalog, MsfPackaging, parse_catalog_namespace};
     use shiguredo_moqt::stream::subgroup::SubgroupIdMode;
     use shiguredo_moqt::stream::subgroup::SubgroupObject;
 
@@ -13270,97 +12879,7 @@ mod tests {
 
     use shiguredo_moqt::error::SESSION_MALFORMED_KEY_VALUE;
     use shiguredo_moqt::loc::LocProperty;
-    use shiguredo_moqt::message_parameter::LocationFilterUpdate;
     use shiguredo_opus::{Application, Encoder, EncoderConfig, FrameDuration};
-
-    /// 映像トラックの SUBSCRIBE が新しい Group の開始を要求すること
-    ///
-    /// `NEW_GROUP_REQUEST=0` は「購読者が Group の情報を持たない」ことを示し、publisher は
-    /// できるだけ早く新しい Group を開始する (draft-ietf-moq-transport-23 §9.19.19)。
-    /// 起動時 (前の session が無い) は Location Filter を載せない。
-    #[test]
-    fn video_subscribe_parameters_request_a_new_group() {
-        let parameters = video_subscribe_parameters(None);
-        assert_eq!(
-            parameters.new_group_request(),
-            Some(0),
-            "購読の確立時に新しい Group の開始を要求すること"
-        );
-        assert_eq!(
-            parameters.len(),
-            1,
-            "映像トラックの SUBSCRIBE には NEW_GROUP_REQUEST だけを載せること"
-        );
-        assert_eq!(
-            parameters
-                .location_filter_typed()
-                .expect("Location Filter の解釈が失敗しないこと"),
-            None,
-            "起動時の映像トラックの SUBSCRIBE には Location Filter を載せないこと"
-        );
-        assert!(
-            parameters.fill_parameters().is_none(),
-            "映像トラックの SUBSCRIBE には FILL_PARAMETERS を載せないこと"
-        );
-    }
-
-    /// 移行後の再購読では最後に受信した位置を Absolute Start として載せること
-    ///
-    /// draft-ietf-moq-transport-23 §3.3.1 (Location Filters) / §9.19.9 (LOCATION FILTER
-    /// Parameter) Table 6 の Type 0x02。移行中に publish された Object を取りこぼさない
-    /// ために必要である。
-    #[test]
-    fn video_subscribe_parameters_use_the_last_location_as_absolute_start() {
-        let last = Location {
-            group_id: 12,
-            object_id: 3,
-        };
-        let parameters = video_subscribe_parameters(Some(last));
-        assert_eq!(
-            parameters.new_group_request(),
-            Some(0),
-            "移行後の再購読でも新しい Group の開始を要求すること"
-        );
-        assert_eq!(
-            parameters
-                .location_filter_typed()
-                .expect("Location Filter を解釈できること"),
-            Some(LocationFilter::AbsoluteStart { start: last }),
-            "最後に受信した位置を Absolute Start にすること"
-        );
-        assert!(
-            parameters.fill_parameters().is_none(),
-            "映像の再購読にも FILL_PARAMETERS を載せないこと"
-        );
-    }
-
-    /// 音声の再購読も最後に受信した位置を Absolute Start として載せること
-    #[test]
-    fn audio_subscribe_parameters_use_the_last_location_as_absolute_start() {
-        // 起動時は前の session が無いためパラメータを載せない
-        let initial = audio_subscribe_parameters(None);
-        assert_eq!(
-            initial.len(),
-            0,
-            "起動時の音声トラックの SUBSCRIBE にはパラメータを載せないこと"
-        );
-        let last = Location {
-            group_id: 7,
-            object_id: 0,
-        };
-        let parameters = audio_subscribe_parameters(Some(last));
-        assert_eq!(
-            parameters
-                .location_filter_typed()
-                .expect("Location Filter を解釈できること"),
-            Some(LocationFilter::AbsoluteStart { start: last }),
-            "最後に受信した位置を Absolute Start にすること"
-        );
-        assert!(
-            parameters.fill_parameters().is_none(),
-            "音声の再購読にも FILL_PARAMETERS を載せないこと"
-        );
-    }
 
     /// track ごとの最後の Location は最大値を残すこと
     ///
@@ -13613,9 +13132,9 @@ mod tests {
     /// fragment のどれかが違えば別の session になる (`same_session_url` と同じ比較対象)。
     #[test]
     fn side_session_url_key_identifies_the_connection_target() {
-        let base = tokio_moq::parse_url("moqt://relay.example:443/live#msf:moq-example--video")
+        let base = parse_url("moqt://relay.example:443/live#msf:moq-example--video")
             .expect("URL をパースできること");
-        let same = tokio_moq::parse_url("moqt://relay.example:443/live#msf:moq-example--video")
+        let same = parse_url("moqt://relay.example:443/live#msf:moq-example--video")
             .expect("同じ URL をパースできること");
         assert_eq!(
             side_session_url_key(&base),
@@ -13626,39 +13145,35 @@ mod tests {
             !side_session_url_key(&base).contains("moq-example--video"),
             "fragment の値をキーに含めないこと (cat の認可トークンをログに出さない)"
         );
-        let other_fragment =
-            tokio_moq::parse_url("moqt://relay.example:443/live#msf:moq-example--audio")
-                .expect("別 fragment の URL をパースできること");
+        let other_fragment = parse_url("moqt://relay.example:443/live#msf:moq-example--audio")
+            .expect("別 fragment の URL をパースできること");
         assert_ne!(
             side_session_url_key(&base),
             side_session_url_key(&other_fragment),
             "fragment が異なる URL は別の side session にすること"
         );
-        let other_path =
-            tokio_moq::parse_url("moqt://relay.example:443/other#msf:moq-example--video")
-                .expect("別 path の URL をパースできること");
+        let other_path = parse_url("moqt://relay.example:443/other#msf:moq-example--video")
+            .expect("別 path の URL をパースできること");
         assert_ne!(
             side_session_url_key(&base),
             side_session_url_key(&other_path),
             "path が違えば別のキーになること"
         );
-        let other_authority =
-            tokio_moq::parse_url("moqt://relay.example:444/live#msf:moq-example--video")
-                .expect("別ポートの URL をパースできること");
+        let other_authority = parse_url("moqt://relay.example:444/live#msf:moq-example--video")
+            .expect("別ポートの URL をパースできること");
         assert_ne!(
             side_session_url_key(&base),
             side_session_url_key(&other_authority),
             "authority が違えば別のキーになること"
         );
-        let other_fragment =
-            tokio_moq::parse_url("moqt://relay.example:443/live#msf:moq-example--audio")
-                .expect("別 fragment の URL をパースできること");
+        let other_fragment = parse_url("moqt://relay.example:443/live#msf:moq-example--audio")
+            .expect("別 fragment の URL をパースできること");
         assert_ne!(
             side_session_url_key(&base),
             side_session_url_key(&other_fragment),
             "fragment が違えば別のキーになること"
         );
-        let no_fragment = tokio_moq::parse_url("moqt://relay.example:443/live")
+        let no_fragment = parse_url("moqt://relay.example:443/live")
             .expect("fragment 無しの URL をパースできること");
         assert_eq!(
             side_session_url_key(&no_fragment),
@@ -13673,34 +13188,32 @@ mod tests {
     /// 別の side session にするため、キーも異ならせる。
     #[test]
     fn side_session_url_key_hides_query_tokens() {
-        let base = tokio_moq::parse_url(
-            "moqt://relay.example:443/live?token=SECRETVALUE#msf:moq-example--video",
-        )
-        .expect("URL をパースできること");
+        let base =
+            parse_url("moqt://relay.example:443/live?token=SECRETVALUE#msf:moq-example--video")
+                .expect("URL をパースできること");
         let key = side_session_url_key(&base);
         assert!(
             !key.contains("SECRETVALUE"),
             "キーに query の実値を含めないこと: {key}"
         );
         // query が無い場合との区別と、query 違いの区別
-        let no_query = tokio_moq::parse_url("moqt://relay.example:443/live#msf:moq-example--video")
+        let no_query = parse_url("moqt://relay.example:443/live#msf:moq-example--video")
             .expect("query 無しの URL をパースできること");
         assert_ne!(
             key,
             side_session_url_key(&no_query),
             "query の有無を区別すること"
         );
-        let other_query = tokio_moq::parse_url(
-            "moqt://relay.example:443/live?token=OTHERVALUE#msf:moq-example--video",
-        )
-        .expect("別 query の URL をパースできること");
+        let other_query =
+            parse_url("moqt://relay.example:443/live?token=OTHERVALUE#msf:moq-example--video")
+                .expect("別 query の URL をパースできること");
         assert_ne!(
             key,
             side_session_url_key(&other_query),
             "query が違えば別のキーにすること"
         );
         // fragment が無く query だけの場合も実値を含めない
-        let query_only = tokio_moq::parse_url("moqt://relay.example:443/live?token=SECRETVALUE")
+        let query_only = parse_url("moqt://relay.example:443/live?token=SECRETVALUE")
             .expect("fragment 無しの URL をパースできること");
         let key = side_session_url_key(&query_only);
         assert!(
@@ -13712,7 +13225,7 @@ mod tests {
             "path は `?` より前を使うこと: {key}"
         );
         // 空の query と query 無しは別の接続先として扱う
-        let empty_query = tokio_moq::parse_url("moqt://relay.example:443/live?")
+        let empty_query = parse_url("moqt://relay.example:443/live?")
             .expect("空 query の URL をパースできること");
         assert_ne!(
             side_session_url_key(&empty_query),
@@ -13727,7 +13240,7 @@ mod tests {
     #[test]
     fn side_session_url_display_hides_userinfo() {
         // userinfo を含まないキーは表示値も変わらない
-        let plain = tokio_moq::parse_url("moqt://relay.example:443/live?token=SECRETVALUE")
+        let plain = parse_url("moqt://relay.example:443/live?token=SECRETVALUE")
             .expect("URL をパースできること");
         let key = side_session_url_key(&plain);
         assert_eq!(
@@ -13736,7 +13249,7 @@ mod tests {
             "userinfo を含まないキーは表示値も同じであること"
         );
         // userinfo を含むキーは `@` より前を落とし、query と fragment のハッシュは残す
-        let url = tokio_moq::parse_url(
+        let url = parse_url(
             "moqt://alice:s3cr3t@relay.example:443/live?token=SECRETVALUE#msf:moq-example--video",
         )
         .expect("URL をパースできること");
@@ -13783,13 +13296,13 @@ mod tests {
     #[test]
     fn publish_done_disposition_matches_the_status_code() {
         assert_eq!(
-            publish_done_disposition(PUBLISH_DONE_TRACK_ENDED),
-            PublishDoneDisposition::TrackEnded,
+            publish_done_kind(PUBLISH_DONE_TRACK_ENDED),
+            PublishDoneKind::TrackEnded,
             "TRACK_ENDED は正常終端として扱うこと"
         );
         assert_eq!(
-            publish_done_disposition(PUBLISH_DONE_GOING_AWAY),
-            PublishDoneDisposition::GoingAway,
+            publish_done_kind(PUBLISH_DONE_GOING_AWAY),
+            PublishDoneKind::GoingAway,
             "GOING_AWAY は移行待ちとして扱うこと"
         );
         // その他の既知 code (INTERNAL_ERROR 0x0 / UNAUTHORIZED 0x1 / TOO_FAR_BEHIND 0x5 /
@@ -13797,16 +13310,16 @@ mod tests {
         // MALFORMED_TRACK 0x12) はエラーとして扱う
         for code in [0x0, 0x1, 0x5, 0x6, 0x7, 0x8, 0x9, 0x12] {
             assert_eq!(
-                publish_done_disposition(code),
-                PublishDoneDisposition::Error,
+                publish_done_kind(code),
+                PublishDoneKind::Error,
                 "エラーの status code をエラー disposition にすること: code={code:#}"
             );
         }
         // 未知 code は §13 (Grease) MUST で INTERNAL_ERROR (0x0) に正規化される。
         // 呼び出し側は normalize_publish_done_code を先に通すため、分類はエラーになる
         assert_eq!(
-            publish_done_disposition(normalize_publish_done_code(0x18)),
-            PublishDoneDisposition::Error,
+            publish_done_kind(normalize_publish_done_code(0x18)),
+            PublishDoneKind::Error,
             "未知 code は INTERNAL_ERROR に正規化してエラー disposition にすること"
         );
     }
@@ -13817,7 +13330,7 @@ mod tests {
     /// session で再発行し、違えば専用タスクが確立した side session へ移行する。
     #[test]
     fn same_session_url_compares_authority_path_and_fragment() {
-        let current = tokio_moq::parse_url("moqt://relay.example:443/live#msf:moq-example--video")
+        let current = parse_url("moqt://relay.example:443/live#msf:moq-example--video")
             .expect("現在の URL をパースできること");
         let reused = tokio_moq::migration_target(&[], Some(1), &current)
             .expect("判断に失敗しないこと")
@@ -13827,16 +13340,14 @@ mod tests {
             "空 URI は現在の URL と同じであること"
         );
 
-        let other_path =
-            tokio_moq::parse_url("moqt://relay.example:443/other#msf:moq-example--video")
-                .expect("別 path の URL をパースできること");
+        let other_path = parse_url("moqt://relay.example:443/other#msf:moq-example--video")
+            .expect("別 path の URL をパースできること");
         assert!(
             !same_session_url(&other_path, &current),
             "path が違えば別の session であること"
         );
-        let other_authority =
-            tokio_moq::parse_url("moqt://relay.example:444/live#msf:moq-example--video")
-                .expect("別ポートの URL をパースできること");
+        let other_authority = parse_url("moqt://relay.example:444/live#msf:moq-example--video")
+            .expect("別ポートの URL をパースできること");
         assert!(
             !same_session_url(&other_authority, &current),
             "authority が違えば別の session であること"
@@ -13975,8 +13486,8 @@ mod tests {
     fn subscribed_track(
         render_group: Option<u64>,
         target_latency: Option<u64>,
-    ) -> SelectedTrackLatency {
-        SelectedTrackLatency {
+    ) -> SubscribedTrackLatency {
+        SubscribedTrackLatency {
             render_group,
             target_latency,
         }
@@ -14028,11 +13539,21 @@ mod tests {
             .push(track_with_namespace("av01.0.08M.08", None));
         catalog.tracks.push(track_with_namespace("opus", None));
         assert!(
-            select_video_track(&catalog).is_some(),
+            select_track(
+                &catalog,
+                TrackRole::Video,
+                decoder::is_supported_video_codec
+            )
+            .is_some(),
             "AV1 は映像として選ぶこと"
         );
         assert!(
-            select_audio_track(&catalog).is_some(),
+            select_track(
+                &catalog,
+                TrackRole::Audio,
+                decoder::is_supported_audio_codec
+            )
+            .is_some(),
             "Opus は音声として選ぶこと"
         );
 
@@ -14042,16 +13563,44 @@ mod tests {
             .tracks
             .push(track_with_namespace("avc3.640028", None));
         catalog.tracks.push(track_with_namespace("flac", None));
-        assert!(select_video_track(&catalog).is_none());
-        assert!(select_audio_track(&catalog).is_none());
+        assert!(
+            select_track(
+                &catalog,
+                TrackRole::Video,
+                decoder::is_supported_video_codec
+            )
+            .is_none()
+        );
+        assert!(
+            select_track(
+                &catalog,
+                TrackRole::Audio,
+                decoder::is_supported_audio_codec
+            )
+            .is_none()
+        );
 
         // library が登録外と判定する codec は選ばない
         let mut catalog = MsfCatalog::new();
         catalog.tracks.push(track_with_namespace("av01x", None));
         catalog.tracks.push(track_with_namespace("opusx", None));
         catalog.tracks.push(track_with_namespace("opus.2", None));
-        assert!(select_video_track(&catalog).is_none());
-        assert!(select_audio_track(&catalog).is_none());
+        assert!(
+            select_track(
+                &catalog,
+                TrackRole::Video,
+                decoder::is_supported_video_codec
+            )
+            .is_none()
+        );
+        assert!(
+            select_track(
+                &catalog,
+                TrackRole::Audio,
+                decoder::is_supported_audio_codec
+            )
+            .is_none()
+        );
     }
 
     /// LOC 以外の packaging は media として選ばないこと
@@ -14060,15 +13609,18 @@ mod tests {
         let mut track = track_with_namespace("av01.0.04M.08", None);
         track.width = Some(1920);
         track.height = Some(1080);
-        assert!(is_loc_packaging(&track), "既定の loc は選べること");
+        assert!(
+            shiguredo_moqt::msf::selection::is_loc_packaging(&track),
+            "既定の loc は選べること"
+        );
         track.packaging = MsfPackaging::MediaTimeline;
         assert!(
-            !is_loc_packaging(&track),
+            !shiguredo_moqt::msf::selection::is_loc_packaging(&track),
             "timeline は LOC として選ばないこと"
         );
         track.packaging = MsfPackaging::Catalog;
         assert!(
-            !is_loc_packaging(&track),
+            !shiguredo_moqt::msf::selection::is_loc_packaging(&track),
             "catalog は LOC として選ばないこと"
         );
     }
@@ -14078,24 +13630,45 @@ mod tests {
     fn catalog_track_selection_respects_reserved_roles() {
         let mut track = track_with_namespace("av01.0.04M.08", None);
         // role 無しと予約外の custom role は codec と packaging で選ぶ
-        assert!(role_allows_video(&track) && role_allows_audio(&track));
+        assert!(
+            shiguredo_moqt::msf::selection::role_allows_video(&track)
+                && shiguredo_moqt::msf::selection::role_allows_audio(&track)
+        );
         track.role = Some("custom-role".to_string());
-        assert!(role_allows_video(&track) && role_allows_audio(&track));
+        assert!(
+            shiguredo_moqt::msf::selection::role_allows_video(&track)
+                && shiguredo_moqt::msf::selection::role_allows_audio(&track)
+        );
         // 映像の予約 role
         for role in ["video", "signlanguage"] {
             track.role = Some(role.to_string());
-            assert!(role_allows_video(&track), "映像として選ぶこと: {role}");
-            assert!(!role_allows_audio(&track), "音声として選ばないこと: {role}");
+            assert!(
+                shiguredo_moqt::msf::selection::role_allows_video(&track),
+                "映像として選ぶこと: {role}"
+            );
+            assert!(
+                !shiguredo_moqt::msf::selection::role_allows_audio(&track),
+                "音声として選ばないこと: {role}"
+            );
         }
         // 音声の予約 role
         for role in ["audio", "audiodescription"] {
             track.role = Some(role.to_string());
-            assert!(role_allows_audio(&track), "音声として選ぶこと: {role}");
-            assert!(!role_allows_video(&track), "映像として選ばないこと: {role}");
+            assert!(
+                shiguredo_moqt::msf::selection::role_allows_audio(&track),
+                "音声として選ぶこと: {role}"
+            );
+            assert!(
+                !shiguredo_moqt::msf::selection::role_allows_video(&track),
+                "映像として選ばないこと: {role}"
+            );
         }
         // data はどちらでもない
         track.role = Some("data".to_string());
-        assert!(!role_allows_video(&track) && !role_allows_audio(&track));
+        assert!(
+            !shiguredo_moqt::msf::selection::role_allows_video(&track)
+                && !shiguredo_moqt::msf::selection::role_allows_audio(&track)
+        );
     }
 
     /// 映像の width / height が u32 の範囲外ならエラーにすること
@@ -14505,7 +14078,7 @@ mod tests {
     #[test]
     fn loc_timestamp_us_returns_none_when_timestamp_is_none() {
         assert_eq!(
-            loc_timestamp_us(None, Some(48_000)),
+            shiguredo_moqt::loc::timestamp_us(None, Some(48_000)),
             None,
             "timestamp が None なら時刻は決まらない"
         );
@@ -14515,7 +14088,7 @@ mod tests {
     #[test]
     fn loc_timestamp_us_treats_zero_timescale_as_microseconds() {
         assert_eq!(
-            loc_timestamp_us(Some(100), Some(0)),
+            shiguredo_moqt::loc::timestamp_us(Some(100), Some(0)),
             Some(100),
             "timescale が 0 なら Timestamp をそのままマイクロ秒として扱う"
         );
@@ -14525,12 +14098,12 @@ mod tests {
     #[test]
     fn timestamp_kind_of_returns_none_without_a_timestamp() {
         assert_eq!(
-            timestamp_kind_of(None, None),
+            shiguredo_moqt::loc::timestamp_kind(None, None),
             TimestampKind::None,
             "TIMESTAMP が無ければ種類は無い"
         );
         assert_eq!(
-            timestamp_kind_of(None, Some(48_000)),
+            shiguredo_moqt::loc::timestamp_kind(None, Some(48_000)),
             TimestampKind::None,
             "TIMESTAMP が無ければ TIMESCALE があっても種類は無い"
         );
@@ -14540,7 +14113,7 @@ mod tests {
     #[test]
     fn timestamp_kind_of_returns_wall_clock_without_a_timescale() {
         assert_eq!(
-            timestamp_kind_of(Some(1_700_000_000_000_000), None),
+            shiguredo_moqt::loc::timestamp_kind(Some(1_700_000_000_000_000), None),
             TimestampKind::WallClock,
             "TIMESCALE が無ければ TIMESTAMP は Unix epoch からのマイクロ秒である"
         );
@@ -14550,12 +14123,12 @@ mod tests {
     #[test]
     fn timestamp_kind_of_returns_media_time_with_a_timescale() {
         assert_eq!(
-            timestamp_kind_of(Some(48_000), Some(48_000)),
+            shiguredo_moqt::loc::timestamp_kind(Some(48_000), Some(48_000)),
             TimestampKind::MediaTime,
             "TIMESCALE があれば TIMESTAMP はメディア時刻である"
         );
         assert_eq!(
-            timestamp_kind_of(Some(100), Some(0)),
+            shiguredo_moqt::loc::timestamp_kind(Some(100), Some(0)),
             TimestampKind::MediaTime,
             "TIMESCALE が 0 でも TIMESCALE があるものとしてメディア時刻にする"
         );
@@ -14566,7 +14139,7 @@ mod tests {
     #[test]
     fn loc_timestamp_us_treats_missing_timescale_as_microseconds() {
         assert_eq!(
-            loc_timestamp_us(Some(1_700_000_000_000_000), None),
+            shiguredo_moqt::loc::timestamp_us(Some(1_700_000_000_000_000), None),
             Some(1_700_000_000_000_000),
             "timescale が None なら Timestamp は epoch マイクロ秒である"
         );
@@ -14577,13 +14150,13 @@ mod tests {
     fn loc_timestamp_us_converts_normal_values() {
         // 1_000_000 / 1_000_000 * 1_000_000 = 1_000_000
         assert_eq!(
-            loc_timestamp_us(Some(1_000_000), Some(1_000_000)),
+            shiguredo_moqt::loc::timestamp_us(Some(1_000_000), Some(1_000_000)),
             Some(1_000_000),
             "timestamp と timescale が等しければ 1 秒 (1_000_000 us)"
         );
         // 音声のサンプル数として解釈される例: 48_000 / 48_000 = 1 秒
         assert_eq!(
-            loc_timestamp_us(Some(48_000), Some(48_000)),
+            shiguredo_moqt::loc::timestamp_us(Some(48_000), Some(48_000)),
             Some(1_000_000),
             "Timescale があるときはその時間軸の値として換算する"
         );
@@ -14594,19 +14167,19 @@ mod tests {
     fn loc_timestamp_us_saturates_on_huge_timestamp() {
         // 1e13 * 1_000_000 = 1e19 > i64::MAX (約 9.2e18) なので飽和する
         assert_eq!(
-            loc_timestamp_us(Some(10_000_000_000_000), Some(1)),
+            shiguredo_moqt::loc::timestamp_us(Some(10_000_000_000_000), Some(1)),
             Some(i64::MAX),
             "巨大な Timestamp は i64::MAX に飽和する"
         );
         // u64::MAX でも panic せず飽和する
         assert_eq!(
-            loc_timestamp_us(Some(u64::MAX), Some(1)),
+            shiguredo_moqt::loc::timestamp_us(Some(u64::MAX), Some(1)),
             Some(i64::MAX),
             "u64::MAX でも panic せず飽和する"
         );
         // Timescale が無いときは換算しないため、そのまま飽和する
         assert_eq!(
-            loc_timestamp_us(Some(u64::MAX), None),
+            shiguredo_moqt::loc::timestamp_us(Some(u64::MAX), None),
             Some(i64::MAX),
             "Timescale が無いときも i64::MAX に飽和する"
         );
@@ -14617,7 +14190,7 @@ mod tests {
     fn loc_timestamp_us_does_not_wrap_on_huge_timescale() {
         // u64::MAX * 1_000_000 / u64::MAX = 1_000_000 (u128 中間計算でオーバーフローしない)
         assert_eq!(
-            loc_timestamp_us(Some(u64::MAX), Some(u64::MAX)),
+            shiguredo_moqt::loc::timestamp_us(Some(u64::MAX), Some(u64::MAX)),
             Some(1_000_000),
             "巨大な Timescale でも符号ラップせず正しく計算する"
         );
@@ -14628,7 +14201,7 @@ mod tests {
     fn loc_timestamp_us_returns_large_value_without_saturation() {
         // 9e12 * 1_000_000 = 9e18 < i64::MAX (約 9.223e18) なので飽和しない
         assert_eq!(
-            loc_timestamp_us(Some(9_000_000_000_000), Some(1)),
+            shiguredo_moqt::loc::timestamp_us(Some(9_000_000_000_000), Some(1)),
             Some(9_000_000_000_000_000_000),
             "i64 に収まる大きな値は飽和せずそのまま返す"
         );
@@ -14677,102 +14250,8 @@ mod tests {
     }
 
     /// テスト用: OpusHead を構築する (RFC 7845 §5.1 のフォーマット)
-    ///
-    /// publisher 側 (crates/moq-pub の `build_opus_head`) と同じ形式。
     fn build_test_opus_head(sample_rate: u32, channels: u8) -> Vec<u8> {
-        let mut head = Vec::with_capacity(19);
-        head.extend_from_slice(b"OpusHead");
-        head.push(1);
-        head.push(channels);
-        head.extend_from_slice(&0u16.to_le_bytes());
-        head.extend_from_slice(&sample_rate.to_le_bytes());
-        head.extend_from_slice(&0u16.to_le_bytes());
-        head.push(0);
-        head
-    }
-
-    /// OpusHead パース: 正常系 (Input Sample Rate / Channel Count が取り出せる)
-    #[test]
-    fn parse_opus_head_extracts_fields() {
-        let head = build_test_opus_head(48_000, 1);
-        let parsed = parse_opus_head(&head).expect("正しい OpusHead はパースできること");
-        assert_eq!(
-            parsed.input_sample_rate, 48_000,
-            "Input Sample Rate が取り出せること"
-        );
-        assert_eq!(parsed.channel_count, 1, "Channel Count が取り出せること");
-    }
-
-    /// OpusHead パース: 19 バイト未満は失敗
-    #[test]
-    fn parse_opus_head_rejects_short_head() {
-        let head = build_test_opus_head(48_000, 1);
-        assert!(
-            parse_opus_head(&head[..18]).is_none(),
-            "19 バイト未満はパース失敗すること"
-        );
-    }
-
-    /// OpusHead パース: magic 不一致は失敗
-    #[test]
-    fn parse_opus_head_rejects_bad_magic() {
-        let mut head = build_test_opus_head(48_000, 1);
-        head[0] = b'X';
-        assert!(
-            parse_opus_head(&head).is_none(),
-            "magic 不一致はパース失敗すること"
-        );
-    }
-
-    /// OpusHead パース: version ≠ 1 は失敗
-    #[test]
-    fn parse_opus_head_rejects_bad_version() {
-        let mut head = build_test_opus_head(48_000, 1);
-        head[8] = 2;
-        assert!(
-            parse_opus_head(&head).is_none(),
-            "version ≠ 1 はパース失敗すること"
-        );
-    }
-
-    /// OpusHead パース: Channel Count = 0 は失敗
-    #[test]
-    fn parse_opus_head_rejects_zero_channel_count() {
-        let head = build_test_opus_head(48_000, 0);
-        assert!(
-            parse_opus_head(&head).is_none(),
-            "Channel Count = 0 はパース失敗すること"
-        );
-    }
-
-    /// OpusHead パース: 19 バイト超 (Channel Mapping Family = 1 等) は受理される
-    ///
-    /// RFC 7845 §5.1 のヘッダは 19 バイト以上であり、拡張フィールドは無視してよい。
-    /// (テストデータの拡張部は Channel Mapping Family = 1 の想定で、Stream Count 1 /
-    /// Coupled Count 1 / Channel Mapping [0, 1] の 4 バイトを追加している)
-    #[test]
-    fn parse_opus_head_accepts_longer_head() {
-        let mut head = build_test_opus_head(48_000, 2);
-        head.extend_from_slice(&[1, 1, 0, 1]); // Channel Mapping Family = 1 + mapping (C=2 で 4 バイト)
-        let parsed = parse_opus_head(&head).expect("19 バイト超の OpusHead は受理されること");
-        assert_eq!(parsed.input_sample_rate, 48_000);
-        assert_eq!(parsed.channel_count, 2);
-    }
-
-    /// OpusHead パース: Pre-skip / Output Gain を取り出せる (RFC 7845 §5.1)
-    #[test]
-    fn parse_opus_head_extracts_pre_skip_and_output_gain() {
-        let mut head = Vec::with_capacity(19);
-        head.extend_from_slice(b"OpusHead");
-        head.push(1);
-        head.push(2);
-        head.extend_from_slice(&312u16.to_le_bytes()); // Pre-skip
-        head.extend_from_slice(&48_000u32.to_le_bytes()); // Input Sample Rate
-        head.extend_from_slice(&(-512i16).to_le_bytes()); // Output Gain
-        head.push(0);
-        let parsed = parse_opus_head(&head).expect("正しい OpusHead はパースできること");
-        assert_eq!(parsed.pre_skip, 312, "Pre-skip が取り出せること");
-        assert_eq!(parsed.output_gain, -512, "Output Gain が取り出せること");
+        shiguredo_moqt::loc::audio_config::OpusHead::new(sample_rate, channels).encode()
     }
 
     /// PROP_VIDEO_FRAME_MARKING の I ビットでキーフレームを判定できる (RFC 9626 §3.2)
@@ -15448,7 +14927,7 @@ mod tests {
 
         // 終了待ちが無ければ base の plan がそのまま使われる
         let empty: HashSet<TrackKind> = HashSet::new();
-        let pending: HashMap<u64, (TrackKind, PublishDoneDisposition)> = HashMap::new();
+        let pending: HashMap<u64, (TrackKind, PublishDoneKind)> = HashMap::new();
         let (plan, resolve) = plan_for_migration(&base, &empty, &pending);
         assert!(plan.catalog_namespace.is_some(), "catalog を含めること");
         assert!(plan.video.is_some(), "video を含めること");
@@ -15458,7 +14937,7 @@ mod tests {
         // video の PUBLISH_DONE(TRACK_ENDED) が終了待ちのまま移行が始まった場合:
         // plan から video を外し、恒久終了化の対象として返す
         let mut pending = HashMap::new();
-        pending.insert(2, (TrackKind::Video, PublishDoneDisposition::TrackEnded));
+        pending.insert(2, (TrackKind::Video, PublishDoneKind::TrackEnded));
         let (plan, resolve) = plan_for_migration(&base, &empty, &pending);
         assert!(
             plan.video.is_none(),
@@ -15475,7 +14954,7 @@ mod tests {
         // ある GoingAway ケースで「含める」を固定する (外して解消もしない regress を
         // 検出できるようにする)
         let mut pending = HashMap::new();
-        pending.insert(5, (TrackKind::Video, PublishDoneDisposition::GoingAway));
+        pending.insert(5, (TrackKind::Video, PublishDoneKind::GoingAway));
         let (plan, resolve) = plan_for_migration(&base, &empty, &pending);
         assert!(
             plan.video.is_some(),
@@ -15485,7 +14964,7 @@ mod tests {
 
         // PUBLISH_DONE の Error disposition は TrackEnded と同じ恒久終了扱いであること
         let mut pending = HashMap::new();
-        pending.insert(7, (TrackKind::Video, PublishDoneDisposition::Error));
+        pending.insert(7, (TrackKind::Video, PublishDoneKind::Error));
         let (plan, resolve) = plan_for_migration(&base, &empty, &pending);
         assert!(
             plan.video.is_none(),
@@ -15500,7 +14979,7 @@ mod tests {
         // cleanup 完了済みの恒久終了 track は plan から外れる (entry は解消済み)
         let mut ended: HashSet<TrackKind> = HashSet::new();
         ended.insert(TrackKind::Video);
-        let pending: HashMap<u64, (TrackKind, PublishDoneDisposition)> = HashMap::new();
+        let pending: HashMap<u64, (TrackKind, PublishDoneKind)> = HashMap::new();
         let (plan, resolve) = plan_for_migration(&base, &ended, &pending);
         assert!(
             plan.video.is_none(),
@@ -15514,7 +14993,7 @@ mod tests {
         // SUBSCRIBE_TRACKS 由来の購読 (Discard) は移行先で張り直さないため、plan にも
         // 恒久終了化の対象にも載せない (媒体トラックの終了判定に混ざらないこと)
         let mut pending = HashMap::new();
-        pending.insert(9, (TrackKind::Discard, PublishDoneDisposition::TrackEnded));
+        pending.insert(9, (TrackKind::Discard, PublishDoneKind::TrackEnded));
         let (plan, resolve) = plan_for_migration(&base, &empty, &pending);
         assert!(plan.catalog_namespace.is_some(), "catalog は維持すること");
         assert!(plan.video.is_some(), "video は維持すること");
@@ -15545,17 +15024,13 @@ mod tests {
 
         // 終了待ち entry が TrackEnded / Error: 再発行しない (STOP_SENDING も送らない)
         assert_eq!(
-            reissue_request_target(
-                TrackKind::Video,
-                Some(PublishDoneDisposition::TrackEnded),
-                &empty
-            ),
+            reissue_request_target(TrackKind::Video, Some(PublishDoneKind::TrackEnded), &empty),
             None,
             "恒久終了予定の購読は再発行しないこと"
         );
         assert!(
             !reissue_send_stop_sending(
-                Some(PublishDoneDisposition::TrackEnded),
+                Some(PublishDoneKind::TrackEnded),
                 &empty,
                 &empty,
                 TrackKind::Video
@@ -15565,17 +15040,13 @@ mod tests {
 
         // 終了待ち entry が GoingAway: 再発行するが STOP_SENDING は送らない
         assert_eq!(
-            reissue_request_target(
-                TrackKind::Audio,
-                Some(PublishDoneDisposition::GoingAway),
-                &empty
-            ),
+            reissue_request_target(TrackKind::Audio, Some(PublishDoneKind::GoingAway), &empty),
             Some(TrackKind::Audio),
             "移行待ちの購読は同じ session で再発行すること"
         );
         assert!(
             !reissue_send_stop_sending(
-                Some(PublishDoneDisposition::GoingAway),
+                Some(PublishDoneKind::GoingAway),
                 &empty,
                 &empty,
                 TrackKind::Audio
@@ -15760,7 +15231,7 @@ mod tests {
     /// 検証: 整合する場合は警告が 0 件
     #[test]
     fn validate_audio_config_matching_values_no_warnings() {
-        let head = mp4::OpusHeadConfig {
+        let head = shiguredo_moqt::loc::audio_config::OpusHead {
             channel_count: 1,
             input_sample_rate: 48_000,
             pre_skip: 0,
@@ -15776,7 +15247,7 @@ mod tests {
     /// 検証: Input Sample Rate 不一致で警告が出ること (値 0 は unspecified のため不一致としない)
     #[test]
     fn validate_audio_config_sample_rate_mismatch_warns() {
-        let head = mp4::OpusHeadConfig {
+        let head = shiguredo_moqt::loc::audio_config::OpusHead {
             channel_count: 1,
             input_sample_rate: 44_100,
             pre_skip: 0,
@@ -15796,7 +15267,7 @@ mod tests {
             warnings[0],
         );
         // unspecified (0) は不一致としない
-        let head_zero = mp4::OpusHeadConfig {
+        let head_zero = shiguredo_moqt::loc::audio_config::OpusHead {
             channel_count: 1,
             input_sample_rate: 0,
             pre_skip: 0,
@@ -15811,7 +15282,7 @@ mod tests {
     /// 検証: Channel Count 不一致で警告が出ること
     #[test]
     fn validate_audio_config_channel_mismatch_warns() {
-        let head = mp4::OpusHeadConfig {
+        let head = shiguredo_moqt::loc::audio_config::OpusHead {
             channel_count: 2,
             input_sample_rate: 48_000,
             pre_skip: 0,
@@ -15833,7 +15304,7 @@ mod tests {
     /// 検証: Sample Rate と Channel Count の両方が不一致なら警告が 2 件
     #[test]
     fn validate_audio_config_both_mismatch_warns_twice() {
-        let head = mp4::OpusHeadConfig {
+        let head = shiguredo_moqt::loc::audio_config::OpusHead {
             channel_count: 2,
             input_sample_rate: 44_100,
             pre_skip: 0,
@@ -15844,185 +15315,6 @@ mod tests {
             warnings.len(),
             2,
             "両方の不一致で警告が 2 件であること: {warnings:?}"
-        );
-    }
-
-    /// カタログ購読が FILL_PARAMETERS 付きで、fill range が現在 Group の先頭からであること
-    ///
-    /// draft-ietf-moq-transport-23 §3.5 (Joining an Ongoing Track): 購読の Location Filter は
-    /// Next Object、FILL_PARAMETERS 内側の Location Filter は現在 Group の先頭 (Relative Start の
-    /// StartGroup=1)。内側を省略すると購読の Next Object を継承し、購読より前に publish された
-    /// 独立カタログが fill range に入らない (同 §3.4 (Fill Semantics))。
-    #[test]
-    fn catalog_subscribe_parameters_request_a_fill_from_the_group_start() {
-        let parameters = catalog_subscribe_parameters();
-        assert_eq!(
-            parameters
-                .location_filter_typed()
-                .expect("LOCATION_FILTER を読めること"),
-            Some(LocationFilter::NextObject),
-            "購読は Next Object から始めること"
-        );
-        let fill = parameters
-            .fill_parameters()
-            .expect("FILL_PARAMETERS を持つこと");
-        assert_eq!(
-            fill.location_filter_update()
-                .expect("内側の LOCATION_FILTER を読めること"),
-            LocationFilterUpdate::Set(LocationFilter::RelativeGroup { start_group: 1 }),
-            "fill range は現在 Group の先頭からにすること"
-        );
-        let priority = parameters
-            .as_slice()
-            .iter()
-            .find(|parameter| parameter.param_type == PARAM_SUBSCRIBER_PRIORITY)
-            .expect("SUBSCRIBER_PRIORITY を持つこと");
-        let MessageParameterValue::Uint8(priority) = priority.value else {
-            panic!("SUBSCRIBER_PRIORITY は Uint8 であること");
-        };
-        assert!(
-            priority < 128,
-            "カタログ購読の priority は media の既定値より小さく (高く) すること: {priority}"
-        );
-    }
-
-    /// Largest Object が無い場合は FETCH の range を決めないこと
-    ///
-    /// SUBSCRIBE_OK が LARGEST_OBJECT を運ばない場合、購読より前に publish された Object の
-    /// 存在を知り得ないため FETCH しない。
-    #[test]
-    fn plan_fetch_range_requires_the_largest_object() {
-        assert_eq!(
-            plan_fetch_range(None, FETCH_RECENT_GROUPS),
-            None,
-            "Largest Object が無ければ FETCH しないこと"
-        );
-    }
-
-    /// Largest Object の Group が遡る Group 数に満たない場合は Group 0 で飽和させること
-    #[test]
-    fn plan_fetch_range_saturates_at_group_zero() {
-        // Group 1 から 3 個前を求めると負になるため、Group 0 に飽和させる
-        let (start, end) = plan_fetch_range(
-            Some(Location {
-                group_id: 1,
-                object_id: 5,
-            }),
-            FETCH_RECENT_GROUPS,
-        )
-        .expect("range を決められること");
-        assert_eq!(
-            start,
-            Location {
-                group_id: 0,
-                object_id: 0
-            },
-            "開始は Group 0 の先頭にすること"
-        );
-        assert_eq!(
-            end,
-            Location {
-                group_id: 1,
-                object_id: 5
-            },
-            "終端は Largest Object にすること"
-        );
-    }
-
-    /// Largest Object を含む直近の Group を要求すること
-    #[test]
-    fn plan_fetch_range_covers_the_recent_groups() {
-        let (start, end) = plan_fetch_range(
-            Some(Location {
-                group_id: 10,
-                object_id: 7,
-            }),
-            FETCH_RECENT_GROUPS,
-        )
-        .expect("range を決められること");
-        // Largest Object の Group 10 から 4 Group (10, 9, 8, 7) を要求する
-        assert_eq!(
-            start,
-            Location {
-                group_id: 7,
-                object_id: 0
-            },
-            "開始は直近 4 Group の先頭にすること"
-        );
-        assert_eq!(
-            end,
-            Location {
-                group_id: 10,
-                object_id: 7
-            },
-            "終端は Largest Object にすること"
-        );
-    }
-
-    /// 遡る Group 数が 1 以下でも underflow しないこと
-    ///
-    /// `FETCH_RECENT_GROUPS` は 4 固定だが、純関数として 0 を渡されても
-    /// Group ID を巻き戻さない (直近の Group だけを要求する)。
-    #[test]
-    fn plan_fetch_range_never_underflows() {
-        for groups in [0, 1] {
-            let (start, end) = plan_fetch_range(
-                Some(Location {
-                    group_id: 3,
-                    object_id: 2,
-                }),
-                groups,
-            )
-            .expect("range を決められること");
-            assert_eq!(
-                start,
-                Location {
-                    group_id: 3,
-                    object_id: 0
-                },
-                "groups={groups} でも Largest Object の Group の先頭からにすること"
-            );
-            assert_eq!(
-                end,
-                Location {
-                    group_id: 3,
-                    object_id: 2
-                },
-                "終端は Largest Object にすること"
-            );
-        }
-    }
-
-    /// FETCH の LOCATION_FILTER が要求 range を Absolute Range で指定すること
-    ///
-    /// draft-ietf-moq-transport-23 §9.19.9 Table 6 の Type 0x04 は Start を絶対 Location、
-    /// End を StartGroup からの差分 (EndGroupDelta) と EndObject で表す。
-    #[test]
-    fn fetch_range_parameters_request_an_absolute_range() {
-        let start = Location {
-            group_id: 7,
-            object_id: 0,
-        };
-        let end = Location {
-            group_id: 10,
-            object_id: 7,
-        };
-        let parameters = fetch_range_parameters(start, end);
-        assert_eq!(
-            parameters
-                .location_filter_typed()
-                .expect("LOCATION_FILTER を読めること"),
-            Some(LocationFilter::AbsoluteRangeWithEnd {
-                start,
-                end_group_delta: 3,
-                end_object: 7,
-            }),
-            "要求 range を Absolute Range で指定すること"
-        );
-        assert_eq!(
-            parameters.len(),
-            1,
-            "FETCH には LOCATION_FILTER だけを載せること"
         );
     }
 
@@ -19375,9 +18667,8 @@ mod tests {
         }
 
         /// テスト用サーバーのアドレスを MOQT URL にする
-        fn moqt_url_for(addr: SocketAddr) -> tokio_moq::ServerUrl {
-            tokio_moq::parse_url(&format!("moqt://{addr}/"))
-                .expect("テスト用の URL をパースできること")
+        fn moqt_url_for(addr: SocketAddr) -> ServerUrl {
+            parse_url(&format!("moqt://{addr}/")).expect("テスト用の URL をパースできること")
         }
 
         /// GOAWAY の New Session URI にする (実サーバーのアドレスを指す)
@@ -19501,7 +18792,7 @@ mod tests {
                     namespace: test_track_namespace(),
                     track_name: MSF_CATALOG_TRACK_NAME.to_vec(),
                 },
-                catalog_subscribe_parameters(),
+                catalog_subscribe_parameters(CATALOG_SUBSCRIBER_PRIORITY),
                 alias,
                 MessageParameters::new(),
             )
@@ -20366,7 +19657,7 @@ mod tests {
                         subscribed.request_id,
                         subscribed.track_alias,
                         test_track_namespace(),
-                        MsfCompression::None,
+                        None,
                     ),
                 )
                 .await
@@ -20377,7 +19668,7 @@ mod tests {
                     .catalog()
                     .expect("catalog が適用されていること");
                 assert_eq!(
-                    catalog::track_names(catalog),
+                    track_names(catalog),
                     "audio, slides",
                     "独立カタログと delta の両方を適用すること"
                 );
@@ -20425,7 +19716,7 @@ mod tests {
                         subscribed.request_id,
                         subscribed.track_alias,
                         test_track_namespace(),
-                        MsfCompression::None,
+                        None,
                     ),
                 )
                 .await
@@ -20436,7 +19727,7 @@ mod tests {
                     .catalog()
                     .expect("catalog が適用されていること");
                 assert_eq!(
-                    catalog::track_names(catalog),
+                    track_names(catalog),
                     "audio, slides",
                     "購読の独立カタログと delta の両方を適用すること"
                 );
@@ -20464,7 +19755,7 @@ mod tests {
                         subscribed.request_id,
                         subscribed.track_alias,
                         test_track_namespace(),
-                        MsfCompression::None,
+                        None,
                     ),
                 )
                 .await
@@ -20525,7 +19816,7 @@ mod tests {
                     stream_id,
                     &buf,
                     catalog.request_id,
-                    MsfCompression::None,
+                    None,
                 )
                 .await
                 .expect_err("request ID が一致しない fill は Err になること");
@@ -20556,12 +19847,12 @@ mod tests {
                     stream_id,
                     &buf,
                     catalog.request_id,
-                    MsfCompression::None,
+                    None,
                 )
                 .await
                 .expect_err("カタログでない payload は Err になること");
                 assert!(
-                    error.to_string().contains("failed to parse MSF catalog"),
+                    error.to_string().contains("invalid MSF catalog"),
                     "デコード失敗が分かるエラーであること: {error}"
                 );
 
@@ -20599,7 +19890,7 @@ mod tests {
                     stream_id,
                     &buf,
                     catalog.request_id,
-                    MsfCompression::None,
+                    None,
                 )
                 .await
                 .expect_err("FETCH_HEADER の前の RESET_STREAM は Err になること");
@@ -20672,7 +19963,7 @@ mod tests {
                         catalog.request_id,
                         catalog.track_alias,
                         test_track_namespace(),
-                        MsfCompression::None,
+                        None,
                     ),
                 )
                 .await
@@ -20715,14 +20006,14 @@ mod tests {
                         catalog.request_id,
                         catalog.track_alias,
                         test_track_namespace(),
-                        MsfCompression::None,
+                        None,
                     ),
                 )
                 .await
                 .expect("上限時間内に catalog を解決すること")
                 .expect("購読側の catalog で解決できること");
                 assert_eq!(
-                    catalog::track_names(resolution.state.catalog().expect("catalog があること")),
+                    track_names(resolution.state.catalog().expect("catalog があること")),
                     "audio",
                     "fill の失敗後も購読側の catalog が適用されること"
                 );
@@ -20736,22 +20027,24 @@ mod tests {
         /// ため、カタログを変更せず Err を返す (draft-ietf-moq-msf-02 §5.2.3)。
         #[test]
         fn apply_catalog_object_rejects_an_invalid_delta() {
-            let mut state = catalog::CatalogState::new(test_track_namespace());
-            let full = catalog::CatalogObject::decode(
+            let mut state = MsfCatalogReceiver::new(test_track_namespace());
+            let full = MsfCatalogObject::decode_with_compression(
                 Location {
                     group_id: 100,
                     object_id: 0,
                 },
                 &audio_catalog_json(),
+                MsfCompression::None,
             )
             .expect("独立カタログをデコードできること");
             apply_catalog_object(&mut state, &full).expect("独立カタログを適用できること");
-            let invalid = catalog::CatalogObject::decode(
+            let invalid = MsfCatalogObject::decode_with_compression(
                 Location {
                     group_id: 100,
                     object_id: 1,
                 },
                 &catalog_delta_json("audio"),
+                MsfCompression::None,
             )
             .expect("delta をデコードできること");
             let error = apply_catalog_object(&mut state, &invalid)
@@ -20762,7 +20055,7 @@ mod tests {
                 "track の重複が分かるエラーであること: {error}"
             );
             assert_eq!(
-                catalog::track_names(state.catalog().expect("catalog が残っていること")),
+                track_names(state.catalog().expect("catalog が残っていること")),
                 "audio",
                 "適用に失敗した delta でカタログを変えないこと"
             );
@@ -20823,7 +20116,7 @@ mod tests {
                     stream_id,
                     &buf,
                     catalog.track_alias,
-                    MsfCompression::None,
+                    None,
                 )
                 .await
                 .expect("別 alias の subgroup stream は Err にせず読み捨てること");
@@ -20853,14 +20146,14 @@ mod tests {
                         catalog.request_id,
                         catalog.track_alias,
                         test_track_namespace(),
-                        MsfCompression::None,
+                        None,
                     ),
                 )
                 .await
                 .expect("上限時間内に catalog を解決すること")
                 .expect("catalog alias の stream から catalog を取得できること");
                 assert_eq!(
-                    catalog::track_names(resolution.state.catalog().expect("catalog があること")),
+                    track_names(resolution.state.catalog().expect("catalog があること")),
                     "audio",
                     "別 alias の subgroup stream は読み捨てること"
                 );

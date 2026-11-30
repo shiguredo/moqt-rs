@@ -27,6 +27,7 @@ use shiguredo_mp4::boxes::SampleEntry;
 use shiguredo_mp4::mux::{Mp4FileMuxer, Sample};
 
 use moq_codec::read_ps_nal;
+use shiguredo_moqt::loc::audio_config::OpusHead;
 
 use crate::error::{Error, Result};
 
@@ -55,19 +56,6 @@ const AUDIO_FALLBACK_DURATION_US: u64 = 20_000;
 
 /// 破棄を警告ログに出す上限 (これを超えたら debug に落とす)
 const DROP_WARN_LIMIT: u64 = 5;
-
-/// OpusHead (RFC 7845 §5.1) から取り出した `dOps` に載せる値
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OpusHeadConfig {
-    /// Channel Count (チャンネル数)
-    pub channel_count: u8,
-    /// Pre-skip (48 kHz 基準のサンプル数)
-    pub pre_skip: u16,
-    /// Input Sample Rate (参考値)
-    pub input_sample_rate: u32,
-    /// Output Gain (Q7.8 固定小数点)
-    pub output_gain: i16,
-}
 
 /// 録画する video トラックの情報 (catalog 由来)
 #[derive(Debug, Clone)]
@@ -119,7 +107,7 @@ pub(crate) struct AudioSample {
     /// LOC の Timescale
     pub timescale: Option<u64>,
     /// 先頭サンプルに付与される Audio Config (OpusHead)
-    pub config: Option<OpusHeadConfig>,
+    pub config: Option<OpusHead>,
     /// エンコード済みペイロード
     pub data: Vec<u8>,
 }
@@ -162,7 +150,7 @@ enum SampleConfig {
     /// video の PROP_VIDEO_CONFIG (avcC / hvcC / av1C の config OBUs)
     Video(Vec<u8>),
     /// audio の Audio Config (OpusHead)
-    Audio(OpusHeadConfig),
+    Audio(OpusHead),
 }
 
 /// 書き出し待ちのサンプル
@@ -364,7 +352,7 @@ struct Writer {
     ///
     /// video のキーフレーム待ちで先頭の audio サンプルを破棄しても `dOps` に反映できるように
     /// 保持する。
-    audio_opus_head: Option<OpusHeadConfig>,
+    audio_opus_head: Option<OpusHead>,
     /// 書き出し待ちのサンプル (キーは `(pts_us, 到着順)`)
     pending: BTreeMap<(u64, u64), PendingSample>,
     /// 録画の基準時刻 (マイクロ秒)
@@ -1057,7 +1045,7 @@ fn build_video_entry(codec: &str, config: &[u8]) -> Result<SampleEntry> {
 ///
 /// OpusHead が観測されていればその値を優先し、無ければ catalog の値を使って `dOps` を
 /// 構築する。
-fn build_audio_entry(sample_rate: u32, channels: u8, head: Option<&OpusHeadConfig>) -> SampleEntry {
+fn build_audio_entry(sample_rate: u32, channels: u8, head: Option<&OpusHead>) -> SampleEntry {
     let (channels, pre_skip, input_sample_rate, output_gain) = match head {
         Some(head) => {
             let channels = if matches!(head.channel_count, 1 | 2) {
@@ -1637,7 +1625,7 @@ mod tests {
     /// OpusHead の値が dOps に写る
     #[test]
     fn build_audio_entry_uses_opus_head_values() {
-        let head = OpusHeadConfig {
+        let head = OpusHead {
             channel_count: 1,
             pre_skip: 312,
             input_sample_rate: 48_000,
@@ -1676,7 +1664,7 @@ mod tests {
     /// OpusHead のチャンネル数が未対応なら catalog の値にフォールバックする
     #[test]
     fn build_audio_entry_falls_back_on_unsupported_opus_channels() {
-        let head = OpusHeadConfig {
+        let head = OpusHead {
             channel_count: 3,
             pre_skip: 0,
             input_sample_rate: 48_000,
@@ -2191,7 +2179,7 @@ mod tests {
             writer.handle_audio(AudioSample {
                 timestamp: Some(0),
                 timescale: Some(48_000),
-                config: Some(OpusHeadConfig {
+                config: Some(OpusHead {
                     channel_count: 1,
                     pre_skip: 312,
                     input_sample_rate: 48_000,

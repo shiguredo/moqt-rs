@@ -237,24 +237,33 @@ SUBSCRIBE_TRACKS へは載せられない (§3.6.2) ため、受信すると `IN
 | `decoder` | バッファ付きインクリメンタル制御メッセージデコーダー |
 | `group_switch_gate` | 前の Group の stream が開いている間、次の Group の映像 Object を保留する判定 |
 | `media_clock` | TIMESTAMP と受信側の時計を結ぶ基準時刻の推定 |
-| `error` | コーデックエラー型とセッション終了 / REQUEST_ERROR / PUBLISH_DONE / Stream Reset の各コード |
+| `error` | コーデックエラー型とセッション終了 / REQUEST_ERROR / PUBLISH_DONE / Stream Reset の各コード、PUBLISH_DONE の分類、data stream 復号エラーの終了コード |
+| `fetch_cache` | publish 済み Object の保持と FETCH 応答の計画 (End of Range、evict 済みの不明扱い) |
 | `grease` | GREASE 値の生成と判定ユーティリティ |
-| `loc` | LOC Properties の encode / decode |
+| `loc` | LOC Properties の encode / decode、表示時刻の換算、キーフレーム判定、映像 / 音声 Object の組み立て |
+| `loc::audio_config` | OpusHead (RFC 7845 §5.1) の構築とパース |
 | `message` | 制御メッセージ、`TrackNamespace`、`Location` |
-| `message_parameter` | Message Parameters と `AUTHORIZATION_TOKEN` |
+| `message_parameter` | Message Parameters と `AUTHORIZATION_TOKEN`、SUBSCRIBE / FETCH の定石パラメータ |
 | `msf` | MSF Catalog / Timeline / URI の encode / decode |
+| `msf::catalog_builder` | publisher 側のカタログ組み立て |
+| `msf::compression` | Track / Object の MSF_COMPRESSION の解決と併用の拒否 |
+| `msf::group` | 映像 Group の境界 (GOP / `NEW_GROUP_REQUEST`) と Group ID の採番 |
+| `msf::receiver` | 受信したカタログ Object の適用状態 |
+| `msf::selection` | カタログから購読する track を選ぶ規則 |
+| `msf::variant` | multi-variant track switching の packaging 検証と切替判定 |
 | `name` | Namespace / Track Name のシリアライズ表現とパース (`parse_name` / `parse_name_with_percent_encoding` / `serialize_name` / `parse_namespace` / `serialize_namespace` / `parse_track_name` / `serialize_track_name`) |
 | `object_properties` | Object-scoped Properties と `IMMUTABLE_PROPERTIES` 補助デコーダー |
 | `pending_subgroup_buffer` | 未到着の Subgroup より前の Object を保留するバッファ |
-| `parameter` | SETUP Options の encode / decode |
+| `parameter` | SETUP Options の encode / decode と client の SETUP 構築 |
 | `playout` | 到着の揺らぎと実出力の先行量からの再生予算、鳴らす時刻の計画と確定、A/V 同期の遅延制御、音声と映像の共通の時間軸、表示時刻に合わせたフレームの選択、時間圧縮・伸長と欠落の補間、帯域制限のレート変換 |
 | `session` | 1 本の `MOQT Transport Session` に閉じた sans I/O な状態機械で、control plane に加えて request stream / data stream / datagram の state も扱う |
-| `stream` | data stream ヘッダ、`SubgroupStreamDecoder`、`FetchStreamDecoder`、`FetchStreamEncoder` |
+| `stream` | data stream ヘッダ、`SubgroupStreamDecoder`、`FetchStreamDecoder`、`FetchStreamEncoder`、`SubgroupWriteState` |
 | `subgroup_tracker` | Subgroup 再オープン禁止の検証ユーティリティ |
 | `track_properties` | Track Properties の encode / decode |
 | `video_decode_order` | 映像 Object の復号順と表示順の管理 |
 | `video_object_reorder` | 映像 Object の到着順の並べ替え |
 | `varint` | 可変長整数 (vi64) の encode / decode |
+| `moqt_uri` | `moqt://` URI と MSF fragment のパース、`ServerUrl`、`cat` トークンの抽出 |
 
 内部専用の `kvp` モジュール (delta-key 骨格) は公開 API ではありません。
 
@@ -262,7 +271,7 @@ SUBSCRIBE_TRACKS へは載せられない (§3.6.2) ため、受信すると `IN
 
 | 層 | 主なモジュール | 概要 |
 | --- | --- | --- |
-| Codec / helper | `varint`, `message`, `name`, `message_parameter`, `parameter`, `decoder`, `stream`, `loc`, `msf`, `object_properties`, `track_properties`, `grease`, `playout`, `media_clock`, `error`, `c4m` | ワイヤーフォーマットの encode / decode と検証、音声再生の予算・時刻決定と DSP の純粋な処理 |
+| Codec / helper | `varint`, `message`, `name`, `message_parameter`, `parameter`, `decoder`, `stream`, `loc`, `msf`, `object_properties`, `track_properties`, `grease`, `playout`, `media_clock`, `error`, `c4m`, `fetch_cache`, `moqt_uri` | ワイヤ形式の encode / decode と検証、再生制御の純粋な処理、FETCH 応答の計画 |
 | Stateful helper | `subgroup_tracker`, `session::auth_token_cache::AuthTokenCache`, `session::request_id::RequestIdGenerator`, `session::request_id::RequestIdTracker` | セッション実装で使う状態付き補助コンポーネント |
 | Session | `session` | 1 本の `MOQT Transport Session` に閉じた endpoint-local な protocol state を管理する |
 
@@ -353,7 +362,7 @@ End of Unknown Range (`0x10C`、§11.4.2 (End of Range)) で示して残りの�
 - drain 完了: 自側が control GOAWAY を送ったあと、open request が無くなると `GoawayDrainReady` を 1 回発行します (`goaway_drain_ready()` でも参照可能)。アプリはこの時点で NO_ERROR で閉じるのが RECOMMENDED です (§6.6.1)。期限まで待つ必要はありません。
 - example の client は受信した control GOAWAY で新 session をバックグラウンドで確立し、期限付きで
   再試行しながら購読 / 配信を張り直してから旧 session を NO_ERROR で閉じます。subscriber は
-  移行中に届いた catalog を fill fetch stream から `CatalogState` へ適用し、音声は最後に受信した
+  移行中に届いた catalog を fill fetch stream から `MsfCatalogReceiver` へ適用し、音声は最後に受信した
   Location から再開します。publisher は移行先の cat パラメータが変わったとき catalog の authInfo を
   再構築します。request stream の GOAWAY は session を維持し、空 URI (subscriber は現在と同じ
   URL を含む) なら当該 request を再発行します。非空 URI で現在の URL と異なる場合は、移行対象の

@@ -12,11 +12,9 @@
 pub mod cli;
 pub mod error;
 pub mod pipeline;
-pub mod variant;
 
 // パイプラインの内部実装
 mod audio_capture;
-mod cache;
 mod capture;
 mod catalog;
 mod datagram_writer;
@@ -24,7 +22,6 @@ mod decoder;
 mod encoder;
 mod fake_audio_capture;
 mod fake_capture;
-mod gop;
 mod group_id;
 mod mp4;
 mod stream_writer;

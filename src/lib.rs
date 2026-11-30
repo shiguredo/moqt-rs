@@ -39,6 +39,8 @@ pub mod c4m;
 pub mod decoder;
 /// エラー型と終了コード定義 (draft-ietf-moq-transport-23 §16.12 (Error Codes))
 pub mod error;
+/// publish 済み Object の保持と FETCH 応答の計画 (draft-ietf-moq-transport-23 §3.2)
+pub mod fetch_cache;
 pub mod grease;
 pub mod group_switch_gate;
 /// KVP (Key-Value-Pair) の delta-key 骨格を集約する内部モジュール (外部公開しない)
@@ -49,6 +51,8 @@ pub mod media_clock;
 pub mod message;
 /// メッセージ パラメータ群 (draft-ietf-moq-transport-23 §9.19 (Control Message Parameters))
 pub mod message_parameter;
+/// MOQT URI (`moqt://`) のパース (draft-ietf-moq-transport-23 §6.1 (MOQT URI Scheme))
+pub mod moqt_uri;
 /// MOQT Streaming Format のカタログとタイムラインのコーデック (draft-ietf-moq-msf-02)
 pub mod msf;
 pub mod name;

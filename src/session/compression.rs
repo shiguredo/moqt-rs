@@ -3,8 +3,9 @@
 //! draft-ietf-moq-msf-02 §12.1 (Compression Signaling) は Track Property (§12.1.1) と
 //! Object Property (§12.1.2) の 2 つの signaling 機構を定義し、同じ track で両方を使っては
 //! ならない (MUST NOT) と定める。このモジュールは、受信した Track / Object Properties から
-//! payload の圧縮方式を解決し、両機構の併用を [`MessageError::MalformedTrack`] として
-//! 拒否する。publisher 側の送信検証は [`resolve`] の結果を `ProtocolViolation` に写して使う。
+//! payload の圧縮方式を解決する。両機構の併用の拒否は
+//! [`crate::msf::compression::resolve`] が担う。publisher 側の送信検証はその結果を
+//! `ProtocolViolation` に写して使う。
 //!
 //! 0 / 1 以外の値は §12.1 の MUST NOT attempt to process に従い、
 //! [`MessageError::UnsupportedCompression`] として扱う (セッションは閉じない)。
@@ -37,23 +38,6 @@ pub(crate) fn object_compression(
         .msf_compression()
         .map(MsfCompression::try_from)
         .transpose()
-}
-
-/// Track / Object の signaling を統合して payload の圧縮方式を決める
-///
-/// `Some(MsfCompression::None)` は「property が存在し、値が 0」を表す。track と object の
-/// 両方に property がある場合は §12.1 の MUST NOT に反するため `MalformedTrack` を返す。
-pub(crate) fn resolve(
-    track: Option<MsfCompression>,
-    object: Option<MsfCompression>,
-) -> Result<MsfCompression, MessageError> {
-    match (track, object) {
-        (Some(_), Some(_)) => Err(MessageError::MalformedTrack(
-            "track and object MSF_COMPRESSION are both set",
-        )),
-        (Some(compression), None) | (None, Some(compression)) => Ok(compression),
-        (None, None) => Ok(MsfCompression::None),
-    }
 }
 
 /// `INCLUDE_PROPERTIES=0` の応答でも保持する property だけを残す
@@ -201,39 +185,6 @@ mod tests {
         assert_eq!(
             object_compression(&properties),
             Err(MessageError::UnsupportedCompression(2))
-        );
-    }
-
-    /// Track と Object の両方の signaling があると MalformedTrack になること
-    #[test]
-    fn both_signaling_mechanisms_are_rejected() {
-        assert_eq!(
-            resolve(Some(MsfCompression::Gzip), Some(MsfCompression::Gzip)),
-            Err(MessageError::MalformedTrack(
-                "track and object MSF_COMPRESSION are both set"
-            ))
-        );
-        // track の値が 0 (uncompressed) でも、2 つの機構の併用は MUST NOT に反する
-        assert!(matches!(
-            resolve(Some(MsfCompression::None), Some(MsfCompression::None)),
-            Err(MessageError::MalformedTrack(_))
-        ));
-    }
-
-    /// 片方だけの signaling と、どちらも無い場合を解決できること
-    #[test]
-    fn single_or_absent_signaling_is_resolved() {
-        assert_eq!(
-            resolve(Some(MsfCompression::Gzip), None).expect("track の signaling は有効"),
-            MsfCompression::Gzip
-        );
-        assert_eq!(
-            resolve(None, Some(MsfCompression::Gzip)).expect("object の signaling は有効"),
-            MsfCompression::Gzip
-        );
-        assert_eq!(
-            resolve(None, None).expect("property 無しは非圧縮"),
-            MsfCompression::None
         );
     }
 

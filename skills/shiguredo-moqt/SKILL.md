@@ -49,10 +49,17 @@ use shiguredo_moqt::stream::SubgroupHeader;
 | `decoder` | `MessageDecoder` (制御メッセージのインクリメンタルデコード) |
 | `stream` | data stream / datagram のヘッダとデコーダ / エンコーダ |
 | `session` | `session::core::Session` 状態機械 |
-| `loc` | LOC Properties |
+| `loc` | LOC Properties、表示時刻の換算、映像 / 音声 Object の組み立て |
+| `loc::audio_config` | OpusHead (RFC 7845 §5.1) |
 | `object_properties` | Object-scoped Properties |
 | `track_properties` | Track Properties |
 | `msf` | MSF Catalog / Timeline / URI |
+| `msf::catalog_builder` | publisher 側のカタログ組み立て |
+| `msf::compression` | MSF_COMPRESSION の解決 |
+| `msf::group` | Group の境界と Group ID の採番 |
+| `msf::receiver` | 受信したカタログ Object の適用状態 |
+| `msf::selection` | 購読する track の選択 |
+| `msf::variant` | multi-variant track switching |
 | `c4m` | C4M (CAT / CWT) のトークン発行 / 検証と `moqt` クレームの認可 |
 | `c4m::cbor` / `c4m::cose` / `c4m::crypto` | CBOR / COSE のコーデックと暗号 trait |
 | `c4m::cat` / `c4m::jwk` / `c4m::jwt` / `c4m::dpop` | CAT / JWK / JWT / DPoP proof |
@@ -67,7 +74,9 @@ use shiguredo_moqt::stream::SubgroupHeader;
 | `video_decode_order` | 映像 Object の復号順と表示順の管理 |
 | `video_object_reorder` | 映像 Object の到着順の並べ替え |
 | `playout` | 到着の揺らぎと実出力の先行量からの再生予算、鳴らす時刻の決定、A/V 同期、共通の時間軸、時間圧縮 / 伸長と欠落の補間 |
-| `error` | エラー型とエラーコード定数 |
+| `error` | エラー型とエラーコード定数、PUBLISH_DONE の分類 |
+| `fetch_cache` | publish 済み Object の保持と FETCH 応答の計画 |
+| `moqt_uri` | `moqt://` URI のパース |
 
 ## クイックスタート
 
@@ -1226,6 +1235,228 @@ fn parse_msf_fragment(fragment: &str) -> Result<MsfFragment, MessageError>
 ```
 
 `MsfFragment` は `parameter_values` / `connection_types` / `wallclock_ranges` / `mediatime_ranges` / `location_ranges` / `cat_tokens` のアクセサを持つ。
+
+### カタログの組み立て (`msf::catalog_builder`)
+
+publisher が送るカタログを組み立てる。`VideoTrackParams` / `AudioTrackParams` / `CatalogSyncParams` を受け取り、role / codec / 解像度 / ビットレート / targetLatency / renderGroup / packagingMetadata / maxGopDuration / maxGroupDuration と initDataList を設定する。
+
+```rust
+use shiguredo_moqt::msf::catalog_builder::{
+    AudioTrackParams, CatalogSyncParams, VideoTrackParams, build_catalog_json,
+};
+
+fn build_catalog_json(
+    video: Option<&VideoTrackParams<'_>>,
+    audio: Option<&AudioTrackParams<'_>>,
+    sync: CatalogSyncParams,
+    cat_tokens: &[Vec<u8>],
+) -> Result<Vec<u8>, MessageError>
+```
+
+`CATALOG_PUBLISHER_PRIORITY` (media の既定値 128 より高い 64) も公開する。
+
+### カタログの受信状態 (`msf::receiver`)
+
+受信したカタログ Object を §5 の配置規則で適用する。各 Group の Object ID 0 は独立したカタログ、以降は delta であり、最新 Group より前の Object と重複・逆戻りの Location は無視する。
+
+```rust
+use shiguredo_moqt::msf::receiver::{MsfCatalogObject, MsfCatalogReceiver};
+
+impl MsfCatalogObject {
+    pub fn decode_with_object_properties(
+        location: Location,
+        payload: &[u8],
+        properties_bytes: Option<&[u8]>,
+        track_compression: Option<MsfCompression>,
+    ) -> Result<Self, MessageError>
+    pub fn decode_with_compression(
+        location: Location,
+        payload: &[u8],
+        compression: MsfCompression,
+    ) -> Result<Self, MessageError>
+}
+
+impl MsfCatalogReceiver {
+    pub fn new(catalog_namespace: TrackNamespace) -> Self
+    pub fn catalog(&self) -> Option<&MsfCatalog>
+    pub fn apply(&mut self, object: &MsfCatalogObject)
+        -> Result<MsfCatalogApplyOutcome, MessageError>
+}
+```
+
+`track_compression` が `None` のときは Track Property が無いことを表す。Track と Object の両方に MSF_COMPRESSION があると §12.1 の MUST NOT として `MalformedTrack` になる。
+
+### 購読する track の選択 (`msf::selection`)
+
+```rust
+use shiguredo_moqt::msf::selection::{
+    SubscribedTrackLatency, TrackRole, catalog_target_latency_ms, resolve_track_namespace,
+    select_track,
+};
+
+fn resolve_track_namespace(track: &MsfTrack, inherited: &TrackNamespace)
+    -> Result<TrackNamespace, MessageError>
+fn select_track<'a>(catalog: &'a MsfCatalog, role: TrackRole,
+    supported: impl Fn(&str) -> bool) -> Option<&'a MsfTrack>
+fn catalog_target_latency_ms(tracks: &[MsfTrack],
+    subscribed: &[SubscribedTrackLatency]) -> Option<i64>
+```
+
+`select_track` は LOC packaging と予約 role を満たし、codec が種別に合い、`supported` が真を返す最初の track を返す。`supported` は利用側のデコーダが扱える codec かを表す述語である。
+
+### Group の境界と Group ID (`msf::group`)
+
+```rust
+use shiguredo_moqt::msf::group::{
+    GopTracker, accepts_new_group_request, catalog_max_duration_ms,
+    keyframe_interval_frames, next_group_id, next_initial_group_id,
+};
+
+fn next_initial_group_id(candidate_ms: u64, last: &mut u64) -> Option<u64>
+fn next_group_id(current: u64) -> Option<u64>
+fn accepts_new_group_request(next_group_id: u64, current_group_id: Option<u64>) -> bool
+fn keyframe_interval_frames(fps: u32, gop_duration_ms: u32) -> u32
+fn catalog_max_duration_ms(fps: u32, gop_duration_ms: u32) -> u64
+```
+
+`GopTracker` は入力フレームの Timestamp の差分からキーフレームを強制する時点を決める。`NEW_GROUP_REQUEST` による要求は `request_new_group` で予約し、直前の Group が最小長に達した後の最初の入力フレームで要求する。
+
+### MSF_COMPRESSION の解決 (`msf::compression`)
+
+```rust
+use shiguredo_moqt::msf::compression::resolve;
+
+fn resolve(track: Option<MsfCompression>, object: Option<MsfCompression>)
+    -> Result<MsfCompression, MessageError>
+```
+
+Track と Object の両方に property があると `MalformedTrack` になる (draft-ietf-moq-msf-02 §12.1 の MUST NOT)。
+
+### multi-variant track switching (`msf::variant`)
+
+```rust
+use shiguredo_moqt::msf::variant::{
+    TrackSwitchState, VariantPackaging, VariantTrack, allocate_alt_group_group_ids,
+    select_initial_variant, switch_target, validate_multi_variant_packaging,
+};
+```
+
+publisher 側は §4.3 の packaging を検証し、subscriber 側は §6.3 の switch point で購読先を切り替える。実際の SUBSCRIBE / UNSUBSCRIBE と decoder の再初期化は利用側が行う。
+
+## FETCH 応答の計画 (`fetch_cache`)
+
+publish 済み Object を Group 単位で時間窓だけ保持し、FETCH に配る Object と End of Unknown Range の位置を決める。
+
+```rust
+use shiguredo_moqt::fetch_cache::{FetchPlan, MediaCache};
+
+impl MediaCache {
+    pub fn new(duration_ms: u64) -> Self
+    pub fn duration_ms(&self) -> u64
+    pub fn tick(&mut self, now_ms: u64)
+    pub fn insert(
+        &mut self,
+        namespace: &TrackNamespace,
+        track_name: &[u8],
+        location: Location,
+        properties: &LocProperties,
+        payload: &[u8],
+    ) -> Result<(), MessageError>
+    pub fn largest(&self, namespace: &TrackNamespace, track_name: &[u8]) -> Option<Location>
+    pub fn plan(
+        &mut self,
+        namespace: &TrackNamespace,
+        track_name: &[u8],
+        group_order: Option<u8>,
+        start: Location,
+        end: Location,
+    ) -> FetchPlan<'_>
+}
+```
+
+現在時刻は `tick` で渡す。`FetchPlan::entries` が応答に書く entry の並びを返す。
+
+## MOQT URI (`moqt_uri`)
+
+```rust
+use shiguredo_moqt::moqt_uri::{MoqtFragment, ServerUrl, parse_url, same_session_url};
+
+fn parse_url(url: &str) -> Result<ServerUrl, MoqtUriError>
+fn same_session_url(current: &ServerUrl, target: &ServerUrl) -> bool
+```
+
+`ServerUrl` は authority / path / fragment / MSF fragment / `cat` トークンを保持する。`Debug` は機密値 (query、fragment の value、`cat`、userinfo) を実値で表示しない。`MoqtUriError` は `core::error::Error` を実装する。
+
+## LOC の意味解釈と組み立て (`loc`)
+
+```rust
+use shiguredo_moqt::loc::{
+    LocProperties, TimestampKind, timestamp_kind, timestamp_us,
+};
+
+fn timestamp_us(timestamp: Option<u64>, timescale: Option<u64>) -> Option<i64>
+fn timestamp_kind(timestamp: Option<u64>, timescale: Option<u64>) -> TimestampKind
+
+impl LocProperties {
+    pub fn video_object(timestamp: u64, timescale: Option<u64>, is_keyframe: bool,
+        video_config: Option<&[u8]>) -> Self
+    pub fn audio_object(timestamp: u64, timescale: Option<u64>,
+        audio_config: Option<&[u8]>) -> Self
+    pub fn timestamp_us(&self) -> Option<i64>
+    pub fn timestamp_kind(&self) -> TimestampKind
+    pub fn video_frame_marking_is_keyframe(&self) -> Option<bool>
+}
+```
+
+`TimestampKind` は `None` / `WallClock` / `MediaTime` である。OpusHead は `loc::audio_config::OpusHead` の `new` / `encode` / `parse` で扱う。
+
+## SUBSCRIBE / FETCH の定石パラメータ (`message_parameter`)
+
+```rust
+use shiguredo_moqt::message_parameter::{
+    audio_subscribe_parameters, catalog_subscribe_parameters, fetch_range_parameters,
+    plan_fetch_range, video_subscribe_parameters, with_rendezvous_timeout,
+};
+
+fn video_subscribe_parameters(last: Option<Location>) -> MessageParameters
+fn audio_subscribe_parameters(last: Option<Location>) -> MessageParameters
+fn with_rendezvous_timeout(parameters: MessageParameters, timeout_ms: u64)
+    -> MessageParameters
+fn plan_fetch_range(largest: Option<Location>, groups: u64)
+    -> Option<(Location, Location)>
+fn fetch_range_parameters(start: Location, end: Location) -> MessageParameters
+fn catalog_subscribe_parameters(subscriber_priority: u8) -> MessageParameters
+```
+
+### SETUP の構築 (`parameter`)
+
+```rust
+use shiguredo_moqt::parameter::build_client_setup_options;
+
+fn build_client_setup_options(
+    path: Option<&str>,
+    authority: Option<&str>,
+    impl_name: &str,
+    cat_tokens: &[Vec<u8>],
+) -> SetupOptions
+```
+
+PATH / AUTHORITY は QUIC 接続時だけ渡す。WebTransport では §9.1.1 / §9.1.2 の MUST NOT により `None` を渡す。
+
+### エラーコードの分類 (`error`)
+
+```rust
+use shiguredo_moqt::error::{MessageError, PublishDoneKind, publish_done_kind};
+
+impl MessageError {
+    pub fn session_termination_code(&self) -> Option<u64>
+    pub fn data_stream_termination_code(&self) -> Option<u64>
+}
+
+fn publish_done_kind(status_code: u64) -> PublishDoneKind
+```
+
+`PublishDoneKind` は `TrackEnded` / `GoingAway` / `Error` である。
 
 ## C4M (`c4m`)
 

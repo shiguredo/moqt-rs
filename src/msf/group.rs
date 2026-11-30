@@ -1,24 +1,21 @@
-//! 映像 Group の長さを時間ベースで決める判定
+//! 映像 Group の境界と Group ID の採番 (draft-ietf-moq-transport-23 §9.19.19 / draft-ietf-moq-msf-02 §6.1)
 //!
 //! 映像は 1 Group = 1 unidirectional stream で送り、Group はキーフレームで始まる
-//! (draft-ietf-moq-loc-05 §4.2)。Group 長をフレーム数で指定すると、実時間長が fps に
-//! よって変わり (fps 5 で 12 秒 / fps 120 で 0.5 秒)、MSF カタログへ宣言する
-//! `maxGopDuration` / `maxGroupDuration` (draft-ietf-moq-msf-02 §5.2.25 / §5.2.26) も
-//! fps ごとの値になってしまう。そこで映像のキーフレーム間隔 (= Group 長) は時間
-//! (`--gop-duration`) で指定し、直前のキーフレームからその時間が経過した入力フレームで
-//! キーフレームを強制する。
-//!
-//! 判定は入力フレームの Timestamp の差分だけで行う。live capture の Timestamp は
-//! 起源が経路によって異なるため、絶対値ではなく差分を使う。
+//! (draft-ietf-moq-loc-05 §4.2)。Group 長をフレーム数で指定すると実時間長が fps に依存し、
+//! MSF カタログへ宣言する `maxGopDuration` / `maxGroupDuration`
+//! (draft-ietf-moq-msf-02 §5.2.25 / §5.2.26) も fps ごとの値になるため、入力フレームの
+//! Timestamp の差分でキーフレームを強制する。
 //!
 //! 購読者からの `NEW_GROUP_REQUEST` (draft-ietf-moq-transport-23 §9.19.19) による Group 開始の
-//! 前倒しもここで扱う。直前の Group が最小長に達するまでは前倒しせず、達した最初の入力
-//! フレームでキーフレームを要求する (同節が認める遅延)。`--gop-duration` による通常の境界が
-//! 先に来た場合は、そこで Group が始まって要求は満たされる。
+//! 前倒しも扱う。直前の Group が最小長に達するまでは前倒しせず、達した最初の入力フレームで
+//! キーフレームを要求する (同節が認める遅延)。
+//!
+//! Group ID は draft-ietf-moq-msf-02 §6.1 (Group numbering) に従い、配信開始時に Unix epoch
+//! ミリ秒から払い出す。再起動したときに以前 publish したどの Group ID よりも大きい値から
+//! 始めなければならない (MUST) ため、同一プロセス内でも前回の割当てを必ず上回る値にする。
+//!
+//! Sans I/O である。壁時計の値と前回の Group ID は呼び出し側が所有し、引数で渡す。
 
-/// `--gop-duration` のミリ秒をマイクロ秒へ換算する
-///
-/// 入力フレームの Timestamp はマイクロ秒であるため、判定の前に単位を揃える。
 /// `u32::MAX × 1000` は `u64` に収まるため桁あふれしない。
 fn gop_duration_us(gop_duration_ms: u32) -> u64 {
     u64::from(gop_duration_ms) * 1_000
@@ -29,7 +26,7 @@ fn gop_duration_us(gop_duration_ms: u32) -> u64 {
 /// draft-ietf-moq-transport-23 §9.19.19 は、Group 長の最小値を実現するなどの実装固有の
 /// 理由で `NEW_GROUP_REQUEST` を遅延させてよい (MAY) と定める。連続する要求で
 /// キーフレームが乱発しないよう、直前の Group がこの長さに達するまでは要求を保留する。
-const MIN_GROUP_DURATION_US: u64 = 300_000;
+pub const MIN_GROUP_DURATION_US: u64 = 300_000;
 
 /// `NEW_GROUP_REQUEST` の値を受け付けるかどうかを返す
 ///
@@ -37,7 +34,7 @@ const MIN_GROUP_DURATION_US: u64 = 300_000;
 /// 現在の Group より大きい場合に、現在の Group を終えて新しい Group を開始することを
 /// SHOULD とする。`current_group_id` は直前に開始した Group の ID であり、まだ Group を
 /// 開始していない場合は `None`。
-pub(crate) fn accepts_new_group_request(next_group_id: u64, current_group_id: Option<u64>) -> bool {
+pub fn accepts_new_group_request(next_group_id: u64, current_group_id: Option<u64>) -> bool {
     match current_group_id {
         None => true,
         Some(current_group_id) => next_group_id == 0 || next_group_id > current_group_id,
@@ -50,7 +47,7 @@ pub(crate) fn accepts_new_group_request(next_group_id: u64, current_group_id: Op
 /// 出たキーフレームだけでなく、エンコーダがフレーム数の上限で自主的に出したキーフレーム
 /// でも更新しないと、その直後に時間ベースの要求が重なって 1 フレームの Group ができる
 /// (実カデンスが公称 fps より速いと上限の方が先に発火する)。
-pub(crate) struct GopTracker {
+pub struct GopTracker {
     /// 現在の Group を開始した入力フレームの Timestamp (マイクロ秒)
     ///
     /// まだ 1 つも Group を開始していない場合 (エンコーダの最初の出力を待っている間) は
@@ -73,7 +70,7 @@ impl GopTracker {
     ///
     /// `gop_duration_ms` は 1 以上であること (CLI が 0 を拒否する)。0 を渡すと
     /// 2 フレーム目以降のすべてのフレームでキーフレームを要求する状態になる。
-    pub(crate) fn new(gop_duration_ms: u32) -> Self {
+    pub fn new(gop_duration_ms: u32) -> Self {
         Self {
             group_start_us: None,
             pending_keyframe: false,
@@ -98,7 +95,7 @@ impl GopTracker {
     /// Group を閉じるのはエンコーダのフレーム数上限だけになり、その実時間長は実際の
     /// フレーム間隔に依存する。キーフレームを返さないエンコーダは異常であり、再要求すると
     /// キーフレームが連続して 1 フレームの Group ができるため、再要求はしない。
-    pub(crate) fn request_keyframe_if_due(&mut self, timestamp_us: u64) -> bool {
+    pub fn request_keyframe_if_due(&mut self, timestamp_us: u64) -> bool {
         // エンコーダが要求したフレームの出力を同じ呼び出しで返さない場合 (出力コールバックが
         // 非同期な Video Toolbox など)、出力を観測するまで基準が古いままで、次の入力
         // フレームでも要求を繰り返してしまう。要求が重なるとキーフレームが連続し、
@@ -121,7 +118,7 @@ impl GopTracker {
     ///
     /// 実際のキーフレームの要求は、直前の Group が最小長に達した後の最初の入力フレームで
     /// 行う。保留の条件は [`MIN_GROUP_DURATION_US`] を参照すること。
-    pub(crate) fn request_new_group(&mut self) {
+    pub fn request_new_group(&mut self) {
         self.new_group_request = true;
     }
 
@@ -157,7 +154,7 @@ impl GopTracker {
     /// キーフレームの要求が未観測であれば、ここで観測済みにする。新しい Group が始まった
     /// ため、保留していた `NEW_GROUP_REQUEST` も満たされたものとして消す (残すと、最小長が
     /// 経過した時点で誰も要求していないキーフレームを強制し、短い Group が 1 つ増える)。
-    pub(crate) fn observe_keyframe(&mut self, timestamp_us: u64) -> Option<u64> {
+    pub fn observe_keyframe(&mut self, timestamp_us: u64) -> Option<u64> {
         let previous_duration_us = self.elapsed_us(timestamp_us);
         self.group_start_us = Some(timestamp_us);
         self.pending_keyframe = false;
@@ -175,7 +172,7 @@ impl GopTracker {
 ///
 /// 1 フレーム未満にはしない。0 を渡すとエンコーダによって `NonZeroU32` / `NonZeroUsize` が
 /// `None` になり、上限を設定せず既定値に委ねるか、上限無しとして扱われる。
-pub(crate) fn keyframe_interval_frames(fps: u32, gop_duration_ms: u32) -> u32 {
+pub fn keyframe_interval_frames(fps: u32, gop_duration_ms: u32) -> u32 {
     // `u32::MAX × u32::MAX` でも `u64` に収まるため、この乗算は桁あふれしない
     let frames = (u64::from(fps) * u64::from(gop_duration_ms)).div_ceil(1_000);
     u32::try_from(frames).unwrap_or(u32::MAX).max(1)
@@ -195,13 +192,44 @@ pub(crate) fn keyframe_interval_frames(fps: u32, gop_duration_ms: u32) -> u32 {
 ///
 /// `fps` はエンコーダが 0 を拒否するため 1 以上になるが、除算を守るために 0 は 1 として
 /// 扱う。
-pub(crate) fn catalog_max_duration_ms(fps: u32, gop_duration_ms: u32) -> u64 {
+pub fn catalog_max_duration_ms(fps: u32, gop_duration_ms: u32) -> u64 {
     u64::from(gop_duration_ms) + 1_000u64.div_ceil(u64::from(fps.max(1)))
+}
+
+/// 候補値と前回値から次の開始 Group ID を決める (単調増加ガード)
+///
+/// draft-ietf-moq-msf-02 §6.1 (Group numbering):
+/// "Group IDs for a track MUST be unique and MUST increase monotonically." /
+/// "When a publisher restarts (e.g., after connectivity loss or encoder restart), it MUST
+/// ensure the new starting Group ID is greater than any previously published Group ID for
+/// that track. One approach is to use the current wall clock time in milliseconds since the
+/// Unix epoch as the starting Group ID."
+///
+/// 候補値 (`candidate_ms`) が前回値以下なら前回 + 1 を返す。`u64::MAX` まで使い切った場合は
+/// 重複する開始 Group ID を返さず `None` を返す。`last` は呼び出し側が所有し、映像 / 音声 /
+/// カタログの 3 トラックで共有する。track をまたいで大きめに倒すのは安全側であり、
+/// ある track の割当てが別の track の単調増加ガードを押し上げても仕様上の問題はない。
+pub fn next_initial_group_id(candidate_ms: u64, last: &mut u64) -> Option<u64> {
+    let incremented = (*last).checked_add(1)?;
+    let next = candidate_ms.max(incremented);
+    *last = next;
+    Some(next)
+}
+
+/// カタログを送り直すときの次の Group ID
+///
+/// draft-ietf-moq-msf-02 §6.1 (Group numbering): "Within a continuous publishing session,
+/// each subsequent Group ID SHOULD increase by 1."。また、独立したカタログは新しい Group の
+/// 先頭に置かなければならない (§5 (Catalog))。`u64::MAX` では `None` を返す。
+pub fn next_group_id(current: u64) -> Option<u64> {
+    current.checked_add(1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     /// fps ごとのフレーム間隔 (マイクロ秒)
     fn frame_interval_us(fps: u32) -> u64 {
@@ -728,6 +756,72 @@ mod tests {
             catalog_max_duration_ms(0, 2_000),
             3_000,
             "fps 0 はエンコーダが拒否するため到達しないが、除算を守って 1 として扱うこと"
+        );
+    }
+
+    /// 候補値が前回値を上回るときは候補値をそのまま使うこと
+    ///
+    /// 通常の起動 (壁時計が単調に進む) では Unix epoch ミリ秒がそのまま開始 Group ID になる。
+    #[test]
+    fn next_initial_group_id_uses_the_candidate_when_it_is_greater() {
+        let mut last = 1_000;
+        assert_eq!(
+            next_initial_group_id(2_000, &mut last).expect("Group ID を払い出せること"),
+            2_000,
+            "候補値が前回値を上回るときは候補値を使うこと"
+        );
+        assert_eq!(last, 2_000, "払い出した値が次のガードになること");
+    }
+
+    /// 候補値が前回値以下のときは前回 + 1 を返すこと
+    ///
+    /// 短時間の停止と再開、または壁時計の巻き戻しで、再開時の開始 Group ID が前回の
+    /// 割当てを下回らないようにする (draft-ietf-moq-msf-02 §6.1 の MUST)。
+    #[test]
+    fn next_initial_group_id_stays_above_the_previous_value() {
+        let mut last = 1_000;
+        assert_eq!(
+            next_initial_group_id(500, &mut last).expect("Group ID を払い出せること"),
+            1_001,
+            "候補値が前回値以下なら前回 + 1 を返すこと"
+        );
+        assert_eq!(
+            next_initial_group_id(500, &mut last).expect("Group ID を払い出せること"),
+            1_002,
+            "同じ候補値で繰り返し呼んでも単調増加すること"
+        );
+        assert_eq!(
+            next_initial_group_id(1_002, &mut last).expect("Group ID を払い出せること"),
+            1_003,
+            "候補値が前回値と等しいときも前回 + 1 を返すこと (Location を重複させない)"
+        );
+    }
+
+    /// u64 の上限では重複する Group ID を返さないこと
+    #[test]
+    fn next_initial_group_id_rejects_at_the_maximum() {
+        let mut last = u64::MAX;
+        assert!(
+            next_initial_group_id(u64::MAX, &mut last).is_none(),
+            "上限では重複する Group ID を返さないこと"
+        );
+    }
+
+    /// カタログの送り直しは Group ID を 1 進めること
+    ///
+    /// draft-ietf-moq-msf-02 §6.1 (Group numbering) は連続した配信で次の Group ID を 1 進める
+    /// ことを SHOULD とする。同じ Location を 2 度送ると購読側で重複として扱われるため、
+    /// 送り直しでは必ず進める。
+    #[test]
+    fn next_group_id_increases_by_one() {
+        assert_eq!(next_group_id(0).expect("Group ID を進められること"), 1);
+        assert_eq!(
+            next_group_id(1_760_000_000_000).expect("Group ID を進められること"),
+            1_760_000_000_001
+        );
+        assert!(
+            next_group_id(u64::MAX).is_none(),
+            "上限では None を返すこと"
         );
     }
 }

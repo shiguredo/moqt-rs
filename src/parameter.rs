@@ -543,3 +543,92 @@ mod tests {
         );
     }
 }
+
+/// client が送る SETUP の基本 Setup Options を構築する
+///
+/// draft-ietf-moq-transport-23 §9.1 (SETUP) に基づき、MOQT IMPLEMENTATION (0x07) を常に含める。
+/// PATH (0x01) と AUTHORITY (0x05) は QUIC 接続時にのみ含め、WebTransport 使用時は
+/// §9.1.1 (AUTHORITY) / §9.1.2 (PATH) の MUST NOT により `None` を渡す。
+///
+/// `cat_tokens` は URL の MSF fragment から取り出した C4M 認可トークンであり、各要素を
+/// AUTHORIZATION_TOKEN (0x03) として含める。空の場合は含めない。この関数はトークンの
+/// バイト列を運ぶだけで、デコード・署名検証・認可は行わない。
+pub fn build_client_setup_options(
+    path: Option<&str>,
+    authority: Option<&str>,
+    impl_name: &str,
+    cat_tokens: &[Vec<u8>],
+) -> SetupOptions {
+    let mut options = SetupOptions::new();
+    if let Some(path) = path {
+        options.push(SetupOption {
+            option_type: SETUP_OPTION_PATH,
+            value: SetupOptionValue::Bytes(path.as_bytes().to_vec()),
+        });
+    }
+    if let Some(authority) = authority {
+        options.push(SetupOption {
+            option_type: SETUP_OPTION_AUTHORITY,
+            value: SetupOptionValue::Bytes(authority.as_bytes().to_vec()),
+        });
+    }
+    options.push(SetupOption {
+        option_type: SETUP_OPTION_MOQT_IMPLEMENTATION,
+        value: SetupOptionValue::Bytes(impl_name.as_bytes().to_vec()),
+    });
+    for token_value in cat_tokens {
+        options.push(SetupOption {
+            option_type: SETUP_OPTION_AUTHORIZATION_TOKEN,
+            value: SetupOptionValue::AuthorizationToken(AuthorizationToken::cat_use_value(
+                token_value,
+            )),
+        });
+    }
+    options
+}
+
+#[cfg(test)]
+mod setup_builder_tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    /// SETUP に C4M トークンを AUTHORIZATION_TOKEN (Token Type CAT) として含める
+    #[test]
+    fn client_setup_options_include_c4m_authorization_tokens() {
+        let url =
+            crate::moqt_uri::parse_url("moqt://example.com/app#msf:moq-example--video&cat=AQID")
+                .expect("URL のパースに成功すること");
+        let options = build_client_setup_options(
+            Some(&url.path),
+            Some(&url.authority),
+            "impl",
+            &url.cat_tokens,
+        );
+        assert_eq!(
+            options.authorization_tokens(),
+            vec![&crate::message_parameter::AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])]
+        );
+        // PATH option の値そのものを確認する
+        assert_eq!(options.path(), Some(b"/app".as_slice()));
+
+        // ワイヤ形式でも USE_VALUE / CAT として往復することを確認する
+        let mut encoded = Vec::new();
+        options
+            .encode(&mut encoded)
+            .expect("SETUP option のエンコードに成功すること");
+        let (decoded, _) =
+            SetupOptions::decode(&encoded).expect("SETUP option のデコードに成功すること");
+        assert_eq!(
+            decoded.authorization_tokens(),
+            vec![&crate::message_parameter::AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])]
+        );
+    }
+
+    /// C4M トークン無しでは AUTHORIZATION_TOKEN を含めない
+    #[test]
+    fn client_setup_options_omit_authorization_token_without_tokens() {
+        let options = build_client_setup_options(Some("/app"), Some("example.com"), "impl", &[]);
+        assert!(options.authorization_tokens().is_empty());
+    }
+}

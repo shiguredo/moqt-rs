@@ -141,7 +141,7 @@ moq-sub は `targetLatency` を無条件に再生遅延へ反映する
 解消済み。MSF §5.2.8 は「A True value MUST NOT follow a False value in a catalog update.」と定める。
 ライブラリは同一 catalog 内の delta 再追加を `validate_readded_track` で検証するほか、
 独立した Full catalog を順に観測する `MsfCatalogTracker::observe` を提供する。
-moq-sub の `CatalogState` は Full catalog の置き換え時と delta 適用時に tracker を更新し、
+moq-sub の `MsfCatalogReceiver` は Full catalog の置き換え時と delta 適用時に tracker を更新し、
 `isLive` の False → True と `isComplete` の削除を検出する
 (`crates/moq-sub/src/catalog.rs`)。
 
@@ -447,7 +447,7 @@ session で再発行する。
 - 共有 side session の接続期限は、最初に移行した request の GOAWAY Timeout で固定される。
 - subscriber の FETCH は、移行時に旧 request stream を `STOP_SENDING` と `RESET_STREAM` で
   終端する。
-- subscriber は移行後の catalog 購読で届く fill fetch stream を `CatalogState` へ適用する。
+- subscriber は移行後の catalog 購読で届く fill fetch stream を `MsfCatalogReceiver` へ適用する。
   publisher が fill に応答しない場合は次の catalog publish まで完全な catalog が届かない
   (外部要因)。
 - 音声は移行境界を最後に受信した Location にして Absolute Start で再購読する。移行先が同じ

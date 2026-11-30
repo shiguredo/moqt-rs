@@ -2341,7 +2341,8 @@ mod tests {
                 .await
                 .expect("サーバーを起動できること");
             let addr = server.local_addr();
-            let url = crate::parse_url(&format!("moqt://{addr}/")).expect("URL をパースできること");
+            let url = shiguredo_moqt::moqt_uri::parse_url(&format!("moqt://{addr}/"))
+                .expect("URL をパースできること");
 
             let task_monitor = tokio_metrics::TaskMonitor::new();
             let connect_url = url.clone();
@@ -2447,7 +2448,7 @@ mod tests {
             let addr = server.local_addr();
 
             // GOAWAY が運ぶ New Session URI と同じ形の URI から移行先を決める
-            let current = crate::parse_url("moqt://relay.example:443/live")
+            let current = shiguredo_moqt::moqt_uri::parse_url("moqt://relay.example:443/live")
                 .expect("現在の URL をパースできること");
             let uri = format!("moqt://{addr}/live");
             let target = crate::migration_target(uri.as_bytes(), None, &current)
@@ -2527,7 +2528,7 @@ mod tests {
                 .await
                 .expect("サーバーを起動できること");
             let addr_a = server_a.local_addr();
-            let url_a = crate::parse_url(&format!("moqt://{addr_a}/"))
+            let url_a = shiguredo_moqt::moqt_uri::parse_url(&format!("moqt://{addr_a}/"))
                 .expect("移行元の URL をパースできること");
             let connect_url = url_a.clone();
             let connect_monitor = task_monitor.clone();
@@ -3599,7 +3600,7 @@ mod tests {
                 .port();
             drop(socket);
 
-            let url = crate::parse_url(&format!("moqt://127.0.0.1:{port}/"))
+            let url = shiguredo_moqt::moqt_uri::parse_url(&format!("moqt://127.0.0.1:{port}/"))
                 .expect("URL をパースできること");
             let deadline = crate::MigrationDeadline::after_goaway(Instant::now(), 300);
             let policy = crate::RetryPolicy {

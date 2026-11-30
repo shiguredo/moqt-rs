@@ -23,6 +23,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod fetch;
 pub mod subgroup;
+pub mod subgroup_encoder;
 
 /// 受信 uni data stream の種別
 ///

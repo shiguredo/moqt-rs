@@ -1,32 +1,25 @@
-//! publish 済みメディアの保持と FETCH への応答の判断
+//! publish 済み Object の保持と FETCH 応答の計画 (draft-ietf-moq-transport-23 §3.2)
 //!
-//! この example が publish した映像 / 音声の Object を `--cache-duration` の時間窓だけ
-//! Group 単位で保持し、subscriber からの FETCH (draft-ietf-moq-transport-23 §3.2 (Fetch) /
-//! §9.11 (FETCH)) に配る Object と End of Unknown Range の位置を決める。
-//!
-//! 期限切れの判定は Group の最初の Object を保持した時刻 (publisher の壁時計、[`Instant`]) で
-//! 行う。Group ID は配信開始時に Unix epoch ミリ秒から払い出し、以降は 1 ずつ進むため
-//! (draft-ietf-moq-msf-02 §6.1 (Group numbering))、Group ID から経過時間は復元できない。
-//! 保持量の上限は時間窓だけで決める。Group 数やバイト数の上限を別に設けると、トラックごとに
-//! 実際に保持できる時間が変わり (音声は 1 Object = 1 Group で 20 ms 間隔)、
-//! draft-ietf-moq-transport-23 §10.3 (MAX CACHE DURATION) が示す「保持から配れる時間」と
-//! 一致しなくなる。
+//! publisher が publish した Object を Group 単位で時間窓だけ保持し、subscriber からの FETCH に
+//! 配る Object と End of Unknown Range の位置を決める。evict 済みの範囲は「存在しない」では
+//! なく「不明」であるため、End of Unknown Range で示す (§2.1.2 / §10.3)。
 //!
 //! 保持するのは payload と LOC Properties の両方である。FETCH 応答の Object は Properties
 //! フィールドを持つため、Properties は Properties Length varint を含む生バイト列として保持する
-//! ([`LocProperties::encode`] の結果をそのまま持つ。空でも長さ 0 を含む。
-//! draft-ietf-moq-transport-23 §11.1.2 (Object Properties))。
+//! ([`LocProperties::encode`](crate::loc::LocProperties::encode) の結果をそのまま持つ。空でも長さ 0 を含む。§11.1.2)。
+//!
+//! Sans I/O である。現在時刻は [`MediaCache::tick`](crate::fetch_cache::MediaCache::tick) で呼び出し側から渡す。
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::time::Duration;
-use std::time::Instant;
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
 
-use shiguredo_moqt::loc::LocProperties;
-use shiguredo_moqt::message::common::Location;
-use shiguredo_moqt::message::common::TrackNamespace;
+use hashbrown::HashMap;
 
-use crate::error::Result;
+use crate::error::MessageError;
+use crate::loc::LocProperties;
+use crate::message::common::Location;
+use crate::message::common::TrackNamespace;
 
 /// FETCH の GROUP_ORDER が Descending である値 (draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter))
 const GROUP_ORDER_DESCENDING: u8 = 0x02;
@@ -102,14 +95,14 @@ pub enum FetchPlan<'a> {
 /// 1 つの Group の保持内容
 #[derive(Debug)]
 struct GroupCache {
-    /// この Group の最初の Object を保持した時刻
+    /// この Group の最初の Object を保持した時刻 (ミリ秒)
     ///
     /// Group 単位で evict するため、Group の保持期限はここから測る。最後の Object の
     /// 保持時刻から測ると、Group の先頭の Object が自身の `MAX_CACHE_DURATION` を超えて
     /// 配られる (draft-ietf-moq-transport-23 §10.3 (MAX CACHE DURATION))。最初の Object
     /// から測れば、Group 内のどの Object も自身の保持から窓を超えて配られない。後続の
     /// Object は窓より早く evict され得るが、同節は配布できる上限だけを定めるため許容される。
-    first_retained_at: Instant,
+    first_retained_at_ms: u64,
     /// Object ID ごとの保持 Object (Object ID の昇順)
     objects: BTreeMap<u64, CachedObject>,
 }
@@ -190,6 +183,8 @@ impl FetchPlan<'_> {
 pub struct MediaCache {
     /// 保持する時間窓 (ミリ秒)
     duration_ms: u64,
+    /// 呼び出し側から渡された現在時刻 (単調増加ミリ秒)
+    now_ms: u64,
     /// namespace ごとの track の保持内容
     ///
     /// namespace で分けてから track 名で引く。参照 (`&TrackNamespace` / `&[u8]`) で
@@ -206,6 +201,7 @@ impl MediaCache {
     pub fn new(duration_ms: u64) -> Self {
         Self {
             duration_ms,
+            now_ms: 0,
             tracks: HashMap::new(),
         }
     }
@@ -215,10 +211,19 @@ impl MediaCache {
         self.duration_ms
     }
 
+    /// 現在時刻 (単調増加ミリ秒) を設定し、期限切れの Group を evict する
+    ///
+    /// 呼び出し側は保持への追加と FETCH 応答の判断の前に、同じ時計の現在時刻を渡す。
+    /// 時刻を保持しないと「保持から配れる時間」を判定できない (§10.3)。
+    pub fn tick(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.evict_expired();
+    }
+
     /// publish した Object を保持する
     ///
     /// 同じ Location を再度保持した場合は置き換える。`properties` は
-    /// [`LocProperties::encode`] の結果をそのまま保持する。同メソッドは Properties Length
+    /// [`LocProperties::encode`](crate::loc::LocProperties::encode) の結果をそのまま保持する。同メソッドは Properties Length
     /// varint を含む完全なブロックを返すため (空の場合は長さ 0 の 1 バイト)、FETCH 応答の
     /// Object にそのまま渡せる。
     ///
@@ -239,14 +244,14 @@ impl MediaCache {
         location: Location,
         properties: &LocProperties,
         payload: &[u8],
-    ) -> Result<()> {
+    ) -> Result<(), MessageError> {
         // Properties Length varint を含む生バイト列 (Properties が空でも長さ 0 を含む)。
         // encode に失敗した場合はキャッシュを変えないよう、evict より先に検証する。
         let properties_data = properties.encode()?;
 
         self.evict_expired();
 
-        let now = Instant::now();
+        let now = self.now_ms;
         let track = self
             .tracks
             .entry(namespace.clone())
@@ -259,7 +264,7 @@ impl MediaCache {
             .groups
             .entry(location.group_id)
             .or_insert_with(|| GroupCache {
-                first_retained_at: now,
+                first_retained_at_ms: now,
                 objects: BTreeMap::new(),
             });
         group.objects.insert(
@@ -329,14 +334,6 @@ impl MediaCache {
 
         // 要求範囲の判断に使う境界を残す。last_evicted が要求の End より後ろにある場合は、
         // 要求範囲全体が削除済みであるため、要求の End までを不明として示す必要がある。
-        tracing::debug!(
-            "Media FETCH plan input: track={}, start={start:?}, end={end:?}, largest={:?}, \
-             first_published={first_published:?}, last_evicted={:?}",
-            String::from_utf8_lossy(track_name),
-            track.largest,
-            track.last_evicted,
-        );
-
         // draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter) / §3.2.1 (Fetch):
         // 要求された group order で送る MUST があるため、Descending の要求に昇順の
         // 保持範囲を返さない
@@ -344,11 +341,6 @@ impl MediaCache {
             return FetchPlan::UnsupportedGroupOrder;
         }
         if end < first_published {
-            tracing::debug!(
-                "Media FETCH plan: empty range before the first published location: \
-                 track={}, start={start:?}, end={end:?}, first_published={first_published:?}",
-                String::from_utf8_lossy(track_name),
-            );
             return FetchPlan::EmptyRange;
         }
 
@@ -388,13 +380,6 @@ impl MediaCache {
             // 要求 range の Object を 1 つも保持していない
             let Some(evicted) = evicted_end else {
                 // 一度も publish していない範囲しか無い (まだ配信していない側)
-                tracing::debug!(
-                    "Media FETCH plan: empty range with no retained objects: track={}, \
-                     start={start:?}, end={end:?}, first_published={first_published:?}, \
-                     last_evicted={:?}",
-                    String::from_utf8_lossy(track_name),
-                    track.last_evicted,
-                );
                 return FetchPlan::EmptyRange;
             };
             // 要求 range の終端と evict 済みの終端の小さい方を不明の終端にする
@@ -425,11 +410,10 @@ impl MediaCache {
     /// Group だけを落とす。時間窓で evict されるのは古い側だけであるため、期限切れでない
     /// Group に当たった時点で止める (保持範囲の内部に欠落を作らない)。
     fn evict_expired(&mut self) {
-        let duration = Duration::from_millis(self.duration_ms);
         for tracks in self.tracks.values_mut() {
             for track in tracks.values_mut() {
                 while let Some((&group_id, group)) = track.groups.first_key_value() {
-                    if group.first_retained_at.elapsed() < duration {
+                    if self.now_ms.saturating_sub(group.first_retained_at_ms) < self.duration_ms {
                         break;
                     }
                     // evict した Group の最後 (最も大きい) Location を覚える
@@ -455,23 +439,17 @@ impl MediaCache {
 mod tests {
     use super::*;
 
-    use shiguredo_moqt::loc::{LocProperty, LocPropertyValue, PROP_TIMESTAMP};
-    use shiguredo_moqt::name;
+    use crate::loc::{LocProperty, LocPropertyValue, PROP_TIMESTAMP};
+    use crate::name;
 
     /// テストで使う映像トラック名
     const TRACK: &[u8] = b"video";
 
-    /// 期限切れの判定を実時間で確認するときの時間窓 (ミリ秒)
+    /// 期限切れの判定を確認するときの時間窓 (ミリ秒)
     ///
-    /// 窓を過ぎた Object と窓に収まっている Object を 1 つの保持に同居させるには実時間を
-    /// 進める必要がある。窓に収まっている側の判定が負荷で揺れないよう、窓より十分長い
-    /// 余裕を残して待つ。
+    /// 窓を過ぎた Object と窓に収まっている Object を 1 つの保持に同居させるため、
+    /// テストは [`MediaCache::tick`](crate::fetch_cache::MediaCache::tick) で時計を窓より先へ進める。
     const SHORT_WINDOW_MS: u64 = 250;
-
-    /// 時間窓を過ぎるまで待つ
-    fn wait_for_expiry() {
-        std::thread::sleep(std::time::Duration::from_millis(SHORT_WINDOW_MS + 50));
-    }
 
     /// テストで使う namespace
     fn namespace() -> TrackNamespace {
@@ -665,7 +643,7 @@ mod tests {
         // 窓を過ぎた Group (evict される)
         insert(&mut cache, loc(1, 0), b"a");
         insert(&mut cache, loc(1, 1), b"b");
-        wait_for_expiry();
+        cache.tick(SHORT_WINDOW_MS + 50);
         // 新しい Group。この保持で古い Group が evict される
         insert(&mut cache, loc(2, 0), b"c");
         insert(&mut cache, loc(2, 1), b"d");
@@ -689,7 +667,7 @@ mod tests {
     fn plan_omits_end_of_unknown_range_when_the_start_is_retained() {
         let mut cache = MediaCache::new(SHORT_WINDOW_MS);
         insert(&mut cache, loc(1, 0), b"a");
-        wait_for_expiry();
+        cache.tick(SHORT_WINDOW_MS + 50);
         insert(&mut cache, loc(2, 0), b"b");
 
         let plan = cache.plan(&namespace(), TRACK, None, loc(2, 0), loc(2, 0));
@@ -732,7 +710,7 @@ mod tests {
         let mut cache = MediaCache::new(SHORT_WINDOW_MS);
         insert(&mut cache, loc(10, 0), b"a");
         insert(&mut cache, loc(10, 1), b"b");
-        wait_for_expiry();
+        cache.tick(SHORT_WINDOW_MS + 50);
         // 新しい Group の保持で古い Group が evict される
         insert(&mut cache, loc(12, 0), b"c");
 
@@ -850,7 +828,7 @@ mod tests {
         let mut cache = MediaCache::new(SHORT_WINDOW_MS);
         insert(&mut cache, loc(10, 0), b"a");
         insert(&mut cache, loc(10, 1), b"b");
-        wait_for_expiry();
+        cache.tick(SHORT_WINDOW_MS + 50);
         // 古い Group を evict し、新しい Group を保持する
         insert(&mut cache, loc(12, 0), b"c");
 
@@ -893,7 +871,7 @@ mod tests {
         let mut cache = MediaCache::new(SHORT_WINDOW_MS);
         // 窓を過ぎて evict される Object
         insert(&mut cache, loc(10, 0), b"old");
-        wait_for_expiry();
+        cache.tick(SHORT_WINDOW_MS + 50);
         // 保持される Object
         insert(&mut cache, loc(12, 0), b"new");
 
@@ -1000,7 +978,7 @@ mod tests {
         let mut cache = MediaCache::new(SHORT_WINDOW_MS);
         insert(&mut cache, loc(1, 0), b"a");
         insert(&mut cache, loc(1, 1), b"b");
-        wait_for_expiry();
+        cache.tick(SHORT_WINDOW_MS + 50);
 
         let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 1));
         assert!(
@@ -1058,18 +1036,18 @@ mod tests {
             .get(&namespace())
             .and_then(|tracks| tracks.get(TRACK))
             .and_then(|track| track.groups.get(&1))
-            .map(|group| group.first_retained_at)
+            .map(|group| group.first_retained_at_ms)
             .expect("Group があること");
 
-        // 窓より短い待機の後に同じ Group の Object を追加する
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // 窓より短い時刻まで進めてから同じ Group の Object を追加する
+        cache.tick(50);
         insert(&mut cache, loc(1, 1), b"b");
         let after = cache
             .tracks
             .get(&namespace())
             .and_then(|tracks| tracks.get(TRACK))
             .and_then(|track| track.groups.get(&1))
-            .map(|group| group.first_retained_at)
+            .map(|group| group.first_retained_at_ms)
             .expect("Group があること");
         assert_eq!(after, first, "後続の Object で保持期限を延ばさないこと");
     }

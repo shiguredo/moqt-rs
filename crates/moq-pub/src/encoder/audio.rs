@@ -83,7 +83,11 @@ impl AudioEncoder {
     /// - AAC-LC: AudioSpecificConfig (ISO/IEC 14496-3 §1.6.2.1)
     pub(crate) fn audio_config(&self, sample_rate: u32, channels: u8) -> Result<Vec<u8>> {
         match self {
-            Self::Opus(_) => Ok(super::opus::build_opus_head(sample_rate, channels)),
+            Self::Opus(_) => Ok(shiguredo_moqt::loc::audio_config::OpusHead::new(
+                sample_rate,
+                channels,
+            )
+            .encode()),
             #[cfg(target_os = "macos")]
             Self::Aac(_) => super::aac::audio_specific_config(sample_rate, channels),
         }

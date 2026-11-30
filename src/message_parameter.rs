@@ -643,6 +643,13 @@ impl MessageParameters {
         self.find_varint(PARAM_FILL_TIMEOUT)
     }
 
+    /// RENDEZVOUS_TIMEOUT (type 0x04) の値を返す
+    ///
+    /// draft-ietf-moq-transport-23 §9.19.6 (RENDEZVOUS TIMEOUT Parameter)。
+    pub fn rendezvous_timeout(&self) -> Option<u64> {
+        self.find_varint(PARAM_RENDEZVOUS_TIMEOUT)
+    }
+
     /// FILL_PARAMETERS (type 0x23) の内側パラメータ群を返す
     ///
     /// draft-ietf-moq-transport-23 §9.19.15 (FILL PARAMETERS Parameter):
@@ -1488,4 +1495,268 @@ pub struct RangeFilterSet {
     /// (§8.6 (Range Filter Structure): "End is optional in the last pair; if omitted it indicates the
     /// last Range is open-ended.")
     pub ranges: Vec<(u64, Option<u64>)>,
+}
+
+// ─── 購読 / FETCH の定石パラメータ ──────────────────────────────
+
+/// 映像トラックの SUBSCRIBE に載せるメッセージパラメータを組み立てる
+///
+/// draft-ietf-moq-transport-23 §9.19.9 (LOCATION FILTER Parameter) の Absolute Start で
+/// 直前まで受信した Object の次から購読し、§9.19.19 (NEW GROUP REQUEST Parameter) で
+/// Group の開始を要求できることを publisher に示す。`last` が `None` のときは
+/// Location Filter を載せず、購読後の live だけを受ける。
+pub fn video_subscribe_parameters(last: Option<Location>) -> MessageParameters {
+    let mut parameters = MessageParameters::new();
+    if let Some(last) = last {
+        parameters.push(MessageParameter {
+            param_type: PARAM_LOCATION_FILTER,
+            value: MessageParameterValue::LocationFilter(LocationFilter::AbsoluteStart {
+                start: last,
+            }),
+        });
+    }
+    parameters.push(MessageParameter {
+        param_type: PARAM_NEW_GROUP_REQUEST,
+        value: MessageParameterValue::VarInt(0),
+    });
+    parameters
+}
+
+/// 音声トラックの SUBSCRIBE に載せるメッセージパラメータを組み立てる
+///
+/// 起動時の購読は「購読後の live のみ」でありパラメータを載せない。移行後の再購読でだけ
+/// [`video_subscribe_parameters`] と同じ Absolute Start を載せ、移行中に publish された音声を
+/// 取得し直す (draft-ietf-moq-transport-23 §3.3.1 / §9.19.9 Table 6)。
+/// NEW GROUP REQUEST は映像の Group 開始を要求するパラメータであり、音声には載せない。
+pub fn audio_subscribe_parameters(last: Option<Location>) -> MessageParameters {
+    let mut parameters = MessageParameters::new();
+    if let Some(last) = last {
+        parameters.push(MessageParameter {
+            param_type: PARAM_LOCATION_FILTER,
+            value: MessageParameterValue::LocationFilter(LocationFilter::AbsoluteStart {
+                start: last,
+            }),
+        });
+    }
+    parameters
+}
+
+/// SUBSCRIBE のメッセージパラメータへ RENDEZVOUS_TIMEOUT を追加する
+///
+/// draft-ietf-moq-transport-23 §9.19.6 (RENDEZVOUS TIMEOUT Parameter): relay が publisher の
+/// 居ない Track への購読を保持する時間 (ミリ秒) を指定する。パラメータが無い場合の既定は 0
+/// であり、relay は publisher が居なければ即座に DOES_NOT_EXIST を返すため、publisher の
+/// 起動が購読より遅れると購読を失う。
+///
+/// このパラメータは単一 Track の SUBSCRIBE にだけ意味を持つため、SUBSCRIBE_TRACKS には
+/// 載せない (§3.6.2 (Parameters on SUBSCRIBE_TRACKS))。
+pub fn with_rendezvous_timeout(
+    mut parameters: MessageParameters,
+    rendezvous_timeout_ms: u64,
+) -> MessageParameters {
+    parameters.push(MessageParameter {
+        param_type: PARAM_RENDEZVOUS_TIMEOUT,
+        value: MessageParameterValue::VarInt(rendezvous_timeout_ms),
+    });
+    parameters
+}
+
+/// 購読した映像 track の直近 Group を FETCH で要求する range を決める
+///
+/// `largest` は SUBSCRIBE_OK が運んだ Largest Object (draft-ietf-moq-transport-23
+/// §3.1.4 (Largest Object) / §9.19.17 (LARGEST_OBJECT Parameter)) である。購読より前に
+/// publish された Object の存在はこれでしか分からないため、無い場合は FETCH しない。
+/// 開始 Location は Largest Object の Group を含む `groups` 個の Group の先頭
+/// (Largest Object の Group が G なら G - (groups - 1))、終端は Largest Object とする。
+/// 両端を含む range であり (§3.3.1 (Location Filters): "an inclusive range of Locations")、
+/// Group 数が足りない場合は Group 0 で飽和させる。`groups` が 0 でも underflow しない。
+pub fn plan_fetch_range(largest: Option<Location>, groups: u64) -> Option<(Location, Location)> {
+    let largest = largest?;
+    let start = Location {
+        group_id: largest.group_id.saturating_sub(groups.saturating_sub(1)),
+        object_id: 0,
+    };
+    Some((start, largest))
+}
+
+/// メディア FETCH のメッセージパラメータを組み立てる
+///
+/// 要求 range は LOCATION_FILTER (draft-ietf-moq-transport-23 §9.19.9) の Type 0x04
+/// (Absolute Range) で指定する。Start は絶対 Location、End は StartGroup からの差分
+/// (EndGroupDelta) と EndObject で表す (同節 Table 6)。
+/// `start.group_id <= end.group_id` は [`plan_fetch_range`] が保証するため差分は
+/// underflow しない。INCLUDE_PROPERTIES (§9.19.22) は載せない。同節が指定するのは OK
+/// メッセージに載る Track Properties であり、応答 Object の Object Properties は常に
+/// 運ばれるためである。
+pub fn fetch_range_parameters(start: Location, end: Location) -> MessageParameters {
+    let mut parameters = MessageParameters::new();
+    parameters.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::AbsoluteRangeWithEnd {
+            start,
+            end_group_delta: end.group_id.saturating_sub(start.group_id),
+            end_object: end.object_id,
+        }),
+    });
+    parameters
+}
+
+/// カタログ購読のメッセージパラメータを組み立てる
+///
+/// draft-ietf-moq-transport-23 §3.5 (Joining an Ongoing Track) の購読パターンに従い、
+/// 購読の Location Filter を Next Object (§9.19.9 Table 6 の Type 0x05) にしつつ、
+/// FILL_PARAMETERS (§9.19.15) で現在 Group の先頭から埋める fill を要求する
+/// (内側の Location Filter は Relative Start の StartGroup=1)。
+/// 内側を省略すると購読の Next Object を継承してしまい、購読より前に publish された
+/// 独立カタログが fill range に入らない。
+///
+/// `subscriber_priority` はカタログトラックの Subscriber Priority である
+/// (draft-ietf-moq-transport-23 §9.19.1 (SUBSCRIBER PRIORITY Parameter))。
+pub fn catalog_subscribe_parameters(subscriber_priority: u8) -> MessageParameters {
+    let mut parameters = MessageParameters::new();
+    parameters.push(MessageParameter {
+        param_type: PARAM_SUBSCRIBER_PRIORITY,
+        value: MessageParameterValue::Uint8(subscriber_priority),
+    });
+    parameters.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::NextObject),
+    });
+    let mut fill_params = MessageParameters::new();
+    fill_params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 1,
+        }),
+    });
+    parameters.push(MessageParameter {
+        param_type: PARAM_FILL_PARAMETERS,
+        value: MessageParameterValue::FillParameters(fill_params),
+    });
+    parameters
+}
+
+#[cfg(test)]
+mod subscribe_parameter_tests {
+    use super::*;
+
+    /// Location を組み立てる
+    fn loc(group_id: u64, object_id: u64) -> Location {
+        Location {
+            group_id,
+            object_id,
+        }
+    }
+
+    /// 映像の購読パラメータに位置フィルタと NEW GROUP REQUEST が載ること
+    #[test]
+    fn video_subscribe_parameters_include_the_filter_and_new_group_request() {
+        let parameters = video_subscribe_parameters(Some(loc(3, 4)));
+        assert_eq!(parameters.len(), 2);
+        assert_eq!(parameters.new_group_request(), Some(0));
+        assert_eq!(
+            parameters
+                .location_filter_typed()
+                .expect("位置フィルタをデコードできること"),
+            Some(LocationFilter::AbsoluteStart { start: loc(3, 4) })
+        );
+    }
+
+    /// 音声の購読パラメータは位置フィルタだけを載せること
+    #[test]
+    fn audio_subscribe_parameters_omit_the_new_group_request() {
+        let parameters = audio_subscribe_parameters(Some(loc(3, 4)));
+        assert_eq!(parameters.len(), 1);
+        assert_eq!(parameters.new_group_request(), None);
+        assert_eq!(
+            parameters
+                .location_filter_typed()
+                .expect("位置フィルタをデコードできること"),
+            Some(LocationFilter::AbsoluteStart { start: loc(3, 4) })
+        );
+    }
+
+    /// 直前の Location が無ければ位置フィルタを載せないこと
+    #[test]
+    fn subscribe_parameters_without_a_last_location_have_no_filter() {
+        assert_eq!(
+            video_subscribe_parameters(None)
+                .location_filter_typed()
+                .expect("位置フィルタをデコードできること"),
+            None,
+            "映像の購読は NEW GROUP REQUEST だけを載せること"
+        );
+        assert_eq!(
+            audio_subscribe_parameters(None)
+                .location_filter_typed()
+                .expect("位置フィルタをデコードできること"),
+            None,
+            "音声の購読はパラメータを載せないこと"
+        );
+    }
+
+    /// RENDEZVOUS_TIMEOUT を追加できること
+    #[test]
+    fn with_rendezvous_timeout_appends_the_parameter() {
+        let parameters = with_rendezvous_timeout(MessageParameters::new(), 10_000);
+        assert_eq!(parameters.rendezvous_timeout(), Some(10_000));
+    }
+
+    /// Largest Object から直近の Group を含む range を決めること
+    #[test]
+    fn plan_fetch_range_starts_at_the_earlier_group() {
+        assert_eq!(
+            plan_fetch_range(Some(loc(10, 2)), 3),
+            Some((loc(8, 0), loc(10, 2)))
+        );
+        // Group 数が足りない場合は Group 0 で飽和させる
+        assert_eq!(
+            plan_fetch_range(Some(loc(1, 5)), 4),
+            Some((loc(0, 0), loc(1, 5)))
+        );
+        // 1 以下なら Largest Object の Group だけを要求する
+        assert_eq!(
+            plan_fetch_range(Some(loc(10, 2)), 0),
+            Some((loc(10, 0), loc(10, 2)))
+        );
+        // Largest Object が無ければ FETCH しない
+        assert_eq!(plan_fetch_range(None, 3), None);
+    }
+
+    /// FETCH の位置フィルタが Absolute Range になること
+    #[test]
+    fn fetch_range_parameters_use_an_absolute_range() {
+        let parameters = fetch_range_parameters(loc(3, 0), loc(5, 2));
+        assert_eq!(
+            parameters
+                .location_filter_typed()
+                .expect("位置フィルタをデコードできること"),
+            Some(LocationFilter::AbsoluteRangeWithEnd {
+                start: loc(3, 0),
+                end_group_delta: 2,
+                end_object: 2,
+            })
+        );
+    }
+
+    /// カタログの購読パラメータが Next Object と fill を含むこと
+    #[test]
+    fn catalog_subscribe_parameters_include_fill_parameters() {
+        let parameters = catalog_subscribe_parameters(64);
+        assert_eq!(parameters.subscriber_priority(), Some(64));
+        assert_eq!(
+            parameters
+                .location_filter_typed()
+                .expect("位置フィルタをデコードできること"),
+            Some(LocationFilter::NextObject)
+        );
+        let fill = parameters
+            .fill_parameters()
+            .expect("FILL_PARAMETERS が載ること");
+        assert_eq!(
+            fill.location_filter_typed()
+                .expect("fill の位置フィルタをデコードできること"),
+            Some(LocationFilter::RelativeGroup { start_group: 1 })
+        );
+    }
 }
