@@ -128,9 +128,7 @@ fn analysis_grid(sample_rate: u32) -> Option<f64> {
     if sample_rate == 44_100 {
         return Some(11.025);
     }
-    let rounded = f64::from(sample_rate) / 4_000.0;
-    // 0 以上の値では 0.5 を足して切り捨てるのが四捨五入と同じになる (no_std に round が無い)
-    let grid = (rounded + 0.5) as usize;
+    let grid = round_positive(f64::from(sample_rate) / 4_000.0);
     if grid == 0 {
         return None;
     }
@@ -254,68 +252,38 @@ impl<'a> AnalysisSignal<'a> {
     }
 }
 
-/// 0 以上の平方根 (no_std には `f64::sqrt` が無いため Newton 法で求める)
-///
-/// 正規化相関と線形予測の残差の大きさに使う。NaN と負の値は 0 にする。初期値を指数部の
-/// 半分で作ったあと、値が変わらなくなるまで収束させる (通常は 5 回前後で収束する)。
-pub(crate) fn sqrt(value: f64) -> f64 {
-    if value.is_nan() || value <= 0.0 {
-        // NaN と 0、負の値は 0 を返す (平方根は実数に無い)
-        return 0.0;
-    }
-    // 極小の値はそのままでは初期値が作れないため、大きな値へ移してから戻す
-    let (scaled, scale) = if value < 1e-300 {
-        (value * 1e300, 1e-150)
-    } else {
-        (value, 1.0)
-    };
-    // 指数部を半分にした近似 (相対誤差は 3.5 % 程度) を初期値にする
-    let mut guess = f64::from_bits((scaled.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
-    for _ in 0..64 {
-        let next = 0.5 * (guess + scaled / guess);
-        if next == guess {
-            break;
-        }
-        guess = next;
-    }
-    guess * scale
-}
+// 数値計算の丸めと平方根は libm を使う。no_std では `f64::round` / `f64::sqrt` などが
+// 使えないためである。libm の `round` / `floor` / `ceil` / `sqrt` は IEEE 754 の正しい丸めの
+// 結果を返し、moqt-js の `Math.round` (0 以上の値) / `Math.floor` / `Math.ceil` /
+// `Math.sqrt` と同じ値になる。0.5 を足して切り捨てる書き方は、0.49999999999999994 を 1 に、
+// 2^52 + 1 を 2^52 + 2 に丸めてしまい、`Math.round` と一致しない。
 
 /// 0 以上の値の小数点以下を四捨五入する (moqt-js の `Math.round` と同じ)
 ///
-/// 0.5 を足してから切り捨てる。0 以上の値では切り捨てが `Math.floor` と同じになるため、
-/// 0.5 ちょうどは切り上げられる。
+/// 0.5 ちょうどは切り上げる。NaN と負の値は 0 にする。
 pub(crate) fn round_positive(value: f64) -> usize {
     if value.is_nan() || value < 0.0 {
         return 0;
     }
-    (value + 0.5) as usize
+    // 0 以上の値では libm の round (0 から離れる向きへ丸める) が Math.round と一致する。
+    // usize へは飽和して変換される
+    libm::round(value) as usize
 }
 
-/// 0 以上の値の小数点以下を切り上げて整数にする
+/// 0 以上の値の小数点以下を切り上げて整数にする (NaN と 0 以下の値は 0)
 fn ceil_positive(value: f64) -> usize {
     if value.is_nan() || value <= 0.0 {
         return 0;
     }
-    let truncated = value as usize;
-    if value > truncated as f64 {
-        truncated + 1
-    } else {
-        truncated
-    }
+    libm::ceil(value) as usize
 }
 
-/// 小数点以下を切り捨てる (負の値でも小さい方へ丸める)
+/// 小数点以下を切り捨てる (負の値でも小さい方へ丸める。NaN は 0)
 fn floor_to_i64(value: f64) -> i64 {
     if value.is_nan() {
         return 0;
     }
-    let truncated = value as i64;
-    if (truncated as f64) > value {
-        truncated - 1
-    } else {
-        truncated
-    }
+    libm::floor(value) as i64
 }
 
 /// 全チャンネルの振幅のピークが無音とみなす値より小さいか
@@ -385,7 +353,7 @@ fn full_rate_normalized_correlation(signal: &[f32], end: usize, window: usize, l
         energy_before += before * before;
         energy_after += after * after;
     }
-    let denominator = sqrt(energy_before * energy_after);
+    let denominator = libm::sqrt(energy_before * energy_after);
     if denominator == 0.0 {
         0.0
     } else {
@@ -412,7 +380,7 @@ fn downsampled_normalized_correlation(
         energy_before += before * before;
         energy_after += after * after;
     }
-    let denominator = sqrt(energy_before * energy_after);
+    let denominator = libm::sqrt(energy_before * energy_after);
     if denominator == 0.0 {
         0.0
     } else {
@@ -501,7 +469,7 @@ fn refine_lag(downsampled: &[f32], coarse: &CoarseLag) -> f64 {
     // 割って正規化した値で判定する (厳密な整数周期では窓のエネルギーが等しく、値は 1 になる)
     let base_energy = window_energy(downsampled, 0);
     let peak_energy = window_energy(downsampled, lag);
-    let denominator = sqrt(base_energy * peak_energy);
+    let denominator = libm::sqrt(base_energy * peak_energy);
     let exact_period = denominator > 0.0 && coarse.correlation >= denominator * (1.0 - 1e-12);
     if exact_period {
         return lag as f64;
@@ -696,13 +664,10 @@ fn compression_splice_score(
         after_energy += f64::from(after) * f64::from(after);
         peak = peak.max(before.abs()).max(after.abs());
     }
-    // dot >= 閾値 * sqrt(before_energy * after_energy) を平方根を取らずに判定する
-    let correlated = dot > 0.0
-        && dot * dot
-            >= TIME_STRETCH_CORRELATION_THRESHOLD
-                * TIME_STRETCH_CORRELATION_THRESHOLD
-                * before_energy
-                * after_energy;
+    // moqt-js の compressionSpliceScore と同じ式で判定する。両辺を 2 乗して平方根を避ける
+    // 書き方は、閾値ちょうど付近で丸めの向きが変わり得るため使わない
+    let denominator = libm::sqrt(before_energy * after_energy);
+    let correlated = denominator > 0.0 && dot >= TIME_STRETCH_CORRELATION_THRESHOLD * denominator;
     CompressionSpliceScore {
         loss,
         correlated,
@@ -1400,20 +1365,28 @@ mod tests {
         assert_eq!(conceal_samples(1_000, 0), None);
     }
 
+    /// 四捨五入が moqt-js の `Math.round` と同じ値になること
+    ///
+    /// 0.5 を足して切り捨てる書き方では、和の丸めで 0.49999999999999994 が 1 に、
+    /// 2^52 + 1 が 2^52 + 2 になる。周期やサンプル数の換算が moqt-js とずれないよう、
+    /// 境界の値で確かめる。
     #[test]
-    fn sqrt_matches_exact_squares() {
-        // 完全な平方数の平方根は丸め誤差の範囲で一致する
-        for value in [0.0f64, 1.0, 4.0, 9.0, 100.0, 1e-30, 12345.6789] {
-            let root = sqrt(value);
-            assert!(
-                (root * root - value).abs() <= 1e-9 * value.max(1.0),
-                "値 value={value} 根 root={root}"
-            );
-        }
-        // 0 と負の値は 0 になる
-        assert_eq!(sqrt(0.0), 0.0);
-        assert_eq!(sqrt(-1.0), 0.0);
-        assert_eq!(sqrt(f64::NAN), 0.0);
+    fn round_positive_matches_math_round_at_the_boundaries() {
+        assert_eq!(
+            round_positive(0.499_999_999_999_999_94),
+            0,
+            "0.5 未満は切り捨てること"
+        );
+        assert_eq!(round_positive(0.5), 1, "0.5 ちょうどは切り上げること");
+        assert_eq!(round_positive(2.5), 3, "偶数への丸めにしないこと");
+        let large = 4_503_599_627_370_497.0f64;
+        assert_eq!(
+            round_positive(large),
+            4_503_599_627_370_497,
+            "2^52 + 1 はそのままの値であること"
+        );
+        assert_eq!(round_positive(-0.4), 0, "負の値は 0 にすること");
+        assert_eq!(round_positive(f64::NAN), 0, "NaN は 0 にすること");
     }
 
     #[test]
