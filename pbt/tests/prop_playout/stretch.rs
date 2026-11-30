@@ -175,13 +175,20 @@ fn compress_reports_length_change_and_keeps_buffers_consistent() -> noprop::Test
             );
             let used = length - removed;
             for (channel, original_channel) in channels.iter().zip(original.iter()) {
-                // 先頭と末尾は隣接フレームへ繋がるため、削る位置をどこへ移しても変わらない
-                assert_eq!(channel[0], original_channel[0], "先頭のサンプルを変えない");
-                assert_eq!(
-                    channel[used - 1],
-                    original_channel[length - 1],
-                    "末尾のサンプルを変えない"
-                );
+                // 先頭と末尾は隣接フレームへ繋がるため、削る位置をどこへ移しても変わらない。
+                // ただし周期が中央 (length >> 1) と等しいときは、中央で決めた切れ目の
+                // クロスフェードが先頭 0 から始まり、先頭 (長さが偶数なら末尾も) を混ぜる。
+                // 移動先の候補は原音を 1 サンプル以上残すが、中央の位置そのものには
+                // この制約が無い (moqt-js の compressSamples も同じ結果になる)。その場合も
+                // 下の「元の 2 位置の間」の検査は成り立つ
+                if removed < length >> 1 {
+                    assert_eq!(channel[0], original_channel[0], "先頭のサンプルを変えない");
+                    assert_eq!(
+                        channel[used - 1],
+                        original_channel[length - 1],
+                        "末尾のサンプルを変えない"
+                    );
+                }
                 // クロスフェードの重みが 0 から 1 の間にあるため、使用する範囲の各サンプルは
                 // 「元の位置」と「周期ぶん後ろの位置」の間の値にしかならない
                 for index in 0..used {
