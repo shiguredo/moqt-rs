@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::time::Duration;
 use std::time::Instant;
 
+use moq_sub::{DecodedAudioFrame, DecodedVideoFrame, TimestampKind};
 use tokio_utils::ShutdownController;
 
 /// テスト中のログを有効にする
@@ -62,6 +63,12 @@ const AUDIO_CHANNELS: u8 = 1;
 const LAST_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 /// shutdown とタスクの終了を待つ上限
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+/// 端末間遅延の上限 (マイクロ秒)
+///
+/// publisher の capture から subscriber のデコード完了までの遅延を、この値以下に保つ。
+/// 1 秒は CI の relay とネットワークの揺らぎを見込んだ上限であり、再生時の
+/// `targetLatency` は含まない。
+const MAX_LATENCY_US: i64 = 1_000_000;
 /// publisher が生成する映像のサイズ (moq-pub の既定値)
 const VIDEO_SIZE: (i32, i32) = (1280, 720);
 /// MSF fragment の track-identifier に使う track name
@@ -70,6 +77,57 @@ const VIDEO_SIZE: (i32, i32) = (1280, 720);
 /// SUBSCRIBE して video / audio を SUBSCRIBE する (Joining FETCH は draft-20 で削除された
 /// ため発行しない) ので、fragment の track name は使わない。
 const MSF_TRACK_NAME: &str = "video";
+
+/// 映像フレームの端末間遅延をマイクロ秒で返す
+///
+/// publisher は live capture の Timestamp を壁時計 (Unix epoch マイクロ秒) に換算して
+/// 載せる。受信側の壁時計と比較できる [`TimestampKind::WallClock`] のときだけ測れる。
+/// Timestamp が無いときも測れないため `None` を返す。
+fn video_latency_us(frame: &DecodedVideoFrame) -> Option<i64> {
+    if frame.timestamp_kind != TimestampKind::WallClock {
+        return None;
+    }
+    frame
+        .timestamp_us
+        .map(|timestamp_us| moq_sub::wall_clock_us().saturating_sub(timestamp_us))
+}
+
+/// 音声フレームの端末間遅延をマイクロ秒で返す
+///
+/// 復号の出力が揃った時刻 ([`DecodedAudioFrame::decoded_us`]) と、publisher が載せた
+/// 壁時計の TIMESTAMP ([`DecodedAudioFrame::pts_us`]) の差を返す。復号の遅れも含む。
+/// 壁時計の TIMESTAMP を持たない音声では測れないため `None` を返す。
+fn audio_latency_us(frame: &DecodedAudioFrame) -> Option<i64> {
+    if frame.timestamp_kind != TimestampKind::WallClock {
+        return None;
+    }
+    Some(frame.decoded_us.saturating_sub(frame.pts_us))
+}
+
+/// 端末間遅延の p95 が上限以下であることを確認する
+///
+/// 1 フレームだけ遅れた場合に落とさないよう、最大値ではなく p95 を使う。
+fn assert_latency_within_limit(label: &str, latencies_us: &[i64]) {
+    assert!(
+        !latencies_us.is_empty(),
+        "{label}の端末間遅延を測定できること"
+    );
+    let mut sorted = latencies_us.to_vec();
+    sorted.sort_unstable();
+    // 95 パーセンタイル (nearest-rank)。要素数が 1 のときはその値
+    let rank = (sorted.len() * 95).div_ceil(100);
+    let index = rank.saturating_sub(1).min(sorted.len() - 1);
+    let p95_us = sorted[index];
+    let max_us = *sorted.last().expect("空でないことを確認済み");
+    assert!(
+        p95_us <= MAX_LATENCY_US,
+        "{label}の端末間遅延 p95 が上限以下であること: p95={:.1}ms, max={:.1}ms, limit={:.1}ms, n={}",
+        p95_us as f64 / 1_000.0,
+        max_us as f64 / 1_000.0,
+        MAX_LATENCY_US as f64 / 1_000.0,
+        latencies_us.len()
+    );
+}
 
 /// 接続先 URL を環境変数から取り出す
 ///
@@ -207,11 +265,11 @@ struct Subscriber {
     /// パイプラインのタスク
     task: tokio::task::JoinHandle<moq_sub::error::Result<()>>,
     /// デコード済み映像フレームの受信側 (音声のみ購読するときは空のまま)
-    frames: std::sync::mpsc::Receiver<moq_sub::DecodedVideoFrame>,
+    frames: std::sync::mpsc::Receiver<DecodedVideoFrame>,
     /// デコード済み音声フレームの受信側 (映像のみ購読するときは空のまま)
     ///
     /// 購読しないトラックのチャネルも、閉じないために保持する。
-    audio_frames: std::sync::mpsc::Receiver<moq_sub::DecodedAudioFrame>,
+    audio_frames: std::sync::mpsc::Receiver<DecodedAudioFrame>,
     /// 再生側の終了通知の送信側 (drop するとパイプラインが停止するため保持する)
     _player_stop: tokio::sync::oneshot::Sender<()>,
     /// 表示待ちの映像フレーム数
@@ -222,6 +280,10 @@ struct Subscriber {
     first_frame_size: Option<(i32, i32)>,
     /// 最初に受け取った音声フレームの (サンプルレート, チャンネル数)。映像を待ったときは `None`
     first_audio_params: Option<(u32, u8)>,
+    /// 最初に受け取った映像フレームの端末間遅延 (マイクロ秒)。音声を待ったときは `None`
+    first_video_latency_us: Option<i64>,
+    /// 最初に受け取った音声フレームの端末間遅延 (マイクロ秒)。映像を待ったときは `None`
+    first_audio_latency_us: Option<i64>,
 }
 
 impl Subscriber {
@@ -415,17 +477,21 @@ async fn start_subscriber(
         // フレームの受信はブロッキングなので、他のタスクを止めないようにする
         let mut first_frame_size = None;
         let mut first_audio_params = None;
+        let mut first_video_latency_us = None;
+        let mut first_audio_latency_us = None;
         let ready: std::result::Result<(), std::sync::mpsc::RecvTimeoutError> = match track {
             TestTrack::Video => tokio::task::block_in_place(|| {
                 frames.recv_timeout(ATTEMPT_TIMEOUT).map(|frame| {
                     // 表示側と同じように、受け取った 1 枚目も待ちフレーム数から減らす
                     backlog.fetch_sub(1, Ordering::Relaxed);
                     first_frame_size = Some((frame.width, frame.height));
+                    first_video_latency_us = video_latency_us(&frame);
                 })
             }),
             TestTrack::Audio => tokio::task::block_in_place(|| {
                 audio_frames.recv_timeout(ATTEMPT_TIMEOUT).map(|frame| {
                     first_audio_params = Some((frame.sample_rate, frame.channels));
+                    first_audio_latency_us = audio_latency_us(&frame);
                 })
             }),
         };
@@ -440,6 +506,8 @@ async fn start_subscriber(
                     backlog,
                     first_frame_size,
                     first_audio_params,
+                    first_video_latency_us,
+                    first_audio_latency_us,
                 };
             }
             Err(_) => {
@@ -500,6 +568,13 @@ async fn publish_and_subscribe_roundtrip() {
         Some(VIDEO_SIZE),
         "publisher が生成した映像のサイズでデコードできること"
     );
+    // 最初のフレームも遅延の分布に含める。購読境界より前のフレームが多数届いていれば、
+    // ここで測れないか、p95 が上限を超える
+    let mut latencies_us = vec![
+        subscriber
+            .first_video_latency_us
+            .expect("最初の映像フレームに壁時計の Timestamp が載っていること"),
+    ];
 
     // 3. 映像を受け取り続ける
     let mut received: u64 = 1;
@@ -510,9 +585,13 @@ async fn publish_and_subscribe_roundtrip() {
         match tokio::task::block_in_place(|| {
             subscriber.frames.recv_timeout(Duration::from_millis(500))
         }) {
-            Ok(_) => {
+            Ok(frame) => {
                 received += 1;
                 last_received = Instant::now();
+                latencies_us.push(
+                    video_latency_us(&frame)
+                        .expect("映像フレームに壁時計の Timestamp が載っていること"),
+                );
                 // 表示側と同じように待ちフレーム数を減らす。減らさないとパイプラインが
                 // 閾値 (MAX_DISPLAY_BACKLOG) を超えたとみなし、以降の group のデコードを省く。
                 subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
@@ -537,6 +616,7 @@ async fn publish_and_subscribe_roundtrip() {
         last_received.elapsed(),
         publisher.is_finished()
     );
+    assert_latency_within_limit("映像", &latencies_us);
 
     // 4. 受信した映像が MP4 に保存されている
     let mp4_size = std::fs::metadata(&mp4_path)
@@ -585,6 +665,12 @@ async fn publish_and_subscribe_audio_datagram_roundtrip() {
         Some((AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)),
         "publisher が配信した音声のサンプルレートとチャンネル数でデコードできること"
     );
+    // 最初のフレームも遅延の分布に含める
+    let mut latencies_us = vec![
+        subscriber
+            .first_audio_latency_us
+            .expect("最初の音声フレームに壁時計の Timestamp が載っていること"),
+    ];
 
     // 3. 音声フレームを受け取り続ける
     let mut received: u64 = 1;
@@ -602,6 +688,10 @@ async fn publish_and_subscribe_audio_datagram_roundtrip() {
             Ok(frame) => {
                 received += 1;
                 last_received = Instant::now();
+                latencies_us.push(
+                    audio_latency_us(&frame)
+                        .expect("音声フレームに壁時計の Timestamp が載っていること"),
+                );
                 if first_pts.is_none() {
                     first_pts = Some(frame.pts_us);
                 }
@@ -639,6 +729,7 @@ async fn publish_and_subscribe_audio_datagram_roundtrip() {
         last_received.elapsed(),
         publisher.is_finished()
     );
+    assert_latency_within_limit("音声", &latencies_us);
     // 20 ms 間隔の音声が続いていること。数フレームしか届いていない場合と、
     // 同じ Object を繰り返し届けている場合を PTS の幅で切り分ける
     let span_us = last_pts.expect("音声フレームの PTS を観測していること")
@@ -700,6 +791,12 @@ async fn publish_and_subscribe_audio_redundancy_roundtrip() {
         Some((AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)),
         "publisher が配信した音声のサンプルレートとチャンネル数でデコードできること"
     );
+    // 最初のフレームも遅延の分布に含める
+    let mut latencies_us = vec![
+        subscriber
+            .first_audio_latency_us
+            .expect("最初の音声フレームに壁時計の Timestamp が載っていること"),
+    ];
 
     // 3. 音声フレームを受け取り続ける
     let mut received: u64 = 1;
@@ -716,6 +813,10 @@ async fn publish_and_subscribe_audio_redundancy_roundtrip() {
             Ok(frame) => {
                 received += 1;
                 last_received = Instant::now();
+                latencies_us.push(
+                    audio_latency_us(&frame)
+                        .expect("音声フレームに壁時計の Timestamp が載っていること"),
+                );
                 if first_pts.is_none() {
                     first_pts = Some(frame.pts_us);
                 }
@@ -752,6 +853,7 @@ async fn publish_and_subscribe_audio_redundancy_roundtrip() {
         last_received.elapsed(),
         publisher.is_finished()
     );
+    assert_latency_within_limit("音声", &latencies_us);
     // 20 ms 間隔の音声が続いていること。数フレームしか届いていない場合と、
     // 同じ Object を繰り返し届けている場合を PTS の幅で切り分ける
     let span_us = last_pts.expect("音声フレームの PTS を観測していること")
@@ -828,5 +930,24 @@ mod tests {
             "前回の実行が残した成果物を持ち越さないこと"
         );
         assert!(second.path().exists(), "ディレクトリは作り直されること");
+    }
+
+    /// 遅延の p95 が外れ値 1 件で上限を超えないこと
+    ///
+    /// 20 件のうち 19 件が 100 ms、1 件が 2 秒のとき、95 パーセンタイルは 19 番目
+    /// (100 ms) であり、上限 1 秒以下として通る。
+    #[test]
+    fn latency_p95_tolerates_one_outlier() {
+        let mut latencies_us = vec![100_000; 19];
+        latencies_us.push(2_000_000);
+        assert_latency_within_limit("映像", &latencies_us);
+    }
+
+    /// 遅延の p95 が上限を超えたら判定が失敗すること
+    #[test]
+    #[should_panic(expected = "p95")]
+    fn latency_limit_fails_when_p95_exceeds_the_limit() {
+        let latencies_us = vec![MAX_LATENCY_US + 1; 20];
+        assert_latency_within_limit("映像", &latencies_us);
     }
 }

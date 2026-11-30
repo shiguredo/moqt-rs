@@ -1,6 +1,7 @@
 # E2E テスト
 
-実際の MoQ リレーを介した publish / subscribe の往復を検証する E2E テストです。
+実際の MoQ リレーを介した publish / subscribe の往復と、デコード完了までの端末間遅延を
+検証する E2E テストです。
 
 `moq-pub` と `moq-sub` の lib API を使い、publisher と subscriber のパイプラインを同一プロセス内で起動します。バイナリを起動してログを照合する方法は取らず、判定はチャネルで受け取るフレームと MP4 の実体で行います。
 
@@ -10,13 +11,33 @@
 - `publish_and_subscribe_audio_datagram_roundtrip`：音声を datagram で配信し (`moq-pub` の既定 (音声は datagram 配送))、購読側でデコードして MP4 へ保存するまでを検証する
 - `publish_and_subscribe_audio_redundancy_roundtrip`：音声を `--audio-redundancy 2` (同じ Object を 2 回送る) で配信し、購読側が 2 回目を捨てて同じ音を 2 回鳴らさないこと (PTS が厳密に進むこと) を検証する
 
-検証する内容は次の 5 点です。
+検証する内容は次の 6 点です。
 
 1. publisher のパイプラインが SETUP と PUBLISH を完了する
 2. subscriber のパイプラインが catalog を取得して SUBSCRIBE を完了する (最初のフレームが publisher の生成するパラメータでデコードできること)
 3. subscriber がデコード済みのフレームを継続して受け取る (5 秒間で映像は 30 フレーム以上、音声は 50 フレーム以上。配信の終了間際まで届き、音声は PTS が 1 秒以上進むこと。冗長化した音声のテストでは、さらに PTS が厳密に進むこと = 同じ Object を 2 回鳴らさないこと)
-4. subscriber が書き出した MP4 が 0 バイトより大きい
-5. どちらのパイプラインも shutdown で正常終了する
+4. subscriber がデコードしたフレームの端末間遅延 (publisher の capture からデコード完了まで) の p95 が 1 秒以下である (映像と音声のそれぞれ)
+5. subscriber が書き出した MP4 が 0 バイトより大きい
+6. どちらのパイプラインも shutdown で正常終了する
+
+## 遅延の検証
+
+publisher の capture から subscriber のデコード完了までの端末間遅延を、映像と音声の
+それぞれで測ります。p95 が 1 秒以下であることを確認します。
+
+- moq-pub は live capture の Timestamp を壁時計 (Unix epoch マイクロ秒) に換算して
+  Object に載せます。moq-sub は映像フレームの Timestamp と種類、音声フレームの復号完了
+  時刻と Timestamp を公開します。
+- publisher と subscriber は同一プロセスで動くため、同じ壁時計で差を取れます。映像は
+  受信側でフレームを受け取った時刻から Timestamp を引いた値、音声は復号完了時刻から
+  Timestamp を引いた値です。
+- これは publisher の encode から relay を経て subscriber の decode までの遅延です。
+  再生側の `targetLatency` (既定 200 ms) と SDL での表示、音声出力は含みません。
+  再生の遅延はこのテストでは測れません。
+- 購読より前の Object は購読境界で落ちるため、対象は live のフレームだけです。1 フレームだけ
+  遅れたフレームで落とさないよう、最大値ではなく p95 で判定します。
+- 1 秒は CI の relay とネットワークの揺らぎを見込んだ上限です。遅延の増加傾向は判定しません
+  (5 秒間の受信における p95 だけを見ます)。
 
 Track Namespace は実行ごとに一意な値を使うため、同じ MoQ リレーを同時に使う実行とは混ざりません。
 
