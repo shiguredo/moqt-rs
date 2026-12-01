@@ -45,8 +45,8 @@ bytes = "1.12"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"], optional = true }
 # TLS バックエンド (QUIC と WebTransport over HTTP/2 の rustls で使う)
 rustls = "0.23"
-# OS のシステムルートストアから TLS のルート証明書を読み込む (--cert 省略時の既定の検証)
-rustls-native-certs = "0.8"
+# 既定の TLS サーバー証明書検証をプラットフォームの信頼設定に従わせる
+rustls-platform-verifier = "0.7"
 # 非同期ランタイム
 tokio = { version = "1.54", features = ["full"] }
 # Tokio タスクメトリクス計測

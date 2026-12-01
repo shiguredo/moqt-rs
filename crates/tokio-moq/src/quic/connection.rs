@@ -245,7 +245,7 @@ impl StreamAcceptor {
 /// QUIC クライアント接続を確立する
 ///
 /// `cert_path` が指定された場合はその CA 証明書で検証し、`insecure` が true の場合は
-/// 検証をスキップする (開発用)。どちらも指定されない場合は OS のシステムルートストアで
+/// 検証をスキップする (開発用)。どちらも指定されない場合は `rustls-platform-verifier` で
 /// 検証する。
 ///
 /// `multipath.mode` が [`MultipathMode::Off`](crate::multipath::MultipathMode::Off) 以外の

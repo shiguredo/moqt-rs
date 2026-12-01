@@ -175,7 +175,7 @@ QMux 経路 (`qmux`) は experimental として扱う。QMux は順序保証さ�
 QMux 自体は暗号化も ALPN のネゴシエーションも行わないため、ALPN は native QUIC と同じ `moqt-23` をこのクレートが張る (`wt-h2` の ALPN は `h2` のままである)。
 DATAGRAM は経路での損失を下位の TCP が再送するため起きないが、TCP の再送で遅延が伸びる。また QMux は速やかに配送できない DATAGRAM の破棄を許すため (draft-ietf-quic-qmux-02 Section 6)、受信側のバッファが溢れると欠落しうる (破棄は `dropped_datagrams` として警告ログに出る)。QMux は `RESET_STREAM_AT` を実装しないため `reliable_size` は常に `None` になる。
 送る DATAGRAM がピアの広告する `max_datagram_frame_size` か `max_record_size` (QMux はフレーム全体を両方と比較する) に収まらない場合、shiguredo_tokio_qmux の `send_datagram` はエラーを返す。音声は 20 ms ごとに送るためエラーログが大量にならないよう、接続確立時に 1 度だけ判定して警告ログ (英語) を出す (`--datagram-max-size` の既定 1160 の音声 Object は、QMux の DATAGRAM フレーム全体では 1163 バイトになる)。
-`--cert` / `--insecure` の扱いは WebTransport over HTTP/2 経路と同じである (TCP + TLS の組み立てを共有し、ALPN だけが異なる)。省略時は OS のシステムルートストアで検証する。
+`--cert` / `--insecure` の扱いは WebTransport over HTTP/2 経路と同じである (TCP + TLS の組み立てを共有し、ALPN だけが異なる)。
 この経路を選ぶと、接続の前に experimental である旨の警告ログ (英語) が出る。
 実装は `qmux.rs` に閉じており、[qmux-rs](https://github.com/shiguredo/qmux-rs) の `shiguredo_qmux` と `shiguredo_tokio_qmux` を git の rev 固定で取り込む (タグが無く crates.io にも未公開のため)。
 
@@ -200,10 +200,12 @@ cargo run -p moq-sub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video&cat=
 
 接続時の TLS は次の規則で検証する。
 
-- `--cert` も `--insecure` も指定しない場合は、OS のシステムルートストアでサーバー証明書を検証する。rustls を使う経路 (native QUIC の tobi-quic、WebTransport over HTTP/3 / HTTP/2、QMux) は `rustls-native-certs` でシステムルートを読み込む
+- `--cert` も `--insecure` も指定しない場合は、すべての経路で [`rustls-platform-verifier`](https://github.com/rustls/rustls-platform-verifier) を使う。Windows / macOS は OS の検証 API、Linux はシステムのルート CA を使う WebPKI で検証する
 - `--cert` を指定した場合は、その CA 証明書だけをルートとして検証する
 - `--insecure` を指定した場合だけ証明書検証をスキップする。接続時に警告ログが出る。`--cert` との同時指定はエラーになる
-- システムルートを 1 つも読み込めない場合は接続をエラーにする。検証をスキップする経路へはフォールバックしない
+- プラットフォームの証明書検証器の初期化や証明書検証に失敗した場合は接続をエラーにする。検証をスキップする経路へはフォールバックしない
+
+Windows / macOS の既定の検証では `SSL_CERT_FILE` / `SSL_CERT_DIR` を参照しない。CA 証明書をファイルで指定するには `--cert` を使う。
 
 自己署名証明書を使うローカル relay で試すときは、`--insecure` を明示する。
 
@@ -213,7 +215,7 @@ cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --in
 cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --insecure
 ```
 
-本番環境では `--cert` で CA 証明書を指定するか、公開 CA の証明書を使ってシステムルートストアで検証すること。`--insecure` は使わないこと。
+本番環境では、既定の検証で信頼される証明書を使うか、`--cert` で信頼する CA 証明書を指定する。`--insecure` は使わないこと。
 
 ## テスト
 

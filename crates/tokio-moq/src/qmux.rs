@@ -173,13 +173,12 @@ impl QmuxSession {
 ///
 /// - `insecure` が true: 証明書検証をスキップする (開発用)
 /// - `cert` が指定されている: その CA 証明書で検証する
-/// - どちらも指定されていない: OS のシステムルートストアで検証する
+/// - どちらも指定されていない: `rustls-platform-verifier` で検証する
 ///
 /// # Errors
 ///
-/// TCP 接続、TLS ハンドシェイク、QMux のトランスポートパラメータ検証のいずれかに
-/// 失敗した場合に [`TransportError`] になる。システムルートストアからルートを
-/// 読み込めない場合もエラーになる。
+/// TCP 接続、TLS 設定の構築、TLS ハンドシェイク、QMux のトランスポートパラメータ検証の
+/// いずれかに失敗した場合は [`TransportError`] を返す。
 pub(crate) async fn connect(
     socket_addr: SocketAddr,
     server_name: &str,

@@ -865,7 +865,7 @@ pub struct ConnectParams<'a> {
     /// TLS の CA 証明書パス
     ///
     /// 指定すると、その証明書だけをルートとしてサーバー証明書を検証する。省略した場合は
-    /// OS のシステムルートストアで検証する。[`Self::insecure`] と同時には指定できない。
+    /// `rustls-platform-verifier` で検証する。[`Self::insecure`] と同時には指定できない。
     pub cert: Option<&'a str>,
     /// 証明書検証をスキップする (開発用)
     ///
@@ -912,10 +912,9 @@ pub struct ConnectParams<'a> {
 /// §6.1 は成功判定をアプリケーションに委ねる)。
 ///
 /// 証明書の検証方法は [`ConnectParams`] で決める。`cert` も `insecure` も指定されない
-/// 場合は OS のシステムルートストアで検証する。`insecure` を指定したときだけ検証を
-/// スキップし、その旨を
-/// 試行ごとに警告する。`cert` と `insecure` を同時に指定すると、名前解決より前に
-/// エラーを返す。
+/// 場合は `rustls-platform-verifier` で検証する。`insecure` を指定したときだけ検証を
+/// スキップし、その旨を試行ごとに警告する。`cert` と `insecure` を同時に指定すると、
+/// 名前解決より前にエラーを返す。
 ///
 /// Multipath のデータスケジューラー、再送ポリシー、損失検出のいずれかを明示した場合、
 /// ピアが Multipath QUIC を広告しない接続は [`TransportError::Unsupported`] になる。
@@ -923,7 +922,7 @@ pub struct ConnectParams<'a> {
 /// # Errors
 ///
 /// 名前解決に失敗した場合、接続の確立に失敗した場合、SETUP の交換に失敗した場合、
-/// 証明書の読み込みに失敗した場合、システムルートストアからルートを読み込めない場合、
+/// 証明書の読み込みやプラットフォームの証明書検証器の初期化に失敗した場合、
 /// `cert` と `insecure` を同時に指定した場合は [`TransportError`] になる。
 pub async fn connect(
     params: &ConnectParams<'_>,
@@ -1258,7 +1257,7 @@ async fn connect_transport(
 ///
 /// `cert` が指定された場合はその CA 証明書で検証する。`insecure` が true の場合は
 /// 証明書検証をスキップする (開発用)。どちらも指定されない場合は WebTransport over
-/// HTTP/3 の connect が OS のシステムルートストアで検証する。両方が指定された場合は
+/// HTTP/3 の connect が既定の方法で検証する。両方が指定された場合は
 /// [`connect`] が事前にエラーにするため、ここでは `insecure` を優先する。
 fn apply_tls_config_h3(
     client_config: crate::webtransport_h3::ClientConfig,
@@ -1276,7 +1275,7 @@ fn apply_tls_config_h3(
             })?;
             Ok(client_config.ca_cert(pem))
         }
-        // CA 証明書が無い場合はシステムルートストアで検証する (connect が行う)
+        // CA 証明書が無い場合は connect が既定の方法で検証する。
         None => Ok(client_config),
     }
 }
@@ -1284,8 +1283,8 @@ fn apply_tls_config_h3(
 /// WebTransport over HTTP/2 の TLS 設定に CA 証明書または検証のスキップを適用する
 ///
 /// `cert` が指定された場合はその CA 証明書で検証する。`insecure` が true の場合は
-/// 証明書検証をスキップする (開発用)。どちらも指定されない場合は OS のシステムルート
-/// ストアで検証する。両方が指定された場合は [`connect`] が事前にエラーにするため、
+/// 証明書検証をスキップする (開発用)。どちらも指定されない場合は既定の方法で検証する。
+/// 両方が指定された場合は [`connect`] が事前にエラーにするため、
 /// ここでは `insecure` を優先する。
 fn apply_tls_config_h2(
     client_config: crate::webtransport_h2::ClientConfig,
@@ -1303,7 +1302,7 @@ fn apply_tls_config_h2(
             })?;
             Ok(client_config.ca_cert(pem))
         }
-        // CA 証明書が無い場合はシステムルートストアで検証する (WtH2Client::connect が行う)
+        // CA 証明書が無い場合は WtH2Client::connect が既定の方法で検証する。
         None => Ok(client_config),
     }
 }

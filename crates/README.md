@@ -41,7 +41,7 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --in
 - Windows 以外のビルドでは、native QUIC 経路で Multipath QUIC (RFC 10069) を使える。既定は無効で、`--multipath` (`off` / `handover` / `aggregate` / `backup`) を指定したときだけ有効になる。詳細は [docs/multipath.md](../docs/multipath.md) を参照する
 - `--namespace` を省略すると MSF fragment の track-identifier の namespace を使う。どちらも無ければエラー
 - MSF fragment の `cat` は SETUP と PUBLISH / SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN として送信する
-- TLS は既定で OS のシステムルートストアによる証明書検証を行う。`--cert` で CA 証明書を指定すると、その証明書だけをルートとして検証する
+- TLS は既定で `rustls-platform-verifier` によりサーバー証明書を検証する。`--cert` で CA 証明書を指定すると、その証明書だけをルートとして検証する
 - 自己署名証明書を使うローカル開発では `--insecure` を明示すると証明書検証をスキップできる (接続時に警告ログが出る)。`--cert` との同時指定はエラーになる。本番環境では `--insecure` を使わない
 
 ```bash

@@ -1,13 +1,12 @@
 //! TLS (rustls) のクライアント設定
 //!
-//! すべての経路が共有する。TLS の組み立て (CA 証明書の読み込み、システムルートストアの
-//! 読み込み、証明書検証の無効化) は共通であり、ALPN だけが異なる。TCP + TLS を使う経路
-//! (QMux と WebTransport over HTTP/2) と、QUIC を使う経路 (native QUIC と WebTransport over
-//! HTTP/3) のどちらもここで作った設定を使う。
+//! TCP + TLS (QMux と WebTransport over HTTP/2) と QUIC (native QUIC と WebTransport over
+//! HTTP/3) で証明書の検証方法を共有する。ALPN だけが経路ごとに異なる。
 
 use std::sync::Arc;
 
 use rustls::pki_types::pem::PemObject;
+use rustls_platform_verifier::BuilderVerifierExt;
 
 use crate::error::{Result, TransportError};
 
@@ -18,26 +17,24 @@ use crate::error::{Result, TransportError};
 /// - `insecure` が true: 証明書検証を行わない (開発用)。`ca_cert_pem` が指定されていても
 ///   無視する
 /// - `ca_cert_pem` が指定されている: その CA 証明書だけをルートとして検証する
-/// - どちらも指定されていない: OS のシステムルートストアで検証する
+/// - どちらも指定されていない: `rustls-platform-verifier` で検証する
 ///
 /// `alpn` は TLS の ALPN に載せる 1 要素で、経路ごとに異なる (`h2` / `h3` / `moqt-23`)。
 ///
-/// システムルートストアからルートを 1 つも読み込めない場合はエラーを返す。検証を
-/// スキップする経路へはフォールバックしない。
-///
 /// 検証を無効化したことの警告はこの関数が出す。検証を無効化できるのは `insecure` を
-/// 明示した場合だけである。
+/// 明示した場合だけであり、検証器の初期化に失敗しても検証を無効化しない。
 ///
 /// # Errors
 ///
-/// CA 証明書の PEM の解析・追加に失敗した場合、システムルートストアからルートを
-/// 1 つも読み込めない場合に [`TransportError`] になる。
+/// CA 証明書の PEM の解析 / 追加、またはプラットフォームの証明書検証器の初期化に
+/// 失敗した場合は [`TransportError`] を返す。
 pub(crate) fn build_client_config(
     ca_cert_pem: Option<&str>,
     insecure: bool,
     alpn: &[u8],
 ) -> Result<Arc<rustls::ClientConfig>> {
-    let mut tls_config = if insecure {
+    let builder = rustls::ClientConfig::builder();
+    let builder = if insecure {
         if ca_cert_pem.is_some() {
             tracing::warn!(
                 "TLS certificate verification is disabled (insecure mode); the CA certificate is ignored"
@@ -48,19 +45,20 @@ pub(crate) fn build_client_config(
             );
         }
         // 開発用: 証明書検証を無効化する
-        rustls::ClientConfig::builder()
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification::new()))
-            .with_no_client_auth()
+    } else if let Some(pem) = ca_cert_pem {
+        // 明示した CA だけを信頼し、既定の信頼ルートは追加しない。
+        builder.with_root_certificates(roots_from_pem(pem)?)
     } else {
-        let roots = match ca_cert_pem {
-            Some(pem) => roots_from_pem(pem)?,
-            None => system_roots()?,
-        };
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+        builder.with_platform_verifier().map_err(|e| {
+            TransportError::Internal(format!(
+                "failed to initialize platform certificate verifier: {e}"
+            ))
+        })?
     };
+    let mut tls_config = builder.with_no_client_auth();
     tls_config.alpn_protocols = vec![alpn.to_vec()];
     Ok(Arc::new(tls_config))
 }
@@ -69,7 +67,7 @@ pub(crate) fn build_client_config(
 ///
 /// `cert_path` が指定された場合は、そのファイルを CA 証明書として読み込んで検証を行う。
 /// `insecure` が true の場合は証明書検証をスキップする (開発用)。どちらも指定されない
-/// 場合は OS のシステムルートストアで検証する。`alpn` は QUIC の ALPN に載せる
+/// 場合は `rustls-platform-verifier` で検証する。`alpn` は QUIC の ALPN に載せる
 /// 識別子 (`moqt-23` / `h3`) である。
 pub(crate) fn build_quic_client_config(
     cert_path: Option<&str>,
@@ -110,66 +108,6 @@ fn roots_from_pem(pem: &str) -> Result<rustls::RootCertStore> {
         ));
     }
     Ok(roots)
-}
-
-/// OS のシステムルートストアからルートストアを作る
-///
-/// `rustls-native-certs` がプラットフォームの証明書ストア (macOS のキーチェーン、
-/// Windows の証明書ストア、Unix の CA バンドル) から読み込んだルートを使う。
-/// 読み込めた証明書が 1 つも無い場合、または 1 つもルートとして解析できない場合は
-/// エラーにする。空のルートストアでハンドシェイクを続けると、ピアの証明書を検証できない
-/// まま接続することになるため、ここで失敗させる。
-fn system_roots() -> Result<rustls::RootCertStore> {
-    let native = rustls_native_certs::load_native_certs();
-    roots_from_native_certs(native.certs, &native.errors)
-}
-
-/// `load_native_certs()` の結果からルートストアを作る
-fn roots_from_native_certs(
-    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
-    errors: &[rustls_native_certs::Error],
-) -> Result<rustls::RootCertStore> {
-    if certs.is_empty() {
-        // 読み込みに失敗した理由があれば添える。環境変数やパスの情報であり機密値ではない
-        let reason = if errors.is_empty() {
-            "the platform certificate store is empty".to_string()
-        } else {
-            native_cert_error_text(errors)
-        };
-        return Err(TransportError::Internal(format!(
-            "failed to load system root certificates: {reason}"
-        )));
-    }
-    // 一部のソースだけ読めなかった場合も、黙って捨てずに警告する
-    if !errors.is_empty() {
-        tracing::warn!(
-            "Failed to load some system root certificate sources: {}",
-            native_cert_error_text(errors)
-        );
-    }
-    let mut roots = rustls::RootCertStore::empty();
-    let (added, ignored) = roots.add_parsable_certificates(certs);
-    if ignored > 0 {
-        tracing::warn!(
-            "Ignored {ignored} system root certificate(s) that could not be parsed as a certificate"
-        );
-    }
-    if added == 0 {
-        return Err(TransportError::Internal(
-            "failed to load system root certificates: no loaded certificate could be parsed as a root"
-                .to_string(),
-        ));
-    }
-    Ok(roots)
-}
-
-/// `load_native_certs()` の読み込みエラーを 1 つの文字列にまとめる
-fn native_cert_error_text(errors: &[rustls_native_certs::Error]) -> String {
-    errors
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 /// 証明書を検証しない `ServerCertVerifier` (開発用)
@@ -231,51 +169,86 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
 
 #[cfg(test)]
 mod tests {
+    use base64ct::{Base64, Encoding};
+
     use super::*;
 
-    /// システムルートを 1 つも読み込めない場合はエラーになる
+    /// 信頼ストアにない自己署名証明書を既定で拒否する
     ///
-    /// 空のルートストアのまま接続すると証明書を検証できない。検証をスキップする
-    /// 経路へフォールバックせず、接続の前にエラーにすること。
-    #[test]
-    fn system_roots_rejects_an_empty_store() {
-        let error = roots_from_native_certs(Vec::new(), &[])
-            .expect_err("ルートが 1 つも無ければエラーになること");
-        assert!(
-            error.to_string().contains("failed to load system root"),
-            "システムルートの読み込み失敗として返ること: {error}"
+    /// OS の信頼ストアに追加していない自己署名証明書を提示し、三つの経路を実際の
+    /// TLS ハンドシェイクで比較する。接続が成立する経路では ALPN も確認する。
+    #[tokio::test]
+    async fn untrusted_server_requires_explicit_trust_or_insecure() {
+        let alpn = b"h2";
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("自己署名証明書を生成できること");
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            Base64::encode_string(certified.cert.der().as_ref())
         );
-    }
+        let mut config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    certified.signing_key.serialize_der().into(),
+                ),
+            )
+            .expect("サーバー証明書を設定できること");
+        config.alpn_protocols = vec![alpn.to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ループバックで待ち受けられること");
+        let addr = listener
+            .local_addr()
+            .expect("待ち受けアドレスを取得できること");
 
-    /// 読み込めた証明書が解析できない場合もエラーになる
-    ///
-    /// `load_native_certs()` が壊れた DER を返しても、ルートが 0 件なら検証は成立しない。
-    #[test]
-    fn system_roots_rejects_unparsable_certificates() {
-        let error = roots_from_native_certs(
-            vec![rustls::pki_types::CertificateDer::from(vec![
-                0x00, 0x01, 0x02,
-            ])],
-            &[],
-        )
-        .expect_err("解析できない証明書しか無ければエラーになること");
-        assert!(
-            error.to_string().contains("failed to load system root"),
-            "システムルートの読み込み失敗として返ること: {error}"
-        );
-    }
+        for (ca, insecure) in [(None, false), (Some(pem.as_str()), false), (None, true)] {
+            let config = build_client_config(ca, insecure, alpn)
+                .expect("クライアントの TLS 設定を構築できること");
+            let connector = tokio_rustls::TlsConnector::from(config);
+            let name = rustls::pki_types::ServerName::try_from("localhost")
+                .expect("サーバー名を解析できること");
+            let (client, server) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(
+                        async {
+                            let tcp = tokio::net::TcpStream::connect(addr)
+                                .await
+                                .expect("TCP 接続を確立できること");
+                            connector.connect(name, tcp).await
+                        },
+                        async {
+                            let (tcp, _) =
+                                listener.accept().await.expect("TCP 接続を受理できること");
+                            acceptor.accept(tcp).await
+                        },
+                    )
+                })
+                .await
+                .expect("ハンドシェイクの結果を取得できること");
 
-    /// 証明書検証を無効化した設定でも ALPN は指定どおりになる
-    ///
-    /// 開発用の経路でも ALPN を落とすとハンドシェイクの交渉結果が変わってしまう。
-    #[test]
-    fn insecure_config_keeps_the_alpn() {
-        let config =
-            build_client_config(None, true, b"moqt-23").expect("検証を無効化した設定を作れること");
-        assert_eq!(
-            config.alpn_protocols,
-            vec![b"moqt-23".to_vec()],
-            "ALPN が指定した値になること"
-        );
+            if ca.is_none() && !insecure {
+                let error = client.expect_err("既定の検証で自己署名証明書を拒否すること");
+                assert!(
+                    matches!(
+                        error
+                            .get_ref()
+                            .and_then(|e| e.downcast_ref::<rustls::Error>()),
+                        Some(rustls::Error::InvalidCertificate(_))
+                    ),
+                    "接続は証明書の検証で失敗すること: {error}"
+                );
+            } else {
+                let tls = client.expect("明示した設定では TLS 接続が成立すること");
+                assert_eq!(
+                    tls.get_ref().1.alpn_protocol(),
+                    Some(alpn.as_slice()),
+                    "指定した ALPN を交渉すること"
+                );
+                assert!(server.is_ok(), "サーバーでも TLS 接続が成立すること");
+            }
+        }
     }
 }

@@ -945,13 +945,13 @@ impl WtClient {
     /// 現在のローカル SETTINGS と peer SETTINGS だけで決まり、前回接続の値には依存しない
     /// (draft-ietf-webtrans-http3-17 §3.2 / §7.1)。
     /// 証明書の検証方法は `ClientConfig` に従う。CA 証明書も `insecure()` も指定されていない
-    /// 場合は、OS のシステムルートストアで検証する (WebTransport over HTTP/3 の ALPN は
-    /// `h3` (RFC 9114 §3.1) を使う)。
+    /// 場合は `rustls-platform-verifier` で検証する。WebTransport over HTTP/3 の ALPN は
+    /// `h3` (RFC 9114 §3.1) を使う。
     ///
     /// # Errors
     ///
-    /// システムルートストアからルートを 1 つも読み込めない場合、CA 証明書を読み込めない
-    /// 場合、QUIC / TLS / HTTP/3 の確立に失敗した場合に [`TransportError`] になる。
+    /// TLS 設定の構築、または QUIC / TLS / HTTP/3 の確立に失敗した場合は
+    /// [`TransportError`] を返す。
     pub async fn connect(config: ClientConfig, path: &str) -> Result<WtSession> {
         let tls = crate::tls::build_client_config(
             config.ca_cert_pem.as_deref(),
