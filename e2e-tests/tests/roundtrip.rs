@@ -465,7 +465,7 @@ async fn start_subscriber(
             config,
             moq_sub::pipeline::PipelineIo {
                 frame_tx,
-                audio_tx,
+                audio_tx: audio_tx.into(),
                 display_backlog: Arc::clone(&backlog),
                 target_latency_ms,
                 video_subscribed,

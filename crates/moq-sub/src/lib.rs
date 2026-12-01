@@ -6,12 +6,13 @@
 //!
 //! 呼び出し側は [`cli::Config`] を組み立て、デコード済みフレームを受け取るチャネル、
 //! `tokio_metrics::TaskMonitor`、`tokio_utils::ShutdownMonitor`、表示待ちフレーム数、
-//! 再生側の終了通知を用意して [`pipeline::run`] を起動する。再生を行わない呼び出し側は
-//! 受け取ったフレームを破棄すればよい (SDL プレイヤーは lib に含まれない)。
+//! 再生側の終了通知を用意して [`pipeline::run`] を起動する。音声は再生用の有界キュー
+//! ([`audio_playout_queue::channel`]) と、全フレームを読むためのチャネルを選べる。
 //!
 //! draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02 に準拠。
 
 // 呼び出し側が設定を組み立て、デコード済みフレームを受け取るために公開する
+pub mod audio_playout_queue;
 pub mod cli;
 pub mod error;
 pub(crate) mod group_switch;

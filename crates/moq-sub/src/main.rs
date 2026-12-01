@@ -23,6 +23,7 @@
 
 use std::collections::VecDeque;
 
+use moq_sub::audio_playout_queue::{self, AudioPlayoutReceiver, MAX_PENDING_AUDIO_FRAMES};
 use moq_sub::{DecodedAudioFrame, DecodedVideoFrame, cli, error, pipeline, wall_clock_us};
 use shiguredo_moqt::loc::TimestampKind;
 use shiguredo_moqt::name::serialize_namespace;
@@ -143,9 +144,9 @@ fn main() {
     let shutdown = tokio_utils::ShutdownController::new();
     let shutdown_monitor = shutdown.subscribe();
 
-    // デコード済みフレーム用チャネル (映像 / 音声)
+    // 復号済みフレームの送り先。音声は予約前に長く溜めず、新しく復号した音を優先する。
     let (frame_tx, frame_rx) = std::sync::mpsc::channel::<DecodedVideoFrame>();
-    let (audio_tx, audio_rx) = std::sync::mpsc::channel::<DecodedAudioFrame>();
+    let (audio_tx, audio_rx) = audio_playout_queue::channel();
 
     // プレイヤーの終了 (ウィンドウを閉じた等) を pipeline へ伝える。--no-play では送信せず、
     // pipeline が Ctrl+C や切断で終わるまで sender を保持する。
@@ -782,6 +783,18 @@ fn percentile_log(percentiles: Option<SamplePercentiles>) -> String {
     )
 }
 
+/// 復号完了から再生予約の入口までの待ちと、予約前に捨てた音をログ用に整形する
+fn decoded_audio_queue_log(audio_rx: &AudioPlayoutReceiver, waits: &SampleWindow) -> String {
+    let drops = audio_rx.drops();
+    format!(
+        "decode_to_schedule=({}) decoded_queue_dropped_overflow={} decoded_queue_dropped_expired={} decoded_queue_dropped_ms={}",
+        percentile_log(waits.percentiles()),
+        drops.overflow,
+        drops.expired,
+        drops.pcm.as_millis(),
+    )
+}
+
 /// 映像の表示の選択の計器
 ///
 /// `dropped` は提示しなかったフレームの数、`draw_late` は目標に合うフレームが無くて遅れて
@@ -1082,7 +1095,7 @@ fn should_smooth_splice(total_gap_us: i64, media_gap_us: i64, duration_us: i64) 
 fn run_raw_player(
     namespace: &str,
     video_rx: std::sync::mpsc::Receiver<DecodedVideoFrame>,
-    audio_rx: std::sync::mpsc::Receiver<DecodedAudioFrame>,
+    audio_rx: AudioPlayoutReceiver,
     display_backlog: std::sync::Arc<std::sync::atomic::AtomicI64>,
     target_latency_ms: std::sync::Arc<std::sync::atomic::AtomicI64>,
     video_subscribed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1120,13 +1133,15 @@ fn run_raw_player(
     // 表示の tick (ループ 1 回) の周期を実測し、目標表示時刻・許容幅・遅れの上限を決める
     let mut video_display = VideoDisplayPeriod::new();
 
-    // 音声は受信したその場で鳴らす時刻を決めて積む。積んだ順に鳴る FIFO であるため、
-    // 最初の音の開始時刻に達するまでのフレームは再生機器の内部キューに先行バッファとして
-    // 溜まる。順番・詰め・伸長・隙間はスケジューラが決め、その結果をここへ集める
+    // 復号後のキューから取り出した音は、その場で鳴らす時刻を決めて再生機器の FIFO に積む。
+    // 最初の音の開始時刻に達するまでの分は、機器の内部キューに先行バッファとして溜まる。
+    // 順番・詰め・伸長・隙間はスケジューラが決め、その結果をここへ集める
     let mut audio_state = AudioPlayoutAssembly::new();
     // 前回のログ以降に観測した再生機器のバッファ量の最小値 (ミリ秒)。枯れに近づいたかを
     // ログで読むために残す。再生を開始する前はバッファ量に意味が無いため数えない
     let mut player_buffer_min_ms: Option<f64> = None;
+    // 復号完了から予約処理に渡すまでの待ち時間。再生予定との差や機器のバッファ量とは別に測る。
+    let mut decoded_audio_waits = SampleWindow::default();
     let mut last_audio_log = std::time::Instant::now();
 
     // wall-clock PTS: 再生開始からの経過時間を映像 PTS として使用する
@@ -1445,16 +1460,16 @@ fn run_raw_player(
             }
         }
 
-        // 音声は毎ループ溜まっている分をすべて取り出す。1 回に 1 件しか取り出さないと、
-        // バーストで届いた音を積むのが遅れて出力が枯れる。時間軸への観測には復号の
-        // 完了時刻を使う。player スレッドが取り出した時刻はループの揺れを含み、
-        // 遅延の学習を乱すためである
-        loop {
+        // バーストで届いた音も溜め直さないよう、1 回にキューの容量まで取り出す。取り出し中に
+        // 補充が続いても次のループで映像を処理でき、待ちが長い音はその都度キューで捨てる。
+        // 時間軸は復号完了の壁時計を観測し、ここで測る待ち時間を遅延の学習へ入れない。
+        for _ in 0..MAX_PENDING_AUDIO_FRAMES {
             match audio_rx.try_recv() {
-                Ok(audio) => {
+                Ok((audio, wait)) => {
                     audio_chunk_count += 1;
                     if let Some(audio_player) = audio_player.as_ref() {
                         if has_audio_frames(&audio) {
+                            decoded_audio_waits.push(wait.as_micros() as i64);
                             let now_us = wall_clock_us();
                             // 時間軸への観測は、順序が逆転した古い音でないことを確かめて
                             // から play_decoded_audio が行う (古い音で到着の分布を学習しない)
@@ -1484,9 +1499,7 @@ fn run_raw_player(
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    // 保持キューは無く、届いたフレームはすべて再生機器へ積み終えている。
-                    // 末尾の音を捨てないための吐き出しは要らないため、切断を知らせるだけに
-                    // する
+                    // 予約前のキューが空になってから切断が返る。SDL に積んだ音は停止時に鳴らし切る。
                     if !audio_disconnected {
                         tracing::info!("Audio channel disconnected");
                         audio_disconnected = true;
@@ -1543,7 +1556,7 @@ fn run_raw_player(
                     .take()
                     .map_or_else(|| "none".to_string(), |min| format!("{min:.0}ms"));
                 tracing::info!(
-                    "Audio jitter buffer: player_buffer={:.0}ms player_buffer_min={} dropped={} concealed={}ms concealments={} compressed={}ms expanded={}ms skew_us={} audio_output_skew={} {}",
+                    "Audio jitter buffer: player_buffer={:.0}ms player_buffer_min={} dropped={} concealed={}ms concealments={} compressed={}ms expanded={}ms skew_us={} audio_output_skew={} {} {}",
                     audio_player.stats().audio_buffer_ms,
                     player_buffer_min,
                     audio_state.scheduler.drops(),
@@ -1553,8 +1566,10 @@ fn run_raw_player(
                     audio_state.scheduler.expanded_us() / 1000,
                     skew_us,
                     audio_output_skew,
+                    decoded_audio_queue_log(&audio_rx, &decoded_audio_waits),
                     audio_state.log_fields(&timeline, now_us),
                 );
+                decoded_audio_waits.clear();
             }
         }
 
@@ -1637,7 +1652,8 @@ fn run_raw_player(
         });
         audio_state.record_stopped(stopped_us, stopped_position_us);
         tracing::info!(
-            "Audio playout stopped: {}",
+            "Audio playout stopped: {} {}",
+            decoded_audio_queue_log(&audio_rx, &decoded_audio_waits),
             audio_state.log_fields(&timeline, stopped_us)
         );
         if let Some(audio_player) = audio_player.as_ref()

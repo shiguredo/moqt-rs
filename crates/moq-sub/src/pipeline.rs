@@ -70,6 +70,7 @@ use shiguredo_moqt::{
     stream::fetch::FetchHeader, track_properties::TrackProperties,
 };
 
+use crate::audio_playout_queue::AudioFrameSender;
 use crate::cli::Config;
 use crate::decoder::{self, AudioDecoder, DecodedAudioFrame, DecodedVideoFrame};
 use crate::error::{Error, Result};
@@ -472,7 +473,7 @@ fn subgroup_object_location(header: &SubgroupHeader, object: &DecodedSubgroupObj
 /// 送出、録画、catch-up の観測をしない。
 struct AudioDelivery<'a> {
     /// デコード済み音声フレームの送り先
-    audio_tx: &'a std::sync::mpsc::Sender<DecodedAudioFrame>,
+    audio_tx: &'a AudioFrameSender,
     /// Audio Config の処理 (Opus は検証、AAC は非解釈) を試みた session の世代
     /// (購読で 1 つ共有する)
     ///
@@ -692,9 +693,9 @@ impl AudioDelivery<'_> {
                 return true;
             }
         };
-        // 復号の出力が揃った時刻を測り、フレームへ載せる。受信側のプレイヤーは時間軸を
-        // この時刻で観測するため、プレイヤースレッドがキューから取り出した時刻を混ぜない
-        // (復号と無関係なスレッドの揺れが遅延学習へ入る)
+        // 復号の出力が揃った時点で 2 つの時計を読む。壁時計は A/V の観測に使い、
+        // 単調時計は再生予約までの待ち時間に使う。プレイヤー側の滞留を A/V の学習に混ぜない。
+        let decoded_at = Instant::now();
         let decoded_us = crate::wall_clock_us();
         // サンプルレートとチャンネル数はデコーダの出力を使う。AAC は AudioToolbox の出力が
         // ステレオ固定で catalog の channelConfig と食い違うことがあるが、そのまま再生を
@@ -755,7 +756,7 @@ impl AudioDelivery<'_> {
             decoded_us,
             timestamp_kind,
         };
-        self.audio_tx.send(frame).is_ok()
+        self.audio_tx.send(frame, decoded_at)
     }
 }
 
@@ -1231,7 +1232,7 @@ struct StreamTaskContext {
     /// デコード済み映像フレームの送り先
     frame_tx: std::sync::mpsc::Sender<DecodedVideoFrame>,
     /// デコード済み音声フレームの送り先
-    audio_tx: std::sync::mpsc::Sender<DecodedAudioFrame>,
+    audio_tx: AudioFrameSender,
     /// このタスクが処理する stream の通し番号
     stream_num: u64,
     /// 表示待ちの映像フレーム数
@@ -2659,7 +2660,7 @@ struct RequestMigrationShared {
     /// デコード済み映像フレームの送り先 (main ループと同じプレイヤーへ渡す)
     frame_tx: std::sync::mpsc::Sender<DecodedVideoFrame>,
     /// デコード済み音声フレームの送り先 (main ループと同じプレイヤーへ渡す)
-    audio_tx: std::sync::mpsc::Sender<DecodedAudioFrame>,
+    audio_tx: AudioFrameSender,
     /// catalog の更新を main ループへ渡すチャネル (state は main ループが所有する)
     catalog_tx: tokio::sync::mpsc::Sender<MsfCatalogObject>,
     /// 書式違反によるセッション終了を main ループへ依頼するチャネル
@@ -3626,7 +3627,7 @@ struct DatagramTaskContext {
     /// 書式違反によるセッション終了を main ループへ依頼するチャネル
     termination_tx: tokio::sync::mpsc::Sender<SessionError>,
     /// デコード済み音声フレームの送り先
-    audio_tx: std::sync::mpsc::Sender<DecodedAudioFrame>,
+    audio_tx: AudioFrameSender,
     /// 受信側の音声の追いつき (購読で 1 つ共有する)
     audio_catch_up: std::sync::Arc<std::sync::Mutex<AudioReceiveCatchUp>>,
     /// 音声の購読境界と送出順の判定 (購読で 1 つ共有する)
@@ -3861,7 +3862,7 @@ struct RuntimeSetup<'a> {
     /// デコード済み映像フレームの送り先
     frame_tx: std::sync::mpsc::Sender<DecodedVideoFrame>,
     /// デコード済み音声フレームの送り先
-    audio_tx: std::sync::mpsc::Sender<DecodedAudioFrame>,
+    audio_tx: AudioFrameSender,
     /// 表示待ちの映像フレーム数
     display_backlog: std::sync::Arc<std::sync::atomic::AtomicI64>,
     /// graceful shutdown の契機を受信する monitor
@@ -4597,7 +4598,7 @@ struct ChannelSetupInputs<'a> {
     /// Track Alias から track 種別を引く表 (Arc で共有する前のもの)
     track_map: HashMap<u64, TrackKind>,
     /// デコード済み音声フレームの送り先
-    audio_tx: &'a std::sync::mpsc::Sender<DecodedAudioFrame>,
+    audio_tx: &'a AudioFrameSender,
     /// 購読で共有する音声デコーダ
     audio_decoder: Option<std::sync::Arc<tokio::sync::Mutex<AudioDecoder>>>,
     /// 音声のサンプルレートとチャンネル数
@@ -5547,7 +5548,7 @@ struct PipelineState {
     /// デコード済み映像フレームの送り先
     frame_tx: std::sync::mpsc::Sender<DecodedVideoFrame>,
     /// デコード済み音声フレームの送り先
-    audio_tx: std::sync::mpsc::Sender<DecodedAudioFrame>,
+    audio_tx: AudioFrameSender,
     /// 表示待ちの映像フレーム数
     display_backlog: std::sync::Arc<std::sync::atomic::AtomicI64>,
     /// 再生するか
@@ -5702,7 +5703,9 @@ pub struct PipelineIo {
     /// デコード済み映像フレームの送り先
     pub frame_tx: std::sync::mpsc::Sender<DecodedVideoFrame>,
     /// デコード済み音声フレームの送り先
-    pub audio_tx: std::sync::mpsc::Sender<DecodedAudioFrame>,
+    ///
+    /// CLI は再生専用の有界キューを使う。すべての復号出力が必要なら通常のチャネルを渡せる。
+    pub audio_tx: AudioFrameSender,
     /// 表示待ちの映像フレーム数
     ///
     /// 閾値を超えると古い group を捨てる。録画中は読み切って保存するため捨てない。
@@ -15714,6 +15717,15 @@ mod tests {
         raw
     }
 
+    /// 再生予約を行わず、すべての復号出力を検査するためのチャネルを作る
+    fn test_audio_channel() -> (
+        AudioFrameSender,
+        std::sync::mpsc::Receiver<DecodedAudioFrame>,
+    ) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        (sender.into(), receiver)
+    }
+
     /// テスト用: 音声 Object を配送する `AudioDelivery` を作る
     ///
     /// catalog は 48 kHz / 1ch の Opus を宣言しているものとする。`recorder` が `None` のときは
@@ -15721,7 +15733,7 @@ mod tests {
     /// `AudioDelivery` より長く保持する。`session_generation` はこの配送経路が読む session の
     /// 世代であり、`audio_config_validated_generation` と比べて Audio Config の処理可否を決める。
     fn test_audio_delivery<'a>(
-        audio_tx: &'a std::sync::mpsc::Sender<DecodedAudioFrame>,
+        audio_tx: &'a AudioFrameSender,
         audio_config_validated_generation: &'a std::sync::atomic::AtomicU64,
         session_generation: u64,
         termination_tx: &'a tokio::sync::mpsc::Sender<SessionError>,
@@ -15769,7 +15781,7 @@ mod tests {
             "header の消費バイト数より後ろが payload であること"
         );
 
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -16011,7 +16023,7 @@ mod tests {
     /// セッション終了の対象とする MUST を定める。datagram 経路も stream 経路と同じ扱いにする。
     #[tokio::test]
     async fn audio_delivery_requests_session_termination_on_malformed_loc_properties() {
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -16075,7 +16087,7 @@ mod tests {
     /// セッション終了を依頼せず、この Object だけを捨てて配送を続ける。
     #[tokio::test]
     async fn audio_delivery_does_not_request_session_termination_on_malformed_track() {
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -16117,7 +16129,7 @@ mod tests {
     /// Property types"。
     #[tokio::test]
     async fn audio_delivery_accepts_unknown_duplicate_loc_properties() {
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -16253,7 +16265,7 @@ mod tests {
 
         let packet = encode_opus_silence(48_000, 1);
         let properties = audio_loc_properties(960, 48_000, Some(&opus_head(48_000, 1)));
-        let (audio_tx, _audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, _audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, _termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -16341,6 +16353,61 @@ mod tests {
             .await
     }
 
+    /// 再生側が止まっている間も復号を続け、再開時には新しい音から鳴らせること
+    #[tokio::test]
+    async fn audio_delivery_keeps_the_newest_pcm_when_playout_falls_behind() {
+        let packet = encode_opus_silence(48_000, 1);
+        let (audio_tx, audio_rx) = crate::audio_playout_queue::channel();
+        let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
+        let (termination_tx, _termination_rx) = tokio::sync::mpsc::channel(1);
+        let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
+        let delivery_order = std::sync::Mutex::new(AudioDeliveryOrder::new(None));
+        let delivery = test_audio_delivery(
+            &audio_tx,
+            &audio_config_validated_generation,
+            1,
+            &termination_tx,
+            &catch_up,
+            &delivery_order,
+            None,
+        );
+        let mut decoder =
+            AudioDecoder::build("opus", 48_000, 1).expect("Opus デコーダを生成できること");
+
+        // 取り出さないまま 20 ms の実 Opus を 10 件復号し、再生前に PCM を溜める。
+        let locations: Vec<_> = (1..=10).map(|group| loc(group, 0)).collect();
+        for (index, &location) in locations.iter().enumerate() {
+            let pts_us = i64::try_from(index).expect("添字を変換できること") * 20_000;
+            assert!(
+                deliver_audio_at(&delivery, &mut decoder, Some(location), pts_us, &packet).await,
+                "再生待ちの上限を超えても音声の受信を続けること"
+            );
+        }
+
+        let ready: Vec<_> = std::iter::from_fn(|| audio_rx.try_recv().ok())
+            .map(|(frame, _)| frame.location.expect("音声 Object の位置が残ること"))
+            .collect();
+        let drops = audio_rx.drops();
+        assert!(ready.len() <= 8, "再生待ちに 160 ms を超えて残さないこと");
+        if drops.expired == 0 {
+            assert_eq!(ready, locations[2..], "古い 2 件だけを捨てること");
+        } else {
+            // テストの実行中にも、スレッドが一時停止されれば待ち時間超過で捨てる。
+            assert!(
+                ready
+                    .iter()
+                    .all(|location| locations[2..].contains(location))
+                    && ready.windows(2).all(|pair| pair[0] < pair[1]),
+                "追加の破棄があっても、古い音へ戻らず順序を守ること"
+            );
+        }
+        assert_eq!(
+            ready.len() as u64 + drops.overflow + drops.expired,
+            locations.len() as u64,
+            "受け取ったか、滞留対策で捨てた音として全件を数えること"
+        );
+    }
+
     /// 同じ識別子の音声 Object の 2 回目は録画も復号も送出もしないこと
     ///
     /// datagram は再送されない (RFC 9221 §3) ため、損失に備えて publisher が同じ Object を
@@ -16367,7 +16434,7 @@ mod tests {
         let recorder_sender = recorder.sender();
 
         let packet = encode_opus_silence(48_000, 1);
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -16648,7 +16715,7 @@ mod tests {
     #[tokio::test]
     async fn audio_delivery_does_not_send_objects_older_than_the_delivered_one() {
         let packet = encode_opus_silence(48_000, 1);
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -16742,7 +16809,7 @@ mod tests {
     #[tokio::test]
     async fn audio_delivery_preserves_a_backward_wall_clock_step_in_location_order() {
         let packet = encode_opus_silence(48_000, 1);
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, _termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -16904,7 +16971,7 @@ mod tests {
     #[tokio::test]
     async fn audio_delivery_does_not_send_objects_before_the_subscription_boundary() {
         let packet = encode_opus_silence(48_000, 1);
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -17083,7 +17150,7 @@ mod tests {
     #[tokio::test]
     async fn audio_delivery_passes_the_input_lag_to_the_catch_up() {
         let packet = encode_opus_silence(48_000, 1);
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -17185,7 +17252,7 @@ mod tests {
     #[tokio::test]
     async fn audio_delivery_sends_objects_when_there_is_no_boundary() {
         let packet = encode_opus_silence(48_000, 1);
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -17244,7 +17311,7 @@ mod tests {
             .encode()
             .expect("LOC プロパティを encode できること");
 
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -17329,7 +17396,7 @@ mod tests {
         let boundary_below_payload = b"boundary-before-live";
         let live_payload = b"live";
 
-        let (audio_tx, _audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, _audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, _termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -17480,7 +17547,7 @@ mod tests {
     #[tokio::test]
     async fn audio_delivery_drops_reordered_live_objects_after_the_boundary() {
         let packet = encode_opus_silence(48_000, 1);
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = test_audio_channel();
         let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -18901,7 +18968,7 @@ mod tests {
         /// 確認する。
         #[tokio::test]
         async fn old_session_audio_config_does_not_validate_the_new_generation() {
-            let (audio_tx, _audio_rx) = std::sync::mpsc::channel();
+            let (audio_tx, _audio_rx) = test_audio_channel();
             let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
             let (termination_tx, _termination_rx) = tokio::sync::mpsc::channel(1);
             let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
@@ -19912,7 +19979,7 @@ mod tests {
             /// 設定をテストから有効にするために使う。
             fn start_with_config(config: Config) -> Self {
                 let (frame_tx, frame_rx) = std::sync::mpsc::channel();
-                let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+                let (audio_tx, audio_rx) = test_audio_channel();
                 let (player_stop_tx, player_stop_rx) = tokio::sync::oneshot::channel();
                 let shutdown = tokio_utils::ShutdownController::new();
                 let shutdown_monitor = shutdown.subscribe();
