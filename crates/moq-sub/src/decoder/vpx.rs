@@ -71,9 +71,10 @@ impl VpxDecoder {
                 v,
                 width: w as i32,
                 height: h as i32,
-                // Timestamp は Object の Properties から pipeline が載せる
+                // 媒体時刻と復号の完了時刻は pipeline が配送時に載せる
                 timestamp_us: None,
                 timestamp_kind: TimestampKind::None,
+                decoded_us: 0,
             });
         }
         Ok(frames)

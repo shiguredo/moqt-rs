@@ -194,7 +194,7 @@ FILL_PARAMETERS 付き SUBSCRIBE (§3.5 の「現在 Group から参加」) も�
 - 映像は `SUBSCRIBE_OK` の Largest Object を購読の境界にする。境界以下 (境界と同じ位置を含む) の映像は購読より前に publish された分であり、再生する場合は復号はするが表示しない。relay が cache から再送する購読前の Object (replay) と、FETCH で遡った Group の Object がこれに当たる
 - 境界以降のフレームが境界以下のフレームを参照しうるため、再生する場合は復号を落とさない (moqt-js の CatchUpGate と同じ扱い)。取得した Group が復号中の Group より古い場合は、復号順の判定により復号しない。再生しない指定と、表示待ち超過で復号器を捨てた場合は復号もしない
 - 録画は境界の判定より前に行うため、replay が運ぶキーフレームは従来どおり録画の基準になり、録画の先頭には購読前のフレームが残りうる。境界の位置の Object は FETCH の応答に含まれうるほか、replay が同じ位置から再送することもあるが、どちらも境界以下として落ちるため二重に表示されない
-- 音声は `SUBSCRIBE_OK` の Largest Object を購読の境界にする。境界以下の音声は購読より前に publish された分であり、Audio Config の検証だけを行い、送出も録画も復号もしない (境界の位置の Object は live と replay の両方で届きうるため、二重送出を防ぐ)。境界より後の live の音声は TIMESTAMP の順で送出し、並び替わって届いた古い音声は送出しない (draft-ietf-moq-transport-23 §2.2 (Subgroups) / §2.3.1 (Group IDs))
+- 音声は `SUBSCRIBE_OK` の Largest Object を購読の境界にする。境界以下の音声は購読より前に publish された分であり、Audio Config の検証だけを行い、送出も録画も復号もしない (境界の位置の Object は live と replay の両方で届きうるため、二重送出を防ぐ)。境界より後は Object の位置で遅着を判定し、位置を比較できない場合だけ TIMESTAMP を使う。Object の位置は再生の予約まで引き継ぐため、配送順には前進している音声の TIMESTAMP の補正を、古い音声の遅着と区別できる
 - 音声の明示 FETCH は発行しない。実 relay での計測 (起動時・`node.drain_sessions` による session 移行・request stream 単位の再発行の 3 経路) で、音声 FETCH が届ける Object はすべて購読境界で落ちるか、購読側がすでに受け取っており、起動時間・再生・録画のいずれにも寄与しなかった
   - 起動時は `SUBSCRIBE_OK` の Largest Object が境界になるため、FETCH で遡る範囲の Object はすべて境界以下になる
   - session 移行では、relay が GOAWAY の Timeout まで購読を維持して配送を続け、切替時の境界は「切り替え直前に読み直した最後の受信位置」になる。FETCH の range の終端は再購読時の Largest Object であり、移行に時間がかかるほど「最後の受信位置」より前になるため、FETCH の Object はすべて境界以下になる
@@ -231,7 +231,7 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
   - `not_shown`: 提示しなかったフレームの数 (遅れ、同じ表示周期に重なった分を含む)
   - `draw_late`: 目標に合うフレームが無く、遅れて提示した回数
   - `enqueue_to_render=(p50=... p95=... max=...)`: 投入から描画を観測するまでの遅れ
-  - `presentation_residual=(p50=... p95=... max=...)`: 記録した表示時刻 − 時間軸が決めた表示時刻
+  - `presentation_residual=(p50=... p95=... max=...)`: 描画を観測した時刻 − 選択時の表示予定。表示予定がない映像や、表示予定を決めた後に時間軸を取り直した映像は含めない
 - `Audio jitter buffer:` 行 (5 秒ごと) と `Audio playout drained:` / `Audio playout stopped:` 行: 音声の予算 (`jitter_ms` / `output_lead_ms` / `target_ms`)、不感帯、詰め・補間・伸長の量、穴とアンダーラン、理由別に鳴らさなかった音 (`missed_stale_media` は順序が逆転した古い音)、停止時の drain の結果
   - `audio_output_skew`: 最後に提示した映像と、その提示時刻に鳴っていた音声の媒体時刻の差 (音声が先行していれば正、マイクロ秒)。括弧内は照合した音声の位置が実音 (`real`) か欠落中の補間 (`concealed`) か。位置が分からないときは `none`
 - 映像を選ぶ目標は、その提示時刻に鳴る音声の媒体位置 (欠落中の補間の位置を含む) で、表示周期の半分と 20 ms の小さい方まで補正する。catalog の `targetLatency` があるとき、音声と映像の基準を共有していないとき、音声の出力が止まっているときは補正しない

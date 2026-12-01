@@ -86,7 +86,7 @@ const AUDIO_DRAIN_POLL_US: i64 = 25_000;
 /// (`getOutputTimestamp()`) の観測がこの時間より古いと、描画位置を映像の選択目標の補正にも
 /// A/V の照合にも使わない。moqt-rs は `raw_player` の再生サンプル数が最後に進んだ時刻で
 /// 同じ判定をする。
-const AUDIO_OUTPUT_STALL_US: i64 = 250_000;
+const AUDIO_OUTPUT_STALL_US: u64 = 250_000;
 
 /// 隙間の材料化と時間伸長へ渡す、直前の実音の履歴の長さ (マイクロ秒)
 ///
@@ -345,7 +345,7 @@ const VIDEO_PRESENTATION_LATENCY_TICKS: i64 = 1;
 ///
 /// raw_player は映像のキュー先頭から 1 フレームずつ描画し、キュー上限を超えた分と再生時計
 /// から遅れすぎた分は先頭から捨てる。どのフレームが実際に描画されたかを知るために、投入した
-/// フレームの TIMESTAMP と投入時刻を投入順に保持し、`stats()` が示す描画数・破棄数の差分を
+/// フレームの表示予定と投入時刻を投入順に保持し、`stats()` が示す描画数・破棄数の差分を
 /// 先頭から取り除く。描画を観測したフレームは、推定表示時刻ではなく観測した時刻で時間軸へ
 /// 記録する。
 ///
@@ -380,21 +380,29 @@ struct VideoPlayoutAccounting {
 
 /// プレイヤーへ投入して、まだ描画・破棄を観測していないフレーム
 struct PendingVideoFrame {
-    /// 壁時計の TIMESTAMP
-    ///
-    /// TIMESTAMP の無いフレームも、描画・破棄の差分とキューの位置をずらさないために
-    /// `None` として積む。時間軸へ記録するのは `Some` のフレームだけである。
-    timestamp_us: Option<i64>,
+    /// 選択時の表示予定。到着順で提示するフレームでも、描画会計の位置を保つために積む
+    presentation: Option<TimedVideoPresentation>,
     /// 投入した時刻 (単調増加マイクロ秒)。投入から描画を観測するまでの遅れを測る
     enqueued_us: u64,
 }
 
 /// [`VideoPlayoutAccounting::observe`] が返す、描画を観測したフレーム
 struct RenderedVideoFrame {
-    /// 壁時計の TIMESTAMP (時間軸へ記録するのは `Some` のフレームだけ)
-    timestamp_us: Option<i64>,
+    /// 選択時の表示予定。到着順で提示したフレームは `None`
+    presentation: Option<TimedVideoPresentation>,
     /// 投入から描画を観測するまでの遅れ (マイクロ秒)
     enqueue_delay_us: u64,
+}
+
+/// 時間軸で表示時刻を決めて選択した映像フレームの予定
+#[derive(Debug, Clone, Copy)]
+struct TimedVideoPresentation {
+    /// フレームの壁時計の TIMESTAMP (マイクロ秒)
+    timestamp_us: i64,
+    /// 選択したときに時間軸が返した表示時刻 (受信側の壁時計、マイクロ秒)
+    planned_us: i64,
+    /// 選択したときの時間軸の世代
+    generation: u64,
 }
 
 /// [`VideoPlayoutAccounting::observe`] が返す、1 回の観測の結果
@@ -435,7 +443,7 @@ impl VideoPlayoutAccounting {
     ///
     /// `now_us` は単調増加する時刻 (マイクロ秒) で、投入から描画を観測するまでの遅れを
     /// 測る起点になる。
-    fn record_enqueue(&mut self, timestamp_us: Option<i64>, now_us: u64) {
+    fn record_enqueue(&mut self, presentation: Option<TimedVideoPresentation>, now_us: u64) {
         self.enqueued_since_render += 1;
         // raw_player はキューが上限に達した状態で投入されると、先頭を 1 枚捨ててから
         // 積む。その破棄は次の `stats()` の差分に現れるため、ここでは FIFO の先頭も
@@ -445,7 +453,7 @@ impl VideoPlayoutAccounting {
             self.unobserved_enqueue_drops += 1;
         }
         self.pending_frames.push_back(PendingVideoFrame {
-            timestamp_us,
+            presentation,
             enqueued_us: now_us,
         });
     }
@@ -481,7 +489,7 @@ impl VideoPlayoutAccounting {
         for _ in 0..rendered {
             if let Some(frame) = self.pending_frames.pop_front() {
                 rendered_frames.push(RenderedVideoFrame {
-                    timestamp_us: frame.timestamp_us,
+                    presentation: frame.presentation,
                     enqueue_delay_us: now_us.saturating_sub(frame.enqueued_us),
                 });
             }
@@ -675,10 +683,9 @@ fn wall_clock_timestamp(frame: &DecodedVideoFrame) -> Option<i64> {
 /// `poll_events` 後の `stats()` 差分で描画を観測する手段がある。推定にすると A/V 同期の
 /// ずれ (`skew_us`) がモデル出力になり、スタールや表示の遅れが映らなくなる。
 ///
-/// 記録した時刻と `present_us` が決めた表示時刻との差 (残差) は、推定の妥当性を読むために
-/// 集計だけする (判定には使わない)。壁時計の TIMESTAMP を持たないフレームは、時間軸の
-/// 実績へは記録しない (音声と対応づけられない) が、投入から描画までの遅れは数える。最後に
-/// 提示した映像が時刻なしであることは時間軸へ知らせ、音声の媒体位置との照合から外す。
+/// 残差は選択のときに決めた表示時刻と比べて集計する。描画を待っている間に時間軸が動いても、
+/// 描画後の時刻を予定に混ぜない。到着順で選んだ映像と旧世代の映像は、音声の媒体位置と
+/// 照合せず、投入から描画までの遅れだけを数える。
 fn record_observed_video_frames(
     rendered: Vec<RenderedVideoFrame>,
     observed_us: i64,
@@ -688,17 +695,16 @@ fn record_observed_video_frames(
 ) {
     for frame in rendered {
         enqueue_delays_us.push(i64::try_from(frame.enqueue_delay_us).unwrap_or(i64::MAX));
-        let Some(timestamp_us) = frame.timestamp_us else {
-            // 時刻の無い映像を提示した。直前の時刻付きの実績を、音声の媒体位置との照合
-            // (`audio_output_skew`) に使い続けない
+        let Some(presentation) = frame
+            .presentation
+            .filter(|presentation| presentation.generation == timeline.generation())
+        else {
+            // 今回の映像が時刻なしである以上、以前の映像を照合に使い続けない
             timeline.record_untimed_video_presentation();
             continue;
         };
-        // 残差は、実績を記録する前の時間軸が決めた表示時刻で測る
-        if let Some(expected_us) = timeline.present_us(Track::Video, timestamp_us) {
-            presentation_residuals_us.push(observed_us.saturating_sub(expected_us));
-        }
-        timeline.record_presentation(Track::Video, timestamp_us, observed_us);
+        presentation_residuals_us.push(observed_us.saturating_sub(presentation.planned_us));
+        timeline.record_presentation(Track::Video, presentation.timestamp_us, observed_us);
     }
 }
 
@@ -1188,6 +1194,23 @@ fn run_raw_player(
             tracing::info!("Applied audio-only playout: {audio_only_now}");
         }
 
+        if let Some(audio_player) = audio_player.as_ref().filter(|_| audio_state.started) {
+            let stats = audio_player.stats();
+            // 新しい復号の出力で同期を更新する前に、古い出力時計の観測を失効させる。
+            // 先に更新すると、古い出力予算を使って基準の共有解除を判定してしまう
+            audio_state.observe_audio_output(
+                &mut timeline,
+                stats.total_samples_played,
+                u32::try_from(stats.sample_rate).unwrap_or(0),
+                wall_clock_us(),
+                start_time.elapsed().as_micros() as u64,
+            );
+            // 再生中のバッファ量の最小値を残す。0 に近づいた深さをログで読む
+            let buffer_ms = stats.audio_buffer_ms;
+            player_buffer_min_ms =
+                Some(player_buffer_min_ms.map_or(buffer_ms, |min| min.min(buffer_ms)));
+        }
+
         if let Some(ref p) = video_player {
             let poll_result = p.poll_events();
             // 実際の描画は poll_events の中で起きる。投入した時点で数えると描画が
@@ -1282,7 +1305,7 @@ fn run_raw_player(
                 // フレームは表示時刻を決められないため、届いた順に表示する
                 let timestamp_us = wall_clock_timestamp(&frame);
                 if let Some(timestamp_us) = timestamp_us {
-                    timeline.observe(Track::Video, wall_clock_us(), timestamp_us);
+                    timeline.observe(Track::Video, frame.decoded_us, timestamp_us);
                 }
                 for dropped in video_buffer.enqueue(frame, timestamp_us, &timeline) {
                     tracing::debug!(
@@ -1318,22 +1341,13 @@ fn run_raw_player(
             let tick_us = wall_clock_us();
             video_display.observe_tick(tick_us);
             let target_us = video_display.target_us(tick_us);
-            let selection_target_us = match audio_player.as_ref() {
-                Some(audio_player) => {
-                    let stats = audio_player.stats();
-                    u32::try_from(stats.sample_rate).map_or(target_us, |sample_rate| {
-                        audio_state.video_selection_target_us(
-                            &timeline,
-                            target_us,
-                            tick_us,
-                            video_display.refresh_us(),
-                            stats.total_samples_played,
-                            sample_rate,
-                        )
-                    })
-                }
-                None => target_us,
-            };
+            let selection_target_us = audio_state.video_selection_target_us(
+                &timeline,
+                target_us,
+                video_display.refresh_us(),
+                start_time.elapsed().as_micros() as u64,
+                applied_target_latency_ms >= 0,
+            );
             let selection = video_buffer.select_nearest(
                 target_us,
                 video_display.tolerance_us(),
@@ -1392,9 +1406,15 @@ fn run_raw_player(
                     // 表示待ちのキューから選んだフレームを、再生側のいまの時刻で渡す
                     let enqueue_us = start_time.elapsed().as_micros() as u64;
                     let pts_us = i64::try_from(enqueue_us).unwrap_or(i64::MAX);
-                    // 対応付けの FIFO へ積む TIMESTAMP は壁時計のときだけにする。メディア
-                    // 時刻のフレームを実績として記録すると、A/V 同期の推定が壊れる
-                    let timestamp_us = wall_clock_timestamp(&frame);
+                    // 壁時計の TIMESTAMP があっても、選択時に表示時刻を決められず到着順で
+                    // 提示したフレームは音声と照合できない (moqt-js の VideoPlayoutSession と同じ)
+                    let presentation = wall_clock_timestamp(&frame)
+                        .zip(selection.draw_presentation_us)
+                        .map(|(timestamp_us, planned_us)| TimedVideoPresentation {
+                            timestamp_us,
+                            planned_us,
+                            generation: timeline.generation(),
+                        });
                     match p.enqueue_video_i420(
                         &frame.y,
                         &frame.u,
@@ -1405,7 +1425,7 @@ fn run_raw_player(
                     ) {
                         Ok(()) => {
                             video_enqueued_count += 1;
-                            video_accounting.record_enqueue(timestamp_us, enqueue_us);
+                            video_accounting.record_enqueue(presentation, enqueue_us);
                         }
                         Err(e) => tracing::warn!("Failed to enqueue video frame: {e}"),
                     }
@@ -1481,19 +1501,6 @@ fn run_raw_player(
         if let Some(audio_player) = audio_player.as_ref() {
             let now_us = wall_clock_us();
             audio_state.try_start_playback(audio_player, now_us);
-            // いま鳴っているサンプルの PTS を実績として記録する。再生を開始するまでは
-            // まだ鳴っていないため、実績にしない
-            if audio_state.started {
-                record_sounding_audio(audio_player, &mut audio_state, &mut timeline);
-                // 出力の再生位置が進んでいるかを観測する。止まっている間の位置は、映像の
-                // 選択目標の補正と A/V の照合に使わない
-                audio_state
-                    .observe_output_progress(audio_player.stats().total_samples_played, now_us);
-                // 再生中のバッファ量の最小値を残す。0 に近づいた回数と深さをログで読む
-                let buffer_ms = audio_player.stats().audio_buffer_ms;
-                player_buffer_min_ms =
-                    Some(player_buffer_min_ms.map_or(buffer_ms, |min| min.min(buffer_ms)));
-            }
             if last_audio_log.elapsed().as_millis() >= AUDIO_BUFFER_LOG_INTERVAL_MS {
                 last_audio_log = std::time::Instant::now();
                 // player_buffer は再生機器へ積んだまま鳴っていない長さである。これが 0 に
@@ -1510,31 +1517,28 @@ fn run_raw_player(
                 // 最後に提示した映像と、その提示時刻に鳴っていた音声の媒体時刻の差
                 // (音声が先行していれば正)。補間の位置で照合したかも出す。moqt-js と同じく、
                 // 2 つのトラックで基準を共有しているときだけ照合する
-                let player_stats = audio_player.stats();
-                let audio_output_skew = u32::try_from(player_stats.sample_rate)
-                    .ok()
-                    .filter(|_| timeline.sharing_bases())
-                    .and_then(|sample_rate| {
-                        timeline.audio_output_skew(now_us, |at_us| {
-                            audio_state.output_media_position_at(
-                                at_us,
-                                now_us,
-                                player_stats.total_samples_played,
-                                sample_rate,
-                                timeline.audio_presentation_epoch(),
-                            )
-                        })
+                let monotonic_us = start_time.elapsed().as_micros() as u64;
+                let audio_output_skew = if timeline.sharing_bases() {
+                    timeline.audio_output_skew(now_us, |at_us| {
+                        audio_state.output_media_position_at(
+                            at_us,
+                            monotonic_us,
+                            timeline.audio_presentation_epoch(),
+                        )
                     })
-                    .map_or_else(
-                        || "none".to_string(),
-                        |skew| {
-                            let kind = match skew.audio_kind {
-                                AudioRenderedKind::Real => "real",
-                                AudioRenderedKind::Concealed => "concealed",
-                            };
-                            format!("{}us({kind})", skew.skew_us)
-                        },
-                    );
+                } else {
+                    None
+                }
+                .map_or_else(
+                    || "none".to_string(),
+                    |skew| {
+                        let kind = match skew.audio_kind {
+                            AudioRenderedKind::Real => "real",
+                            AudioRenderedKind::Concealed => "concealed",
+                        };
+                        format!("{}us({kind})", skew.skew_us)
+                    },
+                );
                 let player_buffer_min = player_buffer_min_ms
                     .take()
                     .map_or_else(|| "none".to_string(), |min| format!("{min:.0}ms"));
@@ -1711,10 +1715,29 @@ struct AudioPlayoutAssembly {
     reservations: AudioReservationOrder,
     /// 積んだ出力サンプルの位置と媒体時刻の対応。最初の音を積むときに作る
     output_tracking: Option<AudioOutputTracking>,
-    /// 出力の再生位置が最後に進んだときの (再生サンプル数, 時刻)
-    ///
-    /// 出力が止まっている間の位置を、映像の選択目標の補正と A/V の照合に使わないために持つ
-    output_progress: Option<(i64, i64)>,
+    /// 最後に読んだ出力時計。出力開始前など、位置を読めない場合は `None`
+    output_progress: Option<AudioOutputProgress>,
+}
+
+/// SDL の累積サンプル数を読み取った時点の出力時計
+#[derive(Clone, Copy)]
+struct AudioOutputProgress {
+    /// SDL がデバイスへ渡したサンプル数 (チャンネルごと)
+    played_samples: i64,
+    /// サンプルレート (Hz)
+    sample_rate: u32,
+    /// サンプル数を読み取った時点の壁時計 (マイクロ秒)
+    wall_us: i64,
+    /// サンプル数が最後に進んだ時点の単調時計 (マイクロ秒)。停止中や開始直後は `None`
+    advanced_at_us: Option<u64>,
+}
+
+impl AudioOutputProgress {
+    /// サンプル数が進んだ観測だけを、描画の照合に使える時計とする
+    fn is_fresh_at(self, monotonic_us: u64) -> bool {
+        self.advanced_at_us
+            .is_some_and(|at_us| monotonic_us.saturating_sub(at_us) < AUDIO_OUTPUT_STALL_US)
+    }
 }
 
 /// 積んだ出力サンプルの位置と、対応する音声の媒体時刻
@@ -1790,22 +1813,60 @@ impl AudioPlayoutAssembly {
         tracking.sync.record(&spans, epoch);
     }
 
-    /// 出力の位置と媒体時刻の対応を捨てる (出力の再生位置が戻ったとき)
+    /// 出力の再生位置を読み、時計が失効した場合は旧出力だけに結び付いた観測を捨てる
     ///
-    /// moqt-js は出力時計を取り直したときに描画位置の履歴を捨てる。
-    fn forget_output_positions(&mut self) {
-        self.output_tracking = None;
-        self.output_progress = None;
-    }
-
-    /// 出力の再生位置を観測する (毎ループ呼ぶ)
-    ///
-    /// 再生サンプル数が進んだ時刻を残す。進まないまま [`AUDIO_OUTPUT_STALL_US`] を過ぎたら、
-    /// 出力の位置を観測として使わない。
-    fn observe_output_progress(&mut self, played_samples: i64, now_us: i64) {
-        match self.output_progress {
-            Some((samples, _)) if samples == played_samples => {}
-            _ => self.output_progress = Some((played_samples, now_us)),
+    /// moqt-js の出力時計と同じく、停止中に同じ位置を読み直しても観測の寿命を延ばさない。
+    /// 停止の判定には壁時計の補正の影響を受けない単調時計を使う。
+    fn observe_audio_output(
+        &mut self,
+        timeline: &mut PlayoutTimeline,
+        played_samples: i64,
+        sample_rate: u32,
+        wall_us: i64,
+        monotonic_us: u64,
+    ) {
+        let previous = self.output_progress;
+        let clock_changed = previous.is_some_and(|previous| {
+            previous.sample_rate != sample_rate || played_samples < previous.played_samples
+        });
+        let expired = previous.is_some_and(|previous| {
+            previous.advanced_at_us.is_some() && !previous.is_fresh_at(monotonic_us)
+        });
+        if clock_changed || expired {
+            // 古い対応の位置が進んで見えても、停止前に積んだ実音を新しい観測に戻さない。
+            // 到着の揺らぎの学習は出力時計と独立なので残す
+            self.output_tracking = None;
+            self.position.pending.clear();
+            self.last_arrival_depth_us = None;
+            timeline.discard_audio_output_observations();
+        }
+        if sample_rate == 0 {
+            self.output_progress = None;
+            return;
+        }
+        let advanced =
+            !clock_changed && played_samples > previous.map_or(0, |old| old.played_samples);
+        let advanced_at_us = if advanced {
+            Some(monotonic_us)
+        } else if clock_changed || expired {
+            None
+        } else {
+            previous.and_then(|old| old.advanced_at_us)
+        };
+        // 同じ位置を読んだ時刻でアンカーを動かすと、以前の映像と照合するたびに対応が変わる
+        let anchor_us = if advanced || clock_changed {
+            wall_us
+        } else {
+            previous.map_or(wall_us, |old| old.wall_us)
+        };
+        self.output_progress = Some(AudioOutputProgress {
+            played_samples,
+            sample_rate,
+            wall_us: anchor_us,
+            advanced_at_us,
+        });
+        if advanced {
+            record_sounding_audio(self, timeline, played_samples, sample_rate, wall_us);
         }
     }
 
@@ -1822,26 +1883,26 @@ impl AudioPlayoutAssembly {
     fn output_media_position_at(
         &self,
         at_us: i64,
-        now_us: i64,
-        played_samples: i64,
-        sample_rate: u32,
+        monotonic_us: u64,
         epoch: u64,
     ) -> Option<AudioOutputMediaPosition> {
-        if !self.started || sample_rate == 0 {
-            return None;
-        }
-        let (_, progress_at_us) = self.output_progress?;
-        if now_us.saturating_sub(progress_at_us) >= AUDIO_OUTPUT_STALL_US
-            || now_us.saturating_sub(at_us) > AUDIO_OUTPUT_HISTORY_US
+        let progress = self.output_progress?;
+        if !progress.is_fresh_at(monotonic_us)
+            || progress.wall_us.saturating_sub(at_us) > AUDIO_OUTPUT_HISTORY_US
         {
             return None;
         }
         let tracking = self.output_tracking.as_ref()?;
-        if tracking.sample_rate != sample_rate {
+        if tracking.sample_rate != progress.sample_rate {
             return None;
         }
         tracking.sync.position_at(
-            output_frame_at(played_samples, sample_rate, now_us, at_us),
+            output_frame_at(
+                progress.played_samples,
+                progress.sample_rate,
+                progress.wall_us,
+                at_us,
+            ),
             epoch,
         )
     }
@@ -1860,22 +1921,16 @@ impl AudioPlayoutAssembly {
         &self,
         timeline: &PlayoutTimeline,
         target_us: i64,
-        now_us: i64,
         refresh_us: i64,
-        played_samples: i64,
-        sample_rate: u32,
+        monotonic_us: u64,
+        has_target_latency: bool,
     ) -> i64 {
-        if timeline.target_latency_ms() > 0 || !timeline.sharing_bases() {
+        // カタログで明示された 0 ms も指定として扱う。時間軸の値だけでは未指定と区別できない
+        if has_target_latency || !timeline.sharing_bases() {
             return target_us;
         }
         let presentation_us = self
-            .output_media_position_at(
-                target_us,
-                now_us,
-                played_samples,
-                sample_rate,
-                timeline.audio_presentation_epoch(),
-            )
+            .output_media_position_at(target_us, monotonic_us, timeline.audio_presentation_epoch())
             .and_then(|position| timeline.present_us(Track::Video, position.timestamp_us));
         video_selection_target_us(target_us, presentation_us, refresh_us)
     }
@@ -2228,24 +2283,40 @@ impl AudioPlayoutAssembly {
     /// 差し込み (Repair) は起きず、古い媒体はすべて捨てる対象になる。差し込みの判定が来ても
     /// 書けない位置であるため、捨てる音として扱う。
     ///
-    /// 追記してよいときは、予約の出力順へ記録する媒体を返す (TIMESTAMP の無い音は内側が
-    /// `None`)。古い媒体として捨てたときは `None` を返し、計器へ記録済みである。
+    /// 追記してよい壁時計の音だけを時間軸に観測し、観測後の世代を付けて返す (TIMESTAMP の
+    /// 無い音は内側が `None`)。古い媒体は分布を汚さないよう観測せず、計器へ記録して `None`
+    /// を返す。
     fn admit_media(
         &mut self,
-        timeline: &PlayoutTimeline,
+        timeline: &mut PlayoutTimeline,
         audio: &DecodedAudioFrame,
         duration_us: i64,
         now_us: i64,
     ) -> Option<Option<OrderedAudioMedia>> {
-        let media = ordered_media(audio, duration_us, timeline.audio_presentation_epoch());
+        let mut media = ordered_media(audio, duration_us, timeline.audio_presentation_epoch());
         let writable_from_us = now_us
             .saturating_add(AUDIO_PLAYOUT_MIN_LEAD_US)
             .max(self.scheduler.last_end_us().unwrap_or(i64::MIN));
+        // TIMESTAMP だけでは古い音の遅着か時計の段差かを区別できない。配送順を照合できる
+        // 音にだけ段差の判定を渡す (moqt-js の AudioPlayoutSession.planReservation と同じ)
+        let timestamp_discontinuity = audio.location.is_some()
+            && wall_clock_pts(audio).is_some_and(|pts_us| {
+                timeline.has_timestamp_discontinuity(Track::Audio, audio.decoded_us, pts_us)
+            });
         match self
             .reservations
-            .plan(media.as_ref(), writable_from_us, false)
+            .plan(media.as_ref(), writable_from_us, timestamp_discontinuity)
         {
-            AudioReservationPlacement::Append => Some(media),
+            AudioReservationPlacement::Append => {
+                if let Some(pts_us) = wall_clock_pts(audio) {
+                    timeline.observe(Track::Audio, audio.decoded_us, pts_us);
+                }
+                // 段差で時間軸を取り直した音は新しい世代の予約と出力実績になる
+                if let Some(media) = media.as_mut() {
+                    media.epoch = timeline.audio_presentation_epoch();
+                }
+                Some(media)
+            }
             AudioReservationPlacement::Drop | AudioReservationPlacement::Repair(_) => {
                 self.drop_stale_media(timeline, audio, duration_us, now_us);
                 None
@@ -2578,10 +2649,6 @@ struct AudioPlayoutPosition {
     pending: VecDeque<AudioPlayoutChunk>,
     /// 次に記録する chunk の識別子
     next_chunk_id: u64,
-    /// 再生位置が積んだ範囲より前へ戻ったため、対応を捨てたか
-    ///
-    /// 呼び出し側が [`AudioPlayoutPosition::take_rewound`] で読み、出力の位置の観測を捨てる
-    rewound: bool,
 }
 
 /// 再生機器へ積んだ音 1 つ分の位置
@@ -2600,6 +2667,8 @@ struct AudioPlayoutChunk {
 
 /// 予約した音の予定 (実績の記録に使う)
 struct PlannedAudio {
+    /// 予約を決めたときの時間軸の音声の世代
+    epoch: u64,
     /// 時間軸が決めた目標の開始時刻 (受信側の壁時計、マイクロ秒)。決められなければ None
     ///
     /// 予約後に timeline の値が動いても、ここでは測り直さない。
@@ -2624,6 +2693,8 @@ struct SoundingAudio {
 
 /// いま鳴っているサンプルの予定
 struct SoundingPlanned {
+    /// 予約したときの時間軸の音声の世代。現在と違えば実績にしない
+    epoch: u64,
     /// そのサンプルの予定の時刻 (受信側の壁時計、マイクロ秒)。予定が無ければ None
     ///
     /// 予約した開始予定に、chunk の先頭 PTS から鳴っている位置までの差を足した値である。
@@ -2641,13 +2712,7 @@ impl AudioPlayoutPosition {
         Self {
             pending: VecDeque::new(),
             next_chunk_id: 0,
-            rewound: false,
         }
-    }
-
-    /// 再生位置が戻って対応を捨てたかを返し、目印を消す
-    fn take_rewound(&mut self) -> bool {
-        core::mem::take(&mut self.rewound)
     }
 
     /// 積んだ音を記録する
@@ -2674,9 +2739,9 @@ impl AudioPlayoutPosition {
 
     /// いま鳴っている音の値 (PTS と予定) を求める
     ///
-    /// `played_samples` は再生機器が鳴らし終えたサンプル数。鳴り終えた音は捨てる。すべて
-    /// 鳴り終えたときと、再生位置が積んだ範囲より前へ戻ったとき (デバイスの作り直し) は
-    /// `None` を返す。後者は対応が切れているため、記録を捨てて次の積み込みからやり直す。
+    /// `played_samples` は SDL がデバイスへ渡したサンプル数。すべて消費した場合と、まだ
+    /// 現在の出力時計で位置を記録した音に達していない場合は `None` を返す。時計そのものが
+    /// 戻った場合の破棄は、位置の記録が空でも検知できるよう時計の観測側で行う。
     fn sounding(&mut self, played_samples: i64, sample_rate: u32) -> Option<SoundingAudio> {
         while self.pending.front().is_some_and(|chunk| {
             chunk.start_samples.saturating_add(chunk.samples) <= played_samples
@@ -2684,16 +2749,12 @@ impl AudioPlayoutPosition {
             self.pending.pop_front();
         }
         let chunk = self.pending.front()?;
-        let elapsed_samples = played_samples.checked_sub(chunk.start_samples)?;
-        if elapsed_samples < 0 {
-            self.pending.clear();
-            self.rewound = true;
-            return None;
-        }
-        let elapsed_samples = usize::try_from(elapsed_samples).ok()?;
+        let elapsed_samples =
+            usize::try_from(played_samples.checked_sub(chunk.start_samples)?).ok()?;
         let elapsed_us = samples_to_us(elapsed_samples, sample_rate);
         // 予約した開始予定に、鳴っている位置の分だけ進めた時刻が、このサンプルの予定である
         let planned = chunk.planned.as_ref().map(|planned| SoundingPlanned {
+            epoch: planned.epoch,
             target_us: planned
                 .target_us
                 .map(|target_us| target_us.saturating_add(elapsed_us)),
@@ -2735,24 +2796,12 @@ fn play_decoded_audio(
     let channels = usize::from(audio.channels);
     let sample_rate = audio.sample_rate;
     let duration_us = pcm_duration_us(audio.pcm.len(), channels, sample_rate);
-    // 予約の出力順を確かめる。Object の位置は再生の経路へ渡していないため、TIMESTAMP の
-    // 段差と配送順の逆転は区別しない (段差の判定は位置が分かるときだけ使う、moqt-js と同じ)。
-    // pipeline は送出済みより古い TIMESTAMP の Object を復号の前に捨てるため、ここで捨てる
-    // のは世代や形式をまたいだ逆転の取りこぼしだけである
-    let Some(mut media) = state.admit_media(timeline, audio, duration_us, now_us) else {
+    // 復号まで保持した Object の位置も使って、遅着した古い音と、配送順には前進しているが
+    // TIMESTAMP が後退した音を区別する。段差を観測するのは、追記できる音だと確認した後である
+    let Some(media) = state.admit_media(timeline, audio, duration_us, now_us) else {
         return;
     };
-    // 壁時計の TIMESTAMP を持つ音だけ、時間軸へ観測する。観測の基準には復号の出力が
-    // 揃った時刻を使う。順序が逆転した古い音は上で捨てたため、到着の分布へ入らない
-    if let Some(pts_us) = wall_clock_pts(audio) {
-        timeline.observe(Track::Audio, audio.decoded_us, pts_us);
-    }
-    // 観測で時間軸が基準を取り直すと、音声の世代が進む。予約の順序には観測の後の世代を
-    // 記録する
     let epoch = timeline.audio_presentation_epoch();
-    if let Some(media) = media.as_mut() {
-        media.epoch = epoch;
-    }
 
     // 到着の基準は、この音を受け取った時点の壁時計である。scheduler の `arrival_us` は
     // `now_us` と同じ軸 (壁時計マイクロ秒) の「到着した音がまだ鳴っていない位置」であり、
@@ -2926,6 +2975,7 @@ fn play_decoded_audio(
         audio.pts_us,
         frames as i64,
         Some(PlannedAudio {
+            epoch,
             target_us: play.target_start_us,
             basis: play.basis,
             decoded_arrival_us: audio.decoded_us,
@@ -2947,14 +2997,16 @@ fn play_decoded_audio(
     }
     let stats = audio_player.stats();
     let stats_sample_rate = u32::try_from(stats.sample_rate).ok();
-    // 実出力の先行量を測って時間軸へ渡す。時間軸はこれを音声の予算へ入れる。まだ再生を
-    // 開始していない間は、積んだ分がすべて先行バッファであり予算と無関係なので観測しない
-    if state.started
-        && let Some(stats_sample_rate) = stats_sample_rate
+    // 出力時計が進んでいる場合だけ先行量を予算に含める。未開始や停止中に積んだ量は、
+    // 出力経路の先行量ではない。ループの最初の観測以降に再生位置が戻った場合も使わない
+    if let Some(progress) = state.output_progress
+        && progress.advanced_at_us.is_some()
+        && Some(progress.sample_rate) == stats_sample_rate
+        && stats.total_samples_played >= progress.played_samples
         && let Some(lead_us) = output_lead_us(
             stats.total_samples_enqueued,
             stats.total_samples_played,
-            stats_sample_rate,
+            progress.sample_rate,
             state.scheduler.last_end_us(),
             now_us,
         )
@@ -3006,7 +3058,7 @@ fn ordered_media(
         sample_rate: audio.sample_rate,
         channel_count: usize::from(audio.channels),
         epoch,
-        location: None,
+        location: audio.location,
     })
 }
 
@@ -3024,33 +3076,22 @@ fn ordered_media(
 /// 到着基準で並べた音は、実際に鳴り始めた壁時計から復号の出力が揃った時刻を引いた深さを
 /// 実測し、時間軸へ渡す。これは映像を音声の到着基準へ合わせるために使う。
 fn record_sounding_audio(
-    audio_player: &raw_player::audio_player::AudioPlayer,
     state: &mut AudioPlayoutAssembly,
     timeline: &mut PlayoutTimeline,
+    played_samples: i64,
+    sample_rate: u32,
+    presented_us: i64,
 ) {
-    let stats = audio_player.stats();
-    if stats.sample_rate <= 0 {
-        return;
-    }
-    let played_samples = stats.total_samples_played;
-    let Ok(sample_rate) = u32::try_from(stats.sample_rate) else {
+    let Some(sounding) = state.next_sounding_to_record(played_samples, sample_rate) else {
         return;
     };
-    let sounding = state.next_sounding_to_record(played_samples, sample_rate);
-    if state.position.take_rewound() {
-        // 再生位置が戻った (出力を作り直した)。旧い出力の位置で求めた媒体位置の対応と、
-        // 同期の実績・残差・先行量を捨てる (moqt-js が出力時計を取り直したときと同じ)
-        state.forget_output_positions();
-        timeline.discard_audio_output_observations();
-    }
-    let Some(sounding) = sounding else {
+    // 隙間の音は予定を持たず、旧世代の音は新しい基準と照合できない。どちらも実績にしない
+    let Some(planned) = sounding
+        .planned
+        .filter(|planned| planned.epoch == timeline.audio_presentation_epoch())
+    else {
         return;
     };
-    // 隙間の音は実績にしない (予定も到着も持たない)
-    let Some(planned) = sounding.planned else {
-        return;
-    };
-    let presented_us = wall_clock_us();
     if planned.basis == AudioPlayoutBasis::Arrival {
         let depth_us = presented_us.saturating_sub(planned.decoded_arrival_us);
         timeline.observe_audio_arrival_delay(Some(depth_us), planned.decoded_arrival_us);
@@ -3425,6 +3466,15 @@ mod tests {
         );
     }
 
+    /// 描画会計のテストで使う時刻付きの表示予定を作る
+    fn video_presentation(timestamp_us: i64) -> TimedVideoPresentation {
+        TimedVideoPresentation {
+            timestamp_us,
+            planned_us: timestamp_us + 50_000,
+            generation: 0,
+        }
+    }
+
     /// 描画差分 1 で、先頭のフレームの TIMESTAMP と投入からの遅れが返ること
     #[test]
     fn video_accounting_returns_the_rendered_frame_and_its_delay() {
@@ -3432,13 +3482,18 @@ mod tests {
         // プレイヤーを作った直後 (実績 0) を基準にする
         accounting.reset_for_player(5, 0, 0, 0);
         // 2 枚投入し、先頭の 1 枚が 10 ms 後に描画された
-        accounting.record_enqueue(Some(1_000), 0);
-        accounting.record_enqueue(Some(2_000), 5_000);
+        accounting.record_enqueue(Some(video_presentation(1_000)), 0);
+        accounting.record_enqueue(Some(video_presentation(2_000)), 5_000);
         let observation = accounting.observe(1, 0, 10_000);
         let rendered: Vec<(Option<i64>, u64)> = observation
             .rendered
             .iter()
-            .map(|frame| (frame.timestamp_us, frame.enqueue_delay_us))
+            .map(|frame| {
+                (
+                    frame.presentation.map(|p| p.timestamp_us),
+                    frame.enqueue_delay_us,
+                )
+            })
             .collect();
         assert_eq!(
             rendered,
@@ -3461,8 +3516,8 @@ mod tests {
     fn video_accounting_removes_the_dropped_frame() {
         let mut accounting = VideoPlayoutAccounting::default();
         accounting.reset_for_player(5, 0, 0, 0);
-        accounting.record_enqueue(Some(1_000), 0);
-        accounting.record_enqueue(Some(2_000), 5_000);
+        accounting.record_enqueue(Some(video_presentation(1_000)), 0);
+        accounting.record_enqueue(Some(video_presentation(2_000)), 5_000);
         // 先頭の 1 枚が破棄された。破棄されたフレームは描画されない
         let observation = accounting.observe(0, 1, 10_000);
         assert!(
@@ -3474,7 +3529,12 @@ mod tests {
         let rendered: Vec<(Option<i64>, u64)> = observation
             .rendered
             .iter()
-            .map(|frame| (frame.timestamp_us, frame.enqueue_delay_us))
+            .map(|frame| {
+                (
+                    frame.presentation.map(|p| p.timestamp_us),
+                    frame.enqueue_delay_us,
+                )
+            })
             .collect();
         assert_eq!(
             rendered,
@@ -3489,9 +3549,9 @@ mod tests {
         let mut accounting = VideoPlayoutAccounting::default();
         // 上限 2 のキューに 3 枚投入すると、3 枚目の投入で先頭が捨てられる
         accounting.reset_for_player(2, 0, 0, 0);
-        accounting.record_enqueue(Some(1_000), 0);
-        accounting.record_enqueue(Some(2_000), 5_000);
-        accounting.record_enqueue(Some(3_000), 10_000);
+        accounting.record_enqueue(Some(video_presentation(1_000)), 0);
+        accounting.record_enqueue(Some(video_presentation(2_000)), 5_000);
+        accounting.record_enqueue(Some(video_presentation(3_000)), 10_000);
         // プレイヤーは投入時に先頭を 1 枚捨てる。FIFO は既に取り除いているため、
         // ここでさらに取り除くと描画されたフレームの TIMESTAMP を取り違える
         let observation = accounting.observe(0, 1, 10_000);
@@ -3503,7 +3563,7 @@ mod tests {
         let rendered: Vec<Option<i64>> = observation
             .rendered
             .iter()
-            .map(|frame| frame.timestamp_us)
+            .map(|frame| frame.presentation.map(|p| p.timestamp_us))
             .collect();
         assert_eq!(
             rendered,
@@ -3522,7 +3582,12 @@ mod tests {
         let rendered: Vec<(Option<i64>, u64)> = observation
             .rendered
             .iter()
-            .map(|frame| (frame.timestamp_us, frame.enqueue_delay_us))
+            .map(|frame| {
+                (
+                    frame.presentation.map(|p| p.timestamp_us),
+                    frame.enqueue_delay_us,
+                )
+            })
             .collect();
         assert_eq!(
             rendered,
@@ -3539,17 +3604,22 @@ mod tests {
     fn video_accounting_resets_for_a_new_player() {
         let mut accounting = VideoPlayoutAccounting::default();
         accounting.reset_for_player(5, 0, 0, 0);
-        accounting.record_enqueue(Some(1_000), 0);
-        accounting.record_enqueue(Some(2_000), 5_000);
+        accounting.record_enqueue(Some(video_presentation(1_000)), 0);
+        accounting.record_enqueue(Some(video_presentation(2_000)), 5_000);
         // 解像度が変わってプレイヤーを作り直した。新しいプレイヤーの実績は 0 から始まる
         accounting.reset_for_player(5, 0, 0, 50_000);
         // 作り直す前のフレームは対応付けに残らない
-        accounting.record_enqueue(Some(3_000), 50_000);
+        accounting.record_enqueue(Some(video_presentation(3_000)), 50_000);
         let observation = accounting.observe(1, 0, 60_000);
         let rendered: Vec<(Option<i64>, u64)> = observation
             .rendered
             .iter()
-            .map(|frame| (frame.timestamp_us, frame.enqueue_delay_us))
+            .map(|frame| {
+                (
+                    frame.presentation.map(|p| p.timestamp_us),
+                    frame.enqueue_delay_us,
+                )
+            })
             .collect();
         assert_eq!(
             rendered,
@@ -3563,8 +3633,8 @@ mod tests {
     fn video_accounting_does_not_detect_a_stall_before_the_timeout() {
         let mut accounting = VideoPlayoutAccounting::default();
         accounting.reset_for_player(5, 0, 0, 0);
-        accounting.record_enqueue(Some(1_000), 0);
-        accounting.record_enqueue(Some(2_000), 5_000);
+        accounting.record_enqueue(Some(video_presentation(1_000)), 0);
+        accounting.record_enqueue(Some(video_presentation(2_000)), 5_000);
         let observation = accounting.observe(0, 0, 999_999);
         assert!(
             !observation.stalled,
@@ -3581,8 +3651,8 @@ mod tests {
     fn video_accounting_detects_a_stall_after_the_timeout() {
         let mut accounting = VideoPlayoutAccounting::default();
         accounting.reset_for_player(5, 0, 0, 0);
-        accounting.record_enqueue(Some(1_000), 0);
-        accounting.record_enqueue(Some(2_000), 5_000);
+        accounting.record_enqueue(Some(video_presentation(1_000)), 0);
+        accounting.record_enqueue(Some(video_presentation(2_000)), 5_000);
         let observation = accounting.observe(0, 0, 1_000_000);
         assert!(
             observation.stalled,
@@ -3611,8 +3681,8 @@ mod tests {
     fn video_accounting_resets_after_recovery() {
         let mut accounting = VideoPlayoutAccounting::default();
         accounting.reset_for_player(5, 0, 0, 0);
-        accounting.record_enqueue(Some(1_000), 0);
-        accounting.record_enqueue(Some(2_000), 5_000);
+        accounting.record_enqueue(Some(video_presentation(1_000)), 0);
+        accounting.record_enqueue(Some(video_presentation(2_000)), 5_000);
         // drain_video の呼び出し直前の実績。drain_video は描画数・破棄数を戻さない
         let observation = accounting.observe(0, 0, 1_000_000);
         assert!(
@@ -3629,12 +3699,17 @@ mod tests {
             "復帰後に投入が無ければ、時間が経っても停止と判定しないこと"
         );
         // FIFO も空になっているため、復帰前のフレームが描画として記録されないこと
-        accounting.record_enqueue(Some(3_000), 3_000_000);
+        accounting.record_enqueue(Some(video_presentation(3_000)), 3_000_000);
         let observation = accounting.observe(1, 0, 3_100_000);
         let rendered: Vec<(Option<i64>, u64)> = observation
             .rendered
             .iter()
-            .map(|frame| (frame.timestamp_us, frame.enqueue_delay_us))
+            .map(|frame| {
+                (
+                    frame.presentation.map(|p| p.timestamp_us),
+                    frame.enqueue_delay_us,
+                )
+            })
             .collect();
         assert_eq!(
             rendered,
@@ -3653,21 +3728,31 @@ mod tests {
         let arrival_us = 10_000_000;
         let timestamp_us = 1_000_000;
         timeline.observe(Track::Video, arrival_us, timestamp_us);
-        // 時間軸が決めた表示時刻との差を、記録する前の値で求める
+        // 選択後に targetLatency が変わっても、残差の比較先は選択時の予定から動かない
         let expected_us = timeline
             .present_us(Track::Video, timestamp_us)
             .expect("映像の TIMESTAMP を観測したため表示時刻が決まること");
+        let generation = timeline.generation();
+        timeline.set_target_latency_ms(50);
+        assert_ne!(
+            timeline.present_us(Track::Video, timestamp_us),
+            Some(expected_us)
+        );
         let observed_us = arrival_us + 2_000;
         let mut enqueue_delays_us = SampleWindow::default();
         let mut presentation_residuals_us = SampleWindow::default();
         record_observed_video_frames(
             vec![
                 RenderedVideoFrame {
-                    timestamp_us: Some(timestamp_us),
+                    presentation: Some(TimedVideoPresentation {
+                        timestamp_us,
+                        planned_us: expected_us,
+                        generation,
+                    }),
                     enqueue_delay_us: 3_000,
                 },
                 RenderedVideoFrame {
-                    timestamp_us: None,
+                    presentation: None,
                     enqueue_delay_us: 4_000,
                 },
             ],
@@ -3719,6 +3804,34 @@ mod tests {
             presentation_residuals_us.len(),
             1,
             "描画の観測が無ければ表示の実績を記録しないこと"
+        );
+    }
+
+    /// 描画待ちの間に時間軸を取り直しても、旧世代の映像を同期の実績に戻さないこと
+    #[test]
+    fn rendered_video_from_a_previous_generation_is_not_synchronized() {
+        let mut timeline = PlayoutTimeline::new();
+        let mut accounting = VideoPlayoutAccounting::default();
+        let mut enqueue_delays_us = SampleWindow::default();
+        let mut residuals_us = SampleWindow::default();
+        accounting.record_enqueue(Some(video_presentation(1_000)), 0);
+
+        // 旧フレームが SDL のキューに残った状態で、新しい時間軸で音声が鳴った
+        timeline.reset();
+        timeline.record_presentation(Track::Audio, 1_000, 51_000);
+        record_observed_video_frames(
+            accounting.observe(1, 0, 3_000).rendered,
+            53_000,
+            &mut timeline,
+            &mut enqueue_delays_us,
+            &mut residuals_us,
+        );
+        assert_eq!(enqueue_delays_us.len(), 1, "描画そのものは観測すること");
+        assert_eq!(residuals_us.len(), 0, "旧世代の表示予定とは比較しないこと");
+        assert_eq!(
+            timeline.skew_us(53_000),
+            None,
+            "新しい音声と旧世代の映像を比較しないこと"
         );
     }
 
@@ -4484,6 +4597,7 @@ mod tests {
             1_000_000,
             960,
             Some(PlannedAudio {
+                epoch: 0,
                 target_us: Some(1_100_000),
                 basis: AudioPlayoutBasis::Timestamp,
                 decoded_arrival_us: 1_000_000,
@@ -4525,6 +4639,7 @@ mod tests {
             1_020_000,
             960,
             Some(PlannedAudio {
+                epoch: 0,
                 target_us: Some(1_120_000),
                 basis: AudioPlayoutBasis::Timestamp,
                 decoded_arrival_us: 1_020_000,
@@ -4570,46 +4685,36 @@ mod tests {
         );
     }
 
-    /// 再生位置が戻ったら対応を捨ててやり直すこと
+    /// 再開後の先頭の音に出力位置が達するまで、先頭を捨てず実績も返さないこと
     #[test]
-    fn audio_playout_position_clears_when_the_play_position_goes_back() {
+    fn audio_playout_position_waits_for_the_first_tracked_sample() {
         let mut position = AudioPlayoutPosition::new();
         position.record(
             5_000,
             2_000_000,
             960,
             Some(PlannedAudio {
+                epoch: 0,
                 target_us: Some(2_100_000),
                 basis: AudioPlayoutBasis::Arrival,
                 decoded_arrival_us: 2_000_000,
             }),
         );
-        // デバイスが作り直され、鳴らし終えたサンプル数が積んだ範囲より前へ戻った
+        // 停止前に積んだ音がまだ鳴っている。新しい対応の先頭はその後に鳴る
         assert!(
-            position.sounding(0, 48_000).is_none(),
-            "対応が切れたら分からないこと"
-        );
-        // 捨てたあとは次の積み込みからやり直す
-        position.record(
-            0,
-            3_000_000,
-            960,
-            Some(PlannedAudio {
-                target_us: Some(3_100_000),
-                basis: AudioPlayoutBasis::Arrival,
-                decoded_arrival_us: 3_000_000,
-            }),
+            position.sounding(4_999, 48_000).is_none(),
+            "新しい対応より前の位置は分からないこと"
         );
         assert_eq!(
-            position.sounding(0, 48_000).map(|sounding| (
+            position.sounding(5_000, 48_000).map(|sounding| (
                 sounding.pts_us,
                 sounding
                     .planned
                     .as_ref()
                     .and_then(|planned| planned.target_us)
             )),
-            Some((3_000_000, Some(3_100_000))),
-            "積み直した位置から求まること"
+            Some((2_000_000, Some(2_100_000))),
+            "新しい対応へ着いたら保持していた音から求めること"
         );
     }
 
@@ -4625,6 +4730,7 @@ mod tests {
             1_000_000,
             960,
             Some(PlannedAudio {
+                epoch: 0,
                 target_us: Some(1_100_000),
                 basis: AudioPlayoutBasis::Timestamp,
                 decoded_arrival_us: 1_000_000,
@@ -4646,6 +4752,7 @@ mod tests {
             1_020_000,
             960,
             Some(PlannedAudio {
+                epoch: 0,
                 target_us: Some(1_120_000),
                 basis: AudioPlayoutBasis::Timestamp,
                 decoded_arrival_us: 1_020_000,
@@ -4661,6 +4768,114 @@ mod tests {
                 .as_ref()
                 .and_then(|planned| planned.target_us),
             Some(1_122_917)
+        );
+    }
+
+    /// 旧世代の PCM が出力に残っても、同期の残差と到着基準の深さを復活させないこと
+    #[test]
+    fn audio_output_ignores_reservations_from_a_previous_generation() {
+        let mut timeline = PlayoutTimeline::new();
+        let mut assembly = AudioPlayoutAssembly::new();
+        assembly.position.record(
+            0,
+            1_000_000,
+            960,
+            Some(PlannedAudio {
+                epoch: timeline.audio_presentation_epoch(),
+                target_us: Some(1_040_000),
+                basis: AudioPlayoutBasis::Arrival,
+                decoded_arrival_us: 1_020_000,
+            }),
+        );
+        timeline.reset();
+        // 同じ SDL の出力なので、次の世代の音は積んである旧世代の音の後ろに置く
+        assembly.position.record(
+            960,
+            1_020_000,
+            960,
+            Some(PlannedAudio {
+                epoch: timeline.audio_presentation_epoch(),
+                target_us: Some(1_070_000),
+                basis: AudioPlayoutBasis::Timestamp,
+                decoded_arrival_us: 1_025_000,
+            }),
+        );
+        assembly.observe_audio_output(&mut timeline, 480, 48_000, 1_080_000, 10_000);
+        assert_eq!(timeline.delay_breakdown().audio_playout_correction_us, 0);
+        assert_eq!(assembly.last_arrival_depth_us, None);
+        assembly.observe_audio_output(&mut timeline, 960, 48_000, 1_090_000, 20_000);
+        assert_eq!(
+            timeline.delay_breakdown().audio_playout_correction_us,
+            20_000,
+            "現在の世代の音からは予定と実績の差を記録すること"
+        );
+    }
+
+    /// 出力の停止を単調時計で判定し、復帰時も旧時計の位置や予算を使わないこと
+    #[test]
+    fn audio_output_invalidates_old_observations_when_clock_stalls() {
+        let mut timeline = PlayoutTimeline::new();
+        let mut assembly = AudioPlayoutAssembly::new();
+        let epoch = timeline.audio_presentation_epoch();
+        let wall_us = 1_000_000;
+        let sample_rate = 48_000;
+        assembly.track_output(
+            sample_rate,
+            AudioRenderPositionSource::Real(AudioRenderMediaAnchor {
+                epoch,
+                frame: 0,
+                timestamp_us: 900_000,
+            }),
+            0,
+            960,
+            epoch,
+        );
+        assembly.observe_audio_output(&mut timeline, 480, sample_rate, wall_us, 0);
+        timeline.observe_audio_output_lead(30_000, wall_us);
+        timeline.record_presentation_with_target(
+            Track::Audio,
+            910_000,
+            wall_us,
+            Some(wall_us - 20_000),
+        );
+        assert!(
+            assembly
+                .output_media_position_at(wall_us, 0, epoch)
+                .is_some()
+        );
+
+        // 壁時計が先へ飛んでも、単調時計で期限未満なら観測を残す
+        assembly.observe_audio_output(
+            &mut timeline,
+            480,
+            sample_rate,
+            wall_us + 1_000_000,
+            AUDIO_OUTPUT_STALL_US - 1,
+        );
+        assert_eq!(timeline.audio_delay_stats().output_lead_us, Some(30_000));
+        // 壁時計が戻っても、単調時計が期限に達したら古い観測を失効させる
+        assembly.observe_audio_output(
+            &mut timeline,
+            480,
+            sample_rate,
+            wall_us,
+            AUDIO_OUTPUT_STALL_US,
+        );
+        assert_eq!(timeline.audio_delay_stats().output_lead_us, None);
+        assert_eq!(timeline.delay_breakdown().audio_playout_correction_us, 0);
+
+        assembly.observe_audio_output(
+            &mut timeline,
+            481,
+            sample_rate,
+            wall_us,
+            AUDIO_OUTPUT_STALL_US + 1,
+        );
+        assert!(
+            assembly
+                .output_media_position_at(wall_us, AUDIO_OUTPUT_STALL_US + 1, epoch)
+                .is_none(),
+            "出力位置の進行が戻っても、古い対応から媒体位置を引かないこと"
         );
     }
 
@@ -4848,6 +5063,7 @@ mod tests {
             height: 0,
             timestamp_us,
             timestamp_kind,
+            decoded_us: 0,
         };
         assert_eq!(
             wall_clock_timestamp(&frame(TimestampKind::WallClock, Some(1_000))),
@@ -5069,6 +5285,7 @@ mod tests {
             sample_rate,
             channels: 1,
             pts_us: 0,
+            location: None,
             arrival_us: 0,
             decoded_us: 0,
             timestamp_kind: TimestampKind::WallClock,
@@ -5906,7 +6123,7 @@ mod tests {
         let mut newer = audio_frame(960, 48_000);
         newer.pts_us = 40_000;
         let media = assembly
-            .admit_media(&timeline, &newer, 20_000, now_us)
+            .admit_media(&mut timeline, &newer, 20_000, now_us)
             .expect("最初の音は追記してよいこと");
         let play = commit_one_play(&mut assembly, &mut timeline, &newer, now_us);
         assembly.reservations.commit_append(
@@ -5921,7 +6138,7 @@ mod tests {
         older.pts_us = 0;
         assert!(
             assembly
-                .admit_media(&timeline, &older, 20_000, now_us)
+                .admit_media(&mut timeline, &older, 20_000, now_us)
                 .is_none(),
             "予約済みより古い媒体は捨てること"
         );
@@ -5949,9 +6166,98 @@ mod tests {
         next.pts_us = 60_000;
         assert!(
             assembly
-                .admit_media(&timeline, &next, 20_000, now_us)
+                .admit_media(&mut timeline, &next, 20_000, now_us)
                 .is_some(),
             "続く媒体は追記してよいこと"
+        );
+    }
+
+    /// 位置の進んだ時計の段差を、直前に時刻の無い音があっても観測すること
+    #[test]
+    fn located_audio_rebases_the_timeline_after_a_timestamp_step() {
+        use shiguredo_moqt::message::common::Location;
+
+        let mut timeline = PlayoutTimeline::new();
+        let mut assembly = AudioPlayoutAssembly::new();
+        let mut audio = audio_frame(960, 48_000);
+        let first_pts_us = 10_000_000;
+        let duration_us = 20_000;
+        for object_id in 0..3 {
+            audio.pts_us = first_pts_us + object_id as i64 * duration_us;
+            audio.decoded_us = audio.pts_us + 10_000;
+            audio.location = Some(Location {
+                group_id: 1,
+                object_id,
+            });
+            let media = assembly
+                .admit_media(&mut timeline, &audio, duration_us, audio.decoded_us)
+                .expect("位置が進む音は追記すること");
+            assembly.reservations.commit_append(
+                media.as_ref(),
+                audio.decoded_us + 50_000,
+                duration_us,
+                AudioPlayoutBasis::Timestamp,
+            );
+        }
+
+        // 時刻の無い入力で直前の予約には位置が残らないが、配送済みの位置は比較に使える
+        audio.timestamp_kind = TimestampKind::None;
+        audio.location = Some(Location {
+            group_id: 1,
+            object_id: 3,
+        });
+        audio.decoded_us += duration_us;
+        let untimed = assembly
+            .admit_media(&mut timeline, &audio, duration_us, audio.decoded_us)
+            .expect("時刻の無い音は追記すること");
+        assembly.reservations.commit_append(
+            untimed.as_ref(),
+            audio.decoded_us + 50_000,
+            duration_us,
+            AudioPlayoutBasis::Arrival,
+        );
+
+        // 時計の補正で TIMESTAMP だけが 2.5 秒戻る。後続の Object なので再基準化できる
+        audio.timestamp_kind = TimestampKind::WallClock;
+        audio.location = Some(Location {
+            group_id: 1,
+            object_id: 4,
+        });
+        audio.decoded_us += duration_us;
+        audio.pts_us = audio.decoded_us - 10_000 - 2_500_000;
+        let old_epoch = timeline.audio_presentation_epoch();
+        let media = assembly
+            .admit_media(&mut timeline, &audio, duration_us, audio.decoded_us)
+            .flatten()
+            .expect("配送順の進んだ時計の段差は追記すること");
+        assert_eq!(
+            media.epoch,
+            old_epoch + 1,
+            "予約には観測後の世代を付けること"
+        );
+        assembly.reservations.commit_append(
+            Some(&media),
+            audio.decoded_us + 50_000,
+            duration_us,
+            AudioPlayoutBasis::Timestamp,
+        );
+
+        // 古い Object が遅着した。補正前の TIMESTAMP の方が大きくても再基準化しない
+        audio.location = Some(Location {
+            group_id: 1,
+            object_id: 2,
+        });
+        audio.pts_us = first_pts_us + 2 * duration_us;
+        audio.decoded_us += duration_us;
+        assert!(
+            assembly
+                .admit_media(&mut timeline, &audio, duration_us, audio.decoded_us)
+                .is_none()
+        );
+        assert_eq!(
+            timeline.audio_presentation_epoch(),
+            media.epoch,
+            "遅着は観測しないこと"
         );
     }
 
@@ -5999,60 +6305,64 @@ mod tests {
             .expect("映像の提示時刻が決まること");
         let target_us = audio_presentation_us - 3_000;
         let now_us = target_us - 1_000;
-        assembly.observe_output_progress(played_samples, now_us);
+        let monotonic_us = 10_000;
+        assembly.observe_audio_output(&mut timeline, played_samples, 48_000, now_us, monotonic_us);
         assert_eq!(
             assembly.video_selection_target_us(
                 &timeline,
                 target_us,
-                now_us,
                 refresh_us,
-                played_samples,
-                48_000,
+                monotonic_us,
+                false
             ),
             audio_presentation_us,
             "鳴っている音声の媒体位置に合う提示時刻へ寄せること"
         );
         // 補正の上限は表示周期の半分 (8 ms)
-        let far_target_us = audio_presentation_us - 30_000;
+        let far_target_us = audio_presentation_us + 30_000;
         let far_now_us = far_target_us - 1_000;
-        assembly.observe_output_progress(played_samples + 1, far_now_us);
+        let far_monotonic_us = monotonic_us + 33_000;
+        assembly.observe_audio_output(
+            &mut timeline,
+            played_samples + 1,
+            48_000,
+            far_now_us,
+            far_monotonic_us,
+        );
         assert_eq!(
             assembly.video_selection_target_us(
                 &timeline,
                 far_target_us,
-                far_now_us,
                 refresh_us,
-                played_samples,
-                48_000,
+                far_monotonic_us,
+                false
             ),
-            far_target_us + 8_000,
+            far_target_us - 8_000,
             "補正は表示周期の半分までにすること"
         );
         // 出力の再生位置が 250 ms 以上進んでいなければ補正しない
         assert_eq!(
             assembly.video_selection_target_us(
                 &timeline,
-                far_target_us + 250_000,
-                far_now_us + 250_000,
+                far_target_us,
                 refresh_us,
-                played_samples,
-                48_000,
+                far_monotonic_us + AUDIO_OUTPUT_STALL_US,
+                false,
             ),
-            far_target_us + 250_000,
+            far_target_us,
             "出力が止まっている間は補正しないこと"
         );
-        // targetLatency を指定しているときは共有の目標から選ぶ
-        timeline.set_target_latency_ms(100);
+        // targetLatency の指定が 0 ms でも、音声出力による選択補正は行わない
+        timeline.set_target_latency_ms(0);
         assert_eq!(
             assembly.video_selection_target_us(
                 &timeline,
-                target_us,
-                now_us,
+                far_target_us,
                 refresh_us,
-                played_samples,
-                48_000,
+                far_monotonic_us,
+                true
             ),
-            target_us,
+            far_target_us,
             "targetLatency の指定があるときは補正しないこと"
         );
     }

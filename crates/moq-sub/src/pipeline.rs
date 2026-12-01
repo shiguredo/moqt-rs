@@ -110,7 +110,7 @@ struct FrameSink<'a> {
 enum AudioDeliveryAdmission {
     /// 送出してよい
     Deliver,
-    /// 送出済みの TIMESTAMP より古いため送出しない
+    /// 送出済みの位置以下か、位置を比較できず TIMESTAMP が古いため送出しない
     Stale,
 }
 
@@ -130,13 +130,13 @@ const AUDIO_RECENT_OBJECT_LOCATIONS_MAX: usize = 256;
 struct AudioDeliveryCounters {
     /// 直近に届いた Object と同じ識別子だったため捨てた Object の累計
     duplicate_objects: u64,
-    /// 送出済みの TIMESTAMP より古いため捨てた Object の累計
+    /// 送出済みの位置か TIMESTAMP との比較で古いと判定した Object の累計
     stale_objects: u64,
     /// 購読の境界以下だったため捨てた Object の累計
     before_boundary_objects: u64,
 }
 
-/// 音声 Object を送出してよいかを、購読の境界と送出済みの TIMESTAMP で決める状態機械
+/// 音声 Object を送出してよいかを、購読の境界と送出済みの位置・TIMESTAMP で決める状態機械
 ///
 /// 音声は 1 Object = 1 Group で届き (draft-ietf-moq-loc-05 §4.1 (Application with one audio
 /// track))、購読より前に publish された Group は relay の replay で届きうる。購読の境界は
@@ -155,11 +155,12 @@ struct AudioDeliveryCounters {
 ///   あり、送出しない ([`Self::is_before_boundary`])。境界の位置の Object は live と replay の
 ///   両方で届きうるが、どちらも境界以下であるため二重に送出されない。moqt-js の CatchUpGate
 ///   が `SUBSCRIBE_OK` の `LARGEST_OBJECT` を境界に cache の分を再生しない扱いと同じである。
-/// - 境界より後は、送出済みの TIMESTAMP より古い Object を送出しない ([`Self::admit`])。
+/// - 境界より後は、送出済みの位置より後の Object を通す ([`Self::admit`])。
 ///   live の datagram は並び替わって届きうる (draft-ietf-moq-transport-23 §2.2 (Subgroups) /
-///   §2.3.1 (Group IDs)) ため、境界とは別の防御として持つ。
+///   §2.3.1 (Group IDs))。一方、配信時計の補正では、位置が進んでも TIMESTAMP は戻りうる。
+///   位置を比較できない場合に限り、送出済みの TIMESTAMP より古い Object を落とす。
 ///
-/// どちらの判定も位置と TIMESTAMP だけで決まり、時計も I/O も扱わない。購読ごとに 1 つ持ち、
+/// 判定は位置と TIMESTAMP だけで決まり、時計も I/O も扱わない。購読ごとに 1 つ持ち、
 /// 音声の配送経路 (datagram / subgroup stream) で共有する。落とした Object の
 /// 内訳は累計 ([`Self::counters`]) に残し、原因の切り分けに使う。
 #[derive(Debug)]
@@ -167,7 +168,9 @@ struct AudioDeliveryOrder {
     /// 購読の境界 (`SUBSCRIBE_OK` の Largest Object)。`None` は境界が無く、すべて live として
     /// 扱う (購読の時点で Object が publish されていない場合)
     boundary: Option<Location>,
-    /// 直近に送出した音声の TIMESTAMP (マイクロ秒)。まだ送出していなければ `None`
+    /// 送出する判定を通った音声のうち、最後に位置が分かっていた Object の位置
+    last_location: Option<Location>,
+    /// 送出する判定を通った音声のうち、最後に TIMESTAMP が分かっていた Object の時刻
     last_pts_us: Option<i64>,
     /// 直近に届いた Object の識別子 (古い順)。重複の判定に使う
     ///
@@ -176,7 +179,7 @@ struct AudioDeliveryOrder {
     recent_locations: std::collections::VecDeque<Location>,
     /// 重複として捨てた Object の累計 (原因の切り分け用)
     duplicate_objects: u64,
-    /// 送出済みの TIMESTAMP より古いため捨てた Object の累計 (原因の切り分け用)
+    /// 送出済みの位置か TIMESTAMP との比較で古いと判定した Object の累計
     stale_objects: u64,
     /// 購読の境界以下として捨てた Object の累計 (原因の切り分け用)
     before_boundary_objects: u64,
@@ -187,6 +190,7 @@ impl AudioDeliveryOrder {
     fn new(boundary: Option<Location>) -> Self {
         Self {
             boundary,
+            last_location: None,
             last_pts_us: None,
             recent_locations: std::collections::VecDeque::new(),
             duplicate_objects: 0,
@@ -213,10 +217,8 @@ impl AudioDeliveryOrder {
     /// Object だけが再送される。境界を「最後に受信した位置」にすることで、移行中に抜けた
     /// それ以降の音声は live として通り、移行前の音声を再生し直さずに済む。
     ///
-    /// 送出済みの TIMESTAMP (`last_pts_us`) と直近の Object の記憶 (`recent_locations`) は
-    /// 維持する。移行先は同じ publisher の続きであり TIMESTAMP は単調に進むため、維持すると
-    /// 再送された Object を重複として落とし、TIMESTAMP が巻き戻る Object を Stale として
-    /// 落とせる。ここで捨てると、再送された移行前の音声を再生し直すことになる。
+    /// 移行先は同じ publisher の続きのため、送出済みの位置と TIMESTAMP、直近の Object の
+    /// 記憶を維持する。ここで捨てると、再送された移行前の音声を再生し直すことになる。
     fn reset_for_migration(&mut self, boundary: Option<Location>) {
         self.boundary = boundary;
     }
@@ -267,22 +269,26 @@ impl AudioDeliveryOrder {
         self.boundary
     }
 
-    /// TIMESTAMP `pts_us` の音声 Object を送出してよいかを判定する
+    /// 位置と TIMESTAMP から音声 Object を送出してよいかを判定する
     ///
-    /// `pts_us` が `None` の Object (LOC の TIMESTAMP を持たない) は順序を判定できないため
-    /// 送出する。この場合、状態は変えない。送出済みの TIMESTAMP より古いと判定したときは、
-    /// 原因の切り分け用の累計 (`stale_objects`) を進める。
-    fn admit(&mut self, pts_us: Option<i64>) -> AudioDeliveryAdmission {
-        let Some(pts_us) = pts_us else {
-            return AudioDeliveryAdmission::Deliver;
+    /// 位置を比較できる場合は、配信時計の補正で TIMESTAMP が後退しても前進した位置は通す。
+    /// 位置の比較ができない場合は TIMESTAMP を使い、どちらも比較できなければ通す。
+    /// 通した Object だけが、比較の基準を更新する。
+    fn admit(&mut self, location: Option<Location>, pts_us: Option<i64>) -> AudioDeliveryAdmission {
+        let stale = match (location, self.last_location) {
+            (Some(location), Some(last_location)) => location <= last_location,
+            _ => matches!((pts_us, self.last_pts_us), (Some(pts_us), Some(last)) if pts_us < last),
         };
-        if let Some(last_pts_us) = self.last_pts_us
-            && pts_us < last_pts_us
-        {
+        if stale {
             self.stale_objects += 1;
             return AudioDeliveryAdmission::Stale;
         }
-        self.last_pts_us = Some(pts_us);
+        if location.is_some() {
+            self.last_location = location;
+        }
+        if pts_us.is_some() {
+            self.last_pts_us = pts_us;
+        }
         AudioDeliveryAdmission::Deliver
     }
 
@@ -495,8 +501,8 @@ struct AudioDelivery<'a> {
     /// 購読より前に publish された Group は relay の replay で届きうる。`SUBSCRIBE_OK` の
     /// Largest Object 以下の音声は送出も録画も復号もしない (境界の位置の Object が live と
     /// replay の両方で届いても二重にならない)。同じ識別子の Object の 2 回目 (datagram の
-    /// 冗長化による copy) も落とす。境界より後は、送出済みの TIMESTAMP より古い音声を落とし、
-    /// 再生経路の TIMESTAMP が巻き戻らないようにする。状態は datagram 経路と
+    /// 冗長化による copy) も落とす。境界より後でも、送出済みの位置より古い音声は復号・
+    /// 送出しない。位置を比較できないときだけ TIMESTAMP を使う。この判定は datagram 経路と
     /// subgroup stream 経路で共有する。
     delivery_order: &'a std::sync::Mutex<AudioDeliveryOrder>,
 }
@@ -648,16 +654,21 @@ impl AudioDelivery<'_> {
             return true;
         };
         let pts_us = shiguredo_moqt::loc::timestamp_us(timestamp, timescale);
-        // 送出順の判定はデコードの前に行う。送出済みの TIMESTAMP より古い音声で復号器の
-        // 状態を進めると、次に届く live の音声が不連続になるためである。ロックは await を
-        // またがない (判定だけの同期処理)
-        let (admission, previous_pts_us) = {
+        // 遅着した古い音声で復号器の状態を進めると、次の音声が不連続になるため、復号前に
+        // 順序を判定する。配信時計の補正と遅着を区別するため、分かる限り Object の位置を使う。
+        // ロックは await をまたがない (判定だけの同期処理)。
+        let (admission, previous_location, previous_pts_us) = {
             let mut delivery_order = self
                 .delivery_order
                 .lock()
                 .expect("audio delivery order の lock が poison されていないこと");
+            let previous_location = delivery_order.last_location;
             let previous_pts_us = delivery_order.last_pts_us();
-            (delivery_order.admit(pts_us), previous_pts_us)
+            (
+                delivery_order.admit(location, pts_us),
+                previous_location,
+                previous_pts_us,
+            )
         };
         if admission == AudioDeliveryAdmission::Stale {
             // 境界より後の live の音声が並び替わって届いた場合である (draft-ietf-moq-transport-23
@@ -665,6 +676,7 @@ impl AudioDelivery<'_> {
             // 境界の判定で既に落ちている。異常ではないため warn にはしない
             tracing::debug!(
                 "Skipping an audio object that is older than the delivered frame: \
+                 location={location:?}, last_location={previous_location:?}, \
                  pts_us={pts_us:?}, last_pts_us={previous_pts_us:?}"
             );
             return true;
@@ -737,6 +749,7 @@ impl AudioDelivery<'_> {
             pcm,
             sample_rate,
             channels,
+            location,
             pts_us: pts_us.unwrap_or(0),
             arrival_us,
             decoded_us,
@@ -12131,6 +12144,8 @@ async fn deliver_video_object(
     let decoded = tokio::task::block_in_place(|| {
         decode_video_frames(payload, video_config.as_deref(), video_decoder)
     });
+    // 表示待ちキューの滞留を時間軸の遅延学習へ混ぜないよう、復号の完了時刻を載せる。
+    let decoded_us = crate::wall_clock_us();
     // 購読の境界の判定は復号の後、`frame_tx` への送出前に行う。境界以下は購読より前に
     // publish された Object であり、表示しない (録画は境界の判定より前に行うため残る)
     let (before_boundary, boundary) = {
@@ -12153,7 +12168,13 @@ async fn deliver_video_object(
         );
         return VideoDelivery::Delivered(0);
     }
-    let frames = send_decoded_frames(decoded, timestamp_us, timestamp_kind, delivery.sink);
+    let frames = send_decoded_frames(
+        decoded,
+        timestamp_us,
+        timestamp_kind,
+        decoded_us,
+        delivery.sink,
+    );
     VideoDelivery::Delivered(frames)
 }
 
@@ -12175,13 +12196,14 @@ fn decode_video_frames(
     }
 }
 
-/// 復号済みの映像フレームに表示時刻を載せて `frame_tx` へ送出する
+/// 復号済みの映像フレームに媒体時刻と復号の完了時刻を載せて `frame_tx` へ送出する
 ///
 /// 送出したフレーム数を返す。送り先が閉じた場合はその時点で打ち切る。
 fn send_decoded_frames(
     decoded: Vec<DecodedVideoFrame>,
     timestamp_us: Option<i64>,
     timestamp_kind: TimestampKind,
+    decoded_us: i64,
     sink: &FrameSink<'_>,
 ) -> u64 {
     let mut frames: u64 = 0;
@@ -12189,6 +12211,7 @@ fn send_decoded_frames(
         // 表示時刻を決めるのは時間軸であり、TIMESTAMP と種類は Object からここで載せる
         frame.timestamp_us = timestamp_us;
         frame.timestamp_kind = timestamp_kind;
+        frame.decoded_us = decoded_us;
         frames += 1;
         if sink.frame_tx.send(frame).is_err() {
             return frames;
@@ -13143,8 +13166,8 @@ mod tests {
     /// 境界と同じ位置だけが再送される。移行中に抜けた Object (境界より後) は live として
     /// 通り、移行前の音声は再生し直さない。
     ///
-    /// 送出済みの TIMESTAMP と直近の Object の記憶は維持し、再送された Object の重複と
-    /// TIMESTAMP の巻き戻りを落とす (draft-ietf-moq-transport-23 §3.3.1 (Location Filters)
+    /// 送出済みの位置と TIMESTAMP、直近の Object の記憶は維持する
+    /// (draft-ietf-moq-transport-23 §3.3.1 (Location Filters)
     /// / §9.19.9 (LOCATION FILTER Parameter) Table 6。draft 由来の仕様であり将来変更
     /// されうる)。
     #[test]
@@ -13167,7 +13190,7 @@ mod tests {
             "初めて見る位置であること"
         );
         assert_eq!(
-            order.admit(Some(50_000)),
+            order.admit(Some(last_received), Some(50_000)),
             AudioDeliveryAdmission::Deliver,
             "旧 session では送出済みであること"
         );
@@ -13185,6 +13208,11 @@ mod tests {
             Some(50_000),
             "送出済みの TIMESTAMP を維持すること"
         );
+        assert_eq!(
+            order.last_location,
+            Some(last_received),
+            "送出済みの位置を維持すること"
+        );
         assert!(
             order.is_duplicate(Some(last_received)),
             "直近に届いた Object の記憶を維持すること"
@@ -13196,7 +13224,7 @@ mod tests {
             "境界と同じ位置は再送されても落とすこと"
         );
 
-        // 移行中に抜けた位置は、TIMESTAMP が進んでいれば送出すること
+        // 移行中に抜けた位置は送出すること
         let gap = Location {
             group_id: 6,
             object_id: 0,
@@ -13206,14 +13234,14 @@ mod tests {
             "移行中に抜けた位置は境界より後であること"
         );
         assert_eq!(
-            order.admit(Some(60_000)),
+            order.admit(Some(gap), Some(60_000)),
             AudioDeliveryAdmission::Deliver,
             "移行中に抜けた音声を送出すること"
         );
 
-        // TIMESTAMP が巻き戻る Object は従来どおり Stale として落とす
+        // 位置が分からない場合は、移行後も TIMESTAMP で遅着を判定する
         assert_eq!(
-            order.admit(Some(55_000)),
+            order.admit(None, Some(55_000)),
             AudioDeliveryAdmission::Stale,
             "送出済みの TIMESTAMP より古い Object は落とすこと"
         );
@@ -16520,7 +16548,7 @@ mod tests {
         );
     }
 
-    /// 音声の送出順の判定が、送出済みの TIMESTAMP との比較だけで決まること
+    /// 位置を比較できない音声では、送出済みの TIMESTAMP で順序を判定すること
     ///
     /// - 最初の Object は送出する
     /// - 進んだ TIMESTAMP は送出し、判定の基準を更新する
@@ -16537,7 +16565,7 @@ mod tests {
         );
 
         assert_eq!(
-            order.admit(Some(2_000)),
+            order.admit(None, Some(2_000)),
             AudioDeliveryAdmission::Deliver,
             "最初の Object は送出すること"
         );
@@ -16548,7 +16576,7 @@ mod tests {
         );
 
         assert_eq!(
-            order.admit(Some(2_020)),
+            order.admit(None, Some(2_020)),
             AudioDeliveryAdmission::Deliver,
             "進んだ TIMESTAMP は送出すること"
         );
@@ -16560,7 +16588,7 @@ mod tests {
 
         // 並び替わって、送出済みの TIMESTAMP より古い音声が遅れて届く場合がこれにあたる
         assert_eq!(
-            order.admit(Some(1_920)),
+            order.admit(None, Some(1_920)),
             AudioDeliveryAdmission::Stale,
             "送出済みの TIMESTAMP より古い音声は送出しないこと"
         );
@@ -16571,14 +16599,14 @@ mod tests {
         );
 
         assert_eq!(
-            order.admit(Some(2_020)),
+            order.admit(None, Some(2_020)),
             AudioDeliveryAdmission::Deliver,
             "同じ TIMESTAMP の音声は送出すること"
         );
 
         // TIMESTAMP を持たない Object は順序を判定できないため、基準を変えずに送出する
         assert_eq!(
-            order.admit(None),
+            order.admit(None, None),
             AudioDeliveryAdmission::Deliver,
             "TIMESTAMP を持たない音声は送出すること"
         );
@@ -16588,7 +16616,7 @@ mod tests {
             "TIMESTAMP を持たない音声で基準を変えないこと"
         );
         assert_eq!(
-            order.admit(Some(2_040)),
+            order.admit(None, Some(2_040)),
             AudioDeliveryAdmission::Deliver,
             "TIMESTAMP を持たない音声の後でも、基準より新しい音声は送出すること"
         );
@@ -16609,7 +16637,7 @@ mod tests {
         );
     }
 
-    /// live の音声が並び替わって届いても、送出済みの TIMESTAMP を巻き戻さないこと
+    /// 位置の分からない音声が並び替わって届いても、送出済みの TIMESTAMP を巻き戻さないこと
     ///
     /// live の datagram は並び替わって届きうる (draft-ietf-moq-transport-23 §2.2 (Subgroups) /
     /// §2.3.1 (Group IDs))。音声の再生は TIMESTAMP の順を前提とする
@@ -16710,6 +16738,72 @@ mod tests {
         );
     }
 
+    /// 配送順の逆転と、配信時計の後方補正を区別すること
+    #[tokio::test]
+    async fn audio_delivery_preserves_a_backward_wall_clock_step_in_location_order() {
+        let packet = encode_opus_silence(48_000, 1);
+        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
+        let (termination_tx, _termination_rx) = tokio::sync::mpsc::channel(1);
+        let catch_up = std::sync::Mutex::new(AudioReceiveCatchUp::new());
+        let delivery_order = std::sync::Mutex::new(AudioDeliveryOrder::new(None));
+        let delivery = test_audio_delivery(
+            &audio_tx,
+            &audio_config_validated_generation,
+            1,
+            &termination_tx,
+            &catch_up,
+            &delivery_order,
+            None,
+        );
+        let mut decoder =
+            AudioDecoder::build("opus", 48_000, 1).expect("Opus デコーダを生成できること");
+
+        // 送信側の壁時計が約 3 秒戻る直前の Group 11 の Object が、補正後の Group 12 の
+        // Object より遅れて届く。新しい TIMESTAMP を持つ遅着を落とし、補正後の音声を通す。
+        let before_step = crate::wall_clock_us();
+        let after_step = before_step - 3_000_000;
+        for (position, timestamp_us) in [
+            (loc(10, 0), before_step),
+            (loc(12, 0), after_step),
+            (loc(11, 0), before_step + 20_000),
+            (loc(13, 0), after_step + 20_000),
+        ] {
+            let timestamp = u64::try_from(timestamp_us).expect("壁時計は 0 以上であること");
+            let properties = audio_loc_properties_without_timescale(timestamp, None)
+                .encode()
+                .expect("LOC プロパティを encode できること");
+            assert!(
+                delivery
+                    .deliver(
+                        Some(position),
+                        Some(&properties),
+                        &packet,
+                        Some(&mut decoder)
+                    )
+                    .await,
+                "位置と TIMESTAMP の順序が異なっても配送を継続すること"
+            );
+        }
+        let sent: Vec<_> = audio_rx
+            .try_iter()
+            .map(|frame| (frame.location, frame.pts_us, frame.timestamp_kind))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (Some(loc(10, 0)), before_step, TimestampKind::WallClock),
+                (Some(loc(12, 0)), after_step, TimestampKind::WallClock),
+                (
+                    Some(loc(13, 0)),
+                    after_step + 20_000,
+                    TimestampKind::WallClock,
+                ),
+            ],
+            "進んだ位置の時計補正を通し、遅着した補正前の音声を落とすこと"
+        );
+    }
+
     /// 購読の境界の判定が位置だけで決まること
     ///
     /// - 境界が無いときは、すべて live として扱う (Largest Object を告知しない publisher)
@@ -16801,8 +16895,8 @@ mod tests {
     /// replay の両方で届きうる (draft-ietf-moq-transport-23 §3.1.4)。境界以下を送出しないため、
     /// どちらで届いても再生経路へは流れない。
     ///
-    /// 境界より後の live の音声は従来どおり送出し、TIMESTAMP による送出順の判定は境界より後の
-    /// 分だけで働く。境界以下の音声は catch-up の観測へも渡さない。
+    /// 境界より後の live の音声は送出し、順序の判定も境界より後の分だけで働く。
+    /// 境界以下の音声は catch-up の観測へも渡さない。
     ///
     /// 同じ位置を 3 回届ける手順があるが、2 回目以降は同じ識別子の重複として先に落ちる
     /// (datagram の冗長化による copy と同じ扱い)。境界以下の判定そのものは、位置の異なる
@@ -17378,11 +17472,11 @@ mod tests {
         );
     }
 
-    /// 境界より後の live の音声が並び替わって届いたときも、TIMESTAMP が巻き戻らないこと
+    /// 境界より後の live の音声が並び替わって届いたときも、古い位置の音声を送出しないこと
     ///
     /// 境界の判定は購読より前の音声だけを落とすため、境界より後の並び替え
     /// (draft-ietf-moq-transport-23 §2.2 (Subgroups) / §2.3.1 (Group IDs)) は
-    /// TIMESTAMP の判定が防ぐ。GOAWAY の移行直後などに起こりうる。
+    /// 位置の判定が防ぐ。GOAWAY の移行直後などに起こりうる。
     #[tokio::test]
     async fn audio_delivery_drops_reordered_live_objects_after_the_boundary() {
         let packet = encode_opus_silence(48_000, 1);
@@ -17411,19 +17505,19 @@ mod tests {
             deliver_audio_at(
                 &delivery,
                 &mut decoder,
-                Some(loc(100, 1)),
+                Some(loc(100, 2)),
                 pts_us(5),
                 &packet
             )
             .await,
             "live の音声は配送を継続すること"
         );
-        // 2. 境界より後の live の音声が、古い TIMESTAMP で届く (並び替え)
+        // 2. 境界より後の live の音声が、送出済みの位置より前の位置で遅れて届く
         assert!(
             deliver_audio_at(
                 &delivery,
                 &mut decoder,
-                Some(loc(100, 2)),
+                Some(loc(100, 1)),
                 pts_us(3),
                 &packet
             )
@@ -17653,6 +17747,10 @@ mod tests {
                 frames[1].timestamp_us,
                 Some(1_000_000),
                 "後続の delta が後に送出されること"
+            );
+            assert!(
+                frames.iter().all(|frame| frame.decoded_us > 0),
+                "媒体時刻と別に、復号の完了を観測した壁時計の時刻を載せること"
             );
             assert_eq!(
                 last_received_locations

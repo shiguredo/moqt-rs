@@ -18,6 +18,7 @@ pub(crate) mod aac;
 pub(crate) mod vpx;
 
 use shiguredo_moqt::loc::TimestampKind;
+use shiguredo_moqt::message::common::Location;
 
 /// デコード済みビデオフレーム (I420)
 ///
@@ -35,8 +36,8 @@ pub struct DecodedVideoFrame {
     pub height: i32,
     /// LOC の Timestamp から求めた時刻 (マイクロ秒)。無いときは None
     ///
-    /// publisher が LOC の TIMESCALE プロパティを載せていれば epoch マイクロ秒、
-    /// 載せていなければ publisher の時間軸の値である。
+    /// LOC の TIMESCALE が無ければ Unix epoch からのマイクロ秒、あれば publisher の
+    /// メディア時刻をマイクロ秒に換算した値である。
     /// None のときは、表示時刻を時間軸から決められないため到着順に表示する。
     pub timestamp_us: Option<i64>,
     /// TIMESTAMP の種類 ([`TimestampKind`])
@@ -44,6 +45,10 @@ pub struct DecodedVideoFrame {
     /// 表示時刻を時間軸から決められるのは [`TimestampKind::WallClock`] のときだけである。
     /// 復号器はこの値を知らないため、受信側が Properties から求めて載せる。
     pub timestamp_kind: TimestampKind,
+    /// 復号の出力が揃った時刻 (受信側の壁時計、Unix epoch マイクロ秒)
+    ///
+    /// 受信側の時間軸へ観測する時刻であり、表示待ちキューで待った時間は含めない。
+    pub decoded_us: i64,
 }
 
 /// デコード済み音声フレーム (S16 interleaved PCM)
@@ -54,6 +59,10 @@ pub struct DecodedAudioFrame {
     pub sample_rate: u32,
     /// チャンネル数
     pub channels: u8,
+    /// 音声 Object の位置。分からなければ `None`
+    ///
+    /// 配送順の逆転と TIMESTAMP の段差を区別できるよう、受信側が復号前の位置を載せる。
+    pub location: Option<Location>,
     /// Presentation timestamp (マイクロ秒)
     pub pts_us: i64,
     /// 復号へ渡す直前の到着時刻 (受信側の壁時計、Unix epoch マイクロ秒)
@@ -77,8 +86,8 @@ pub struct DecodedAudioFrame {
 
 /// 共有 crate のフレームを subscriber のフレームへ変換する
 ///
-/// 共有 crate のフレームは I420 プレーンだけを持つ。表示時刻は Object の Properties から
-/// pipeline が載せるため、ここでは `None` / [`TimestampKind::None`] にする。
+/// 共有 crate のフレームは I420 プレーンだけを持つ。表示時刻と復号の完了時刻は配送時に
+/// 載せるため、ここでは初期値にする。
 fn into_decoded_video_frame(frame: moq_codec::DecodedVideoFrame) -> DecodedVideoFrame {
     DecodedVideoFrame {
         y: frame.y,
@@ -88,6 +97,7 @@ fn into_decoded_video_frame(frame: moq_codec::DecodedVideoFrame) -> DecodedVideo
         height: frame.height,
         timestamp_us: None,
         timestamp_kind: TimestampKind::None,
+        decoded_us: 0,
     }
 }
 
