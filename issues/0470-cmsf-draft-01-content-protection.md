@@ -16,6 +16,8 @@ CMSF-01 §4 は、CMAF の media に Common Encryption (CENC) を使う場合の
 
 本 issue では、Content Protection の signaling を型として扱う。CENC の暗号化・復号そのものは範囲外とする。前提は 0467 (cmaf packaging) である。CMSF 対応全体の方針は 0467 を参照すること。
 
+対象 packaging は cmaf と locmaf である。LOCMAF-02 §5 は、DRM を cmaf と同じく CMSF の root の `contentProtections` と track の `contentProtectionRefIDs` で通知すると定めており、LOCMAF 固有のカタログフィールドを追加しない。そのため本 issue では、0467 の SAP starting type と同じく cmaf / locmaf を 1 つの scope として扱う。
+
 ## 現状
 
 - `src/msf.rs` の `MsfCatalog` / `MsfTrack` / `MsfCloneTrack` には、`contentProtections` / `contentProtectionRefIDs` に当たるフィールドがない。decode では未知フィールドとして無視され (MSF-02 §5 の MUST ignore)、encode では出力できない。
@@ -60,26 +62,26 @@ key 名の出典は次のとおりである。
     - それ以外の DRM がサーバー証明書を要するかは、カタログからは判定できない。CMSF も対象を「e.g.」で示すだけで列挙していないので、検証しない。
 - `MsfTrack` に `content_protection_ref_ids: Option<Vec<String>>` (`contentProtectionRefIDs`) を追加する。
   - CMSF §4.1.2 は「When this field is present, the track content is encrypted」としている。そのため、key がない状態と空配列を区別する。
-  - cmaf の track の空配列は `InvalidCatalog` にする。空配列は「暗号化されているが、どの Content Protection entry も参照しない」状態になる。ライセンスを取得する手がかりがなく、`defaultKID` の空配列と同じく意味を持たないためである。
+  - cmaf / locmaf の track の空配列は `InvalidCatalog` にする。空配列は「暗号化されているが、どの Content Protection entry も参照しない」状態になる。ライセンスを取得する手がかりがなく、`defaultKID` の空配列と同じく意味を持たないためである。
   - 各要素は root の `refID` に解決できなければならない。解決できない catalog は `InvalidCatalog` にする。
   - 解決の検証は、initRef と同じく、完全カタログの decode / encode と delta 適用後に行う。対象は `tracks` と `publishTracks` の両方である。
-- `contentProtectionRefIDs` は、cmaf 以外の track では解釈しない。0467 の SAP starting type と同じ規則 (共通の判定関数) を使う。
-  - 判定の順序: packaging による判定を先に行う。cmaf 以外の track では、型・空配列・解決のいずれも検証せずに捨てる (decode)。そのため、このフィールドは packaging を見ずに共通フィールドを読む `decode_common_track_fields` には入れず、packaging を判定した後に読む。
+- `contentProtectionRefIDs` は、cmaf / locmaf 以外の track では解釈しない。0467 の SAP starting type と同じ規則 (共通の判定関数) を使う。
+  - 判定の順序: packaging による判定を先に行う。cmaf / locmaf 以外の track では、型・空配列・解決のいずれも検証せずに捨てる (decode)。そのため、このフィールドは packaging を見ずに共通フィールドを読む `decode_common_track_fields` には入れず、packaging を判定した後に読む。
   - decode では捨てる。encode では拒否する。
-  - clone / update の `MsfCloneTrack` には `content_protection_ref_ids: Option<Vec<String>>` を追加し、`None` を親からの継承とする。packaging が明示されていて cmaf 以外のときだけ、捨てる / 拒否する。
+  - clone / update の `MsfCloneTrack` には `content_protection_ref_ids: Option<Vec<String>>` を追加し、`None` を親からの継承とする。packaging が明示されていて cmaf / locmaf 以外のときだけ、捨てる / 拒否する。
   - 継承の解決後に cmaf でなければ落とす。
 - clone / update の断片での空配列も、packaging が cmaf と明示されているか、省略されている場合は `InvalidCatalog` にする。decode / encode の時点で拒否する。
   - packaging を省略した場合も拒否するのは、継承によって cmaf になり得るためである。
   - 空配列は「保護を外す」上書きとしては受け付けない。保護の有無を変えたいときは、`contentProtectionRefIDs` を持たない track を add する。
-  - packaging が cmaf 以外と明示されている場合は、上の順序のとおり検証せずに捨てる。
+  - packaging が cmaf / locmaf 以外と明示されている場合は、上の順序のとおり検証せずに捨てる。
 - CMSF §4.1.1 は「Content protection information MUST NOT be duplicated at the track level」と定めている。
-  - cmaf の track object に `contentProtections` key があれば、`InvalidCatalog` にする。この key は本実装が理解する root field なので、MSF-02 §5 の MUST ignore とは衝突しない。
+  - cmaf / locmaf の track object に `contentProtections` key があれば、`InvalidCatalog` にする。この key は本実装が理解する root field なので、MSF-02 §5 の MUST ignore とは衝突しない。
   - 対象は次のとおりである。
     - `tracks` / `publishTracks`
     - delta の add
-    - delta の clone / update。packaging が cmaf と明示されているか、省略されている場合に限る
-  - packaging を省略した clone / update は、継承によって cmaf になり得る。そのため、継承の解決を待たずに拒否する。
-  - packaging が cmaf 以外と明示された track object では、CMSF のフィールドを解釈しない規則に従い、未知フィールドとして無視する。
+    - delta の clone / update。packaging が cmaf / locmaf と明示されているか、省略されている場合に限る
+  - packaging を省略した clone / update は、継承によって cmaf / locmaf になり得る。そのため、継承の解決を待たずに拒否する。
+  - packaging が cmaf / locmaf 以外と明示された track object では、CMSF のフィールドを解釈しない規則に従い、未知フィールドとして無視する。
 - `decode_delta` の root field 拒否一覧に `contentProtections` を加える。
 - `Debug` では、`laURL` / `certURL` の `url` と `pssh` の値を伏せ、バイト長だけを表示する。URL は token を含み得るためで、既存の `connection_uri` / `track_base_key` と同じ扱いである。
   - 伏せる処理は、値を持つ型自身の手書きの `Debug` に置く。既存の `MsfAuthInfo` と同じ流儀である。
@@ -108,12 +110,12 @@ key 名の出典は次のとおりである。
   - UUID の書式違反
   - `pssh` が Base64 でない
   - `systemID` が FairPlay で `certURL` がない (大文字の systemID を含む)
-  - `contentProtectionRefIDs` が空配列 (cmaf の `tracks` / `publishTracks` / delta の add、および packaging が cmaf または省略の clone / update)
+  - `contentProtectionRefIDs` が空配列 (cmaf / locmaf の `tracks` / `publishTracks` / delta の add、および packaging が cmaf / locmaf または省略の clone / update)
   - `contentProtectionRefIDs` が解決できない
-  - cmaf の track object の `contentProtections` (`tracks` / `publishTracks` / delta の add、および packaging が cmaf または省略の clone / update)
-- `contentProtections` を含む delta update が拒否されること。delta で追加した cmaf track の `contentProtectionRefIDs` が、既存カタログに対して解決されること。
-- packaging が cmaf 以外と明示された track object の `contentProtections` が無視されること。
-- packaging が cmaf 以外の track の `contentProtectionRefIDs` について、次のとおりになること。clone / update では、packaging を cmaf 以外と明示した断片だけが対象である。packaging を省略した断片は値を保持し、空配列なら上記のとおり拒否する。
+  - cmaf / locmaf の track object の `contentProtections` (`tracks` / `publishTracks` / delta の add、および packaging が cmaf / locmaf または省略の clone / update)
+- `contentProtections` を含む delta update が拒否されること。delta で追加した cmaf / locmaf の track の `contentProtectionRefIDs` が、既存カタログに対して解決されること。
+- packaging が cmaf / locmaf 以外と明示された track object の `contentProtections` が無視されること。
+- packaging が cmaf / locmaf 以外の track の `contentProtectionRefIDs` について、次のとおりになること。clone / update では、packaging を cmaf / locmaf 以外と明示した断片だけが対象である。packaging を省略した断片は値を保持し、空配列なら上記のとおり拒否する。
   - decode では捨てられること。空配列、配列でない値、文字列でない要素も、検証せずに捨てられること
   - encode では拒否されること
   - clone / update の継承規則が 0467 と同じであること
