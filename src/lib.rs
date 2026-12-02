@@ -46,6 +46,8 @@ pub mod group_switch_gate;
 /// KVP (Key-Value-Pair) の delta-key 骨格を集約する内部モジュール (外部公開しない)
 pub(crate) mod kvp;
 pub mod loc;
+/// Low Overhead CMAF の Object codec と正規化再構成 (draft-einarsson-moq-locmaf-02)
+pub mod locmaf;
 /// メディア時刻を Unix epoch の壁時計へ換算する処理 (draft-ietf-moq-loc-05 §2.3.1.1)
 pub mod media_clock;
 pub mod message;

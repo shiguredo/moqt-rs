@@ -113,3 +113,6 @@ mod metrics;
 
 #[path = "test_msf/cmaf_packaging.rs"]
 mod cmaf_packaging;
+
+#[path = "test_msf/locmaf_packaging.rs"]
+mod locmaf_packaging;

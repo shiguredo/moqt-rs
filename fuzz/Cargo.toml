@@ -67,6 +67,11 @@ path = "fuzz_targets/fuzz_decode_loc_properties.rs"
 
 [[bin]]
 doc = false
+name = "fuzz_decode_locmaf_object"
+path = "fuzz_targets/fuzz_decode_locmaf_object.rs"
+
+[[bin]]
+doc = false
 name = "fuzz_decode_object_properties"
 path = "fuzz_targets/fuzz_decode_object_properties.rs"
 

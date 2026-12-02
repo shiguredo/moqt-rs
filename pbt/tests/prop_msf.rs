@@ -1,4 +1,5 @@
 use pbt::common::test_runner;
+use shiguredo_moqt::locmaf::LOCMAF_VERSION;
 use shiguredo_moqt::msf::{
     MSF_VERSION, MsfAccessibility, MsfAuthInfo, MsfBuffers, MsfCatalog, MsfCatalogDocument,
     MsfCloneTrack, MsfCompression, MsfDeltaOperation, MsfDeltaUpdate, MsfDependency, MsfEventIndex,
@@ -81,6 +82,7 @@ fn sample_name(ctx: &mut noprop::TestCaseContext) -> String {
 ///
 /// draft-ietf-moq-msf-02 §5.2.4 (Packaging): 許容値は loc / mediatimeline / eventtimeline / moqlog / moqmetrics / catalog
 /// draft-ietf-moq-cmsf-01 §3.5.1 (CMAF packaging type): cmaf を追加する
+/// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling) の Table 1: locmaf を追加する
 fn sample_packaging(ctx: &mut noprop::TestCaseContext) -> MsfPackaging {
     noprop::sample_choice(
         ctx,
@@ -92,6 +94,7 @@ fn sample_packaging(ctx: &mut noprop::TestCaseContext) -> MsfPackaging {
             MsfPackaging::MoqMetrics,
             MsfPackaging::Catalog,
             MsfPackaging::Cmaf,
+            MsfPackaging::Locmaf,
         ],
     )
 }
@@ -202,6 +205,12 @@ fn sample_track(ctx: &mut noprop::TestCaseContext) -> MsfTrack {
 
     let mut t = MsfTrack::new(name, packaging, is_live);
     t.packaging_metadata = sample_packaging_metadata(ctx);
+    // draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling): locmaf の track は
+    // packagingMetadata に version キーを必須とする。encode が version なしを拒否するため、
+    // locmaf を生成したときは version=0.4 を必ず入れる (値そのものは検査されない)。
+    if matches!(packaging, MsfPackaging::Locmaf) {
+        t.packaging_metadata = Some(format!("version={LOCMAF_VERSION}"));
+    }
     t.keyframe_spacing = sample_optional_u32(ctx).map(|v| v as u64);
     // v02 の `/` 区切り namespace を一定確率で明示し、継承と明示の両方を往復させる
     if noprop::sample_bool(ctx) {
@@ -290,10 +299,12 @@ fn sample_track(ctx: &mut noprop::TestCaseContext) -> MsfTrack {
     if t.role.as_deref() == Some("audiodescription") {
         t.lang = Some("en".to_string());
     }
-    // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): cmaf の track でだけ生成する。
-    // 値域は cmaf の track でだけ検証され、cmaf 以外の track は decode で捨てられ encode で
-    // 拒否されるため、往復できる正規形として cmaf のときだけ値を入れる。
-    if matches!(packaging, MsfPackaging::Cmaf) {
+    // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): cmaf / locmaf の track でだけ
+    // 生成する。locmaf の track は cmaf と同じ packaging に従うため同じフィールドが意味を
+    // 持つ (draft-einarsson-moq-locmaf-02 §5)。cmaf / locmaf 以外の track は decode で
+    // 捨てられ encode で拒否されるため、往復できる正規形として cmaf / locmaf のときだけ
+    // 値を入れる。
+    if matches!(packaging, MsfPackaging::Cmaf | MsfPackaging::Locmaf) {
         // §3.4 の MUST から maxGrpSapStartingType は 1〜2、maxObjSapStartingType は
         // 1 以上かつ maxGrpSapStartingType 以上という関係を守る
         let grp = 1 + u64::from(noprop::sample_u32(ctx) % 2);
@@ -372,13 +383,21 @@ fn sample_clone_track(ctx: &mut noprop::TestCaseContext) -> MsfCloneTrack {
     } else {
         None
     };
+    // draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling): packaging と packagingMetadata の
+    // 両方を明示した断片は version キーを必要とする。packaging を locmaf と明示するときは
+    // version=0.4 を必ず入れる。packaging を省略した断片は親から継承し得るため検査されない。
+    let packaging_metadata = if include_pkg && matches!(pkg, MsfPackaging::Locmaf) {
+        Some(format!("version={LOCMAF_VERSION}"))
+    } else {
+        sample_packaging_metadata(ctx)
+    };
 
     MsfCloneTrack {
         name,
         parent_name: parent,
         parent_namespace,
         packaging: if include_pkg { Some(pkg) } else { None },
-        packaging_metadata: sample_packaging_metadata(ctx),
+        packaging_metadata,
         is_live: if include_live { Some(is_live) } else { None },
         namespace: None,
         event_type: None,
@@ -443,16 +462,22 @@ fn sample_clone_track(ctx: &mut noprop::TestCaseContext) -> MsfCloneTrack {
         } else {
             None
         },
-        // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): packaging を cmaf と
-        // 明示した断片だけ値を生成する。cmaf 以外と明示した断片は encode で拒否され、
-        // packaging 省略時は親の継承解決まで値域が確定しないため、往復の対象にしない。
-        // 値域 (maxGrp は 1〜2、maxObj は 1 以上) と大小関係を満たす組だけを作る。
-        max_grp_sap_starting_type: if include_pkg && matches!(pkg, MsfPackaging::Cmaf) {
+        // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): packaging を cmaf / locmaf と
+        // 明示した断片だけ値を生成する。locmaf の断片は cmaf と同じ packaging に従うため
+        // 同じフィールドが意味を持つ (draft-einarsson-moq-locmaf-02 §5)。cmaf / locmaf 以外と
+        // 明示した断片は encode で拒否され、packaging 省略時は親の継承解決まで値域が確定
+        // しないため、往復の対象にしない。値域 (maxGrp は 1〜2、maxObj は 1 以上) と
+        // 大小関係を満たす組だけを作る。
+        max_grp_sap_starting_type: if include_pkg
+            && matches!(pkg, MsfPackaging::Cmaf | MsfPackaging::Locmaf)
+        {
             Some(1 + u64::from(noprop::sample_u32(ctx) % 2))
         } else {
             None
         },
-        max_obj_sap_starting_type: if include_pkg && matches!(pkg, MsfPackaging::Cmaf) {
+        max_obj_sap_starting_type: if include_pkg
+            && matches!(pkg, MsfPackaging::Cmaf | MsfPackaging::Locmaf)
+        {
             // maxGrpSapStartingType が 2 でも下回らないよう 2 以上にする
             Some(2 + u64::from(noprop::sample_u32(ctx) % 2))
         } else {
@@ -629,18 +654,20 @@ fn sample_event_timeline_entry(ctx: &mut noprop::TestCaseContext) -> MsfEventTim
 
 // ─── PBT (プロパティベーステスト) ─────────────────────────────────────────────────────────────────────
 
-/// cmaf の track の initRef を、inline の initDataList entry へ揃える
+/// cmaf / locmaf の track の initRef を、inline の initDataList entry へ揃える
 ///
 /// draft-ietf-moq-cmsf-01 §3.1 (Initialization headers): cmaf の track は initRef を
 /// 必須とし、参照先の initDataList entry は type が inline でなければならない。
+/// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling) / §6 (CMAF Header Delivery):
+/// locmaf の track も全 role で initRef を必須とするが、参照先の type は問わない。
 /// PBT の生成器は track と initDataList を独立に作るため、カタログ全体ができた後に
-/// cmaf の track へ専用の inline entry を割り当てる。
-fn satisfy_cmaf_init_refs(
+/// cmaf / locmaf の track へ専用の inline entry を割り当てる。
+fn satisfy_cmaf_or_locmaf_init_refs(
     tracks: &mut [MsfTrack],
     publish_tracks: &mut [MsfTrack],
     init_data_list: &mut Vec<MsfInitData>,
 ) {
-    // cmaf の track だけを対象に、既存の entry と衝突しない id を 1 件ずつ作る。
+    // cmaf / locmaf の track だけを対象に、既存の entry と衝突しない id を 1 件ずつ作る。
     // sample_name は [a-z][a-z0-9-]* しか生成しないため、`_` を含む接頭辞なら
     // 既存の id と衝突しない。
     for (index, track) in tracks
@@ -648,10 +675,12 @@ fn satisfy_cmaf_init_refs(
         .chain(publish_tracks.iter_mut())
         .enumerate()
     {
-        if !matches!(track.packaging, MsfPackaging::Cmaf) {
-            continue;
-        }
-        let id = format!("_cmaf_init_{index}");
+        let prefix = match track.packaging {
+            MsfPackaging::Cmaf => "_cmaf_init",
+            MsfPackaging::Locmaf => "_locmaf_init",
+            _ => continue,
+        };
+        let id = format!("{prefix}_{index}");
         init_data_list.push(MsfInitData {
             id: id.clone(),
             kind: MsfInitDataKind::Inline,
@@ -936,6 +965,7 @@ fn group_omissions_are_accepted() {
 /// - isComplete: false はエンコード時に省略され、デコードで false に戻る
 #[test]
 fn full_catalog_roundtrip() -> noprop::TestResult {
+    let locmaf_seen = std::cell::Cell::new(false);
     let mut runner = test_runner()?;
     runner.run(256, |ctx| {
         let track_count = noprop::sample_usize_in(ctx, 4..=8);
@@ -965,10 +995,21 @@ fn full_catalog_roundtrip() -> noprop::TestResult {
         normalize_group_members(&mut unique_tracks);
         normalize_group_members(&mut publish_tracks);
         rewrite_dependencies(&mut unique_tracks, &mut publish_tracks, ctx);
-        // draft-ietf-moq-cmsf-01 §3.1 (Initialization headers): cmaf の track は initRef を
-        // 必須とし、参照先の initDataList entry は inline でなければならない。
-        // cmaf の track を生成したら、inline の entry を用意して initRef を揃える。
-        satisfy_cmaf_init_refs(&mut unique_tracks, &mut publish_tracks, &mut init_data_list);
+        // draft-ietf-moq-cmsf-01 §3.1 (Initialization headers) / draft-einarsson-moq-locmaf-02
+        // §5 (Catalog Signaling): cmaf / locmaf の track は initRef が必須である。
+        // track を生成したら、inline の entry を用意して initRef を揃える。
+        satisfy_cmaf_or_locmaf_init_refs(
+            &mut unique_tracks,
+            &mut publish_tracks,
+            &mut init_data_list,
+        );
+        if unique_tracks
+            .iter()
+            .chain(publish_tracks.iter())
+            .any(|track| matches!(track.packaging, MsfPackaging::Locmaf))
+        {
+            locmaf_seen.set(true);
+        }
         let doc = MsfCatalogDocument::Full(MsfCatalog {
             version: MSF_VERSION.to_string(),
             generated_at,
@@ -988,6 +1029,10 @@ fn full_catalog_roundtrip() -> noprop::TestResult {
         assert_eq!(decoded, doc);
         Ok(())
     })?;
+    assert!(
+        locmaf_seen.get(),
+        "locmaf packaging の track が 1 つも生成されなかった\n{runner}"
+    );
     Ok(())
 }
 
