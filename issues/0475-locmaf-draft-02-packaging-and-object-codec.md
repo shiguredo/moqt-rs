@@ -1,8 +1,8 @@
 # LOCMAF draft-02 の packaging と Object codec を実装する
 
 - Created: 2026-12-02
-- Completed: {YYYY-MM-DD}
-- Branch: feature/add-locmaf
+- Completed: 2026-12-02
+- Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-02
 
 ## 目的
@@ -253,3 +253,37 @@ mdat raw payload  Object 長から上の要素を引いた残り
 - 呼び出し側が §15.9 の条件で full header を指定したとき、full / delta の encode が §11.1 と §15.9 の canonical encoding を満たすこと。
 - 上記を `tests/test_locmaf/` / `tests/test_msf/locmaf_packaging.rs` / `pbt/tests/prop_locmaf.rs` / `pbt/tests/prop_msf.rs` で固定していること。
 - `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+- `src/msf.rs`
+  - `MsfPackaging::Locmaf` (`"locmaf"`) を追加し、`as_str` / `from_packaging_str` の両方向で扱う。doc に LOCMAF-02 §5 Table 1、CMSF カタログ専用であること、initRef と version の必須を明記する。
+  - `validate_init_refs` を cmaf / locmaf 共通の経路に拡張する。locmaf は initRef 必須で、参照先の `MsfInitDataKind` は問わない。tracks / publishTracks / delta 適用後の既存経路で検証する。
+  - `MsfTrack::locmaf_version()` を追加する。decode は version の有無・値でカタログを拒否しない。
+  - encode 専用の version 検査を追加する。完全カタログと delta の add は version 必須、clone / update の断片は packaging と packagingMetadata の両方を明示した場合だけ検査する。継承を解決した完全カタログの encode でも検査する。
+  - `CmsfFieldScope` の対象を cmaf / locmaf に広げ、`maxGrpSapStartingType` / `maxObjSapStartingType` を cmaf と同じ規則で扱う。関数名・doc・エラーメッセージも cmaf / locmaf に合わせる。
+  - delta の clone / update で片方だけ明示した断片は、適用後の完全カタログを encode する呼び出し側が version を検証する責務であることを doc に明記する。
+- `src/locmaf.rs` (新規)
+  - LOCMAF Object payload の要素列 codec を実装する。genBox / full header / delta header / rawBoxes、偶奇の property framing、zigzag、未知 field の読み飛ばし、重複・kind 制約・必須 field・リスト長の検証、uuid usertype の検証を含む。
+  - `LocmafGroupState` を実装する。full / delta / 削除の適用、rawBoxes と full による reset、参照なし delta の拒否、BMDT / sequence number / step の導出、継承リストの切り詰め、失敗時の状態非変更を扱う。
+  - `LocmafChunk::reconstruct` で §15 の正規化再構成を実装する。box 順、tfhd / trun の flag と version、data_offset、mdat ヘッダ、CENC の senc / saiz / saio、event-only track を含む。
+  - §11.1 の emission rule による canonical full / delta encode を実装する。field ID 昇順、最短 vi64、必要最小限の field、ID 27 の昇順削除を含む。
+  - §18 の bounds (genBox / rawBoxes の size、mdat 長、CENC の幅と合計、saiz の 8 bit 制限、sequence number / step の範囲) を検証する。box_name ごとの ISO BMFF 構造検証は ISO BMFF 非依存の方針により呼び出し側の責務とし、module doc と `reconstruct` の doc に明記する。
+  - sample 数の実装上の防御的上限を 65,536 とする。
+- `src/lib.rs` に `pub mod locmaf;` を追加する。
+- テスト
+  - `tests/test_locmaf.rs` と `tests/test_locmaf/` に 123 件の単体テストを追加する。要素列、full / delta / reset / 削除、BMDT / step / リスト長、sample size の全分岐、canonical encode と再構成の golden bytes、trun version、CENC、event-only、rawBoxes、bounds、非最小 vi64、境界値を固定する。
+  - `tests/test_msf/locmaf_packaging.rs` に 35 件のテストを追加する。packaging の往復、initRef、version の decode / encode、clone / update の継承、SAP starting type を固定する。
+  - `pbt/tests/prop_locmaf.rs` に full / delta 列 / 再構成決定性 / rawBoxes の PBT を追加し、`pbt/tests/prop_msf.rs` の生成器を locmaf に対応させる。
+  - `fuzz/fuzz_targets/fuzz_decode_locmaf_object.rs` を追加し、decode / encode / apply / reconstruct の panic 安全性を確認する。
+
+### レビューで確認したこと
+
+- `/review-diff-code` を 3 周回し、致命的・重要が 0 件になるまで修正した。主な修正は、delta の継承リスト切り詰め、n == 1 の冗長 size field と ID 1 優先、protected track の per-sample IV 必須、uuid usertype、CENC no-aux の意味論、canonical encode の golden 拡充、state 不変、失敗時のエラー契約の doc 化である。
+- `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通る。
+- `cargo test --locked -p shiguredo_moqt --features aws-lc-rs` が通る。
+- `cargo clippy --locked -p shiguredo_moqt --all-targets --features aws-lc-rs -- -D warnings` が通る。
+- `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p shiguredo_moqt` が通る。
+- `cargo build --locked -p shiguredo_moqt --target thumbv7em-none-eabihf` と fuzz target の `cargo check` が通る。
+- 4 GiB 超の mdat / genBox の 32 bit 上限は実行不能なため、境界比較をコードレビューで確認した。
+- `CODEBASE.md` の指示に従い、ブランチ・PR は作らず develop に直接コミットする。`CHANGES.md` は更新しない。
