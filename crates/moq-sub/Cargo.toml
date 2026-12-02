@@ -22,7 +22,7 @@ shiguredo_libvpx = "2026.2.0-canary.3"
 # MOQT 本体 (ローカル参照)
 shiguredo_moqt = { path = "../../" }
 # MP4 mux (録画)
-shiguredo_mp4 = "2026.6.0-canary.2"
+shiguredo_mp4 = "2026.6.0-canary.3"
 # Opus デコーダのエラー型 (デコード処理は moq-codec)
 shiguredo_opus = "2026.4"
 

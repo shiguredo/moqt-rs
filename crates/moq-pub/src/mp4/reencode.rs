@@ -1210,6 +1210,7 @@ mod tests {
                     composition_time_offset: None,
                     data_offset: position,
                     data_size: sample.data.len(),
+                    encryption_info: None,
                 })
                 .expect("サンプルを追加できること");
             position += sample.data.len() as u64;
@@ -1550,6 +1551,7 @@ mod tests {
                     composition_time_offset: None,
                     data_offset: position,
                     data_size: data.len(),
+                    encryption_info: None,
                 })
                 .expect("サンプルを追加できること");
             entry_written[*track_index] = true;

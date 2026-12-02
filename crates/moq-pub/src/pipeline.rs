@@ -10911,6 +10911,7 @@ mod tests {
                         composition_time_offset: None,
                         data_offset: position,
                         data_size: data.len(),
+                        encryption_info: None,
                     })
                     .expect("サンプルを追加できること");
                 position += data.len() as u64;

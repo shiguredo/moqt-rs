@@ -27,7 +27,7 @@ shiguredo_libvpx = "2026.2.0-canary.3"
 # MOQT 本体 (ローカル参照)
 shiguredo_moqt = { path = "../../" }
 # MP4 ファイルの demux (映像トラックのパススルー配信 / 再エンコード配信)
-shiguredo_mp4 = "2026.6.0-canary.2"
+shiguredo_mp4 = "2026.6.0-canary.3"
 # Opus エンコーダ
 shiguredo_opus = "2026.4"
 # カメラキャプチャ

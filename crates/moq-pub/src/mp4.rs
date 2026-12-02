@@ -835,6 +835,7 @@ mod tests {
                 composition_time_offset: composition_time_offsets.get(i).copied(),
                 data_offset: position,
                 data_size: data.len(),
+                encryption_info: None,
             };
             muxer
                 .append_sample(&sample)

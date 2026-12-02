@@ -708,6 +708,7 @@ impl Writer {
             composition_time_offset: None,
             data_offset: self.next_position,
             data_size: sample.data.len(),
+            encryption_info: None,
         };
         self.muxer
             .as_mut()
