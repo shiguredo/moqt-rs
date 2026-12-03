@@ -3,7 +3,7 @@
 - Created: 2026-12-03
 - Completed: {YYYY-MM-DD}
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-03
 
 ## 目的
 
@@ -15,7 +15,7 @@ CMSF-01 §4.1.1.4.3 は、サーバー証明書を必要とする DRM システ�
 
 本 issue では、`--drm-cert-url <URL>` を追加し、FairPlay の `CmsfContentProtection` を catalog に載せられるようにする。暗号化・復号と DRM のライセンス取得は範囲外とし、既存の暗号化済み CMAF chunk をそのまま配信する。
 
-前提は 0470 / 0476 / 0477 / 0484 と、E2E の購読側の 0479 である。実装順は 0470 → 0476 → 0477 → 0484 → 本 issue とする。0477 は映像 (`Encv`) だけを扱うため、本 issue も映像だけを対象にする。
+前提は 0470 / 0476 / 0477 / 0480 / 0481 / 0484 と、E2E の購読側の 0479 である。実装順は 0470 → 0476 → 0477 → (0480 と 0484 は相互に独立) → 0481 → 本 issue とする。0477 は映像 (`Encv`) だけを扱うため、本 issue も映像だけを対象にする。
 
 ## 現状
 
@@ -34,15 +34,16 @@ CMSF-01 §4.1.1.4.3 は、サーバー証明書を必要とする DRM システ�
 
 - `crates/moq-pub/src/cli.rs` の `Config` に `drm_cert_url: Option<String>` を追加し、`--drm-cert-url <URL>` を noargs で定義する。doc は英語で書き、FairPlay の証明書 URL であり `--input-cmaf` と併用することを示す。
 - `--drm-cert-url` は `--input-cmaf` の経路だけで使う。`--input-mp4` / `--input-mp4-reencode` / live capture と併用した場合は英語のエラーにする。DRM の signaling を作らない経路で指定を受け付けると、指定したのに保護されていない catalog が出るためである。
+- `--input-cmaf-audio` (0480 / 0481) は音声だけの経路なので、`--drm-cert-url` との併用は英語のエラーにする。`--input-cmaf` と `--input-cmaf-audio` を併用した場合は、`--drm-cert-url` を映像 track にだけ適用し、音声経路には `drm_cert_url` を渡さない (0481 の `cert_url: None` のまま)。
 - 空文字列は英語のエラーにする。URL の形式は 0470 と同じく検証しない。カタログの decode / encode が URL の形式を検証しないため、CLI だけ厳しくしない。
-- `--drm-system` (0484) に `fairplay` を追加しない。FairPlay は `--drm-cert-url` で宣言する。`--drm-cert-url` と `--drm-system` は独立であり、両方を指定した場合は `--drm-system` が選ぶ entry と FairPlay の entry を並べる。
-- `--drm-la-url` (0484) は ClearKey / Widevine の entry にだけ載る。FairPlay の entry には載せない。FairPlay の entry が持つ URL は `certURL` だけである。
-- `--drm-cert-url` の値はログとエラーメッセージに出さない。証明書 URL は token を含み得るため、0470 の `CmsfDrmUrl` の `Debug` と同じ扱いにする。
+- `--drm-system` (0484) に `fairplay` を追加しない。FairPlay は `--drm-cert-url` で宣言する。`--drm-cert-url` と `--drm-system` は独立であり、0484 の `--drm-system` と `pssh` の一致検査を通る入力で、`--drm-system` が選ぶ entry と FairPlay の entry を並べる。
+- `--drm-la-url` (0484) は ClearKey / Widevine の entry にだけ載る。FairPlay の entry には載せない。`laURL` は CMSF-01 §4.1.1.4.2 で Optional であり、FairPlay の `laURL` は本 issue の範囲外とする (§5.2 の例は `laURL` も持つが、本 issue は `certURL` だけを扱う)。
+- `--drm-cert-url` の値はログとエラーメッセージに出さない。証明書 URL は token を含み得るためである。0470 の `CmsfDrmUrl` の `Debug` だけでは、カタログ JSON 全体を出す既存のログを守れない (後述)。
 
 ### `--drm-system` / `--drm-la-url` との関係
 
-- 0484 の「複数のシステムがあり `--drm-system` が無ければエラー」の判定から FairPlay を除外する。`--drm-cert-url` がある FairPlay は `certURL` で URL が確定しているため、残りの ClearKey / Widevine のシステム数だけで判定する。
-- FairPlay の entry は `--drm-la-url` の適用先にしない。ClearKey / Widevine の entry が 1 つも無いときに `--drm-la-url` が指定された場合 (入力が FairPlay の `pssh` だけの場合など) は、適用先なしの英語のエラーにする。FairPlay の entry に `laURL` を載せて回避しない。
+- 0484 の「複数のシステムがあり `--drm-system` が無ければ `--drm-la-url` はエラー」の判定から FairPlay を除外する。FairPlay は `--drm-la-url` の適用先にしないため、残りの ClearKey / Widevine のシステム数だけで判定する。0481 が映像と音声を連結した後のシステム数検査でも同じく FairPlay を除外し、残りの ClearKey / Widevine のシステム数だけで判定する。
+- FairPlay の entry は `--drm-la-url` の適用先にしない。`--drm-cert-url` と `--drm-la-url` を指定し、ClearKey / Widevine の entry が 1 つもできない場合は、適用先なしの英語のエラーにする。FairPlay の entry に `laURL` を載せて回避しない。
 - 入力が FairPlay と Widevine の `pssh` を持ち、`--drm-cert-url` と `--drm-la-url` が指定された場合は成功させる。Widevine の entry に `laURL`、FairPlay の entry に `certURL` を載せる。
 - `pssh` が無く `--drm-system clearkey` と `--drm-cert-url` を指定した場合は、0484 が組み立てる ClearKey の entry と FairPlay の entry を並べる。
 - `pssh` が無く `--drm-cert-url` だけを指定した場合は、0484 の「`pssh` なし + `--drm-system` なしはエラー」を適用せず、FairPlay の entry を作る。
@@ -59,7 +60,7 @@ CMSF-01 §4.1.1.4.3 は、サーバー証明書を必要とする DRM システ�
 - 入力に systemID を示す `pssh` がない場合、`--drm-cert-url` を FairPlay の宣言として扱う。この経路で作る entry の `systemID` は Table 4 の FairPlay の値にする。
 - `CmsfDrmSystem::cert_url` は FairPlay の entry にだけ載せる。systemID が FairPlay でない entry には載せない。0470 は FairPlay 以外のシステムに `certURL` を要求しないため、他の entry の `cert_url` は `None` のままにする。指定した `certURL` が FairPlay 以外の entry に載らないことを「無視」の実装とする。指定自体は FairPlay の entry として使われるため、警告は出さない。
 - 入力の `pssh` が Widevine などの FairPlay 以外だけで `--drm-cert-url` が指定された場合も、FairPlay の entry を 1 つ足す。FairPlay は `pssh` を必須としない (CMSF-01 §4.1.1.4.5) ため、`certURL` だけで宣言できる。track の `contentProtectionRefIDs` は、0477 の全 entry の `refID` に FairPlay の entry の `refID` を加えたものにする。
-- `refID` は 0477 の採番 (`cp-{index}`) をそのまま使う。FairPlay の entry を足す場合は既存の entry の次の index を使い、カタログ内で一意にする。
+- `refID` は 0477 の採番 (`cp-{index}`) をそのまま使う。FairPlay の entry を足す場合は、既存の entry の数 (0 の場合も含む) を開始 index として次の index を使い、カタログ内で一意にする。
 - `CmsfDrmUrl` の `kind` (JSON の `type`) は指定しない。CLI は URL だけを受け付け、MIME type は入力から得られないためである。
 
 ### 失敗時の扱い
@@ -75,12 +76,12 @@ CMSF-01 §4.1.1.4.3 は、サーバー証明書を必要とする DRM システ�
 
 - 0484 の `crates/moq-pub/src/drm.rs` の関数が返す `content_protections` に FairPlay の entry を加え、`CatalogVideoTrack::content_protection_ref_ids` に `refID` を加える。`CatalogContext` と `CatalogVideoTrack` の持ち方は 0484 / 0477 のまま変えない。
 - カタログの `contentProtections` の `drmSystem` に `certURL` の object が入り、`url` だけを持つ。`type` は載せない (0470 の `CmsfDrmUrl::kind` を `None` にする)。
-- `certURL` の値はログに出さない。0470 の `CmsfDrmUrl` の `Debug` をそのまま使う。
+- `certURL` の値はログに出さない。0470 の `CmsfDrmUrl` の `Debug` だけでは足りない。`crates/moq-pub/src/catalog.rs` の `send_catalog` がカタログ JSON 全体を `tracing::info!` で出しており、ここに `certURL` / `laURL` / `pssh` が現れるためである。`send_catalog` のログを、カタログ JSON 全体ではなく URL と `pssh` を伏せた要約に変更する。この変更は 0477 / 0484 の値にも効く。
 
 ### ドキュメント
 
 - `crates/moq-pub/README.md` の CLI オプション表に `--drm-cert-url` を追加し、`--input-cmaf` 専用であること、FairPlay の `pssh` がなくても `certURL` だけで宣言できることを書く。`--input-mp4` / `--input-mp4-reencode` と併用できないオプションの注意事項にも加える。`certURL` はカタログとして全購読者に配信されるため、認証トークンを含む URL を指定しないことを書く。
-- `docs/msf.md` の CMSF の節に、moq-pub の FairPlay の扱いを追記する。`certURL` が必須であること、FairPlay の `pssh` は Optional であり省略できること、`certURL` を指定しない場合のエラー、FairPlay 以外の entry に `certURL` を載せないこと、`--drm-la-url` を FairPlay の entry に載せないことを書く。
+- `docs/msf.md` の CMSF の節に、moq-pub の FairPlay の扱いを追記する。`certURL` が必須であること、FairPlay の `pssh` は Optional であり省略できること、`certURL` を指定しない場合のエラー、FairPlay 以外の entry に `certURL` を載せないこと、`--drm-la-url` を FairPlay の entry に載せないことを書く。0484 が追記する「FairPlay を範囲外とする判断」は削除するか、FairPlay 対応の記述に置き換える。
 
 ## テスト
 
@@ -92,12 +93,15 @@ CMSF-01 §4.1.1.4.3 は、サーバー証明書を必要とする DRM システ�
   - `pssh` が無く `--drm-system clearkey` と `--drm-cert-url` を指定した入力: ClearKey の entry と FairPlay の entry の 2 つができること。
   - Widevine の `pssh` を持つ入力に `--drm-system widevine` と `--drm-cert-url` を指定した場合: Widevine の entry と FairPlay の entry の 2 つができること。
   - FairPlay と Widevine の `pssh` に `--drm-cert-url` と `--drm-la-url` を指定した入力: Widevine の entry に `laURL`、FairPlay の entry に `certURL` が載り、両方が成功すること。
-  - FairPlay の `pssh` だけで `--drm-la-url` を指定した入力: `laURL` の適用先が無いため英語のエラーになること。
+  - FairPlay の `pssh` と `--drm-cert-url` と `--drm-la-url` を指定した入力: `laURL` の適用先が無いため英語のエラーになること。
   - FairPlay の `pssh` があり `--drm-cert-url` がない入力: 0484 の英語のエラーになり、メッセージが `--drm-cert-url` を案内すること。
   - `pssh` が無く `--drm-cert-url` も `--drm-system` もない入力: 0484 の英語のエラーになること。
   - 保護されていない入力に `--drm-cert-url` を指定: 英語の警告が 1 回出て、`contentProtections` と `contentProtectionRefIDs` が作られないこと。
   - `--input-cmaf` 以外の入力との併用、空文字列の `--drm-cert-url` が英語のエラーになること。
-- 生成したカタログを 0470 の `MsfCatalog` の decode / encode に通し、往復一致すること。FairPlay の `certURL` を落としたカタログが `InvalidCatalog` になることも確かめる。
+  - `--input-cmaf-audio` 単独での `--drm-cert-url` が英語のエラーになり、`--input-cmaf` との併用では映像 track にだけ FairPlay の entry が付き、音声 track には付かないこと。
+  - `--input-cmaf` (Widevine + FairPlay) と `--input-cmaf-audio` (Widevine) に `--drm-cert-url` と `--drm-la-url` を指定し、`--drm-system` を省略した場合、FairPlay をシステム数に数えずに成功し、Widevine の entry に `laURL`、FairPlay の entry に `certURL` が載ること。
+  - `send_catalog` のログに `certURL` / `laURL` / `pssh` の実値が出ないこと。
+- 生成したカタログを 0470 の `MsfCatalogDocument` の decode / encode に通し、往復一致すること。FairPlay の `certURL` を落としたカタログが `InvalidCatalog` になることも確かめる。
 - `e2e-tests/tests/roundtrip.rs` に `#[ignore]` 付きの E2E テストを追加する。0484 の E2E と同じく `shiguredo_mp4` などで保護 CMAF 入力を組み立て、0479 の moq-sub で購読・録画する。
   - FairPlay の `pssh` あり / なしの 2 ケースを publish する。`--drm-cert-url` には `https://example.com/fairplay/cert` を渡す。
   - 0484 が追加する catalog track を購読するヘルパーを使い、`contentProtections` の FairPlay の entry の `systemID` と `certURL` を確かめる。
@@ -109,18 +113,19 @@ CMSF-01 §4.1.1.4.3 は、サーバー証明書を必要とする DRM システ�
   - FairPlay の `pssh` が入力にある場合、その entry に `certURL` が載り、`pssh` が 0477 の作る Base64 の値のまま残ること。
   - FairPlay の `pssh` がない場合、`pssh` を持たない FairPlay の entry ができ、`certURL` が載ること。
   - `systemID` が CMSF-01 Table 4 の FairPlay の値であり、`certURL` の object が `url` だけを持つこと。
-- track の `contentProtectionRefIDs` が FairPlay の entry の `refID` を参照し、0470 の `MsfCatalog` の decode / encode で往復できること。
+- track の `contentProtectionRefIDs` が FairPlay の entry の `refID` を参照し、0470 の `MsfCatalogDocument` の decode / encode で往復できること。
 - Widevine などの FairPlay 以外の `pssh` だけの入力に `--drm-cert-url` を指定した場合、FairPlay 以外の entry には `certURL` が載らず、FairPlay の entry が別に作られて track から両方が参照されること。
-- `--drm-cert-url` と `--drm-system` を同時に指定した場合、`--drm-system` の entry と FairPlay の entry が並ぶこと。
+- `--drm-cert-url` と `--drm-system` を同時に指定し、0484 の `--drm-system` と `pssh` の一致検査を通る入力を与えた場合、`--drm-system` の entry と FairPlay の entry が並ぶこと。
 - FairPlay と Widevine の `pssh` に `--drm-cert-url` と `--drm-la-url` を指定した場合、Widevine の entry に `laURL`、FairPlay の entry に `certURL` が載ること。
-- 入力が FairPlay の `pssh` だけで `--drm-la-url` を指定した場合は、適用先が無いため英語のエラーになること。FairPlay の entry に `laURL` を載せないこと。
+- 入力が FairPlay の `pssh` だけで、`--drm-cert-url` と `--drm-la-url` を指定した場合は、適用先が無いため英語のエラーになること。FairPlay の entry に `laURL` を載せないこと。
 - 入力に FairPlay の `pssh` があり `--drm-cert-url` がない場合は英語のエラーになり、`--drm-cert-url` の指定が案内されること。
 - 入力に `pssh` が無く `--drm-cert-url` だけを指定した場合は FairPlay の entry ができ、`--drm-cert-url` も `--drm-system` も無い場合は 0484 の英語のエラーになること。
 - 保護されていない track に `--drm-cert-url` を指定した場合は英語の警告が 1 回出て、`contentProtections` と `contentProtectionRefIDs` が作られないこと。
-- `--drm-cert-url` を `--input-cmaf` 以外の入力と併用した場合、および空文字列を指定した場合に英語のエラーになること。
+- `--drm-cert-url` を `--input-cmaf` 以外の入力 (`--input-cmaf-audio` 単独を含む) と併用した場合、および空文字列を指定した場合に英語のエラーになること。
 - 生成した catalog の FairPlay の entry から `certURL` を落とした場合に、0470 の decode / encode が `InvalidCatalog` にすること。
 - `e2e-tests/tests/roundtrip.rs` の `#[ignore]` 付き E2E テストが、`https://example.com/fairplay/cert` を使って FairPlay の `pssh` あり / なしの 2 ケースで通ること。
-- `crates/moq-pub/README.md` と `docs/msf.md` に上記の方針が追記されていること。
+- `crates/moq-pub/README.md` と `docs/msf.md` に上記の方針が追記され、`docs/msf.md` に 0484 が書く「FairPlay を範囲外とする判断」が残っていないこと。
+- `send_catalog` のログに `certURL` / `laURL` / `pssh` の実値が出ないこと。
 - 上記を `crates/moq-pub` の単体テストと CLI のテストに追加し、含めて `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
 
 ## 範囲外
@@ -131,6 +136,6 @@ CMSF-01 §4.1.1.4.3 は、サーバー証明書を必要とする DRM システ�
 - `--drm-system` に `fairplay` を追加すること。FairPlay は `--drm-cert-url` で宣言する。
 - cmaf packaging の publisher 経路での Content Protection (0471)。本 issue は `--input-cmaf` の LOCMAF だけを対象にする。
 - per-fragment の `pssh`、`sgpd` / `sbgp`、`subs` (0477 の対象外)。
-- 音声 (`Enca`)。0476 / 0477 が音声を配信しないため、本 issue の経路にも現れない。
+- 音声 (`Enca`) の FairPlay の signaling。0481 は音声経路で `cert_url` を `None` のままにする。`--input-cmaf-audio` 単独での `--drm-cert-url` はエラーにする。
 - `certURL` の `type` (MIME type) の指定。CLI は URL だけを受け付ける。
 - 複数の証明書ベース DRM システムに対する複数の `certURL`。本 issue は FairPlay の 1 つだけを扱う。
