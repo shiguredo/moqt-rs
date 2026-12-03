@@ -281,6 +281,11 @@ struct Subscriber {
     first_frame_size: Option<(i32, i32)>,
     /// 最初に受け取った音声フレームの (サンプルレート, チャンネル数)。映像を待ったときは `None`
     first_audio_params: Option<(u32, u8)>,
+    /// 最初に受け取った音声フレームの Timestamp の種類
+    ///
+    /// LOCMAF の音声は TIMESTAMP を載せないため、受信側は sample の DTS から作った
+    /// [`TimestampKind::MediaTime`] の時刻を受け取る。
+    first_audio_timestamp_kind: Option<TimestampKind>,
     /// 最初に受け取った映像フレームの端末間遅延 (マイクロ秒)。音声を待ったときは `None`
     first_video_latency_us: Option<i64>,
     /// 最初に受け取った音声フレームの端末間遅延 (マイクロ秒)。映像を待ったときは `None`
@@ -538,6 +543,196 @@ fn write_locmaf_cmaf(path: &std::path::Path) {
     std::fs::write(path, file).expect("テスト用の CMAF ファイルを書けること");
 }
 
+/// テスト用の LOCMAF の音声入力になる fMP4 (CMAF) ファイルを組み立てる
+///
+/// 実 Opus エンコーダで 440 Hz の正弦波を 20 ms ずつエンコードし、`Fmp4SegmentMuxer` で
+/// styp 付きの 2 segment の fMP4 にする。1 segment = 1 MOQT group、1 chunk = 1 Object に
+/// なるため、2 group 分の配信を確かめられる。先頭 sample の PTS は 0 である。
+fn write_locmaf_audio_cmaf(path: &std::path::Path, frames: usize) {
+    use std::num::NonZeroU32;
+
+    use shiguredo_mp4::Encode;
+    use shiguredo_mp4::TrackKind;
+    use shiguredo_mp4::bitstream::opus::{ChannelCount, OpusSampleEntryConfig, build_opus_box};
+    use shiguredo_mp4::boxes::{Brand, SampleEntry, StypBox};
+    use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Sample};
+    use shiguredo_opus::{Application, Encoder, EncoderConfig, FrameDuration};
+
+    /// 音声のタイムスケール (48 kHz)
+    const TIMESCALE: u32 = 48_000;
+    /// Opus の 1 フレームの尺 (20 ms)
+    const SAMPLE_DURATION: u32 = 960;
+    /// テストで使うチャンネル数
+    const CHANNELS: u8 = 1;
+
+    let mut config = EncoderConfig::new(TIMESCALE, CHANNELS);
+    config.bitrate = Some(64_000);
+    config.application = Some(Application::Audio);
+    config.frame_duration = Some(FrameDuration::Ms20);
+    let mut encoder = Encoder::new(config).expect("テスト用 Opus エンコーダを作成できること");
+    let samples_per_frame = encoder.frame_samples();
+
+    // 20 ms ずつ切り出せるよう、全フレーム分の PCM を先に作る
+    let mut pcm = Vec::with_capacity(frames * samples_per_frame * usize::from(CHANNELS));
+    for index in 0..frames * samples_per_frame {
+        let t = index as f32 * 440.0 / TIMESCALE as f32;
+        let value = (t * std::f32::consts::TAU).sin() * 0.25 * f32::from(i16::MAX);
+        pcm.push(value as i16);
+    }
+
+    let entry = SampleEntry::Opus(build_opus_box(&OpusSampleEntryConfig {
+        channel_count: ChannelCount::Mono,
+        pre_skip: 312,
+        input_sample_rate: TIMESCALE,
+        output_gain: 0,
+    }));
+    let styp = StypBox {
+        major_brand: Brand::new(*b"cmfs"),
+        minor_version: 0,
+        compatible_brands: vec![Brand::new(*b"cmfs")],
+    }
+    .encode_to_vec()
+    .expect("styp をエンコードできること");
+    let mut muxer = Fmp4SegmentMuxer::new().expect("fMP4 muxer を作成できること");
+    let mut media = Vec::new();
+    let mut first_sample = true;
+    // 2 segment に分け、各 chunk をキーフレーム (Opus の random access point) にする
+    let chunks_per_segment = frames.div_ceil(2).max(1);
+    for chunk in pcm.chunks(samples_per_frame * chunks_per_segment) {
+        media.extend_from_slice(&styp);
+        for (chunk_index, frame) in chunk.chunks(samples_per_frame).enumerate() {
+            let data = encoder
+                .encode(frame)
+                .expect("テスト用の Opus フレームをエンコードできること");
+            let sample = Sample {
+                track_kind: TrackKind::Audio,
+                sample_entry: first_sample.then(|| entry.clone()),
+                keyframe: chunk_index == 0,
+                timescale: NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること"),
+                duration: SAMPLE_DURATION,
+                composition_time_offset: None,
+                data_offset: 0,
+                data_size: data.len(),
+                encryption_info: None,
+            };
+            let metadata = muxer
+                .create_media_segment_metadata(&[sample])
+                .expect("音声のメディアセグメントを組み立てられること");
+            media.extend_from_slice(&metadata);
+            media.extend_from_slice(&data);
+            first_sample = false;
+        }
+    }
+    let mut file = muxer
+        .init_segment_bytes()
+        .expect("初期化セグメントを組み立てられること");
+    file.extend_from_slice(&media);
+    std::fs::write(path, file).expect("テスト用の音声 CMAF ファイルを書けること");
+}
+
+/// fMP4 の先頭 sample の PTS をマイクロ秒で返す
+///
+/// `Fmp4FileDemuxer` でファイルを読み、最初に現れる sample の
+/// `timestamp + composition_time_offset` をトラックの timescale でマイクロ秒へ換算する。
+/// 映像と音声の入力の時間原点が揃っているかを確かめるために使う。
+fn first_sample_pts_us(path: &std::path::Path) -> u64 {
+    use shiguredo_mp4::demux::{DemuxError, Fmp4FileDemuxer, Input};
+
+    let bytes = std::fs::read(path).expect("入力の fMP4 を読めること");
+    let mut demuxer = Fmp4FileDemuxer::new();
+    let feed = |demuxer: &mut Fmp4FileDemuxer| {
+        while let Some(required) = demuxer.required_input() {
+            let start = required.position as usize;
+            let end = required
+                .size
+                .map(|size| start.saturating_add(size))
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
+            demuxer.handle_input(Input {
+                position: required.position,
+                data: bytes.get(start..end).unwrap_or(&[]),
+            });
+        }
+    };
+    feed(&mut demuxer);
+    loop {
+        match demuxer.next_sample() {
+            Ok(Some(sample)) => {
+                let timescale = u64::from(sample.track.timescale.get());
+                assert!(timescale > 0, "track の timescale は非ゼロであること");
+                let pts = i128::from(sample.timestamp)
+                    + i128::from(sample.composition_time_offset.unwrap_or(0));
+                assert!(pts >= 0, "先頭 sample の PTS が非負であること: {pts}");
+                return u64::try_from(
+                    u128::try_from(pts).expect("PTS が u128 に収まること") * 1_000_000
+                        / u128::from(timescale),
+                )
+                .expect("マイクロ秒に換算した PTS が u64 に収まること");
+            }
+            Ok(None) => panic!("入力の fMP4 に sample があること"),
+            Err(DemuxError::InputRequired(_)) => feed(&mut demuxer),
+            Err(e) => panic!("入力の fMP4 を demux できること: {e}"),
+        }
+    }
+}
+
+/// LOCMAF の音声だけを配信する publisher を起動する
+///
+/// `--input-cmaf-audio` と `--no-video` を指定し、映像キャプチャも映像エンコーダも開かない。
+fn start_locmaf_audio_publisher(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+    cmaf_path: &std::path::Path,
+) -> Publisher {
+    start_locmaf_av_publisher(url, transport, namespace, None, Some(cmaf_path))
+}
+
+/// LOCMAF の映像 / 音声を配信する publisher を起動する
+///
+/// 映像と音声は track ごとに別ファイルで渡す (draft-einarsson-moq-locmaf-02 §4.1 は moov の trak を 1 つに
+/// 制限する)。両方 `None` にはできない。
+fn start_locmaf_av_publisher(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+    video_path: Option<&std::path::Path>,
+    audio_path: Option<&std::path::Path>,
+) -> Publisher {
+    let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    let video_path = video_path.map(|path| path.to_string_lossy().to_string());
+    let audio_path = audio_path.map(|path| path.to_string_lossy().to_string());
+    let mut args = vec!["--url", url.as_str(), "--transport", transport];
+    if let Some(video_path) = video_path.as_deref() {
+        args.extend_from_slice(&["--input-cmaf", video_path]);
+    }
+    if let Some(audio_path) = audio_path.as_deref() {
+        args.extend_from_slice(&["--input-cmaf-audio", audio_path]);
+    }
+    if video_path.is_none() {
+        args.push("--no-video");
+    }
+    // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
+    if e2e_insecure() {
+        args.push("--insecure");
+    }
+    let config = moq_pub::cli::parse_args(&args)
+        .expect("publisher のオプションを解釈できること")
+        .expect("publisher の設定が返ること");
+    assert_eq!(
+        config.input_cmaf.is_some(),
+        video_path.is_some(),
+        "映像の入力の有無が設定に反映されること"
+    );
+    assert_eq!(
+        config.input_cmaf_audio.is_some(),
+        audio_path.is_some(),
+        "音声の入力の有無が設定に反映されること"
+    );
+
+    spawn_publisher(config)
+}
+
 /// 保護された LOCMAF の入力になる fMP4 (CMAF) ファイルの情報
 ///
 /// 録画した MP4 の検証に使う。暗号化された sample の平文は持たないため、IV と KID、pssh を
@@ -777,6 +972,8 @@ enum TestTrack {
     Video,
     /// 音声を購読する (映像は購読しない)
     Audio,
+    /// 映像と音声の両方を購読する
+    Both,
 }
 
 /// subscriber を起動し、最初のフレームが届くまで待つ
@@ -798,21 +995,18 @@ async fn start_subscriber(
     // 購読しないトラックは SUBSCRIBE しない。カタログには両方が載りうるため、
     // 待つトラックを明示しないと最初のフレームの到着を判定できない
     let disabled_track = match track {
-        TestTrack::Video => "--no-audio",
-        TestTrack::Audio => "--no-video",
+        TestTrack::Video => Some("--no-audio"),
+        TestTrack::Audio => Some("--no-video"),
+        TestTrack::Both => None,
     };
     loop {
         // --no-play は指定しない。no_play はデコード自体を無効にするため映像 / 音声
         // フレームが得られなくなる。SDL プレイヤーは lib に含まれないため、再生は行われない。
-        let mut args = vec![
-            "--url",
-            url.as_str(),
-            "--transport",
-            transport,
-            disabled_track,
-            "--mp4",
-            &mp4_path,
-        ];
+        let mut args = vec!["--url", url.as_str(), "--transport", transport];
+        if let Some(disabled_track) = disabled_track {
+            args.push(disabled_track);
+        }
+        args.extend_from_slice(&["--mp4", &mp4_path]);
         // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
         if e2e_insecure() {
             args.push("--insecure");
@@ -849,6 +1043,7 @@ async fn start_subscriber(
         // フレームの受信はブロッキングなので、他のタスクを止めないようにする
         let mut first_frame_size = None;
         let mut first_audio_params = None;
+        let mut first_audio_timestamp_kind = None;
         let mut first_video_latency_us = None;
         let mut first_audio_latency_us = None;
         let ready: std::result::Result<(), std::sync::mpsc::RecvTimeoutError> = match track {
@@ -863,8 +1058,21 @@ async fn start_subscriber(
             TestTrack::Audio => tokio::task::block_in_place(|| {
                 audio_frames.recv_timeout(ATTEMPT_TIMEOUT).map(|frame| {
                     first_audio_params = Some((frame.sample_rate, frame.channels));
+                    first_audio_timestamp_kind = Some(frame.timestamp_kind);
                     first_audio_latency_us = audio_latency_us(&frame);
                 })
+            }),
+            TestTrack::Both => tokio::task::block_in_place(|| {
+                // 映像と音声の両方の最初のフレームが届くまで待つ
+                let video = frames.recv_timeout(ATTEMPT_TIMEOUT)?;
+                backlog.fetch_sub(1, Ordering::Relaxed);
+                first_frame_size = Some((video.width, video.height));
+                first_video_latency_us = video_latency_us(&video);
+                let audio = audio_frames.recv_timeout(ATTEMPT_TIMEOUT)?;
+                first_audio_params = Some((audio.sample_rate, audio.channels));
+                first_audio_timestamp_kind = Some(audio.timestamp_kind);
+                first_audio_latency_us = audio_latency_us(&audio);
+                Ok(())
             }),
         };
         match ready {
@@ -878,6 +1086,7 @@ async fn start_subscriber(
                     backlog,
                     first_frame_size,
                     first_audio_params,
+                    first_audio_timestamp_kind,
                     first_video_latency_us,
                     first_audio_latency_us,
                 };
@@ -990,6 +1199,7 @@ async fn start_protected_subscriber(
                 backlog,
                 first_frame_size: None,
                 first_audio_params: None,
+                first_audio_timestamp_kind: None,
                 first_video_latency_us: None,
                 first_audio_latency_us: None,
             };
@@ -1195,6 +1405,249 @@ async fn publish_and_subscribe_locmaf_roundtrip() {
     // 5. どちらも graceful shutdown で正常終了する
     subscriber.stop().await;
     publisher.stop().await;
+}
+
+/// relay を介した LOCMAF packaging の音声の往復を検証する
+///
+/// publisher は `--input-cmaf-audio` と `--no-video` で音声だけを LOCMAF packaging として
+/// 配信し、subscriber は catalog の `locmaf` の音声 track を購読して音声フレームをデコードし、
+/// `--mp4` に録画する。LOCMAF の Object は LOC property を載せないため、受信側は sample の
+/// DTS から作った [`TimestampKind::MediaTime`] の時刻を受け取る。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_locmaf_audio_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("locmaf-audio");
+    let dir = WorkDir::new("locmaf-audio");
+    let cmaf_path = dir.path().join("input-audio.mp4");
+    let mp4_path = dir.path().join("subscriber-locmaf-audio.mp4");
+    // 20 ms × 100 フレーム = 2 秒。2 segment (2 group) になる
+    write_locmaf_audio_cmaf(&cmaf_path, 100);
+    assert_eq!(
+        first_sample_pts_us(&cmaf_path),
+        0,
+        "入力の先頭 sample の PTS は 0 であること"
+    );
+
+    // 1. publisher を起動して LOCMAF の音声の PUBLISH を完了させる
+    let mut publisher = start_locmaf_audio_publisher(&url, &transport, &namespace, &cmaf_path);
+
+    // 2. subscriber を起動し、catalog から locmaf の音声 track を購読させる
+    let subscriber = start_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Audio,
+    )
+    .await;
+    assert_eq!(
+        subscriber.first_audio_params,
+        Some((AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)),
+        "CMAF Header の sample entry のサンプルレートとチャンネル数でデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_timestamp_kind,
+        Some(TimestampKind::MediaTime),
+        "LOCMAF の音声は TIMESTAMP を載せないため sample の DTS 由来の時刻で届くこと"
+    );
+
+    // 3. 音声フレームを受け取り続ける
+    let mut received: u64 = 1;
+    let mut first_pts: Option<i64> = None;
+    let mut last_pts: Option<i64> = None;
+    let mut last_received = Instant::now();
+    let deadline = Instant::now() + STREAM_DURATION;
+    while Instant::now() < deadline {
+        // フレームの受信はブロッキングなので、他のタスクを止めないようにする
+        match tokio::task::block_in_place(|| {
+            subscriber
+                .audio_frames
+                .recv_timeout(Duration::from_millis(500))
+        }) {
+            Ok(frame) => {
+                received += 1;
+                last_received = Instant::now();
+                assert_eq!(
+                    frame.timestamp_kind,
+                    TimestampKind::MediaTime,
+                    "LOCMAF の音声フレームは壁時計ではなくメディア時刻で届くこと"
+                );
+                if first_pts.is_none() {
+                    first_pts = Some(frame.pts_us);
+                }
+                // 音声の PTS は sample の DTS から作るため、到着順に進む
+                if let Some(previous) = last_pts {
+                    assert!(
+                        frame.pts_us >= previous,
+                        "音声の PTS が巻き戻らないこと: {previous} -> {}",
+                        frame.pts_us
+                    );
+                }
+                last_pts = Some(frame.pts_us);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // pipeline が終了している。理由を取り出して報告する
+                let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, subscriber.task).await;
+                panic!(
+                    "LOCMAF の音声フレームのチャネルが閉じました (pipeline が終了しました): received={received}, result={result:?}"
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    assert!(
+        received >= MIN_AUDIO_FRAMES,
+        "LOCMAF の音声フレームを継続して受信できること: received={received}"
+    );
+    assert!(
+        last_received.elapsed() < LAST_FRAME_TIMEOUT,
+        "配信の終了間際まで LOCMAF の音声フレームが届くこと: 最後の受信から {:?} (received={received}, publisher_finished={})",
+        last_received.elapsed(),
+        publisher.is_finished()
+    );
+    // 20 ms 間隔の音声が続いていること
+    let span_us = last_pts.expect("音声フレームの PTS を観測していること")
+        - first_pts.expect("音声フレームの PTS を観測していること");
+    assert!(
+        span_us >= 1_000_000,
+        "音声の PTS が 1 秒以上進むこと: {span_us}us (received={received})"
+    );
+
+    // 4. 受信した音声が MP4 に保存されている
+    let mp4_size = std::fs::metadata(&mp4_path)
+        .expect("LOCMAF の音声の MP4 ファイルが作成されていること")
+        .len();
+    assert!(
+        mp4_size > 0,
+        "LOCMAF の音声が MP4 に保存されていること: {mp4_size} バイト"
+    );
+
+    // 5. どちらも graceful shutdown で正常終了する
+    subscriber.stop().await;
+    publisher.stop().await;
+}
+
+/// relay を介した LOCMAF packaging の映像 + 音声の往復を検証する
+///
+/// publisher は `--input-cmaf` と `--input-cmaf-audio` で別ファイルの映像と音声を 1 つの
+/// カタログで配信し、subscriber は両方の track を購読する。2 つの入力は同じ時間原点
+/// (先頭 sample の PTS = 0) を持ち、A/V 同期できる前提を満たすことを先に確かめる。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_locmaf_av_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("locmaf-av");
+    let dir = WorkDir::new("locmaf-av");
+    let video_path = dir.path().join("input-video.mp4");
+    let audio_path = dir.path().join("input-audio.mp4");
+    let mp4_path = dir.path().join("subscriber-locmaf-av.mp4");
+    write_locmaf_cmaf(&video_path);
+    write_locmaf_audio_cmaf(&audio_path, 100);
+
+    // 映像と音声の先頭 sample の PTS の差が 1 秒未満であること (A/V 同期の前提)
+    let video_pts_us = first_sample_pts_us(&video_path);
+    let audio_pts_us = first_sample_pts_us(&audio_path);
+    let difference_us = video_pts_us.abs_diff(audio_pts_us);
+    assert!(
+        difference_us < 1_000_000,
+        "映像と音声の先頭 sample の PTS の差が 1 秒未満であること: video={video_pts_us}us, audio={audio_pts_us}us"
+    );
+
+    // 1. publisher を起動して映像 / 音声 / catalog の PUBLISH を完了させる
+    let mut publisher = start_locmaf_av_publisher(
+        &url,
+        &transport,
+        &namespace,
+        Some(&video_path),
+        Some(&audio_path),
+    );
+
+    // 2. subscriber を起動し、映像と音声の両方の最初のフレームが届くまで待つ
+    let subscriber = start_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Both,
+    )
+    .await;
+    assert_eq!(
+        subscriber.first_frame_size,
+        Some((64, 48)),
+        "LOCMAF の映像の CMAF Header の解像度でデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_params,
+        Some((AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)),
+        "LOCMAF の音声の CMAF Header の音声設定でデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_timestamp_kind,
+        Some(TimestampKind::MediaTime),
+        "LOCMAF の音声は sample の DTS 由来の時刻で届くこと"
+    );
+
+    // 3. 映像と音声を受け取り続ける
+    let mut video_frames: u64 = 1;
+    let mut audio_frames: u64 = 1;
+    let mut last_received = Instant::now();
+    let deadline = Instant::now() + STREAM_DURATION;
+    while Instant::now() < deadline {
+        // フレームの受信はブロッキングなので、他のタスクを止めないようにする
+        if let Ok(_frame) = tokio::task::block_in_place(|| {
+            subscriber.frames.recv_timeout(Duration::from_millis(200))
+        }) {
+            video_frames += 1;
+            last_received = Instant::now();
+            subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Ok(_frame) = tokio::task::block_in_place(|| {
+            subscriber
+                .audio_frames
+                .recv_timeout(Duration::from_millis(200))
+        }) {
+            audio_frames += 1;
+            last_received = Instant::now();
+        }
+    }
+    assert!(
+        video_frames >= MIN_FRAMES,
+        "LOCMAF の映像フレームを継続して受信できること: received={video_frames}"
+    );
+    assert!(
+        audio_frames >= MIN_AUDIO_FRAMES,
+        "LOCMAF の音声フレームを継続して受信できること: received={audio_frames}"
+    );
+    assert!(
+        last_received.elapsed() < LAST_FRAME_TIMEOUT,
+        "配信の終了間際まで映像と音声が届くこと: 最後の受信から {:?} (video={video_frames}, audio={audio_frames}, publisher_finished={})",
+        last_received.elapsed(),
+        publisher.is_finished()
+    );
+
+    // 4. どちらも graceful shutdown で正常終了させてから録画を読む
+    // (録画は書き込み中のため、停止するまでファイルの末尾は確定しない)
+    subscriber.stop().await;
+    publisher.stop().await;
+
+    // 5. 両方のトラックが MP4 に保存されている
+    let recorded = read_recorded_fmp4(&mp4_path);
+    assert_eq!(
+        recorded.tracks,
+        vec![
+            shiguredo_mp4::TrackKind::Video,
+            shiguredo_mp4::TrackKind::Audio
+        ],
+        "LOCMAF の映像と音声を 1 つの fragmented MP4 に録画すること"
+    );
+    assert!(!recorded.samples.is_empty(), "録画した sample があること");
 }
 
 /// relay を介した保護された LOCMAF packaging の映像の往復を検証する
@@ -1588,6 +2041,59 @@ mod tests {
             "前回の実行が残した成果物を持ち越さないこと"
         );
         assert!(second.path().exists(), "ディレクトリは作り直されること");
+    }
+
+    /// テスト用の音声 CMAF fixture が LOCMAF の入力の前提を満たすこと
+    ///
+    /// relay を必要としないため通常の `cargo test` で実行される。Opus の sample entry を
+    /// 持ち、styp で区切られた 2 segment (2 group)、先頭 sample の PTS が 0 であることを
+    /// 確かめる。
+    #[test]
+    fn locmaf_audio_fixture_is_well_formed() {
+        let dir = WorkDir::new("locmaf-audio-fixture");
+        let path = dir.path().join("input-audio.mp4");
+        write_locmaf_audio_cmaf(&path, 20);
+
+        let bytes = std::fs::read(&path).expect("音声の CMAF を読めること");
+        assert_eq!(
+            bytes.windows(4).filter(|window| *window == b"styp").count(),
+            2,
+            "styp で区切られた 2 segment を持つこと"
+        );
+        assert!(
+            bytes.windows(4).any(|window| window == b"Opus"),
+            "Opus の sample entry を持つこと"
+        );
+
+        let recorded = read_recorded_fmp4(&path);
+        assert_eq!(
+            recorded.tracks,
+            vec![shiguredo_mp4::TrackKind::Audio],
+            "音声 1 track の fMP4 であること"
+        );
+        assert_eq!(recorded.samples.len(), 20, "20 sample を持つこと");
+        let entry = recorded.samples[0]
+            .sample_entry
+            .as_ref()
+            .expect("最初の sample は sample entry を持つこと");
+        let shiguredo_mp4::boxes::SampleEntry::Opus(opus_box) = entry else {
+            panic!("音声の sample entry は Opus であること: {entry:?}");
+        };
+        assert_eq!(opus_box.audio.channelcount, 1, "mono であること");
+        assert_eq!(
+            opus_box.audio.samplerate.integer, 48_000,
+            "サンプリングレートが 48 kHz であること"
+        );
+        assert_eq!(
+            opus_box.dops_box.output_channel_count, 1,
+            "dOps の出力チャンネル数が channelcount と一致すること"
+        );
+
+        assert_eq!(
+            first_sample_pts_us(&path),
+            0,
+            "先頭 sample の PTS が 0 であること"
+        );
     }
 
     /// 保護された LOCMAF の CMAF fixture が実 fMP4 として読めること

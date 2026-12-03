@@ -56,7 +56,7 @@ use crate::audio_capture;
 use crate::capture;
 use crate::catalog;
 use crate::cli::{Config, VideoCodec};
-use crate::cmaf::{CmafVideoReader, LocmafInput};
+use crate::cmaf::{CmafAudioReader, CmafVideoReader, LocmafInput};
 use crate::datagram_writer::DatagramWriter;
 use shiguredo_moqt::playout::publish_catch_up::{
     AudioPublishCatchUp, AudioPublishCatchUpChunk, AudioPublishCatchUpFrame,
@@ -129,6 +129,11 @@ pub(crate) enum AudioInput {
         /// 入力トラックの timescale 単位のタイムスタンプ
         timestamp: u64,
     },
+    /// CMAF chunk (LOCMAF packaging)
+    ///
+    /// 入力の fMP4 を LOCMAF の Object として送る。音声エンコーダを通さず、LOC property も
+    /// 載せない。
+    Locmaf(LocmafInput),
 }
 
 /// カタログトラックの Track Alias
@@ -231,9 +236,11 @@ fn publish_diag_enabled() -> bool {
 /// 通知の要否を決める。
 fn reset_targets_open_subgroup(
     current_video_writer: Option<&SubgroupWriter>,
+    current_audio_writer: Option<&SubgroupWriter>,
     stream_id: DataStreamId,
 ) -> bool {
     current_video_writer.is_some_and(|writer| writer.stream_id() == stream_id)
+        || current_audio_writer.is_some_and(|writer| writer.stream_id() == stream_id)
 }
 
 /// Session が指示した data stream の reset を I/O 層として実施する
@@ -248,6 +255,7 @@ fn reset_targets_open_subgroup(
 /// セッション終了として扱い、それ以外のエラーは呼び出し元へ伝播させる。
 async fn reset_open_subgroup_stream(
     current_video_writer: &mut Option<SubgroupWriter>,
+    current_audio_writer: &mut Option<SubgroupWriter>,
     stream_id: DataStreamId,
     error_code: u64,
     reliable_size: Option<u64>,
@@ -256,7 +264,11 @@ async fn reset_open_subgroup_stream(
     // Session 側で追跡を除去済みの reset 経路 (app 発の reset / fill fetch stream /
     // malformed 検出) では send_data_stream_closed が未知 stream id でセッションを閉じる。
     // 自分が開いたままの stream にだけ通知する
-    let applies = reset_targets_open_subgroup(current_video_writer.as_ref(), stream_id);
+    let applies = reset_targets_open_subgroup(
+        current_video_writer.as_ref(),
+        current_audio_writer.as_ref(),
+        stream_id,
+    );
     if !applies {
         tracing::debug!(
             "ResetDataStream is not for an open subgroup stream of this example: stream_id={}",
@@ -264,9 +276,15 @@ async fn reset_open_subgroup_stream(
         );
         return Ok(false);
     }
-    let writer = current_video_writer
-        .take()
-        .expect("applies is true only when an open subgroup stream matches");
+    let writer = if current_video_writer
+        .as_ref()
+        .is_some_and(|writer| writer.stream_id() == stream_id)
+    {
+        current_video_writer.take()
+    } else {
+        current_audio_writer.take()
+    }
+    .expect("applies is true only when an open subgroup stream matches");
     match writer
         .reset_by_session(error_code, reliable_size, tracking)
         .await
@@ -463,8 +481,8 @@ struct CatalogAudioTrack {
     packaging: MsfPackaging,
     /// CMAF Header (ftyp + moov) の生 bytes
     ///
-    /// `locmaf` のときだけ `Some` になる。この publisher は音声の LOCMAF を配信しないが、
-    /// カタログの組み立ては音声トラックにも同じ規則を適用する。
+    /// `locmaf` のときだけ `Some` になる。`--input-cmaf-audio` の音声トラック、または
+    /// `--input-cmaf` と併用した音声トラックで設定する。
     init_segment: Option<Vec<u8>>,
     /// RFC 6381 形式の codec 文字列 (例: `opus`)
     codec: String,
@@ -906,10 +924,14 @@ struct PublishFinishContext<'a> {
     mp4_source: &'a mut Option<mp4::ReaderGuard>,
     /// 再エンコード入力のリーダー
     reencode_source: &'a mut Option<mp4::ReaderGuard>,
-    /// CMAF 入力のリーダー
+    /// CMAF 映像入力のリーダー
     cmaf_source: &'a mut Option<mp4::ReaderGuard>,
+    /// CMAF 音声入力のリーダー
+    cmaf_audio_source: &'a mut Option<mp4::ReaderGuard>,
     /// 開いている映像の Subgroup writer
     current_video_writer: &'a mut Option<SubgroupWriter>,
+    /// 開いている音声の Subgroup writer
+    current_audio_writer: &'a mut Option<SubgroupWriter>,
     /// 映像 PUBLISH の request id
     video_request_id: Option<u64>,
     /// 現在の session を駆動するクライアント
@@ -988,6 +1010,7 @@ struct FinishStreamsContext<'a> {
     catalog_request_id: u64,
     session_ended: bool,
     current_video_writer: &'a mut Option<SubgroupWriter>,
+    current_audio_writer: &'a mut Option<SubgroupWriter>,
 }
 /// 映像 writer を閉じ、各 track の PUBLISH_DONE を送る
 async fn finish_publish_streams(context: FinishStreamsContext<'_>) {
@@ -1001,6 +1024,7 @@ async fn finish_publish_streams(context: FinishStreamsContext<'_>) {
         catalog_request_id,
         session_ended,
         current_video_writer,
+        current_audio_writer,
     } = context;
     if let Some(writer) = current_video_writer.take() {
         // 終了時点で購読が消えていれば `None` (Location Filter 無し) と同じ扱いになり、
@@ -1024,6 +1048,22 @@ async fn finish_publish_streams(context: FinishStreamsContext<'_>) {
         {
             log_failure(
                 format_args!("Failed to finish video subgroup stream: {e}"),
+                cleanup_finish_is_expected(session_ended, &e),
+            );
+        }
+    }
+    if let Some(writer) = current_audio_writer.take() {
+        // LOCMAF の音声は group 単位で subgroup stream を開いたままにする。open 中の
+        // stream が残っていると PUBLISH_DONE が拒否されるため (§9.9)、映像と同じく閉じる
+        if let Err(e) =
+            writer
+                .finish(audio_request_id.and_then(|rid| {
+                    publish_start_location(client, audio_publish_target.as_ref(), rid)
+                }))
+                .await
+        {
+            log_failure(
+                format_args!("Failed to finish audio subgroup stream: {e}"),
                 cleanup_finish_is_expected(session_ended, &e),
             );
         }
@@ -1074,7 +1114,9 @@ async fn finish_publisher(context: PublishFinishContext<'_>) -> Result<()> {
         mp4_source,
         reencode_source,
         cmaf_source,
+        cmaf_audio_source,
         current_video_writer,
+        current_audio_writer,
         video_request_id,
         client,
         video_publish_target,
@@ -1117,6 +1159,10 @@ async fn finish_publisher(context: PublishFinishContext<'_>) -> Result<()> {
         Some(source) => source.stop(),
         None => Ok(()),
     };
+    let cmaf_audio_result = match cmaf_audio_source.take() {
+        Some(source) => source.stop(),
+        None => Ok(()),
+    };
 
     finish_publish_streams(FinishStreamsContext {
         client: &mut *client,
@@ -1128,6 +1174,7 @@ async fn finish_publisher(context: PublishFinishContext<'_>) -> Result<()> {
         catalog_request_id,
         session_ended,
         current_video_writer: &mut *current_video_writer,
+        current_audio_writer: &mut *current_audio_writer,
     })
     .await;
 
@@ -1160,19 +1207,28 @@ async fn finish_publisher(context: PublishFinishContext<'_>) -> Result<()> {
     request_migration_sessions.clear();
 
     tracing::info!("Pipeline stopped");
-    mp4_reader_result.and(reencode_result).and(cmaf_result)
+    mp4_reader_result
+        .and(reencode_result)
+        .and(cmaf_result)
+        .and(cmaf_audio_result)
 }
 
-/// 入力ソース (MP4 / 再エンコード / CMAF) を開いて検証する
+/// セットアップ済みの入力ソース
+struct PreparedInputs {
+    /// MP4 パススルー配信のリーダー (`--input-mp4` の指定が無い場合は `None`)
+    mp4_reader: Option<mp4::Mp4VideoReader>,
+    /// MP4 再エンコード配信のリーダー (`--input-mp4-reencode` の指定が無い場合は `None`)
+    reencode_reader: Option<mp4::reencode::Mp4ReencodeReader>,
+    /// CMAF 映像入力のリーダー (`--input-cmaf` の指定が無い場合は `None`)
+    cmaf_reader: Option<CmafVideoReader>,
+    /// CMAF 音声入力のリーダー (`--input-cmaf-audio` の指定が無い場合は `None`)
+    cmaf_audio_reader: Option<CmafAudioReader>,
+}
+
+/// 入力ソース (MP4 / 再エンコード / CMAF / CMAF 音声) を開いて検証する
 ///
 /// 読み込みと検証はここで完了させ、後段はリーダーからサンプルを取り出すだけにする。
-fn prepare_input_sources(
-    config: &mut Config,
-) -> Result<(
-    Option<mp4::Mp4VideoReader>,
-    Option<mp4::reencode::Mp4ReencodeReader>,
-    Option<CmafVideoReader>,
-)> {
+fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
     let mp4_reader: Option<mp4::Mp4VideoReader> = match config.input_mp4.as_deref() {
         Some(path) => Some(mp4::Mp4VideoReader::open(path)?),
         None => None,
@@ -1180,6 +1236,11 @@ fn prepare_input_sources(
     // CMAF 入力も接続前にファイルを読み込んで走査する
     let cmaf_reader: Option<CmafVideoReader> = match config.input_cmaf.as_deref() {
         Some(path) => Some(CmafVideoReader::open(path)?),
+        None => None,
+    };
+    // CMAF 音声入力も接続前にファイルを読み込んで走査する
+    let cmaf_audio_reader: Option<CmafAudioReader> = match config.input_cmaf_audio.as_deref() {
+        Some(path) => Some(CmafAudioReader::open(path)?),
         None => None,
     };
     // MP4 再エンコードも接続前にファイルを読み込んで検証する
@@ -1192,11 +1253,15 @@ fn prepare_input_sources(
             )?),
             None => None,
         };
-    // CMAF 入力は映像トラックだけを配信し、音声を配信しない。CLI でも同じ値を設定するが、
-    // 手組みの Config から音声を有効にされても audio_input が無い状態でループが止まらない
-    // よう、ここでも無効にする。
+    // CMAF 入力は映像トラックだけを配信する。CLI でも同じ値を設定するが、手組みの
+    // Config から音声を有効にされても audio_input が無い状態でループが止まらないよう、
+    // ここでも無効にする。音声は `--input-cmaf-audio` の入力だけを配信する。
     if config.input_cmaf.is_some() {
-        config.audio_enabled = false;
+        // 音声を有効にされても audio_input が無い状態でループが止まらないよう、手組みの
+        // Config でも無効にする。音声は `--input-cmaf-audio` の入力だけを配信する
+        if config.input_cmaf_audio.is_none() {
+            config.audio_enabled = false;
+        }
         // 映像を無効にするとカタログだけ映像 track を広告して Object を配信しない状態に
         // なるため拒否する (CLI の --no-video と同じ扱い)
         if !config.video_enabled {
@@ -1207,6 +1272,19 @@ fn prepare_input_sources(
         }
         // LOCMAF は streamMapping を定義しないため、手組みの Config でも group 固定にする
         config.stream_mapping = shiguredo_moqt::msf::StreamMapping::Group;
+    }
+    if config.input_cmaf_audio.is_some() {
+        // CMAF 音声を配信するときは、カタログの音声 track を広告するために音声を有効にする。
+        // datagram 配送は使わず、group 単位の subgroup で送る
+        config.audio_enabled = true;
+        config.audio_datagram = false;
+        // LOCMAF は streamMapping を定義しないため、手組みの Config でも group 固定にする
+        config.stream_mapping = shiguredo_moqt::msf::StreamMapping::Group;
+        // 音声だけを配信するときは映像キャプチャと映像エンコーダを開かない。`--input-cmaf`
+        // を併用したときは映像トラックを配信するため有効のままにする
+        if config.input_cmaf.is_none() {
+            config.video_enabled = false;
+        }
     }
     // 再エンコードで映像を配信しない場合、配信できるトラックが無ければエラーにする
     if config.input_mp4_reencode.is_some()
@@ -1222,30 +1300,42 @@ fn prepare_input_sources(
         // Opus 以外の音声トラックは警告済みのため、catalog に audio を載せない
         config.audio_enabled = false;
     }
-
-    Ok((mp4_reader, reencode_reader, cmaf_reader))
-}
-
-/// セットアップ済みの入力ソース
-struct PreparedInputs {
-    /// MP4 パススルー配信のリーダー (`--input-mp4` の指定が無い場合は `None`)
-    mp4_reader: Option<mp4::Mp4VideoReader>,
-    /// MP4 再エンコード配信のリーダー (`--input-mp4-reencode` の指定が無い場合は `None`)
-    reencode_reader: Option<mp4::reencode::Mp4ReencodeReader>,
-    /// CMAF 入力のリーダー (`--input-cmaf` の指定が無い場合は `None`)
-    cmaf_reader: Option<CmafVideoReader>,
-}
-
-/// 入力ソース (MP4 / 再エンコード / CMAF) を開いて検証する
-///
-/// 読み込みと検証はここで完了させ、後段はリーダーからサンプルを取り出すだけにする。
-fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
-    let (mp4_reader, reencode_reader, cmaf_reader) = prepare_input_sources(config)?;
+    // 映像と音声を別ファイルで受け取るときは、2 つの時間原点が揃っていることを前提にする。
+    // 先頭 tfdt の差が 1 秒以上ある入力は A/V 同期を保証できないため、1 回だけ警告する
+    if let (Some(video), Some(audio)) = (cmaf_reader.as_ref(), cmaf_audio_reader.as_ref()) {
+        warn_on_cmaf_audio_video_origin_mismatch(video, audio);
+    }
     Ok(PreparedInputs {
         mp4_reader,
         reencode_reader,
         cmaf_reader,
+        cmaf_audio_reader,
     })
+}
+
+/// 映像と音声の fMP4 の先頭 tfdt の差が 1 秒以上なら警告する
+///
+/// `--input-cmaf` と `--input-cmaf-audio` は別ファイルであり、同じ時間原点 (先頭 tfdt) と
+/// 同じ timescale を持ち、同じ周回長で先頭へ戻ることを前提にする。満たさない入力の A/V
+/// 同期は保証しないため、入力の責任で揃えることを促す警告を 1 回出す。
+fn warn_on_cmaf_audio_video_origin_mismatch(video: &CmafVideoReader, audio: &CmafAudioReader) {
+    let video_us = cmaf_media_time_to_micros(video.first_timestamp(), video.timescale());
+    let audio_us = cmaf_media_time_to_micros(audio.first_timestamp(), audio.timescale());
+    let difference_us = video_us.abs_diff(audio_us);
+    if difference_us >= 1_000_000 {
+        tracing::warn!(
+            "The first tfdt of --input-cmaf and --input-cmaf-audio differ by {}ms; A/V sync is not guaranteed unless both files share the same time origin, timescale, and loop length",
+            difference_us / 1_000
+        );
+    }
+}
+
+/// CMAF の track の timescale 単位の時刻をマイクロ秒へ換算する
+fn cmaf_media_time_to_micros(timestamp: u64, timescale: u32) -> u64 {
+    if timescale == 0 {
+        return 0;
+    }
+    u64::try_from(u128::from(timestamp) * 1_000_000 / u128::from(timescale)).unwrap_or(u64::MAX)
 }
 
 /// moq-pub のデータループが使う状態
@@ -1277,6 +1367,8 @@ struct PublisherPipelineState<'a> {
     audio_frame_count: &'a mut u64,
     current_video_writer: &'a mut Option<SubgroupWriter>,
     locmaf_group_state: &'a mut Option<LocmafGroupState>,
+    current_audio_writer: &'a mut Option<SubgroupWriter>,
+    locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     video_object_id: &'a mut u64,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     next_peer_alias: &'a mut u64,
@@ -2290,6 +2382,10 @@ struct AudioInputContext<'a> {
     data_plane: &'a mut DataPlaneHandle,
     client: &'a mut MoqtClient,
     audio_config_sent: &'a mut bool,
+    /// 開いている音声の Subgroup writer (LOCMAF の音声だけが使う)
+    current_audio_writer: &'a mut Option<SubgroupWriter>,
+    /// LOCMAF の音声 track の in-group 参照状態
+    locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
 }
 
 /// 音声入力 1 件をエンコードして送信する
@@ -2432,8 +2528,15 @@ async fn finish_audio_input(context: &mut AudioInputContext<'_>) -> Result<()> {
         audio_request_id,
         data_plane,
         client,
+        current_audio_writer: _,
+        locmaf_audio_group_state,
     } = context;
     tracing::info!("Audio input channel closed");
+    // LOCMAF の音声は音声エンコーダを通さず、フェードのために保持するチャンクも無い。
+    // 開いたままの subgroup は終了処理 (`finish_publish_streams`) が閉じる
+    if locmaf_audio_group_state.is_some() {
+        return Ok(());
+    }
     // フェードのために符号化へ渡すチャンクを 1 つ保持している。送らないと
     // 最後の 1 フレームが失われるため、符号化してから閉じる
     let outcome = flush_audio_fade(AudioFadeContext {
@@ -3248,10 +3351,197 @@ async fn process_audio_chunks(
     Ok(())
 }
 
+/// CMAF segment の先頭で LOCMAF の音声 group を開始する
+///
+/// 1 group = 1 CMAF segment であり、group の全 Object を単一の subgroup に載せる
+/// (draft-einarsson-moq-locmaf-02 §3)。LOCMAF の Object は Properties を載せないため、
+/// `SubgroupWriter` には `has_properties: false` を渡す。音声の datagram 経路は使わない。
+async fn begin_locmaf_audio_group(context: &mut AudioInputContext<'_>) -> Result<()> {
+    let audio_request_id = context.audio_request_id.expect("audio request_id enabled");
+    let (audio_handle, audio_data_plane) = publish_sink(
+        context.audio_publish_target.as_ref(),
+        context.handle,
+        context.data_plane,
+    );
+    if let Some(writer) = context.current_audio_writer.take()
+        && let Err(e) = writer
+            .finish(publish_start_location(
+                context.client,
+                context.audio_publish_target.as_ref(),
+                audio_request_id,
+            ))
+            .await
+    {
+        // session の終了に伴う失敗だけを握りつぶし、それ以外は映像と同じく伝播する。
+        // 握りつぶすと Session の outgoing stream 追跡が残り、PUBLISH_DONE を拒否されうる
+        if !cleanup_finish_is_expected(*context.session_ended, &e) {
+            return Err(e);
+        }
+        tracing::debug!("Audio subgroup stream was already closed: {e}");
+    }
+    // 受信 SUBSCRIBE の購読も同じ group 境界で writer を閉じて開き直す。Group の途中で
+    // 受理した購読は次の Group から届く
+    for peer in context.peer_subscriptions.iter_mut() {
+        if peer.track != PublishedTrack::Audio || peer.ended {
+            continue;
+        }
+        if let Some(writer) = peer.writer.take()
+            && let Err(e) = writer
+                .finish(context.client.subscription_filter_start(peer.request_id))
+                .await
+        {
+            tracing::debug!(
+                "Failed to finish a peer audio stream: request_id={}, {e}",
+                peer.request_id
+            );
+        }
+        if !peer.ended {
+            let writer = SubgroupWriter::new(
+                context.handle,
+                context.data_plane,
+                peer.request_id,
+                peer.alias,
+                *context.audio_group_id,
+                SubgroupIdMode::Zero,
+                0,
+                DEFAULT_PUBLISHER_PRIORITY,
+                false,
+                context.client.subscription_filter_start(peer.request_id),
+            )
+            .await?;
+            peer.writer = Some(writer);
+        }
+    }
+    *context.current_audio_writer = Some(
+        SubgroupWriter::new(
+            audio_handle,
+            audio_data_plane,
+            audio_request_id,
+            AUDIO_TRACK_ALIAS,
+            *context.audio_group_id,
+            SubgroupIdMode::Zero,
+            0,
+            DEFAULT_PUBLISHER_PRIORITY,
+            false,
+            publish_start_location(
+                context.client,
+                context.audio_publish_target.as_ref(),
+                audio_request_id,
+            ),
+        )
+        .await?,
+    );
+    // 送信した group を記録してから次の group id へ進める
+    tracing::debug!("Started new CMAF audio group {}", context.audio_group_id);
+    *context.audio_group_id = group_id::next_group_id(*context.audio_group_id)?;
+    // group の先頭では参照状態を捨て、最初の moof を持つ Object を full header にする
+    if let Some(state) = context.locmaf_audio_group_state.as_mut() {
+        state.reset();
+    }
+    Ok(())
+}
+
+/// 1 つの LOCMAF の音声 Object を組み立てて PUBLISH / 購読者 / FETCH 用の保持へ配る
+///
+/// 組み立てた bytes は PUBLISH、受信 SUBSCRIBE の購読者、`media_cache` で同じものを使う。
+/// 経路ごとに組み立てると同じ Location の payload が変わり、MOQT の Malformed 条件に触れる。
+async fn send_locmaf_audio_object(
+    context: &mut AudioInputContext<'_>,
+    payload: &[u8],
+) -> Result<()> {
+    let properties = LocProperties::new();
+    let writer = context
+        .current_audio_writer
+        .as_mut()
+        .expect("LOCMAF audio subgroup writer is open");
+    let location = writer.next_object_location();
+    let outcome = writer.write_object(payload, &properties).await?;
+    if outcome == ObjectFilterOutcome::Pass {
+        // フィルタを通過して実際に送った Object だけを保持する。LOCMAF の Object は
+        // Properties を載せないため、`has_properties: false` で保持する
+        context.media_cache.insert_without_properties(
+            context.namespace,
+            AUDIO_TRACK_NAME.as_bytes(),
+            location,
+            payload,
+        );
+    }
+    // 受信 SUBSCRIBE の購読者にも同じ bytes を送る
+    for peer in context.peer_subscriptions.iter_mut() {
+        if peer.track != PublishedTrack::Audio || peer.ended {
+            continue;
+        }
+        let Some(writer) = peer.writer.as_mut() else {
+            continue;
+        };
+        if let Err(e) = writer.write_object(payload, &properties).await {
+            if is_peer_stream_reset(&e) {
+                tracing::info!(
+                    "Peer audio stream was reset by peer; dropping the subscription: request_id={}",
+                    peer.request_id
+                );
+                peer.writer = None;
+                peer.ended = true;
+            } else {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// CMAF chunk 1 件を LOCMAF の音声 Object として送る
+///
+/// group の最初の chunk は full header、以降は delta header で組み立てる。次の場合は
+/// full header に切り替える (draft-einarsson-moq-locmaf-02 §7.1 / §12.2 / §8.4)。
+///
+/// - `encode_delta` が [`LocmafError::ChunkMismatch`] を返したとき (BMDT の導出と合わない)
+/// - rawBoxes Object を出した直後 (参照状態を捨てるため、次の moof は full header になる)
+async fn send_locmaf_audio_input(
+    context: &mut AudioInputContext<'_>,
+    input: LocmafInput,
+) -> Result<()> {
+    if input.starts_group() {
+        begin_locmaf_audio_group(context).await?;
+    } else if context.current_audio_writer.is_none() {
+        // 購読者の reset や session 移行で書き込み先を閉じた後、同じ segment の残りを
+        // 中途半端な group として送らない。次の segment (group) の先頭から再開する
+        tracing::debug!("Skipping a LOCMAF audio chunk without an open subgroup stream");
+        return Ok(());
+    }
+
+    let payload = match input {
+        LocmafInput::Chunk { chunk, .. } => {
+            let state = context
+                .locmaf_audio_group_state
+                .as_mut()
+                .expect("LOCMAF audio group state is initialized");
+            let object = encode_locmaf_object(state, &chunk).map_err(locmaf_encode_error)?;
+            object.encode().map_err(locmaf_encode_error)?
+        }
+        LocmafInput::RawBoxes { boxes, .. } => {
+            let object = LocmafObject::new_raw_boxes(boxes).map_err(locmaf_encode_error)?;
+            let payload = object.encode().map_err(locmaf_encode_error)?;
+            // rawBoxes Object は in-group の参照状態を捨てる (§9.3)。次の moof を持つ
+            // Object は full header になる
+            if let Some(state) = context.locmaf_audio_group_state.as_mut() {
+                state.reset();
+            }
+            payload
+        }
+    };
+    send_locmaf_audio_object(context, &payload).await
+}
+
 async fn run_audio_input_body(
     context: &mut AudioInputContext<'_>,
     audio_input: AudioInput,
 ) -> Result<()> {
+    // CMAF 音声入力はエンコード済み sample ではなく CMAF chunk を運ぶため、音声エンコーダと
+    // LOC property の経路を通さず LOCMAF の Object を組み立てて送る
+    if let AudioInput::Locmaf(input) = audio_input {
+        return send_locmaf_audio_input(context, input).await;
+    }
     let AudioInputContext {
         config,
         namespace,
@@ -3278,6 +3568,8 @@ async fn run_audio_input_body(
         audio_request_id,
         data_plane,
         client,
+        current_audio_writer: _,
+        locmaf_audio_group_state: _,
     } = context;
     let (pcm, input_timestamp) = match audio_input {
         AudioInput::Raw(frame) => {
@@ -3302,6 +3594,8 @@ async fn run_audio_input_body(
             (extract_pcm_i16(&frame)?, None)
         }
         AudioInput::Reencode { frame, timestamp } => (extract_pcm_i16(&frame)?, Some(timestamp)),
+        // 冒頭の分岐で LOCMAF の経路へ流しているため、ここには届かない
+        AudioInput::Locmaf(_) => return Ok(()),
     };
     audio_pcm_buf.extend_from_slice(&pcm);
     // 再エンコードでは 1 つの入力から複数チャンクを取り出しても入力の
@@ -3372,6 +3666,8 @@ async fn handle_audio_input(
         audio_request_id: &mut *state.audio_request_id,
         data_plane: &mut *state.data_plane,
         client: &mut *state.client,
+        current_audio_writer: &mut *state.current_audio_writer,
+        locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
     };
     let Some(audio_input) = audio_input else {
         tracing::info!("Audio input channel closed");
@@ -3396,8 +3692,14 @@ async fn handle_audio_input(
             // この分岐に届く writer の `write_object` / `finish` は、失敗を返す前に
             // Session へ終端を通知済みであり、writer を捨てても追跡は終端される
             *context.audio_group_id = group_id::next_group_id(*context.audio_group_id)?;
+            // 終端した writer を保持し続けると、次の Object を追跡外の stream へ書いて
+            // fatal エラーになる。手放して次の group から writer を開き直す
+            *context.current_audio_writer = None;
+            if let Some(state) = context.locmaf_audio_group_state.as_mut() {
+                state.reset();
+            }
             tracing::info!(
-                "Audio subgroup stream was reset by peer; continuing with the next frame"
+                "Audio subgroup stream was reset by peer; continuing with the next group"
             );
         }
         Err(e) => {
@@ -3419,6 +3721,8 @@ struct NextEventContext<'a> {
     catalog_json: &'a mut Vec<u8>,
     started_video_group_id: &'a mut Option<u64>,
     current_video_writer: &'a mut Option<SubgroupWriter>,
+    current_audio_writer: &'a mut Option<SubgroupWriter>,
+    locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     next_peer_alias: &'a mut u64,
     gop_tracker: &'a mut GopTracker,
@@ -3508,6 +3812,8 @@ async fn apply_republished_request(
         context.audio_request_id,
         context.catalog_request_id,
         context.current_video_writer,
+        context.current_audio_writer,
+        context.locmaf_audio_group_state,
         context.gop_tracker,
     )
     .await
@@ -3951,6 +4257,7 @@ async fn handle_publisher_session_event(
             // (draft-ietf-moq-transport-23 §5.2 (Delivery Timeouts and Data Reliability))。
             reset_open_subgroup_stream(
                 context.current_video_writer,
+                context.current_audio_writer,
                 stream_id,
                 error_code,
                 reliable_size,
@@ -4046,6 +4353,8 @@ async fn handle_notable_event(
         catalog_json: &mut *state.catalog_json,
         started_video_group_id: &mut *state.started_video_group_id,
         current_video_writer: &mut *state.current_video_writer,
+        current_audio_writer: &mut *state.current_audio_writer,
+        locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
         peer_subscriptions: &mut *state.peer_subscriptions,
         next_peer_alias: &mut *state.next_peer_alias,
         gop_tracker: &mut *state.gop_tracker,
@@ -4141,6 +4450,8 @@ struct MigrationResultContext<'a> {
     catalog_context: &'a mut CatalogContext,
     catalog_json: &'a mut Vec<u8>,
     current_video_writer: &'a mut Option<SubgroupWriter>,
+    current_audio_writer: &'a mut Option<SubgroupWriter>,
+    locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,
@@ -4179,6 +4490,8 @@ async fn handle_migration_outcome(
         catalog_context: &mut *state.catalog_context,
         catalog_json: &mut *state.catalog_json,
         current_video_writer: &mut *state.current_video_writer,
+        current_audio_writer: &mut *state.current_audio_writer,
+        locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
         peer_subscriptions: &mut *state.peer_subscriptions,
         gop_tracker: &mut *state.gop_tracker,
         session_ended: &mut *state.session_ended,
@@ -4261,6 +4574,26 @@ async fn finish_old_session_before_migration(
             tracing::debug!(
                 "Failed to finish the outgoing video subgroup stream during migration: {e}"
             );
+        }
+    }
+    // 音声も同じく open 中の subgroup stream を終端する。LOCMAF の音声は group の全
+    // Object を単一の Subgroup に載せるため、移行先の session では次の group の先頭から
+    // 開き直す
+    if let Some(writer) = context.current_audio_writer.take() {
+        let start_location = context.audio_request_id.and_then(|request_id| {
+            publish_start_location(
+                context.client,
+                context.audio_publish_target.as_ref(),
+                request_id,
+            )
+        });
+        if let Err(e) = writer.finish(start_location).await {
+            tracing::debug!(
+                "Failed to finish the outgoing audio subgroup stream during migration: {e}"
+            );
+        }
+        if let Some(state) = context.locmaf_audio_group_state.as_mut() {
+            state.reset();
         }
     }
     // request 単位移行の side session が残っていれば止める。session 全体の移行はすべての
@@ -4464,6 +4797,8 @@ struct RequestMigrationContext<'a> {
     catalog_location: &'a mut Location,
     catalog_json: &'a mut Vec<u8>,
     current_video_writer: &'a mut Option<SubgroupWriter>,
+    current_audio_writer: &'a mut Option<SubgroupWriter>,
+    locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,
@@ -4491,6 +4826,8 @@ async fn handle_request_migration_event(
         catalog_location: &mut *state.catalog_location,
         catalog_json: &mut *state.catalog_json,
         current_video_writer: &mut *state.current_video_writer,
+        current_audio_writer: &mut *state.current_audio_writer,
+        locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
         peer_subscriptions: &mut *state.peer_subscriptions,
         gop_tracker: &mut *state.gop_tracker,
         session_ended: &mut *state.session_ended,
@@ -4653,6 +4990,22 @@ async fn handle_migrated_audio(
     migrated_handle: StreamHandle,
     migrated_data_plane: DataPlaneHandle,
 ) {
+    // open 中の audio subgroup stream が残っていると PUBLISH_DONE が拒否されるため (§9.9)、
+    // 先に writer を終端する。LOCMAF の音声は group の全 Object を単一の Subgroup に載せる
+    // ため、新しい session では次の group の先頭から開き直す
+    if let Some(writer) = context.current_audio_writer.take() {
+        let start_location = context
+            .audio_request_id
+            .and_then(|request_id| context.client.subscription_filter_start(request_id));
+        if let Err(e) = writer.finish(start_location).await {
+            tracing::debug!(
+                "Failed to finish the outgoing audio subgroup stream after a request migration: {e}"
+            );
+        }
+        if let Some(state) = context.locmaf_audio_group_state.as_mut() {
+            state.reset();
+        }
+    }
     send_publish_done_best_effort(context.client, old_request_id, "audio").await;
     *context.audio_request_id = Some(new_request_id);
     // 新しい session の最初の音声 Object に Audio Config を載せ直す
@@ -5014,7 +5367,19 @@ struct PreparedAudioEncoder {
 }
 
 /// 音声エンコーダとカタログ・送信に使う音声情報を準備する
+///
+/// `--input-cmaf-audio` の入力は LOCMAF の Object としてそのまま送るため、音声エンコーダを
+/// 作らない。カタログに載せる値は CMAF Header の sample entry から取る
+/// ([`prepare_catalog_tracks`])。
 fn prepare_audio_encoder(config: &Config, inputs: &PreparedInputs) -> Result<PreparedAudioEncoder> {
+    if inputs.cmaf_audio_reader.is_some() {
+        return Ok(PreparedAudioEncoder {
+            encoder: None,
+            samples_per_frame: None,
+            timescale: None,
+            config_bytes: None,
+        });
+    }
     let encoder: Option<AudioEncoder> = if config.audio_enabled {
         Some(AudioEncoder::new(
             config.audio_codec,
@@ -5217,16 +5582,36 @@ fn prepare_catalog_tracks(
                 (None, None) => None,
             }
         },
-        audio: audio.encoder.as_ref().map(|enc| CatalogAudioTrack {
-            packaging: MsfPackaging::Loc,
-            init_segment: None,
-            codec: enc.catalog_codec_string().to_string(),
-            samplerate: AUDIO_SAMPLE_RATE,
-            channel_config: AUDIO_CHANNEL_CONFIG.to_string(),
-            bitrate: config.audio_bitrate,
-            // Opus (OpusHead) / AAC (AudioSpecificConfig) とも、Audio Config を Object に載せる
-            audio_config_in_objects: true,
-        }),
+        audio: if let Some(reader) = inputs.cmaf_audio_reader.as_ref() {
+            // CMAF 音声入力は LOCMAF packaging で配信する。映像と同じく、カタログには
+            // CMAF Header を inline の initDataList entry として載せるため init segment を
+            // 保持する。codec 設定は CMAF Header の sample entry に含まれ、initRef の
+            // inline entry で届くため、Audio Config を Object property では送らない
+            let info = reader.info();
+            Some(CatalogAudioTrack {
+                packaging: MsfPackaging::Locmaf,
+                init_segment: Some(reader.init_segment().to_vec()),
+                codec: info.codec.clone(),
+                samplerate: info.samplerate,
+                // draft-ietf-moq-msf-02 §5.2.30 (Channel configuration) の string 表現
+                channel_config: info.channel_count.to_string(),
+                // 入力の全 sample から求めた 1 秒窓の最大ビットレート (kbps)
+                bitrate: info.bitrate_kbps,
+                // LOCMAF の Object に Audio Config を載せない
+                audio_config_in_objects: false,
+            })
+        } else {
+            audio.encoder.as_ref().map(|enc| CatalogAudioTrack {
+                packaging: MsfPackaging::Loc,
+                init_segment: None,
+                codec: enc.catalog_codec_string().to_string(),
+                samplerate: AUDIO_SAMPLE_RATE,
+                channel_config: AUDIO_CHANNEL_CONFIG.to_string(),
+                bitrate: config.audio_bitrate,
+                // Opus (OpusHead) / AAC (AudioSpecificConfig) とも、Audio Config を Object に載せる
+                audio_config_in_objects: true,
+            })
+        },
         // 保護された CMAF 入力だけが Content Protection を持つ
         content_protections: inputs
             .cmaf_reader
@@ -5307,8 +5692,10 @@ struct StartedInputTasks {
     mp4_source: Option<mp4::ReaderGuard>,
     /// MP4 再エンコード入力のリーダー
     reencode_source: Option<mp4::ReaderGuard>,
-    /// CMAF 入力のリーダー
+    /// CMAF 映像入力のリーダー
     cmaf_source: Option<mp4::ReaderGuard>,
+    /// CMAF 音声入力のリーダー
+    cmaf_audio_source: Option<mp4::ReaderGuard>,
 }
 
 /// 映像 / 音声の入力タスクを起動する
@@ -5333,18 +5720,27 @@ fn start_input_tasks<'a>(
         mp4_reader,
         reencode_reader,
         cmaf_reader,
+        cmaf_audio_reader,
     } = inputs;
     let mut mp4_source: Option<mp4::ReaderGuard> = None;
     let mut reencode_source: Option<mp4::ReaderGuard> = None;
     let mut cmaf_source: Option<mp4::ReaderGuard> = None;
+    let mut cmaf_audio_source: Option<mp4::ReaderGuard> = None;
     let (video_input_tx, video_input_rx) = mpsc::channel::<VideoInput>(4);
     let (audio_input_tx, audio_input_rx) = mpsc::channel::<AudioInput>(8);
     let mut audio_capture_session = None;
-    if let Some(reader) = cmaf_reader {
-        // CMAF 入力は映像 track だけを供給する。音声は配信しない
-        cmaf_source = Some(reader.start(video_input_tx)?);
-        // 音声の入力を作らないことを受信側にも伝える
-        drop(audio_input_tx);
+    // CMAF 入力は track ごとに別ファイルであり、映像と音声のリーダーを独立に起動する。
+    // 片方だけを指定したときは、もう片方の送信側を drop して受信側を閉じる (select の
+    // 分岐は cfg gate でスキップされる)
+    if cmaf_reader.is_some() || cmaf_audio_reader.is_some() {
+        match cmaf_reader {
+            Some(reader) => cmaf_source = Some(reader.start(video_input_tx)?),
+            None => drop(video_input_tx),
+        }
+        match cmaf_audio_reader {
+            Some(reader) => cmaf_audio_source = Some(reader.start(audio_input_tx)?),
+            None => drop(audio_input_tx),
+        }
         return Ok((
             StartedInputTasks {
                 _video_capture: None,
@@ -5354,6 +5750,7 @@ fn start_input_tasks<'a>(
                 mp4_source,
                 reencode_source,
                 cmaf_source,
+                cmaf_audio_source,
             },
             audio_capture_session,
         ));
@@ -5372,6 +5769,7 @@ fn start_input_tasks<'a>(
                 mp4_source,
                 reencode_source,
                 cmaf_source,
+                cmaf_audio_source,
             },
             audio_capture_session,
         ));
@@ -5421,6 +5819,7 @@ fn start_input_tasks<'a>(
             mp4_source,
             reencode_source,
             cmaf_source,
+            cmaf_audio_source,
         },
         audio_capture_session,
     ))
@@ -5461,6 +5860,14 @@ struct PublisherLoopState {
     /// `ChunkMismatch` のときの full への切り替えはループ側が行う
     /// (draft-einarsson-moq-locmaf-02 §7.1 / §12.2)。
     locmaf_group_state: Option<LocmafGroupState>,
+    /// 開いている音声の Subgroup writer
+    ///
+    /// LOCMAF の音声は 1 group の全 Object を単一の Subgroup に載せる MUST があるため
+    /// (draft-einarsson-moq-locmaf-02 §3)、group の境界で開き直す。LOC packaging の音声は
+    /// Object ごとに開いて閉じるため、この値を使わない。
+    current_audio_writer: Option<SubgroupWriter>,
+    /// LOCMAF の音声 track の in-group 参照状態 (`--input-cmaf-audio` を使わない場合は `None`)
+    locmaf_audio_group_state: Option<LocmafGroupState>,
     /// object モードで次に送る Object の Group 内の Object ID
     ///
     /// draft-ietf-moq-msf-02 §6.2 (Object Numbering): Group 内で 0 から 1 ずつ増やす。
@@ -5594,13 +6001,15 @@ fn new_catalog_republish_interval() -> tokio::time::Interval {
 impl PublisherLoopState {
     /// データループが書き換える状態を初期化する
     ///
-    /// `locmaf_track_defaults` は CMAF 入力を配信するときの再構成既定値である。
-    /// `--input-cmaf` を使わない場合は `None` になり、LOCMAF の状態を持たない。
+    /// `locmaf_track_defaults` / `locmaf_audio_track_defaults` は CMAF 入力を配信するときの
+    /// 再構成既定値である。`--input-cmaf` / `--input-cmaf-audio` を使わない場合は `None` に
+    /// なり、それぞれの LOCMAF の状態を持たない。
     fn new(
         client: &MoqtClient,
         gop_duration_ms: u32,
         cache_duration_ms: u64,
         locmaf_track_defaults: Option<LocmafTrackDefaults>,
+        locmaf_audio_track_defaults: Option<LocmafTrackDefaults>,
     ) -> Result<Self> {
         // request stream の GOAWAY で別 URL の session へ PUBLISH を移す side session から
         // イベントを受け取るチャネル。送信側 (`request_migration_tx`) は main ループが保持し
@@ -5616,6 +6025,8 @@ impl PublisherLoopState {
             audio_frame_count: 0,
             current_video_writer: None,
             locmaf_group_state: locmaf_track_defaults.map(LocmafGroupState::new),
+            current_audio_writer: None,
+            locmaf_audio_group_state: locmaf_audio_track_defaults.map(LocmafGroupState::new),
             video_object_id: 0,
             peer_subscriptions: Vec::new(),
             next_peer_alias: AUDIO_TRACK_ALIAS + 1,
@@ -5694,12 +6105,14 @@ impl PublisherSetup {
         catalog: PreparedCatalog,
         input_tasks: StartedInputTasks,
         locmaf_track_defaults: Option<LocmafTrackDefaults>,
+        locmaf_audio_track_defaults: Option<LocmafTrackDefaults>,
     ) -> Result<Self> {
         let loop_state = PublisherLoopState::new(
             &connected.session.client,
             config.gop_duration_ms,
             config.cache_duration_ms,
             locmaf_track_defaults,
+            locmaf_audio_track_defaults,
         )?;
         // フィールドの宣言順は drop 順でもある。元のローカル変数と同じく、データループの
         // 状態、入力タスク、session の順に後始末される並びにしている
@@ -5759,6 +6172,8 @@ impl PublisherSetup {
             audio_frame_count: &mut self.loop_state.audio_frame_count,
             current_video_writer: &mut self.loop_state.current_video_writer,
             locmaf_group_state: &mut self.loop_state.locmaf_group_state,
+            current_audio_writer: &mut self.loop_state.current_audio_writer,
+            locmaf_audio_group_state: &mut self.loop_state.locmaf_audio_group_state,
             video_object_id: &mut self.loop_state.video_object_id,
             peer_subscriptions: &mut self.loop_state.peer_subscriptions,
             next_peer_alias: &mut self.loop_state.next_peer_alias,
@@ -5806,7 +6221,9 @@ impl PublisherSetup {
             mp4_source: &mut self.input_tasks.mp4_source,
             reencode_source: &mut self.input_tasks.reencode_source,
             cmaf_source: &mut self.input_tasks.cmaf_source,
+            cmaf_audio_source: &mut self.input_tasks.cmaf_audio_source,
             current_video_writer: &mut self.loop_state.current_video_writer,
+            current_audio_writer: &mut self.loop_state.current_audio_writer,
             video_request_id: self.connected.session.video_request_id,
             client: &mut self.connected.session.client,
             video_publish_target: &self.loop_state.video_publish_target,
@@ -5831,9 +6248,13 @@ pub async fn run(
     // (不正な入力を relay の接続可否に依存せず報告するため)
     let inputs = prepare_inputs(&mut config)?;
     // CMAF 入力の再構成既定値は、入力タスクへ渡す前に控える。データループは
-    // ここから `LocmafGroupState` を組み立てる
+    // ここから track ごとの `LocmafGroupState` を組み立てる
     let locmaf_track_defaults = inputs
         .cmaf_reader
+        .as_ref()
+        .map(|reader| reader.track_defaults().clone());
+    let locmaf_audio_track_defaults = inputs
+        .cmaf_audio_reader
         .as_ref()
         .map(|reader| reader.track_defaults().clone());
     // 1. 接続を確立し、namespace を準備して PUBLISH を張る
@@ -5871,6 +6292,7 @@ pub async fn run(
         catalog,
         input_tasks,
         locmaf_track_defaults,
+        locmaf_audio_track_defaults,
     )?;
     run_publisher_loop(setup.pipeline_state()).await?;
     finish_publisher(setup.finish_context()).await
@@ -6519,6 +6941,8 @@ async fn republish_request_on_current_session(
     audio_request_id: &mut Option<u64>,
     catalog_request_id: &mut u64,
     current_video_writer: &mut Option<SubgroupWriter>,
+    current_audio_writer: &mut Option<SubgroupWriter>,
+    locmaf_audio_group_state: &mut Option<LocmafGroupState>,
     gop_tracker: &mut GopTracker,
 ) -> Result<PublishTrack> {
     match kind {
@@ -6547,6 +6971,21 @@ async fn republish_request_on_current_session(
         }
         PublishTrack::Audio => {
             let new_request_id = publish_audio_track(client, config, namespace).await?;
+            // 旧 request の subgroup stream を先に閉じる。open 中の stream が残っていると
+            // PUBLISH_DONE が拒否される (§9.9)。LOCMAF の音声は次の group の先頭から
+            // 開き直すため、参照状態も捨てる
+            if let Some(writer) = current_audio_writer.take() {
+                let start_location =
+                    (*audio_request_id).and_then(|rid| client.subscription_filter_start(rid));
+                if let Err(e) = writer.finish(start_location).await {
+                    tracing::debug!(
+                        "Failed to finish the outgoing audio subgroup stream after a request-scoped GOAWAY: {e}"
+                    );
+                }
+                if let Some(state) = locmaf_audio_group_state.as_mut() {
+                    state.reset();
+                }
+            }
             let previous_request_id = audio_request_id.replace(new_request_id);
             if let Some(previous_request_id) = previous_request_id {
                 send_publish_done_best_effort(client, previous_request_id, "audio").await;
@@ -9023,6 +9462,196 @@ mod tests {
             );
         }
 
+        /// LOCMAF の音声トラックのカタログが inline の initRef と音声の値を持つこと
+        ///
+        /// draft-einarsson-moq-locmaf-02 §5 / §6: locmaf の track は packagingMetadata に
+        /// version キーを MUST で持ち、initRef が CMAF Header を指す。音声の codec 設定は
+        /// CMAF Header の sample entry に含まれるため、Audio Config を Object property で
+        /// 送らず、object-property の initDataList entry を持たない。
+        /// draft-ietf-moq-msf-02 §5: 音声 track は codec / samplerate / channelConfig /
+        /// bitrate を持ち、framerate / maxGopDuration / maxGroupDuration は音声では使わない。
+        #[test]
+        fn locmaf_audio_catalog_uses_an_inline_init_ref_and_audio_fields() {
+            use base64ct::{Base64, Encoding};
+            use shiguredo_moqt::msf::MsfInitDataKind;
+
+            let init_segment = b"ftypcmfsmoovaudio".to_vec();
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: "video".to_string(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: 200,
+                },
+                video: None,
+                audio: Some(CatalogAudioTrack {
+                    packaging: MsfPackaging::Locmaf,
+                    init_segment: Some(init_segment.clone()),
+                    codec: "opus".to_string(),
+                    samplerate: 48_000,
+                    channel_config: "1".to_string(),
+                    bitrate: 64,
+                    audio_config_in_objects: false,
+                }),
+                content_protections: Vec::new(),
+            };
+            let json = context
+                .json(&[])
+                .expect("locmaf の音声カタログを組み立てられること");
+
+            // MsfCatalog の decode / encode で往復できること
+            let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("生成した音声カタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("完全カタログであること");
+            };
+            assert_eq!(catalog.tracks.len(), 1, "音声 track を 1 本だけ持つこと");
+            let track = &catalog.tracks[0];
+            assert_eq!(
+                track.packaging,
+                MsfPackaging::Locmaf,
+                "packaging が locmaf であること"
+            );
+            assert_eq!(
+                track.packaging_metadata.as_deref(),
+                Some("version=0.4"),
+                "packagingMetadata が version=0.4 であること"
+            );
+            assert_eq!(
+                track.init_ref.as_deref(),
+                Some("audio-init"),
+                "CMAF Header を指す initRef を持つこと"
+            );
+            assert_eq!(track.codec.as_deref(), Some("opus"), "codec が載ること");
+            assert_eq!(
+                track.samplerate,
+                Some(48_000),
+                "音声のサンプリングレートが載ること"
+            );
+            assert_eq!(
+                track.channel_config.as_deref(),
+                Some("1"),
+                "音声の channelConfig が載ること"
+            );
+            assert_eq!(
+                track.bitrate,
+                Some(64_000),
+                "kbps の bitrate が bps で載ること"
+            );
+            assert_eq!(
+                track.role.as_deref(),
+                Some("audio"),
+                "role が audio であること"
+            );
+            assert!(
+                track.framerate.is_none(),
+                "音声では framerate を載せないこと"
+            );
+            assert!(
+                track.max_gop_duration.is_none() && track.max_group_duration.is_none(),
+                "音声では maxGopDuration / maxGroupDuration を載せないこと"
+            );
+
+            assert_eq!(catalog.init_data_list.len(), 1, "initDataList は 1 entry");
+            let entry = &catalog.init_data_list[0];
+            assert_eq!(entry.id, "audio-init", "entry の id が映像と重複しないこと");
+            assert_eq!(
+                entry.kind,
+                MsfInitDataKind::Inline,
+                "CMAF Header を inline で運ぶこと"
+            );
+            assert_eq!(
+                Base64::decode_vec(&entry.data).expect("inline の data を Base64 で戻せること"),
+                init_segment,
+                "inline の data が init segment そのものであること"
+            );
+
+            let encoded = document
+                .encode(MsfCompression::None)
+                .expect("生成した音声カタログを encode できること");
+            assert_eq!(
+                MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+                    .expect("encode 結果を decode できること"),
+                document,
+                "生成した音声カタログが往復すること"
+            );
+
+            // streamMapping と object-property entry を持たないこと
+            let text = String::from_utf8(json).expect("カタログは UTF-8 の JSON であること");
+            assert!(
+                !text.contains("streamMapping"),
+                "LOCMAF は streamMapping を定義しないこと: {text}"
+            );
+            assert!(
+                !text.contains("object-property"),
+                "Audio Config の object-property entry を持たないこと: {text}"
+            );
+        }
+
+        /// LOC packaging の音声トラックのカタログが変わらないこと
+        ///
+        /// draft-ietf-moq-msf-02 §12.2 (Initialization properties): Audio Config を Object
+        /// property で送る track は object-property の initDataList entry を指す initRef を
+        /// 持つ。LOCMAF の音声を追加しても、LOC の音声の組み立ては変えない。
+        #[test]
+        fn loc_audio_catalog_still_uses_the_object_property_init_ref() {
+            use shiguredo_moqt::msf::MsfInitDataKind;
+
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: "video".to_string(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: 200,
+                },
+                video: None,
+                audio: Some(CatalogAudioTrack {
+                    packaging: MsfPackaging::Loc,
+                    init_segment: None,
+                    codec: "opus".to_string(),
+                    samplerate: 48_000,
+                    channel_config: "1".to_string(),
+                    bitrate: 64,
+                    audio_config_in_objects: true,
+                }),
+                content_protections: Vec::new(),
+            };
+            let json = context
+                .json(&[])
+                .expect("loc の音声カタログを組み立てられること");
+            let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("生成した音声カタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("完全カタログであること");
+            };
+            let track = &catalog.tracks[0];
+            assert_eq!(
+                track.packaging,
+                MsfPackaging::Loc,
+                "LOC の packaging が変わらないこと"
+            );
+            assert!(
+                track.packaging_metadata.is_none(),
+                "LOC では packagingMetadata を載せないこと"
+            );
+            assert_eq!(
+                track.init_ref.as_deref(),
+                Some("audio-config"),
+                "Audio Config の initRef が変わらないこと"
+            );
+            assert_eq!(catalog.init_data_list.len(), 1, "initDataList は 1 entry");
+            assert_eq!(
+                catalog.init_data_list[0].kind,
+                MsfInitDataKind::ObjectProperty,
+                "LOC の音声は object-property entry を指すこと"
+            );
+            assert!(
+                !catalog.init_data_list[0].data.contains("moov"),
+                "LOC の音声は init segment を運ばないこと: {}",
+                catalog.init_data_list[0].data
+            );
+        }
+
         /// CatalogContext が保持した Content Protection をカタログへ渡すこと
         ///
         /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections) / §4.1.2 (Content Protection
@@ -9488,7 +10117,7 @@ mod tests {
     fn reset_targets_open_subgroup_without_open_stream() {
         let stream_id = DataStreamId(7);
         assert!(
-            !reset_targets_open_subgroup(None, stream_id),
+            !reset_targets_open_subgroup(None, None, stream_id),
             "open 中の stream が無ければ通知しないこと"
         );
     }
@@ -10732,7 +11361,9 @@ mod tests {
                 metadata: &tracing::Metadata<'_>,
                 _context: tracing_subscriber::layer::Context<'_, S>,
             ) -> bool {
-                metadata.target().starts_with("moq_pub::pipeline")
+                // run の警告だけでなく、CLI の解析時に出る警告も購読できるようにする
+                (metadata.target().starts_with("moq_pub::pipeline")
+                    || metadata.target().starts_with("moq_pub::cli"))
                     && matches!(
                         *metadata.level(),
                         tracing::Level::ERROR | tracing::Level::WARN
@@ -10773,7 +11404,7 @@ mod tests {
             }
         }
 
-        /// run の警告ログ購読を作る
+        /// run / CLI の警告ログ購読を作る
         ///
         /// テストプロセスで 1 度だけ購読を設定する。全テストのログが流れるため、待つ側は
         /// 目的のメッセージだけを選ぶ。run を起動する前に呼ぶこと (購読開始より前のログは
@@ -12789,6 +13420,7 @@ mod tests {
             let inputs = PreparedInputs {
                 mp4_reader: None,
                 reencode_reader: None,
+                cmaf_audio_reader: None,
                 cmaf_reader: Some(
                     CmafVideoReader::open(fixture.path()).expect("保護された CMAF を開けること"),
                 ),
@@ -12837,6 +13469,7 @@ mod tests {
             let plain_inputs = PreparedInputs {
                 mp4_reader: None,
                 reencode_reader: None,
+                cmaf_audio_reader: None,
                 cmaf_reader: Some(
                     CmafVideoReader::open(plain_fixture.path()).expect("平文の CMAF を開けること"),
                 ),
@@ -12911,6 +13544,840 @@ mod tests {
                     .is_none(),
                 "平文の track は refID を持たないこと"
             );
+        }
+
+        /// `--input-cmaf-audio` の入力をカタログの音声トラックへ渡すこと
+        ///
+        /// draft-einarsson-moq-locmaf-02 §5 / §6: locmaf の track は packagingMetadata に
+        /// version を持ち、CMAF Header を inline の initDataList entry として initRef から指す。
+        /// codec / samplerate / channelConfig / bitrate は CMAF Header の sample entry と
+        /// 入力の全 sample から取る。オーディオの設定は Object property で送らない。
+        #[test]
+        fn prepare_catalog_tracks_uses_the_cmaf_audio_track() {
+            let fixture = TempMp4::new("cmaf-audio-catalog");
+            write_cmaf_audio_fixture(fixture.path());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let config = peer_config(&["--input-cmaf-audio", fixture_path]);
+            let inputs = PreparedInputs {
+                mp4_reader: None,
+                reencode_reader: None,
+                cmaf_reader: None,
+                cmaf_audio_reader: Some(
+                    CmafAudioReader::open(fixture.path()).expect("音声の CMAF を開けること"),
+                ),
+            };
+            // CMAF 音声入力はエンコーダを使わないため、カタログに使う値だけを埋める
+            let video = PreparedVideoEncoder {
+                encoder: None,
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 0,
+                encode_height: 0,
+                encode_fps: 0,
+            };
+            let audio = PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: None,
+                timescale: None,
+                config_bytes: None,
+            };
+
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio);
+            assert!(
+                tracks.video.is_none(),
+                "音声だけの入力は映像トラックを載せないこと"
+            );
+            let catalog_audio = tracks.audio.as_ref().expect("音声トラックを載せること");
+            assert_eq!(
+                catalog_audio.packaging,
+                MsfPackaging::Locmaf,
+                "LOCMAF packaging で配信すること"
+            );
+            assert!(
+                catalog_audio.init_segment.is_some(),
+                "CMAF Header を init segment として保持すること"
+            );
+            assert_eq!(
+                catalog_audio.codec, "opus",
+                "sample entry の codec を使うこと"
+            );
+            assert_eq!(
+                catalog_audio.samplerate, 48_000,
+                "sample entry の samplerate を使うこと"
+            );
+            assert_eq!(
+                catalog_audio.channel_config, "1",
+                "sample entry の channelcount を channelConfig にすること"
+            );
+            assert!(
+                catalog_audio.bitrate > 0,
+                "入力の全 sample から求めた bitrate を使うこと: {}",
+                catalog_audio.bitrate
+            );
+            assert!(
+                !catalog_audio.audio_config_in_objects,
+                "Audio Config を Object property で送らないこと"
+            );
+
+            // 生成した track をカタログ JSON に通し、映像なしの音声だけのカタログとして
+            // decode / encode の往復を通ることを固定する
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: config.track_name.clone(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: u64::from(config.target_latency_ms),
+                },
+                video: tracks.video.take(),
+                audio: tracks.audio,
+                content_protections: tracks.content_protections.clone(),
+            };
+            let json = context
+                .json(&[])
+                .expect("音声だけのカタログを組み立てられること");
+            let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("生成したカタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("完全カタログであること");
+            };
+            assert_eq!(catalog.tracks.len(), 1, "音声 track を 1 本だけ持つこと");
+            assert_eq!(
+                catalog.tracks[0].name, AUDIO_TRACK_NAME,
+                "音声の track 名は固定であること"
+            );
+            let encoded = document
+                .encode(MsfCompression::None)
+                .expect("生成したカタログを encode できること");
+            assert_eq!(
+                MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+                    .expect("encode 結果を decode できること"),
+                document,
+                "生成したカタログが往復すること"
+            );
+        }
+
+        /// テスト用の Opus の音声 fMP4 (CMAF) fixture を書き出し、そのバイト列を返す
+        ///
+        /// 実 Opus の sample entry を持ち、segment を 2 つ、各 segment を 2 つの chunk
+        /// (1 chunk = 1 sample、Opus の 20 ms) で構成する。`styp` を付けるため
+        /// 1 segment = 1 MOQT group になる。
+        fn write_cmaf_audio_fixture(path: &Path) -> Vec<u8> {
+            /// 各 chunk の sample データ (segment ごとにキーフレームから始まる)
+            const SAMPLE_DATA: &[&[u8]] = &[b"opus0", b"opus1", b"opus2", b"opus3"];
+            write_cmaf_audio_fixture_with(path, SAMPLE_DATA, 2)
+        }
+
+        /// テスト用の音声 fMP4 (CMAF) fixture を、sample データと 1 segment あたりの
+        /// chunk 数を指定して書き出す
+        fn write_cmaf_audio_fixture_with(
+            path: &Path,
+            sample_data: &[&[u8]],
+            chunks_per_segment: usize,
+        ) -> Vec<u8> {
+            use shiguredo_mp4::bitstream::opus::{
+                ChannelCount, OpusSampleEntryConfig, build_opus_box,
+            };
+
+            /// 入力のタイムスケール (48 kHz)
+            const TIMESCALE: u32 = 48_000;
+            /// 1 sample の尺 (Opus の 20 ms)
+            const SAMPLE_DURATION: u32 = 960;
+
+            let entry = SampleEntry::Opus(build_opus_box(&OpusSampleEntryConfig {
+                channel_count: ChannelCount::Mono,
+                pre_skip: 312,
+                input_sample_rate: TIMESCALE,
+                output_gain: 0,
+            }));
+            let styp = StypBox {
+                major_brand: Brand::new(*b"cmfs"),
+                minor_version: 0,
+                compatible_brands: vec![Brand::new(*b"cmfs")],
+            }
+            .encode_to_vec()
+            .expect("styp をエンコードできること");
+            let mut muxer = Fmp4SegmentMuxer::new().expect("fMP4 muxer を作成できること");
+            let mut media = Vec::new();
+            let mut first_sample = true;
+            for chunk_data in sample_data.chunks(chunks_per_segment) {
+                media.extend_from_slice(&styp);
+                for (chunk, data) in chunk_data.iter().enumerate() {
+                    let sample = Sample {
+                        track_kind: TrackKind::Audio,
+                        sample_entry: first_sample.then(|| entry.clone()),
+                        keyframe: chunk == 0,
+                        timescale: NonZeroU32::new(TIMESCALE)
+                            .expect("timescale は非ゼロであること"),
+                        duration: SAMPLE_DURATION,
+                        composition_time_offset: None,
+                        data_offset: 0,
+                        data_size: data.len(),
+                        encryption_info: None,
+                    };
+                    let metadata = muxer
+                        .create_media_segment_metadata(&[sample])
+                        .expect("メディアセグメントを組み立てられること");
+                    media.extend_from_slice(&metadata);
+                    media.extend_from_slice(data);
+                    first_sample = false;
+                }
+            }
+            let init = muxer
+                .init_segment_bytes()
+                .expect("初期化セグメントを組み立てられること");
+            let mut file_bytes = init;
+            file_bytes.extend_from_slice(&media);
+            std::fs::write(path, &file_bytes).expect("音声 CMAF ファイルを書き込めること");
+            file_bytes
+        }
+
+        /// `--input-cmaf-audio` で音声の LOCMAF Object が配信されること
+        ///
+        /// draft-einarsson-moq-locmaf-02 §3: 1 MOQT group = 1 CMAF segment、1 MOQT Object =
+        /// 1 CMAF chunk であり、group の全 Object を単一の subgroup (Subgroup ID 0) に載せる。
+        /// §7.1: group の最初の moof を持つ Object は full header、以降は delta header である。
+        /// LOCMAF の Object payload は genBox / locmafHeader / mdat だけであり、Properties を
+        /// 運ばない。音声だけを配信するため、映像の PUBLISH も映像キャプチャも行わない。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_cmaf_audio_input_publishes_locmaf_audio_objects() {
+            run_with_timeout(async {
+                /// 入力のタイムスケール (48 kHz)
+                const AUDIO_TIMESCALE: u32 = 48_000;
+                /// 1 sample の尺 (Opus の 20 ms)
+                const AUDIO_SAMPLE_DURATION: u32 = 960;
+
+                let fixture = TempMp4::new("cmaf-audio");
+                write_cmaf_audio_fixture(fixture.path());
+                let mut server = start_peer_server().await;
+                let url = format!("moqt://{}", server.local_addr());
+                let fixture_path = fixture
+                    .path()
+                    .to_str()
+                    .expect("一時 CMAF のパスが UTF-8 であること");
+                let config = peer_config_for_url(&url, &["--input-cmaf-audio", fixture_path]);
+                // 音声だけを配信し、映像キャプチャと映像エンコーダを開かず、datagram も使わない
+                assert!(!config.video_enabled, "音声だけを配信すること");
+                assert!(config.audio_enabled, "音声トラックを広告すること");
+                assert!(!config.audio_datagram, "LOCMAF の音声は subgroup 配送であること");
+                let namespace = config.namespace.clone();
+
+                let publisher = RunningPublisher::start(config);
+                let mut peer = accept_publisher(&mut server).await;
+                // 映像を配信しないため、PUBLISH は audio と catalog の 2 本になる
+                let request_ids = accept_initial_publishes(
+                    &mut peer,
+                    &[b"audio".as_slice(), MSF_CATALOG_TRACK_NAME],
+                )
+                .await;
+                assert!(
+                    !request_ids.contains_key(b"video".as_slice()),
+                    "映像の PUBLISH を発行しないこと"
+                );
+
+                // catalog が LOCMAF の音声 track の signaling を持つこと
+                let mut catalog = None;
+                let (group_id, subgroup_id, objects) = loop {
+                    let (track_alias, group_id, subgroup_id, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    match track_alias {
+                        CATALOG_TRACK_ALIAS => {
+                            assert_eq!(objects.len(), 1, "catalog は 1 Object であること");
+                            catalog = Some(objects[0].1.clone());
+                        }
+                        AUDIO_TRACK_ALIAS => break (group_id, subgroup_id, objects),
+                        other => panic!("配信していない track alias の stream が届いた: {other}"),
+                    }
+                };
+                let catalog = catalog.expect("catalog の Object を受信できること");
+                let text = String::from_utf8(catalog).expect("catalog は UTF-8 の JSON であること");
+                assert!(
+                    text.contains(r#""packaging":"locmaf""#),
+                    "catalog の packaging が locmaf であること: {text}"
+                );
+                assert!(
+                    text.contains(r#""packagingMetadata":"version=0.4""#),
+                    "catalog の packagingMetadata が version=0.4 であること: {text}"
+                );
+                assert!(
+                    text.contains(r#""type":"inline""#),
+                    "CMAF Header が inline の initDataList entry で運ばれること: {text}"
+                );
+                assert!(
+                    text.contains(r#""codec":"opus""#),
+                    "audio の codec が sample entry から決まること: {text}"
+                );
+                assert!(
+                    text.contains(r#""samplerate":48000"#),
+                    "sample entry の samplerate が載ること: {text}"
+                );
+                assert!(
+                    text.contains(r#""channelConfig":"1""#),
+                    "sample entry の channelcount が載ること: {text}"
+                );
+                assert!(
+                    !text.contains("streamMapping"),
+                    "LOCMAF は streamMapping を定義しないこと: {text}"
+                );
+                assert!(
+                    !text.contains("object-property"),
+                    "Audio Config を Object property で送らないこと: {text}"
+                );
+
+                // 1 group = 1 CMAF segment の 2 chunk が、Subgroup 0 に Object ID 0 から順に載る
+                assert_eq!(
+                    subgroup_id,
+                    Some(0),
+                    "LOCMAF の group は単一の Subgroup 0 に載せること"
+                );
+                assert_eq!(
+                    objects.len(),
+                    2,
+                    "1 segment の 2 chunk が 2 Object として届くこと: group_id={group_id}"
+                );
+                for (index, (object, payload)) in objects.iter().enumerate() {
+                    assert_eq!(
+                        object.object_id, index as u64,
+                        "Object ID が group 内で 0 から 1 ずつ増えること"
+                    );
+                    assert!(
+                        object.properties_bytes.is_none(),
+                        "LOCMAF の Object は Properties を載せないこと"
+                    );
+                    let decoded =
+                        LocmafObject::decode(payload).expect("LOCMAF Object をデコードできること");
+                    let expected_kind = if index == 0 {
+                        LocmafHeaderKind::Full
+                    } else {
+                        LocmafHeaderKind::Delta
+                    };
+                    assert_eq!(
+                        decoded.header_kind(),
+                        Some(expected_kind),
+                        "group の最初は full header、以降は delta header であること"
+                    );
+                }
+
+                // 2 番目の segment (group) の先頭 Object が full header に戻ること
+                let second_group = loop {
+                    let (track_alias, group_id, _, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    if track_alias == AUDIO_TRACK_ALIAS {
+                        break (group_id, objects);
+                    }
+                };
+                assert_eq!(
+                    second_group.1.len(),
+                    2,
+                    "2 番目の segment の 2 chunk が 2 Object として届くこと: group_id={}",
+                    second_group.0
+                );
+                let decoded = LocmafObject::decode(&second_group.1[0].1)
+                    .expect("2 番目の group の Object をデコードできること");
+                assert_eq!(
+                    decoded.header_kind(),
+                    Some(LocmafHeaderKind::Full),
+                    "segment が変わったら先頭 Object は full header に戻ること"
+                );
+
+                // 受信 SUBSCRIBE の購読者にも PUBLISH と同じ bytes を送ること
+                //
+                // draft-ietf-moq-transport-23 §3.1: publisher は一致する購読ごとに Object を
+                // 1 回送る。同じ Location の payload を経路ごとに組み立て直すと、同じ Object の
+                // bytes が変わり Malformed 条件に触れるため、同じ payload を共有する。
+                let subscribe_request_id = peer
+                    .next_request_id()
+                    .expect("peer 側の Request ID を採番できること");
+                wait_for(peer.send_request_start(ControlMessage::Subscribe(Subscribe {
+                    request_id: subscribe_request_id,
+                    track_namespace: namespace.clone(),
+                    track_name: AUDIO_TRACK_NAME.as_bytes().to_vec(),
+                    parameters: MessageParameters::new(),
+                })))
+                .await
+                .expect("SUBSCRIBE を送信できること");
+                expect_subscribe_ok(
+                    wait_for(peer.recv_response(subscribe_request_id))
+                        .await
+                        .expect("SUBSCRIBE_OK を読めること"),
+                );
+
+                let mut publish_groups: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                let mut peer_groups: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                let mut matched = None;
+                while matched.is_none() {
+                    let (track_alias, group_id, _, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    if track_alias == CATALOG_TRACK_ALIAS {
+                        continue;
+                    }
+                    let payloads: Vec<Vec<u8>> = objects
+                        .iter()
+                        .map(|(_, payload)| payload.clone())
+                        .collect();
+                    if track_alias == AUDIO_TRACK_ALIAS {
+                        publish_groups.insert(group_id, payloads);
+                    } else {
+                        assert_eq!(
+                            payloads.len(),
+                            2,
+                            "受信 SUBSCRIBE は group 単位の writer で同じ group の全 Object を 1 本の \
+                             subgroup stream に載せること: group={group_id}"
+                        );
+                        peer_groups.insert(group_id, payloads);
+                    }
+                    matched = publish_groups.iter().find_map(|(group_id, publish_payloads)| {
+                        peer_groups
+                            .get(group_id)
+                            .map(|peer_payloads| (*group_id, publish_payloads.clone(), peer_payloads.clone()))
+                    });
+                }
+                let (matched_group_id, publish_payloads, peer_payloads) =
+                    matched.expect("同じ group の PUBLISH と購読の stream が揃うこと");
+                assert_eq!(
+                    publish_payloads, peer_payloads,
+                    "受信 SUBSCRIBE と PUBLISH で同じ Location の bytes が一致すること: group={matched_group_id}"
+                );
+
+                // media_cache (FETCH 応答) でも同じ bytes を返し、Properties を載せないこと
+                //
+                // draft-einarsson-moq-locmaf-02 §7: LOCMAF の Object は Properties を運ばない。
+                // FETCH 応答は保持した Object の `has_properties` に従う。
+                let first_group_id = matched_group_id.min(
+                    *publish_groups
+                        .keys()
+                        .min()
+                        .expect("PUBLISH の group があること"),
+                );
+                let first_group_payloads = publish_groups
+                    .get(&first_group_id)
+                    .expect("FETCH に使う group の payload があること")
+                    .clone();
+                let fetch_request_id = peer
+                    .next_request_id()
+                    .expect("peer 側の Request ID を採番できること");
+                wait_for(peer.send_request_start(ControlMessage::Fetch(Fetch {
+                    request_id: fetch_request_id,
+                    track_namespace: namespace.clone(),
+                    track_name: AUDIO_TRACK_NAME.as_bytes().to_vec(),
+                    parameters: location_filter_parameters(LocationFilter::AbsoluteRangeWithEnd {
+                        start: Location {
+                            group_id: first_group_id,
+                            object_id: 0,
+                        },
+                        // 対象 group の 2 chunk 分 (Object ID 0 から 1 まで) を要求する
+                        end_group_delta: 0,
+                        end_object: 1,
+                    }),
+                })))
+                .await
+                .expect("FETCH を送信できること");
+                expect_request_ok(
+                    wait_for(peer.recv_response(fetch_request_id))
+                        .await
+                        .expect("FETCH_OK を読めること"),
+                );
+                // 配信中の audio / catalog の Subgroup stream も届くため、FETCH 応答の
+                // stream (先頭が FETCH_HEADER の type) が見つかるまで読み飛ばす
+                let mut fetch_stream = None;
+                for _ in 0..32 {
+                    let bytes = wait_for(peer.recv_uni_data_stream())
+                        .await
+                        .expect("uni stream を読めること");
+                    if bytes.first() == Some(&0x05) {
+                        fetch_stream = Some(bytes);
+                        break;
+                    }
+                }
+                let entries = decode_fetch_stream(
+                    &fetch_stream.expect("FETCH 応答 stream が届くこと"),
+                    fetch_request_id,
+                );
+                let mut fetched = Vec::new();
+                for (entry, payload) in &entries {
+                    match entry {
+                        DecodedFetchEntry::Object(object) => {
+                            assert_eq!(
+                                (object.group_id, object.object_id),
+                                (first_group_id, fetched.len() as u64),
+                                "保持した Object が Location の順に並ぶこと"
+                            );
+                            assert!(
+                                object.properties_bytes.is_none(),
+                                "FETCH 応答も Properties を載せないこと"
+                            );
+                            fetched.push(payload.clone());
+                        }
+                        other => panic!("FETCH 応答に Object 以外の entry が届いた: {other:?}"),
+                    }
+                }
+                assert_eq!(
+                    fetched, first_group_payloads,
+                    "FETCH 応答が PUBLISH と同じ Location の bytes を返すこと"
+                );
+
+                // 音声のタイムスケールと sample の尺が入力のままであること
+                let decoded = LocmafObject::decode(&first_group_payloads[0])
+                    .expect("LOCMAF Object をデコードできること");
+                let mut state = LocmafGroupState::new(
+                    LocmafTrackDefaults {
+                        track_id: 1,
+                        timescale: AUDIO_TIMESCALE,
+                        handler_type: *b"soun",
+                        has_edit_list: false,
+                        trex: LocmafTrexDefaults {
+                            default_sample_description_index: 1,
+                            default_sample_duration: AUDIO_SAMPLE_DURATION,
+                            default_sample_size: 5,
+                            default_sample_flags: 0,
+                        },
+                        tenc: None,
+                    },
+                );
+                let chunk = state
+                    .apply(&decoded)
+                    .expect("full header を適用できること")
+                    .expect("moof を持つ Object であること");
+                assert_eq!(
+                    chunk.sample_count, 1,
+                    "1 chunk = 1 sample であること"
+                );
+                assert_eq!(
+                    chunk.sample_durations,
+                    vec![AUDIO_SAMPLE_DURATION],
+                    "入力の sample の尺を保つこと"
+                );
+                // 周回するたびに BMDT が 1 周分 (2 segment × 2 sample) だけ進む
+                let loop_duration = u64::from(AUDIO_SAMPLE_DURATION) * 4;
+                assert_eq!(
+                    chunk.base_media_decode_time % loop_duration,
+                    0,
+                    "BMDT が入力の sample の尺の倍数であること: {}",
+                    chunk.base_media_decode_time
+                );
+
+                let result = publisher.stop().await;
+                assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+            })
+            .await;
+        }
+
+        /// `--input-cmaf-audio` の rawBoxes Object の直後は full header に戻ること
+        ///
+        /// draft-einarsson-moq-locmaf-02 §8.4 / §9.3: moof と mdat の間に box を持つ chunk は
+        /// rawBoxes で運び、rawBoxes の Object は in-group の参照状態を捨てる。次の moof を
+        /// 持つ Object は full header でなければならない。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_cmaf_audio_input_sends_raw_boxes_objects() {
+            run_with_timeout(async {
+                /// 3 chunk (1 chunk = 1 sample) の segment
+                const SAMPLE_DATA: &[&[u8]] = &[b"opus0", b"opus1", b"opus2"];
+                let fixture = TempMp4::new("cmaf-audio-raw");
+                let mut file_bytes =
+                    write_cmaf_audio_fixture_with(fixture.path(), SAMPLE_DATA, SAMPLE_DATA.len());
+                // group の 2 番目の chunk を rawBoxes にする。group の先頭ではないため、
+                // rawBoxes の直後に full header へ戻るかどうかを検証できる
+                insert_between_box(&mut file_bytes, 1);
+                std::fs::write(fixture.path(), &file_bytes).expect("CMAF を書き込めること");
+                let mut server = start_peer_server().await;
+                let url = format!("moqt://{}", server.local_addr());
+                let fixture_path = fixture
+                    .path()
+                    .to_str()
+                    .expect("一時 CMAF のパスが UTF-8 であること");
+                let config = peer_config_for_url(&url, &["--input-cmaf-audio", fixture_path]);
+                let publisher = RunningPublisher::start(config);
+                let mut peer = accept_publisher(&mut server).await;
+                accept_initial_publishes(&mut peer, &[b"audio".as_slice(), MSF_CATALOG_TRACK_NAME])
+                    .await;
+
+                let (group_id, objects) = loop {
+                    let (track_alias, group_id, _, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    if track_alias == AUDIO_TRACK_ALIAS {
+                        break (group_id, objects);
+                    }
+                };
+                assert_eq!(
+                    objects.len(),
+                    3,
+                    "1 segment の 3 chunk が 3 Object として届くこと: group_id={group_id}"
+                );
+                let first = LocmafObject::decode(&objects[0].1)
+                    .expect("LOCMAF Object をデコードできること");
+                assert_eq!(
+                    first.header_kind(),
+                    Some(LocmafHeaderKind::Full),
+                    "group の最初の Object は full header であること"
+                );
+                let second = LocmafObject::decode(&objects[1].1)
+                    .expect("LOCMAF Object をデコードできること");
+                assert!(
+                    second.header_kind().is_none(),
+                    "moof と mdat の間に box を持つ chunk は rawBoxes Object になること"
+                );
+                let third = LocmafObject::decode(&objects[2].1)
+                    .expect("LOCMAF Object をデコードできること");
+                assert_eq!(
+                    third.header_kind(),
+                    Some(LocmafHeaderKind::Full),
+                    "rawBoxes の直後の Object は full header であること"
+                );
+                publisher
+                    .stop()
+                    .await
+                    .expect("publisher がエラーなく停止すること");
+            })
+            .await;
+        }
+
+        /// BMDT が導出値と合わない音声 chunk が full header で送られること
+        ///
+        /// draft-einarsson-moq-locmaf-02 §12.2: delta の BMDT は前の chunk の effective な
+        /// sample duration の合計から導出される。ずれた chunk は full header で出さなければ
+        /// ならない。実際の fMP4 の 2 番目の moof の tfdt を進めて、ずれを作る。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_cmaf_audio_input_sends_a_full_header_after_a_timeline_jump() {
+            run_with_timeout(async {
+                /// 1 sample の尺 (Opus の 20 ms)
+                const AUDIO_SAMPLE_DURATION: u32 = 960;
+
+                let fixture = TempMp4::new("cmaf-audio-jump");
+                let mut file_bytes =
+                    write_cmaf_audio_fixture_with(fixture.path(), &[b"opus0", b"opus1"], 2);
+                // 2 番目の chunk の tfdt を 1 sample 分余計に進める。前の chunk の尺から
+                // 導出される BMDT (960) と合わなくなる
+                set_moof_tfdt(&mut file_bytes, 1, u64::from(AUDIO_SAMPLE_DURATION) * 3);
+                std::fs::write(fixture.path(), &file_bytes).expect("CMAF を書き込めること");
+                let mut server = start_peer_server().await;
+                let url = format!("moqt://{}", server.local_addr());
+                let fixture_path = fixture
+                    .path()
+                    .to_str()
+                    .expect("一時 CMAF のパスが UTF-8 であること");
+                let config = peer_config_for_url(&url, &["--input-cmaf-audio", fixture_path]);
+                let publisher = RunningPublisher::start(config);
+                let mut peer = accept_publisher(&mut server).await;
+                accept_initial_publishes(&mut peer, &[b"audio".as_slice(), MSF_CATALOG_TRACK_NAME])
+                    .await;
+
+                let objects = loop {
+                    let (track_alias, _, _, objects) = recv_subgroup_with_payloads(&mut peer).await;
+                    if track_alias == AUDIO_TRACK_ALIAS {
+                        break objects;
+                    }
+                };
+                assert_eq!(
+                    objects.len(),
+                    2,
+                    "segment の 2 chunk が 2 Object として届くこと"
+                );
+                let first = LocmafObject::decode(&objects[0].1)
+                    .expect("LOCMAF Object をデコードできること");
+                assert_eq!(
+                    first.header_kind(),
+                    Some(LocmafHeaderKind::Full),
+                    "group の最初の Object は full header であること"
+                );
+                let second = LocmafObject::decode(&objects[1].1)
+                    .expect("LOCMAF Object をデコードできること");
+                assert_eq!(
+                    second.header_kind(),
+                    Some(LocmafHeaderKind::Full),
+                    "BMDT がずれた chunk は full header で送ること"
+                );
+                publisher
+                    .stop()
+                    .await
+                    .expect("publisher がエラーなく停止すること");
+            })
+            .await;
+        }
+
+        /// 指定した番号の moof の tfdt を書き換える
+        ///
+        /// `Fmp4SegmentMuxer` は version 0 (32 bit) の tfdt を書き出すため、同じ幅のまま値を
+        /// 書き換えれば moof のサイズは変わらない。`timescale` は値を 32 bit に収めるための
+        /// 上限計算に使う。
+        fn set_moof_tfdt(file: &mut [u8], moof_index: usize, value: u64) {
+            /// moof の FourCC
+            const MOOF: &[u8; 4] = b"moof";
+            let position = file
+                .windows(MOOF.len())
+                .enumerate()
+                .filter(|(_, window)| *window == MOOF)
+                .nth(moof_index)
+                .map(|(position, _)| position)
+                .expect("fixture に指定した番号の moof があること");
+            let start = position - 4;
+            let size = u32::from_be_bytes(
+                file[start..position]
+                    .try_into()
+                    .expect("moof のサイズフィールド"),
+            ) as usize;
+            let end = start + size;
+            let (mut moof, _) = shiguredo_mp4::boxes::MoofBox::decode(&file[start..end])
+                .expect("moof をデコードできること");
+            let tfdt = moof.traf_boxes[0]
+                .tfdt_box
+                .as_mut()
+                .expect("moof が tfdt を持つこと");
+            assert_eq!(
+                tfdt.version, 0,
+                "muxer は version 0 の tfdt を書き出すこと (幅が変わらないこと)"
+            );
+            assert!(
+                value < u64::from(u32::MAX),
+                "32 bit の tfdt に収まる値であること: {value}"
+            );
+            tfdt.base_media_decode_time = value;
+            let bytes = moof.encode_to_vec().expect("moof をエンコードできること");
+            assert_eq!(
+                bytes.len(),
+                size,
+                "tfdt の書き換えで moof のサイズが変わらないこと"
+            );
+            file[start..end].copy_from_slice(&bytes);
+        }
+
+        /// CMAF 音声の入力では音声エンコーダを作らないこと
+        ///
+        /// 音声は入力の sample をそのまま運ぶため、エンコーダもフレーム単位の設定も要らない。
+        /// (draft-einarsson-moq-locmaf-02 §6 の CMAF Header をそのまま使う)
+        #[test]
+        fn cmaf_audio_input_does_not_build_an_audio_encoder() {
+            let fixture = TempMp4::new("cmaf-audio-encoder");
+            write_cmaf_audio_fixture(fixture.path());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let config = peer_config(&["--input-cmaf-audio", fixture_path]);
+            let inputs = PreparedInputs {
+                mp4_reader: None,
+                reencode_reader: None,
+                cmaf_reader: None,
+                cmaf_audio_reader: Some(
+                    CmafAudioReader::open(fixture.path()).expect("音声の CMAF を開けること"),
+                ),
+            };
+            let audio =
+                prepare_audio_encoder(&config, &inputs).expect("音声の入力を準備できること");
+            assert!(
+                audio.encoder.is_none(),
+                "CMAF 音声の入力では音声エンコーダを作らないこと"
+            );
+            assert!(
+                audio.samples_per_frame.is_none(),
+                "CMAF 音声の入力ではフレーム単位の設定を作らないこと"
+            );
+        }
+
+        /// `--input-cmaf-audio` で無視されるオプションが警告されること
+        ///
+        /// 入力から決まるオプションは黙って捨てず、英語の警告ログで知らせる。音声だけを
+        /// 配信するときの映像エンコーダ向けオプションも同じ扱いにする。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn cmaf_audio_ignored_options_are_warned() {
+            let mut run_logs = subscribe_run_logs();
+            let args = [
+                "--url",
+                "moqt://127.0.0.1:4443",
+                "--namespace",
+                "moq-example",
+                "--input-cmaf-audio",
+                "audio.mp4",
+                "--audio-subgroup",
+                "--audio-bitrate",
+                "96",
+                "--audio-device-id",
+                "device",
+                "--audio-redundancy",
+                "2",
+                "--datagram-max-size",
+                "1200",
+                "--device-id",
+                "camera",
+                "--fake-capture-device",
+                "--video-codec",
+                "h264",
+                "--width",
+                "640",
+                "--height",
+                "480",
+                "--fps",
+                "60",
+                "--bitrate",
+                "5000",
+                "--gop-duration",
+                "1000",
+            ];
+            let config = crate::cli::parse_args(&args)
+                .expect("オプションの解析に成功すること")
+                .expect("設定が返ること");
+            assert!(!config.video_enabled, "映像トラックは配信しないこと");
+
+            for needle in [
+                "--audio-bitrate is ignored when --input-cmaf-audio is set",
+                "--audio-device-id is ignored when --input-cmaf-audio is set",
+                "--audio-redundancy is ignored when --input-cmaf-audio is set",
+                "--datagram-max-size is ignored when --input-cmaf-audio is set",
+                "--device-id is ignored when --input-cmaf-audio is set",
+                "--fake-capture-device is ignored when --input-cmaf-audio is set",
+                "--video-codec is ignored when only --input-cmaf-audio is set",
+                "--width / --height / --fps are ignored when only --input-cmaf-audio is set",
+                "--bitrate is ignored when only --input-cmaf-audio is set",
+                "--gop-duration is ignored when only --input-cmaf-audio is set",
+            ] {
+                wait_for_log(&mut run_logs, needle).await;
+            }
+        }
+
+        /// 映像と音声の fMP4 の先頭 tfdt の差が 1 秒以上なら警告すること
+        ///
+        /// `--input-cmaf` と `--input-cmaf-audio` は別ファイルであり、同じ時間原点 (先頭
+        /// tfdt) と同じ timescale を持ち、同じ周回長で先頭へ戻ることを前提にする。満たさない
+        /// 入力の A/V 同期は保証しないため、入力の責任で揃えることを促す警告を出す。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn prepare_inputs_warns_when_the_av_origins_differ() {
+            /// 1 秒を 48 kHz の timescale で表した値
+            const ONE_SECOND: u64 = 48_000;
+
+            let video_fixture = TempMp4::new("cmaf-av-video");
+            write_cmaf_fixture(video_fixture.path());
+            let audio_fixture = TempMp4::new("cmaf-av-audio");
+            // sample を 1 つだけにして、先頭 tfdt を進めても時刻が単調のままにする
+            let mut audio_bytes =
+                write_cmaf_audio_fixture_with(audio_fixture.path(), &[b"opus0"], 1);
+            // 音声の先頭 tfdt を 1 秒進め、映像 (tfdt = 0) との差を作る
+            set_moof_tfdt(&mut audio_bytes, 0, ONE_SECOND);
+            std::fs::write(audio_fixture.path(), &audio_bytes).expect("音声 CMAF を書き込めること");
+
+            let video_path = video_fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let audio_path = audio_fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let mut config =
+                peer_config(&["--input-cmaf", video_path, "--input-cmaf-audio", audio_path]);
+
+            // 警告は `prepare_inputs` が入力の検証時点で出す。購読は run の起動前に作る
+            let mut run_logs = subscribe_run_logs();
+            let inputs = prepare_inputs(&mut config).expect("入力ソースを開けること");
+            assert!(
+                inputs.cmaf_reader.is_some() && inputs.cmaf_audio_reader.is_some(),
+                "映像と音声の両方のリーダーを開くこと"
+            );
+            assert!(
+                config.video_enabled && config.audio_enabled,
+                "映像と音声の両方を配信すること"
+            );
+            wait_for_log(&mut run_logs, "A/V sync is not guaranteed").await;
         }
 
         /// `run` を `--input-cmaf` で起動し、LOCMAF packaging の Object が配信されること
@@ -13832,6 +15299,86 @@ mod locmaf_tests {
             gen_boxes: Vec::new(),
             mdat_payload: b"abcde".to_vec(),
         }
+    }
+
+    /// テスト用の音声 track の再構成既定値
+    ///
+    /// draft-einarsson-moq-locmaf-02 §15.6: handler type が `vide` でない track の canonical
+    /// trun version は composition time offset だけで決まる。
+    fn audio_track_defaults() -> LocmafTrackDefaults {
+        LocmafTrackDefaults {
+            track_id: 1,
+            timescale: 48_000,
+            handler_type: *b"soun",
+            has_edit_list: false,
+            trex: LocmafTrexDefaults {
+                default_sample_description_index: 1,
+                default_sample_duration: 960,
+                default_sample_size: 5,
+                default_sample_flags: 0,
+            },
+            tenc: None,
+        }
+    }
+
+    /// テスト用の 1 sample の音声 chunk を作る
+    fn audio_chunk(sequence_number: u32, base_media_decode_time: u64) -> LocmafChunk {
+        LocmafChunk {
+            sample_count: 1,
+            base_media_decode_time,
+            sequence_number,
+            sample_description_index: 1,
+            sample_durations: vec![960],
+            sample_sizes: vec![5],
+            sample_flags: vec![0],
+            composition_time_offsets: vec![0],
+            cenc: None,
+            gen_boxes: Vec::new(),
+            mdat_payload: b"abcde".to_vec(),
+        }
+    }
+
+    /// 音声 track でも group の最初は full、続く chunk は delta になること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §3 / §7.1: group の最初の moof を持つ Object は完全な
+    /// 参照を持つ full header でなければならない。以降は直前の chunk との差分でよい。
+    /// track 種別に依存しない規則であることを音声でも固定する。
+    #[test]
+    fn audio_chunks_use_a_full_header_first_and_delta_afterwards() {
+        let mut state = LocmafGroupState::new(audio_track_defaults());
+        let first = encode_locmaf_object(&mut state, &audio_chunk(1, 0))
+            .expect("Object を組み立てられること");
+        assert_eq!(
+            first.header_kind(),
+            Some(LocmafHeaderKind::Full),
+            "音声 group の最初の chunk は full header であること"
+        );
+        let second = encode_locmaf_object(&mut state, &audio_chunk(2, 960))
+            .expect("Object を組み立てられること");
+        assert_eq!(
+            second.header_kind(),
+            Some(LocmafHeaderKind::Delta),
+            "音声 group の 2 番目以降の chunk は delta header であること"
+        );
+    }
+
+    /// 音声 chunk の BMDT が導出値と合わないとき full header で出し直すこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §12.2: delta の BMDT は前の chunk の effective な
+    /// sample duration の合計から導出される。ずれた chunk は full header で出さなければ
+    /// ならない。
+    #[test]
+    fn an_audio_timeline_discontinuity_sends_a_full_header() {
+        let mut state = LocmafGroupState::new(audio_track_defaults());
+        encode_locmaf_object(&mut state, &audio_chunk(1, 0)).expect("Object を組み立てられること");
+        // 直前の chunk の duration は 960 であるため、BMDT 3840 は導出値 960 と合わない
+        let discontinuous = encode_locmaf_object(&mut state, &audio_chunk(2, 3_840))
+            .expect("Object を組み立てられること");
+        assert_eq!(
+            discontinuous.header_kind(),
+            Some(LocmafHeaderKind::Full),
+            "ChunkMismatch の音声 chunk は full header になること"
+        );
     }
 
     /// group の最初は full header、続く chunk は delta header になること

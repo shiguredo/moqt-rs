@@ -8,7 +8,8 @@
 //!
 //! draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02、
 //! draft-einarsson-moq-locmaf-02 の LOCMAF packaging に準拠する。
-//! 入力はカメラ / マイク、MP4 ファイル、MP4 の再エンコード、fMP4 (CMAF) ファイルに対応する。
+//! 入力はカメラ / マイク、MP4 ファイル、MP4 の再エンコード、fMP4 (CMAF) ファイルの映像 /
+//! 音声に対応する。
 
 // 呼び出し側が設定を組み立ててパイプラインを起動するために公開する
 pub mod cli;

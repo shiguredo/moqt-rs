@@ -17,6 +17,8 @@ shiguredo_libvpx = "2026.2.0-canary.3"
 shiguredo_moqt = { path = "../" }
 # LOCMAF の E2E テストで送信側の CMAF 入力を組み立てる (fMP4 の mux)
 shiguredo_mp4 = "2026.6.0-canary.3"
+# LOCMAF の音声 E2E テストで実 Opus フレームを生成する (実エンコーダを使う)
+shiguredo_opus = "2026.4"
 # 非同期ランタイム
 tokio = { version = "1.54", features = ["full"] }
 # Tokio タスクメトリクス計測

@@ -1578,7 +1578,9 @@ mod tests {
             while timestamps.len() < 6 {
                 match audio_receiver.blocking_recv() {
                     Some(AudioInput::Reencode { timestamp, .. }) => timestamps.push(timestamp),
-                    Some(AudioInput::Raw(_)) => panic!("再エンコードでは Reencode が届くこと"),
+                    Some(AudioInput::Raw(_)) | Some(AudioInput::Locmaf(_)) => {
+                        panic!("再エンコードでは Reencode が届くこと")
+                    }
                     None => break,
                 }
             }

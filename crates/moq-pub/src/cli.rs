@@ -167,6 +167,12 @@ pub struct Config {
     /// 1 つの fMP4 ファイルを先頭から走査し、ftyp + moov を CMAF Header、`styp` で区切られる
     /// 各区間を CMAF segment として読む。映像 track だけを扱い、音声は配信しない。
     pub input_cmaf: Option<String>,
+    /// fMP4 (CMAF) ファイルの音声トラックを LOCMAF packaging で配信する入力パス
+    ///
+    /// 1 つの fMP4 ファイルを先頭から走査し、ftyp + moov を CMAF Header、`styp` で区切られる
+    /// 各区間を CMAF segment として読む。draft-einarsson-moq-locmaf-02 §4.1 は moov の trak を 1 つに制限する
+    /// ため、映像と音声は track ごとにファイルを分けて渡す。
+    pub input_cmaf_audio: Option<String>,
     /// LOC packaging の Object を MOQT Stream へ割り当てるモード
     ///
     /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping): `group` は 1 Group を
@@ -595,6 +601,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         .doc("Audio codec (opus | aac). aac requires macOS")
         .default("opus")
         .take(&mut args);
+    let audio_codec_explicit = is_explicit(&audio_codec_opt);
     let audio_codec: AudioCodec = audio_codec_opt.then(|o| AudioCodec::parse(o.value()))?;
 
     // `.default()` は `&'static str` しか取れないため、`DEFAULT_DATAGRAM_MAX_SIZE` と
@@ -626,7 +633,6 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         .doc("Use subgroup streams for the audio track instead of datagrams")
         .take(&mut args)
         .is_present();
-    let audio_datagram = !audio_subgroup;
 
     // `.default()` は `&'static str` しか取れないため、`DEFAULT_AUDIO_REDUNDANCY` と
     // 一致する値を文字列で渡す (一致は単体テストで固定する)
@@ -712,6 +718,16 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         .take(&mut args)
         .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
 
+    let input_cmaf_audio: Option<String> = noargs::opt("input-cmaf-audio")
+        .ty("PATH")
+        .doc(
+            "Publish the audio track of a fragmented MP4 (CMAF) file as LOCMAF packaging \
+             without re-encoding. The file must contain a single audio trak (Opus or mp4a); \
+             with --input-cmaf, video and audio are read from separate files",
+        )
+        .take(&mut args)
+        .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
+
     let stream_mapping_opt = noargs::opt("stream-mapping")
         .ty("MODE")
         .doc(
@@ -731,14 +747,30 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         }
     })?;
 
-    let video_enabled = !no_video;
-    // --input-mp4 / --input-cmaf は映像トラックだけを配信するため、音声トラックは常に配信しない
-    let audio_enabled = !no_audio && input_mp4.is_none() && input_cmaf.is_none();
+    // --input-cmaf-audio だけを指定したときは音声だけを配信するため、映像キャプチャと映像
+    // エンコーダを開かない。--input-cmaf と併用したときは映像トラックも配信する
+    let cmaf_audio = input_cmaf_audio.is_some();
+    let video_enabled = !(no_video || (cmaf_audio && input_cmaf.is_none()));
+    // --input-mp4 / --input-cmaf は映像トラックだけを配信するため、音声トラックは常に配信
+    // しない。--input-cmaf-audio を併用したときだけ音声トラックを配信する
+    let audio_enabled = !no_audio && input_mp4.is_none() && (input_cmaf.is_none() || cmaf_audio);
+    // LOCMAF の音声は常に subgroup 配送であり、datagram を使わない
+    let audio_datagram = !audio_subgroup && !cmaf_audio;
+
+    // 音声の CMAF 入力と MP4 の入力は排他である。`--input-mp4` の検証は映像の有効を
+    // 前提にするため、`--input-cmaf-audio` が映像を無効にした状態で先に評価されると
+    // 誤ったメッセージになる。ここで先に排他を検査する。
+    if cmaf_audio && (input_mp4.is_some() || input_mp4_reencode.is_some()) {
+        return Err(noargs::Error::other(
+            &args,
+            "--input-cmaf-audio and --input-mp4 / --input-mp4-reencode cannot be used together",
+        ));
+    }
 
     // datagram 配送を使わない場合、上限の指定は意味を持たない (黙って捨てずに警告する)
-    // --input-cmaf は音声を配信しないため、専用の警告を出す。ここで一般的な警告も
-    // 出すと同じオプションについて 2 行の警告になる。
-    if input_cmaf.is_none() {
+    // --input-cmaf / --input-cmaf-audio は音声の組み立てが通常と異なるため、それぞれ専用の
+    // 警告を出す。ここで一般的な警告も出すと同じオプションについて 2 行の警告になる。
+    if input_cmaf.is_none() && !cmaf_audio {
         if audio_subgroup && !audio_enabled {
             tracing::warn!("--audio-subgroup is ignored because the audio track is not published");
         }
@@ -917,30 +949,124 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
                     "--gop-duration is ignored when --input-cmaf is set (groups start at the CMAF segments)"
                 );
             }
-            if audio_device_id.is_some() {
-                tracing::warn!(
-                    "--audio-device-id is ignored when --input-cmaf is set (audio is not published)"
-                );
+            // 音声関係の警告は --input-cmaf-audio を併用したときには適用しない。音声は
+            // その入力から配信し、個別の規則で扱うためである
+            if !cmaf_audio {
+                if audio_device_id.is_some() {
+                    tracing::warn!(
+                        "--audio-device-id is ignored when --input-cmaf is set (audio is not published)"
+                    );
+                }
+                if audio_bitrate_explicit {
+                    tracing::warn!(
+                        "--audio-bitrate is ignored when --input-cmaf is set (audio is not published)"
+                    );
+                }
+                if audio_subgroup {
+                    tracing::warn!(
+                        "--audio-subgroup is ignored when --input-cmaf is set (audio is not published)"
+                    );
+                }
+                if datagram_max_size_explicit {
+                    tracing::warn!(
+                        "--datagram-max-size is ignored when --input-cmaf is set (audio is not published)"
+                    );
+                }
+                if audio_redundancy_explicit {
+                    tracing::warn!(
+                        "--audio-redundancy is ignored when --input-cmaf is set (audio is not published)"
+                    );
+                }
             }
+        }
+        if let Some(path) = input_cmaf_audio.as_deref() {
+            if path.is_empty() {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--input-cmaf-audio must not be empty",
+                ));
+            }
+            if input_mp4.is_some() || input_mp4_reencode.is_some() {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--input-cmaf-audio and --input-mp4 / --input-mp4-reencode cannot be used together",
+                ));
+            }
+            if no_audio {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--input-cmaf-audio cannot be used with --no-audio (the CMAF audio track is the publishing source)",
+                ));
+            }
+            // codec は CMAF Header の sample entry から決まる
+            if audio_codec_explicit {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--input-cmaf-audio cannot be used with --audio-codec (the codec is detected from the CMAF Header)",
+                ));
+            }
+            // LOCMAF は streamMapping を定義しない (draft-einarsson-moq-locmaf-02 §5)
+            if stream_mapping_explicit {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--input-cmaf-audio cannot be used with --stream-mapping (LOCMAF does not define streamMapping)",
+                ));
+            }
+            // 音声は常に subgroup 配送であり、--audio-subgroup は受理するが何もしない
             if audio_bitrate_explicit {
                 tracing::warn!(
-                    "--audio-bitrate is ignored when --input-cmaf is set (audio is not published)"
+                    "--audio-bitrate is ignored when --input-cmaf-audio is set (the catalog bitrate is computed from the CMAF)"
                 );
             }
-            if audio_subgroup {
+            if audio_device_id.is_some() {
                 tracing::warn!(
-                    "--audio-subgroup is ignored when --input-cmaf is set (audio is not published)"
-                );
-            }
-            if datagram_max_size_explicit {
-                tracing::warn!(
-                    "--datagram-max-size is ignored when --input-cmaf is set (audio is not published)"
+                    "--audio-device-id is ignored when --input-cmaf-audio is set (audio is read from the CMAF file)"
                 );
             }
             if audio_redundancy_explicit {
                 tracing::warn!(
-                    "--audio-redundancy is ignored when --input-cmaf is set (audio is not published)"
+                    "--audio-redundancy is ignored when --input-cmaf-audio is set (LOCMAF audio is always sent as subgroup streams)"
                 );
+            }
+            if datagram_max_size_explicit {
+                tracing::warn!(
+                    "--datagram-max-size is ignored when --input-cmaf-audio is set (LOCMAF audio is always sent as subgroup streams)"
+                );
+            }
+            // --input-cmaf を併用したときは、その警告と重ならないようここでは出さない
+            if input_cmaf.is_none() {
+                if device_id.is_some() {
+                    tracing::warn!("--device-id is ignored when --input-cmaf-audio is set");
+                }
+                if fake_capture_device {
+                    tracing::warn!(
+                        "--fake-capture-device is ignored when --input-cmaf-audio is set"
+                    );
+                }
+            }
+            // 音声だけを配信するときは映像キャプチャも映像エンコーダも開かないため、
+            // 映像エンコーダ向けのオプションは無視される
+            if input_cmaf.is_none() {
+                if video_codec_explicit {
+                    tracing::warn!(
+                        "--video-codec is ignored when only --input-cmaf-audio is set (video is not published)"
+                    );
+                }
+                if width_explicit || height_explicit || fps_explicit {
+                    tracing::warn!(
+                        "--width / --height / --fps are ignored when only --input-cmaf-audio is set (video is not published)"
+                    );
+                }
+                if bitrate_explicit {
+                    tracing::warn!(
+                        "--bitrate is ignored when only --input-cmaf-audio is set (video is not published)"
+                    );
+                }
+                if gop_duration_explicit {
+                    tracing::warn!(
+                        "--gop-duration is ignored when only --input-cmaf-audio is set (video is not published)"
+                    );
+                }
             }
         }
         if !video_enabled && !audio_enabled {
@@ -985,6 +1111,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         input_mp4,
         input_mp4_reencode,
         input_cmaf,
+        input_cmaf_audio,
         stream_mapping,
     }))
 }
@@ -1973,6 +2100,167 @@ mod tests {
             .expect("設定が返ること");
         assert_eq!(config.input_cmaf.as_deref(), Some("input.mp4"));
         assert!(!config.audio_enabled, "音声トラックは配信しないこと");
+    }
+
+    /// `--input-cmaf-audio` だけを指定すると音声だけを配信すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §4.1 / §6 は moov の trak を 1 つに制限するため、映像と音声は track ごとに
+    /// ファイルを分ける。音声だけの入力では映像キャプチャも映像エンコーダも開かず、音声は
+    /// 常に subgroup 配送にする。
+    #[test]
+    fn input_cmaf_audio_publishes_only_audio() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--input-cmaf-audio", "audio.mp4"]);
+        let config = parse_args(&args)
+            .expect("パースできること")
+            .expect("設定が返ること");
+        assert_eq!(config.input_cmaf_audio.as_deref(), Some("audio.mp4"));
+        assert!(!config.video_enabled, "映像トラックは配信しないこと");
+        assert!(config.audio_enabled, "音声トラックを配信すること");
+        assert!(
+            !config.audio_datagram,
+            "LOCMAF の音声は subgroup 配送であること"
+        );
+    }
+
+    /// `--input-cmaf-audio` と `--input-cmaf` を併用すると映像と音声の 2 track になること
+    ///
+    /// 映像と音声は別ファイルから読み、1 つのカタログで配信する。
+    #[test]
+    fn input_cmaf_audio_can_be_combined_with_input_cmaf() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--input-cmaf",
+            "video.mp4",
+            "--input-cmaf-audio",
+            "audio.mp4",
+        ]);
+        let config = parse_args(&args)
+            .expect("パースできること")
+            .expect("設定が返ること");
+        assert!(config.video_enabled, "映像トラックを配信すること");
+        assert!(config.audio_enabled, "音声トラックを配信すること");
+        assert!(!config.audio_datagram, "音声は subgroup 配送であること");
+    }
+
+    /// `--input-cmaf-audio` だけの指定では `--no-video` を併用できること
+    #[test]
+    fn input_cmaf_audio_accepts_no_video() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--input-cmaf-audio", "audio.mp4", "--no-video"]);
+        let config = parse_args(&args)
+            .expect("パースできること")
+            .expect("設定が返ること");
+        assert!(!config.video_enabled, "映像トラックは配信しないこと");
+        assert!(config.audio_enabled, "音声トラックを配信すること");
+    }
+
+    /// `--input-cmaf-audio` が空文字の場合はエラーになること
+    #[test]
+    fn input_cmaf_audio_rejects_empty_path() {
+        let args = [BASE_ARGS, &["--input-cmaf-audio", ""]].concat();
+        assert!(parse_args(&args).is_err(), "空のパスはエラーになること");
+    }
+
+    /// `--input-cmaf-audio` と併用できないオプションがエラーになること
+    ///
+    /// codec は CMAF Header の sample entry から決まり、LOCMAF は streamMapping を定義しない。
+    /// 音声の入力と MP4 入力は排他である。
+    #[test]
+    fn input_cmaf_audio_rejects_incompatible_options() {
+        let cases: &[&[&str]] = &[
+            &["--input-mp4", "input.mp4"],
+            &["--input-mp4-reencode", "input.mp4"],
+            &["--no-audio"],
+            &["--audio-codec", "aac"],
+            &["--stream-mapping", "group"],
+            &["--stream-mapping", "object"],
+        ];
+        for extra in cases {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--input-cmaf-audio", "audio.mp4"]);
+            args.extend_from_slice(extra);
+            assert!(
+                parse_args(&args).is_err(),
+                "併用はエラーになること: {args:?}"
+            );
+        }
+    }
+
+    /// `--input-cmaf-audio` では入力から決まるオプションがエラーにならず無視されること
+    ///
+    /// `--audio-bitrate` / `--audio-device-id` / `--audio-redundancy` / `--datagram-max-size` /
+    /// `--device-id` / `--fake-capture-device` と、音声だけを配信するときの映像エンコーダ
+    /// 向けオプションは、警告して無視する。`--audio-subgroup` は受理するが何もしない。
+    /// ここでは警告の有無ではなく、オプションの受理だけを固定する。
+    #[test]
+    fn input_cmaf_audio_accepts_options_decided_by_the_input() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--input-cmaf-audio",
+            "audio.mp4",
+            "--audio-subgroup",
+            "--audio-bitrate",
+            "96",
+            "--audio-device-id",
+            "device",
+            "--audio-redundancy",
+            "2",
+            "--datagram-max-size",
+            "1200",
+            "--device-id",
+            "camera",
+            "--fake-capture-device",
+            "--video-codec",
+            "h264",
+            "--width",
+            "640",
+            "--height",
+            "480",
+            "--fps",
+            "60",
+            "--bitrate",
+            "5000",
+            "--gop-duration",
+            "1000",
+        ]);
+        let config = parse_args(&args)
+            .expect("パースできること")
+            .expect("設定が返ること");
+        assert_eq!(config.input_cmaf_audio.as_deref(), Some("audio.mp4"));
+        assert!(!config.video_enabled, "映像トラックは配信しないこと");
+        assert!(
+            !config.audio_datagram,
+            "LOCMAF の音声は subgroup 配送であること"
+        );
+    }
+
+    /// `--input-cmaf-audio` と `--input-cmaf` の併用では映像側の制約が残ること
+    ///
+    /// 併用時は映像トラックも配信するため、`--no-video` / `--video-codec` などの
+    /// `--input-cmaf` の制約をそのまま適用する。
+    #[test]
+    fn input_cmaf_audio_keeps_the_input_cmaf_constraints() {
+        let cases: &[&[&str]] = &[
+            &["--video-codec", "h264"],
+            &["--width", "640"],
+            &["--no-video"],
+            &["--stream-mapping", "object"],
+        ];
+        for extra in cases {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&[
+                "--input-cmaf",
+                "video.mp4",
+                "--input-cmaf-audio",
+                "audio.mp4",
+            ]);
+            args.extend_from_slice(extra);
+            assert!(
+                parse_args(&args).is_err(),
+                "併用はエラーになること: {args:?}"
+            );
+        }
     }
 
     /// Multipath の既定が無効であること

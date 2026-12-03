@@ -1,13 +1,16 @@
 //! fMP4 (CMAF) ファイルの走査と LOCMAF Object の組み立て
 //!
-//! `--input-cmaf` で受け取る 1 つの fMP4 ファイルを、CMAF Header (ftyp + moov) と
-//! CMAF segment / chunk に分解し、MOQT Object の payload になる [`LocmafChunk`] を組み立てる。
+//! `--input-cmaf` / `--input-cmaf-audio` で受け取る 1 つの fMP4 ファイルを、
+//! CMAF Header (ftyp + moov) と CMAF segment / chunk に分解し、MOQT Object の payload になる
+//! [`LocmafChunk`] を組み立てる。
 //! draft-einarsson-moq-locmaf-02 §3 / §6 / §8 / §9 / §13 / §15 と、CMAF の構造
 //! (ISO/IEC 14496-12 の moof / mdat) に基づく。CENC で保護された track は `tenc` の既定値を
 //! CMAF Header から、per-sample の IV と subsample map を media segment から取り出す。
+//! draft-einarsson-moq-locmaf-02 §4.1 / §6 は moov の trak を 1 つに制限するため、映像と音声は別々の
+//! fMP4 ファイルで受け取り、走査は track 種別ごとの前提だけを変えて共通化する。
 //!
 //! 走査は I/O を持たない関数で行い、単体テストから fMP4 のバイト列を直接渡せるようにする。
-//! ファイルの読み込みと実時間ペーシングは [`CmafVideoReader`] が担う。
+//! ファイルの読み込みと実時間ペーシングは [`CmafVideoReader`] / [`CmafAudioReader`] が担う。
 
 use std::ops::Range;
 use std::path::Path;
@@ -34,7 +37,7 @@ use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 use crate::mp4::{SampleMeta, max_bitrate_kbps, send_with_backpressure};
-use crate::pipeline::VideoInput;
+use crate::pipeline::{AudioInput, VideoInput};
 
 /// CMAF segment の先頭に置かれる box の FourCC
 const STYP: BoxType = StypBox::TYPE;
@@ -73,6 +76,37 @@ impl LocmafInput {
     }
 }
 
+/// CMAF 入力の track 種別
+///
+/// draft-einarsson-moq-locmaf-02 §4.1 / §6: CMAF Header の moov は trak を 1 つだけ持つ
+/// ため、映像と音声は別々の fMP4 ファイルで受け取る。走査と Object の組み立ては共通であり、
+/// trak の前提 (handler type と stsd の sample entry) とカタログに載せる値だけが異なる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CmafKind {
+    /// 映像 track (handler type は `vide`)
+    Video,
+    /// 音声 track (handler type は `soun`)
+    Audio,
+}
+
+impl CmafKind {
+    /// この種別の trak が持つ hdlr の handler type
+    fn handler_type(self) -> [u8; 4] {
+        match self {
+            Self::Video => *b"vide",
+            Self::Audio => *b"soun",
+        }
+    }
+
+    /// エラーメッセージに使う track 種別の名前
+    fn label(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Audio => "audio",
+        }
+    }
+}
+
 /// CMAF 入力の映像トラック情報
 #[derive(Debug, Clone)]
 pub(crate) struct CmafVideoInfo {
@@ -84,6 +118,49 @@ pub(crate) struct CmafVideoInfo {
     pub(crate) height: u32,
     /// 最大ビットレート (kbps、切り上げ)
     pub(crate) bitrate_kbps: u32,
+}
+
+/// CMAF 入力の音声トラック情報
+#[derive(Debug, Clone)]
+pub(crate) struct CmafAudioInfo {
+    /// RFC 6381 形式の codec 文字列 (例: `opus` / `mp4a.40.2`)
+    pub(crate) codec: String,
+    /// サンプリングレート (Hz)
+    pub(crate) samplerate: u32,
+    /// チャンネル数
+    pub(crate) channel_count: u16,
+    /// 最大ビットレート (kbps、切り上げ)
+    pub(crate) bitrate_kbps: u32,
+}
+
+/// 走査した track のカタログ用情報
+///
+/// `--input-cmaf` と `--input-cmaf-audio` でカタログに載せる値が異なるため、走査結果は
+/// track 種別ごとの値として保持する。
+#[derive(Debug, Clone)]
+pub(crate) enum CmafTrackInfo {
+    /// 映像トラックの情報
+    Video(CmafVideoInfo),
+    /// 音声トラックの情報
+    Audio(CmafAudioInfo),
+}
+
+impl CmafTrackInfo {
+    /// 映像トラックの情報を取り出す (音声トラックでは `None`)
+    fn video(&self) -> Option<&CmafVideoInfo> {
+        match self {
+            Self::Video(info) => Some(info),
+            Self::Audio(_) => None,
+        }
+    }
+
+    /// 音声トラックの情報を取り出す (映像トラックでは `None`)
+    fn audio(&self) -> Option<&CmafAudioInfo> {
+        match self {
+            Self::Video(_) => None,
+            Self::Audio(info) => Some(info),
+        }
+    }
 }
 
 /// 走査した 1 つの CMAF segment
@@ -214,15 +291,17 @@ pub(crate) struct ScannedCmaf {
     segments: Vec<CmafSegmentPlan>,
     /// 再構成の既定値
     track_defaults: LocmafTrackDefaults,
-    /// カタログに載せる映像トラック情報
-    info: CmafVideoInfo,
+    /// カタログに載せるトラック情報
+    info: CmafTrackInfo,
     /// カタログ root に載せる Content Protection (平文の track では空)
     content_protections: Vec<CmsfContentProtection>,
     /// カタログの track に載せる `contentProtectionRefIDs` (平文の track では `None`)
     content_protection_ref_ids: Option<Vec<String>>,
     /// 周回 1 周分のメディア尺 (トラックの timescale 単位)
     loop_duration: u64,
-    /// 最初の sample の decode timestamp
+    /// 最初の sample の decode timestamp (track の timescale 単位)
+    ///
+    /// 映像と音声を別ファイルで受け取るときの時間原点の差を測るために使う。
     first_timestamp: u64,
 }
 
@@ -237,8 +316,8 @@ impl ScannedCmaf {
         &self.track_defaults
     }
 
-    /// カタログに載せる映像トラック情報を返す
-    fn info(&self) -> &CmafVideoInfo {
+    /// カタログに載せるトラック情報を返す
+    fn info(&self) -> &CmafTrackInfo {
         &self.info
     }
 
@@ -251,6 +330,16 @@ impl ScannedCmaf {
     fn content_protection_ref_ids(&self) -> Option<&[String]> {
         self.content_protection_ref_ids.as_deref()
     }
+
+    /// 最初の sample の decode timestamp を返す
+    fn first_timestamp(&self) -> u64 {
+        self.first_timestamp
+    }
+
+    /// トラックの timescale を返す
+    fn timescale(&self) -> u32 {
+        self.track_defaults.timescale
+    }
 }
 
 /// fMP4 ファイルを走査して CMAF Header と segment / chunk を取り出す
@@ -258,6 +347,8 @@ impl ScannedCmaf {
 /// 先頭の ftyp + moov を CMAF Header とし、以降を top-level box 単位で走査する。
 /// `styp` は CMAF segment の開始を表すため、`styp` を見つけたら新しい segment を開始する。
 /// `styp` を持たない入力では、CMAF Header の直後から末尾までを 1 つの segment として扱う。
+/// `kind` は trak の前提 (handler type と stsd の sample entry) を切り替える。走査した
+/// segment / chunk の構造は track 種別に依存しない。
 ///
 /// genBox は moof より前の top-level box である (draft-einarsson-moq-locmaf-02 §8)。
 /// segment の外にある box (前 segment の最後の mdat から次の styp まで、CMAF Header の直後から
@@ -266,8 +357,9 @@ impl ScannedCmaf {
 /// # Errors
 ///
 /// - 先頭が ftyp でない、moov が無い、CMAF Header の後に ftyp / moov が現れる
-/// - moov の前提 (trak が 1 つ、handler が `vide`、stsd の entry が 1 つ、trex が 1 つで
-///   track_ID が一致する) を満たさない
+/// - moov の前提 (trak が 1 つ、handler が track 種別と一致する、stsd の entry が 1 つ、
+///   trex が 1 つで track_ID が一致する) を満たさない
+/// - 音声 track の stsd の entry が `Opus` / `mp4a` 以外、または samplerate / channelcount が 0
 /// - 保護された sample entry の `schm` / `tenc` が無い、`tenc` の既定値が不正、
 ///   保護スキームが `cenc` / `cbcs` 以外である
 /// - 保護された track に `pssh` が無い、または FairPlay の `pssh` を持つ
@@ -275,7 +367,7 @@ impl ScannedCmaf {
 ///   `pssh` を持つ、chunk 内で KID か constant IV が変わる
 /// - segment の先頭 chunk の先頭 sample がキーフレームでない
 /// - moof に対応する mdat が無い、box のサイズがファイル末尾を超える
-fn scan(data: &[u8]) -> Result<ScannedCmaf> {
+fn scan(data: &[u8], kind: CmafKind) -> Result<ScannedCmaf> {
     // ─── CMAF Header (ftyp + moov) ───────────────────────────────────────────
     let first = next_top_level_box(data, 0)?
         .ok_or_else(|| Error::Other("CMAF input is empty".to_string()))?;
@@ -309,7 +401,7 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
         .ok_or_else(|| Error::Other("CMAF input does not contain a moov box".to_string()))?;
     let (moov, _) = MoovBox::decode(&data[moov_start..init_end])
         .map_err(|e| Error::Other(format!("failed to decode the CMAF Header: {e}")))?;
-    let (track_defaults, sample_entry) = build_track_defaults(&moov)?;
+    let (track_defaults, sample_entry) = build_track_defaults(&moov, kind)?;
     // 保護された track は pssh をカタログの Content Protection として通知する
     // (draft-ietf-moq-cmsf-01 §4.1.1)。平文の track では空のままにする。
     let (content_protections, content_protection_ref_ids) =
@@ -328,7 +420,8 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
             .map_err(|e| Error::Other(format!("failed to read CMAF tracks: {e}")))?;
         if tracks.len() != 1 {
             return Err(Error::Other(format!(
-                "CMAF Header must contain exactly one video track, found {}",
+                "CMAF Header must contain exactly one {} track, found {}",
+                kind.label(),
                 tracks.len()
             )));
         }
@@ -340,19 +433,19 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
         }
     }
 
-    let codec = codec_string::from_sample_entry(&sample_entry)
-        .map_err(|e| Error::Other(format!("failed to detect the CMAF codec: {e}")))?;
-    // WEBCODECS-CODEC-REGISTRY §4 は VP8 の登録名を `vp8` と定める。sample entry から
-    // 導いた文字列は ISO BMFF の fourcc (`vp08.00.00.08`) になるため、カタログには
-    // 登録名で載せる。
-    let codec = if codec == "vp08" || codec.starts_with("vp08.") {
-        "vp8".to_string()
-    } else {
-        codec
+    // カタログに載せる値は track 種別ごとに取り出す。ビットレートは全 sample を走査する
+    // 必要があるため、segment / chunk の走査が終わるまで確定しない。
+    let codec = cmaf_codec_string(kind, &sample_entry)?;
+    let video_resolution = match kind {
+        CmafKind::Video => Some(sample_entry.video_resolution().ok_or_else(|| {
+            Error::Other("CMAF video sample entry has no resolution".to_string())
+        })?),
+        CmafKind::Audio => None,
     };
-    let (width, height) = sample_entry
-        .video_resolution()
-        .ok_or_else(|| Error::Other("CMAF video sample entry has no resolution".to_string()))?;
+    let audio_fields = match kind {
+        CmafKind::Video => None,
+        CmafKind::Audio => Some(build_audio_fields(&sample_entry)?),
+    };
 
     // ─── media segment / chunk ──────────────────────────────────────────────
     let mut segments: Vec<CmafSegmentPlan> = Vec::new();
@@ -694,16 +787,31 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
         u64::from(track_defaults.timescale),
         loop_duration,
     )?;
-    Ok(ScannedCmaf {
-        init_segment,
-        segments,
-        track_defaults,
-        info: CmafVideoInfo {
+    let info = match (video_resolution, audio_fields) {
+        (Some((width, height)), None) => CmafTrackInfo::Video(CmafVideoInfo {
             codec,
             width: u32::from(width),
             height: u32::from(height),
             bitrate_kbps,
-        },
+        }),
+        (None, Some((samplerate, channel_count))) => CmafTrackInfo::Audio(CmafAudioInfo {
+            codec,
+            samplerate,
+            channel_count,
+            bitrate_kbps,
+        }),
+        // 上の組み立てで、映像は解像度だけ、音声は音声固有の値だけを持つ
+        _ => {
+            return Err(Error::Other(
+                "CMAF track kind and sample entry do not match".to_string(),
+            ));
+        }
+    };
+    Ok(ScannedCmaf {
+        init_segment,
+        segments,
+        track_defaults,
+        info,
         content_protections,
         content_protection_ref_ids,
         loop_duration,
@@ -918,13 +1026,105 @@ fn reject_unsupported_child_boxes(
     Ok(())
 }
 
+/// sample entry からカタログに載せる codec 文字列を組み立てる
+///
+/// - 映像: WEBCODECS-CODEC-REGISTRY §4 は VP8 の登録名を `vp8` と定める。sample entry から
+///   導いた文字列は ISO BMFF の fourcc (`vp08.00.00.08`) になるため、カタログには登録名で
+///   載せる。
+/// - 音声: ISO BMFF の fourcc は `Opus`、登録名は `opus` であるため小文字へ正規化する。
+///   `mp4a` は `codec_string::from_sample_entry` が返す `mp4a.40.2` などをそのまま使う。
+fn cmaf_codec_string(kind: CmafKind, sample_entry: &SampleEntry) -> Result<String> {
+    let codec = codec_string::from_sample_entry(sample_entry)
+        .map_err(|e| Error::Other(format!("failed to detect the CMAF codec: {e}")))?;
+    Ok(match kind {
+        CmafKind::Video if codec == "vp08" || codec.starts_with("vp08.") => "vp8".to_string(),
+        CmafKind::Video => codec,
+        // ISO BMFF の fourcc は `Opus`、登録名は `opus` である
+        CmafKind::Audio if codec.eq_ignore_ascii_case("opus") => "opus".to_string(),
+        CmafKind::Audio => codec,
+    })
+}
+
+/// 音声の sample entry からカタログに載せる samplerate とチャンネル数を取り出す
+///
+/// draft-ietf-moq-msf-02 §5.2.29 (Sampling rate) / §5.2.30 (Channel configuration) は
+/// 音声トラックのカタログにこの 2 つを要求する。samplerate は sample entry の
+/// `samplerate` の整数部、channelConfig の元の値は `channelcount` の 10 進表記である。
+///
+/// Opus は sample entry の samplerate が 48000 固定であり (Opus in ISOBMFF の
+/// バインディング)、`dOps` の `OutputChannelCount` と `channelcount` が一致していなければ
+/// 受信側のデコーダ設定 (OpusHead) とカタログの値が食い違う。`refs/` に Opus-in-ISOBMFF の
+/// 一次資料がないため、この一致の要求は本 publisher の実装判断であり、既存の moq-sub の
+/// 録画と同じ扱いに揃えている。
+fn build_audio_fields(sample_entry: &SampleEntry) -> Result<(u32, u16)> {
+    let samplerate = sample_entry
+        .audio_sample_rate()
+        .ok_or_else(|| Error::Other("CMAF audio sample entry has no sampling rate".to_string()))?;
+    if samplerate == 0 {
+        return Err(Error::Other(
+            "CMAF audio sample entry has a sampling rate of 0".to_string(),
+        ));
+    }
+    let channelcount = match sample_entry {
+        SampleEntry::Opus(opus_box) => {
+            if u16::from(opus_box.dops_box.output_channel_count) != opus_box.audio.channelcount {
+                return Err(Error::Other(format!(
+                    "CMAF audio sample entry 'Opus' has channelcount {} but dOps output channel count {}",
+                    opus_box.audio.channelcount, opus_box.dops_box.output_channel_count
+                )));
+            }
+            opus_box.audio.channelcount
+        }
+        SampleEntry::Mp4a(mp4a_box) => mp4a_box.audio.channelcount,
+        other => {
+            return Err(Error::Other(format!(
+                "CMAF audio sample entry is not a supported audio sample entry: {}",
+                sample_entry_name(other)
+            )));
+        }
+    };
+    if channelcount == 0 {
+        return Err(Error::Other(
+            "CMAF audio sample entry has a channel count of 0".to_string(),
+        ));
+    }
+    Ok((u32::from(samplerate), channelcount))
+}
+
+/// sample entry の種類を返す (エラーメッセージ用)
+fn sample_entry_name(sample_entry: &SampleEntry) -> String {
+    match sample_entry {
+        SampleEntry::Avc1(_) => "avc1".to_string(),
+        SampleEntry::Hev1(_) => "hev1".to_string(),
+        SampleEntry::Hvc1(_) => "hvc1".to_string(),
+        SampleEntry::Av01(_) => "av01".to_string(),
+        SampleEntry::Vp08(_) => "vp08".to_string(),
+        SampleEntry::Vp09(_) => "vp09".to_string(),
+        SampleEntry::Opus(_) => "Opus".to_string(),
+        SampleEntry::Mp4a(_) => "mp4a".to_string(),
+        SampleEntry::Flac(_) => "fLaC".to_string(),
+        SampleEntry::Encv(_) => "encv".to_string(),
+        SampleEntry::Enca(_) => "enca".to_string(),
+        SampleEntry::Stpp(_) => "stpp".to_string(),
+        SampleEntry::Tx3g(_) => "tx3g".to_string(),
+        SampleEntry::Wvtt(_) => "wvtt".to_string(),
+        SampleEntry::Unknown(_) => "unknown".to_string(),
+    }
+}
+
 /// moov の単一 trak から LOCMAF の再構成既定値を組み立てる
 ///
 /// draft-einarsson-moq-locmaf-02 §4.1 / §6: CMAF Header の moov は単一の trak を持ち、
 /// 再構成には track_ID / mdhd.timescale / trex の既定値 / hdlr の handler type /
 /// elst の有無を使う。保護された映像 track (`encv`) は `sinf` の `schm` と `schi.tenc`
-/// から CENC の既定値を組み立てる (§13.1)。音声 track は配信しないため `enca` は拒否する。
-fn build_track_defaults(moov: &MoovBox) -> Result<(LocmafTrackDefaults, SampleEntry)> {
+/// から CENC の既定値を組み立てる (§13.1)。
+///
+/// 音声 track は平文の `Opus` / `mp4a` だけを受け付ける。音声の CENC はこの publisher の
+/// 範囲外であるため、保護された sample entry (`enca`) は起動時に拒否する。
+fn build_track_defaults(
+    moov: &MoovBox,
+    kind: CmafKind,
+) -> Result<(LocmafTrackDefaults, SampleEntry)> {
     if moov.trak_boxes.len() != 1 {
         return Err(Error::Other(format!(
             "CMAF Header must contain exactly one trak box, found {}",
@@ -934,11 +1134,12 @@ fn build_track_defaults(moov: &MoovBox) -> Result<(LocmafTrackDefaults, SampleEn
     let trak = &moov.trak_boxes[0];
     let track_id = trak.tkhd_box.track_id;
     let handler_type = trak.mdia_box.hdlr_box.handler_type;
-    if handler_type != *b"vide" {
+    if handler_type != kind.handler_type() {
         return Err(Error::Other(format!(
-            "CMAF Header trak {} has handler type '{}'; only video tracks are supported",
+            "CMAF Header trak {} has handler type '{}'; only {} tracks are supported",
             track_id,
-            String::from_utf8_lossy(&handler_type)
+            String::from_utf8_lossy(&handler_type),
+            kind.label()
         )));
     }
     let sample_entries = &trak.mdia_box.minf_box.stbl_box.stsd_box.entries;
@@ -951,7 +1152,15 @@ fn build_track_defaults(moov: &MoovBox) -> Result<(LocmafTrackDefaults, SampleEn
     let sample_entry = sample_entries[0].clone();
     if matches!(sample_entry, SampleEntry::Enca(_)) {
         return Err(Error::Other(format!(
-            "CMAF Header trak {track_id} uses an 'enca' sample entry; only the 'encv' video sample entry is supported"
+            "CMAF Header trak {track_id} uses a protected 'enca' sample entry; protected audio sample entries are not supported"
+        )));
+    }
+    if kind == CmafKind::Audio
+        && !matches!(sample_entry, SampleEntry::Opus(_) | SampleEntry::Mp4a(_))
+    {
+        return Err(Error::Other(format!(
+            "CMAF Header trak {track_id} uses an unsupported audio sample entry '{}'; expected 'Opus' or 'mp4a'",
+            sample_entry_name(&sample_entry)
         )));
     }
     let tenc = build_tenc_defaults(track_id, &sample_entry)?;
@@ -1488,11 +1697,13 @@ fn gen_box(data: &[u8], top: &TopLevelBox) -> Result<LocmafGenBox> {
     Ok(LocmafGenBox::new(box_name, payload.to_vec()))
 }
 
-/// fMP4 ファイルの映像トラックを読み出すリーダー
+/// fMP4 ファイルの 1 track を読み出すリーダー
 ///
 /// ファイル全体をメモリに読み込んで走査し、CMAF segment と chunk を実時間で供給する。
 /// 末尾に達したら先頭へ戻って周回し、タイムスタンプを 1 周分ずつ加算する。
-pub(crate) struct CmafVideoReader {
+/// 走査とペーシングは track 種別に依存しないため、種別ごとの薄いリーダー
+/// ([`CmafVideoReader`] / [`CmafAudioReader`]) がこの値を包んで使う。
+struct CmafReader {
     /// ファイル全体 (走査結果の範囲はこのバッファを指す)
     data: Vec<u8>,
     /// 走査結果
@@ -1507,7 +1718,7 @@ pub(crate) struct CmafVideoReader {
     loop_start: Instant,
 }
 
-impl CmafVideoReader {
+impl CmafReader {
     /// fMP4 ファイルを読み込んで CMAF Header / segment / chunk を検証する
     ///
     /// ファイル全体をメモリに読み込んで走査する。カタログを送る前に init segment と
@@ -1517,7 +1728,7 @@ impl CmafVideoReader {
     ///
     /// - ファイルを読めない
     /// - 入力が [`scan`] の前提を満たさない
-    pub(crate) fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+    fn open<P: AsRef<Path>>(path: P, kind: CmafKind) -> Result<Self> {
         let path = path.as_ref();
         let data = std::fs::read(path).map_err(|e| {
             Error::Other(format!(
@@ -1525,29 +1736,40 @@ impl CmafVideoReader {
                 path.display()
             ))
         })?;
-        Self::from_bytes(data)
+        Self::from_bytes(data, kind)
             .map_err(|e| Error::Other(format!("CMAF file '{}': {e}", path.display())))
     }
 
     /// ファイル全体のバイト列からリーダーを作る
     ///
     /// ファイルの読み込みと走査を分け、I/O を持たないテストから直接呼べるようにする。
-    fn from_bytes(data: Vec<u8>) -> Result<Self> {
-        let scanned = scan(&data)?;
+    fn from_bytes(data: Vec<u8>, kind: CmafKind) -> Result<Self> {
+        let scanned = scan(&data, kind)?;
         let chunk_count: usize = scanned
             .segments
             .iter()
             .map(|segment| segment.chunks.len())
             .sum();
-        tracing::info!(
-            "CMAF loaded: codec={} size={}x{} bitrate={}kbps segments={} chunks={}",
-            scanned.info.codec,
-            scanned.info.width,
-            scanned.info.height,
-            scanned.info.bitrate_kbps,
-            scanned.segments.len(),
-            chunk_count,
-        );
+        match scanned.info() {
+            CmafTrackInfo::Video(info) => tracing::info!(
+                "CMAF video track loaded: codec={} size={}x{} bitrate={}kbps segments={} chunks={}",
+                info.codec,
+                info.width,
+                info.height,
+                info.bitrate_kbps,
+                scanned.segments.len(),
+                chunk_count,
+            ),
+            CmafTrackInfo::Audio(info) => tracing::info!(
+                "CMAF audio track loaded: codec={} samplerate={} channels={} bitrate={}kbps segments={} chunks={}",
+                info.codec,
+                info.samplerate,
+                info.channel_count,
+                info.bitrate_kbps,
+                scanned.segments.len(),
+                chunk_count,
+            ),
+        }
         Ok(Self {
             data,
             scanned,
@@ -1558,47 +1780,44 @@ impl CmafVideoReader {
         })
     }
 
-    /// カタログに載せる映像トラック情報を返す
-    pub(crate) fn info(&self) -> &CmafVideoInfo {
-        self.scanned.info()
-    }
-
     /// CMAF Header (ftyp + moov) を返す
-    pub(crate) fn init_segment(&self) -> &[u8] {
+    fn init_segment(&self) -> &[u8] {
         self.scanned.init_segment()
     }
 
     /// 再構成の既定値を返す
-    pub(crate) fn track_defaults(&self) -> &LocmafTrackDefaults {
+    fn track_defaults(&self) -> &LocmafTrackDefaults {
         self.scanned.track_defaults()
     }
 
     /// カタログ root に載せる Content Protection を返す
-    pub(crate) fn content_protections(&self) -> &[CmsfContentProtection] {
+    fn content_protections(&self) -> &[CmsfContentProtection] {
         self.scanned.content_protections()
     }
 
     /// カタログの track に載せる `contentProtectionRefIDs` を返す
-    pub(crate) fn content_protection_ref_ids(&self) -> Option<&[String]> {
+    fn content_protection_ref_ids(&self) -> Option<&[String]> {
         self.scanned.content_protection_ref_ids()
     }
 
-    /// 実時間ペーシングで chunk を供給する専用スレッドを開始する
+    /// 最初の sample の decode timestamp を返す
     ///
-    /// 戻り値を drop すると停止要求を出してスレッドを join する。
-    pub(crate) fn start(self, sender: mpsc::Sender<VideoInput>) -> Result<super::mp4::ReaderGuard> {
-        let mut reader = self;
-        // ペーシングの起点はスレッド開始時刻にする (カタログ送信などで open から時間が
-        // 経過していても、開始直後に追い上げ送信しないようにするため)
-        reader.loop_start = Instant::now();
+    /// 映像と音声を別ファイルで受け取るときに、2 つの時間原点の差を測るために使う。
+    fn first_timestamp(&self) -> u64 {
+        self.scanned.first_timestamp()
+    }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
-        let handle = std::thread::Builder::new()
-            .name("cmaf-reader".to_string())
-            .spawn(move || run_reader(reader, stop_thread, sender))
-            .map_err(|e| Error::Other(format!("failed to spawn CMAF reader thread: {e}")))?;
-        Ok(super::mp4::ReaderGuard::new(stop, handle))
+    /// トラックの timescale を返す
+    fn timescale(&self) -> u32 {
+        self.scanned.timescale()
+    }
+
+    /// ペーシングの起点を現在時刻にする
+    ///
+    /// ペーシングの起点はスレッド開始時刻にする (カタログ送信などで open から時間が
+    /// 経過していても、開始直後に追い上げ送信しないようにするため)。
+    fn begin_pacing(&mut self) {
+        self.loop_start = Instant::now();
     }
 
     /// 次の chunk を実時間ペーシングで返す
@@ -1685,9 +1904,175 @@ impl CmafVideoReader {
     }
 }
 
-/// リーダースレッドの本体
-fn run_reader(
-    mut reader: CmafVideoReader,
+/// fMP4 ファイルの映像トラックを読み出すリーダー
+///
+/// `--input-cmaf` の入力を LOCMAF の Object として供給する。走査とペーシングは
+/// [`CmafReader`] が担い、この型は映像トラックのカタログ情報と供給先の型を提供する。
+pub(crate) struct CmafVideoReader {
+    /// 走査とペーシングの本体
+    reader: CmafReader,
+}
+
+impl CmafVideoReader {
+    /// fMP4 ファイルを読み込んで CMAF Header / segment / chunk を検証する
+    ///
+    /// # Errors
+    ///
+    /// - ファイルを読めない
+    /// - 入力が [`scan`] の前提を満たさない
+    pub(crate) fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Ok(Self {
+            reader: CmafReader::open(path, CmafKind::Video)?,
+        })
+    }
+
+    /// ファイル全体のバイト列からリーダーを作る
+    ///
+    /// ファイルの読み込みと走査を分け、I/O を持たないテストから直接呼べるようにする。
+    #[cfg(test)]
+    fn from_bytes(data: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            reader: CmafReader::from_bytes(data, CmafKind::Video)?,
+        })
+    }
+
+    /// カタログに載せる映像トラック情報を返す
+    pub(crate) fn info(&self) -> &CmafVideoInfo {
+        // 走査は映像トラックとして行うため、他の種別にはならない
+        self.reader
+            .scanned
+            .info()
+            .video()
+            .expect("a video CMAF reader always holds video track info")
+    }
+
+    /// CMAF Header (ftyp + moov) を返す
+    pub(crate) fn init_segment(&self) -> &[u8] {
+        self.reader.init_segment()
+    }
+
+    /// 再構成の既定値を返す
+    pub(crate) fn track_defaults(&self) -> &LocmafTrackDefaults {
+        self.reader.track_defaults()
+    }
+
+    /// カタログ root に載せる Content Protection を返す
+    pub(crate) fn content_protections(&self) -> &[CmsfContentProtection] {
+        self.reader.content_protections()
+    }
+
+    /// カタログの track に載せる `contentProtectionRefIDs` を返す
+    pub(crate) fn content_protection_ref_ids(&self) -> Option<&[String]> {
+        self.reader.content_protection_ref_ids()
+    }
+
+    /// 最初の sample の decode timestamp を返す
+    pub(crate) fn first_timestamp(&self) -> u64 {
+        self.reader.first_timestamp()
+    }
+
+    /// トラックの timescale を返す
+    pub(crate) fn timescale(&self) -> u32 {
+        self.reader.timescale()
+    }
+
+    /// 実時間ペーシングで chunk を供給する専用スレッドを開始する
+    ///
+    /// 戻り値を drop すると停止要求を出してスレッドを join する。
+    pub(crate) fn start(self, sender: mpsc::Sender<VideoInput>) -> Result<super::mp4::ReaderGuard> {
+        let mut reader = self.reader;
+        reader.begin_pacing();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("cmaf-video-reader".to_string())
+            .spawn(move || run_video_reader(reader, stop_thread, sender))
+            .map_err(|e| Error::Other(format!("failed to spawn CMAF reader thread: {e}")))?;
+        Ok(super::mp4::ReaderGuard::new(stop, handle))
+    }
+}
+
+/// fMP4 ファイルの音声トラックを読み出すリーダー
+///
+/// `--input-cmaf-audio` の入力を LOCMAF の Object として供給する。走査とペーシングは
+/// [`CmafReader`] が担い、この型は音声トラックのカタログ情報と供給先の型を提供する。
+pub(crate) struct CmafAudioReader {
+    /// 走査とペーシングの本体
+    reader: CmafReader,
+}
+
+impl CmafAudioReader {
+    /// fMP4 ファイルを読み込んで CMAF Header / segment / chunk を検証する
+    ///
+    /// # Errors
+    ///
+    /// - ファイルを読めない
+    /// - 入力が [`scan`] の前提を満たさない
+    pub(crate) fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Ok(Self {
+            reader: CmafReader::open(path, CmafKind::Audio)?,
+        })
+    }
+
+    /// ファイル全体のバイト列からリーダーを作る
+    ///
+    /// ファイルの読み込みと走査を分け、I/O を持たないテストから直接呼べるようにする。
+    #[cfg(test)]
+    fn from_bytes(data: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            reader: CmafReader::from_bytes(data, CmafKind::Audio)?,
+        })
+    }
+
+    /// カタログに載せる音声トラック情報を返す
+    pub(crate) fn info(&self) -> &CmafAudioInfo {
+        // 走査は音声トラックとして行うため、他の種別にはならない
+        self.reader
+            .scanned
+            .info()
+            .audio()
+            .expect("an audio CMAF reader always holds audio track info")
+    }
+
+    /// CMAF Header (ftyp + moov) を返す
+    pub(crate) fn init_segment(&self) -> &[u8] {
+        self.reader.init_segment()
+    }
+
+    /// 再構成の既定値を返す
+    pub(crate) fn track_defaults(&self) -> &LocmafTrackDefaults {
+        self.reader.track_defaults()
+    }
+
+    /// 最初の sample の decode timestamp を返す
+    pub(crate) fn first_timestamp(&self) -> u64 {
+        self.reader.first_timestamp()
+    }
+
+    /// トラックの timescale を返す
+    pub(crate) fn timescale(&self) -> u32 {
+        self.reader.timescale()
+    }
+
+    /// 実時間ペーシングで chunk を供給する専用スレッドを開始する
+    ///
+    /// 戻り値を drop すると停止要求を出してスレッドを join する。
+    pub(crate) fn start(self, sender: mpsc::Sender<AudioInput>) -> Result<super::mp4::ReaderGuard> {
+        let mut reader = self.reader;
+        reader.begin_pacing();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("cmaf-audio-reader".to_string())
+            .spawn(move || run_audio_reader(reader, stop_thread, sender))
+            .map_err(|e| Error::Other(format!("failed to spawn CMAF reader thread: {e}")))?;
+        Ok(super::mp4::ReaderGuard::new(stop, handle))
+    }
+}
+
+/// 映像リーダースレッドの本体
+fn run_video_reader(
+    mut reader: CmafReader,
     stop: Arc<AtomicBool>,
     sender: mpsc::Sender<VideoInput>,
 ) -> Result<()> {
@@ -1705,13 +2090,38 @@ fn run_reader(
     }
 }
 
+/// 音声リーダースレッドの本体
+fn run_audio_reader(
+    mut reader: CmafReader,
+    stop: Arc<AtomicBool>,
+    sender: mpsc::Sender<AudioInput>,
+) -> Result<()> {
+    loop {
+        match reader.next_input_paced(&stop) {
+            Ok(Some(input)) => {
+                if !send_with_backpressure(&sender, &stop, AudioInput::Locmaf(input)) {
+                    return Ok(());
+                }
+            }
+            // 停止要求
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
 
     use shiguredo_moqt::locmaf::{LocmafGroupState, LocmafHeaderKind, LocmafObject};
     use shiguredo_mp4::Encode;
+    use shiguredo_mp4::bitstream::aac::{
+        AudioObjectType, AudioSpecificConfig, ChannelConfiguration, Mp4aSampleEntryConfig,
+        SamplingFrequency, build_mp4a_box,
+    };
     use shiguredo_mp4::bitstream::h264::{H264SampleEntryConfig, LengthSize, build_avc1_box};
+    use shiguredo_mp4::bitstream::opus::{ChannelCount, OpusSampleEntryConfig, build_opus_box};
     use shiguredo_mp4::boxes::{
         AudioSampleEntryFields, EdtsBox, ElstBox, ElstEntry, EncaBox, EncvBox, FrmaBox, MfhdBox,
         PsshBox, SchiBox, SchmBox, SinfBox, Subsample, TencBox, TfhdBox, TrafBox, TrunBox,
@@ -1729,6 +2139,12 @@ mod tests {
 
     /// テストで使う 1 sample の尺 (30 fps)
     const SAMPLE_DURATION: u32 = 3_000;
+
+    /// テストで使う音声のタイムスケール (48 kHz)
+    const AUDIO_TIMESCALE: u32 = 48_000;
+
+    /// テストで使う音声の 1 sample の尺 (Opus の 20 ms)
+    const AUDIO_SAMPLE_DURATION: u32 = 960;
 
     /// shiguredo_mp4 のテストデータ (`tests/testdata/h264-sps-pps-annexb.bin`) の SPS
     const H264_SPS: &[u8] = &[
@@ -1805,6 +2221,44 @@ mod tests {
         })
     }
 
+    /// テスト用の Opus の sample entry を構築する
+    ///
+    /// `build_opus_box` は ISOBMFF の固定値 (samplerate = 48000、samplesize = 16) を入れ、
+    /// `dOps` の出力チャンネル数と `channelcount` を同じ値にする。
+    fn build_test_opus_entry(channel_count: ChannelCount) -> SampleEntry {
+        SampleEntry::Opus(build_opus_box(&OpusSampleEntryConfig {
+            channel_count,
+            pre_skip: 312,
+            input_sample_rate: AUDIO_TIMESCALE,
+            output_gain: 0,
+        }))
+    }
+
+    /// テスト用の mp4a (AAC-LC) の sample entry を構築する
+    ///
+    /// AAC-LC / 48 kHz / mono の AudioSpecificConfig から `mp4a.40.2` の codec 文字列になる
+    /// sample entry を作る。
+    fn build_test_mp4a_entry() -> SampleEntry {
+        let asc = AudioSpecificConfig {
+            audio_object_type: AudioObjectType::AacLc,
+            sampling_frequency: SamplingFrequency::from_hz(AUDIO_TIMESCALE)
+                .expect("テスト用のサンプリングレートが有効であること"),
+            channel_configuration: ChannelConfiguration::Mono,
+        };
+        SampleEntry::Mp4a(
+            build_mp4a_box(
+                &asc,
+                &Mp4aSampleEntryConfig {
+                    es_id: 1,
+                    buffer_size_db: 0,
+                    max_bitrate: 64_000,
+                    avg_bitrate: 64_000,
+                },
+            )
+            .expect("mp4a の sample entry を構築できること"),
+        )
+    }
+
     /// VP8 の catalog codec を登録名 `vp8` に正規化すること
     ///
     /// WEBCODECS-CODEC-REGISTRY §4 (Video Codec Registry) は VP8 の登録名を `vp8` と
@@ -1833,9 +2287,9 @@ mod tests {
             .expect("初期化セグメントを組み立てられること");
         file.extend_from_slice(&metadata);
         file.extend_from_slice(b"vp8!!");
-        let scanned = scan(&file).expect("VP8 の CMAF を走査できること");
+        let scanned = scan(&file, CmafKind::Video).expect("VP8 の CMAF を走査できること");
         assert_eq!(
-            scanned.info().codec,
+            scanned.info().video().expect("映像トラックの情報").codec,
             "vp8",
             "カタログには登録名 `vp8` を載せること"
         );
@@ -1968,6 +2422,80 @@ mod tests {
         )])
     }
 
+    /// テスト用の音声の sample を作る (尺は Opus の 20 ms)
+    fn audio_sample(keyframe: bool, data: &[u8]) -> TestSample {
+        TestSample {
+            keyframe,
+            duration: AUDIO_SAMPLE_DURATION,
+            data: data.to_vec(),
+        }
+    }
+
+    /// テスト用の音声 fMP4 を指定の sample entry と timescale で組み立てる
+    fn build_test_audio_cmaf_with(
+        segments: &[TestSegment],
+        entry: SampleEntry,
+        timescale: u32,
+    ) -> Vec<u8> {
+        let mut muxer = Fmp4SegmentMuxer::new().expect("fMP4 muxer を作成できること");
+        let mut media = Vec::new();
+        let mut first_sample = true;
+        for segment in segments {
+            if segment.styp {
+                media.extend_from_slice(&styp_bytes());
+            }
+            for chunk in &segment.chunks {
+                let mut payload = Vec::new();
+                let mut samples = Vec::new();
+                for sample in chunk {
+                    samples.push(Sample {
+                        track_kind: TrackKind::Audio,
+                        sample_entry: if first_sample {
+                            Some(entry.clone())
+                        } else {
+                            None
+                        },
+                        keyframe: sample.keyframe,
+                        timescale: NonZeroU32::new(timescale)
+                            .expect("timescale は非ゼロであること"),
+                        duration: sample.duration,
+                        composition_time_offset: None,
+                        data_offset: payload.len() as u64,
+                        data_size: sample.data.len(),
+                        encryption_info: None,
+                    });
+                    payload.extend_from_slice(&sample.data);
+                    first_sample = false;
+                }
+                let metadata = muxer
+                    .create_media_segment_metadata(&samples)
+                    .expect("メディアセグメントを組み立てられること");
+                media.extend_from_slice(&metadata);
+                media.extend_from_slice(&payload);
+            }
+        }
+        let init = muxer
+            .init_segment_bytes()
+            .expect("初期化セグメントを組み立てられること");
+        let mut file = init;
+        file.extend_from_slice(&media);
+        file
+    }
+
+    /// テスト用の音声 fMP4 を Opus (mono) で組み立てる
+    fn build_test_opus_cmaf(segments: &[TestSegment]) -> Vec<u8> {
+        build_test_audio_cmaf_with(
+            segments,
+            build_test_opus_entry(ChannelCount::Mono),
+            AUDIO_TIMESCALE,
+        )
+    }
+
+    /// テスト用の音声 fMP4 を mp4a (AAC-LC) で組み立てる
+    fn build_test_mp4a_cmaf(segments: &[TestSegment]) -> Vec<u8> {
+        build_test_audio_cmaf_with(segments, build_test_mp4a_entry(), AUDIO_TIMESCALE)
+    }
+
     /// top-level box の範囲を返す
     fn top_level_ranges(data: &[u8]) -> Vec<(BoxType, Range<usize>)> {
         let mut ranges = Vec::new();
@@ -2041,7 +2569,7 @@ mod tests {
 
     /// `scan` が入力を受け付けないときのエラーを返す
     fn scan_error_of(data: &[u8]) -> Error {
-        let Err(error) = scan(data) else {
+        let Err(error) = scan(data, CmafKind::Video) else {
             panic!("不正な入力が拒否されること");
         };
         error
@@ -2278,10 +2806,10 @@ mod tests {
             ),
             segment(true, vec![vec![sample(true, b"c")]]),
         ]);
-        let scanned = scan(&file).expect("CMAF を走査できること");
+        let scanned = scan(&file, CmafKind::Video).expect("CMAF を走査できること");
 
         assert_eq!(
-            scanned.info().codec,
+            scanned.info().video().expect("映像トラックの情報").codec,
             "avc1.64001e",
             "sample entry から codec 文字列を取り出すこと"
         );
@@ -2328,7 +2856,7 @@ mod tests {
             false,
             vec![vec![sample(true, b"a")], vec![sample(false, b"b")]],
         )]);
-        let scanned = scan(&file).expect("styp の無い CMAF を走査できること");
+        let scanned = scan(&file, CmafKind::Video).expect("styp の無い CMAF を走査できること");
         assert_eq!(scanned.segments.len(), 1, "1 segment として扱うこと");
         assert_eq!(
             scanned.segments[0].chunks.len(),
@@ -2355,7 +2883,7 @@ mod tests {
         let init_len = init_len(&file);
         insert_at(&mut file, init_len, &free_box(b"before-moof"));
 
-        let scanned = scan(&file).expect("genBox を伴う CMAF を走査できること");
+        let scanned = scan(&file, CmafKind::Video).expect("genBox を伴う CMAF を走査できること");
         let gen_boxes = &scanned.segments[0].chunks[0].gen_boxes;
         assert_eq!(gen_boxes.len(), 1, "moof より前の box を genBox にすること");
         assert_eq!(
@@ -2405,7 +2933,8 @@ mod tests {
             3,
             "3 つの free box を持つ入力であること"
         );
-        let scanned = scan(&file).expect("segment の外の box を無視して走査できること");
+        let scanned =
+            scan(&file, CmafKind::Video).expect("segment の外の box を無視して走査できること");
         for (segment_index, segment) in scanned.segments.iter().enumerate() {
             for (chunk_index, chunk) in segment.chunks.iter().enumerate() {
                 for gen_box in &chunk.gen_boxes {
@@ -2446,7 +2975,7 @@ mod tests {
         for (box_name, bytes) in [("ftyp", ftyp), ("moov", moov)] {
             let mut broken = file.clone();
             insert_at(&mut broken, init_len, &bytes);
-            let Err(error) = scan(&broken) else {
+            let Err(error) = scan(&broken, CmafKind::Video) else {
                 panic!("{box_name} が init segment の後に現れる入力はエラーになること");
             };
             assert!(
@@ -2470,7 +2999,7 @@ mod tests {
         for (box_name, bytes) in [("ftyp", ftyp), ("moov", moov)] {
             let mut broken = file.clone();
             insert_at(&mut broken, moof_range.end, &bytes);
-            let Err(error) = scan(&broken) else {
+            let Err(error) = scan(&broken, CmafKind::Video) else {
                 panic!("{box_name} が moof と mdat の間に現れる入力はエラーになること");
             };
             assert!(
@@ -2503,7 +3032,7 @@ mod tests {
         // trun の data_offset を調整する。ここでは scan が moof の箱を検査するだけなので、
         // moof の差し替えのみでよい
         broken.splice(moof_range.clone(), new_moof);
-        let Err(error) = scan(&broken) else {
+        let Err(error) = scan(&broken, CmafKind::Video) else {
             panic!("LOCMAF がモデル化しない box を持つ moof はエラーになること");
         };
         assert!(
@@ -2523,7 +3052,7 @@ mod tests {
         file.extend_from_slice(b"ftyp");
         file.extend_from_slice(&0u64.to_be_bytes());
         file.extend_from_slice(b"isom");
-        let Err(error) = scan(&file) else {
+        let Err(error) = scan(&file, CmafKind::Video) else {
             panic!("size=1 + largesize=0 の box を持つ入力はエラーになること");
         };
         assert!(
@@ -2599,7 +3128,7 @@ mod tests {
         ];
         for (keyword, edit) in cases {
             let file = rewrite_moov(&base, *edit);
-            let Err(error) = scan(&file) else {
+            let Err(error) = scan(&file, CmafKind::Video) else {
                 panic!("{keyword} の入力はエラーになること");
             };
             assert!(
@@ -2616,7 +3145,7 @@ mod tests {
     #[test]
     fn scan_rejects_a_segment_not_starting_with_a_keyframe() {
         let file = build_test_cmaf(&[segment(true, vec![vec![sample(false, b"a")]])]);
-        let Err(error) = scan(&file) else {
+        let Err(error) = scan(&file, CmafKind::Video) else {
             panic!("キーフレームで始まらない segment はエラーになること");
         };
         assert!(
@@ -2634,7 +3163,7 @@ mod tests {
     fn scan_builds_track_defaults_from_the_cmaf_header() {
         // どちらも無い
         let file = build_basic_cmaf();
-        let scanned = scan(&file).expect("CMAF を走査できること");
+        let scanned = scan(&file, CmafKind::Video).expect("CMAF を走査できること");
         let defaults = scanned.track_defaults();
         assert_eq!(defaults.track_id, 1, "tkhd の track_ID を使うこと");
         assert_eq!(
@@ -2661,7 +3190,7 @@ mod tests {
             muxer_with_edit_list(),
         );
         assert!(
-            scan(&file)
+            scan(&file, CmafKind::Video)
                 .expect("elst 付きの CMAF を走査できること")
                 .track_defaults()
                 .has_edit_list,
@@ -2676,7 +3205,7 @@ mod tests {
             });
         });
         assert!(
-            !scan(&file)
+            !scan(&file, CmafKind::Video)
                 .expect("edts だけを持つ CMAF を走査できること")
                 .track_defaults()
                 .has_edit_list,
@@ -2692,7 +3221,7 @@ mod tests {
     #[test]
     fn scan_builds_the_effective_chunk_values() {
         let file = build_basic_cmaf();
-        let scanned = scan(&file).expect("CMAF を走査できること");
+        let scanned = scan(&file, CmafKind::Video).expect("CMAF を走査できること");
         let first = &scanned.segments[0].chunks[0];
         let first_chunk =
             build_locmaf_chunk(first, &file, 0).expect("LocmafChunk を組み立てられること");
@@ -2801,7 +3330,7 @@ mod tests {
         );
         file.splice(moof_range, rewritten);
 
-        let scanned = scan(&file).expect("書き換えた CMAF を走査できること");
+        let scanned = scan(&file, CmafKind::Video).expect("書き換えた CMAF を走査できること");
         let chunk = build_locmaf_chunk(&scanned.segments[0].chunks[0], &file, 0)
             .expect("LocmafChunk を組み立てられること");
         assert_eq!(
@@ -2824,7 +3353,8 @@ mod tests {
         let moof_range = first_moof_range(&file);
         insert_at(&mut file, moof_range.end, &free_box(b"between"));
 
-        let scanned = scan(&file).expect("rawBoxes で運べる chunk を走査できること");
+        let scanned =
+            scan(&file, CmafKind::Video).expect("rawBoxes で運べる chunk を走査できること");
         let first = &scanned.segments[0].chunks[0];
         assert!(
             first.raw_boxes,
@@ -2862,7 +3392,7 @@ mod tests {
             ),
             segment(true, vec![vec![sample(true, b"dd")]]),
         ]);
-        let scanned = scan(&file).expect("CMAF を走査できること");
+        let scanned = scan(&file, CmafKind::Video).expect("CMAF を走査できること");
         let defaults = scanned.track_defaults().clone();
         let mut demuxer = Fmp4SegmentDemuxer::new();
         demuxer
@@ -3035,7 +3565,8 @@ mod tests {
                 vec![pssh],
                 &chunks,
             );
-            let scanned = scan(&file).expect("保護された cenc の CMAF を走査できること");
+            let scanned =
+                scan(&file, CmafKind::Video).expect("保護された cenc の CMAF を走査できること");
 
             let tenc = scanned
                 .track_defaults()
@@ -3160,7 +3691,8 @@ mod tests {
             vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
             &chunks,
         );
-        let scanned = scan(&file).expect("保護された cbcs の CMAF を走査できること");
+        let scanned =
+            scan(&file, CmafKind::Video).expect("保護された cbcs の CMAF を走査できること");
 
         let tenc = scanned
             .track_defaults()
@@ -3225,7 +3757,7 @@ mod tests {
                     payload: vec![0u8; 12],
                 });
         });
-        let scanned = scan(&file).expect("平文の track の sgpd を受理すること");
+        let scanned = scan(&file, CmafKind::Video).expect("平文の track の sgpd を受理すること");
         assert!(
             scanned.content_protections().is_empty(),
             "平文の track は Content Protection を持たないこと"
@@ -3354,7 +3886,8 @@ mod tests {
                 per_sample_encryption_info(&[0; 8], Vec::new()),
             )]],
         );
-        let scanned = scan(&file).expect("複数の pssh を持つ CMAF を走査できること");
+        let scanned =
+            scan(&file, CmafKind::Video).expect("複数の pssh を持つ CMAF を走査できること");
 
         let protections = scanned.content_protections();
         assert_eq!(
@@ -3571,7 +4104,7 @@ mod tests {
                 vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
                 &case.chunks,
             );
-            let scanned = scan(&file).expect("保護された CMAF を走査できること");
+            let scanned = scan(&file, CmafKind::Video).expect("保護された CMAF を走査できること");
             let defaults = scanned.track_defaults().clone();
             let mut demuxer = Fmp4SegmentDemuxer::new();
             demuxer
@@ -3709,8 +4242,8 @@ mod tests {
         {
             schm_box.scheme_type = *b"cbcs";
         }
-        let error =
-            build_track_defaults(&moov).expect_err("cbcs と per-sample IV の矛盾を拒否すること");
+        let error = build_track_defaults(&moov, CmafKind::Video)
+            .expect_err("cbcs と per-sample IV の矛盾を拒否すること");
         assert!(
             format!("{error}").contains("cbcs scheme with per-sample IVs"),
             "エラーが cbcs と per-sample IV の矛盾を示すこと: {error}"
@@ -3753,7 +4286,7 @@ mod tests {
             encv_box.sinf_box.schm_box = None;
             encv_box.sinf_box.schi_box = None;
         }
-        let error = build_track_defaults(&moov)
+        let error = build_track_defaults(&moov, CmafKind::Video)
             .map(|(defaults, _)| defaults)
             .expect_err("schm の無い保護 sample entry を拒否すること");
         assert!(
@@ -3772,7 +4305,7 @@ mod tests {
         {
             schi_box.tenc_box = None;
         }
-        let error = build_track_defaults(&moov)
+        let error = build_track_defaults(&moov, CmafKind::Video)
             .map(|(defaults, _)| defaults)
             .expect_err("tenc の無い保護 sample entry を拒否すること");
         assert!(
@@ -3795,7 +4328,7 @@ mod tests {
         {
             tenc_box.default_per_sample_iv_size = 4;
         }
-        let error = build_track_defaults(&moov)
+        let error = build_track_defaults(&moov, CmafKind::Video)
             .map(|(defaults, _)| defaults)
             .expect_err("per-sample IV サイズが不正な入力を拒否すること");
         assert!(
@@ -4228,7 +4761,7 @@ mod tests {
         let new_moof = moof.encode_to_vec().expect("moof をエンコードできること");
         file.splice(moof_range.clone(), new_moof);
 
-        let scanned = scan(&file).expect("CMAF を走査できること");
+        let scanned = scan(&file, CmafKind::Video).expect("CMAF を走査できること");
         let chunk = build_locmaf_chunk(&scanned.segments[0].chunks[0], &file, 0)
             .expect("LocmafChunk を組み立てられること");
         assert_eq!(
@@ -4256,6 +4789,7 @@ mod tests {
         let mut timestamps = Vec::new();
         for _ in 0..5 {
             let input = reader
+                .reader
                 .next_input_paced(&stop)
                 .expect("chunk を読めること")
                 .expect("停止していないこと");
@@ -4293,6 +4827,7 @@ mod tests {
         let mut payloads = Vec::new();
         for _ in 0..2 {
             let input = reader
+                .reader
                 .next_input_paced(&stop)
                 .expect("chunk を読めること")
                 .expect("停止していないこと");
@@ -4328,17 +4863,19 @@ mod tests {
     fn pacing_media_time_excludes_the_loop_offset() {
         let file = build_test_cmaf(&[segment(true, vec![vec![sample(true, b"keyframe")]])]);
         let mut reader = CmafVideoReader::from_bytes(file).expect("リーダーを作れること");
-        let plan = &reader.scanned.segments[0].chunks[0];
+        let plan = &reader.reader.scanned.segments[0].chunks[0];
         assert_eq!(
             reader
+                .reader
                 .relative_media_time(plan)
                 .expect("相対値を求めること"),
             0,
             "先頭 chunk の相対メディア時刻は 0 であること"
         );
-        reader.loop_offset = 10 * u64::from(SAMPLE_DURATION);
+        reader.reader.loop_offset = 10 * u64::from(SAMPLE_DURATION);
         assert_eq!(
             reader
+                .reader
                 .relative_media_time(plan)
                 .expect("相対値を求めること"),
             0,
@@ -4380,6 +4917,7 @@ mod tests {
         let mut tfdt_values = Vec::new();
         for _ in 0..2 {
             let input = reader
+                .reader
                 .next_input_paced(&stop)
                 .expect("chunk を読めること")
                 .expect("停止していないこと");
@@ -4414,5 +4952,749 @@ mod tests {
             pos = top.end;
         }
         panic!("payload に moof が無い");
+    }
+
+    /// テスト用の音声の編集リストを持つ muxer を作る
+    fn muxer_with_audio_edit_list() -> Fmp4SegmentMuxer {
+        Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+            audio_track: TrackMetadata {
+                edit_list: Some(EditList {
+                    movie_timescale: NonZeroU32::new(1_000).expect("movie_timescale は非ゼロ"),
+                    media_timescale: NonZeroU32::new(AUDIO_TIMESCALE)
+                        .expect("media_timescale は非ゼロ"),
+                    elst_box: ElstBox {
+                        entries: vec![ElstEntry {
+                            edit_duration: 0,
+                            media_time: 0,
+                            media_rate: FixedPointNumber::new(1, 0),
+                        }],
+                    },
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .expect("音声の編集リスト付きの muxer を作成できること")
+    }
+
+    /// テスト用の音声 fMP4 を指定の muxer で組み立てる
+    fn build_test_audio_cmaf_with_muxer(
+        segments: &[TestSegment],
+        entry: SampleEntry,
+        timescale: u32,
+        muxer: Fmp4SegmentMuxer,
+    ) -> Vec<u8> {
+        let mut muxer = muxer;
+        let mut media = Vec::new();
+        let mut first_sample = true;
+        for segment in segments {
+            if segment.styp {
+                media.extend_from_slice(&styp_bytes());
+            }
+            for chunk in &segment.chunks {
+                let mut payload = Vec::new();
+                let mut samples = Vec::new();
+                for sample in chunk {
+                    samples.push(Sample {
+                        track_kind: TrackKind::Audio,
+                        sample_entry: if first_sample {
+                            Some(entry.clone())
+                        } else {
+                            None
+                        },
+                        keyframe: sample.keyframe,
+                        timescale: NonZeroU32::new(timescale)
+                            .expect("timescale は非ゼロであること"),
+                        duration: sample.duration,
+                        composition_time_offset: None,
+                        data_offset: payload.len() as u64,
+                        data_size: sample.data.len(),
+                        encryption_info: None,
+                    });
+                    payload.extend_from_slice(&sample.data);
+                    first_sample = false;
+                }
+                let metadata = muxer
+                    .create_media_segment_metadata(&samples)
+                    .expect("メディアセグメントを組み立てられること");
+                media.extend_from_slice(&metadata);
+                media.extend_from_slice(&payload);
+            }
+        }
+        let init = muxer
+            .init_segment_bytes()
+            .expect("初期化セグメントを組み立てられること");
+        let mut file = init;
+        file.extend_from_slice(&media);
+        file
+    }
+
+    /// 音声 fMP4 の走査で init segment と media segment を切り出し、既定値を組み立てること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §4.1 / §6 / §15.6: moov は単一の音声 trak を持ち、
+    /// track_ID / mdhd.timescale / hdlr (`soun`) / trex の既定値 / elst の有無を
+    /// 再構成の既定値にする。`styp` は CMAF segment (= MOQT group) の開始を表す。
+    #[test]
+    fn scan_audio_splits_segments_at_styp() {
+        let file = build_test_opus_cmaf(&[
+            segment(
+                true,
+                vec![
+                    vec![audio_sample(true, b"opus0")],
+                    vec![audio_sample(false, b"opus1")],
+                ],
+            ),
+            segment(true, vec![vec![audio_sample(true, b"opus2")]]),
+        ]);
+        let scanned = scan(&file, CmafKind::Audio).expect("音声の CMAF を走査できること");
+
+        // CMAF Header は先頭の ftyp + moov である
+        assert_eq!(
+            scanned.init_segment().len(),
+            init_len(&file),
+            "先頭の ftyp + moov を init segment にすること"
+        );
+        let defaults = scanned.track_defaults();
+        assert_eq!(defaults.track_id, 1, "tkhd の track_ID を使うこと");
+        assert_eq!(
+            defaults.timescale, AUDIO_TIMESCALE,
+            "mdhd の timescale を使うこと"
+        );
+        assert_eq!(
+            defaults.handler_type, *b"soun",
+            "音声 track の handler type は `soun` であること"
+        );
+        assert!(!defaults.has_edit_list, "elst が無いこと");
+        assert_eq!(
+            defaults.trex.default_sample_description_index, 1,
+            "trex の既定値を使うこと"
+        );
+        assert!(
+            defaults.tenc.is_none(),
+            "平文の音声 track は CENC の既定値を持たないこと"
+        );
+
+        let info = scanned
+            .info()
+            .audio()
+            .expect("音声トラックの情報を持つこと");
+        assert_eq!(
+            info.codec, "opus",
+            "`Opus` を登録名 `opus` に正規化すること"
+        );
+        assert_eq!(
+            info.samplerate, AUDIO_TIMESCALE,
+            "sample entry の samplerate"
+        );
+        assert_eq!(info.channel_count, 1, "sample entry の channelcount");
+        assert!(
+            info.bitrate_kbps > 0,
+            "全 sample から求めたビットレートを持つこと: {}",
+            info.bitrate_kbps
+        );
+
+        assert_eq!(scanned.segments.len(), 2, "styp ごとに segment を切ること");
+        assert_eq!(scanned.segments[0].chunks.len(), 2, "1 segment は 2 chunk");
+        assert_eq!(scanned.segments[1].chunks.len(), 1, "2 segment は 1 chunk");
+        assert_eq!(
+            scanned.first_timestamp(),
+            0,
+            "先頭 sample の DTS を控えること"
+        );
+    }
+
+    /// `styp` を持たない音声の入力は CMAF Header の直後から末尾までを 1 segment とすること
+    #[test]
+    fn scan_audio_without_styp_uses_one_segment() {
+        let file = build_test_opus_cmaf(&[segment(
+            false,
+            vec![
+                vec![audio_sample(true, b"a")],
+                vec![audio_sample(false, b"b")],
+            ],
+        )]);
+        let scanned = scan(&file, CmafKind::Audio).expect("styp の無い音声 CMAF を走査できること");
+        assert_eq!(scanned.segments.len(), 1, "1 segment として扱うこと");
+        assert_eq!(scanned.segments[0].chunks.len(), 2, "2 chunk を持つこと");
+        assert!(
+            scanned.segments[0].chunks[0].gen_boxes.is_empty(),
+            "styp が無ければ genBox を持たないこと"
+        );
+    }
+
+    /// mp4a (AAC-LC) の音声 track を受け付け、codec を `mp4a.40.2` にすること
+    #[test]
+    fn scan_audio_accepts_mp4a_and_reports_its_codec() {
+        let file = build_test_mp4a_cmaf(&[segment(true, vec![vec![audio_sample(true, b"aac0")]])]);
+        let scanned = scan(&file, CmafKind::Audio).expect("mp4a の CMAF を走査できること");
+        let info = scanned
+            .info()
+            .audio()
+            .expect("音声トラックの情報を持つこと");
+        assert_eq!(
+            info.codec, "mp4a.40.2",
+            "esds の object type indication から codec を組み立てること"
+        );
+        assert_eq!(info.samplerate, AUDIO_TIMESCALE, "ASC のサンプリングレート");
+        assert_eq!(info.channel_count, 1, "ASC のチャンネル数");
+    }
+
+    /// elst の有無から音声 track の `has_edit_list` を決めること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §6 / §15.6: edts があっても elst を持たないことが
+    /// あるため、edts の有無ではなく elst の有無で判定する。
+    #[test]
+    fn scan_audio_builds_has_edit_list_from_the_elst() {
+        // elst がある
+        let file = build_test_audio_cmaf_with_muxer(
+            &[segment(true, vec![vec![audio_sample(true, b"a")]])],
+            build_test_opus_entry(ChannelCount::Mono),
+            AUDIO_TIMESCALE,
+            muxer_with_audio_edit_list(),
+        );
+        assert!(
+            scan(&file, CmafKind::Audio)
+                .expect("elst 付きの音声 CMAF を走査できること")
+                .track_defaults()
+                .has_edit_list,
+            "elst を持つ track は has_edit_list が真になること"
+        );
+
+        // edts はあるが elst が無い
+        let file = rewrite_moov(
+            &build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            |moov| {
+                moov.trak_boxes[0].edts_box = Some(EdtsBox {
+                    elst_box: None,
+                    unknown_boxes: Vec::new(),
+                });
+            },
+        );
+        assert!(
+            !scan(&file, CmafKind::Audio)
+                .expect("edts だけを持つ音声 CMAF を走査できること")
+                .track_defaults()
+                .has_edit_list,
+            "edts があっても elst が無ければ has_edit_list は偽になること"
+        );
+    }
+
+    /// 音声 track の canonical trun version が composition time offset だけで決まること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §15.6: 映像 track は elst の有無でも version が変わるが、
+    /// 音声など他の track は負の composition time offset を持つ chunk だけが version 1 になる。
+    #[test]
+    fn audio_trun_version_follows_the_composition_time_offsets() {
+        let file = build_test_opus_cmaf(&[segment(
+            true,
+            vec![vec![audio_sample(true, b"a"), audio_sample(false, b"b")]],
+        )]);
+        let scanned = scan(&file, CmafKind::Audio).expect("音声の CMAF を走査できること");
+        let defaults = scanned.track_defaults().clone();
+        let chunk = build_locmaf_chunk(&scanned.segments[0].chunks[0], &file, 0)
+            .expect("LocmafChunk を組み立てられること");
+
+        // 音声は composition time offset が非負であり、elst が無くても version 0 になる
+        let bytes = chunk
+            .reconstruct(&defaults)
+            .expect("audio chunk を再構成できること");
+        assert_eq!(
+            reconstructed_trun_version(&bytes),
+            0,
+            "負の offset が無い音声 track の trun version は 0 であること"
+        );
+
+        // elst を持っていても、音声の trun version は 0 のままである
+        let elst_file = build_test_audio_cmaf_with_muxer(
+            &[segment(true, vec![vec![audio_sample(true, b"a")]])],
+            build_test_opus_entry(ChannelCount::Mono),
+            AUDIO_TIMESCALE,
+            muxer_with_audio_edit_list(),
+        );
+        let elst_scanned =
+            scan(&elst_file, CmafKind::Audio).expect("elst 付きの音声 CMAF を走査できること");
+        let elst_defaults = elst_scanned.track_defaults().clone();
+        assert!(elst_defaults.has_edit_list, "elst を持つこと");
+        let elst_chunk = build_locmaf_chunk(&elst_scanned.segments[0].chunks[0], &elst_file, 0)
+            .expect("LocmafChunk を組み立てられること");
+        let elst_bytes = elst_chunk
+            .reconstruct(&elst_defaults)
+            .expect("audio chunk を再構成できること");
+        assert_eq!(
+            reconstructed_trun_version(&elst_bytes),
+            0,
+            "elst を持つ音声 track でも trun version は 0 であること"
+        );
+
+        // 負の composition time offset を持つ chunk は version 1 になる
+        let mut negative = chunk;
+        negative.composition_time_offsets[0] = -1;
+        let negative_bytes = negative
+            .reconstruct(&defaults)
+            .expect("負の offset を持つ audio chunk を再構成できること");
+        assert_eq!(
+            reconstructed_trun_version(&negative_bytes),
+            1,
+            "負の composition time offset を持つ音声 chunk の trun version は 1 であること"
+        );
+    }
+
+    /// 再構成した CMAF chunk の trun version を返す
+    ///
+    /// ISO/IEC 14496-12 8.8.8: `trun` は FullBox であり、box header の直後の 1 バイトが
+    /// version、続く 3 バイトが flags である。
+    fn reconstructed_trun_version(bytes: &[u8]) -> u8 {
+        let position = bytes
+            .windows(4)
+            .position(|window| window == b"trun")
+            .expect("再構成した chunk に trun があること");
+        bytes[position + 4]
+    }
+
+    /// 音声の full / delta header から再構成した sample が入力と一致すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §15: full / delta header から正規形の CMAF chunk を
+    /// 再構成し、sample の timestamp / duration / size / データを復元できることを固定する。
+    /// Opus と mp4a の両方で確かめる。
+    #[test]
+    fn locmaf_audio_objects_reconstruct_the_input_samples() {
+        for file in [
+            build_test_opus_cmaf(&[
+                segment(
+                    true,
+                    vec![
+                        vec![
+                            audio_sample(true, b"opus-aa"),
+                            audio_sample(false, b"opus-bb"),
+                        ],
+                        vec![audio_sample(false, b"opus-cc")],
+                    ],
+                ),
+                segment(true, vec![vec![audio_sample(true, b"opus-dd")]]),
+            ]),
+            build_test_mp4a_cmaf(&[
+                segment(
+                    true,
+                    vec![
+                        vec![
+                            audio_sample(true, b"aac-aa"),
+                            audio_sample(false, b"aac-bb"),
+                        ],
+                        vec![audio_sample(false, b"aac-cc")],
+                    ],
+                ),
+                segment(true, vec![vec![audio_sample(true, b"aac-dd")]]),
+            ]),
+        ] {
+            let scanned = scan(&file, CmafKind::Audio).expect("音声の CMAF を走査できること");
+            let defaults = scanned.track_defaults().clone();
+            let mut demuxer = Fmp4SegmentDemuxer::new();
+            demuxer
+                .handle_init_segment(scanned.init_segment())
+                .expect("CMAF Header を demuxer に渡せること");
+
+            for segment in &scanned.segments {
+                let mut encoder_state = LocmafGroupState::new(defaults.clone());
+                let mut decoder_state = LocmafGroupState::new(defaults.clone());
+                for (index, plan) in segment.chunks.iter().enumerate() {
+                    let chunk = build_locmaf_chunk(plan, &file, 0)
+                        .expect("LocmafChunk を組み立てられること");
+                    let object = if index == 0 {
+                        encoder_state
+                            .encode_full(&chunk)
+                            .expect("full header を組み立てられること")
+                    } else {
+                        encoder_state
+                            .encode_delta(&chunk)
+                            .expect("delta header を組み立てられること")
+                    };
+                    let expected_kind = if index == 0 {
+                        LocmafHeaderKind::Full
+                    } else {
+                        LocmafHeaderKind::Delta
+                    };
+                    assert_eq!(
+                        object.header_kind(),
+                        Some(expected_kind),
+                        "segment の先頭は full、以降は delta header であること"
+                    );
+
+                    let payload = object
+                        .encode()
+                        .expect("Object payload をエンコードできること");
+                    let decoded = LocmafObject::decode(&payload)
+                        .expect("Object payload をデコードできること");
+                    let reconstructed_chunk = decoder_state
+                        .apply(&decoded)
+                        .expect("Object を参照状態へ適用できること")
+                        .expect("moof を持つ Object であること");
+                    let bytes = reconstructed_chunk
+                        .reconstruct(&defaults)
+                        .expect("CMAF chunk を再構成できること");
+                    let samples = demuxer
+                        .handle_media_segment(&bytes)
+                        .expect("再構成した chunk を demux できること");
+                    assert_eq!(
+                        samples.len(),
+                        plan.samples.len(),
+                        "再構成した chunk の sample 数が一致すること"
+                    );
+                    for (sample, expected) in samples.iter().zip(&plan.samples) {
+                        assert_eq!(
+                            sample.timestamp, expected.timestamp,
+                            "timestamp が一致すること"
+                        );
+                        assert_eq!(
+                            sample.duration, expected.duration,
+                            "duration が一致すること"
+                        );
+                        assert_eq!(
+                            sample.data_size, expected.size as usize,
+                            "sample の size が一致すること"
+                        );
+                        let offset = sample.data_offset as usize;
+                        assert_eq!(
+                            &bytes[offset..offset + sample.data_size],
+                            &file[expected.data_range.clone()],
+                            "sample のデータが一致すること"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// 音声の segment 先頭 chunk がキーフレームでない入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §3: group の境界は random access point に一致する。
+    /// 音声も映像と同じく、segment の先頭 chunk の先頭 sample をキーフレームに限る。
+    #[test]
+    fn scan_audio_rejects_a_segment_that_does_not_start_with_a_keyframe() {
+        let file = build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(false, b"a")]])]);
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("キーフレームで始まらない音声 segment はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("keyframe"),
+            "キーフレームに関するエラーであること: {error}"
+        );
+    }
+
+    /// 音声の入力で handler が `soun` でないものを拒否すること
+    #[test]
+    fn scan_audio_rejects_a_handler_that_is_not_soun() {
+        let file = rewrite_moov(
+            &build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            |moov| {
+                moov.trak_boxes[0].mdia_box.hdlr_box.handler_type = *b"vide";
+            },
+        );
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("soun でない handler はエラーになること");
+        };
+        let text = format!("{error}");
+        assert!(
+            text.contains("handler type") && text.contains("only audio tracks are supported"),
+            "音声 track だけを受け付けることが分かるエラーであること: {error}"
+        );
+    }
+
+    /// 音声の入力で trak が複数あるものを拒否すること
+    #[test]
+    fn scan_audio_rejects_multiple_traks() {
+        let file = rewrite_moov(
+            &build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            |moov| {
+                let trak = moov.trak_boxes[0].clone();
+                moov.trak_boxes.push(trak);
+            },
+        );
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("trak が複数ある音声の入力はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("exactly one trak box"),
+            "trak が 1 つであることが分かるエラーであること: {error}"
+        );
+    }
+
+    /// 音声の入力で stsd の entry が複数あるものを拒否すること
+    #[test]
+    fn scan_audio_rejects_multiple_sample_entries() {
+        let file = rewrite_moov(
+            &build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            |moov| {
+                let entry = moov.trak_boxes[0]
+                    .mdia_box
+                    .minf_box
+                    .stbl_box
+                    .stsd_box
+                    .entries[0]
+                    .clone();
+                moov.trak_boxes[0]
+                    .mdia_box
+                    .minf_box
+                    .stbl_box
+                    .stsd_box
+                    .entries
+                    .push(entry);
+            },
+        );
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("stsd の entry が複数ある音声の入力はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("exactly one sample entry"),
+            "stsd の entry が 1 つであることが分かるエラーであること: {error}"
+        );
+    }
+
+    /// 音声の入力で trex が無いもの、track_ID が一致しないものを拒否すること
+    #[test]
+    fn scan_audio_rejects_broken_trex_defaults() {
+        // trex が無い
+        let file = rewrite_moov(
+            &build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            |moov| {
+                let mvex = moov.mvex_box.as_mut().expect("mvex を持つこと");
+                mvex.trex_boxes.clear();
+            },
+        );
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("trex が無い音声の入力はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("exactly one trex box"),
+            "trex が 1 つであることが分かるエラーであること: {error}"
+        );
+
+        // trex の track_ID が trak と一致しない
+        let file = rewrite_moov(
+            &build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            |moov| {
+                let mvex = moov.mvex_box.as_mut().expect("mvex を持つこと");
+                mvex.trex_boxes[0].track_id = 99;
+            },
+        );
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("trex の track_ID が一致しない音声の入力はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("does not match trak track_id"),
+            "track_ID の不一致が分かるエラーであること: {error}"
+        );
+    }
+
+    /// 音声の入力で保護された sample entry を拒否すること
+    ///
+    /// 音声の CENC はこの publisher の範囲外であり、`enca` は起動時に拒否する。
+    #[test]
+    fn scan_audio_rejects_a_protected_sample_entry() {
+        // muxer は保護された sample entry に per-sample の暗号化情報を要求するため、
+        // 平文で組み立てた入力の stsd を `enca` に差し替えて保護された track を模す
+        let file = rewrite_moov(
+            &build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            |moov| {
+                moov.trak_boxes[0]
+                    .mdia_box
+                    .minf_box
+                    .stbl_box
+                    .stsd_box
+                    .entries[0] = protected_audio_sample_entry();
+            },
+        );
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("保護された音声の sample entry はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("protected audio sample entries are not supported"),
+            "保護された音声 track を拒否することが分かるエラーであること: {error}"
+        );
+    }
+
+    /// 音声の入力で samplerate が 0 のものを拒否すること
+    #[test]
+    fn scan_audio_rejects_a_sampling_rate_of_zero() {
+        let file = rewrite_moov(
+            &build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            |moov| {
+                let SampleEntry::Opus(opus) = &mut moov.trak_boxes[0]
+                    .mdia_box
+                    .minf_box
+                    .stbl_box
+                    .stsd_box
+                    .entries[0]
+                else {
+                    panic!("Opus の sample entry であること");
+                };
+                opus.audio.samplerate = FixedPointNumber::new(0, 0);
+            },
+        );
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("samplerate が 0 の音声の入力はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("sampling rate of 0"),
+            "samplerate が 0 であることが分かるエラーであること: {error}"
+        );
+    }
+
+    /// 音声の入力で channelcount が 0 のものを拒否すること
+    #[test]
+    fn scan_audio_rejects_a_channel_count_of_zero() {
+        let file = rewrite_moov(
+            &build_test_mp4a_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            |moov| {
+                let SampleEntry::Mp4a(mp4a) = &mut moov.trak_boxes[0]
+                    .mdia_box
+                    .minf_box
+                    .stbl_box
+                    .stsd_box
+                    .entries[0]
+                else {
+                    panic!("mp4a の sample entry であること");
+                };
+                mp4a.audio.channelcount = 0;
+            },
+        );
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("channelcount が 0 の音声の入力はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("channel count of 0"),
+            "channelcount が 0 であることが分かるエラーであること: {error}"
+        );
+    }
+
+    /// Opus の `dOps` と `channelcount` が食い違う入力を拒否すること
+    ///
+    /// Opus in ISOBMFF のバインディングは `OutputChannelCount` と `channelcount` を同じ値に
+    /// する。食い違うと受信側の OpusHead とカタログの channelConfig が食い違うため、
+    /// この publisher は起動時に拒否する (実装判断)。
+    #[test]
+    fn scan_audio_rejects_an_opus_channel_count_mismatch() {
+        let file = rewrite_moov(
+            &build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            |moov| {
+                let SampleEntry::Opus(opus) = &mut moov.trak_boxes[0]
+                    .mdia_box
+                    .minf_box
+                    .stbl_box
+                    .stsd_box
+                    .entries[0]
+                else {
+                    panic!("Opus の sample entry であること");
+                };
+                opus.dops_box.output_channel_count = 2;
+            },
+        );
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("dOps と channelcount が食い違う音声の入力はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("dOps output channel count"),
+            "dOps のチャンネル数が食い違うことが分かるエラーであること: {error}"
+        );
+    }
+
+    /// 音声の入力でも init segment の後の ftyp / moov を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §6: CMAF Header は 1 つだけである。
+    #[test]
+    fn scan_audio_rejects_another_init_segment_after_the_header() {
+        let mut file = build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]);
+        let init = file[..init_len(&file)].to_vec();
+        file.extend_from_slice(&init);
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("init segment の後の moov はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("another ftyp / moov box after the init segment"),
+            "init segment が 1 つであることが分かるエラーであること: {error}"
+        );
+    }
+
+    /// 音声の rawBoxes で運ぶ chunk を検出すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §8.4: moof と mdat の間に box を持つ chunk は、moof より
+    /// 前の box も含めて rawBoxes で運ぶ。音声でも同じ規則を使う。
+    #[test]
+    fn scan_audio_marks_boxes_between_moof_and_mdat_as_raw_boxes() {
+        let mut file = build_test_opus_cmaf(&[segment(
+            true,
+            vec![
+                vec![audio_sample(true, b"a")],
+                vec![audio_sample(false, b"b")],
+            ],
+        )]);
+        let moof_range = first_moof_range(&file);
+        insert_at(&mut file, moof_range.end, &free_box(b"between"));
+
+        let scanned =
+            scan(&file, CmafKind::Audio).expect("rawBoxes で運べる音声 chunk を走査できること");
+        assert!(
+            scanned.segments[0].chunks[0].raw_boxes,
+            "moof と mdat の間の box を持つ chunk は rawBoxes にすること"
+        );
+        assert!(
+            !scanned.segments[0].chunks[1].raw_boxes,
+            "moof と mdat の間に box が無ければ rawBoxes にしないこと"
+        );
+    }
+
+    /// 音声リーダーが segment (と周回) の境界で group を開始すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §3: 1 group = 1 CMAF segment である。周回して先頭へ
+    /// 戻ったときも先頭 chunk が新しい group を開始する。
+    #[test]
+    fn audio_reader_starts_a_group_at_every_segment() {
+        let file = build_test_opus_cmaf(&[
+            segment(true, vec![vec![audio_sample(true, b"a")]]),
+            segment(true, vec![vec![audio_sample(true, b"b")]]),
+        ]);
+        let mut reader = CmafAudioReader::from_bytes(file).expect("音声リーダーを作れること");
+        let stop = AtomicBool::new(false);
+        let mut starts_groups = Vec::new();
+        for _ in 0..4 {
+            let input = reader
+                .reader
+                .next_input_paced(&stop)
+                .expect("音声 chunk を読めること")
+                .expect("停止していないこと");
+            starts_groups.push(input.starts_group());
+        }
+        assert_eq!(
+            starts_groups,
+            vec![true, true, true, true],
+            "segment の境界と周回の境界で group を開始すること"
+        );
+    }
+
+    /// 音声リーダーの track 情報と init segment が走査結果と一致すること
+    #[test]
+    fn audio_reader_exposes_track_defaults_and_init_segment() {
+        let file = build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]);
+        let reader = CmafAudioReader::from_bytes(file.clone()).expect("音声リーダーを作れること");
+        assert_eq!(
+            reader.info().codec,
+            "opus",
+            "カタログに載せる codec を返すこと"
+        );
+        assert_eq!(
+            reader.track_defaults().handler_type,
+            *b"soun",
+            "音声 track の handler type を返すこと"
+        );
+        assert_eq!(
+            reader.init_segment(),
+            &file[..init_len(&file)],
+            "先頭の ftyp + moov を init segment として返すこと"
+        );
+        assert_eq!(
+            reader.timescale(),
+            AUDIO_TIMESCALE,
+            "track の timescale を返すこと"
+        );
+        assert_eq!(reader.first_timestamp(), 0, "先頭 sample の DTS を返すこと");
     }
 }

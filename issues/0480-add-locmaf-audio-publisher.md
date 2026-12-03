@@ -1,7 +1,7 @@
 # moq-pub の LOCMAF 音声配信に対応する
 
 - Created: 2026-12-03
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -139,3 +139,15 @@ moq-pub の LOCMAF 配信は映像 track だけを対象にしている。音声
 - 映像 track の LOCMAF 配信。映像の issue で扱う。
 - 音声の再エンコード。`--audio-codec` / `--audio-bitrate` による変換はしない。
 - CMAF Header の途中変更 (sample entry の差し替え) と、映像の Group 長と音声の Group 長の一致。後者は LOCMAF-02 §3 が "typically" とするだけで MUST ではない。
+
+## 解決方法
+
+moq-pub が平文の CMAF 音声 track を LOCMAF packaging で配信できるようにした。
+
+- `--input-cmaf-audio <PATH>` を追加し、fMP4 の走査・chunk の組み立て・実時間ペーシングを映像の `--input-cmaf` と共通化した (`CmafKind` で track 種別を切り替える)。音声は handler `soun`、stsd の entry が 1 つ (`Opus` / `mp4a`)、track_ID の一致する trex を要求し、samplerate / channelcount が 0 の入力と保護された sample entry を英語のエラーで拒否する
+- 音声のカタログを `packaging: "locmaf"` / `packagingMetadata: "version=0.4"` / inline の initRef / `bitrate` にし、`streamMapping` と object-property の entry を持たない。Audio Config を Object property で送らない
+- 1 segment = 1 Group、1 chunk = 1 Object、Subgroup 0、Properties なしで送出し、group の先頭と `ChunkMismatch` の後と rawBoxes の直後は full header にする。PUBLISH、受信 SUBSCRIBE、`media_cache` で同じ bytes を使う
+- `--input-cmaf` と併用すると 2 track を 1 つのカタログで配信する。併用時は 2 つの入力の先頭 tfdt の差を検査して警告する
+- CLI は `--input-cmaf-audio` 単独のとき映像のキャプチャとエンコーダを開かず、`--input-mp4` / `--input-mp4-reencode` / `--no-audio` / `--audio-codec` / 明示 `--stream-mapping` との併用をエラーにする。入力から決まるオプションは警告して無視する
+- 購読者の stream reset では音声の writer と group 状態を手放し、次の group から開き直す。writer の終端失敗は session 終了に伴うものだけを握りつぶす
+- 実 fMP4 を使う単体テストと、moq-sub の LOCMAF 購読を購読側に使う `#[ignore]` 付きの E2E テスト (音声のみ / 映像と音声) を追加した

@@ -4,7 +4,8 @@
 //! `--input-mp4` を指定した場合はカメラ / マイクを使わず、MP4 ファイルの映像トラックを
 //! 再エンコードせずに PUBLISH する。`--input-mp4-reencode` を指定した場合は MP4 ファイルの
 //! 映像 / 音声をデコードして再エンコードして PUBLISH する。`--input-cmaf` を指定した場合は
-//! fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で PUBLISH する。
+//! fMP4 (CMAF) ファイルの映像トラックを、`--input-cmaf-audio` を指定した場合は音声トラックを
+//! LOCMAF packaging で PUBLISH する (併用すると 2 track を 1 つのカタログで配信する)。
 //! draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02、
 //! draft-einarsson-moq-locmaf-02 の LOCMAF packaging に準拠。
 //!

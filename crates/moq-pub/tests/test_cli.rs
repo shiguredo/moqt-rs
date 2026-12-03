@@ -503,3 +503,32 @@ fn input_cmaf_rejects_a_fairplay_protected_input() {
         "拒否理由に FairPlay が含まれること: {stdout}{stderr}"
     );
 }
+
+/// `--input-cmaf-audio` と `--input-mp4` が併用できないこと
+///
+/// 排他の検査は、映像の有効・無効を前提にする `--input-mp4` の検証より先に行う。
+/// そうしないと `--no-video` を指定していないのに `--no-video` のエラーになる。
+#[test]
+fn input_cmaf_audio_rejects_mixing_with_mp4_inputs() {
+    let (code, stdout, stderr) = run_with_env(
+        &[
+            "--url",
+            "moqt://127.0.0.1:4443#msf:moq-example--video",
+            "--input-cmaf-audio",
+            "audio-fmp4.mp4",
+            "--input-mp4",
+            "video.mp4",
+        ],
+        &[("RUST_LOG", "error")],
+    );
+    assert_eq!(code, Some(1), "異常終了すること: {stdout}{stderr}");
+    let output = format!("{stdout}{stderr}");
+    assert!(
+        output.contains("--input-cmaf-audio and --input-mp4"),
+        "併用できないことを示すこと: {output}"
+    );
+    assert!(
+        !output.contains("--no-video"),
+        "--no-video を指定していない入力で --no-video のエラーにしないこと: {output}"
+    );
+}

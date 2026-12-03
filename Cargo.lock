@@ -535,6 +535,7 @@ dependencies = [
  "shiguredo_libvpx",
  "shiguredo_moqt",
  "shiguredo_mp4",
+ "shiguredo_opus",
  "tokio",
  "tokio-metrics",
  "tokio-utils",
