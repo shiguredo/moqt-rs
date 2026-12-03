@@ -2,15 +2,17 @@
 
 - Created: 2026-11-23
 - Completed: {YYYY-MM-DD}
-- Branch: feature/add-cmsf-draft-01
+- Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-11-26
-- Refreshed: 2026-11-23
+- Refreshed: 2026-12-03
 
 ## 目的
 
-0467 でライブラリのカタログが cmaf packaging (CMSF-01) を扱えるようになる。本 issue では、moq-pub が CMAF で media を配信できるようにする。0472 の moq-sub と組み合わせれば、CMSF の送受信を example で確かめられる。
+0467 は closed で実装済みであり、ライブラリのカタログは cmaf packaging (CMSF-01) を扱える。本 issue では、moq-pub が CMAF で media を配信できるようにする。0472 の moq-sub と組み合わせれば、CMSF の送受信を example で確かめられる。
 
-前提は 0467 である。CMSF 対応全体の方針は 0467 を参照すること。配信開始時は [MSF-02 §11.3 (Initiating a broadcast)](../refs/moq/draft-ietf-moq-msf-02.txt) と [CMSF-01 §3.1 (Initialization headers)](../refs/moq/draft-ietf-moq-cmsf-01.txt) に従い、初期化ヘッダーを含む完全カタログを最初の映像・音声 Object より先に公開する。
+前提は 0467 (実装済み) と 0476 (moq-pub の LOCMAF 配信) である。CMSF 対応全体の方針は 0467 を参照すること。0476 が packaging と init segment の配管を先に実装し、本 issue はその配管を再利用する。
+
+配信開始時は [MSF-02 §11.3 (Initiating a broadcast)](../refs/moq/draft-ietf-moq-msf-02.txt) と [CMSF-01 §3.1 (Initialization headers)](../refs/moq/draft-ietf-moq-cmsf-01.txt) に従い、初期化ヘッダーを含む完全カタログを最初の映像・音声 Object より先に公開する。
 MSF-02 §11.3 の規範は「メディアの Object より先にカタログ track の Object を publish する」であり、初期化ヘッダーを `initDataList` に載せる要求は CMSF-01 §3.1 が定める。
 壁時計の同期 (prft) は 0473 で扱う。それまでは、moq-sub は cmaf の Object を `TimestampKind::MediaTime` として、届いた順に表示する。
 
@@ -18,7 +20,7 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
 
 ### moq-pub
 
-- `crates/moq-pub/src/catalog.rs` の `build_catalog` は、映像 / 音声とも `MsfPackaging::Loc` の track を作る。`alt_group` は設定しない。
+- `src/msf/catalog_builder.rs` の `build_catalog` は、映像 / 音声とも `MsfPackaging::Loc` の track を作る。`alt_group` は設定しない。moq-pub は `build_catalog_json` 経由で組み立てる。
   - `VideoTrackParams::video_config_in_objects` / `AudioTrackParams::audio_config_in_objects` が真の track には、type `object-property` の initDataList entry (`video-config` / `audio-config`、data は `0x0D` / `0x0F`) を指す initRef を載せる (MSF-02 §12.2)。
   - 2 つのフラグは、`pipeline.rs` の `prepare_catalog_tracks` が packaging によらずに決める。音声は常に真、`--input-mp4` の映像は常に真、エンコーダの映像は `VideoEncoder::carries_video_config` の値 (AV1 / H.264 / H.265 は真、VP8 / VP9 は偽) である。値は `CatalogVideoTrack` / `CatalogAudioTrack` を通って `build_catalog` に渡る。
   - `MsfTrack::init_ref` は track ごとに 1 つである。
@@ -41,7 +43,7 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
   - `group_id::allocate_initial_group_id` で Group ID を払い出し、`CatalogContext` を組み立てる。
   - `catalog::send_catalog` で main session の handle に直接送る。`send_catalog` は Skip をエラーにし、`prepare_catalog` は `?` でエラーを返すので、初回の送出が Pass しないと `run` が終わる。
   - `prepare_catalog_tracks` が借りる入力は、その後 `start_input_tasks` に渡されて消費される。
-- `CatalogContext` は、namespace / track 名 / 同期用メタデータ / 映像・音声の値を持つ。init data は持たない。
+- `CatalogContext` は、namespace / track 名 / 同期用メタデータ / 映像・音声の値を持つ。現状は init data を持たない。0476 が packaging と init segment の欄を足す。
 - FETCH / SUBSCRIBE への応答は、`run_publisher_loop` の中で行う。
   - 経路は `handle_notable_event` → `handle_publisher_request_event` → `serve_peer_request` である。
   - Object のない track への FETCH は、session 層 (`src/session/fetch.rs`) が INVALID_RANGE (`track has no published objects`) で拒否する。これは publisher 役の購読があり、Largest Object をまだ観測していない場合に限る。購読がないときは受理する。
@@ -81,11 +83,11 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
 - `crates/moq-pub/src/mp4.rs` の `Mp4VideoReader::open` は、最初の sample entry から codec 文字列と Video Config を取り出した後、sample entry 自体は保持しない。B フレームを含む MP4 は拒否する。
 - H.264 / H.265 のエンコーダは `allow_frame_reordering: Some(false)` で動かす。LOC 経路は、1 frame に 1 つの Timestamp だけを送る。
 
-### shiguredo_mp4 (2026.6.0-canary.2)
+### shiguredo_mp4 (2026.6.0-canary.3)
 
 - `Fmp4SegmentMuxer` の tfdt (`base_media_decode_time`) は、track ごとに 0 から始まり、`Sample.duration` の累積で進む。起点や各セグメントの tfdt を外から指定する API はない。track_ID は `tracks.len() + 1` で採番する。
 - `Fmp4SegmentMuxer::init_segment_bytes` は、`create_media_segment_metadata` に渡された sample の sample entry から init segment を作る。sample を 1 つも渡していなければ `EmptyTracks` を返す。
-  - init segment の ftyp は、major brand が `iso5`、compatible brands が `iso5` / `iso6` / `mp41` (と codec 由来の brand) である。
+  - init segment の ftyp は、既定 (`SegmentMuxerOptions::cmaf` を指定しない場合) では major brand が `iso5`、compatible brands が `iso5` / `iso6` / `mp41` (と codec 由来の brand) である。canary.3 は `cmaf` を指定すると `cmfc` / `cmfs` を出力できる。
   - trex の既定値は、duration / size / flags がいずれも 0 である。
 - `MoofBox` / `MfhdBox` / `TrafBox` / `TfhdBox` / `TfdtBox` / `TrunBox` / `MdatBox` と `SampleFlags::from_fields` は公開されている。
 - sample entry の構築関数として、`build_av01_box` / `build_avc1_box` / `build_hev1_box` / `build_hvc1_box` / `build_vp08_box` / `build_vp09_box` / `build_opus_box` / `build_mp4a_box` がある。`build_vp09_box` は、keyframe または intra-only frame の header を要求する。
@@ -104,6 +106,7 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
 ### CLI と Object の形
 
 - CLI に `--packaging <loc|cmaf>` を追加する。既定は `loc` である。cmaf は、moq-pub が扱う全 codec (AV1 / H.264 / H.265 / VP8 / VP9 / Opus / AAC) を対象にする。
+  - 0476 が追加する `--input-cmaf` は packaging を `locmaf` に固定する。`--input-cmaf` と `--packaging` の併用は英語のエラーにする。`--packaging` の値集合に `locmaf` を含めない (`--input-cmaf` だけが locmaf を選ぶ)。
 - cmaf の Object は 1 sample 分の CMAF chunk とし、LOC と同じく 1 sample を 1 Object にする。
   - 映像は 1 GOP を 1 Group とし、Group 先頭の Object を keyframe にする。Group の境界と CMAF Fragment の境界は一致する。
     - CMSF §3.4 が求めるのは「Group が SAP type 1 か 2 の Object で始まること」であり、SAP type 2 は先行ピクチャを許すため keyframe より広い。
@@ -159,10 +162,10 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
   - VP9:
     - keyframe の frame header を `bitstream::vp9::parse_frame_header` で解析して `build_vp09_box` に渡す。
     - `Vp9SampleEntryConfig` の width / height には、header の幅と高さを入れる。`level` は `LEVEL_UNDEFINED` (0) とし、色特性は VP8 と同じく 2 (unspecified) とする。
-  - Opus: OpusHead を組むときと同じ値を `OpusSampleEntryConfig` に入れる。moq-pub の `encoder/opus.rs` の `build_opus_head` に合わせ、チャンネル数と入力サンプルレートはエンコーダ設定の値、pre_skip と output_gain は 0 とする。OpusHead のバイト列を解析する必要はない。
+  - Opus: OpusHead を組むときと同じ値を `OpusSampleEntryConfig` に入れる。moq-pub の `encoder/audio.rs` の `audio_config` が使う `OpusHead::new` に合わせ、チャンネル数と入力サンプルレートはエンコーダ設定の値、pre_skip と output_gain は 0 とする。OpusHead のバイト列を解析する必要はない。
   - AAC:
     - エンコーダの AudioSpecificConfig を `bitstream::aac::parse_audio_specific_config` で解析し、`build_mp4a_box` に渡す。
-    - `Mp4aSampleEntryConfig` は、`es_id` を `EsDescriptor::MIN_ES_ID`、`buffer_size_db` を 0、`max_bitrate` / `avg_bitrate` を `config.audio_bitrate` (CLI の値で単位は kbps) を 1000 倍した bps とする (実装判断)。既存の `encoder/aac.rs` や `catalog.rs` も同じく 1000 倍して bps に換算している。
+    - `Mp4aSampleEntryConfig` は、`es_id` を `EsDescriptor::MIN_ES_ID`、`buffer_size_db` を 0、`max_bitrate` / `avg_bitrate` を `config.audio_bitrate` (CLI の値で単位は kbps) を 1000 倍した bps とする (実装判断)。既存の `encoder/aac.rs` と `src/msf/catalog_builder.rs` も同じく 1000 倍して bps に換算している。
 - 配信中に sample entry が最初のものから変わった場合は、英語のエラーログを出して終了する。init segment を差し替えると、独立カタログの再送と購読側の再初期化が必要になり、本 issue の範囲を超えるためである。
   - 検出は、live capture と `--input-mp4-reencode` の映像の keyframe ごとに行う。その keyframe から上の方法で組み直した sample entry を、最初のものと比べる (`SampleEntry` は `PartialEq` を実装している)。
   - `--input-mp4` のパススルーでは検出しない。元の MP4 の sample entry を使い、`Mp4VideoReader::open` が sample entry を 1 種類に限るためである。組み直した entry は元の entry と一致しない (unknown box や compressorname の違い、`hev1` が `hvc1` になる) ので、比べると誤って終了してしまう。
@@ -215,7 +218,7 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
      - filter の結果と送出の結果を分けて取り出せるようにする。正常な送出とは、filter が Pass で、Object の書き込みと `finish` が成功したことを指す。
        - 現状の `SubgroupWriter::write_object` (`crates/moq-pub/src/stream_writer.rs`) は、filter を通った後の SUBGROUP_HEADER や payload の送信が失敗すると、`Err` だけを返して Pass を捨てる。
        - そこで、filter の結果と送出の結果を両方返すメソッドを `SubgroupWriter` に追加する。既存の `write_object` はそのメソッドを使って現状と同じ戻り値を返し、media 経路などの他の呼び出し元の挙動は変えない。
-       - `catalog::publish_catalog_object` は追加したメソッドを使い、`finish` の失敗も含めて、filter の結果と送出エラーを分けて返す。loc の初回送出の `catalog::send_catalog` もこの関数を使うので、戻り値の変更に追従させる (Skip をエラーにする挙動は変えない)。
+       - `catalog::publish_catalog_object` は追加したメソッドを使い、`finish` の失敗も含めて、filter の結果と送出エラーを分けて返す。`catalog::send_catalog` は既に `publish_catalog_object` を使っているので、戻り値の変更に追従させる (Skip をエラーにする挙動は変えない)。
      - `republish_catalog_at_group` と `republish_catalog_at_next_group` は、上の結果型を返すように変える。
        - PUBLISH 側の送出エラーがあれば、現状どおり受信 SUBSCRIBE の購読者への送出を行わずに返す (`.await?` と同じ順序)。
        - 受信 SUBSCRIBE 側の送出エラーは、現状どおりログにして続ける。
@@ -245,7 +248,7 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
   - 同じ関数の中で行う PUBLISH の張り直しは、確定前も行う。具体的には、`republish_request_on_current_session` の新しい PUBLISH / `catalog_request_id` の差し替え / 旧 request への PUBLISH_DONE と、`handle_migrated_catalog` の PUBLISH_DONE / `catalog_request_id` / `catalog_publish_target` の更新である。確定時の送出は、その時点の送り先に向かう。
   - `cat_tokens_changed` のときの作り直しも、確定前は飛ばす。確定時の手順 2 が、その時点の `cat_tokens` で組み立てる。`replace_with_migrated_session` は確定前も `config.url` を更新する。
   - session 単位の移行では、移行先の session も未確定の状態のまま続け、確定した時点でカタログを送る。
-- カタログの状態の判断は、I/O を持たない型に切り出す。既存の `gop::GopTracker` と同じく、その型の単体テストで状態遷移を固定する。疑似キャプチャの入力とイベントの到着順は `run_publisher_loop` の `select!` で決まらず、モックも使えない (AGENTS.md) ためである。型が持つ判断は次のとおりである。
+- カタログの状態の判断は、I/O を持たない型に切り出す。既存の `shiguredo_moqt::msf::group::GopTracker` と同じく、その型の単体テストで状態遷移を固定する。疑似キャプチャの入力とイベントの到着順は `run_publisher_loop` の `select!` で決まらず、モックも使えない (AGENTS.md) ためである。型が持つ判断は次のとおりである。
   - 確定の契機: 有効な track ごとに最初の sample を記録し、未確定 (`json` がない) のときだけ、全部揃ったかを返す
   - カタログを送ってよいか・作り直してよいか: `json` があるか。送り直しの 5 経路と、`cat_tokens_changed` のときの作り直しが参照する
   - `location` と初回送出完了の更新: 送出の結果型を受けて、それぞれの規則で更新する
@@ -258,9 +261,9 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
 - 確定後は、init segment を `initDataList` の `inline` entry に Base64 で入れ、track の `initRef` から参照する。
   - cmaf の track は Video Config / Audio Config を Object property で送らない (cmaf の Object には LOC property を付けない)。そのため MSF-02 §12.2 の object-property の initRef は掛からず、object-property の initDataList entry とそれを指す initRef は載せない。
   - 1 つの track が持てる initRef は 1 つ (MSF-02 §5.2.14) なので、cmaf の track の initRef は CMSF-01 §3.1 の inline entry だけを指す。0467 は、cmaf の track の initRef が inline 以外の entry を指すカタログを `InvalidCatalog` にする。
-  - moq-pub は Base64 の crate に依存していないので、`base64ct` を加える (shiguredo-rust の選定に従う)。
+  - init segment の Base64 化はルート crate の `build_catalog_json` が行う (0476 の配管。ルート crate は `base64ct` を既に依存に持つ)。moq-pub に Base64 の crate は追加しない。
   - catalog の track には `packaging: "cmaf"` と `initRef` を載せる。`CatalogContext` が init segment を持つので、`cat_tokens_changed` で作り直すカタログにも initDataList と initRef が載る。
-  - packaging によるカタログの分岐は、`catalog::build_catalog` まで packaging を渡して行う。`build_catalog` は現在 `MsfPackaging::Loc` と `streamMapping` の設定を固定しているため、`VideoTrackParams` / `AudioTrackParams` に packaging を足して次のように分ける。
+  - packaging によるカタログの分岐は、`shiguredo_moqt::msf::catalog_builder::build_catalog_json` まで packaging を渡して行う。0476 が `VideoTrackParams` / `AudioTrackParams` に packaging と init segment の欄を足し、`build_catalog_json` を loc / locmaf で分ける。本 issue はその分岐に cmaf を足す。
     - `loc`: 現状どおり `MsfPackaging::Loc`、`packagingMetadata` に `streamMapping`、`video_config_in_objects` / `audio_config_in_objects` が真の track に object-property の initRef を載せる。
     - `cmaf`: `MsfPackaging::Cmaf`、`packagingMetadata` を載せない、`video_config_in_objects` / `audio_config_in_objects` を常に偽にして object-property の entry と initRef を載せない、track ごとに inline entry を 1 つ `initDataList` に載せてその track の `initRef` から指す。
     - 映像と音声で inline entry は分ける (track ごとに init segment が異なる)。
@@ -270,7 +273,8 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
 
 - prft による壁時計の同期 (0473)
 - init segment の ftyp に CMAF の brand を付けること
-  - CMAF 本体 (ISO/IEC 23000-19) が `refs/` になく、CMAF header の brand 要件を確認できない。そのため `Fmp4SegmentMuxer` の ftyp のまま送る。
+  - canary.3 には `SegmentMuxerOptions::cmaf` があり、`cmfc` / `cmfs` を出力できる。
+  - CMAF 本体 (ISO/IEC 23000-19) が `refs/` になく、CMAF header の brand 要件を確認できない。そのため本 issue では既定の ftyp (`iso5`) のまま送る。
   - brand の扱いは、CMAF 本体を確認したうえで別 issue にする。
 - 配信中の sample entry の変更 (init segment の差し替え)
 - SAP Type timeline track と Content Protection の発行
@@ -303,6 +307,7 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
 - 配信中の sample entry の変化を検出する関数を、単体テストで固定すること (同じ設定の keyframe では変化なし、SPS や解像度が変わった keyframe では変化あり)
 - 確定後の結果 (カタログの内容と FETCH への応答) を `peer_integration_tests` で確認すること。
 - `--stream-mapping` を明示して `--packaging cmaf` と併用すると、エラーになること。
+- `--input-cmaf` と `--packaging` を併用すると英語のエラーになること。0476 の `--input-cmaf` (locmaf) の挙動が変わらないこと。
 - sample entry について、次のとおりになること。
   - `--input-mp4` で、sample entry が 2 種類以上ある MP4 を cmaf では拒否すること
   - 配信中に sample entry が変わったら、英語のエラーで終了すること
