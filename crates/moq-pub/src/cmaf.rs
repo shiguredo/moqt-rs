@@ -345,7 +345,7 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
     // WEBCODECS-CODEC-REGISTRY §4 は VP8 の登録名を `vp8` と定める。sample entry から
     // 導いた文字列は ISO BMFF の fourcc (`vp08.00.00.08`) になるため、カタログには
     // 登録名で載せる。
-    let codec = if codec.starts_with("vp08") {
+    let codec = if codec == "vp08" || codec.starts_with("vp08.") {
         "vp8".to_string()
     } else {
         codec

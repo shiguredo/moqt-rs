@@ -104,7 +104,7 @@ pub fn is_locmaf_packaging(track: &MsfTrack) -> bool {
         && track.content_protection_ref_ids.is_none()
 }
 
-/// media として購読してよい loc 系列 (loc / locmaf) の track か
+/// loc 系列 (loc / locmaf) の packaging を持つ track か
 ///
 /// `loc` packaging は draft-ietf-moq-msf-02 §4.1 (LOC packaging) の従来の packaging であり、
 /// `locmaf` packaging は同じ source の Object payload だけを LOCMAF に変えたものである

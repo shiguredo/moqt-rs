@@ -23134,12 +23134,29 @@ mod tests {
             let (init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
             let catalog = locmaf_catalog(&init);
             let mut track = locmaf_video_track();
-            // LOCMAF では streamMapping を解釈しない
+            // LOCMAF では streamMapping を解釈しない。packagingMetadata は `;` 区切り
+            // であるため、値が実際に解釈される場合は object モードになる文字列を入れる
             track.packaging_metadata =
-                Some(format!("version={LOCMAF_VERSION},streamMapping=object"));
+                Some(format!("version={LOCMAF_VERSION};streamMapping=object"));
+            assert!(
+                track
+                    .stream_mapping()
+                    .expect("catalog としては解釈できること")
+                    == StreamMapping::Object,
+                "catalog としては streamMapping が解釈できること"
+            );
             let info = extract_video_info(&track, &test_namespace("moq-example"), &catalog)
                 .expect("LOCMAF の情報を取り出せること")
                 .expect("initRef が inline なので購読対象に残ること");
+            assert_eq!(
+                info.locmaf
+                    .as_ref()
+                    .expect("再構成情報を持つこと")
+                    .track_defaults()
+                    .timescale,
+                TIMESCALE,
+                "packagingMetadata は version を保ったままであること"
+            );
             let locmaf = info.locmaf.as_ref().expect("再構成情報を持つこと");
             assert_eq!(
                 locmaf.track_defaults().timescale,
