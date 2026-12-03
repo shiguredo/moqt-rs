@@ -1,7 +1,7 @@
 # CMSF の Content Protection をカタログで扱う
 
 - Created: 2026-11-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -132,3 +132,15 @@ key 名の出典は次のとおりである。
 - `docs/msf.md` の CMSF の節に、Content Protection の扱い、delta update で root の `contentProtections` を拒否する判断、clone / update 断片の track-level `contentProtections` の扱い (cmaf / locmaf と明示した断片と packaging を省略した断片は拒否し、それ以外は無視する)、Authorization URL と Robustness を実装しない判断、範囲外の項目を追記すること。
   - 既存の SAP starting type と Content Protection の scope に関する cmaf 限定の記述は cmaf / locmaf に揃えること。initRef の inline 必須など cmaf 固有の規則は locmaf に広げないこと。
 - `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+CMSF-01 §4 の Content Protection を `src/msf.rs` の型として実装した。
+
+- `CmsfContentProtection` / `CmsfDrmSystem` / `CmsfDrmUrl` / `CmsfScheme` を追加し、`MsfCatalog::content_protections` と `MsfTrack` / `MsfCloneTrack` の `content_protection_ref_ids` を持たせた
+- `refID` の一意性、必須フィールド、`defaultKID` の非空、`scheme` の値域 (`cenc` / `cbcs`)、UUID の `8-4-4-4-12` 表記、`pssh` の Base64、FairPlay の `certURL` 必須を decode と完全カタログの encode の両方で検証する。追加で空の `refID` と空の `drmSystem.url` も拒否する (実装判断)
+- `contentProtectionRefIDs` は cmaf / locmaf の track でだけ解釈する。空配列と解決できない参照は完全カタログの decode / encode と delta 適用後 (tracks / publishTracks) に拒否する。cmaf / locmaf 以外の track では decode で捨て、encode で拒否する。clone / update の断片は packaging を省略した場合に継承の解決後まで判断を保留する
+- track-level の `contentProtections` と delta update の root の `contentProtections` を拒否する
+- `CmsfDrmUrl` と `CmsfDrmSystem` の `Debug` を手書きし、`url` と `pssh` の値を伏せてバイト長だけを表示する
+- `tests/test_msf/content_protection.rs` を新設し、CMSF-01 §5.2 / §5.3 の例の往復を含む 44 件で固定した。`pbt/tests/prop_msf.rs` の生成器に `contentProtections` と `contentProtectionRefIDs` を追加し、参照解決を満たす組み合わせを生成する
+- `docs/msf.md` の CMSF の節に Content Protection の扱い、delta update で root の `contentProtections` を拒否する判断、clone / update 断片の扱い、Authorization URL / Robustness を実装しない判断、範囲外を追記した。SAP starting type と Content Protection の cmaf 限定の記述を cmaf / locmaf に揃え、initRef の `inline` 必須は cmaf に限定した

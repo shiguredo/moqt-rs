@@ -2,6 +2,7 @@ use shiguredo_moqt::{
     error::MessageError,
     message::common::TrackNamespace,
     msf::{
+        CMSF_FAIRPLAY_SYSTEM_ID, CmsfContentProtection, CmsfDrmSystem, CmsfDrmUrl, CmsfScheme,
         MSF_VERSION, MsfAuthInfo, MsfBuffers, MsfCatalog, MsfCatalogDocument, MsfCloneTrack,
         MsfCompression, MsfDeltaOperation, MsfDeltaUpdate, MsfDependency, MsfEventIndex,
         MsfEventTimeline, MsfEventTimelineEntry, MsfInitData, MsfInitDataKind, MsfMediaTimeline,
@@ -32,6 +33,7 @@ fn full_doc(
         tracks,
         publish_tracks,
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list,
     })
 }
@@ -116,3 +118,6 @@ mod cmaf_packaging;
 
 #[path = "test_msf/locmaf_packaging.rs"]
 mod locmaf_packaging;
+
+#[path = "test_msf/content_protection.rs"]
+mod content_protection;

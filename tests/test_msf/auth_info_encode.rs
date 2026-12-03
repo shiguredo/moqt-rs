@@ -19,6 +19,7 @@ fn auth_info_non_utf8_value_rejected_on_encode() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     assert!(
@@ -47,6 +48,7 @@ fn auth_info_non_utf8_value_in_publish_tracks_rejected_on_encode() {
         tracks: Vec::new(),
         publish_tracks: vec![track],
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     assert!(
@@ -75,6 +77,7 @@ fn auth_info_non_json_value_rejected_on_encode() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     assert!(

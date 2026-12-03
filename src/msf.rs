@@ -57,6 +57,12 @@ pub mod variant;
 /// この仕様は将来変更される可能性がある。
 pub const MSF_VERSION: &str = "draft-02";
 
+/// FairPlay Streaming の DRM システム ID (draft-ietf-moq-cmsf-01 Table 4)
+///
+/// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): このシステム ID の entry は
+/// `certURL` を必須とする。
+pub const CMSF_FAIRPLAY_SYSTEM_ID: &str = "94ce86fb-07ff-4f43-adb8-93d2fa968ca2";
+
 /// moq-secure-objects が定義する cipher suite (draft-ietf-moq-msf-02 §5.2.39 (Cipher suite))
 const SUPPORTED_CIPHER_SUITES: [&str; 3] = [
     "aes-128-gcm-sha256",
@@ -954,6 +960,13 @@ pub struct MsfTrack {
     /// 先頭の Object (SAP type 1 か 2) が含まれるため 1 以上に限る。上限は課さない
     /// (SAP type の値域を定める ISO/IEC 14496-12 を根拠資料にしていないため)。
     pub max_obj_sap_starting_type: Option<u64>,
+    /// Content Protection の参照 ID 一覧
+    /// (draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs))
+    ///
+    /// CMSF の track-level フィールド。値がある track は暗号化されている。キーがない
+    /// 状態と空配列は別であり、cmaf / locmaf の track の空配列は拒否する。
+    /// cmaf / locmaf 以外の track では decode で捨て、encode で拒否する。
+    pub content_protection_ref_ids: Option<Vec<String>>,
 }
 
 impl core::fmt::Debug for MsfTrack {
@@ -1005,6 +1018,7 @@ impl core::fmt::Debug for MsfTrack {
             accessibility,
             max_grp_sap_starting_type,
             max_obj_sap_starting_type,
+            content_protection_ref_ids,
         } = self;
         f.debug_struct("MsfTrack")
             .field("name", name)
@@ -1052,6 +1066,7 @@ impl core::fmt::Debug for MsfTrack {
             .field("accessibility", accessibility)
             .field("max_grp_sap_starting_type", max_grp_sap_starting_type)
             .field("max_obj_sap_starting_type", max_obj_sap_starting_type)
+            .field("content_protection_ref_ids", content_protection_ref_ids)
             .finish()
     }
 }
@@ -1105,6 +1120,7 @@ impl MsfTrack {
             accessibility: Vec::new(),
             max_grp_sap_starting_type: None,
             max_obj_sap_starting_type: None,
+            content_protection_ref_ids: None,
         }
     }
 
@@ -1210,6 +1226,7 @@ struct TrackJsonParts<'a> {
     accessibility: Option<&'a [MsfAccessibility]>,
     max_grp_sap_starting_type: Option<u64>,
     max_obj_sap_starting_type: Option<u64>,
+    content_protection_ref_ids: Option<&'a [String]>,
     is_clone: bool,
 }
 
@@ -1375,6 +1392,14 @@ fn write_track_json(
     if let Some(v) = p.max_obj_sap_starting_type {
         f.member("maxObjSapStartingType", v)?;
     }
+    // draft-ietf-moq-cmsf-01 §4.1.2: key の有無が暗号化の有無を表すため、
+    // 空配列でも値があれば書き出す。
+    if let Some(ids) = p.content_protection_ref_ids {
+        f.member(
+            "contentProtectionRefIDs",
+            nojson::array(|f| f.elements(ids.iter())),
+        )?;
+    }
     Ok(())
 }
 
@@ -1430,6 +1455,7 @@ impl DisplayJson for MsfTrack {
                     accessibility: Some(self.accessibility.as_slice()),
                     max_grp_sap_starting_type: self.max_grp_sap_starting_type,
                     max_obj_sap_starting_type: self.max_obj_sap_starting_type,
+                    content_protection_ref_ids: self.content_protection_ref_ids.as_deref(),
                     is_clone: false,
                 },
             )
@@ -1571,6 +1597,12 @@ pub struct MsfCloneTrack {
     /// 扱いは [`Self::max_grp_sap_starting_type`] と同じ。大小関係は片方の値を親から継承
     /// し得るため断片では検証せず、継承の解決後だけ判定する。
     pub max_obj_sap_starting_type: Option<u64>,
+    /// Content Protection の参照 ID 一覧 (draft-ietf-moq-cmsf-01 §4.1.2) - None は親から継承
+    ///
+    /// 扱いは [`Self::max_grp_sap_starting_type`] と同じ。packaging を省略した断片では
+    /// 継承の解決後まで判断を保留し、cmaf / locmaf 以外と明示した断片では decode で捨て、
+    /// encode で拒否する。
+    pub content_protection_ref_ids: Option<Vec<String>>,
 }
 
 impl core::fmt::Debug for MsfCloneTrack {
@@ -1623,6 +1655,7 @@ impl core::fmt::Debug for MsfCloneTrack {
             accessibility,
             max_grp_sap_starting_type,
             max_obj_sap_starting_type,
+            content_protection_ref_ids,
         } = self;
         f.debug_struct("MsfCloneTrack")
             .field("name", name)
@@ -1671,6 +1704,7 @@ impl core::fmt::Debug for MsfCloneTrack {
             .field("accessibility", accessibility)
             .field("max_grp_sap_starting_type", max_grp_sap_starting_type)
             .field("max_obj_sap_starting_type", max_obj_sap_starting_type)
+            .field("content_protection_ref_ids", content_protection_ref_ids)
             .finish()
     }
 }
@@ -1728,6 +1762,7 @@ impl MsfCloneTrack {
             accessibility: None,
             max_grp_sap_starting_type: None,
             max_obj_sap_starting_type: None,
+            content_protection_ref_ids: None,
         }
     }
 }
@@ -1784,6 +1819,7 @@ impl DisplayJson for MsfCloneTrack {
                     accessibility: self.accessibility.as_deref(),
                     max_grp_sap_starting_type: self.max_grp_sap_starting_type,
                     max_obj_sap_starting_type: self.max_obj_sap_starting_type,
+                    content_protection_ref_ids: self.content_protection_ref_ids.as_deref(),
                     is_clone: true,
                 },
             )
@@ -1882,6 +1918,17 @@ impl MsfCloneTrack {
                 )
             } else {
                 (None, None)
+            };
+        // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 扱いは
+        // maxGrpSapStartingType / maxObjSapStartingType と同じ。継承を解決した後の
+        // packaging が cmaf / locmaf のときだけ値を残し、それ以外では捨てる。
+        // 空配列は validate_full_track が継承解決後に拒否する。
+        let content_protection_ref_ids =
+            if matches!(packaging, MsfPackaging::Cmaf | MsfPackaging::Locmaf) {
+                self.content_protection_ref_ids
+                    .or_else(|| parent.content_protection_ref_ids.clone())
+            } else {
+                None
             };
         // clone 自身の namespace 指定が無ければ親の namespace を継承する
         let namespace = self.namespace.or_else(|| parent.namespace.clone());
@@ -2000,6 +2047,7 @@ impl MsfCloneTrack {
             accessibility,
             max_grp_sap_starting_type,
             max_obj_sap_starting_type,
+            content_protection_ref_ids,
         };
         // add 経路 (validate_full_track) と揃える。clone の継承結果にも
         // §5.2.33 (Language) などの検証を適用し、encode 時まで不正に気付けない
@@ -2072,6 +2120,165 @@ impl DisplayJson for MsfRemoveTrack {
     }
 }
 
+/// CENC の保護スキーム (draft-ietf-moq-cmsf-01 §4.1.1.3 (Scheme))
+///
+/// CMSF が許容するのは `cenc` と `cbcs` だけである。`cbc1` / `cens` は
+/// Table 3 にないため扱わない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmsfScheme {
+    /// AES-CTR の full sample / subsample 暗号化 ("cenc")
+    Cenc,
+    /// AES-CBC のパターン暗号化 ("cbcs")
+    Cbcs,
+}
+
+impl CmsfScheme {
+    /// JSON に書く値を返す
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cenc => "cenc",
+            Self::Cbcs => "cbcs",
+        }
+    }
+
+    /// JSON の値から解釈する
+    fn from_scheme_str(s: &str) -> Result<Self, MessageError> {
+        match s {
+            "cenc" => Ok(Self::Cenc),
+            "cbcs" => Ok(Self::Cbcs),
+            other => Err(MessageError::InvalidCatalog(format!(
+                "unknown content protection scheme '{other}'"
+            ))),
+        }
+    }
+}
+
+impl DisplayJson for CmsfScheme {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> core::fmt::Result {
+        f.value(self.as_str())
+    }
+}
+
+/// DRM システムの URL (draft-ietf-moq-cmsf-01 §4.1.1.4.2〜§4.1.1.4.4)
+///
+/// `url` は必須で、JSON key `type` は任意である。Rust の予約語のためフィールド名は
+/// `kind` にしている ([`MsfInitData`] と同じ流儀)。
+///
+/// `Debug` は `url` の値を伏せ、バイト長だけを表示する。URL は認証トークンを含み得る
+/// ためで、[`MsfAuthInfo`] や [`MsfTrack::connection_uri`] と同じ扱いである。
+#[derive(Clone, PartialEq, Eq)]
+pub struct CmsfDrmUrl {
+    /// URL
+    pub url: String,
+    /// JSON key `type`
+    pub kind: Option<String>,
+}
+
+impl core::fmt::Debug for CmsfDrmUrl {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // フィールドを追加したときに表示漏れをコンパイラが検出できるよう、`..` を使わずに分解する
+        let Self { url, kind } = self;
+        f.debug_struct("CmsfDrmUrl")
+            .field("url", &url.len())
+            .field("kind", kind)
+            .finish()
+    }
+}
+
+impl DisplayJson for CmsfDrmUrl {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> core::fmt::Result {
+        f.object(|f| {
+            f.member("url", self.url.as_str())?;
+            if let Some(ref kind) = self.kind {
+                f.member("type", kind.as_str())?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Content Protection の DRM システム記述 (draft-ietf-moq-cmsf-01 §4.1.1.4 (DRM System))
+///
+/// `Debug` は `pssh` の値を伏せ、バイト長だけを表示する。PSSH は DRM 固有の初期化データ
+/// であり、値をログに残す必要がないためである。
+#[derive(Clone, PartialEq, Eq)]
+pub struct CmsfDrmSystem {
+    /// DRM システム ID (UUID 文字列)
+    pub system_id: String,
+    /// ライセンスサーバーの URL
+    pub la_url: Option<CmsfDrmUrl>,
+    /// 証明書サーバーの URL
+    pub cert_url: Option<CmsfDrmUrl>,
+    /// Base64 の PSSH box
+    pub pssh: Option<String>,
+}
+
+impl core::fmt::Debug for CmsfDrmSystem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // フィールドを追加したときに表示漏れをコンパイラが検出できるよう、`..` を使わずに分解する
+        let Self {
+            system_id,
+            la_url,
+            cert_url,
+            pssh,
+        } = self;
+        f.debug_struct("CmsfDrmSystem")
+            .field("system_id", system_id)
+            .field("la_url", la_url)
+            .field("cert_url", cert_url)
+            .field("pssh", &pssh.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+impl DisplayJson for CmsfDrmSystem {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> core::fmt::Result {
+        f.object(|f| {
+            f.member("systemID", self.system_id.as_str())?;
+            if let Some(ref v) = self.la_url {
+                f.member("laURL", v)?;
+            }
+            if let Some(ref v) = self.cert_url {
+                f.member("certURL", v)?;
+            }
+            if let Some(ref v) = self.pssh {
+                f.member("pssh", v.as_str())?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// カタログ root の Content Protection エントリ (draft-ietf-moq-cmsf-01 §4.1.1)
+///
+/// track は `contentProtectionRefIDs` でこのエントリの `refID` を参照する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmsfContentProtection {
+    /// エントリを識別する一意な ID
+    pub ref_id: String,
+    /// 既定の KID (UUID 文字列) の一覧
+    pub default_kids: Vec<String>,
+    /// 保護スキーム
+    pub scheme: CmsfScheme,
+    /// DRM システム
+    pub drm_system: CmsfDrmSystem,
+}
+
+impl DisplayJson for CmsfContentProtection {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> core::fmt::Result {
+        f.object(|f| {
+            f.member("refID", self.ref_id.as_str())?;
+            f.member(
+                "defaultKID",
+                nojson::array(|f| f.elements(self.default_kids.iter())),
+            )?;
+            f.member("scheme", self.scheme)?;
+            f.member("drmSystem", &self.drm_system)?;
+            Ok(())
+        })
+    }
+}
+
 /// Full カタログ (draft-ietf-moq-msf-02 §5.1 (Root Catalog Fields))
 ///
 /// `removed_tracks` は delta update の検証のための内部状態であり、JSON には含まれない。
@@ -2093,6 +2300,12 @@ pub struct MsfCatalog {
     pub publish_tracks: Vec<MsfTrack>,
     /// 初期化データ一覧 (draft-ietf-moq-msf-02 §5.1.7 (Initialization Data List))
     pub init_data_list: Vec<MsfInitData>,
+    /// Content Protection の一覧 (draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections))
+    ///
+    /// root のフィールドであり、track は `contentProtectionRefIDs` で参照する。
+    /// delta update の root には置けない (§5.3)。cmaf / locmaf 以外の track では
+    /// 解釈しない。
+    pub content_protections: Vec<CmsfContentProtection>,
     /// 削除済みトラックの履歴 (キーは解決済みの (Track Namespace, Track Name バイト列))
     ///
     /// draft-ietf-moq-msf-02 §5.2.8 (Is Live): "A True value MUST never follow a False value."
@@ -2338,7 +2551,7 @@ impl MsfCatalog {
     /// 空のカタログを作成する
     ///
     /// version は対応バージョン ([`MSF_VERSION`]) とし、tracks / publishTracks /
-    /// initDataList / removedTracks は空とする。
+    /// initDataList / contentProtections / removedTracks は空とする。
     pub fn new() -> Self {
         Self {
             version: MSF_VERSION.to_string(),
@@ -2347,6 +2560,7 @@ impl MsfCatalog {
             tracks: Vec::new(),
             publish_tracks: Vec::new(),
             init_data_list: Vec::new(),
+            content_protections: Vec::new(),
             removed_tracks: hashbrown::HashMap::new(),
         }
     }
@@ -2367,6 +2581,14 @@ impl DisplayJson for MsfCatalog {
             }
             if self.is_complete {
                 f.member("isComplete", true)?;
+            }
+            // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root の配列。
+            // 空のときは出力しない (Optional)。
+            if !self.content_protections.is_empty() {
+                f.member(
+                    "contentProtections",
+                    nojson::array(|f| f.elements(self.content_protections.iter())),
+                )?;
             }
             f.member("tracks", nojson::array(|f| f.elements(self.tracks.iter())))?;
             // draft-ietf-moq-msf-02 §5.1.5 (Publish tracks): 空配列のときは出力しない
@@ -2885,6 +3107,13 @@ impl MsfCatalog {
         // draft-ietf-moq-msf-02 §5.2.14 (Initialization reference): 適用後の tracks /
         // publishTracks の initRef が initDataList の id を指すこと。
         validate_init_refs(&self.tracks, &self.publish_tracks, &self.init_data_list)?;
+        // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs):
+        // delta で追加した track の参照も、基底カタログの entry に対して解決できること。
+        validate_content_protection_refs(
+            &self.tracks,
+            &self.publish_tracks,
+            &self.content_protections,
+        )?;
         // draft-ietf-moq-msf-02 §5.2.15 (Dependencies): 適用後の catalog 全体で解決できること
         validate_catalog_dependencies(&self.tracks, &self.publish_tracks)?;
         validate_media_timeline_dependencies(&self.tracks, &self.publish_tracks)?;
@@ -4420,6 +4649,21 @@ fn validate_full_track(track: &MsfTrack) -> Result<(), MessageError> {
         )?;
     }
 
+    // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): cmaf / locmaf の
+    // track では空配列を拒否し、それ以外の track に値があれば拒否する。参照の解決は
+    // カタログ全体を見る validate_content_protection_refs が行う。
+    if matches!(track.packaging, MsfPackaging::Cmaf | MsfPackaging::Locmaf) {
+        validate_content_protection_ref_ids_not_empty(
+            &track.name,
+            track.content_protection_ref_ids.as_deref(),
+        )?;
+    } else {
+        reject_content_protection_ref_ids_when_not_cmaf_or_locmaf(
+            &track.name,
+            track.content_protection_ref_ids.as_deref(),
+        )?;
+    }
+
     validate_media_track_fields(track)
 }
 
@@ -4511,6 +4755,24 @@ fn validate_clone_track_fragment(track: &MsfCloneTrack) -> Result<(), MessageErr
         // packaging 省略時は親の継承解決まで判断を保留する
         CmsfFieldScope::PackagingUnknown => {}
     }
+    // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): packaging を
+    // cmaf / locmaf と明示した断片の空配列はここで拒否する。それ以外と明示した断片は
+    // 値を捨てる (decode_clone_track と同じ)。省略した断片は継承の解決後に判定する。
+    match cmsf_field_scope(track.packaging.as_ref()) {
+        CmsfFieldScope::CmafOrLocmaf => {
+            validate_content_protection_ref_ids_not_empty(
+                &track.name,
+                track.content_protection_ref_ids.as_deref(),
+            )?;
+        }
+        CmsfFieldScope::NotCmafOrLocmaf => {
+            reject_content_protection_ref_ids_when_not_cmaf_or_locmaf(
+                &track.name,
+                track.content_protection_ref_ids.as_deref(),
+            )?;
+        }
+        CmsfFieldScope::PackagingUnknown => {}
+    }
     Ok(())
 }
 
@@ -4575,10 +4837,19 @@ fn validate_full_catalog_for_encode(catalog: &MsfCatalog) -> Result<(), MessageE
         validate_init_data(entry)?;
     }
     validate_init_data_list_unique(&catalog.init_data_list)?;
+    // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): 手組みのカタログでも
+    // decode できない entry を出力しないよう、decode と同じ検証を行う。
+    validate_content_protections(&catalog.content_protections)?;
     validate_init_refs(
         &catalog.tracks,
         &catalog.publish_tracks,
         &catalog.init_data_list,
+    )?;
+    // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 参照の解決
+    validate_content_protection_refs(
+        &catalog.tracks,
+        &catalog.publish_tracks,
+        &catalog.content_protections,
     )?;
     // 完全カタログの encode はカタログトラックの namespace を受け取らないため、継承先を
     // 解決しない検証になる (decode と同じ範囲)。
@@ -4705,6 +4976,20 @@ fn decode_full_catalog(
     };
     validate_init_data_list_unique(&init_data_list)?;
 
+    // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root の配列。省略時は空とする。
+    // delta update は root field を持てないため decode_delta が拒否する。
+    let content_protections = match val.to_member("contentProtections")?.optional() {
+        Some(v) => v
+            .to_array()?
+            .map(decode_content_protection)
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+    validate_content_protections(&content_protections)?;
+    // draft-ietf-moq-cmsf-01 §4.1.2: 参照は完全カタログ単体で解決できること
+    // (delta は root を持てないため、適用後に検証する)。
+    validate_content_protection_refs(&tracks, &publish_tracks, &content_protections)?;
+
     // draft-ietf-moq-msf-02 §5.2.14 (Initialization reference): initRef は initDataList の
     // id を指す。完全カタログ単体で参照整合性を検証する (delta は initDataList を持たず、
     // 基底カタログの id を継承し得るためここでは検証しない)。
@@ -4742,6 +5027,7 @@ fn decode_full_catalog(
         tracks,
         publish_tracks,
         init_data_list,
+        content_protections,
         removed_tracks: hashbrown::HashMap::new(),
     };
     // draft-ietf-moq-msf-02 §5.2.3 (Track name): Full Track Name は catalog 内で一意でなければ
@@ -4762,6 +5048,9 @@ fn decode_delta(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfDeltaUpdate, Mes
         "tracks",
         "publishTracks",
         "initDataList",
+        // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root のフィールドであり、
+        // delta update は他の Root Catalog fields を含んではならない (MSF-02 §5.3)。
+        "contentProtections",
     ] {
         if val.to_member(forbidden)?.optional().is_some() {
             return Err(MessageError::InvalidCatalog(format!(
@@ -4889,14 +5178,16 @@ struct CommonTrackFields {
     packaging_metadata: Option<String>,
     max_grp_sap_starting_type: Option<u64>,
     max_obj_sap_starting_type: Option<u64>,
+    content_protection_ref_ids: Option<Vec<String>>,
 }
 
 /// track / cloneTracks 共通フィールドを抽出する
 ///
 /// lang タグ検証まで含む (両者で同一)。必須可否は呼び出し側で判定する。
 ///
-/// `cmsf_scope` は draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types) の
-/// track-level フィールドを読むかどうかを決める。`CmsfFieldScope::NotCmafOrLocmaf` の
+/// `cmsf_scope` は draft-ietf-moq-cmsf-01 の track-level フィールド
+/// (§3.5.2 の Max SAP starting types と §4.1.2 の Content Protection Reference IDs) を
+/// 読むかどうかを決める。`CmsfFieldScope::NotCmafOrLocmaf` の
 /// ときは値を読み取らない。packaging が cmaf / locmaf 以外と確定している track にとって
 /// このフィールドは未知フィールドであり、draft-ietf-moq-msf-02 §5 の MUST ignore に
 /// 従って型を問わず捨てなければならないためである。数値以外の値でパースを失敗させると、
@@ -4996,6 +5287,15 @@ fn decode_common_track_fields(
             CmsfFieldScope::NotCmafOrLocmaf => None,
             CmsfFieldScope::CmafOrLocmaf | CmsfFieldScope::PackagingUnknown => {
                 val.to_member("maxObjSapStartingType")?.map(parse_u64)?
+            }
+        },
+        // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): cmaf / locmaf の
+        // track-level フィールド。packaging が cmaf / locmaf 以外と確定している track では
+        // 未知フィールドとして型を問わず捨てる (MSF-02 §5 の MUST ignore)。
+        content_protection_ref_ids: match cmsf_scope {
+            CmsfFieldScope::NotCmafOrLocmaf => None,
+            CmsfFieldScope::CmafOrLocmaf | CmsfFieldScope::PackagingUnknown => {
+                decode_content_protection_ref_ids(val)?
             }
         },
     };
@@ -5099,6 +5399,7 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
         accessibility,
         max_grp_sap_starting_type,
         max_obj_sap_starting_type,
+        content_protection_ref_ids,
     } = f;
     let depends = depends.unwrap_or_default();
     let accessibility = accessibility.unwrap_or_default();
@@ -5119,6 +5420,18 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
         } else {
             (None, None)
         };
+    // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 完全カタログの
+    // track は packaging が必須なので、ここで空配列を拒否できる。cmaf / locmaf 以外の
+    // track は decode_common_track_fields が値を読んでいないため None のままとなる。
+    let content_protection_ref_ids = if matches!(cmsf_scope, CmsfFieldScope::CmafOrLocmaf) {
+        validate_content_protection_ref_ids_not_empty(
+            &name,
+            content_protection_ref_ids.as_deref(),
+        )?;
+        content_protection_ref_ids
+    } else {
+        None
+    };
     // draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) / §5.2.5: loc の
     // streamMapping は group / object のみ。他の packaging では未知キーとして無視する。
     // clone / update の継承後は validate_full_track が同じ検査を行う。
@@ -5146,6 +5459,13 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
     // required とするため、仕様例をそのままデコードすると reject される。テストで利用する際は isLive を補完すること
     // この仕様は将来変更される可能性がある。
     let is_live: bool = val.to_member("isLive")?.required()?.try_into()?;
+
+    // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): "Content protection
+    // information MUST NOT be duplicated at the track level"。cmaf / locmaf 以外の
+    // track では CMSF のフィールドを解釈しないため、未知フィールドとして無視する。
+    if matches!(cmsf_scope, CmsfFieldScope::CmafOrLocmaf) {
+        reject_track_level_content_protections(val)?;
+    }
 
     // ─── parentName / parentNamespace の配置制約 ─────────────
     // draft-ietf-moq-msf-02 §5.2.34 (Parent name) / §5.2.35 (Parent namespace):
@@ -5274,6 +5594,7 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
         accessibility,
         max_grp_sap_starting_type,
         max_obj_sap_starting_type,
+        content_protection_ref_ids,
     };
     validate_media_track_fields(&track)?;
     Ok(track)
@@ -5375,6 +5696,239 @@ fn decode_auth_info(val: nojson::RawJsonValue<'_, '_>) -> Result<Vec<MsfAuthInfo
         });
     }
     Ok(entries)
+}
+
+/// Content Protection エントリをデコードする (draft-ietf-moq-cmsf-01 §4.1.1)
+fn decode_content_protection(
+    val: nojson::RawJsonValue<'_, '_>,
+) -> Result<CmsfContentProtection, MessageError> {
+    let ref_id: String = val.to_member("refID")?.required()?.try_into()?;
+    let kids_v = val.to_member("defaultKID")?.required()?;
+    let mut default_kids = Vec::new();
+    for element in kids_v.to_array()? {
+        let kid: String = element.try_into()?;
+        default_kids.push(kid);
+    }
+    let scheme_str: String = val.to_member("scheme")?.required()?.try_into()?;
+    let scheme = CmsfScheme::from_scheme_str(&scheme_str)?;
+    let drm_system = decode_cmsf_drm_system(val.to_member("drmSystem")?.required()?)?;
+    Ok(CmsfContentProtection {
+        ref_id,
+        default_kids,
+        scheme,
+        drm_system,
+    })
+}
+
+/// DRM システム記述をデコードする (draft-ietf-moq-cmsf-01 §4.1.1.4)
+fn decode_cmsf_drm_system(
+    val: nojson::RawJsonValue<'_, '_>,
+) -> Result<CmsfDrmSystem, MessageError> {
+    let system_id: String = val.to_member("systemID")?.required()?.try_into()?;
+    let la_url = match val.to_member("laURL")?.optional() {
+        Some(v) => Some(decode_cmsf_drm_url(v)?),
+        None => None,
+    };
+    let cert_url = match val.to_member("certURL")?.optional() {
+        Some(v) => Some(decode_cmsf_drm_url(v)?),
+        None => None,
+    };
+    let pssh: Option<String> = val.to_member("pssh")?.map(|v| v.try_into())?;
+    Ok(CmsfDrmSystem {
+        system_id,
+        la_url,
+        cert_url,
+        pssh,
+    })
+}
+
+/// DRM システムの URL object をデコードする
+fn decode_cmsf_drm_url(val: nojson::RawJsonValue<'_, '_>) -> Result<CmsfDrmUrl, MessageError> {
+    let url: String = val.to_member("url")?.required()?.try_into()?;
+    let kind: Option<String> = val.to_member("type")?.map(|v| v.try_into())?;
+    Ok(CmsfDrmUrl { url, kind })
+}
+
+/// UUID の `8-4-4-4-12` 表記かを検証する (draft-ietf-moq-cmsf-01 §4.1.1.2 / §4.1.1.4.1)
+///
+/// 大文字小文字は問わない。CMSF は表記の大小を定めていないためである。
+fn validate_uuid(value: &str) -> Result<(), MessageError> {
+    let invalid =
+        || MessageError::InvalidCatalog(format!("'{value}' MUST be a UUID in 8-4-4-4-12 form"));
+    let groups: Vec<&str> = value.split('-').collect();
+    if groups.len() != 5 {
+        return Err(invalid());
+    }
+    for (group, expected) in groups.iter().zip([8usize, 4, 4, 4, 12]) {
+        if group.len() != expected || !group.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// track-level の `contentProtections` を拒否する (draft-ietf-moq-cmsf-01 §4.1.1)
+///
+/// "Content protection information MUST NOT be duplicated at the track level" による。
+/// cmaf / locmaf 以外の track では呼ばない (未知フィールドとして無視する)。
+fn reject_track_level_content_protections(
+    val: nojson::RawJsonValue<'_, '_>,
+) -> Result<(), MessageError> {
+    if val.to_member("contentProtections")?.optional().is_some() {
+        return Err(MessageError::InvalidCatalog(
+            "contentProtections MUST NOT be present at the track level".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// cmaf / locmaf 以外の track に `contentProtectionRefIDs` があることを拒否する
+///
+/// draft-ietf-moq-msf-02 §5.2.4.1 の SHOULD NOT。decode では値を捨てるが、
+/// encode では手組みの値をそのまま出力しないよう拒否する。
+fn reject_content_protection_ref_ids_when_not_cmaf_or_locmaf(
+    track_name: &str,
+    ids: Option<&[String]>,
+) -> Result<(), MessageError> {
+    if ids.is_some() {
+        return Err(MessageError::InvalidCatalog(format!(
+            "track '{track_name}' MUST NOT have contentProtectionRefIDs unless packaging is 'cmaf' or 'locmaf'"
+        )));
+    }
+    Ok(())
+}
+
+/// `contentProtectionRefIDs` が空配列でないことを検証する (draft-ietf-moq-cmsf-01 §4.1.2)
+///
+/// 空配列は「暗号化されているが、どの Content Protection entry も参照しない」状態に
+/// なる。ライセンスを取得する手がかりがないため拒否する。
+fn validate_content_protection_ref_ids_not_empty(
+    track_name: &str,
+    ids: Option<&[String]>,
+) -> Result<(), MessageError> {
+    if ids.is_some_and(<[String]>::is_empty) {
+        return Err(MessageError::InvalidCatalog(format!(
+            "track '{track_name}' MUST NOT have an empty contentProtectionRefIDs array"
+        )));
+    }
+    Ok(())
+}
+
+/// Content Protection エントリ列を検証する (draft-ietf-moq-cmsf-01 §4.1.1)
+///
+/// draft-ietf-moq-cmsf-01 §4.1.1.3 (Scheme) の許容値、§4.1.1.2 (Default KIDs) の必須と
+/// UUID 表記、§4.1.1.4.1 (System ID) の UUID 表記、§4.1.1.4.5 (PSSH) の Base64、
+/// §4.1.1.4.3 (Certificate URL) の FairPlay での必須を検証する。
+fn validate_content_protections(entries: &[CmsfContentProtection]) -> Result<(), MessageError> {
+    let mut seen: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
+    for entry in entries {
+        if entry.ref_id.is_empty() {
+            return Err(MessageError::InvalidCatalog(
+                "contentProtections refID MUST NOT be empty".to_string(),
+            ));
+        }
+        if !seen.insert(entry.ref_id.as_str()) {
+            return Err(MessageError::InvalidCatalog(format!(
+                "contentProtections refID '{}' MUST NOT be duplicated",
+                entry.ref_id
+            )));
+        }
+        if entry.default_kids.is_empty() {
+            return Err(MessageError::InvalidCatalog(format!(
+                "contentProtections entry '{}' MUST have at least one defaultKID",
+                entry.ref_id
+            )));
+        }
+        for kid in &entry.default_kids {
+            validate_uuid(kid)?;
+        }
+        validate_uuid(&entry.drm_system.system_id)?;
+        if let Some(ref v) = entry.drm_system.la_url {
+            validate_drm_url(v)?;
+        }
+        if let Some(ref v) = entry.drm_system.cert_url {
+            validate_drm_url(v)?;
+        }
+        if let Some(ref pssh) = entry.drm_system.pssh {
+            base64_decode(pssh).map_err(|_| {
+                MessageError::InvalidCatalog(format!(
+                    "contentProtections entry '{}' pssh MUST be Base64 encoded",
+                    entry.ref_id
+                ))
+            })?;
+        }
+        // draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): サーバー証明書を要求する
+        // DRM システムでは certURL が REQUIRED。CMSF は対象を "e.g." で示すだけなので、
+        // 仕様が名指しする FairPlay だけを検査する。
+        if entry
+            .drm_system
+            .system_id
+            .eq_ignore_ascii_case(CMSF_FAIRPLAY_SYSTEM_ID)
+            && entry.drm_system.cert_url.is_none()
+        {
+            return Err(MessageError::InvalidCatalog(format!(
+                "contentProtections entry '{}' with the FairPlay systemID MUST have certURL",
+                entry.ref_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// DRM システムの URL を検証する
+///
+/// `url` の形式は検証しない (CMSF は URL の形式を定めておらず、RFC 3986 の完全な検証は
+/// 本ライブラリの責務ではない)。空文字列だけを拒否する。
+fn validate_drm_url(url: &CmsfDrmUrl) -> Result<(), MessageError> {
+    if url.url.is_empty() {
+        return Err(MessageError::InvalidCatalog(
+            "drmSystem URL MUST NOT be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// `contentProtectionRefIDs` の各要素が root の `refID` に解決できることを検証する
+fn validate_content_protection_refs(
+    tracks: &[MsfTrack],
+    publish_tracks: &[MsfTrack],
+    entries: &[CmsfContentProtection],
+) -> Result<(), MessageError> {
+    let known: hashbrown::HashSet<&str> =
+        entries.iter().map(|entry| entry.ref_id.as_str()).collect();
+    for track in tracks.iter().chain(publish_tracks.iter()) {
+        let Some(ref ids) = track.content_protection_ref_ids else {
+            continue;
+        };
+        for id in ids {
+            if !known.contains(id.as_str()) {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "track '{}' references contentProtectionRefIDs '{id}' which is not declared in contentProtections",
+                    track.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `contentProtectionRefIDs` をデコードする (draft-ietf-moq-cmsf-01 §4.1.2)
+///
+/// 配列でない値、文字列でない要素は reject する。空配列の扱いは呼び出し側が決める
+/// (完全カタログの cmaf / locmaf の track では拒否し、clone / update の断片では
+/// packaging の継承解決後まで保留する)。
+fn decode_content_protection_ref_ids(
+    val: nojson::RawJsonValue<'_, '_>,
+) -> Result<Option<Vec<String>>, MessageError> {
+    let Some(arr) = val.to_member("contentProtectionRefIDs")?.optional() else {
+        return Ok(None);
+    };
+    let mut ids = Vec::new();
+    for element in arr.to_array()? {
+        let id: String = element.try_into()?;
+        ids.push(id);
+    }
+    Ok(Some(ids))
 }
 
 /// authInfo の scheme が重複していないことを検証する
@@ -5609,6 +6163,7 @@ fn decode_clone_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfCloneTrack
         accessibility,
         max_grp_sap_starting_type,
         max_obj_sap_starting_type,
+        content_protection_ref_ids,
         parent_name: _,
         parent_namespace: _,
     } = f;
@@ -5627,6 +6182,30 @@ fn decode_clone_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfCloneTrack
         CmsfFieldScope::NotCmafOrLocmaf => (None, None),
         CmsfFieldScope::PackagingUnknown => (max_grp_sap_starting_type, max_obj_sap_starting_type),
     };
+
+    // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): packaging を
+    // 省略した断片は親の packaging を知らないため、継承の解決後まで判断を保留する。
+    // cmaf / locmaf と明示した断片の空配列はここで拒否し、それ以外と明示した断片では捨てる。
+    let content_protection_ref_ids = match cmsf_scope {
+        CmsfFieldScope::CmafOrLocmaf => {
+            validate_content_protection_ref_ids_not_empty(
+                &name,
+                content_protection_ref_ids.as_deref(),
+            )?;
+            content_protection_ref_ids
+        }
+        CmsfFieldScope::NotCmafOrLocmaf => None,
+        CmsfFieldScope::PackagingUnknown => content_protection_ref_ids,
+    };
+    // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): track-level の複製を拒否する。
+    // packaging を省略した断片 (PackagingUnknown) も断片の時点で拒否する。この key は
+    // 本実装が理解する root field であり、MSF-02 §5 の MUST ignore とは衝突しない。
+    // 継承解決後まで存在を保持するには公開型にフィールドを足す必要があり、その用途が
+    // ないためである。packaging を明示して cmaf / locmaf 以外とした断片では、他の CMSF
+    // フィールドと同じく未知フィールドとして無視する。
+    if !matches!(cmsf_scope, CmsfFieldScope::NotCmafOrLocmaf) {
+        reject_track_level_content_protections(val)?;
+    }
 
     // 暗号化 signaling の欠如検証は行わない。clone は親の属性を継承するため、
     // 断片単体では MUST 違反と断定できない (decode_track のみで検証する)。
@@ -5728,6 +6307,7 @@ fn decode_clone_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfCloneTrack
         accessibility,
         max_grp_sap_starting_type,
         max_obj_sap_starting_type,
+        content_protection_ref_ids,
     })
 }
 

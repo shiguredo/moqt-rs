@@ -40,6 +40,7 @@ fn full_catalog_with_all_fields() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -65,6 +66,7 @@ fn full_catalog_with_max_durations_absent() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -100,6 +102,7 @@ fn full_catalog_with_init_data_list_and_buffers() {
         tracks: vec![track, audio],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: vec![MsfInitData {
             id: "init1".to_string(),
             kind: MsfInitDataKind::Inline,
@@ -129,6 +132,7 @@ fn full_catalog_with_media_timeline_track() {
         tracks: vec![track, video],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -155,6 +159,7 @@ fn delta_all_operations() {
             },
             MsfDeltaOperation::Clone {
                 tracks: vec![MsfCloneTrack {
+                    content_protection_ref_ids: None,
                     name: "clone".to_string(),
                     parent_name: "original".to_string(),
                     parent_namespace: None,
@@ -222,6 +227,7 @@ fn is_complete_not_emitted_when_false() {
         tracks: vec![],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -239,6 +245,7 @@ fn is_complete_emitted_when_true() {
         tracks: vec![],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -343,6 +350,7 @@ fn encode_full_catalog_with_track(track: MsfTrack) -> Vec<u8> {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     })
     .encode(shiguredo_moqt::msf::MsfCompression::None)
@@ -366,6 +374,7 @@ fn clone_track_roundtrip_all_fields() {
         generated_at: 1,
         operations: vec![MsfDeltaOperation::Clone {
             tracks: vec![MsfCloneTrack {
+                content_protection_ref_ids: None,
                 name: "clone".to_string(),
                 parent_name: "original".to_string(),
                 // draft-ietf-moq-msf-02 §5.2.35 (Parent namespace):
@@ -444,6 +453,7 @@ fn clone_track_roundtrip_with_target_latency() {
         generated_at: 1,
         operations: vec![MsfDeltaOperation::Clone {
             tracks: vec![MsfCloneTrack {
+                content_protection_ref_ids: None,
                 name: "clone".to_string(),
                 parent_name: "original".to_string(),
                 parent_namespace: None,
@@ -507,6 +517,7 @@ fn clone_track_roundtrip_with_track_duration() {
         generated_at: 1,
         operations: vec![MsfDeltaOperation::Clone {
             tracks: vec![MsfCloneTrack {
+                content_protection_ref_ids: None,
                 name: "clone".to_string(),
                 parent_name: "original".to_string(),
                 parent_namespace: None,
@@ -573,6 +584,7 @@ fn depends_empty_not_emitted() {
         tracks: vec![MsfTrack::new("t".to_string(), MsfPackaging::Loc, true)],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -649,6 +661,7 @@ fn publish_tracks_roundtrip() {
         tracks: vec![],
         publish_tracks: vec![metrics, log],
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -669,6 +682,7 @@ fn publish_tracks_absent_not_emitted() {
         tracks: vec![],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -728,6 +742,7 @@ fn publish_tracks_key_order() {
         tracks: vec![MsfTrack::new("v".to_string(), MsfPackaging::Loc, true)],
         publish_tracks: vec![log],
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: vec![MsfInitData {
             id: "init1".to_string(),
             kind: MsfInitDataKind::Inline,
@@ -765,6 +780,7 @@ fn connection_uri_roundtrip() {
         tracks: vec![],
         publish_tracks: vec![metrics],
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -822,6 +838,7 @@ fn encryption_signaling_roundtrip() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -1291,6 +1308,7 @@ fn accessibility_clone_roundtrip() {
 fn accessibility_empty_some_roundtrip() {
     // clone の Some([]) は省略せず保持され roundtrip すること (None と区別する)
     let track = MsfCloneTrack {
+        content_protection_ref_ids: None,
         name: "c".to_string(),
         parent_name: "p".to_string(),
         parent_namespace: None,
@@ -1368,6 +1386,7 @@ fn accessibility_clone_none_omitted() {
         generated_at: 1,
         operations: vec![MsfDeltaOperation::Clone {
             tracks: vec![MsfCloneTrack {
+                content_protection_ref_ids: None,
                 name: "c".to_string(),
                 parent_name: "p".to_string(),
                 parent_namespace: None,
@@ -1476,6 +1495,7 @@ fn catalog_namespace_v02_roundtrip() {
         tracks: vec![track.clone()],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -1507,6 +1527,7 @@ fn encode_rejects_invalid_catalog_names() {
         tracks: vec![empty_name],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     assert!(
@@ -1526,6 +1547,7 @@ fn encode_rejects_invalid_catalog_names() {
         tracks: vec![nul_name],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     assert!(
@@ -1546,6 +1568,7 @@ fn encode_rejects_invalid_catalog_names() {
         tracks: vec![invalid_namespace],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     assert!(
@@ -1566,6 +1589,7 @@ fn encode_rejects_invalid_catalog_names() {
         tracks: vec![nul_namespace],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     assert!(
@@ -1710,6 +1734,7 @@ fn encode_rejects_invalid_clone_and_remove_names() {
             tracks: Vec::new(),
             publish_tracks: vec![track],
             removed_tracks: Default::default(),
+            content_protections: Vec::new(),
             init_data_list: Vec::new(),
         });
         assert!(
@@ -1732,6 +1757,7 @@ fn encode_rejects_invalid_clone_and_remove_names() {
             tracks: vec![track],
             publish_tracks: Vec::new(),
             removed_tracks: Default::default(),
+            content_protections: Vec::new(),
             init_data_list: Vec::new(),
         });
         assert!(
@@ -1993,6 +2019,7 @@ fn catalog_packaging_roundtrip() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -2038,6 +2065,7 @@ fn table_6_required_fields_roundtrip() {
         tracks: vec![video, sign, audio_description],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -2060,6 +2088,7 @@ fn packaging_metadata_roundtrip() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -2088,6 +2117,7 @@ fn encode_rejects_invalid_packaging_metadata() {
             tracks: vec![track],
             publish_tracks: Vec::new(),
             removed_tracks: Default::default(),
+            content_protections: Vec::new(),
             init_data_list: Vec::new(),
         });
         assert!(
@@ -2128,6 +2158,7 @@ fn encode_rejects_unresolved_depends() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     assert!(matches!(
@@ -2155,6 +2186,7 @@ fn encode_rejects_media_timeline_naming_all_render_group_tracks() {
         tracks: vec![v1, v2, timeline],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     assert!(matches!(
@@ -2176,6 +2208,7 @@ fn accessible_window_time_roundtrip() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc
@@ -2207,6 +2240,7 @@ fn encode_rejects_alt_group_accessible_window_time_mismatch() {
         tracks: vec![a, b],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     assert!(matches!(
@@ -2227,6 +2261,7 @@ fn init_data_property_types_roundtrip() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: vec![
             MsfInitData {
                 id: "init1".to_string(),
@@ -2259,6 +2294,7 @@ fn encode_rejects_invalid_init_data_property_type() {
             tracks: Vec::new(),
             publish_tracks: Vec::new(),
             removed_tracks: Default::default(),
+            content_protections: Vec::new(),
             init_data_list: vec![MsfInitData {
                 id: "i".to_string(),
                 kind: MsfInitDataKind::TrackProperty,
@@ -2349,6 +2385,7 @@ fn keyframe_spacing_roundtrip() {
         tracks: vec![track],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
+        content_protections: Vec::new(),
         init_data_list: Vec::new(),
     });
     let encoded = doc

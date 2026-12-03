@@ -1,12 +1,13 @@
 use pbt::common::test_runner;
 use shiguredo_moqt::locmaf::LOCMAF_VERSION;
 use shiguredo_moqt::msf::{
-    MSF_VERSION, MsfAccessibility, MsfAuthInfo, MsfBuffers, MsfCatalog, MsfCatalogDocument,
-    MsfCloneTrack, MsfCompression, MsfDeltaOperation, MsfDeltaUpdate, MsfDependency, MsfEventIndex,
-    MsfEventTimeline, MsfEventTimelineEntry, MsfInitData, MsfInitDataKind, MsfMediaTimeline,
-    MsfMediaTimelineEntry, MsfPackaging, MsfRemoveTrack, MsfTemplate, MsfTrack,
-    decode_event_timeline, decode_media_timeline, encode_event_timeline, encode_media_timeline,
-    parse_catalog_namespace, serialize_catalog_namespace,
+    CmsfContentProtection, CmsfDrmSystem, CmsfDrmUrl, CmsfScheme, MSF_VERSION, MsfAccessibility,
+    MsfAuthInfo, MsfBuffers, MsfCatalog, MsfCatalogDocument, MsfCloneTrack, MsfCompression,
+    MsfDeltaOperation, MsfDeltaUpdate, MsfDependency, MsfEventIndex, MsfEventTimeline,
+    MsfEventTimelineEntry, MsfInitData, MsfInitDataKind, MsfMediaTimeline, MsfMediaTimelineEntry,
+    MsfPackaging, MsfRemoveTrack, MsfTemplate, MsfTrack, decode_event_timeline,
+    decode_media_timeline, encode_event_timeline, encode_media_timeline, parse_catalog_namespace,
+    serialize_catalog_namespace,
 };
 
 // ─── 生成ヘルパー ─────────────────────────────────────────────────────────────
@@ -323,6 +324,79 @@ fn sample_track(ctx: &mut noprop::TestCaseContext) -> MsfTrack {
     t
 }
 
+/// Content Protection のエントリを生成する (draft-ietf-moq-cmsf-01 §4.1.1)
+///
+/// 正規形だけを生成する。refID の重複、defaultKID の空、UUID の書式違反、FairPlay の
+/// certURL の欠如、pssh の Base64 違反は decode / encode が拒否するため、往復できる
+/// 組み合わせだけを作る。
+fn sample_content_protection(
+    ctx: &mut noprop::TestCaseContext,
+    index: usize,
+) -> CmsfContentProtection {
+    // UUID は 8-4-4-4-12 を満たす固定の生成器で作る (実在の鍵ではない)
+    let kid = format!(
+        "{:08x}-0000-4000-8000-{:012x}",
+        noprop::sample_u32(ctx),
+        noprop::sample_u32(ctx)
+    );
+    let system_id = match noprop::sample_choice(ctx, &[0u8, 1, 2, 3]) {
+        0 => "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".to_string(),
+        1 => "9a04f079-9840-4286-ab92-e65be0885f95".to_string(),
+        2 => "94ce86fb-07ff-4f43-adb8-93d2fa968ca2".to_string(),
+        _ => format!(
+            "{:08x}-0000-4000-8000-{:012x}",
+            noprop::sample_u32(ctx),
+            noprop::sample_u32(ctx)
+        ),
+    };
+    // FairPlay は certURL が必須である (§4.1.1.4.3)。生成器は常に certURL を付ける
+    let is_fairplay = system_id == "94ce86fb-07ff-4f43-adb8-93d2fa968ca2";
+    let la_url = if noprop::sample_bool(ctx) {
+        Some(CmsfDrmUrl {
+            url: "https://example.com/license".to_string(),
+            kind: if noprop::sample_bool(ctx) {
+                Some("EME-1.0".to_string())
+            } else {
+                None
+            },
+        })
+    } else {
+        None
+    };
+    let cert_url = if is_fairplay || noprop::sample_bool(ctx) {
+        Some(CmsfDrmUrl {
+            url: "https://example.com/cert".to_string(),
+            kind: None,
+        })
+    } else {
+        None
+    };
+    let pssh = if noprop::sample_bool(ctx) {
+        Some("AAEC".to_string())
+    } else {
+        None
+    };
+    CmsfContentProtection {
+        ref_id: format!("cp-{index}"),
+        default_kids: if noprop::sample_bool(ctx) {
+            vec![kid.clone(), kid]
+        } else {
+            vec![kid]
+        },
+        scheme: if noprop::sample_bool(ctx) {
+            CmsfScheme::Cenc
+        } else {
+            CmsfScheme::Cbcs
+        },
+        drm_system: CmsfDrmSystem {
+            system_id,
+            la_url,
+            cert_url,
+            pssh,
+        },
+    }
+}
+
 /// draft-ietf-moq-msf-02 §5.2.2 の制約を満たす namespace 文字列を生成する
 ///
 /// 1 〜 3 個の非空 field を `/` で連結する。field が空にならず 32 fields を超えないため、
@@ -483,6 +557,7 @@ fn sample_clone_track(ctx: &mut noprop::TestCaseContext) -> MsfCloneTrack {
         } else {
             None
         },
+        content_protection_ref_ids: None,
     }
 }
 
@@ -653,6 +728,44 @@ fn sample_event_timeline_entry(ctx: &mut noprop::TestCaseContext) -> MsfEventTim
 }
 
 // ─── PBT (プロパティベーステスト) ─────────────────────────────────────────────────────────────────────
+
+/// cmaf / locmaf の track の contentProtectionRefIDs を生成済みの entry に解決させる
+///
+/// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 各要素は root の
+/// refID に解決できなければならず、cmaf / locmaf の track では空配列も拒否される。
+/// 生成器は「値なし」「全 entry を参照」「一部の entry を参照」の 3 形態を作る。
+fn satisfy_content_protection_refs(
+    tracks: &mut [MsfTrack],
+    publish_tracks: &mut [MsfTrack],
+    entries: &[CmsfContentProtection],
+    ctx: &mut noprop::TestCaseContext,
+) {
+    for track in tracks.iter_mut().chain(publish_tracks.iter_mut()) {
+        if !matches!(track.packaging, MsfPackaging::Cmaf | MsfPackaging::Locmaf) {
+            continue;
+        }
+        if entries.is_empty() {
+            track.content_protection_ref_ids = None;
+            continue;
+        }
+        match noprop::sample_choice(ctx, &[0u8, 1, 2]) {
+            // 全 entry を参照する
+            0 => {
+                track.content_protection_ref_ids =
+                    Some(entries.iter().map(|e| e.ref_id.clone()).collect());
+            }
+            // 一部の entry だけを参照する
+            1 => {
+                let index = noprop::sample_usize_in(ctx, 0..entries.len());
+                track.content_protection_ref_ids = Some(vec![entries[index].ref_id.clone()]);
+            }
+            // 保護されていない track
+            _ => {
+                track.content_protection_ref_ids = None;
+            }
+        }
+    }
+}
 
 /// cmaf / locmaf の track の initRef を、inline の initDataList entry へ揃える
 ///
@@ -916,6 +1029,7 @@ fn group_declaration_conflicts_are_rejected() {
                     tracks: Vec::new(),
                     publish_tracks: Vec::new(),
                     removed_tracks: Default::default(),
+                    content_protections: Vec::new(),
                     init_data_list: Vec::new(),
                 };
                 if publish {
@@ -1003,6 +1117,18 @@ fn full_catalog_roundtrip() -> noprop::TestResult {
             &mut publish_tracks,
             &mut init_data_list,
         );
+        // draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2: contentProtections を生成し、
+        // cmaf / locmaf の track の contentProtectionRefIDs を必ずその refID に解決させる。
+        let content_protections = vec![
+            sample_content_protection(ctx, 0),
+            sample_content_protection(ctx, 1),
+        ];
+        satisfy_content_protection_refs(
+            &mut unique_tracks,
+            &mut publish_tracks,
+            &content_protections,
+            ctx,
+        );
         if unique_tracks
             .iter()
             .chain(publish_tracks.iter())
@@ -1018,6 +1144,7 @@ fn full_catalog_roundtrip() -> noprop::TestResult {
             tracks: unique_tracks,
             publish_tracks,
             removed_tracks: Default::default(),
+            content_protections,
             init_data_list,
         });
         let encoded = doc
@@ -1053,6 +1180,7 @@ fn full_catalog_is_complete_roundtrip() -> noprop::TestResult {
             tracks: vec![],
             publish_tracks: Vec::new(),
             removed_tracks: Default::default(),
+            content_protections: Vec::new(),
             init_data_list: Vec::new(),
         });
         let encoded = doc

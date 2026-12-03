@@ -5,10 +5,10 @@
 ## Catalog
 
 - Catalog (`MsfCatalog`)
-  - version / generatedAt / isComplete / tracks / publishTracks / initDataList
+  - version / generatedAt / isComplete / contentProtections / tracks / publishTracks / initDataList
   - `removed_tracks`：削除済みトラックの履歴 (JSON には出力しない内部状態。delta update の適用時に isLive の false→true 検査へ使う。削除のたびに最新値で上書きする。キーは解決できる場合は解決済みの `(TrackNamespace, Track Name のバイト列)`、基準 namespace が不明な場合は `None` を含む `(Option<TrackNamespace>, Track Name のバイト列)`)
 - Delta Update (`MsfDeltaUpdate`)
-  - deltaUpdate (operation object の配列：`op` = "add" / "remove" / "clone" / "update") / generatedAt (必須)。delta update は他の Root Catalog フィールド (`version` / `isComplete` / `tracks` / `publishTracks` / `initDataList`) を持たず、未知フィールドは無視する
+  - deltaUpdate (operation object の配列：`op` = "add" / "remove" / "clone" / "update") / generatedAt (必須)。delta update は他の Root Catalog フィールド (`version` / `isComplete` / `contentProtections` / `tracks` / `publishTracks` / `initDataList`) を持たず、未知フィールドは無視する
   - Full / Delta の判別は `MsfCatalogDocument` が行う
   - Catalog の encode / decode は `MsfCompression` を引数に取る。`Gzip` のときだけ gzip 圧縮 / 展開し、`None` では magic byte があっても自動展開しない (§5.5 / §12.1.1)
   - `msf::receiver::MsfCatalogObject::decode_with_compression` は、購読の Track Property から解決した `MsfCompression` を catalog Object のデコードへ渡す
@@ -54,7 +54,7 @@
   - event timeline の depends は index が MediaPtsMs を参照する場合だけ必須で、`validate_event_timeline_depends(catalog, timeline)` で検証する (§8.3)
   - 両 timeline とも mimeType の値を要求しない。renderGroup の一部だけが対象という判定は catalog からできないため publisher の責務である
   - 削除用 `MsfRemoveTrack`
-  - `MsfInitData` / `MsfBuffers` / `MsfPackaging` (loc / mediatimeline / eventtimeline / moqlog / moqmetrics / catalog / cmaf)
+  - `MsfInitData` / `MsfBuffers` / `MsfPackaging` (loc / mediatimeline / eventtimeline / moqlog / moqmetrics / catalog / cmaf / locmaf)
 - multi-variant switching: `msf::variant` の `select_initial_variant` が帯域と keyframeSpacing から初期購読先を選び、`switch_target` が `(G - G0) * S + N` の switch point 判定と target Group ID を返す。`TrackSwitchState::switch_to` は旧購読の解除、target の Object 0 からの受信、decoder 再初期化を含む action を返す (§6.3)
 - 優先度: カタログの publisher priority は 64、カタログ購読の SUBSCRIBER_PRIORITY は 64 とし、media の既定値 128 より高くする (Appendix A.1.3 の SHOULD)
 - 検証規則
@@ -90,16 +90,16 @@ CMSF-01 が規範参照しているのは MSF-01 / MoQT-18 / LOC-02 だが、本
 | --- | --- | --- | --- |
 | カタログの version | §5 の例は `"version": "1"` | §5.1.1: `"draft-XX"` 形式 | CMSF のカタログも `MSF_VERSION` (`"draft-02"`) を名乗る。§5 の例は非規範として扱う |
 | MOQT Track の参照 | §3.2: `[MoQTransport] Sect 2.3` | MoQT-23 では §2.3 が Groups、§2.4 が Track | doc / コメントでは MoQT-23 §2.4 を参照する |
-| Table 6 の行 | cmaf の行を定義しない | §5.2.4.1: 新しい packaging を定義する仕様が role ごとの行を追加する | Table 6 由来の追加必須フィールドは cmaf に課さない。role / codec / mimeType から導く条件付き必須 (bitrate など) はこれまでどおり課す。initRef は CMSF §3.1 の MUST として必須にする |
+| Table 6 の行 | cmaf の行を定義しない | §5.2.4.1: 新しい packaging を定義する仕様が role ごとの行を追加する | Table 6 由来の追加必須フィールドは cmaf / locmaf に課さない。role / codec / mimeType から導く条件付き必須 (bitrate など) はこれまでどおり課す。initRef は cmaf が CMSF §3.1 の MUST、locmaf が LOCMAF-02 §5 の MUST として必須にする |
 
 ### track フィールド
 
 - packaging
   - `MsfPackaging::Cmaf` (`"cmaf"`)：CMSF §3.5.1 の Table 1 が MSF の許容値に追加した値。decode と encode の両方向で扱う
-  - `"packaging": "cmaf"` の track が 1 つでも含まれるカタログを decode できる
-- cmaf の track の initRef (§3.1)
+  - `"packaging": "cmaf"` / `"packaging": "locmaf"` の track が 1 つでも含まれるカタログを decode できる
+- cmaf / locmaf の track の initRef (CMSF §3.1 / LOCMAF-02 §5, §6)
   - initRef を必須とする。無ければ `InvalidCatalog` にする
-  - 参照先の initDataList entry の type が `inline` でなければ `InvalidCatalog` にする
+  - 参照先の initDataList entry の type が `inline` でなければ `InvalidCatalog` にする。cmaf だけの規則であり、locmaf は参照先の type を問わない (LOCMAF-02 §5 / §6)
   - `tracks` と `publishTracks` の両方を対象にする
   - 完全カタログの decode / encode と、delta 適用後のいずれでも検証する。delta update 単体は基底カタログの initDataList を持たないため、参照の解決と `inline` の判定はできない。initRef の欠如も、delta の add は継承しない完全な track であるにもかかわらず、この段階では検証せず delta 適用後に検出する
   - init segment の中身 (ftyp / moov) はコアでは検証しない。コアの `shiguredo_moqt` は ISO BMFF に依存していないためである
@@ -108,12 +108,46 @@ CMSF-01 が規範参照しているのは MSF-01 / MoQT-18 / LOC-02 だが、本
   - 値域は CMSF が定めないため、本実装が §3.4 の MUST (Group は SAP type 1 か 2 で始まる) から決める。`maxGrpSapStartingType` は 1〜2、`maxObjSapStartingType` は 1 以上とする。上限は課さない。SAP type の値域を定める ISO/IEC 14496-12 は `refs/` に無く、根拠のない上限を設けると他の publisher のカタログを丸ごと拒否してしまうためである。§3.6.1 の「0,1,2 or 3」は SAP Type timeline の data の値域であり、このフィールドの値域ではない
   - 両方あるときは `maxObjSapStartingType` ≥ `maxGrpSapStartingType` を要求する。Group 先頭の Object は track の Object の一部だからである
   - 値域と大小関係は decode と `validate_full_track` で検証する。`validate_full_track` は delta の add (適用時と encode 時)、`MsfCloneTrack::into_track` の結果、update のマージ結果、完全カタログの encode に適用されるため、継承を解決した後の track にも同じ検証がかかる
-  - clone / update の断片 (`decode_clone_track` / `validate_clone_track_fragment`) では、packaging を cmaf と明示したときだけ値域を検証する。packaging を省略した断片では値域を検証しない。親が cmaf 以外なら値が継承の解決後に捨てられるためである
+  - clone / update の断片 (`decode_clone_track` / `validate_clone_track_fragment`) では、packaging を cmaf / locmaf と明示したときだけ値域を検証する。packaging を省略した断片では値域を検証しない。親が cmaf / locmaf 以外なら値が継承の解決後に捨てられるためである
   - 大小関係は片方の値を親から継承し得るため断片では検証せず、継承の解決後だけ判定する
-- cmaf 以外の track の SAP starting type
-  - 2 つのフィールドは cmaf 以外の track では意味を持たない (MSF-02 §5.2.4.1 の SHOULD NOT)
+- cmaf / locmaf 以外の track の SAP starting type
+  - 2 つのフィールドは cmaf / locmaf 以外の track では意味を持たない (MSF-02 §5.2.4.1 の SHOULD NOT)
   - decode では未知フィールドとして捨てる (MSF-02 §5 の MUST ignore)。値の型が数値でない場合も同様に捨て、カタログを拒否しない。encode では値があれば `InvalidCatalog` にする。こうすると decode → encode の往復が崩れない
-  - clone / update の断片では、packaging を明示して cmaf 以外としたときだけ値を捨てる。packaging を省略した場合は親が cmaf かどうか分からないので値を保持し、継承を解決した後の track が cmaf でなければ継承した値も明示した値も捨てる。cmaf の親を `packaging: "loc"` で clone する delta を、継承した CMSF フィールドを理由に拒否しないためである
+  - clone / update の断片では、packaging を明示して cmaf / locmaf 以外としたときだけ値を捨てる。packaging を省略した場合は親が cmaf / locmaf かどうか分からないので値を保持し、継承を解決した後の track が cmaf / locmaf でなければ継承した値も明示した値も捨てる。cmaf の親を `packaging: "loc"` で clone する delta を、継承した CMSF フィールドを理由に拒否しないためである
+
+### Content Protection (§4)
+
+CENC の signaling を型として扱う。暗号化・復号そのものは範囲外である。
+
+- `MsfCatalog` に `content_protections: Vec<CmsfContentProtection>` を持つ。JSON のキーは `contentProtections`。空のときは出力しない
+- `CmsfContentProtection` は `ref_id` (`refID`) / `default_kids` (`defaultKID`) / `scheme` / `drm_system` (`drmSystem`) を持つ
+  - `scheme` は `CmsfScheme` (`Cenc` / `Cbcs`)。CMSF §4.1.1.3 Table 3 の許容値は `cenc` / `cbcs` だけであり、`cbc1` / `cens` は拒否する
+  - `defaultKID` は 1 要素以上を要求する (実装判断。要素が無い entry は既定の鍵を 1 つも示さず意味を持たないためである)
+  - `refID` はカタログ内で一意でなければならない
+- `CmsfDrmSystem` は `system_id` (`systemID`) / `la_url` (`laURL`) / `cert_url` (`certURL`) / `pssh` を持つ。`laURL` / `certURL` は `CmsfDrmUrl { url, kind }` で、JSON key `type` は Rust の予約語のためフィールド名を `kind` にしている (`MsfInitData` と同じ)
+- 値の検証 (decode と完全カタログの encode の両方)
+  - `defaultKID` の各要素と `systemID` は `8-4-4-4-12` の 16 進表記であること。大文字小文字は問わない
+  - `pssh` は Base64 として decode できること
+  - `refID` と `drmSystem` の `url` は空文字列でないこと (実装判断。空の ID は識別子として意味を持たず、空の URL は取得先を示さないためである)
+  - §4.1.1.4.3 の「サーバー証明書を要する DRM (e.g., FairPlay Streaming) では `certURL` が REQUIRED」は、仕様が名指しする FairPlay (`CMSF_FAIRPLAY_SYSTEM_ID`) だけを検査する。他の DRM が証明書を要するかはカタログから判定できない
+- `MsfTrack` と `MsfCloneTrack` に `content_protection_ref_ids: Option<Vec<String>>` (`contentProtectionRefIDs`) を持つ (§4.1.2)
+  - key があること自体が「暗号化されている」を表すため、キーなしと空配列を区別する
+  - cmaf / locmaf の track の空配列は拒否する (実装判断。暗号化されているのに参照先が無い状態は、ライセンスを取得する手がかりを持たない)
+  - 各要素は root の `refID` に解決できなければならない。完全カタログの decode / encode と delta 適用後 (tracks と publishTracks の両方) に検証する
+  - cmaf / locmaf 以外の track では解釈しない。decode では型・空配列・解決のいずれも検証せずに捨て、encode では値があれば拒否する。clone / update の断片では、packaging を明示して cmaf / locmaf 以外としたときだけ捨て、省略した断片は継承の解決後に判定する
+- track-level の `contentProtections` は拒否する。§4.1.1 の "Content protection information MUST NOT be duplicated at the track level" による
+  - 対象は `tracks` / `publishTracks`、delta の add、packaging を cmaf / locmaf と明示した clone / update、packaging を省略した clone / update である
+  - packaging を省略した断片も断片の時点で拒否する。この key は本実装が理解する root field であり、MSF-02 §5 の MUST ignore とは衝突しない。継承の解決後まで key の存在を保持するには公開型にフィールドを足す必要があり、その用途がないためである
+  - packaging を明示して cmaf / locmaf 以外とした track では、他の CMSF フィールドと同じく未知フィールドとして無視する
+- delta update の root に `contentProtections` があるカタログは拒否する。§4.1.1 はこれを root field とし、MSF-02 §5.3 は delta update に他の Root Catalog fields を含めることを禁じている
+- `Debug` は `laURL` / `certURL` の `url` と `pssh` の値を伏せ、バイト長だけを表示する。URL は認証トークンを含み得るためで、`connectionURI` / `trackBaseKey` / `authInfo` と同じ扱いである
+
+### 実装しない CMSF のフィールド
+
+- §4.1.1.4.4 (Authorization URL) と §4.1.1.4.6 (Robustness) は JSON key 名を定めていないため実装しない。未知 key として無視する
+- ClearKey (§4.3) の `laURL` は SHOULD である。サーバーが EME ClearKey を実装しているかはカタログから判定できないため検証しない
+- ClearKey (§4.3) の version 1 の PSSH は、PSSH box の version を読むのに ISO BMFF の解析が要るため検証しない
+- §4.2 の protection scheme specific data (保護 track の init data に `sinf` / `schm` / `schi` / `tenc` を含める MUST) は、同じ理由で検証しない
 
 ### ライブラリが検証しない CMSF の規則
 

@@ -225,6 +225,7 @@ fn build_catalog(
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
         init_data_list,
+        content_protections: Vec::new(),
     }))
 }
 
