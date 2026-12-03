@@ -3784,12 +3784,15 @@ pub fn is_audio_codec(codec: &str) -> bool {
 ///
 /// WEBCODECS-CODEC-REGISTRY (Registry Draft, 2026-02-12) §4 (Video Codec Registry) の
 /// 登録名 (`vp8` / `av01.*` / `avc1.*` / `avc3.*` / `hev1.*` / `hvc1.*` / `vp09.*`) に
-/// 一致する場合に true を返す。登録内容は WEBCODECS-CODEC-REGISTRY (Registry Draft, 2026-02-12) §4 (Video Codec Registry)
+/// 一致する場合に true を返す。ISO BMFF の sample entry から導いた `vp08.*` も VP8 を
+/// 表すため受理する。登録内容は WEBCODECS-CODEC-REGISTRY (Registry Draft, 2026-02-12) §4 (Video Codec Registry)
 /// に基づく。本文は `refs/webcodecs/webcodecs-codec-registry-20260212.txt` に保存している。
 /// 既存エントリは削除・非推奨にできないため、新規登録があれば同じ定数表に追記する。
 pub fn is_video_codec(codec: &str) -> bool {
-    // 登録表記が名前だけの codec (`vp8`) は完全一致のみ
-    if codec == "vp8" {
+    // 登録表記が名前だけの codec (`vp8`) は完全一致のみ。ISO BMFF の sample entry から
+    // 導いた `vp08.*` も VP8 を表すため受理する (CMAF / LOCMAF の publisher が
+    // sample entry から codec 文字列を導くと `vp08.00.00.08` になる)
+    if codec == "vp8" || codec == "vp08" || codec.starts_with("vp08.") {
         return true;
     }
     // `av01.*` / `avc1.*` / `avc3.*` / `hev1.*` / `hvc1.*` / `vp09.*` は登録名単独と `登録名.` 始まり

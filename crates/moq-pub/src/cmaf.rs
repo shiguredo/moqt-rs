@@ -342,6 +342,14 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
 
     let codec = codec_string::from_sample_entry(&sample_entry)
         .map_err(|e| Error::Other(format!("failed to detect the CMAF codec: {e}")))?;
+    // WEBCODECS-CODEC-REGISTRY §4 は VP8 の登録名を `vp8` と定める。sample entry から
+    // 導いた文字列は ISO BMFF の fourcc (`vp08.00.00.08`) になるため、カタログには
+    // 登録名で載せる。
+    let codec = if codec.starts_with("vp08") {
+        "vp8".to_string()
+    } else {
+        codec
+    };
     let (width, height) = sample_entry
         .video_resolution()
         .ok_or_else(|| Error::Other("CMAF video sample entry has no resolution".to_string()))?;
@@ -1707,7 +1715,7 @@ mod tests {
     use shiguredo_mp4::boxes::{
         AudioSampleEntryFields, EdtsBox, ElstBox, ElstEntry, EncaBox, EncvBox, FrmaBox, MfhdBox,
         PsshBox, SchiBox, SchmBox, SinfBox, Subsample, TencBox, TfhdBox, TrafBox, TrunBox,
-        TrunSample, TrunSamples, UnknownBox, VisualSampleEntryFields,
+        TrunSample, TrunSamples, UnknownBox, VisualSampleEntryFields, Vp08Box, VpccBox,
     };
     use shiguredo_mp4::mux::{
         EditList, Fmp4SegmentMuxer, Sample, SegmentMuxerOptions, TrackMetadata,
@@ -1766,6 +1774,71 @@ mod tests {
         )
         .expect("H.264 サンプルエントリーを構築できること");
         SampleEntry::Avc1(entry)
+    }
+
+    /// テスト用の VP8 の sample entry を構築する
+    fn build_test_vp08_entry() -> SampleEntry {
+        SampleEntry::Vp08(Vp08Box {
+            visual: VisualSampleEntryFields {
+                data_reference_index: std::num::NonZeroU16::new(1)
+                    .expect("data_reference_index は非ゼロであること"),
+                width: 64,
+                height: 48,
+                horizresolution: FixedPointNumber::new(0x0048, 0),
+                vertresolution: FixedPointNumber::new(0x0048, 0),
+                frame_count: 1,
+                compressorname: Default::default(),
+                depth: 0x0018,
+            },
+            vpcc_box: VpccBox {
+                profile: 0,
+                level: 0,
+                bit_depth: Uint::new(8),
+                chroma_subsampling: Uint::new(1),
+                video_full_range_flag: Uint::new(0),
+                colour_primaries: 1,
+                transfer_characteristics: 1,
+                matrix_coefficients: 1,
+                codec_initialization_data: Vec::new(),
+            },
+            unknown_boxes: Vec::new(),
+        })
+    }
+
+    /// VP8 の catalog codec を登録名 `vp8` に正規化すること
+    ///
+    /// WEBCODECS-CODEC-REGISTRY §4 (Video Codec Registry) は VP8 の登録名を `vp8` と
+    /// 定める。sample entry から導いた文字列は ISO BMFF の fourcc 由来の `vp08.00.00.08`
+    /// になるため、カタログには登録名で載せる。
+    #[test]
+    fn scan_normalizes_the_vp8_codec_name() {
+        let mut muxer = Fmp4SegmentMuxer::new().expect("fMP4 muxer を作成できること");
+        let entry = build_test_vp08_entry();
+        let sample = Sample {
+            track_kind: TrackKind::Video,
+            sample_entry: Some(entry),
+            keyframe: true,
+            timescale: std::num::NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロ"),
+            duration: SAMPLE_DURATION,
+            composition_time_offset: None,
+            data_offset: 0,
+            data_size: 5,
+            encryption_info: None,
+        };
+        let metadata = muxer
+            .create_media_segment_metadata(&[sample])
+            .expect("メディアセグメントを組み立てられること");
+        let mut file = muxer
+            .init_segment_bytes()
+            .expect("初期化セグメントを組み立てられること");
+        file.extend_from_slice(&metadata);
+        file.extend_from_slice(b"vp8!!");
+        let scanned = scan(&file).expect("VP8 の CMAF を走査できること");
+        assert_eq!(
+            scanned.info().codec,
+            "vp8",
+            "カタログには登録名 `vp8` を載せること"
+        );
     }
 
     /// テスト用の 1 chunk 分のサンプル

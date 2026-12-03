@@ -8,6 +8,10 @@ MoQ リレーから catalog を SUBSCRIBE して取得し、audio / video を SU
 
 音声トラックは subgroup stream と datagram のどちらで届いてもデコードして再生する。
 
+catalog の packaging が `locmaf` の映像 / 音声トラックも購読できる。LOCMAF の track は
+`initRef` の inline な `initDataList` entry から CMAF Header を受け取り、Object を CMAF
+chunk に戻して sample 単位で再生と `--mp4` 録画に載せる。
+
 AAC-LC は macOS の Audio Toolbox、H.264 / H.265 は macOS の Video Toolbox を使うため macOS 限定である。
 VP8 / VP9 は libvpx を使う (Windows は x86_64-pc-windows-msvc のみ対応する)。
 
@@ -99,7 +103,7 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --re
 | `--no-audio` | | 音声トラックの購読を無効化する |
 | `--audio-output-device` | `default` | 音声の出力先。`none` はスピーカーへ出力せず受信とデコードだけを続ける (`default` と `none` のみ対応) |
 | `--audio-min-delay-ms` | `50` | 音声の待ち時間の下限 (0〜100 ms)。到着の揺らぎと実出力の先行量から決まる自動予算の下限になる |
-| `--mp4` | | 受信した音声 / 映像を MP4 ファイルへ保存する (再エンコードせずに mux する。音声は Opus のみで、AAC-LC のトラックでは音声を録画せず警告する。既存ファイルは上書きし、音声は subgroup stream と datagram のどちらで届いても保存する) |
+| `--mp4` | | 受信した音声 / 映像を MP4 ファイルへ保存する (再エンコードせずに mux する。loc packaging の音声は Opus のみで、AAC-LC のトラックでは音声を録画せず警告する。locmaf packaging のトラックは CMAF Header の sample entry をそのまま使うため VP8 / VP9 / AAC-LC も録画する。既存ファイルは上書きし、音声は subgroup stream と datagram のどちらで届いても保存する) |
 | `--no-play` | | 再生を行わない (SDL を初期化せず、デコードもしない) |
 | `--subscribe-tracks` | | namespace prefix の SUBSCRIBE_TRACKS を送り、publisher からの PUBLISH を受理する。受信した Object は再生に使わず読み捨てる (catalog からの購読は変わらない) |
 | `--rendezvous-timeout-ms` | `10000` | SUBSCRIBE に載せる `RENDEZVOUS_TIMEOUT` (0〜25000 ms)。publisher がまだ居ない track への購読を relay が保持する時間 (draft-ietf-moq-transport-23 §9.19.6)。0 は待たずに `DOES_NOT_EXIST` を返させる指定であり、既定の 10 秒は publisher の起動が購読より遅れる場合に備える |
@@ -222,6 +226,38 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
 - LOC Properties の書式違反は subgroup stream と同じくセッション終了の対象になる (draft-ietf-moq-transport-23 §8.3)
 
 仕様上の扱いは draft-ietf-moq-transport-23 §2.1 (Objects) と §11.2.1 (Object Datagram) を参照すること。
+
+## LOCMAF packaging
+
+`locmaf` packaging の track は、CMAF chunk の moof を小さな tagged field にした LOCMAF Object で
+メディアを運ぶ (draft-einarsson-moq-locmaf-02)。moq-sub は次の規則で購読・再生・録画する。
+
+- `packagingMetadata` の `version` が `0.4` と一致する track だけを購読する。version が無い
+  track と一致しない track は購読せず、英語の警告を catalog ごとに 1 回出す
+- `contentProtectionRefIDs` を持つ track は購読しない (CENC のメタデータは扱わない)。英語の
+  警告を catalog ごとに 1 回出す
+- `initRef` が inline の `initDataList` entry を指す track だけを購読する。inline 以外を指す
+  track は CMAF Header を取得できないため購読対象から外し、英語の警告を 1 回出す
+- LOCMAF は `streamMapping` を定義しないため解釈せず、group モードとして受信する
+- CMAF Header の moov は単一の trak を持ち、trex の track_ID が一致し、stsd の entry が
+  catalog の codec と一致することを起動時に検査する。満たさない場合は英語のエラーで起動を
+  失敗させる
+- Object は full / delta の参照状態を group ごとに適用して CMAF chunk に戻し、
+  `Fmp4SegmentDemuxer` で sample を取り出す。Object ID の飛びを検出したら参照状態を捨て、
+  次の full chunk または rawBoxes Object から再開する
+- 表示時刻は sample の DTS を CMAF Header の timescale でマイクロ秒に換算し、メディア時刻として
+  扱う。キーフレームは demux した sample の値をそのまま使う
+- 音声の OpusHead は CMAF Header の `dOps` から作って catalog の samplerate / channelConfig と
+  照合する
+- composition time offset (B フレーム) は対応範囲外であり、0 でない sample を検出したらその
+  track を対応外にして以後の Object を破棄する。映像の場合は録画器にも映像トラックの放棄を
+  伝え、映像のキーフレームを待っていた音声の録画を続ける
+- LOCMAF は Datagram Delivery Mode を使わないため、`locmaf` の track の Object が datagram で
+  届いた場合は破棄し、英語の警告をトラックごとに 1 回出す
+
+`--mp4` 録画では、再構成した CMAF chunk を demux した sample を sample ごとに書き、CMAF
+Header の stsd の sample entry をそのまま使う。そのため locmaf packaging の track は VP8 / VP9 /
+AAC-LC も録画できる。
 
 ## ログ
 

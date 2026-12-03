@@ -385,6 +385,159 @@ fn start_audio_publisher_with_redundancy(
     spawn_publisher(config)
 }
 
+/// LOCMAF packaging で配信する publisher を起動する
+///
+/// `--input-cmaf` は fMP4 の映像トラックを LOCMAF packaging で配信する。音声は配信しない。
+fn start_locmaf_publisher(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+    cmaf_path: &std::path::Path,
+) -> Publisher {
+    let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    let cmaf_path = cmaf_path.to_string_lossy().to_string();
+    let mut args = vec![
+        "--url",
+        url.as_str(),
+        "--transport",
+        transport,
+        "--input-cmaf",
+        &cmaf_path,
+    ];
+    // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
+    if e2e_insecure() {
+        args.push("--insecure");
+    }
+    let config = moq_pub::cli::parse_args(&args)
+        .expect("publisher のオプションを解釈できること")
+        .expect("publisher の設定が返ること");
+
+    spawn_publisher(config)
+}
+
+/// テスト用の LOCMAF の入力になる fMP4 (CMAF) ファイルを組み立てる
+///
+/// 実 VP8 エンコーダでキーフレームと inter frame を作り、`Fmp4SegmentMuxer` で
+/// ftyp + moov + 2 chunk の fMP4 にする。styp を付けないため 1 segment になり、
+/// 先頭 chunk がキーフレームという CMAF 入力の前提を満たす。
+fn write_locmaf_cmaf(path: &std::path::Path) {
+    use std::num::NonZeroU32;
+
+    use shiguredo_libvpx::{
+        CodecConfig, EncodeOptions, Encoder, EncoderConfig, ImageData, ImageFormat, Vp8Config,
+    };
+    use shiguredo_mp4::TrackKind;
+    use shiguredo_mp4::bitstream::vp8::{Vp8SampleEntryConfig, build_vp08_box};
+    use shiguredo_mp4::boxes::SampleEntry;
+    use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Sample};
+
+    const WIDTH: usize = 64;
+    const HEIGHT: usize = 48;
+    const TIMESCALE: u32 = 90_000;
+    const DURATION: u32 = 3_000;
+
+    // 単色ではなく位置に応じて値を変え、実デコーダを通ったことを確かめられるようにする
+    let mut y = vec![0u8; WIDTH * HEIGHT];
+    for row in 0..HEIGHT {
+        for col in 0..WIDTH {
+            y[row * WIDTH + col] = ((row + col) % 200) as u8;
+        }
+    }
+    let u = vec![96u8; WIDTH / 2 * (HEIGHT / 2)];
+    let v = vec![160u8; WIDTH / 2 * (HEIGHT / 2)];
+    let mut config = EncoderConfig::new(
+        WIDTH,
+        HEIGHT,
+        ImageFormat::I420,
+        CodecConfig::Vp8(Vp8Config::default()),
+    );
+    // 2 フレーム目を inter frame にするため、キーフレームの自動挿入を止める
+    config.keyframe_interval = std::num::NonZeroUsize::new(300);
+    config.lag_in_frames = std::num::NonZeroUsize::new(1);
+    let mut encoder = Encoder::new(config).expect("テスト用 VP8 エンコーダを作成できること");
+    let image = ImageData::I420 {
+        y: &y,
+        u: &u,
+        v: &v,
+    };
+    encoder
+        .encode(
+            &image,
+            &EncodeOptions {
+                force_keyframe: true,
+            },
+        )
+        .expect("テスト用キーフレームをエンコードできること");
+    let mut keyframe = None;
+    while let Some(frame) = encoder.next_frame() {
+        if keyframe.is_none() {
+            assert!(
+                frame.is_keyframe(),
+                "テスト用フレームがキーフレームであること"
+            );
+            keyframe = Some(frame.data().to_vec());
+        }
+    }
+    let keyframe = keyframe.expect("キーフレームのエンコード結果が得られること");
+    encoder
+        .encode(
+            &image,
+            &EncodeOptions {
+                force_keyframe: false,
+            },
+        )
+        .expect("テスト用 inter frame をエンコードできること");
+    let mut inter_frame = None;
+    while let Some(frame) = encoder.next_frame() {
+        if inter_frame.is_none() {
+            assert!(
+                !frame.is_keyframe(),
+                "2 つ目のテスト用フレームが inter frame であること"
+            );
+            inter_frame = Some(frame.data().to_vec());
+        }
+    }
+    let inter_frame = inter_frame.expect("inter frame のエンコード結果が得られること");
+
+    let sample_entry = SampleEntry::Vp08(build_vp08_box(&Vp8SampleEntryConfig {
+        video_full_range_flag: false,
+        colour_primaries: Vp8SampleEntryConfig::COLOUR_PRIMARIES_BT709,
+        transfer_characteristics: Vp8SampleEntryConfig::TRANSFER_CHARACTERISTICS_BT709,
+        matrix_coefficients: Vp8SampleEntryConfig::MATRIX_COEFFICIENTS_BT709,
+        width: WIDTH as u16,
+        height: HEIGHT as u16,
+    }));
+    let timescale = NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること");
+    let mut muxer = Fmp4SegmentMuxer::new().expect("fMP4 muxer を作成できること");
+    let mut media = Vec::new();
+    for (index, (data, keyframe)) in [(keyframe, true), (inter_frame, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let sample = Sample {
+            track_kind: TrackKind::Video,
+            sample_entry: (index == 0).then(|| sample_entry.clone()),
+            keyframe,
+            timescale,
+            duration: DURATION,
+            composition_time_offset: None,
+            data_offset: 0,
+            data_size: data.len(),
+            encryption_info: None,
+        };
+        let moof = muxer
+            .create_media_segment_metadata(&[sample])
+            .expect("メディアセグメントを組み立てられること");
+        media.extend_from_slice(&moof);
+        media.extend_from_slice(&data);
+    }
+    let mut file = muxer
+        .init_segment_bytes()
+        .expect("初期化セグメントを組み立てられること");
+    file.extend_from_slice(&media);
+    std::fs::write(path, file).expect("テスト用の CMAF ファイルを書けること");
+}
+
 /// publisher のパイプラインを起動する
 fn spawn_publisher(config: moq_pub::cli::Config) -> Publisher {
     let shutdown = ShutdownController::new();
@@ -626,6 +779,92 @@ async fn publish_and_subscribe_roundtrip() {
     assert!(
         mp4_size > 0,
         "MP4 に映像が保存されていること: {mp4_size} バイト"
+    );
+
+    // 5. どちらも graceful shutdown で正常終了する
+    subscriber.stop().await;
+    publisher.stop().await;
+}
+
+/// relay を介した LOCMAF packaging の映像の往復を検証する
+///
+/// publisher は `--input-cmaf` で fMP4 の映像トラックを LOCMAF packaging として配信し、
+/// subscriber は catalog の `locmaf` track を購読して CMAF chunk を再構成し、デコードと
+/// `--mp4` 録画まで行う。moq-pub の LOCMAF 配信は映像だけであるため、確認するのは映像だけである。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_locmaf_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("locmaf");
+    let dir = WorkDir::new("locmaf");
+    let cmaf_path = dir.path().join("input.mp4");
+    let mp4_path = dir.path().join("subscriber-locmaf.mp4");
+    write_locmaf_cmaf(&cmaf_path);
+
+    // 1. publisher を起動して LOCMAF packaging の PUBLISH を完了させる
+    let mut publisher = start_locmaf_publisher(&url, &transport, &namespace, &cmaf_path);
+
+    // 2. subscriber を起動し、catalog から locmaf track を選んで購読させる
+    let subscriber = start_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Video,
+    )
+    .await;
+    assert_eq!(
+        subscriber.first_frame_size,
+        Some((64, 48)),
+        "LOCMAF の CMAF Header の解像度でデコードできること"
+    );
+
+    // 3. 映像を受け取り続ける
+    let mut received: u64 = 1;
+    let mut last_received = Instant::now();
+    let deadline = Instant::now() + STREAM_DURATION;
+    while Instant::now() < deadline {
+        // フレームの受信はブロッキングなので、他のタスクを止めないようにする
+        match tokio::task::block_in_place(|| {
+            subscriber.frames.recv_timeout(Duration::from_millis(500))
+        }) {
+            Ok(_frame) => {
+                received += 1;
+                last_received = Instant::now();
+                // 表示側と同じように待ちフレーム数を減らす
+                subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // pipeline が終了している。理由を取り出して報告する
+                let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, subscriber.task).await;
+                panic!(
+                    "LOCMAF の映像フレームのチャネルが閉じました (pipeline が終了しました): received={received}, result={result:?}"
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    assert!(
+        received >= MIN_FRAMES,
+        "LOCMAF の映像フレームを継続して受信できること: received={received}"
+    );
+    assert!(
+        last_received.elapsed() < LAST_FRAME_TIMEOUT,
+        "配信の終了間際まで LOCMAF の映像フレームが届くこと: 最後の受信から {:?} (received={received}, publisher_finished={})",
+        last_received.elapsed(),
+        publisher.is_finished()
+    );
+
+    // 4. 受信した映像が MP4 に保存されている
+    let mp4_size = std::fs::metadata(&mp4_path)
+        .expect("LOCMAF の MP4 ファイルが作成されていること")
+        .len();
+    assert!(
+        mp4_size > 0,
+        "LOCMAF の映像が MP4 に保存されていること: {mp4_size} バイト"
     );
 
     // 5. どちらも graceful shutdown で正常終了する

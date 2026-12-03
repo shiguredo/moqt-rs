@@ -5,13 +5,14 @@
 
 `moq-pub` と `moq-sub` の lib API を使い、publisher と subscriber のパイプラインを同一プロセス内で起動します。バイナリを起動してログを照合する方法は取らず、判定はチャネルで受け取るフレームと MP4 の実体で行います。
 
-3 つのテストがあります。
+4 つのテストがあります。
 
 - `publish_and_subscribe_roundtrip`：映像を subgroup stream で配信し、購読側でデコードして MP4 へ保存するまでを検証する
 - `publish_and_subscribe_audio_datagram_roundtrip`：音声を datagram で配信し (`moq-pub` の既定 (音声は datagram 配送))、購読側でデコードして MP4 へ保存するまでを検証する
 - `publish_and_subscribe_audio_redundancy_roundtrip`：音声を `--audio-redundancy 2` (同じ Object を 2 回送る) で配信し、購読側が 2 回目を捨てて同じ音を 2 回鳴らさないこと (PTS が厳密に進むこと) を検証する
+- `publish_and_subscribe_locmaf_roundtrip`：`--input-cmaf` で LOCMAF packaging の映像を配信し、購読側で LOCMAF Object を CMAF chunk に再構成してデコードし、MP4 へ保存するまでを検証する
 
-検証する内容は次の 6 点です。
+検証する内容は次の 6 点です。`publish_and_subscribe_locmaf_roundtrip` は時刻がメディア時刻 (MediaTime) で壁時計に対応しないため、端末間遅延の p95 は検証しません。
 
 1. publisher のパイプラインが SETUP と PUBLISH を完了する
 2. subscriber のパイプラインが catalog を取得して SUBSCRIBE を完了する (最初のフレームが publisher の生成するパラメータでデコードできること)
@@ -47,9 +48,10 @@ Track Namespace は実行ごとに一意な値を使うため、同じ MoQ リ�
 
 ```console
 $ MOQT_E2E_URL=moqt://<HOST>/ cargo test -p e2e-tests -- --ignored
-running 3 tests
+running 4 tests
 test publish_and_subscribe_audio_datagram_roundtrip ... ok
 test publish_and_subscribe_audio_redundancy_roundtrip ... ok
+test publish_and_subscribe_locmaf_roundtrip ... ok
 test publish_and_subscribe_roundtrip ... ok
 ```
 
@@ -60,9 +62,10 @@ test publish_and_subscribe_roundtrip ... ok
 
 ```console
 $ MOQT_E2E_INSECURE=1 MOQT_E2E_URL=moqt://<HOST>/ cargo test -p e2e-tests -- --ignored
-running 3 tests
+running 4 tests
 test publish_and_subscribe_audio_datagram_roundtrip ... ok
 test publish_and_subscribe_audio_redundancy_roundtrip ... ok
+test publish_and_subscribe_locmaf_roundtrip ... ok
 test publish_and_subscribe_roundtrip ... ok
 ```
 
@@ -90,7 +93,7 @@ QMux 経路 (`qmux`) は対象外です。これらのテストは実リレー�
 
 `.github/workflows/e2e-test.yml` がこのテストを実行します。接続先は `secrets.TEST_MOQT_URI`、
 トランスポートは `vars.TEST_MOQT_TRANSPORT` から渡し、`secrets.TEST_MOQT_URI` が未設定の
-場合は relay を必要とする 3 テストを実行しません (fork からの PR など)。relay を必要としない
+場合は relay を必要とする 4 テストを実行しません (fork からの PR など)。relay を必要としない
 テストと fmt / clippy は secret の有無にかかわらず実行します。relay が自己署名証明書を使う
 場合は `vars.TEST_MOQT_INSECURE` に `1` を設定します。公開 CA の証明書を使う場合は設定しません
 (未設定のままにします)。

@@ -34,5 +34,6 @@ pub fn wall_clock_us() -> i64 {
 
 // パイプラインの内部実装
 mod decoder;
+mod locmaf;
 mod mp4;
 mod stream_reader;

@@ -532,7 +532,9 @@ version = "0.0.0"
 dependencies = [
  "moq-pub",
  "moq-sub",
+ "shiguredo_libvpx",
  "shiguredo_moqt",
+ "shiguredo_mp4",
  "tokio",
  "tokio-metrics",
  "tokio-utils",
@@ -916,6 +918,7 @@ dependencies = [
 name = "moq-sub"
 version = "2026.0.0"
 dependencies = [
+ "base64ct",
  "bytes",
  "happy-eyeballs",
  "moq-codec",

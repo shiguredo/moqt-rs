@@ -1,7 +1,7 @@
 # moq-sub の LOCMAF 購読に対応する
 
 - Created: 2026-12-02
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -194,3 +194,15 @@ LOCMAF 対応は複数の issue に分ける。本 issue は平文の LOCMAF だ
 - 上記を単体テストで固定し、E2E テストを `#[ignore]` 付きで追加すること。
 - `crates/moq-sub/README.md` に、LOCMAF の track を購読・録画できることを追記すること。`--mp4` の行の制約 (音声は Opus のみ) は loc の track に限ると書き直すこと。
 - `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+moq-sub で `locmaf` packaging の映像 / 音声 track を購読し、再生と `--mp4` 録画に載せられるようにした。
+
+- `select_track` の候補を `loc` / `locmaf` に広げた。`locmaf` は `packagingMetadata` の `version` が `0.4` で平文のときだけ候補にし、`initRef` が `inline` の initDataList entry を指すことも条件にした。除外された track は同じ source の `loc` にフォールバックする
+- `crates/moq-sub/src/locmaf.rs` を追加し、CMAF Header の解析 (`LocmafTrack` / `LocmafTrackDefaults` / sample entry / avcC・hvcC・OpusHead)、`LocmafGroupReceiver` による full / delta / rawBoxes の適用、Object ID の飛びの検出と reset、`LocmafChunk::reconstruct` と demux、`LocmafGroupReceiverSet` による FETCH の複数 Group の切り替えを実装した
+- LOCMAF の Object を chunk に戻して sample 単位で配送する経路を、映像 2 経路と音声 3 経路に組み込んだ。時刻は `TimestampKind::MediaTime`、keyframe は demux した sample の値を使う
+- `--mp4` 録画で CMAF Header の sample entry をそのまま使えるようにし、VP8 / VP9 / AAC-LC も録画できるようにした。映像に対応できない場合は `Message::AbandonVideo` で保留中の映像を捨てて音声の待ちを解く
+- composition time offset が 0 でない track、LOCMAF の datagram、未対応の version、保護された track、`inline` 以外の `initRef` を英語の警告つきで購読対象から外す
+- VP8 の catalog codec を登録名 `vp8` に統一した (publisher は sample entry 由来の `vp08.*` を `vp8` に正規化し、subscriber は `vp8` / `vp08.*` の両方を受理する)
+- 実 fMP4・実コーデック・実録画器を使う単体テストと、moq-pub の `--input-cmaf` を送信側に使う `#[ignore]` 付きの E2E テストを追加した

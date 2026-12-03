@@ -31,6 +31,8 @@ tokio-moq = { path = "../tokio-moq" }
 
 # 外部クレート
 
+# カタログの initDataList の inline にある CMAF Header の Base64 デコード
+base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
 # バイト列操作
 bytes = "1.12"
 # CLI 引数パース

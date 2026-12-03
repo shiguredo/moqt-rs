@@ -5,12 +5,18 @@
 //! track が宣言した namespace は catalog track の namespace を上書きし、宣言が無ければ
 //! 継承する (§5.2.2 (Track namespace))。
 //!
+//! draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling) は packaging 値 `locmaf` を追加する。
+//! `locmaf` の track は同じ version の受信側だけが購読できるため、選択の述語で version と
+//! Content Protection の有無を検査する。
+//!
 //! Sans I/O である。コーデックの対応可否は呼び出し側の述語で受け取り、I/O も時刻も持たない。
 
 use crate::error::MessageError;
+use crate::locmaf::LOCMAF_VERSION;
 use crate::message::common::TrackNamespace;
 use crate::msf::{
-    MsfCatalog, MsfPackaging, MsfTrack, is_audio_codec, is_video_codec, parse_catalog_namespace,
+    MsfCatalog, MsfInitDataKind, MsfPackaging, MsfTrack, is_audio_codec, is_video_codec,
+    parse_catalog_namespace,
 };
 use alloc::format;
 
@@ -79,6 +85,55 @@ pub fn is_loc_packaging(track: &MsfTrack) -> bool {
     matches!(track.packaging, MsfPackaging::Loc)
 }
 
+/// LOCMAF packaging の track を購読してよいか
+///
+/// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling): `locmaf` の track は
+/// `packagingMetadata` の `version` キーで packaging の版を通知する。受信側は、未対応の版の
+/// track と `version` キーを持たない track を購読してはならない (MUST NOT)。本実装が対応する
+/// 版は [`LOCMAF_VERSION`] だけである。
+///
+/// Content Protection を持つ track は CENC のメタデータを再構成に使う必要があるため、
+/// 平文だけを扱う本実装では購読しない。カタログ側で保護された track を平文の track と
+/// 取り違えないよう、`contentProtectionRefIDs` の有無で判定する
+/// (draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs))。
+///
+/// この仕様は draft 由来であり、将来の改訂で変更される可能性がある。
+pub fn is_locmaf_packaging(track: &MsfTrack) -> bool {
+    matches!(track.packaging, MsfPackaging::Locmaf)
+        && track.locmaf_version() == Some(LOCMAF_VERSION)
+        && track.content_protection_ref_ids.is_none()
+}
+
+/// media として購読してよい loc 系列 (loc / locmaf) の track か
+///
+/// `loc` packaging は draft-ietf-moq-msf-02 §4.1 (LOC packaging) の従来の packaging であり、
+/// `locmaf` packaging は同じ source の Object payload だけを LOCMAF に変えたものである
+/// (draft-einarsson-moq-locmaf-02 §5)。`is_loc_packaging` の意味は変えず、購読候補を
+/// 広げるための述語をここに分けている。
+///
+/// [`select_track`] は候補をカタログの順に見て最初に条件を満たす track を返す。そのため、
+/// 未対応の版の `locmaf` track をこの述語で除外しても、同じ source の `loc` track が
+/// カタログに残っていればそちらが選ばれる (§5 の MAY)。
+pub fn is_loc_family_packaging(track: &MsfTrack) -> bool {
+    is_loc_packaging(track) || is_locmaf_packaging(track)
+}
+
+/// `locmaf` の track の `initRef` が `inline` の initDataList entry を指すか
+///
+/// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling): `initRef` は全 role で必須であり、
+/// 参照先の entry の type は問わない。ただし本実装は CMAF Header を `inline` の Base64 から
+/// しか取り出せないため、それ以外を指す track は購読候補にしない。
+pub fn locmaf_init_ref_is_inline(catalog: &MsfCatalog, track: &MsfTrack) -> bool {
+    let Some(init_ref) = track.init_ref.as_deref() else {
+        return false;
+    };
+    catalog
+        .init_data_list
+        .iter()
+        .find(|entry| entry.id == init_ref)
+        .is_some_and(|entry| matches!(entry.kind, MsfInitDataKind::Inline))
+}
+
 /// 映像として購読してよい予約 role か
 ///
 /// draft-ietf-moq-msf-02 §5.2.7 (Track role): `video` と `signlanguage` は映像、
@@ -105,16 +160,24 @@ pub fn role_allows_audio(track: &MsfTrack) -> bool {
 
 /// 指定の種別として購読する最初の track を選ぶ
 ///
-/// LOC packaging と予約 role を満たし、codec が種別に合い、かつ `supported` が真を返す
-/// 最初の track を返す。`supported` は呼び出し側のデコーダが扱える codec かを表す述語である
-/// (ライブラリは特定のコーデック実装に依存しない)。
+/// loc 系列の packaging ([`is_loc_family_packaging`]) と予約 role を満たし、codec が種別に
+/// 合い、かつ `supported` が真を返す最初の track を返す。`supported` は呼び出し側の
+/// デコーダが扱える codec かを表す述語である (ライブラリは特定のコーデック実装に依存しない)。
+///
+/// `locmaf` の track は購読できる版と平文のときだけ候補になる。同じ source を `loc` でも
+/// 提供しているカタログでは、`locmaf` の track が除外されても `loc` の track が選ばれる。
 pub fn select_track(
     catalog: &MsfCatalog,
     role: TrackRole,
     supported: impl Fn(&str) -> bool,
 ) -> Option<&MsfTrack> {
     catalog.tracks.iter().find(|track| {
-        is_loc_packaging(track)
+        is_loc_family_packaging(track)
+            // `locmaf` の CMAF Header は `initRef` でしか得られない。参照先が `inline` の
+            // entry でない track は購読できないため候補から外し、同じ source の `loc` が
+            // あればそちらを選べるようにする (draft-einarsson-moq-locmaf-02 §5 / §6)。
+            && (!matches!(track.packaging, MsfPackaging::Locmaf)
+                || locmaf_init_ref_is_inline(catalog, track))
             && match role {
                 TrackRole::Video => role_allows_video(track),
                 TrackRole::Audio => role_allows_audio(track),
@@ -170,6 +233,7 @@ pub fn catalog_target_latency_ms(
 mod tests {
     use super::*;
     use alloc::string::ToString;
+    use alloc::vec;
 
     /// テスト用の track を作る
     fn track(
@@ -182,6 +246,24 @@ mod tests {
         track.role = role.map(ToString::to_string);
         track.codec = codec.map(ToString::to_string);
         track
+    }
+
+    /// テスト用の locmaf track を catalog に追加する
+    ///
+    /// CMAF Header を `inline` の initDataList entry として持ち、`initRef` から参照する
+    /// (draft-einarsson-moq-locmaf-02 §5 / §6)。
+    fn push_locmaf_track(catalog: &mut MsfCatalog, name: &str, role: &str, codec: &str) -> usize {
+        let init_id = format!("init-{name}");
+        catalog.init_data_list.push(crate::msf::MsfInitData {
+            id: init_id.clone(),
+            kind: MsfInitDataKind::Inline,
+            data: "AAAAHGZ0eXBjbWYy".to_string(),
+        });
+        let mut track = track(name, MsfPackaging::Locmaf, Some(role), Some(codec));
+        track.packaging_metadata = Some("version=0.4".to_string());
+        track.init_ref = Some(init_id);
+        catalog.tracks.push(track);
+        catalog.tracks.len() - 1
     }
 
     /// テスト用の catalog track の namespace を作る
@@ -297,6 +379,124 @@ mod tests {
         let selected = select_track(&catalog, TrackRole::Video, |codec| codec == "vp8")
             .expect("vp8 を選ぶこと");
         assert_eq!(selected.name, "vp8");
+    }
+
+    /// `inline` 以外の `initRef` を指す locmaf を除外し、同じ source の loc を選ぶこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §5 / §6: CMAF Header は `initRef` で運ぶ。本実装は
+    /// `inline` の Base64 からしか取り出せないため、それ以外を指す track は候補から外し、
+    /// 同じ source の `loc` があればそちらを選ぶ。
+    #[test]
+    fn selection_falls_back_to_loc_when_the_locmaf_init_ref_is_not_inline() {
+        let mut catalog = MsfCatalog::new();
+        catalog.init_data_list.push(crate::msf::MsfInitData {
+            id: "init-video".to_string(),
+            kind: MsfInitDataKind::Inline,
+            data: "AAAAHGZ0eXBjbWYy".to_string(),
+        });
+        // inline 以外の entry を指す `initRef` を持つ track を作る
+        catalog.init_data_list.push(crate::msf::MsfInitData {
+            id: "init-external".to_string(),
+            kind: MsfInitDataKind::TrackProperty,
+            data: "property".to_string(),
+        });
+        let mut locmaf = track(
+            "video",
+            MsfPackaging::Locmaf,
+            Some("video"),
+            Some("av01.0.08M.08"),
+        );
+        locmaf.packaging_metadata = Some("version=0.4".to_string());
+        locmaf.init_ref = Some("init-external".to_string());
+        catalog.tracks.push(locmaf);
+        catalog.tracks.push(track(
+            "video-loc",
+            MsfPackaging::Loc,
+            Some("video"),
+            Some("av01.0.08M.08"),
+        ));
+        let selected = select_track(&catalog, TrackRole::Video, |_| true).expect("loc を選ぶこと");
+        assert_eq!(selected.name, "video-loc");
+    }
+
+    /// 対応する version を持つ locmaf packaging を選ぶこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling): `locmaf` の track は
+    /// `packagingMetadata` の `version` キーで版を通知する。本実装が対応する 0.4 の
+    /// track は購読候補になる。
+    #[test]
+    fn selection_accepts_a_supported_locmaf_version() {
+        let mut catalog = MsfCatalog::new();
+        push_locmaf_track(&mut catalog, "video", "video", "av01.0.08M.08");
+        let selected =
+            select_track(&catalog, TrackRole::Video, |_| true).expect("locmaf を選ぶこと");
+        assert_eq!(selected.name, "video");
+        assert!(
+            !is_loc_packaging(selected),
+            "is_loc_packaging の意味は変えず、locmaf を loc とみなさないこと"
+        );
+    }
+
+    /// version を持たない locmaf packaging を選ばないこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §5 の MUST NOT に対応する。
+    #[test]
+    fn selection_skips_locmaf_without_a_version() {
+        let mut catalog = MsfCatalog::new();
+        catalog.tracks.push(track(
+            "video",
+            MsfPackaging::Locmaf,
+            Some("video"),
+            Some("av01.0.08M.08"),
+        ));
+        assert!(
+            select_track(&catalog, TrackRole::Video, |_| true).is_none(),
+            "version の無い locmaf を購読しないこと"
+        );
+    }
+
+    /// 未対応の version の locmaf を除外し、同じ source の loc を選ぶこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §5: 未対応の版の track を購読してはならないが、
+    /// 同じ source を別の packaging で提供している場合はそちらを選んでもよい (MAY)。
+    #[test]
+    fn selection_falls_back_to_loc_when_the_locmaf_version_is_unsupported() {
+        let mut catalog = MsfCatalog::new();
+        let mut locmaf = track(
+            "video",
+            MsfPackaging::Locmaf,
+            Some("video"),
+            Some("av01.0.08M.08"),
+        );
+        locmaf.packaging_metadata = Some("version=0.3".to_string());
+        catalog.tracks.push(locmaf);
+        catalog.tracks.push(track(
+            "video-loc",
+            MsfPackaging::Loc,
+            Some("video"),
+            Some("av01.0.08M.08"),
+        ));
+        let selected = select_track(&catalog, TrackRole::Video, |_| true).expect("loc を選ぶこと");
+        assert_eq!(selected.name, "video-loc");
+    }
+
+    /// Content Protection を持つ locmaf packaging を選ばないこと
+    #[test]
+    fn selection_skips_a_protected_locmaf_track() {
+        let mut catalog = MsfCatalog::new();
+        let mut locmaf = track(
+            "video",
+            MsfPackaging::Locmaf,
+            Some("video"),
+            Some("av01.0.08M.08"),
+        );
+        locmaf.packaging_metadata = Some("version=0.4".to_string());
+        locmaf.content_protection_ref_ids = Some(vec!["drm".to_string()]);
+        catalog.tracks.push(locmaf);
+        assert!(
+            select_track(&catalog, TrackRole::Video, |_| true).is_none(),
+            "保護された locmaf を購読しないこと"
+        );
     }
 
     /// render group が同じ track の targetLatency を使うこと

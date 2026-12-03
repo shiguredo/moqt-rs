@@ -11,8 +11,12 @@ publish = false
 moq-pub = { path = "../crates/moq-pub" }
 # subscriber (ローカル参照)
 moq-sub = { path = "../crates/moq-sub" }
+# LOCMAF の E2E テストで実 VP8 フレームを生成する (実デコーダで復号する)
+shiguredo_libvpx = "2026.2.0-canary.3"
 # 受信フレームの LOC 時刻の種類 (ライブラリの型)
 shiguredo_moqt = { path = "../" }
+# LOCMAF の E2E テストで送信側の CMAF 入力を組み立てる (fMP4 の mux)
+shiguredo_mp4 = "2026.6.0-canary.3"
 # 非同期ランタイム
 tokio = { version = "1.54", features = ["full"] }
 # Tokio タスクメトリクス計測

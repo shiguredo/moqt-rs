@@ -610,6 +610,8 @@ fn codec_classification_public_api_matches_registry() {
     }
     for codec in [
         "vp8",
+        "vp08",
+        "vp08.00.00.08",
         "av01",
         "av01.0.08M.08",
         "avc3.640028",
@@ -618,7 +620,7 @@ fn codec_classification_public_api_matches_registry() {
     ] {
         assert!(is_video_codec(codec), "video と判定すること: {codec}");
     }
-    for codec in ["av01x", "avc1x", "hvc1x", "hev1x", "vp8.0", "mp4v"] {
+    for codec in ["av01x", "avc1x", "hvc1x", "hev1x", "vp8.0", "vp08x", "mp4v"] {
         assert!(!is_video_codec(codec), "video と判定しないこと: {codec}");
     }
 }

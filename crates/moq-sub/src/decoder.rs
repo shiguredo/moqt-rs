@@ -192,8 +192,9 @@ pub(crate) fn build_video_decoder(codec: &str) -> Result<VideoDecoder> {
                 "H.265 decoder is only supported on macOS (catalog codec: {codec})"
             )))
         }
-    } else if codec == "vp8" {
-        // VP8 は登録名のみ (パラメーター無し) である (RFC 6381 §3.3)
+    } else if codec == "vp8" || codec == "vp08" || codec.starts_with("vp08.") {
+        // VP8 は登録名 (`vp8`、パラメーター無し) と、ISO BMFF の sample entry から
+        // 導いた `vp08.*` の両方で表される (RFC 6381 §3.3)
         Ok(VideoDecoder::Vp8(vpx::VpxDecoder::new(vpx::VpxCodec::Vp8)?))
     } else if codec == "vp09" || codec.starts_with("vp09.") {
         // VP9 は `vp09.<profile>.<level>.<bit depth>` を取る
@@ -313,8 +314,10 @@ pub(crate) fn is_supported_video_codec(codec: &str) -> bool {
         || codec.starts_with("avc1")
         || codec.starts_with("hvc1")
         || codec.starts_with("hev1")
-        // VP8 は登録名のみ、VP9 は `vp09.<profile>.<level>.<bit depth>` である
+        // VP8 は登録名 `vp8` と ISO BMFF の `vp08.*`、VP9 は `vp09.<profile>.<level>.<bit depth>`
         || codec == "vp8"
+        || codec == "vp08"
+        || codec.starts_with("vp08.")
         || codec == "vp09"
         || codec.starts_with("vp09.")
 }
@@ -334,21 +337,23 @@ mod tests {
     /// catalog の codec 文字列から対応するデコーダを生成できること
     ///
     /// `src/msf.rs` の `is_video_codec` が video と判定する codec 文字列は、すべて
-    /// デコーダを生成できる必要がある (`vp8` は登録名のみ、`vp09` は登録名単独と
-    /// `vp09.` 始まりを受け付ける)。
+    /// デコーダを生成できる必要がある (`vp8` は登録名、`vp08` は ISO BMFF の sample entry
+    /// 由来の表記、`vp09` は登録名単独と `vp09.` 始まりを受け付ける)。
     #[test]
     fn video_codec_strings_select_a_decoder() {
         assert!(matches!(
             build_video_decoder("av01.0.08M.08").expect("AV1 のデコーダを生成できること"),
             VideoDecoder::Av1(_)
         ));
-        assert!(
-            matches!(
-                build_video_decoder("vp8").expect("VP8 のデコーダを生成できること"),
-                VideoDecoder::Vp8(_)
-            ),
-            "VP8 の codec 文字列で VP8 デコーダが選ばれること"
-        );
+        for codec in ["vp8", "vp08", "vp08.00.00.08"] {
+            assert!(
+                matches!(
+                    build_video_decoder(codec).expect("VP8 のデコーダを生成できること"),
+                    VideoDecoder::Vp8(_)
+                ),
+                "VP8 の codec 文字列で VP8 デコーダが選ばれること: {codec}"
+            );
+        }
         for codec in ["vp09", "vp09.00.40.08", "vp09.0.10.08"] {
             assert!(
                 matches!(

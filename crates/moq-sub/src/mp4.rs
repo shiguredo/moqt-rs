@@ -5,7 +5,8 @@
 //! [`RecorderSender`] でサンプルを送るだけにして、tokio ランタイムで blocking I/O を行わない。
 //!
 //! トラックのタイムスケールはマイクロ秒 (1_000_000) 固定とし、LOC の Timestamp / Timescale
-//! から変換したサンプル時刻を duration の累積で表現する。
+//! から変換したサンプル時刻を duration の累積で表現する。LOCMAF の track は DTS を CMAF
+//! Header の timescale でマイクロ秒に換算した値をサンプル時刻として渡す。
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -64,15 +65,26 @@ pub(crate) struct VideoSetup {
     pub codec: String,
     /// catalog のフレームレート (duration の期待値に使う)
     pub fps: f64,
+    /// CMAF Header の sample entry (LOCMAF の track のみ)
+    ///
+    /// LOCMAF の track は CMAF Header の stsd に sample entry を持つため、sample ごとに
+    /// 届く Video Config からではなくこの entry を使って MP4 を書く。LOC の track は
+    /// `None` であり、従来どおり Video Config から sample entry を構築する。
+    pub sample_entry: Option<SampleEntry>,
 }
 
 /// 録画する audio トラックの情報 (catalog 由来)
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct AudioSetup {
     /// サンプリングレート (Hz)
     pub sample_rate: u32,
     /// チャンネル数
     pub channels: u8,
+    /// CMAF Header の sample entry (LOCMAF の track のみ)
+    ///
+    /// LOCMAF の track は stsd の sample entry (Opus / mp4a) をそのまま使う。LOC の track は
+    /// `None` であり、従来どおり OpusHead から sample entry を構築する。
+    pub sample_entry: Option<SampleEntry>,
 }
 
 /// 録画対象のトラック情報
@@ -87,9 +99,9 @@ pub(crate) struct Setup {
 /// 録画する video サンプル
 #[derive(Debug)]
 pub(crate) struct VideoSample {
-    /// LOC の Timestamp
+    /// サンプルの時刻 (LOC の Timestamp。LOCMAF は DTS をマイクロ秒に換算した値)
     pub timestamp: Option<u64>,
-    /// LOC の Timescale (video はキーフレームのみ持つ)
+    /// サンプルの時刻のタイムスケール (LOCMAF はマイクロ秒の 1,000,000)
     pub timescale: Option<u64>,
     /// キーフレームかどうか
     pub keyframe: bool,
@@ -102,9 +114,9 @@ pub(crate) struct VideoSample {
 /// 録画する audio サンプル
 #[derive(Debug)]
 pub(crate) struct AudioSample {
-    /// LOC の Timestamp
+    /// サンプルの時刻 (LOC の Timestamp。LOCMAF は DTS をマイクロ秒に換算した値)
     pub timestamp: Option<u64>,
-    /// LOC の Timescale
+    /// サンプルの時刻のタイムスケール (LOCMAF はマイクロ秒の 1,000,000)
     pub timescale: Option<u64>,
     /// 先頭サンプルに付与される Audio Config (OpusHead)
     pub config: Option<OpusHead>,
@@ -140,6 +152,12 @@ enum Message {
     Video(VideoSample),
     /// audio サンプル
     Audio(AudioSample),
+    /// video トラックの放棄
+    ///
+    /// LOCMAF の composition time offset が 0 でないなど、受信した sample を MP4 の video
+    /// トラックとして書き続けられない場合に送る。保留中の video サンプルを捨て、audio の
+    /// 録画開始待ちを解く。
+    AbandonVideo,
     /// 録画を確定して終了する
     Finish,
 }
@@ -306,6 +324,14 @@ impl RecorderSender {
         self.send(Message::Audio(sample));
     }
 
+    /// video トラックの放棄を伝える
+    ///
+    /// 以後の video サンプルは破棄され、audio の録画開始待ちが解ける。録画済みの video
+    /// サンプルはそのまま残る。
+    pub(crate) fn abandon_video(&self) {
+        self.send(Message::AbandonVideo);
+    }
+
     /// メッセージを送る
     ///
     /// チャネルは無制限のため、ライタースレッドが遅れても送信側は待たない。録画は
@@ -323,6 +349,7 @@ fn writer_thread(receiver: mpsc::Receiver<Message>, path: PathBuf, setup: Setup)
             Message::Finish => break,
             Message::Video(sample) => writer.handle_video(sample),
             Message::Audio(sample) => writer.handle_audio(sample),
+            Message::AbandonVideo => writer.handle_abandon_video(),
         }
     }
     writer.finish()
@@ -416,6 +443,25 @@ impl Writer {
         self.run_step(result);
     }
 
+    /// video トラックの放棄を処理する
+    ///
+    /// LOCMAF の track が対応外になったときに呼ぶ。保留中の video サンプルを捨て、audio の
+    /// 録画開始待ちを解く。以後の video サンプルは [`Self::accept_video`] が破棄する。
+    fn handle_abandon_video(&mut self) {
+        if self.failed.is_some() || self.setup.video.is_none() {
+            return;
+        }
+        self.video.entry_state = EntryState::Failed;
+        // video を待たずに audio の録画を始められるようにする
+        self.video_started = true;
+        self.pending
+            .retain(|_, sample| sample.kind != TrackId::Video);
+        tracing::warn!("Stopping MP4 recording for the video track; continuing with audio only");
+        // 保留していた audio を書き出せる状態にする
+        let result = self.flush_ready(false);
+        self.run_step(result);
+    }
+
     /// 処理結果を反映する
     fn run_step(&mut self, result: Result<()>) {
         if let Err(e) = result {
@@ -441,9 +487,16 @@ impl Writer {
             return Ok(());
         };
         if !self.video_started {
-            // 復号できないサンプルからトラックを始めないよう、キーフレームと
-            // PROP_VIDEO_CONFIG が揃った最初のサンプルまで待つ
-            if !sample.keyframe || sample.config.is_none() {
+            // 復号できないサンプルからトラックを始めないよう、キーフレームまで待つ。
+            // LOC の track はさらに PROP_VIDEO_CONFIG を待つ (sample entry を Video Config
+            // から構築するため)。CMAF Header の sample entry を持つ LOCMAF の track は
+            // キーフレームだけで始められる
+            let has_sample_entry = self
+                .setup
+                .video
+                .as_ref()
+                .is_some_and(|video| video.sample_entry.is_some());
+            if !sample.keyframe || (!has_sample_entry && sample.config.is_none()) {
                 self.drop_sample(TrackId::Video, "waiting for the first keyframe");
                 return Ok(());
             }
@@ -731,6 +784,10 @@ impl Writer {
                         "video track is not configured for MP4 recording".to_string(),
                     ));
                 };
+                // LOCMAF の track は CMAF Header の sample entry をそのまま使う
+                if let Some(entry) = video.sample_entry.as_ref() {
+                    return Ok(entry.clone());
+                }
                 let Some(SampleConfig::Video(config)) = config else {
                     return Err(Error::Other(
                         "video sample does not carry PROP_VIDEO_CONFIG".to_string(),
@@ -744,6 +801,10 @@ impl Writer {
                         "audio track is not configured for MP4 recording".to_string(),
                     ));
                 };
+                // LOCMAF の track は CMAF Header の sample entry をそのまま使う
+                if let Some(entry) = audio.sample_entry.as_ref() {
+                    return Ok(entry.clone());
+                }
                 let head = match config {
                     Some(SampleConfig::Audio(head)) => Some(head),
                     _ => self.audio_opus_head.as_ref(),
@@ -1360,6 +1421,100 @@ mod tests {
         buf
     }
 
+    /// テスト用: MP4 の最初の sample が持つ sample entry を取り出す
+    fn first_sample_entry(path: &Path) -> SampleEntry {
+        let bytes = std::fs::read(path).expect("MP4 ファイルを読めること");
+        let mut demuxer = Mp4FileDemuxer::new();
+        while let Some(required) = demuxer.required_input() {
+            let position = required.position as usize;
+            demuxer.handle_input(Input {
+                position: required.position,
+                data: &bytes[position..],
+            });
+        }
+        let sample = demuxer
+            .next_sample()
+            .expect("サンプルを読めること")
+            .expect("サンプルがあること");
+        sample
+            .sample_entry
+            .expect("最初の sample が sample entry を持つこと")
+            .clone()
+    }
+
+    /// テスト用: VP9 の sample entry を作る
+    fn vp09_entry() -> SampleEntry {
+        use shiguredo_mp4::Uint;
+        use shiguredo_mp4::boxes::{VisualSampleEntryFields, Vp09Box, VpccBox};
+
+        let visual = VisualSampleEntryFields {
+            data_reference_index: VisualSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
+            width: 64,
+            height: 48,
+            horizresolution: VisualSampleEntryFields::DEFAULT_HORIZRESOLUTION,
+            vertresolution: VisualSampleEntryFields::DEFAULT_VERTRESOLUTION,
+            frame_count: VisualSampleEntryFields::DEFAULT_FRAME_COUNT,
+            compressorname: VisualSampleEntryFields::NULL_COMPRESSORNAME,
+            depth: VisualSampleEntryFields::DEFAULT_DEPTH,
+        };
+        SampleEntry::Vp09(Vp09Box {
+            visual,
+            vpcc_box: VpccBox {
+                profile: 0,
+                level: 10,
+                bit_depth: Uint::new(8),
+                chroma_subsampling: Uint::new(1),
+                video_full_range_flag: Uint::new(0),
+                colour_primaries: 1,
+                transfer_characteristics: 1,
+                matrix_coefficients: 1,
+                codec_initialization_data: Vec::new(),
+            },
+            unknown_boxes: Vec::new(),
+        })
+    }
+
+    /// テスト用: VP8 の sample entry を作る
+    fn vp8_entry() -> shiguredo_mp4::boxes::Vp08Box {
+        use shiguredo_mp4::bitstream::vp8::{Vp8SampleEntryConfig, build_vp08_box};
+
+        build_vp08_box(&Vp8SampleEntryConfig {
+            video_full_range_flag: false,
+            colour_primaries: Vp8SampleEntryConfig::COLOUR_PRIMARIES_BT709,
+            transfer_characteristics: Vp8SampleEntryConfig::TRANSFER_CHARACTERISTICS_BT709,
+            matrix_coefficients: Vp8SampleEntryConfig::MATRIX_COEFFICIENTS_BT709,
+            width: 64,
+            height: 48,
+        })
+    }
+
+    /// テスト用: AAC の sample entry を作る
+    fn aac_entry() -> SampleEntry {
+        use shiguredo_mp4::bitstream::aac::{
+            AudioObjectType, AudioSpecificConfig, ChannelConfiguration, Mp4aSampleEntryConfig,
+            SamplingFrequency, build_mp4a_box,
+        };
+
+        let asc = AudioSpecificConfig {
+            audio_object_type: AudioObjectType::AacLc,
+            sampling_frequency: SamplingFrequency::from_hz(48_000)
+                .expect("48 kHz は ASC で表現できること"),
+            channel_configuration: ChannelConfiguration::Mono,
+        };
+        SampleEntry::Mp4a(
+            build_mp4a_box(
+                &asc,
+                &Mp4aSampleEntryConfig {
+                    es_id: 1,
+                    buffer_size_db: 0,
+                    max_bitrate: 128_000,
+                    avg_bitrate: 128_000,
+                },
+            )
+            .expect("mp4a の sample entry を組み立てられること"),
+        )
+    }
+
     /// テスト用の audio セットアップを返す
     fn test_audio_setup() -> Setup {
         Setup {
@@ -1367,6 +1522,7 @@ mod tests {
             audio: Some(AudioSetup {
                 sample_rate: 48_000,
                 channels: 1,
+                sample_entry: None,
             }),
         }
     }
@@ -1758,6 +1914,7 @@ mod tests {
                 video: Some(VideoSetup {
                     codec: "av01.0.08M.08".to_string(),
                     fps: 29.97,
+                    sample_entry: None,
                 }),
                 audio: None,
             },
@@ -1789,6 +1946,7 @@ mod tests {
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
+                        sample_entry: None,
                     }),
                     audio: None,
                 },
@@ -1952,10 +2110,12 @@ mod tests {
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
+                        sample_entry: None,
                     }),
                     audio: Some(AudioSetup {
                         sample_rate: 48_000,
                         channels: 1,
+                        sample_entry: None,
                     }),
                 },
             );
@@ -2027,10 +2187,12 @@ mod tests {
                     video: Some(VideoSetup {
                         codec: "avc1.64001E".to_string(),
                         fps: 30.0,
+                        sample_entry: None,
                     }),
                     audio: Some(AudioSetup {
                         sample_rate: 48_000,
                         channels: 1,
+                        sample_entry: None,
                     }),
                 },
             );
@@ -2077,10 +2239,12 @@ mod tests {
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
+                        sample_entry: None,
                     }),
                     audio: Some(AudioSetup {
                         sample_rate: 48_000,
                         channels: 1,
+                        sample_entry: None,
                     }),
                 },
             );
@@ -2169,10 +2333,12 @@ mod tests {
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
+                        sample_entry: None,
                     }),
                     audio: Some(AudioSetup {
                         sample_rate: 48_000,
                         channels: 1,
+                        sample_entry: None,
                     }),
                 },
             );
@@ -2241,10 +2407,12 @@ mod tests {
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
+                        sample_entry: None,
                     }),
                     audio: Some(AudioSetup {
                         sample_rate: 48_000,
                         channels: 1,
+                        sample_entry: None,
                     }),
                 },
             );
@@ -2340,6 +2508,84 @@ mod tests {
         assert_eq!(track_count, 1, "audio トラックが確定すること");
         assert_eq!(samples.len(), 1, "サンプルが書き出されること");
         drop(sender);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// LOCMAF の video track は CMAF Header の sample entry をそのまま書くこと
+    ///
+    /// LOC 経路の `build_video_entry` は avcC / hvcC / av1C の設定を要求し、VP8 / VP9 の
+    /// sample entry を作れない。LOCMAF の track は CMAF Header の stsd をそのまま使えるため、
+    /// VP8 / VP9 も録画できる。
+    #[test]
+    fn locmaf_video_sample_entries_are_written_as_is() {
+        let entries = [
+            ("vp8", SampleEntry::Vp08(vp8_entry())),
+            ("vp9", vp09_entry()),
+        ];
+        for (name, entry) in entries {
+            let path = temp_path(&format!("locmaf-{name}"));
+            let recorder = Recorder::start(
+                path.clone(),
+                Setup {
+                    video: Some(VideoSetup {
+                        codec: name.to_string(),
+                        fps: 30.0,
+                        sample_entry: Some(entry.clone()),
+                    }),
+                    audio: None,
+                },
+            )
+            .expect("ライタースレッドを起動できること");
+            recorder.sender().video(VideoSample {
+                timestamp: Some(0),
+                timescale: Some(1_000_000),
+                keyframe: true,
+                config: None,
+                data: vec![0xAA; 4],
+            });
+            recorder.finish().expect("finalize に成功すること");
+            assert_eq!(
+                first_sample_entry(&path),
+                entry,
+                "CMAF Header の {name} sample entry をそのまま書くこと"
+            );
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    /// LOCMAF の audio track は AAC の sample entry もそのまま書くこと
+    ///
+    /// LOC 経路の `build_audio_entry` は OpusHead から Opus の sample entry を作るだけで、
+    /// AAC (mp4a) の sample entry を作れない。LOCMAF の track は CMAF Header の stsd を
+    /// そのまま使えるため、AAC も録画できる。
+    #[test]
+    fn locmaf_audio_sample_entries_are_written_as_is() {
+        let entry = aac_entry();
+        let path = temp_path("locmaf-aac");
+        let recorder = Recorder::start(
+            path.clone(),
+            Setup {
+                video: None,
+                audio: Some(AudioSetup {
+                    sample_rate: 48_000,
+                    channels: 1,
+                    sample_entry: Some(entry.clone()),
+                }),
+            },
+        )
+        .expect("ライタースレッドを起動できること");
+        recorder.sender().audio(AudioSample {
+            timestamp: Some(0),
+            timescale: Some(1_000_000),
+            config: None,
+            data: vec![0xBB; 4],
+        });
+        recorder.finish().expect("finalize に成功すること");
+        assert_eq!(
+            first_sample_entry(&path),
+            entry,
+            "CMAF Header の AAC sample entry をそのまま書くこと"
+        );
         std::fs::remove_file(&path).ok();
     }
 }
