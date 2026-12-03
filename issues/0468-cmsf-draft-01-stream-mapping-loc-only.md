@@ -2,8 +2,9 @@
 
 - Created: 2026-11-23
 - Completed: {YYYY-MM-DD}
-- Branch: feature/add-cmsf-draft-01
+- Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-11-23
+- Refreshed: 2026-12-03
 
 ## 目的
 
@@ -11,9 +12,9 @@ MSF-02 §5.2.5 (Packaging metadata) は「Subscribers MUST ignore any key that i
 
 しかし `MsfTrack::stream_mapping` は、packaging を問わず `streamMapping` を解釈する。そのため、loc 以外の track が `streamMapping` に不正な値を持つと `InvalidCatalog` になる。
 
-現状の moq-sub は、`select_video_track` が loc 以外の track を先に除外するので、この経路で失敗することはない。しかし 0472 で cmaf の track を選べるようにすると、他の publisher が出す cmaf の track で購読に失敗する。
+現状の moq-sub は、`src/msf/selection.rs` の `select_track` が loc 以外の track を先に除外するので、この経路で失敗することはない。0472 と 0478 は、0468 の完了を前提にせず、packaging が loc 以外なら `stream_mapping()` を呼ばず `StreamMapping::Group` を使う分岐を自前で持つ。そのため、購読の失敗は 0468 の完了を待たずに解消される見込みである。
 
-この API の挙動は cmaf に限らず、loc 以外のすべての packaging に当てはまる。そのため、CMSF の機能追加 (add) とは分けて、API の change として扱う。CMSF 対応の一連の issue と同じ Branch で進める。
+この API の挙動は cmaf に限らず、loc 以外のすべての packaging に当てはまる。そのため、CMSF の機能追加 (add) とは分けて、公開 API の意味論を仕様に合わせる change として扱う。
 
 ## 現状
 
@@ -22,7 +23,7 @@ MSF-02 §5.2.5 (Packaging metadata) は「Subscribers MUST ignore any key that i
 - 呼び出し元は次のとおりである。
   - `crates/moq-sub/src/pipeline.rs` の `extract_video_info`。値が不正なら `catalog video track {:?} has an invalid streamMapping` で失敗する。結果は `VideoTrackInfo` の `stream_mapping` (`StreamMapping`) に入る。
   - `crates/moq-sub/src/pipeline.rs` のテスト `video_track_info_reads_the_stream_mapping` (`extract_video_info` を経由する間接的な呼び出し)
-  - `crates/moq-pub/src/catalog.rs` のテスト `catalog_announces_the_video_stream_mapping`
+  - `src/msf/catalog_builder.rs` のテスト `catalog_announces_the_video_stream_mapping`
   - `tests/test_msf/track_fields.rs` の `stream_mapping` のテスト
 
 ## 設計方針
@@ -32,8 +33,8 @@ MSF-02 §5.2.5 (Packaging metadata) は「Subscribers MUST ignore any key that i
   - loc 以外の track では、`packagingMetadata` の内容によらず `Ok(None)` を返す。
 - `extract_video_info` は `None` を `StreamMapping::Group` として `VideoTrackInfo` に入れる。
   - MSF-02 §6 は、packaging が定めない限り Object を Subgroup 0 に置く (SHOULD) としている。publisher がこの SHOULD に従う場合、受信は group mapping と同じになる。
-  - §6 は SHOULD なので、loc 以外の publisher が 1 Group を複数の Subgroup に分けることは仕様上ありえる。そうした publisher には対応しない。moq-sub の group 経路は stream ごとに復号器を作る (`build_stream_video_decoder`) ため、Subgroup をまたぐ参照が切れる。
-  - この割り切りは既知の制約として扱う。ただし、本 issue の完了時点では、moq-sub はまだ loc 以外の track を選ばない (`select_video_track` が先に除外する)。そのため、受信の前提と対応しない publisher についての記録は、loc 以外の track を選べるようにする 0472 で行う。
+  - §6 は SHOULD なので、cmaf など packaging が別段の定めをしないものでは、publisher が 1 Group を複数の Subgroup に分けることは仕様上ありえる。そうした publisher には対応しない。moq-sub の group 経路は stream ごとに復号器を作る (`build_stream_video_decoder`) ため、Subgroup をまたぐ参照が切れる。locmaf は LOCMAF-02 §3 が単一 Subgroup を MUST とするので、この制約は当たらない。
+  - この割り切りは既知の制約として扱う。受信の前提と対応しない publisher についての記録は、0472 の「CMSF-01 と MSF-02 / ISO BMFF のずれ」の表と 0478 の設計方針に記載済みである。moq-sub が loc 以外の track を選ぶようになっていても、受信は 0472 / 0478 の自前の分岐で `StreamMapping::Group` として扱う。
 - 既存の呼び出し元とテストを新しい戻り値に追従させる。loc 以外の track で `None` になるテストを追加する。
 - `docs/msf.md` の Catalog の節には、Track (`MsfTrack`) の箇条に `streamMapping` の記述 (「`MsfTrack::stream_mapping()` で解釈する (§4.1.1)。キーがない場合は `group`」) がある。ここに、loc 以外では解釈せず `None` を返すことを追記する。
 
@@ -43,4 +44,4 @@ MSF-02 §5.2.5 (Packaging metadata) は「Subscribers MUST ignore any key that i
 - loc 以外の track では、`streamMapping` の値が不正でも `Ok(None)` を返すこと。
 - `extract_video_info` が loc 以外の track で失敗せず、`StreamMapping::Group` を使うこと。
 - `docs/msf.md` の `streamMapping` の記述が新しい挙動に一致していること。
-- 上記を `tests/test_msf/track_fields.rs` と moq-sub / moq-pub のテストで固定し、`cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+- 上記を `tests/test_msf/track_fields.rs`、moq-sub のテスト、`src/msf/catalog_builder.rs` の unit test で固定し、`cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
