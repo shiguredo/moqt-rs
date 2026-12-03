@@ -1,7 +1,7 @@
 # moq-pub の LOCMAF で ClearKey と Widevine の Content Protection を扱う
 
 - Created: 2026-12-03
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -146,3 +146,14 @@ CMSF-01 §4.3 は ClearKey について、`systemID` を `1077efec-c0b2-4d02-ace
 - 複数の DRM システムに別々の `laURL` を割り当てること。`--drm-system` で選んだ 1 つのシステムにだけ `--drm-la-url` を載せる。
 - PlayReady など ClearKey / Widevine 以外の DRM の `laURL`。0477 の `pssh` 経路だけを使う。
 - 映像と音声で異なる DRM システムを同時に配信する構成。本 issue の `--drm-system` / `--drm-la-url` は publisher 全体で 1 つだけ持つ。
+
+## 解決方法
+
+moq-pub の LOCMAF 配信で ClearKey と Widevine の Content Protection を扱えるようにした。
+
+- `--drm-system <clearkey|widevine>` と `--drm-la-url <URL>` を追加した。未知のシステム、空の URL、`--input-cmaf` 以外での指定は英語のエラーにし、URL の値はログとエラーメッセージに出さない
+- `crates/moq-pub/src/drm.rs` を追加し、`tenc` / `pssh_boxes` / DRM オプション / `refID` の prefix から `CmsfContentProtection` の列を組み立てるトラック種別に依存しない関数に集約した。映像は `cp-`、音声は `cp-audio-` の prefix を使う
+- ClearKey は system ID を CMSF §4.3 の値に固定し、`pssh` が無い入力でも `--drm-system clearkey` のときは `tenc.default_kid` から version 1 の PSSH box を合成する。Widevine は `pssh` を必須とし、`--drm-la-url` を `laURL` に載せる。FairPlay は引き続き英語のエラーにする
+- 保護されていない track では DRM オプションを無視し、entry も `contentProtectionRefIDs` も作らない。警告は映像と音声の両方を見た後に 1 回だけ出す
+- `CatalogContext` に配線し、GOAWAY 移行後のカタログ再構築でも同じ値を使う。カタログ本文をログに出さないよう変更した
+- 単体テスト・CLI テスト・カタログ JSON の往復・`#[ignore]` 付きの E2E テスト (ClearKey の pssh あり / なし、Widevine) を追加した

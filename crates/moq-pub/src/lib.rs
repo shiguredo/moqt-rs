@@ -23,6 +23,7 @@ mod catalog;
 mod cmaf;
 mod datagram_writer;
 mod decoder;
+mod drm;
 mod encoder;
 mod fake_audio_capture;
 mod fake_capture;

@@ -58,6 +58,7 @@ use crate::catalog;
 use crate::cli::{Config, VideoCodec};
 use crate::cmaf::{CmafAudioReader, CmafVideoReader, LocmafInput};
 use crate::datagram_writer::DatagramWriter;
+use crate::drm::DrmOptions;
 use shiguredo_moqt::playout::publish_catch_up::{
     AudioPublishCatchUp, AudioPublishCatchUpChunk, AudioPublishCatchUpFrame,
     AudioPublishCatchUpSendComplete, AudioPublishCatchUpSendStart, AudioPublishCatchUpStats,
@@ -1233,9 +1234,15 @@ fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
         Some(path) => Some(mp4::Mp4VideoReader::open(path)?),
         None => None,
     };
-    // CMAF 入力も接続前にファイルを読み込んで走査する
+    // CMAF 入力も接続前にファイルを読み込んで走査する。DRM のオプションは保護された
+    // 映像 track の Content Protection entry にだけ使い、GOAWAY 移行後のカタログ再構築でも
+    // 同じ値を使えるよう CatalogContext へ渡す
+    let drm = DrmOptions {
+        system: config.drm_system,
+        la_url: config.drm_la_url.as_deref(),
+    };
     let cmaf_reader: Option<CmafVideoReader> = match config.input_cmaf.as_deref() {
-        Some(path) => Some(CmafVideoReader::open(path)?),
+        Some(path) => Some(CmafVideoReader::open(path, drm)?),
         None => None,
     };
     // CMAF 音声入力も接続前にファイルを読み込んで走査する
@@ -1286,6 +1293,18 @@ fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
             config.video_enabled = false;
         }
     }
+    // DRM オプションは保護された track にだけ意味を持つ。映像と音声の両方を開いた後に
+    // 1 回だけ警告する (track ごとに警告すると、保護された映像 + 平文の音声という構成で
+    // 実際には使われているオプションを「無視した」と誤って伝える)
+    let drm_ignored = cmaf_reader
+        .as_ref()
+        .is_some_and(|reader| reader.drm_options_were_ignored());
+    if drm_ignored {
+        tracing::warn!(
+            "Ignoring --drm-system and --drm-la-url because the input tracks are not protected"
+        );
+    }
+
     // 再エンコードで映像を配信しない場合、配信できるトラックが無ければエラーにする
     if config.input_mp4_reencode.is_some()
         && let Some(reader) = reencode_reader.as_ref()
@@ -11248,7 +11267,7 @@ mod tests {
             LocationFilter, MessageParameter, MessageParameterValue, PARAM_GROUP_ORDER,
             PARAM_LOCATION_FILTER, PARAM_NEW_GROUP_REQUEST, PARAM_PAUSED, PARAM_SUBGROUP_FILTER,
         };
-        use shiguredo_moqt::msf::{MsfCatalogDocument, MsfCompression};
+        use shiguredo_moqt::msf::{CmsfDrmUrl, MsfCatalogDocument, MsfCompression};
         use shiguredo_moqt::session::types::RequestStreamEnd;
         use shiguredo_moqt::stream::decoder::{
             DecodedFetchEntry, DecodedSubgroupObject, FetchStreamDecoder, SubgroupStreamDecoder,
@@ -13422,7 +13441,8 @@ mod tests {
                 reencode_reader: None,
                 cmaf_audio_reader: None,
                 cmaf_reader: Some(
-                    CmafVideoReader::open(fixture.path()).expect("保護された CMAF を開けること"),
+                    CmafVideoReader::open(fixture.path(), DrmOptions::default())
+                        .expect("保護された CMAF を開けること"),
                 ),
             };
             // CMAF 入力はエンコーダを使わないため、カタログに使う値だけを埋める
@@ -13471,7 +13491,8 @@ mod tests {
                 reencode_reader: None,
                 cmaf_audio_reader: None,
                 cmaf_reader: Some(
-                    CmafVideoReader::open(plain_fixture.path()).expect("平文の CMAF を開けること"),
+                    CmafVideoReader::open(plain_fixture.path(), DrmOptions::default())
+                        .expect("平文の CMAF を開けること"),
                 ),
             };
             // 生成した Content Protection をカタログ JSON に通し、入力由来の UUID が
@@ -13543,6 +13564,157 @@ mod tests {
                     .content_protection_ref_ids
                     .is_none(),
                 "平文の track は refID を持たないこと"
+            );
+        }
+
+        /// `--input-cmaf` の DRM オプションがカタログの Content Protection に配線されること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL) / §4.1.2 (Content Protection
+        /// Reference IDs): `--drm-system` で選んだシステムの entry に `--drm-la-url` を載せ、
+        /// track がその entry を参照する。DRM の値は `CatalogContext` に保持され、GOAWAY
+        /// 移行後のカタログ再構築でも同じ値を使う。保護されていない track ではオプションを
+        /// 無視し、entry も `contentProtectionRefIDs` も作らない。
+        #[test]
+        fn prepare_inputs_wires_the_drm_options_to_the_catalog() {
+            let fixture = TempMp4::new("cmaf-drm-options");
+            write_protected_cmaf_fixture(fixture.path());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                fixture_path,
+                "--drm-system",
+                "widevine",
+                "--drm-la-url",
+                "https://example.com/license",
+            ]);
+            let inputs =
+                prepare_inputs(&mut config).expect("保護された CMAF と DRM オプションを扱えること");
+            // CMAF 入力はエンコーダを使わないため、カタログに使う値だけを埋める
+            let video = PreparedVideoEncoder {
+                encoder: None,
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 64,
+                encode_height: 64,
+                encode_fps: 0,
+            };
+            let audio = PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: None,
+                timescale: None,
+                config_bytes: None,
+            };
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio);
+            assert_eq!(
+                tracks.content_protections.len(),
+                1,
+                "pssh ごとに 1 つの Content Protection を持つこと"
+            );
+            assert_eq!(
+                tracks.content_protections[0].drm_system.la_url,
+                Some(CmsfDrmUrl {
+                    url: "https://example.com/license".to_string(),
+                    kind: None,
+                }),
+                "選択した Widevine の entry に laURL を載せること"
+            );
+
+            // CatalogContext に渡した値を JSON にすると、GOAWAY 移行後の再構築と同じ経路で
+            // laURL が url だけの JSON になる
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: config.track_name.clone(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: u64::from(config.target_latency_ms),
+                },
+                video: tracks.video.take(),
+                audio: None,
+                content_protections: tracks.content_protections.clone(),
+            };
+            let json = context
+                .json(&[])
+                .expect("カタログ JSON を組み立てられること");
+            let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("生成したカタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("完全カタログであること");
+            };
+            assert_eq!(
+                catalog.content_protections[0].drm_system.la_url,
+                Some(CmsfDrmUrl {
+                    url: "https://example.com/license".to_string(),
+                    kind: None,
+                }),
+                "laURL がカタログの decode を往復すること"
+            );
+            assert_eq!(
+                catalog.content_protections[0].drm_system.system_id,
+                "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+                "systemID が decode を往復すること"
+            );
+            assert_eq!(
+                catalog.content_protections[0].default_kids,
+                vec!["11111111-1111-1111-1111-111111111111".to_string()],
+                "defaultKID が decode を往復すること"
+            );
+            assert_eq!(
+                catalog.content_protections[0].scheme.as_str(),
+                "cenc",
+                "scheme が decode を往復すること"
+            );
+            assert!(
+                catalog.content_protections[0].drm_system.pssh.is_some(),
+                "pssh が decode を往復すること"
+            );
+            assert_eq!(
+                catalog.tracks[0].content_protection_ref_ids.as_deref(),
+                Some(&["cp-0".to_string()][..]),
+                "track の contentProtectionRefIDs が decode を往復すること"
+            );
+            let text = String::from_utf8(json).expect("カタログ JSON が UTF-8 であること");
+            assert!(
+                text.contains(r#""laURL":{"url":"https://example.com/license"}"#),
+                "laURL の JSON が url だけを持つこと: {text}"
+            );
+            assert!(
+                !text.contains(r#""laURL":{"url":"https://example.com/license","type""#),
+                "laURL に type が入らないこと: {text}"
+            );
+
+            // 保護されていない track では DRM オプションを無視する
+            let plain_fixture = TempMp4::new("cmaf-drm-plain");
+            write_cmaf_fixture(plain_fixture.path());
+            let plain_path = plain_fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let mut plain_config = peer_config(&[
+                "--input-cmaf",
+                plain_path,
+                "--drm-system",
+                "clearkey",
+                "--drm-la-url",
+                "https://example.com/license",
+            ]);
+            let plain_inputs = prepare_inputs(&mut plain_config)
+                .expect("平文の CMAF と DRM オプションを扱えること");
+            let plain_tracks = prepare_catalog_tracks(&plain_config, &plain_inputs, &video, &audio);
+            assert!(
+                plain_tracks.content_protections.is_empty(),
+                "保護されていない track では Content Protection を作らないこと"
+            );
+            assert!(
+                plain_tracks
+                    .video
+                    .as_ref()
+                    .expect("映像トラックを持つこと")
+                    .content_protection_ref_ids
+                    .is_none(),
+                "保護されていない track は refID を持たないこと"
             );
         }
 

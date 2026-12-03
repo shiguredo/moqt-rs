@@ -18,23 +18,21 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use base64ct::{Base64, Encoding};
 use shiguredo_moqt::locmaf::{
     LocmafCenc, LocmafChunk, LocmafGenBox, LocmafObject, LocmafSubsampleMap, LocmafTencDefaults,
     LocmafTrackDefaults, LocmafTrexDefaults,
 };
-use shiguredo_moqt::msf::{
-    CMSF_FAIRPLAY_SYSTEM_ID, CmsfContentProtection, CmsfDrmSystem, CmsfScheme,
-};
+use shiguredo_moqt::msf::CmsfContentProtection;
 use shiguredo_mp4::boxes::{
     FtypBox, MdatBox, MoofBox, MoovBox, PsshBox, SampleEncryptionInfo, SampleEntry, StypBox,
     TfdtBox, TrafBox, TrakBox, TrunSamples, UnknownBox,
 };
 use shiguredo_mp4::codec_string;
 use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
-use shiguredo_mp4::{BoxHeader, BoxSize, BoxType, Decode, Encode, SampleFlags};
+use shiguredo_mp4::{BoxHeader, BoxSize, BoxType, Decode, SampleFlags};
 use tokio::sync::mpsc;
 
+use crate::drm::{self, DrmOptions};
 use crate::error::{Error, Result};
 use crate::mp4::{SampleMeta, max_bitrate_kbps, send_with_backpressure};
 use crate::pipeline::{AudioInput, VideoInput};
@@ -103,6 +101,18 @@ impl CmafKind {
         match self {
             Self::Video => "video",
             Self::Audio => "audio",
+        }
+    }
+
+    /// カタログの `contentProtections` entry の `refID` に使う prefix
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1.1 (Reference ID): `refID` はカタログ内で一意でなければ
+    /// ならない。映像と音声を 1 つのカタログで配信しても衝突しないよう、track 種別ごとに
+    /// 別の prefix を払い出す。
+    fn ref_id_prefix(self) -> &'static str {
+        match self {
+            Self::Video => "cp-",
+            Self::Audio => "cp-audio-",
         }
     }
 }
@@ -297,6 +307,10 @@ pub(crate) struct ScannedCmaf {
     content_protections: Vec<CmsfContentProtection>,
     /// カタログの track に載せる `contentProtectionRefIDs` (平文の track では `None`)
     content_protection_ref_ids: Option<Vec<String>>,
+    /// 保護されていない track に DRM オプションが指定されたか
+    ///
+    /// 映像と音声の両方を走査した後に 1 回だけ警告するため、呼び出し側へ返す。
+    ignored_drm_options: bool,
     /// 周回 1 周分のメディア尺 (トラックの timescale 単位)
     loop_duration: u64,
     /// 最初の sample の decode timestamp (track の timescale 単位)
@@ -362,12 +376,16 @@ impl ScannedCmaf {
 /// - 音声 track の stsd の entry が `Opus` / `mp4a` 以外、または samplerate / channelcount が 0
 /// - 保護された sample entry の `schm` / `tenc` が無い、`tenc` の既定値が不正、
 ///   保護スキームが `cenc` / `cbcs` 以外である
-/// - 保護された track に `pssh` が無い、または FairPlay の `pssh` を持つ
+/// - 保護された track の Content Protection を組み立てられない (DRM システムが入力と
+///   `--drm-system` で決まらない、FairPlay の `pssh` を持つ、`--drm-la-url` を 1 つの
+///   システムに決められない)
 /// - `sgpd` / `sbgp` / `subs` を持つ、media segment のトップレベル / moof / traf に
 ///   `pssh` を持つ、chunk 内で KID か constant IV が変わる
 /// - segment の先頭 chunk の先頭 sample がキーフレームでない
 /// - moof に対応する mdat が無い、box のサイズがファイル末尾を超える
-fn scan(data: &[u8], kind: CmafKind) -> Result<ScannedCmaf> {
+///
+/// `drm` は保護された track をカタログへ載せるための設定である。平文の track では使わない。
+fn scan_with_drm(data: &[u8], kind: CmafKind, drm: DrmOptions<'_>) -> Result<ScannedCmaf> {
     // ─── CMAF Header (ftyp + moov) ───────────────────────────────────────────
     let first = next_top_level_box(data, 0)?
         .ok_or_else(|| Error::Other("CMAF input is empty".to_string()))?;
@@ -402,10 +420,17 @@ fn scan(data: &[u8], kind: CmafKind) -> Result<ScannedCmaf> {
     let (moov, _) = MoovBox::decode(&data[moov_start..init_end])
         .map_err(|e| Error::Other(format!("failed to decode the CMAF Header: {e}")))?;
     let (track_defaults, sample_entry) = build_track_defaults(&moov, kind)?;
-    // 保護された track は pssh をカタログの Content Protection として通知する
+    // 保護された track は pssh と tenc をカタログの Content Protection として通知する
     // (draft-ietf-moq-cmsf-01 §4.1.1)。平文の track では空のままにする。
-    let (content_protections, content_protection_ref_ids) =
-        build_content_protections(&moov, track_defaults.tenc.as_ref())?;
+    let drm_outcome = drm::build_content_protections(
+        track_defaults.tenc.as_ref(),
+        &moov.pssh_boxes,
+        drm,
+        kind.ref_id_prefix(),
+    )?;
+    let content_protections = drm_outcome.content_protections;
+    let content_protection_ref_ids = drm_outcome.content_protection_ref_ids;
+    let ignored_drm_options = drm_outcome.ignored_options;
     let init_segment = data[..init_end].to_vec();
     // 以降の走査は CMAF Header の直後から始める
     pos = init_end;
@@ -814,6 +839,7 @@ fn scan(data: &[u8], kind: CmafKind) -> Result<ScannedCmaf> {
         info,
         content_protections,
         content_protection_ref_ids,
+        ignored_drm_options,
         loop_duration,
         first_timestamp,
     })
@@ -1307,90 +1333,6 @@ fn build_tenc_defaults(
     }))
 }
 
-/// CMAF Header の pssh と tenc からカタログの Content Protection を組み立てる
-///
-/// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root の配列の各要素は単一の DRM
-/// システムを表し、track は §4.1.2 の `contentProtectionRefIDs` で参照する。pssh ごとに
-/// 1 要素を作り、同じ system ID の pssh が複数ある場合は先頭を使う。
-/// `pssh` の値は §4.1.1.4.5 の Base64 の PSSH box である。
-fn build_content_protections(
-    moov: &MoovBox,
-    tenc: Option<&LocmafTencDefaults>,
-) -> Result<(Vec<CmsfContentProtection>, Option<Vec<String>>)> {
-    let Some(tenc) = tenc.filter(|tenc| tenc.default_is_protected) else {
-        // 平文の track は contentProtections を持たない
-        return Ok((Vec::new(), None));
-    };
-    let scheme = match &tenc.scheme_type {
-        b"cenc" => CmsfScheme::Cenc,
-        b"cbcs" => CmsfScheme::Cbcs,
-        other => {
-            return Err(Error::Other(format!(
-                "CMAF Header uses an unsupported protection scheme '{}'; the catalog can signal only 'cenc' or 'cbcs'",
-                String::from_utf8_lossy(other)
-            )));
-        }
-    };
-    if moov.pssh_boxes.is_empty() {
-        return Err(Error::Other(
-            "CMAF Header has a protected track but no pssh box; the catalog cannot signal the DRM system"
-                .to_string(),
-        ));
-    }
-    let default_kid = uuid_string(&tenc.default_kid);
-    let mut system_ids: Vec<[u8; 16]> = Vec::new();
-    let mut entries = Vec::new();
-    for pssh_box in &moov.pssh_boxes {
-        let system_id = uuid_string(&pssh_box.system_id);
-        // draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): FairPlay は certURL が
-        // REQUIRED だが、pssh からは得られないため通知できない。
-        if system_id.eq_ignore_ascii_case(CMSF_FAIRPLAY_SYSTEM_ID) {
-            return Err(Error::Other(format!(
-                "CMAF Header signals FairPlay (system ID {system_id}); its certURL is not available from the input"
-            )));
-        }
-        if system_ids.contains(&pssh_box.system_id) {
-            tracing::warn!(
-                "Ignoring a duplicate pssh box for DRM system {system_id}; the first box is used"
-            );
-            continue;
-        }
-        system_ids.push(pssh_box.system_id);
-        let pssh_bytes = pssh_box.encode_to_vec().map_err(|e| {
-            Error::Other(format!("failed to encode a pssh box for the catalog: {e}"))
-        })?;
-        entries.push(CmsfContentProtection {
-            ref_id: format!("cp-{}", entries.len()),
-            default_kids: vec![default_kid.clone()],
-            scheme,
-            drm_system: CmsfDrmSystem {
-                system_id,
-                // 入力の pssh からはライセンスサーバー / 証明書サーバーの URL を得られない
-                la_url: None,
-                cert_url: None,
-                pssh: Some(Base64::encode_string(&pssh_bytes)),
-            },
-        });
-    }
-    let ref_ids = entries.iter().map(|entry| entry.ref_id.clone()).collect();
-    Ok((entries, Some(ref_ids)))
-}
-
-/// 16 バイトの値を CMSF の UUID 表記 (`8-4-4-4-12`) にする
-///
-/// draft-ietf-moq-cmsf-01 §4.1.1.2 (Default KIDs) / §4.1.1.4.1 (System ID): KID と
-/// system ID は `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` 形式の UUID 文字列で通知する。
-fn uuid_string(bytes: &[u8; 16]) -> String {
-    let mut text = String::new();
-    for (index, byte) in bytes.iter().enumerate() {
-        if matches!(index, 4 | 6 | 8 | 10) {
-            text.push('-');
-        }
-        text.push_str(&format!("{byte:02x}"));
-    }
-    text
-}
-
 /// moof から Object に載せる chunk メタデータを取り出す
 ///
 /// draft-einarsson-moq-locmaf-02 §15.1: sequence number は mfhd、sample_description_index は
@@ -1727,8 +1669,8 @@ impl CmafReader {
     /// # Errors
     ///
     /// - ファイルを読めない
-    /// - 入力が [`scan`] の前提を満たさない
-    fn open<P: AsRef<Path>>(path: P, kind: CmafKind) -> Result<Self> {
+    /// - 入力が [`scan_with_drm`] の前提を満たさない
+    fn open<P: AsRef<Path>>(path: P, kind: CmafKind, drm: DrmOptions<'_>) -> Result<Self> {
         let path = path.as_ref();
         let data = std::fs::read(path).map_err(|e| {
             Error::Other(format!(
@@ -1736,15 +1678,15 @@ impl CmafReader {
                 path.display()
             ))
         })?;
-        Self::from_bytes(data, kind)
+        Self::from_bytes(data, kind, drm)
             .map_err(|e| Error::Other(format!("CMAF file '{}': {e}", path.display())))
     }
 
     /// ファイル全体のバイト列からリーダーを作る
     ///
     /// ファイルの読み込みと走査を分け、I/O を持たないテストから直接呼べるようにする。
-    fn from_bytes(data: Vec<u8>, kind: CmafKind) -> Result<Self> {
-        let scanned = scan(&data, kind)?;
+    fn from_bytes(data: Vec<u8>, kind: CmafKind, drm: DrmOptions<'_>) -> Result<Self> {
+        let scanned = scan_with_drm(&data, kind, drm)?;
         let chunk_count: usize = scanned
             .segments
             .iter()
@@ -1798,6 +1740,11 @@ impl CmafReader {
     /// カタログの track に載せる `contentProtectionRefIDs` を返す
     fn content_protection_ref_ids(&self) -> Option<&[String]> {
         self.scanned.content_protection_ref_ids()
+    }
+
+    /// 保護されていない track に DRM オプションが指定されたかを返す
+    fn drm_options_were_ignored(&self) -> bool {
+        self.scanned.ignored_drm_options
     }
 
     /// 最初の sample の decode timestamp を返す
@@ -1916,13 +1863,15 @@ pub(crate) struct CmafVideoReader {
 impl CmafVideoReader {
     /// fMP4 ファイルを読み込んで CMAF Header / segment / chunk を検証する
     ///
+    /// `drm` は保護された track をカタログへ載せるための設定である。
+    ///
     /// # Errors
     ///
     /// - ファイルを読めない
-    /// - 入力が [`scan`] の前提を満たさない
-    pub(crate) fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+    /// - 入力が [`scan_with_drm`] の前提を満たさない
+    pub(crate) fn open<P: AsRef<Path>>(path: P, drm: DrmOptions<'_>) -> Result<Self> {
         Ok(Self {
-            reader: CmafReader::open(path, CmafKind::Video)?,
+            reader: CmafReader::open(path, CmafKind::Video, drm)?,
         })
     }
 
@@ -1932,7 +1881,7 @@ impl CmafVideoReader {
     #[cfg(test)]
     fn from_bytes(data: Vec<u8>) -> Result<Self> {
         Ok(Self {
-            reader: CmafReader::from_bytes(data, CmafKind::Video)?,
+            reader: CmafReader::from_bytes(data, CmafKind::Video, DrmOptions::default())?,
         })
     }
 
@@ -1959,6 +1908,11 @@ impl CmafVideoReader {
     /// カタログ root に載せる Content Protection を返す
     pub(crate) fn content_protections(&self) -> &[CmsfContentProtection] {
         self.reader.content_protections()
+    }
+
+    /// 保護されていない track に DRM オプションが指定されたかを返す
+    pub(crate) fn drm_options_were_ignored(&self) -> bool {
+        self.reader.drm_options_were_ignored()
     }
 
     /// カタログの track に載せる `contentProtectionRefIDs` を返す
@@ -2007,10 +1961,11 @@ impl CmafAudioReader {
     /// # Errors
     ///
     /// - ファイルを読めない
-    /// - 入力が [`scan`] の前提を満たさない
+    /// - 入力が [`scan_with_drm`] の前提を満たさない
     pub(crate) fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        // 音声の CENC は扱わないため、DRM の設定は既定値 (オプション未指定) にする
         Ok(Self {
-            reader: CmafReader::open(path, CmafKind::Audio)?,
+            reader: CmafReader::open(path, CmafKind::Audio, DrmOptions::default())?,
         })
     }
 
@@ -2020,7 +1975,7 @@ impl CmafAudioReader {
     #[cfg(test)]
     fn from_bytes(data: Vec<u8>) -> Result<Self> {
         Ok(Self {
-            reader: CmafReader::from_bytes(data, CmafKind::Audio)?,
+            reader: CmafReader::from_bytes(data, CmafKind::Audio, DrmOptions::default())?,
         })
     }
 
@@ -2115,6 +2070,7 @@ mod tests {
     use std::num::NonZeroU32;
 
     use shiguredo_moqt::locmaf::{LocmafGroupState, LocmafHeaderKind, LocmafObject};
+    use shiguredo_moqt::msf::CmsfScheme;
     use shiguredo_mp4::Encode;
     use shiguredo_mp4::bitstream::aac::{
         AudioObjectType, AudioSpecificConfig, ChannelConfiguration, Mp4aSampleEntryConfig,
@@ -2133,6 +2089,16 @@ mod tests {
     use shiguredo_mp4::{FixedPointNumber, SampleFlags, TrackKind, Uint};
 
     use super::*;
+
+    use base64ct::{Base64, Encoding};
+
+    /// 既定の DRM 設定 (DRM オプション未指定) で走査する
+    ///
+    /// 平文の track と、pssh を持つ保護 track の走査結果は DRM オプションの有無で変えない。
+    /// DRM オプションを使う経路は `drm` モジュールの単体テストで固定する。
+    fn scan(data: &[u8], kind: CmafKind) -> Result<ScannedCmaf> {
+        scan_with_drm(data, kind, DrmOptions::default())
+    }
 
     /// テストで使うタイムスケール (90 kHz)
     const TIMESCALE: u32 = 90_000;
@@ -3914,6 +3880,54 @@ mod tests {
             scanned.content_protection_ref_ids(),
             Some(&["cp-0".to_string(), "cp-1".to_string()][..]),
             "track が複数の entry を参照すること"
+        );
+    }
+
+    /// moov の外にあるトップレベルの pssh はカタログに使わないこと
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1.4.5 (PSSH): カタログに載せる pssh は CMAF Header の
+    /// moov 内のものだけを使う。moov の外の pssh は入力走査の対象外であり、entry を作らない。
+    #[test]
+    fn scan_ignores_a_top_level_pssh_outside_the_moov() {
+        let widevine = pssh_box(WIDEVINE_SYSTEM_ID, b"widevine");
+        let file = build_protected_cmaf(
+            &protected_sample_entry(*b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            vec![widevine],
+            &[vec![protected_sample(
+                true,
+                b"abcdefgh",
+                per_sample_encryption_info(&[0; 8], Vec::new()),
+            )]],
+        );
+        // ftyp と moov の間にトップレベルの pssh を差し込む
+        let mut moov_start = None;
+        let mut pos = 0;
+        while let Some(top) = next_top_level_box(&file, pos).expect("box を読めること") {
+            if top.box_type == MoovBox::TYPE {
+                moov_start = Some(top.start);
+                break;
+            }
+            pos = top.end;
+        }
+        let moov_start = moov_start.expect("moov を持つこと");
+        let top_level_pssh = pssh_box(PLAYREADY_SYSTEM_ID, b"top-level")
+            .encode_to_vec()
+            .expect("トップレベルの pssh をエンコードできること");
+        let mut modified = file[..moov_start].to_vec();
+        modified.extend_from_slice(&top_level_pssh);
+        modified.extend_from_slice(&file[moov_start..]);
+
+        let scanned =
+            scan(&modified, CmafKind::Video).expect("moov の外の pssh を無視して走査できること");
+        assert_eq!(
+            scanned.content_protections().len(),
+            1,
+            "moov 内の pssh だけから entry を作ること"
+        );
+        assert_eq!(
+            scanned.content_protections()[0].drm_system.system_id,
+            "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+            "moov 内の Widevine だけを通知すること"
         );
     }
 

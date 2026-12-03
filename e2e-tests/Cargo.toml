@@ -7,6 +7,10 @@ rust-version = "1.95"
 publish = false
 
 [dev-dependencies]
+# カタログの pssh (Base64) を PSSH box に戻す
+base64ct = "1.8"
+# tokio-moq の ConnectParams が持つ Happy Eyeballs の既定値
+happy-eyeballs = { path = "../crates/happy-eyeballs" }
 # publisher (ローカル参照)
 moq-pub = { path = "../crates/moq-pub" }
 # subscriber (ローカル参照)
@@ -23,6 +27,8 @@ shiguredo_opus = "2026.4"
 tokio = { version = "1.54", features = ["full"] }
 # Tokio タスクメトリクス計測
 tokio-metrics = "0.5"
+# catalog track を購読して Content Protection を読む (実 relay へ接続する)
+tokio-moq = { path = "../crates/tokio-moq" }
 # 非同期ユーティリティ (graceful shutdown)
 tokio-utils = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -738,21 +738,58 @@ fn start_locmaf_av_publisher(
 /// 録画した MP4 の検証に使う。暗号化された sample の平文は持たないため、IV と KID、pssh を
 /// 入力の正として保持する。
 struct ProtectedCmafFixture {
-    /// CMAF Header の pssh
-    pssh: shiguredo_mp4::boxes::PsshBox,
+    /// CMAF Header に置いた pssh (`ProtectedCmafPssh::None` の場合は `None`)
+    pssh: Option<shiguredo_mp4::boxes::PsshBox>,
     /// tenc の既定 KID
     kid: [u8; 16],
     /// chunk ごとの per-sample IV
     ivs: Vec<Vec<u8>>,
+    /// schm の scheme_type
+    scheme_type: [u8; 4],
 }
+
+/// 保護された LOCMAF の入力に置く pssh
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtectedCmafPssh {
+    /// pssh を省略する (ClearKey を `--drm-system` から合成するケース)
+    None,
+    /// ClearKey の version 1 の pssh を置く (KID リストは tenc と同じ)
+    ClearKey,
+    /// Widevine の pssh を置く
+    Widevine,
+}
+
+/// テスト用の KID を生成する
+///
+/// 実在の KID をリテラルで書かないため、テストコード内で生成する。
+fn cmsf_test_kid() -> [u8; 16] {
+    let mut kid = [0u8; 16];
+    for (index, byte) in kid.iter_mut().enumerate() {
+        *byte = 0x21 + u8::try_from(index).expect("index が 16 未満であること");
+    }
+    kid
+}
+
+/// CMSF の ClearKey の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4 / §4.3)
+const CMSF_CLEARKEY_SYSTEM_ID: [u8; 16] = [
+    0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb, 0x4b,
+];
+
+/// CMSF の Widevine の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+const CMSF_WIDEVINE_SYSTEM_ID: [u8; 16] = [
+    0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed,
+];
 
 /// テスト用の保護された LOCMAF の入力になる fMP4 (CMAF) ファイルを組み立てる
 ///
 /// 実 VP8 の sample entry (`vp08`) を `Encv` で保護し、`sinf` / `schm` / `schi` / `tenc` と
-/// `pssh` を持つ init segment を `Fmp4SegmentMuxer` で組み立てる。sample は per-sample IV
-/// (8 バイト) を持つ cenc であり、payload は暗号化済みの任意のバイト列である (subscriber は
-/// 復号しない)。
-fn write_protected_locmaf_cmaf(path: &std::path::Path) -> ProtectedCmafFixture {
+/// `pssh_kind` が示す `pssh` を持つ init segment を `Fmp4SegmentMuxer` で組み立てる。sample は
+/// per-sample IV (8 バイト) を持つ cenc であり、payload は暗号化済みの任意のバイト列である
+/// (subscriber は復号しない)。
+fn write_protected_locmaf_cmaf(
+    path: &std::path::Path,
+    pssh_kind: ProtectedCmafPssh,
+) -> ProtectedCmafFixture {
     use std::num::NonZeroU32;
 
     use shiguredo_mp4::TrackKind;
@@ -766,15 +803,8 @@ fn write_protected_locmaf_cmaf(path: &std::path::Path) -> ProtectedCmafFixture {
 
     const TIMESCALE: u32 = 90_000;
     const DURATION: u32 = 3_000;
-    /// テストで使う KID
-    const KID: [u8; 16] = [0x11; 16];
-    /// テストで使う Widevine の system ID
-    ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID) の Table 4 の値である。
-    const WIDEVINE_SYSTEM_ID: [u8; 16] = [
-        0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21,
-        0xed,
-    ];
+    const SCHEME_TYPE: [u8; 4] = *b"cenc";
+    let kid = cmsf_test_kid();
 
     let vp8_box = build_vp08_box(&Vp8SampleEntryConfig {
         video_full_range_flag: false,
@@ -798,7 +828,7 @@ fn write_protected_locmaf_cmaf(path: &std::path::Path) -> ProtectedCmafFixture {
                 data_format: *b"vp08",
             },
             schm_box: Some(SchmBox {
-                scheme_type: *b"cenc",
+                scheme_type: SCHEME_TYPE,
                 scheme_version: 0x0001_0000,
                 scheme_uri: None,
             }),
@@ -806,7 +836,7 @@ fn write_protected_locmaf_cmaf(path: &std::path::Path) -> ProtectedCmafFixture {
                 tenc_box: Some(TencBox {
                     default_is_protected: 1,
                     default_per_sample_iv_size: 8,
-                    default_kid: KID,
+                    default_kid: kid,
                     default_constant_iv: None,
                     default_crypt_byte_block: None,
                     default_skip_byte_block: None,
@@ -817,14 +847,24 @@ fn write_protected_locmaf_cmaf(path: &std::path::Path) -> ProtectedCmafFixture {
         },
         unknown_boxes: vec![vpcc_box],
     });
-    let pssh = PsshBox {
-        version: 0,
-        system_id: WIDEVINE_SYSTEM_ID,
-        kids: Vec::new(),
-        data: b"widevine".to_vec(),
+    let pssh = match pssh_kind {
+        ProtectedCmafPssh::None => None,
+        ProtectedCmafPssh::ClearKey => Some(PsshBox {
+            version: 1,
+            system_id: CMSF_CLEARKEY_SYSTEM_ID,
+            kids: vec![kid],
+            data: Vec::new(),
+        }),
+        ProtectedCmafPssh::Widevine => Some(PsshBox {
+            version: 0,
+            system_id: CMSF_WIDEVINE_SYSTEM_ID,
+            kids: Vec::new(),
+            data: b"widevine".to_vec(),
+        }),
     };
+    let pssh_boxes = pssh.iter().cloned().collect::<Vec<_>>();
     let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
-        pssh_boxes: vec![pssh.clone()],
+        pssh_boxes,
         ..Default::default()
     })
     .expect("pssh 付きの fMP4 muxer を作成できること");
@@ -866,8 +906,9 @@ fn write_protected_locmaf_cmaf(path: &std::path::Path) -> ProtectedCmafFixture {
     std::fs::write(path, file).expect("テスト用の保護された CMAF ファイルを書けること");
     ProtectedCmafFixture {
         pssh,
-        kid: KID,
+        kid,
         ivs,
+        scheme_type: SCHEME_TYPE,
     }
 }
 
@@ -1226,6 +1267,475 @@ async fn start_protected_subscriber(
         );
         tokio::time::sleep(RETRY_INTERVAL).await;
     }
+}
+
+/// CMSF の E2E ケースで使うライセンスサーバーの URL
+///
+/// 実在の URL をテストに書かないため、`example.com` だけを使う。
+const CMSF_TEST_LA_URL: &str = "https://example.com/license";
+
+/// catalog の購読で catalog が届くまで待つ上限
+///
+/// publisher は 30 秒ごとにカタログを新しい Group で送り直す。relay が cache から fill も
+/// 購読も返さない場合でも、次の送り直しを受信できるだけの時間を取る。
+const CATALOG_FETCH_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// catalog 購読の SUBSCRIBER_PRIORITY (draft-ietf-moq-msf-02 Appendix A.1.3)
+///
+/// 購読者はカタログ購読に他の同時購読より高い subscriber priority を使うこと (SHOULD)。
+/// MOQT は値が小さいほど優先度が高いため、media の既定値 128 より小さい 64 を使う。
+const CATALOG_SUBSCRIBER_PRIORITY: u8 = 64;
+
+/// 16 バイトの値を CMSF の UUID 表記 (`8-4-4-4-12`) にする
+///
+/// draft-ietf-moq-cmsf-01 §4.1.1.2 (Default KIDs) / §4.1.1.4.1 (System ID): KID と
+/// system ID は UUID 文字列で通知する。
+fn cmsf_uuid_string(bytes: &[u8; 16]) -> String {
+    let mut text = String::new();
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+/// LOCMAF の保護された映像と DRM のオプションを指定して publisher を起動する
+///
+/// `--input-cmaf` の DRM オプションは保護された CMAF 映像 track にだけ配線される。
+fn start_locmaf_drm_publisher(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+    cmaf_path: &std::path::Path,
+    drm_args: &[&str],
+) -> Publisher {
+    let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    let cmaf_path = cmaf_path.to_string_lossy().to_string();
+    let mut args = vec![
+        "--url",
+        url.as_str(),
+        "--transport",
+        transport,
+        "--input-cmaf",
+        &cmaf_path,
+    ];
+    args.extend_from_slice(drm_args);
+    if e2e_insecure() {
+        args.push("--insecure");
+    }
+    let config = moq_pub::cli::parse_args(&args)
+        .expect("publisher のオプションを解釈できること")
+        .expect("publisher の設定が返ること");
+    assert!(
+        config.drm_system.is_some() || config.drm_la_url.is_some(),
+        "DRM オプションが設定に載ること: {drm_args:?}"
+    );
+    spawn_publisher(config)
+}
+
+/// catalog track を購読して完全カタログを取得する
+///
+/// FILL_PARAMETERS 付き SUBSCRIBE で relay の cache にあるカタログを fill fetch stream で
+/// 受け取り、publisher が購読の受理時に新しい Group で送り直すカタログは Subgroup stream で
+/// 受け取る。実 relay がまだ catalog を公開していない場合は接続し直して上限時間まで待つ。
+async fn fetch_catalog(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+) -> shiguredo_moqt::msf::MsfCatalog {
+    let deadline = Instant::now() + CATALOG_FETCH_TIMEOUT;
+    loop {
+        match try_fetch_catalog(url, transport, namespace).await {
+            Ok(catalog) => return catalog,
+            Err(e) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "catalog を {CATALOG_FETCH_TIMEOUT:?} 以内に取得できませんでした (最後の失敗: {e})"
+                );
+                tokio::time::sleep(RETRY_INTERVAL).await;
+            }
+        }
+    }
+}
+
+/// catalog track を購読して完全カタログを取得する (1 回の接続)
+async fn try_fetch_catalog(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+) -> Result<shiguredo_moqt::msf::MsfCatalog, String> {
+    use shiguredo_moqt::message_parameter::catalog_subscribe_parameters;
+    use shiguredo_moqt::moqt_uri::parse_url;
+    use shiguredo_moqt::msf::MSF_CATALOG_TRACK_NAME;
+    use shiguredo_moqt::session::types::DataStreamId;
+    use shiguredo_moqt::stream::DataStreamType;
+    use shiguredo_moqt::stream::decoder::SubgroupStreamDecoder;
+
+    let parsed_url = parse_url(url).map_err(|e| format!("URL を解釈できません: {e}"))?;
+    let transport = tokio_moq::Transport::parse(transport)
+        .map_err(|e| format!("transport を解釈できません: {e}"))?;
+    let transport = tokio_moq::resolve_transport(Some(transport), &parsed_url)
+        .map_err(|e| format!("transport を解決できません: {e}"))?;
+    let namespace = tokio_moq::resolve_namespace(Some(namespace), &parsed_url)
+        .map_err(|e| format!("namespace を解決できません: {e}"))?;
+    let task_monitor = tokio_metrics::TaskMonitor::new();
+    let (mut client, mut recv_acceptor) = tokio_moq::connect(
+        &tokio_moq::ConnectParams {
+            url: &parsed_url,
+            transport,
+            cert: None,
+            insecure: e2e_insecure(),
+            impl_name: "e2e-catalog",
+            receive_datagrams: false,
+            datagram_max_size: None,
+            multipath: tokio_moq::multipath::MultipathOptions::default(),
+            happy_eyeballs: happy_eyeballs::Config::default(),
+        },
+        &task_monitor,
+    )
+    .await
+    .map_err(|e| format!("relay に接続できません: {e}"))?;
+    // 応答を返さない relay で待ち続けないよう、moq-sub と同じ上限を設定する
+    client.set_control_message_timeout_ms(Some(30_000));
+    client.set_data_stream_timeout_ms(Some(30_000));
+    let data_plane = client.data_plane();
+    let subscription = client
+        .subscribe_track_with_parameters(
+            namespace,
+            MSF_CATALOG_TRACK_NAME.to_vec(),
+            catalog_subscribe_parameters(CATALOG_SUBSCRIBER_PRIORITY),
+        )
+        .await
+        .map_err(|e| format!("catalog track を購読できません: {e}"))?;
+    let deadline = tokio::time::Instant::now() + CATALOG_FETCH_TIMEOUT;
+
+    loop {
+        let accepted = tokio::time::timeout_at(deadline, recv_acceptor.accept_recv_stream())
+            .await
+            .map_err(|_| "catalog の stream を待つ時間を超えました".to_string())?
+            .map_err(|e| format!("catalog の stream を受理できません: {e}"))?;
+        let Some(mut stream) = accepted else {
+            return Err("relay が stream の受信を終了しました".to_string());
+        };
+        let stream_id = DataStreamId(stream.stream_id());
+        let Some((type_id, stream_type, buf)) =
+            peek_data_stream_type(&mut stream, deadline).await?
+        else {
+            // 種別を持たないまま終端した stream は次の stream を待つ
+            continue;
+        };
+        data_plane
+            .recv_data_stream_type(stream_id, type_id)
+            .map_err(|e| format!("data stream の種別を登録できません: {e}"))?;
+        match stream_type {
+            DataStreamType::Subgroup => {
+                let mut decoder = SubgroupStreamDecoder::new();
+                decoder.push(&buf);
+                let header = loop {
+                    match decoder
+                        .try_decode_header()
+                        .map_err(|e| format!("subgroup header を decode できません: {e}"))?
+                    {
+                        Some(header) => break header,
+                        None => {
+                            let Some(data) =
+                                read_stream_data(&mut stream, &data_plane, stream_id, deadline)
+                                    .await?
+                            else {
+                                return Err(
+                                    "subgroup header の前に stream が終端しました".to_string()
+                                );
+                            };
+                            decoder.push(&data);
+                        }
+                    }
+                };
+                if header.track_alias != subscription.track_alias {
+                    // 購読していない track の stream は読み捨てて次の stream を待つ
+                    drain_stream(&mut stream, &data_plane, stream_id, deadline).await?;
+                    continue;
+                }
+                let _ = data_plane
+                    .recv_subgroup_header(stream_id, &header)
+                    .map_err(|e| format!("subgroup header を登録できません: {e}"))?;
+                // カタログは Group の先頭 Object が完全カタログである
+                let payload = loop {
+                    let Some(object) = decoder
+                        .try_decode_object()
+                        .map_err(|e| format!("catalog の Object を decode できません: {e}"))?
+                    else {
+                        let Some(data) =
+                            read_stream_data(&mut stream, &data_plane, stream_id, deadline).await?
+                        else {
+                            return Err(
+                                "catalog の Object の前に stream が終端しました".to_string()
+                            );
+                        };
+                        decoder.push(&data);
+                        continue;
+                    };
+                    let payload_length = object.payload_length;
+                    let _ = data_plane
+                        .recv_subgroup_object(stream_id, &object)
+                        .map_err(|e| format!("catalog の Object を登録できません: {e}"))?;
+                    if payload_length == 0 {
+                        // status 付き Object は payload を持たない
+                        continue;
+                    }
+                    break read_catalog_payload(
+                        &mut stream,
+                        &data_plane,
+                        stream_id,
+                        &mut decoder,
+                        deadline,
+                    )
+                    .await?;
+                };
+                // 読み切って Session の data stream の会計を閉じる
+                drain_stream(&mut stream, &data_plane, stream_id, deadline).await?;
+                return decode_catalog(&payload);
+            }
+            DataStreamType::Fetch => {
+                // relay の cache から fill fetch でカタログが届く経路。読めなかった場合は
+                // 購読で届くカタログを待つ
+                match read_catalog_fetch_payload(
+                    &mut stream,
+                    &data_plane,
+                    stream_id,
+                    &buf,
+                    subscription.request_id,
+                    deadline,
+                )
+                .await
+                {
+                    Some(payload) => return decode_catalog(&payload),
+                    None => continue,
+                }
+            }
+            DataStreamType::Padding => {
+                drain_stream(&mut stream, &data_plane, stream_id, deadline).await?;
+            }
+        }
+    }
+}
+
+/// catalog の payload を完全カタログとして decode する
+fn decode_catalog(payload: &[u8]) -> Result<shiguredo_moqt::msf::MsfCatalog, String> {
+    let document = shiguredo_moqt::msf::MsfCatalogDocument::decode(
+        payload,
+        shiguredo_moqt::msf::MsfCompression::None,
+    )
+    .map_err(|e| format!("catalog を decode できません: {e}"))?;
+    let shiguredo_moqt::msf::MsfCatalogDocument::Full(catalog) = document else {
+        return Err("catalog が完全カタログではありません".to_string());
+    };
+    Ok(catalog)
+}
+
+/// fill fetch stream から最初の catalog Object の payload を読み出す
+///
+/// FILL_PARAMETERS 付き SUBSCRIBE に対応する fill fetch stream では、catalog の Object が
+/// FETCH_HEADER で始まる uni stream で届く (draft-ietf-moq-transport-23 §3.4)。fill が
+/// 拒否された場合や読めなかった場合は `None` を返し、購読で届くカタログを待つ。
+async fn read_catalog_fetch_payload(
+    stream: &mut tokio_moq::transport::RecvStream,
+    data_plane: &tokio_moq::moqt_client::DataPlaneHandle,
+    stream_id: shiguredo_moqt::session::types::DataStreamId,
+    buf: &[u8],
+    expected_request_id: u64,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<u8>> {
+    use shiguredo_moqt::stream::decoder::{DecodedFetchEntry, FetchStreamDecoder};
+    use tokio_moq::moqt_client::{FetchHeaderRegistration, FetchHeaderResolution};
+
+    let mut decoder = FetchStreamDecoder::new();
+    decoder.push(buf);
+    let fetch_header = loop {
+        match decoder.try_decode_header() {
+            Ok(Some(header)) => break header,
+            Ok(None) => {}
+            Err(_) => {
+                // 読めなかった stream を Session の会計から外す。残すと data stream の
+                // 待ちがタイムアウトしてセッションごと落ちる
+                let _ = data_plane.send_data_stream_stop_sending(stream_id);
+                let _ = drain_stream(stream, data_plane, stream_id, deadline).await;
+                data_plane.clear_data_stream_stop_sending(stream_id);
+                return None;
+            }
+        }
+        let data = match read_stream_data(stream, data_plane, stream_id, deadline).await {
+            Ok(data) => data?,
+            Err(_) => {
+                let _ = data_plane.send_data_stream_stop_sending(stream_id);
+                let _ = drain_stream(stream, data_plane, stream_id, deadline).await;
+                data_plane.clear_data_stream_stop_sending(stream_id);
+                return None;
+            }
+        };
+        decoder.push(&data);
+    };
+    if fetch_header.request_id != expected_request_id {
+        // 自側が発行した購読の fill ではない stream は読み捨てる
+        let _ = drain_stream(stream, data_plane, stream_id, deadline).await;
+        return None;
+    }
+    match data_plane
+        .recv_fetch_header(stream_id, &fetch_header)
+        .ok()?
+    {
+        FetchHeaderRegistration::Accepted => {}
+        FetchHeaderRegistration::Pending(pending) => {
+            match data_plane.wait_fetch_header_registration(pending).await {
+                FetchHeaderResolution::Accepted => {}
+                FetchHeaderResolution::Discarded => {
+                    let _ = drain_stream(stream, data_plane, stream_id, deadline).await;
+                    return None;
+                }
+            }
+        }
+        FetchHeaderRegistration::Rejected => {
+            let _ = drain_stream(stream, data_plane, stream_id, deadline).await;
+            return None;
+        }
+    }
+    loop {
+        let entry = match decoder.try_decode_entry() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                let data = read_stream_data(stream, data_plane, stream_id, deadline)
+                    .await
+                    .ok()??;
+                decoder.push(&data);
+                continue;
+            }
+            Err(_) => {
+                let _ = data_plane.send_data_stream_stop_sending(stream_id);
+                let _ = drain_stream(stream, data_plane, stream_id, deadline).await;
+                data_plane.clear_data_stream_stop_sending(stream_id);
+                return None;
+            }
+        };
+        if data_plane.recv_fetch_entry(stream_id, &entry).is_err() {
+            let _ = data_plane.send_data_stream_stop_sending(stream_id);
+            let _ = drain_stream(stream, data_plane, stream_id, deadline).await;
+            return None;
+        }
+        let DecodedFetchEntry::Object(object) = &entry else {
+            // 範囲の終端を表す entry は payload を持たない
+            continue;
+        };
+        if object.payload_length == 0 {
+            continue;
+        }
+        loop {
+            if let Some(payload) = decoder.try_read_payload() {
+                return Some(payload);
+            }
+            let data = read_stream_data(stream, data_plane, stream_id, deadline)
+                .await
+                .ok()??;
+            decoder.push(&data);
+        }
+    }
+}
+
+/// catalog の Subgroup stream から次の Object の payload を読み出す
+async fn read_catalog_payload(
+    stream: &mut tokio_moq::transport::RecvStream,
+    data_plane: &tokio_moq::moqt_client::DataPlaneHandle,
+    stream_id: shiguredo_moqt::session::types::DataStreamId,
+    decoder: &mut shiguredo_moqt::stream::decoder::SubgroupStreamDecoder,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, String> {
+    loop {
+        if let Some(payload) = decoder.try_read_payload() {
+            return Ok(payload);
+        }
+        let Some(data) = read_stream_data(stream, data_plane, stream_id, deadline).await? else {
+            return Err("catalog の payload の前に stream が終端しました".to_string());
+        };
+        decoder.push(&data);
+    }
+}
+
+/// 受信 stream の先頭の stream type を読む
+///
+/// stream は種別の varint から始まる (draft-ietf-moq-transport-23 §11.2)。読み込んだ bytes は
+/// `SubgroupStreamDecoder` にそのまま渡せるよう、種別の varint を含めて返す。
+async fn peek_data_stream_type(
+    stream: &mut tokio_moq::transport::RecvStream,
+    deadline: tokio::time::Instant,
+) -> Result<Option<(u64, shiguredo_moqt::stream::DataStreamType, Vec<u8>)>, String> {
+    use shiguredo_moqt::decoder::MessageDecoder;
+    use shiguredo_moqt::parameter::DEFAULT_MAX_CONTROL_MESSAGE_SIZE;
+    use shiguredo_moqt::stream::classify_data_stream_type;
+    use tokio_moq::transport::RecvChunk;
+
+    let mut decoder = MessageDecoder::new(DEFAULT_MAX_CONTROL_MESSAGE_SIZE);
+    let mut buf = Vec::new();
+    loop {
+        if let Some(type_id) = decoder
+            .try_decode_varint()
+            .map_err(|e| format!("stream type を decode できません: {e}"))?
+        {
+            let stream_type = classify_data_stream_type(type_id)
+                .ok_or_else(|| format!("未対応の data stream type です: {type_id}"))?;
+            return Ok(Some((type_id, stream_type, buf)));
+        }
+        let chunk = tokio::time::timeout_at(deadline, stream.receive_chunk())
+            .await
+            .map_err(|_| "stream type を待つ時間を超えました".to_string())?
+            .map_err(|e| format!("stream からデータを受け取れません: {e}"))?;
+        match chunk {
+            RecvChunk::Data(data) => {
+                buf.extend_from_slice(&data);
+                decoder.push(&data);
+            }
+            RecvChunk::End(_) => return Ok(None),
+        }
+    }
+}
+
+/// 登録済みの data stream から次のデータを受け取る
+///
+/// 終端したら Session へ終端を通知して `None` を返す。
+async fn read_stream_data(
+    stream: &mut tokio_moq::transport::RecvStream,
+    data_plane: &tokio_moq::moqt_client::DataPlaneHandle,
+    stream_id: shiguredo_moqt::session::types::DataStreamId,
+    deadline: tokio::time::Instant,
+) -> Result<Option<Vec<u8>>, String> {
+    use tokio_moq::transport::RecvChunk;
+
+    let chunk = tokio::time::timeout_at(deadline, stream.receive_chunk())
+        .await
+        .map_err(|_| "catalog stream を待つ時間を超えました".to_string())?
+        .map_err(|e| format!("catalog stream からデータを受け取れません: {e}"))?;
+    match chunk {
+        RecvChunk::Data(data) => Ok(Some(data.to_vec())),
+        RecvChunk::End(end) => {
+            data_plane
+                .recv_data_stream_closed(stream_id, end)
+                .map_err(|e| format!("data stream の終端を登録できません: {e}"))?;
+            Ok(None)
+        }
+    }
+}
+
+/// 終端まで stream を読み捨てる
+async fn drain_stream(
+    stream: &mut tokio_moq::transport::RecvStream,
+    data_plane: &tokio_moq::moqt_client::DataPlaneHandle,
+    stream_id: shiguredo_moqt::session::types::DataStreamId,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    while read_stream_data(stream, data_plane, stream_id, deadline)
+        .await?
+        .is_some()
+    {}
+    Ok(())
 }
 
 /// relay を介した publish / subscribe の往復を検証する
@@ -1667,7 +2177,7 @@ async fn publish_and_subscribe_protected_locmaf_roundtrip() {
     let dir = WorkDir::new("locmaf-cenc");
     let cmaf_path = dir.path().join("input.mp4");
     let mp4_path = dir.path().join("subscriber-locmaf-cenc.mp4");
-    let fixture = write_protected_locmaf_cmaf(&cmaf_path);
+    let fixture = write_protected_locmaf_cmaf(&cmaf_path, ProtectedCmafPssh::Widevine);
 
     // 1. publisher を起動して、保護された LOCMAF packaging の PUBLISH を完了させる
     let mut publisher = start_locmaf_publisher(&url, &transport, &namespace, &cmaf_path);
@@ -1693,7 +2203,7 @@ async fn publish_and_subscribe_protected_locmaf_roundtrip() {
     );
     assert_eq!(
         recorded.pssh_boxes,
-        vec![fixture.pssh.clone()],
+        fixture.pssh.iter().cloned().collect::<Vec<_>>(),
         "CMAF Header の pssh を init segment に引き継ぐこと"
     );
     assert!(
@@ -1742,6 +2252,239 @@ async fn publish_and_subscribe_protected_locmaf_roundtrip() {
         "入力の tenc の per-sample IV サイズを引き継ぐこと"
     );
     assert_eq!(tenc.default_kid, fixture.kid, "入力の KID を引き継ぐこと");
+}
+
+/// CMSF の DRM の E2E ケース
+struct CmsfDrmCase {
+    /// テスト名と一時ディレクトリに使う名前
+    name: &'static str,
+    /// 入力の CMAF Header に置く pssh
+    pssh: ProtectedCmafPssh,
+    /// publisher に渡す DRM オプション
+    drm_args: &'static [&'static str],
+    /// カタログに載る systemID
+    system_id: &'static str,
+}
+
+/// 録画した MP4 の保護された映像 track が入力の CENC の既定値と一致することを確かめる
+///
+/// draft-einarsson-moq-locmaf-02 §13.1: `tenc` と `schm` は CMAF Header に置き、受信側は
+/// 録画した init segment にもそのまま引き継ぐ。
+fn assert_recorded_cenc_defaults(fixture: &ProtectedCmafFixture, recorded: &RecordedFmp4) {
+    let entry = recorded
+        .samples
+        .first()
+        .and_then(|sample| sample.sample_entry.as_ref())
+        .expect("録画した sample が sample entry を持つこと");
+    let shiguredo_mp4::boxes::SampleEntry::Encv(encv_box) = entry else {
+        panic!("保護された映像の sample entry は encv であること: {entry:?}");
+    };
+    let schm_box = encv_box
+        .sinf_box
+        .schm_box
+        .as_ref()
+        .expect("録画した sample entry が schm を持つこと");
+    assert_eq!(
+        schm_box.scheme_type, fixture.scheme_type,
+        "入力の schm.scheme_type を引き継ぐこと"
+    );
+    assert_eq!(
+        schm_box.scheme_version, 0x0001_0000,
+        "入力の schm.scheme_version を引き継ぐこと"
+    );
+    let tenc = encv_box
+        .sinf_box
+        .schi_box
+        .as_ref()
+        .and_then(|schi_box| schi_box.tenc_box.as_ref())
+        .expect("録画した sample entry が tenc を持つこと");
+    assert_eq!(tenc.default_is_protected, 1, "保護された track であること");
+    assert_eq!(
+        tenc.default_per_sample_iv_size, 8,
+        "入力の tenc の per-sample IV サイズを引き継ぐこと"
+    );
+    assert_eq!(tenc.default_kid, fixture.kid, "入力の KID を引き継ぐこと");
+    for sample in &recorded.samples {
+        let encryption_info = sample
+            .encryption_info
+            .as_ref()
+            .expect("保護された sample は暗号化情報を持つこと");
+        assert!(
+            fixture.ivs.contains(&encryption_info.iv),
+            "入力の chunk の IV と同じ IV を持つこと: {:?}",
+            encryption_info.iv
+        );
+    }
+}
+
+/// CMSF の DRM の往復を検証する
+///
+/// publisher は `--input-cmaf` の保護された映像 track を LOCMAF packaging で配信する。
+/// catalog track を購読して `contentProtections` と track の `contentProtectionRefIDs` を、
+/// 録画した MP4 の `schm` / `tenc` を入力と比べる。ClearKey の pssh を省略したケースでは、
+/// カタログの `pssh` が `tenc.default_kid` から合成した version 1 の PSSH box であることを
+/// 確かめる。
+async fn run_cmsf_drm_roundtrip(case: CmsfDrmCase) {
+    use base64ct::{Base64, Encoding};
+    use shiguredo_moqt::msf::{CmsfDrmUrl, CmsfScheme};
+    use shiguredo_mp4::Decode;
+    use shiguredo_mp4::boxes::PsshBox;
+
+    init_tracing();
+    let base_url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace(case.name);
+    let dir = WorkDir::new(case.name);
+    let cmaf_path = dir.path().join("input.mp4");
+    let mp4_path = dir.path().join("subscriber.mp4");
+    let fixture = write_protected_locmaf_cmaf(&cmaf_path, case.pssh);
+
+    // 1. publisher を起動して保護された LOCMAF packaging の PUBLISH を完了させる
+    let mut publisher =
+        start_locmaf_drm_publisher(&base_url, &transport, &namespace, &cmaf_path, case.drm_args);
+
+    // 2. subscriber を起動し、保護された track の購読と録画の開始を待つ
+    let subscriber =
+        start_protected_subscriber(&base_url, &transport, &namespace, &mp4_path, &mut publisher)
+            .await;
+    assert!(
+        subscriber.frames.try_iter().next().is_none(),
+        "保護された track のフレームは送出されないこと"
+    );
+
+    // 3. catalog track を購読して contentProtections を確かめる
+    let catalog = fetch_catalog(&base_url, &transport, &namespace).await;
+    assert_eq!(
+        catalog.content_protections.len(),
+        1,
+        "保護された track の system ごとに 1 つの entry を持つこと"
+    );
+    let entry = &catalog.content_protections[0];
+    assert_eq!(entry.ref_id, "cp-0", "refID が規則どおりであること");
+    assert_eq!(
+        entry.drm_system.system_id, case.system_id,
+        "systemID が入力の DRM システムであること"
+    );
+    assert_eq!(
+        entry.default_kids,
+        vec![cmsf_uuid_string(&fixture.kid)],
+        "defaultKID が tenc の KID であること"
+    );
+    assert_eq!(entry.scheme, CmsfScheme::Cenc, "scheme が cenc であること");
+    assert_eq!(
+        entry.drm_system.la_url,
+        Some(CmsfDrmUrl {
+            url: CMSF_TEST_LA_URL.to_string(),
+            kind: None,
+        }),
+        "--drm-la-url が laURL に載ること"
+    );
+    let pssh_base64 = entry
+        .drm_system
+        .pssh
+        .as_deref()
+        .expect("カタログの entry が pssh を持つこと");
+    let pssh_bytes = Base64::decode_vec(pssh_base64).expect("カタログの pssh が Base64 であること");
+    let (catalog_pssh, _) =
+        PsshBox::decode(&pssh_bytes).expect("カタログの pssh を PSSH box に戻せること");
+    match case.pssh {
+        ProtectedCmafPssh::None => {
+            // 入力の pssh を省略したため、tenc.default_kid から合成した box である
+            assert_eq!(
+                catalog_pssh.version, 1,
+                "ClearKey の pssh が version 1 であること"
+            );
+            assert_eq!(
+                catalog_pssh.system_id, CMSF_CLEARKEY_SYSTEM_ID,
+                "ClearKey の systemID であること"
+            );
+            assert_eq!(
+                catalog_pssh.kids,
+                vec![fixture.kid],
+                "KID リストが tenc.default_kid であること"
+            );
+            assert!(
+                catalog_pssh.data.is_empty(),
+                "system ID と KID リストだけを持つこと"
+            );
+        }
+        ProtectedCmafPssh::ClearKey | ProtectedCmafPssh::Widevine => {
+            assert_eq!(
+                Some(catalog_pssh),
+                fixture.pssh,
+                "入力の pssh を再エンコードした値であること"
+            );
+        }
+    }
+    assert_eq!(catalog.tracks.len(), 1, "映像 track だけを持つこと");
+    assert_eq!(
+        catalog.tracks[0].content_protection_ref_ids.as_deref(),
+        Some(&["cp-0".to_string()][..]),
+        "track が entry の refID を参照すること"
+    );
+
+    // 4. どちらも graceful shutdown で正常終了する
+    subscriber.stop().await;
+    publisher.stop().await;
+
+    // 5. 録画した MP4 の CENC の既定値を入力と比べる
+    let recorded = read_recorded_fmp4(&mp4_path);
+    assert_eq!(
+        recorded.tracks,
+        vec![shiguredo_mp4::TrackKind::Video],
+        "保護された映像だけを fragmented MP4 に録画すること"
+    );
+    assert_eq!(
+        recorded.pssh_boxes,
+        fixture.pssh.iter().cloned().collect::<Vec<_>>(),
+        "CMAF Header の pssh を init segment に引き継ぐこと"
+    );
+    assert!(
+        !recorded.samples.is_empty(),
+        "保護された sample を録画すること"
+    );
+    assert_recorded_cenc_defaults(&fixture, &recorded);
+}
+
+/// ClearKey の pssh を持つ入力と `--drm-la-url` の往復を検証する
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_clearkey_with_pssh_roundtrip() {
+    run_cmsf_drm_roundtrip(CmsfDrmCase {
+        name: "cmsf-clearkey-pssh",
+        pssh: ProtectedCmafPssh::ClearKey,
+        drm_args: &["--drm-la-url", CMSF_TEST_LA_URL],
+        system_id: "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
+    })
+    .await;
+}
+
+/// ClearKey の pssh を持たない入力と `--drm-system clearkey` の往復を検証する
+///
+/// カタログの `pssh` は `tenc.default_kid` から合成した version 1 の PSSH box になる。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_clearkey_without_pssh_roundtrip() {
+    run_cmsf_drm_roundtrip(CmsfDrmCase {
+        name: "cmsf-clearkey-no-pssh",
+        pssh: ProtectedCmafPssh::None,
+        drm_args: &["--drm-system", "clearkey", "--drm-la-url", CMSF_TEST_LA_URL],
+        system_id: "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
+    })
+    .await;
+}
+
+/// Widevine の pssh を持つ入力と `--drm-la-url` の往復を検証する
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_widevine_roundtrip() {
+    run_cmsf_drm_roundtrip(CmsfDrmCase {
+        name: "cmsf-widevine",
+        pssh: ProtectedCmafPssh::Widevine,
+        drm_args: &["--drm-la-url", CMSF_TEST_LA_URL],
+        system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+    })
+    .await;
 }
 
 /// relay を介した datagram 音声の往復を検証する
@@ -2106,7 +2849,7 @@ mod tests {
     fn protected_cmaf_fixture_is_well_formed() {
         let dir = WorkDir::new("protected-cmaf-fixture");
         let path = dir.path().join("input.mp4");
-        let fixture = write_protected_locmaf_cmaf(&path);
+        let fixture = write_protected_locmaf_cmaf(&path, ProtectedCmafPssh::Widevine);
         let recorded = read_recorded_fmp4(&path);
         assert_eq!(
             recorded.tracks,
@@ -2115,7 +2858,7 @@ mod tests {
         );
         assert_eq!(
             recorded.pssh_boxes,
-            vec![fixture.pssh.clone()],
+            fixture.pssh.iter().cloned().collect::<Vec<_>>(),
             "init segment に pssh を持つこと"
         );
         assert_eq!(recorded.samples.len(), 2, "2 sample を持つこと");

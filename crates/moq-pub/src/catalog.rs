@@ -71,11 +71,9 @@ pub async fn send_catalog(params: CatalogParams<'_>) -> Result<Vec<u8>> {
         params.cat_tokens,
         params.content_protections,
     )?;
-    tracing::info!(
-        "Sending MSF catalog ({} bytes): {}",
-        catalog_json.len(),
-        String::from_utf8_lossy(&catalog_json)
-    );
+    // カタログは Content Protection の laURL や authInfo を含み得る。認証トークンなどを
+    // ログへ反射させないため、本文は出さずに長さだけを残す
+    tracing::info!("Sending MSF catalog ({} bytes)", catalog_json.len());
 
     publish_catalog_object(
         params.handle,

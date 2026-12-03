@@ -66,6 +66,32 @@ impl AudioCodec {
     }
 }
 
+/// 入力の DRM システム種別 (`--drm-system` の値)
+///
+/// FairPlay は扱わない。FairPlay は draft-ietf-moq-cmsf-01 §4.1.1.4.3 で `certURL` を
+/// REQUIRED とするが、入力の `pssh` から証明書サーバーの URL を得られないため、pssh を
+/// 持つ入力も英語のエラーにする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrmSystem {
+    /// ClearKey
+    ClearKey,
+    /// Widevine
+    Widevine,
+}
+
+impl DrmSystem {
+    /// オプションの値を解釈する
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "clearkey" => Ok(Self::ClearKey),
+            "widevine" => Ok(Self::Widevine),
+            other => Err(format!(
+                "unknown DRM system '{other}' (expected clearkey or widevine)"
+            )),
+        }
+    }
+}
+
 /// CLI オプション
 #[derive(Clone)]
 pub struct Config {
@@ -173,6 +199,17 @@ pub struct Config {
     /// 各区間を CMAF segment として読む。draft-einarsson-moq-locmaf-02 §4.1 は moov の trak を 1 つに制限する
     /// ため、映像と音声は track ごとにファイルを分けて渡す。
     pub input_cmaf_audio: Option<String>,
+    /// 入力 CMAF の DRM システム (`--drm-system`)
+    ///
+    /// ClearKey は pssh を省略した入力を `tenc.default_kid` から合成できるため、pssh が
+    /// 無い入力を ClearKey として扱うときだけ明示する。Widevine は入力の pssh を必須とし、
+    /// この値は選択したシステムの pssh が入力にあることの確認に使う。
+    pub drm_system: Option<DrmSystem>,
+    /// カタログの `drmSystem.laURL` に載せるライセンスサーバーの URL (`--drm-la-url`)
+    ///
+    /// 値はカタログとして全購読者に配信される。認証トークンなどを含む URL を指定しないこと。
+    /// ログとエラーメッセージには値を出さない。
+    pub drm_la_url: Option<String>,
     /// LOC packaging の Object を MOQT Stream へ割り当てるモード
     ///
     /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping): `group` は 1 Group を
@@ -728,6 +765,26 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         .take(&mut args)
         .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
 
+    let drm_system: Option<DrmSystem> = noargs::opt("drm-system")
+        .ty("SYSTEM")
+        .doc(
+            "DRM system of the protected CMAF input (clearkey | widevine). ClearKey can omit \
+             the pssh box; specify clearkey to synthesize it from tenc.default_kid. Requires \
+             --input-cmaf",
+        )
+        .take(&mut args)
+        .present_and_then(|o| DrmSystem::parse(o.value()))?;
+
+    let drm_la_url: Option<String> = noargs::opt("drm-la-url")
+        .ty("URL")
+        .doc(
+            "License server URL published as drmSystem.laURL for the ClearKey or Widevine \
+             entry. The value is delivered to every subscriber, so do not include credentials. \
+             Requires --input-cmaf",
+        )
+        .take(&mut args)
+        .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
+
     let stream_mapping_opt = noargs::opt("stream-mapping")
         .ty("MODE")
         .doc(
@@ -811,6 +868,21 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
             return Err(noargs::Error::other(
                 &args,
                 "--input-mp4 and --input-mp4-reencode cannot be used together",
+            ));
+        }
+        // DRM のオプションは保護された CMAF 映像 track にだけ配線する。音声の CMAF 入力
+        // (--input-cmaf-audio) への配線は別の変更で行うため、--input-cmaf を要求する。
+        // エラーメッセージには --drm-la-url の値を出さない
+        if (drm_system.is_some() || drm_la_url.is_some()) && input_cmaf.is_none() {
+            return Err(noargs::Error::other(
+                &args,
+                "--drm-system and --drm-la-url require --input-cmaf (the DRM options apply to the protected CMAF video track)",
+            ));
+        }
+        if drm_la_url.as_deref() == Some("") {
+            return Err(noargs::Error::other(
+                &args,
+                "--drm-la-url must not be empty",
             ));
         }
         if let Some(path) = input_mp4.as_deref() {
@@ -1112,6 +1184,8 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         input_mp4_reencode,
         input_cmaf,
         input_cmaf_audio,
+        drm_system,
+        drm_la_url,
         stream_mapping,
     }))
 }
@@ -2100,6 +2174,149 @@ mod tests {
             .expect("設定が返ること");
         assert_eq!(config.input_cmaf.as_deref(), Some("input.mp4"));
         assert!(!config.audio_enabled, "音声トラックは配信しないこと");
+    }
+
+    /// `--drm-system` は clearkey / widevine を受け付け、未知の値は英語のエラーになること
+    ///
+    /// ClearKey は pssh を省略した入力を `tenc.default_kid` から合成できるため、pssh が無い
+    /// 入力を ClearKey として扱うときだけシステムを明示する。
+    #[test]
+    fn drm_system_accepts_clearkey_and_widevine() {
+        for (value, expected) in [
+            ("clearkey", DrmSystem::ClearKey),
+            ("widevine", DrmSystem::Widevine),
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--input-cmaf", "input.mp4", "--drm-system", value]);
+            let config = parse_args(&args)
+                .expect("オプションの解析に成功すること")
+                .expect("設定が返ること");
+            assert_eq!(
+                config.drm_system,
+                Some(expected),
+                "指定した DRM システムが設定に載ること: {value}"
+            );
+            assert!(
+                config.drm_la_url.is_none(),
+                "URL の指定が無ければ None であること"
+            );
+        }
+
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--input-cmaf", "input.mp4", "--drm-system", "fairplay"]);
+        let Err(error) = parse_args(&args) else {
+            panic!("未知の DRM システムはエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("unknown DRM system"),
+            "未知の値であることが分かること: {error:?}"
+        );
+    }
+
+    /// `--drm-la-url` は `--input-cmaf` と併用したときだけ設定に載り、空文字はエラーになること
+    ///
+    /// `--drm-system` を省略しても指定でき、その場合は入力の pssh が示すシステムに載せる。
+    #[test]
+    fn drm_la_url_is_configurable_with_input_cmaf() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--input-cmaf",
+            "input.mp4",
+            "--drm-system",
+            "clearkey",
+            "--drm-la-url",
+            "https://example.com/license",
+        ]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(
+            config.drm_system,
+            Some(DrmSystem::ClearKey),
+            "DRM システムが設定に載ること"
+        );
+        assert_eq!(
+            config.drm_la_url.as_deref(),
+            Some("https://example.com/license"),
+            "指定した URL が設定に載ること"
+        );
+
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--input-cmaf",
+            "input.mp4",
+            "--drm-la-url",
+            "https://example.com/license",
+        ]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert!(
+            config.drm_system.is_none(),
+            "DRM システムの指定は必須ではないこと"
+        );
+
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--input-cmaf", "input.mp4", "--drm-la-url", ""]);
+        let Err(error) = parse_args(&args) else {
+            panic!("空の --drm-la-url はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("--drm-la-url must not be empty"),
+            "空文字であることが分かること: {error:?}"
+        );
+    }
+
+    /// `--input-cmaf` 以外の入力で DRM のオプションを指定すると英語のエラーになること
+    ///
+    /// DRM の配線は保護された CMAF 映像 track に限る。音声 (`--input-cmaf-audio`) の配線は
+    /// 別の変更で行うため、`--input-cmaf` を要求する。
+    #[test]
+    fn drm_options_require_input_cmaf() {
+        for extra in [
+            &["--drm-system", "clearkey"][..],
+            &["--drm-la-url", "https://example.com/license"][..],
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(extra);
+            let Err(error) = parse_args(&args) else {
+                panic!("--input-cmaf 以外での DRM オプションはエラーになること: {args:?}");
+            };
+            assert!(
+                format!("{error:?}").contains("require --input-cmaf"),
+                "--input-cmaf が必要であることが分かること: {error:?}"
+            );
+        }
+
+        // --input-cmaf-audio だけの入力にもまだ配線していないため拒否する
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--input-cmaf-audio",
+            "audio.mp4",
+            "--drm-system",
+            "clearkey",
+        ]);
+        assert!(
+            parse_args(&args).is_err(),
+            "音声の CMAF 入力だけでは DRM オプションを受理しないこと"
+        );
+    }
+
+    /// DRM オプションのエラーメッセージに `--drm-la-url` の値を出さないこと
+    ///
+    /// この値は認証トークンを含み得るため、ログとエラーメッセージへ反射させない。
+    #[test]
+    fn drm_la_url_value_is_not_echoed_in_errors() {
+        let value = "https://example.com/license?token=SECRET";
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--input-mp4", "input.mp4", "--drm-la-url", value]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--input-cmaf 以外での --drm-la-url はエラーになること");
+        };
+        assert!(
+            !format!("{error:?}").contains("SECRET"),
+            "URL の値をエラーメッセージに出さないこと: {error:?}"
+        );
     }
 
     /// `--input-cmaf-audio` だけを指定すると音声だけを配信すること
