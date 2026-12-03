@@ -7,6 +7,10 @@
 //! トラックのタイムスケールはマイクロ秒 (1_000_000) 固定とし、LOC の Timestamp / Timescale
 //! から変換したサンプル時刻を duration の累積で表現する。LOCMAF の track は DTS を CMAF
 //! Header の timescale でマイクロ秒に換算した値をサンプル時刻として渡す。
+//!
+//! CENC で保護された track を含む録画は fragmented MP4 で書く。sample 単位の暗号化情報は
+//! 非 fragmented MP4 の `Mp4FileMuxer` が扱えないため、`Fmp4SegmentMuxer` に chunk 単位で
+//! 渡し、`senc` / `saiz` / `saio` を moof に書く (ISO/IEC 23001-7:2023 7.2)。
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -24,8 +28,8 @@ use shiguredo_mp4::bitstream::h265::{
     H265ConstantFrameRate, H265SampleEntryConfig, build_hev1_box, build_hvc1_box,
 };
 use shiguredo_mp4::bitstream::opus::{ChannelCount, OpusSampleEntryConfig, build_opus_box};
-use shiguredo_mp4::boxes::SampleEntry;
-use shiguredo_mp4::mux::{Mp4FileMuxer, Sample};
+use shiguredo_mp4::boxes::{PsshBox, SampleEncryptionInfo, SampleEntry};
+use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Mp4FileMuxer, Sample, SegmentMuxerOptions};
 
 use moq_codec::read_ps_nal;
 use shiguredo_moqt::loc::audio_config::OpusHead;
@@ -94,6 +98,17 @@ pub(crate) struct Setup {
     pub video: Option<VideoSetup>,
     /// audio トラック (購読していない場合は `None`)
     pub audio: Option<AudioSetup>,
+    /// fragmented MP4 で書くか
+    ///
+    /// CENC で保護された track を含む録画では `true` になる。保護された sample は
+    /// `senc` / `saiz` / `saio` を moof に持つ必要があり、非 fragmented MP4 の
+    /// `Mp4FileMuxer` では表現できない。
+    pub fragmented: bool,
+    /// init segment の `moov` に書く `pssh`
+    ///
+    /// 録画する track の CMAF Header の `pssh` を和集合にしたものである。fragmented の
+    /// ときだけ使う (保護が含まれない場合の非 fragmented の出力は変えない)。
+    pub pssh_boxes: Vec<PsshBox>,
 }
 
 /// 録画する video サンプル
@@ -124,12 +139,39 @@ pub(crate) struct AudioSample {
     pub data: Vec<u8>,
 }
 
+/// fragmented MP4 で録画する 1 sample 分の情報
+///
+/// CENC で保護された track は sample の暗号化情報を持つ。`timestamp` / `duration` /
+/// `timescale` はソースの CMAF chunk の値 (mdhd の timescale と trun の値) をそのまま使う。
+#[derive(Debug, Clone)]
+pub(crate) struct FragmentedSample {
+    /// decode time (チャンクの timescale 単位)
+    pub timestamp: u64,
+    /// sample の尺 (チャンクの timescale 単位)
+    pub duration: u32,
+    /// キーフレームかどうか
+    pub keyframe: bool,
+    /// エンコード済みペイロード (保護された track では暗号化されたまま)
+    pub data: Vec<u8>,
+    /// CENC の per-sample 暗号化情報 (保護されていない track は `None`)
+    pub encryption_info: Option<SampleEncryptionInfo>,
+}
+
+impl FragmentedChunk {
+    /// 先頭 sample の DTS を返す
+    ///
+    /// 並べ替えにだけ使う。sample は空にならない前提である (受信側が空の chunk を渡さない)。
+    fn first_timestamp(&self) -> u64 {
+        self.samples.first().map_or(0, |sample| sample.timestamp)
+    }
+}
+
 /// 録画対象のトラック種別
 ///
 /// MP4 の [`TrackKind`] は字幕も取り得るが、本モジュールは video / audio のみを扱う。
 /// 内部の状態管理を 2 値に閉じることで、字幕の分岐を書かなくて済むようにする。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrackId {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum TrackId {
     /// 映像トラック
     Video,
     /// 音声トラック
@@ -152,6 +194,15 @@ enum Message {
     Video(VideoSample),
     /// audio サンプル
     Audio(AudioSample),
+    /// fragmented MP4 の 1 chunk
+    FragmentedChunk {
+        /// チャンクのトラック種別
+        kind: TrackId,
+        /// チャンクの timescale (mdhd の値)
+        timescale: u32,
+        /// チャンクに含まれる sample 列
+        samples: Vec<FragmentedSample>,
+    },
     /// video トラックの放棄
     ///
     /// LOCMAF の composition time offset が 0 でないなど、受信した sample を MP4 の video
@@ -160,6 +211,20 @@ enum Message {
     AbandonVideo,
     /// 録画を確定して終了する
     Finish,
+}
+
+/// fragmented MP4 で書く 1 chunk
+///
+/// 1 chunk = 1 media segment として書き出す。`timestamp` / `duration` / `timescale` は
+/// ソースの CMAF chunk の値であり、マイクロ秒への換算はしない。
+#[derive(Debug)]
+struct FragmentedChunk {
+    /// チャンクのトラック種別
+    kind: TrackId,
+    /// チャンクの timescale (mdhd の値)
+    timescale: u32,
+    /// チャンクに含まれる sample 列
+    samples: Vec<FragmentedSample>,
 }
 
 /// サンプルに付随するコーデック設定
@@ -235,6 +300,8 @@ pub(crate) struct Recorder {
     sender: Option<mpsc::Sender<Message>>,
     /// ライタースレッド
     handle: Option<std::thread::JoinHandle<Result<()>>>,
+    /// fragmented MP4 で書くか
+    fragmented: bool,
 }
 
 impl Recorder {
@@ -244,6 +311,7 @@ impl Recorder {
     /// 上書きする。録画対象のサンプルが 1 件も無い場合はファイルを作成せず、既存ファイルも
     /// 変更しない。
     pub(crate) fn start<P: AsRef<Path>>(path: P, setup: Setup) -> Result<Self> {
+        let fragmented = setup.fragmented;
         let (sender, receiver) = mpsc::channel();
         let path = path.as_ref().to_path_buf();
         tracing::info!("MP4 recording started: path={}", path.display());
@@ -254,17 +322,20 @@ impl Recorder {
         Ok(Self {
             sender: Some(sender),
             handle: Some(handle),
+            fragmented,
         })
     }
 
     /// サンプル送信用のハンドルを返す
     pub(crate) fn sender(&self) -> RecorderSender {
-        RecorderSender(
-            self.sender
+        RecorderSender {
+            sender: self
+                .sender
                 .as_ref()
                 .expect("recorder is not finished")
                 .clone(),
-        )
+            fragmented: self.fragmented,
+        }
     }
 
     /// 終了してライタースレッドを待ち合わせる
@@ -311,9 +382,22 @@ impl Drop for Recorder {
 ///
 /// clone して複数の stream task から使う。
 #[derive(Clone)]
-pub(crate) struct RecorderSender(mpsc::Sender<Message>);
+pub(crate) struct RecorderSender {
+    /// ライタースレッドへ送るチャネル
+    sender: mpsc::Sender<Message>,
+    /// fragmented MP4 で書くか
+    fragmented: bool,
+}
 
 impl RecorderSender {
+    /// fragmented MP4 で書くか
+    ///
+    /// `true` の場合、LOCMAF の track は [`Self::fragmented_chunk`] で chunk 単位に
+    /// 送る。`false` の場合は従来と同じ sample 単位の経路を使う。
+    pub(crate) fn is_fragmented(&self) -> bool {
+        self.fragmented
+    }
+
     /// video サンプルを送る
     pub(crate) fn video(&self, sample: VideoSample) {
         self.send(Message::Video(sample));
@@ -322,6 +406,24 @@ impl RecorderSender {
     /// audio サンプルを送る
     pub(crate) fn audio(&self, sample: AudioSample) {
         self.send(Message::Audio(sample));
+    }
+
+    /// fragmented MP4 の 1 chunk を送る
+    ///
+    /// 録画する track に CENC で保護されたものが含まれる場合だけ使う。`samples` は
+    /// ソースの CMAF chunk の sample 列であり、`timescale` はその chunk の timescale で
+    /// ある。
+    pub(crate) fn fragmented_chunk(
+        &self,
+        kind: TrackId,
+        timescale: u32,
+        samples: Vec<FragmentedSample>,
+    ) {
+        self.send(Message::FragmentedChunk {
+            kind,
+            timescale,
+            samples,
+        });
     }
 
     /// video トラックの放棄を伝える
@@ -337,22 +439,554 @@ impl RecorderSender {
     /// チャネルは無制限のため、ライタースレッドが遅れても送信側は待たない。録画は
     /// best-effort であり、ライタースレッドの終了後に届いたサンプルは破棄する。
     fn send(&self, message: Message) {
-        let _ = self.0.send(message);
+        let _ = self.sender.send(message);
     }
 }
 
 /// ライタースレッドの本体
 fn writer_thread(receiver: mpsc::Receiver<Message>, path: PathBuf, setup: Setup) -> Result<()> {
+    if setup.fragmented {
+        return fragmented_writer_thread(receiver, path, setup);
+    }
     let mut writer = Writer::new(path, setup);
     for message in receiver {
         match message {
             Message::Finish => break,
             Message::Video(sample) => writer.handle_video(sample),
             Message::Audio(sample) => writer.handle_audio(sample),
+            // fragmented 経路のメッセージは非 fragmented の録画では使わない
+            Message::FragmentedChunk { .. } => {}
             Message::AbandonVideo => writer.handle_abandon_video(),
         }
     }
     writer.finish()
+}
+
+/// fragmented MP4 のライタースレッドの本体
+///
+/// CENC で保護された track を含む録画だけがこの経路を通る。録画する track は LOCMAF に
+/// 限るため、非 fragmented 経路の [`VideoSample`] / [`AudioSample`] は届かない
+/// (届いても無視する)。
+fn fragmented_writer_thread(
+    receiver: mpsc::Receiver<Message>,
+    path: PathBuf,
+    setup: Setup,
+) -> Result<()> {
+    let mut writer = FragmentedWriter::new(path, setup);
+    for message in receiver {
+        match message {
+            Message::Finish => break,
+            Message::FragmentedChunk {
+                kind,
+                timescale,
+                samples,
+            } => writer.handle_chunk(FragmentedChunk {
+                kind,
+                timescale,
+                samples,
+            }),
+            Message::AbandonVideo => writer.handle_abandon_video(),
+            // 録画対象は LOCMAF の track に限るため、非 fragmented 経路の sample は無視する
+            Message::Video(_) | Message::Audio(_) => {}
+        }
+    }
+    writer.finish()
+}
+/// 最初の chunk が揃うまでに保持する chunk 数の上限
+///
+/// 録画対象の track の最初の chunk が届かないまま保持し続けるとメモリを消費し尽くす。
+/// 設計上、全 track の最初の chunk が揃うまでファイルは書かないため、上限に達したら
+/// 録画を失敗させる (届かなかった track を黙って落として欠落した録画を作らない)。
+const MAX_PENDING_CHUNKS: usize = 4096;
+
+/// fragmented MP4 への書き出し状態
+///
+/// 1 chunk = 1 media segment として書き出す。`Fmp4SegmentMuxer` は
+/// `create_media_segment_metadata` で track と sample entry を登録してからでないと
+/// `init_segment_bytes` が `EmptyTracks` を返すため、録画する全 track の最初の chunk の
+/// metadata を作ってから init segment を書く。
+struct FragmentedWriter {
+    /// 出力ファイルパス
+    path: PathBuf,
+    /// 録画対象のトラック情報
+    setup: Setup,
+    /// muxer (最初の chunk が揃ってから作る)
+    muxer: Option<Fmp4SegmentMuxer>,
+    /// 出力ファイル
+    file: Option<BufWriter<File>>,
+    /// 録画を諦めた原因 (I/O エラーなど)
+    failed: Option<String>,
+    /// 録画を開始したか (init segment を書いたか)
+    started: bool,
+    /// 映像トラックの最初の chunk を見たか
+    video_first_seen: bool,
+    /// 音声トラックの最初の chunk を見たか
+    audio_first_seen: bool,
+    /// 映像トラックを放棄したか
+    video_abandoned: bool,
+    /// 最初の chunk が揃うまでに届いた chunk (到着順)
+    pending: Vec<FragmentedChunk>,
+    /// 映像トラックの最後に書いた chunk の終端 (チャンクの timescale 単位)
+    video_last_end: Option<u64>,
+    /// 音声トラックの最後に書いた chunk の終端 (チャンクの timescale 単位)
+    audio_last_end: Option<u64>,
+    /// 書き出した chunk 数
+    written_chunks: u64,
+    /// 書き出した sample 数
+    written_samples: u64,
+}
+
+impl FragmentedWriter {
+    /// 空の状態を作る
+    fn new(path: PathBuf, setup: Setup) -> Self {
+        Self {
+            path,
+            setup,
+            muxer: None,
+            file: None,
+            failed: None,
+            started: false,
+            video_first_seen: false,
+            audio_first_seen: false,
+            video_abandoned: false,
+            pending: Vec::new(),
+            video_last_end: None,
+            audio_last_end: None,
+            written_chunks: 0,
+            written_samples: 0,
+        }
+    }
+
+    /// chunk を受け入れる
+    fn handle_chunk(&mut self, chunk: FragmentedChunk) {
+        if self.failed.is_some() || chunk.samples.is_empty() {
+            return;
+        }
+        if !self.is_recorded_track(chunk.kind) || self.is_abandoned(chunk.kind) {
+            return;
+        }
+        if self.started {
+            let result = self.append_chunk(&chunk);
+            self.run_step(result);
+            return;
+        }
+        // 録画する全 track の最初の chunk が揃うまで、届いた chunk を到着順に保持する。
+        // init segment は track と sample entry を登録した後にしか作れないためである
+        match chunk.kind {
+            TrackId::Video => self.video_first_seen = true,
+            TrackId::Audio => self.audio_first_seen = true,
+        }
+        self.pending.push(chunk);
+        // 最初の chunk が揃わないまま保持し続けるとメモリを消費し尽くすため、上限を設ける。
+        // 全 track の最初の chunk が揃うまでファイルを書かない設計のため、上限に達したら
+        // 録画を失敗させる。
+        if !self.all_first_chunks_ready() && self.pending.len() > MAX_PENDING_CHUNKS {
+            self.failed = Some(format!(
+                "the first chunk of every recorded track did not arrive within {MAX_PENDING_CHUNKS} chunks"
+            ));
+            tracing::error!(
+                "Fragmented MP4 recording failed because the first chunk of every recorded track did not arrive: path={}",
+                self.path.display()
+            );
+            return;
+        }
+        if self.all_first_chunks_ready() {
+            let result = self.start_recording();
+            self.run_step(result);
+        }
+    }
+
+    /// video トラックの放棄を処理する
+    ///
+    /// LOCMAF の composition time offset が 0 でない場合に呼ぶ。init segment を書く前なら
+    /// 映像を録画対象から外し、書いた後なら以後の映像 chunk を捨てる (fragmented MP4 の
+    /// init segment から track を後付けで外すことはできない)。
+    fn handle_abandon_video(&mut self) {
+        if self.failed.is_some() || self.setup.video.is_none() || self.video_abandoned {
+            return;
+        }
+        self.video_abandoned = true;
+        self.pending.retain(|chunk| chunk.kind != TrackId::Video);
+        if self.started {
+            tracing::warn!(
+                "Stopping fragmented MP4 recording for the video track; the init segment keeps the track"
+            );
+            return;
+        }
+        if self.setup.audio.is_none() {
+            tracing::warn!("Stopping fragmented MP4 recording for the video track");
+            return;
+        }
+        tracing::warn!(
+            "Stopping fragmented MP4 recording for the video track; continuing with audio only"
+        );
+        // 映像を待っていた音声の録画を始められるようにする
+        if self.all_first_chunks_ready() {
+            let result = self.start_recording();
+            self.run_step(result);
+        }
+    }
+
+    /// 処理結果を反映する
+    fn run_step(&mut self, result: Result<()>) {
+        if let Err(e) = result {
+            tracing::error!(
+                "Failed to write fragmented MP4 file: path={} error={e}",
+                self.path.display()
+            );
+            self.failed = Some(e.to_string());
+        }
+    }
+
+    /// 録画する track か
+    fn is_recorded_track(&self, kind: TrackId) -> bool {
+        match kind {
+            TrackId::Video => self.setup.video.is_some(),
+            TrackId::Audio => self.setup.audio.is_some(),
+        }
+    }
+
+    /// 放棄済みの track か
+    fn is_abandoned(&self, kind: TrackId) -> bool {
+        match kind {
+            TrackId::Video => self.video_abandoned,
+            TrackId::Audio => false,
+        }
+    }
+
+    /// 録画する全 track の最初の chunk が揃ったか
+    fn all_first_chunks_ready(&self) -> bool {
+        let video_ready =
+            self.setup.video.is_none() || self.video_abandoned || self.video_first_seen;
+        let audio_ready = self.setup.audio.is_none() || self.audio_first_seen;
+        video_ready && audio_ready
+    }
+
+    /// 保持していた chunk から init segment と最初の media segment を書き出す
+    fn start_recording(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            // 録画対象の track が全て放棄された (書き出す chunk が無い)
+            return Ok(());
+        }
+        // 録画する各 track の最初の chunk の先頭 sample の DTS をマイクロ秒に換算し、
+        // 最小値を基準時刻にする。基準時刻より遅れて始まる track は、最初の sample の
+        // duration を差の分だけ伸ばして track 間の相対時刻を保つ (既存の Mp4FileMuxer
+        // 経路と同じ規則)
+        let base_dts_us = self.base_dts_us()?;
+        let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+            pssh_boxes: self.setup.pssh_boxes.clone(),
+            ..Default::default()
+        })
+        .map_err(|e| Error::Other(format!("failed to create fMP4 muxer: {e}")))?;
+        let mut segments = Vec::new();
+        let mut first_of_track: BTreeMap<TrackId, bool> = BTreeMap::new();
+        // 保持した chunk を track ごとに DTS の昇順へ並べ替える。到着順のまま書くと、
+        // 同じ track の chunk が逆順で届いたときに tfdt がソースの DTS と逆転する。
+        // 並べ替えは track 内だけに閉じ、track をまたぐ順序は到着順を保つ
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.first_timestamp().cmp(&b.first_timestamp()))
+        });
+        for chunk in &pending {
+            let first = !first_of_track.get(&chunk.kind).copied().unwrap_or(false);
+            first_of_track.insert(chunk.kind, true);
+            let offset_units = if first {
+                self.start_offset_units(chunk, base_dts_us)?
+            } else {
+                0
+            };
+            let entry = self.sample_entry(chunk.kind)?;
+            let samples = build_fragmented_samples(chunk, entry, first, offset_units)?;
+            let metadata = muxer.create_media_segment_metadata(&samples).map_err(|e| {
+                Error::Other(format!("failed to create a fragmented MP4 segment: {e}"))
+            })?;
+            segments.push((metadata, chunk_payload(chunk)));
+        }
+        let init = muxer.init_segment_bytes().map_err(|e| {
+            Error::Other(format!(
+                "failed to create a fragmented MP4 init segment: {e}"
+            ))
+        })?;
+        let mut file = self.create_file(&init)?;
+        for (metadata, payload) in segments {
+            file.write_all(&metadata)?;
+            file.write_all(&payload)?;
+        }
+        for chunk in &pending {
+            self.record_written(chunk);
+        }
+        self.muxer = Some(muxer);
+        self.file = Some(file);
+        self.started = true;
+        tracing::info!("Fragmented MP4 file created: path={}", self.path.display());
+        Ok(())
+    }
+
+    /// 録画の基準時刻 (マイクロ秒) を求める
+    ///
+    /// 録画する各 track の最初の chunk の先頭 sample の DTS の最小値を使う。保持している
+    /// chunk のうち、track ごとに最初に現れたものを対象にする。
+    fn base_dts_us(&self) -> Result<u64> {
+        let mut seen: BTreeMap<TrackId, bool> = BTreeMap::new();
+        let mut base: Option<u64> = None;
+        for chunk in &self.pending {
+            if seen.insert(chunk.kind, true).is_some() {
+                continue;
+            }
+            let Some(first) = chunk.samples.first() else {
+                continue;
+            };
+            let dts_us = decode_timestamp_us(first.timestamp, chunk.timescale)?;
+            base = Some(base.map_or(dts_us, |value| value.min(dts_us)));
+        }
+        base.ok_or_else(|| Error::Other("no fragmented MP4 chunks to record".to_string()))
+    }
+
+    /// 最初の chunk の先頭 sample の duration に加える値を返す
+    ///
+    /// 差を track の timescale に換算する中間計算は u128 で行う。換算値が u32 に収まらない
+    /// 場合と、差が [`MAX_TRACK_START_OFFSET_US`] を超える場合は、時間軸が異なる入力と
+    /// みなして 0 にする (既存の Mp4FileMuxer 経路と同じ扱い)。
+    fn start_offset_units(&self, chunk: &FragmentedChunk, base_dts_us: u64) -> Result<u32> {
+        let Some(first) = chunk.samples.first() else {
+            return Ok(0);
+        };
+        let dts_us = decode_timestamp_us(first.timestamp, chunk.timescale)?;
+        let diff_us = dts_us.saturating_sub(base_dts_us);
+        if diff_us == 0 {
+            return Ok(0);
+        }
+        if diff_us > MAX_TRACK_START_OFFSET_US {
+            tracing::warn!(
+                "Track start offset is too large, starting the track at 0: kind={:?}, offset_us={diff_us}",
+                chunk.kind
+            );
+            return Ok(0);
+        }
+        let units = u128::from(diff_us) * u128::from(chunk.timescale) / 1_000_000;
+        match u32::try_from(units) {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                tracing::warn!(
+                    "Track start offset does not fit in u32, starting the track at 0: kind={:?}, offset_us={diff_us}",
+                    chunk.kind
+                );
+                Ok(0)
+            }
+        }
+    }
+
+    /// 最初の chunk 以降の chunk を 1 media segment として書く
+    fn append_chunk(&mut self, chunk: &FragmentedChunk) -> Result<()> {
+        let Some(samples_first) = chunk.samples.first() else {
+            return Ok(());
+        };
+        // 既に書いた範囲より前から始まる chunk は、トラック内の decode 順を保てないため
+        // 捨てる (並行して処理される Group の到着順が入れ替わった場合)
+        let last_end = self.last_end(chunk.kind);
+        if let Some(last_end) = last_end
+            && samples_first.timestamp < last_end
+        {
+            tracing::warn!(
+                "Discarding a fragmented MP4 chunk that arrived after the track timeline was written: kind={:?}, timestamp={}, last_end={last_end}",
+                chunk.kind,
+                samples_first.timestamp
+            );
+            return Ok(());
+        }
+        let entry = self.sample_entry(chunk.kind)?;
+        let samples = build_fragmented_samples(chunk, entry, false, 0)?;
+        let muxer = self
+            .muxer
+            .as_mut()
+            .expect("muxer is created when recording starts");
+        let metadata = muxer
+            .create_media_segment_metadata(&samples)
+            .map_err(|e| Error::Other(format!("failed to create a fragmented MP4 segment: {e}")))?;
+        let payload = chunk_payload(chunk);
+        let file = self
+            .file
+            .as_mut()
+            .expect("file is created when recording starts");
+        file.write_all(&metadata)?;
+        file.write_all(&payload)?;
+        self.record_written(chunk);
+        Ok(())
+    }
+
+    /// トラックの最後に書いた chunk の終端を返す
+    fn last_end(&self, kind: TrackId) -> Option<u64> {
+        match kind {
+            TrackId::Video => self.video_last_end,
+            TrackId::Audio => self.audio_last_end,
+        }
+    }
+
+    /// 書き出した chunk の情報を記録する
+    fn record_written(&mut self, chunk: &FragmentedChunk) {
+        let Some(last) = chunk.samples.last() else {
+            return;
+        };
+        let end = last.timestamp.saturating_add(u64::from(last.duration));
+        match chunk.kind {
+            TrackId::Video => self.video_last_end = Some(end),
+            TrackId::Audio => self.audio_last_end = Some(end),
+        }
+        self.written_chunks += 1;
+        self.written_samples += chunk.samples.len() as u64;
+    }
+
+    /// 出力ファイルを作り、init segment を書く
+    fn create_file(&self, init: &[u8]) -> Result<BufWriter<File>> {
+        let file = File::create(&self.path).map_err(|e| {
+            Error::Other(format!(
+                "failed to create MP4 file: path={}: {e}",
+                self.path.display()
+            ))
+        })?;
+        let mut file = BufWriter::new(file);
+        if let Err(e) = file.write_all(init).and_then(|()| file.flush()) {
+            // 書き出しに失敗したファイルを残さない
+            drop(file);
+            if let Err(remove_error) = std::fs::remove_file(&self.path) {
+                tracing::warn!(
+                    "Failed to remove incomplete MP4 file: path={} error={remove_error}",
+                    self.path.display()
+                );
+            }
+            return Err(e.into());
+        }
+        Ok(file)
+    }
+
+    /// 録画する track の sample entry を返す
+    fn sample_entry(&self, kind: TrackId) -> Result<&SampleEntry> {
+        let entry = match kind {
+            TrackId::Video => self
+                .setup
+                .video
+                .as_ref()
+                .and_then(|video| video.sample_entry.as_ref()),
+            TrackId::Audio => self
+                .setup
+                .audio
+                .as_ref()
+                .and_then(|audio| audio.sample_entry.as_ref()),
+        };
+        entry.ok_or_else(|| {
+            Error::Other(
+                "the fragmented MP4 recording track does not have a CMAF Header sample entry"
+                    .to_string(),
+            )
+        })
+    }
+
+    /// ファイルを確定する
+    fn finish(&mut self) -> Result<()> {
+        if self.failed.is_none() && !self.started {
+            tracing::warn!(
+                "No fragmented MP4 segments were recorded (the first chunk of every track did not arrive); the file was not created: path={}",
+                self.path.display()
+            );
+        }
+        let flush_result = match self.file.as_mut() {
+            Some(file) => file.flush().map_err(|e| {
+                Error::Other(format!(
+                    "failed to finalize fragmented MP4 file: path={}: {e}",
+                    self.path.display()
+                ))
+            }),
+            None => Ok(()),
+        };
+        let failed = self.failed.take();
+        if let Some(cause) = failed {
+            return Err(Error::Other(format!(
+                "fragmented MP4 recording failed: path={} cause={cause}",
+                self.path.display()
+            )));
+        }
+        flush_result?;
+        if self.started {
+            tracing::info!(
+                "Fragmented MP4 file finalized: path={} chunks={} samples={}",
+                self.path.display(),
+                self.written_chunks,
+                self.written_samples
+            );
+        }
+        Ok(())
+    }
+}
+
+/// chunk の sample 列から `mux::Sample` を組み立てる
+///
+/// `data_offset` はその segment の mdat payload 先頭からの相対位置であり、chunk 内で
+/// 0 から詰め直す。`sample_entry` はその track の最初の sample にだけ載せる。
+fn build_fragmented_samples(
+    chunk: &FragmentedChunk,
+    sample_entry: &SampleEntry,
+    first_chunk: bool,
+    start_offset_units: u32,
+) -> Result<Vec<Sample>> {
+    let timescale = NonZeroU32::new(chunk.timescale)
+        .ok_or_else(|| Error::Other("the CMAF chunk has a zero timescale".to_string()))?;
+    let mut samples = Vec::new();
+    let mut data_offset = 0u64;
+    for (index, sample) in chunk.samples.iter().enumerate() {
+        let mut duration = sample.duration;
+        if first_chunk && index == 0 {
+            duration = match duration.checked_add(start_offset_units) {
+                Some(value) => value,
+                None => {
+                    tracing::warn!(
+                        "The first sample duration overflows u32 with the track start offset; starting the track at 0: kind={:?}",
+                        chunk.kind
+                    );
+                    sample.duration
+                }
+            };
+        }
+        samples.push(Sample {
+            track_kind: chunk.kind.into(),
+            sample_entry: (first_chunk && index == 0).then(|| sample_entry.clone()),
+            keyframe: sample.keyframe,
+            timescale,
+            duration,
+            // composition time offset は 0 でない track を録画対象にしないため常に `None`
+            composition_time_offset: None,
+            data_offset,
+            data_size: sample.data.len(),
+            encryption_info: sample.encryption_info.clone(),
+        });
+        data_offset = data_offset
+            .checked_add(sample.data.len() as u64)
+            .ok_or_else(|| Error::Other("the fragmented MP4 payload overflows u64".to_string()))?;
+    }
+    Ok(samples)
+}
+
+/// chunk の payload (sample のデータを chunk 順に連結したもの) を返す
+fn chunk_payload(chunk: &FragmentedChunk) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for sample in &chunk.samples {
+        payload.extend_from_slice(&sample.data);
+    }
+    payload
+}
+
+/// decode time をマイクロ秒へ換算する
+///
+/// timescale が 0 の場合は換算できないためエラーにする (mdhd.timescale は 0 にならない)。
+fn decode_timestamp_us(timestamp: u64, timescale: u32) -> Result<u64> {
+    if timescale == 0 {
+        return Err(Error::Other(
+            "the CMAF chunk has a zero timescale".to_string(),
+        ));
+    }
+    let micros = u128::from(timestamp) * 1_000_000 / u128::from(timescale);
+    Ok(u64::try_from(micros).unwrap_or(u64::MAX))
 }
 
 /// MP4 ファイルへの書き出し状態
@@ -1518,6 +2152,8 @@ mod tests {
     /// テスト用の audio セットアップを返す
     fn test_audio_setup() -> Setup {
         Setup {
+            fragmented: false,
+            pssh_boxes: Vec::new(),
             video: None,
             audio: Some(AudioSetup {
                 sample_rate: 48_000,
@@ -1911,6 +2547,8 @@ mod tests {
         let writer = Writer::new(
             path,
             Setup {
+                fragmented: false,
+                pssh_boxes: Vec::new(),
                 video: Some(VideoSetup {
                     codec: "av01.0.08M.08".to_string(),
                     fps: 29.97,
@@ -1943,6 +2581,8 @@ mod tests {
             let mut writer = Writer::new(
                 path.clone(),
                 Setup {
+                    fragmented: false,
+                    pssh_boxes: Vec::new(),
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
@@ -2107,6 +2747,8 @@ mod tests {
             let mut writer = Writer::new(
                 path.clone(),
                 Setup {
+                    fragmented: false,
+                    pssh_boxes: Vec::new(),
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
@@ -2184,6 +2826,8 @@ mod tests {
             let mut writer = Writer::new(
                 path.clone(),
                 Setup {
+                    fragmented: false,
+                    pssh_boxes: Vec::new(),
                     video: Some(VideoSetup {
                         codec: "avc1.64001E".to_string(),
                         fps: 30.0,
@@ -2236,6 +2880,8 @@ mod tests {
             let mut writer = Writer::new(
                 path.clone(),
                 Setup {
+                    fragmented: false,
+                    pssh_boxes: Vec::new(),
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
@@ -2330,6 +2976,8 @@ mod tests {
             let mut writer = Writer::new(
                 path.clone(),
                 Setup {
+                    fragmented: false,
+                    pssh_boxes: Vec::new(),
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
@@ -2404,6 +3052,8 @@ mod tests {
             let mut writer = Writer::new(
                 path.clone(),
                 Setup {
+                    fragmented: false,
+                    pssh_boxes: Vec::new(),
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
@@ -2527,6 +3177,8 @@ mod tests {
             let recorder = Recorder::start(
                 path.clone(),
                 Setup {
+                    fragmented: false,
+                    pssh_boxes: Vec::new(),
                     video: Some(VideoSetup {
                         codec: name.to_string(),
                         fps: 30.0,
@@ -2565,6 +3217,8 @@ mod tests {
         let recorder = Recorder::start(
             path.clone(),
             Setup {
+                fragmented: false,
+                pssh_boxes: Vec::new(),
                 video: None,
                 audio: Some(AudioSetup {
                     sample_rate: 48_000,
@@ -2585,6 +3239,641 @@ mod tests {
             first_sample_entry(&path),
             entry,
             "CMAF Header の AAC sample entry をそのまま書くこと"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+}
+
+#[cfg(test)]
+mod fragmented_writer_tests {
+    use std::path::PathBuf;
+
+    use shiguredo_mp4::TrackKind;
+    use shiguredo_mp4::boxes::{PsshBox, SampleEncryptionInfo, SampleEntry};
+
+    use super::*;
+    use crate::locmaf::test_support::{
+        SAMPLE_DURATION, TEST_KID, TIMESCALE, WIDEVINE_SYSTEM_ID, opus_sample_entry,
+        protected_opus_sample_entry, protected_vp8_sample_entry, read_fmp4_file, subsample,
+        tenc_box, test_pssh,
+    };
+
+    /// テストで使う音声の timescale (48 kHz)
+    const AUDIO_TIMESCALE: u32 = 48_000;
+    /// テストで使う音声の 1 sample の尺 (20 ms)
+    const AUDIO_DURATION: u32 = 960;
+
+    /// テストごとに一意な出力パスを作る
+    fn output_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "moq-sub-fragmented-{name}-{}.mp4",
+            std::process::id()
+        ))
+    }
+
+    /// per-sample IV と sub-sample map を持つ sample を作る
+    fn encrypted_sample(
+        timestamp: u64,
+        duration: u32,
+        data: &[u8],
+        iv: Vec<u8>,
+        subsamples: Vec<shiguredo_mp4::boxes::Subsample>,
+    ) -> FragmentedSample {
+        FragmentedSample {
+            timestamp,
+            duration,
+            keyframe: true,
+            data: data.to_vec(),
+            encryption_info: Some(SampleEncryptionInfo {
+                iv,
+                subsamples,
+                kid: None,
+                constant_iv: None,
+            }),
+        }
+    }
+
+    /// 保護された映像トラックのセットアップを作る
+    fn protected_video_setup(pssh_boxes: Vec<PsshBox>) -> Setup {
+        Setup {
+            video: Some(VideoSetup {
+                codec: "vp8".to_string(),
+                fps: 30.0,
+                sample_entry: Some(protected_vp8_sample_entry(
+                    *b"cenc",
+                    tenc_box(8, None, None),
+                )),
+            }),
+            audio: None,
+            fragmented: true,
+            pssh_boxes,
+        }
+    }
+
+    /// 保護された録画が CENC のメタデータと pssh を書き出すこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13: 保護された track は per-sample の `senc` / `saiz` /
+    /// `saio` を moof に持ち、`tenc` と `pssh` は init segment に入る。
+    #[test]
+    fn fragmented_recording_writes_cenc_metadata_and_pssh() {
+        let path = output_path("cenc");
+        std::fs::remove_file(&path).ok();
+        let pssh = test_pssh(WIDEVINE_SYSTEM_ID, b"widevine");
+        let recorder = Recorder::start(path.clone(), protected_video_setup(vec![pssh.clone()]))
+            .expect("録画を開始できること");
+        let sender = recorder.sender();
+        assert!(sender.is_fragmented(), "fragmented MP4 で書くこと");
+        sender.fragmented_chunk(
+            TrackId::Video,
+            TIMESCALE,
+            vec![encrypted_sample(
+                0,
+                SAMPLE_DURATION,
+                b"keyframe",
+                vec![1; 8],
+                vec![subsample(2, 6)],
+            )],
+        );
+        sender.fragmented_chunk(
+            TrackId::Video,
+            TIMESCALE,
+            vec![encrypted_sample(
+                u64::from(SAMPLE_DURATION),
+                SAMPLE_DURATION,
+                b"delta",
+                vec![2; 8],
+                vec![subsample(1, 4)],
+            )],
+        );
+        recorder.finish().expect("録画を確定できること");
+
+        let recorded = read_fmp4_file(&path);
+        assert_eq!(
+            recorded.tracks,
+            vec![TrackKind::Video],
+            "映像だけを書くこと"
+        );
+        assert_eq!(
+            recorded.pssh_boxes,
+            vec![pssh],
+            "init segment に CMAF Header の pssh を引き継ぐこと"
+        );
+        assert_eq!(recorded.samples.len(), 2, "2 sample を書くこと");
+        assert_eq!(
+            recorded.samples[0].timestamp, 0,
+            "ソースの DTS をそのまま書くこと"
+        );
+        assert_eq!(
+            recorded.samples[1].timestamp,
+            u64::from(SAMPLE_DURATION),
+            "2 つ目の DTS を duration の累積で書くこと"
+        );
+        assert_eq!(recorded.samples[0].data, b"keyframe");
+        assert_eq!(recorded.samples[1].data, b"delta");
+        assert_eq!(
+            recorded.samples[0].encryption_info,
+            Some(SampleEncryptionInfo {
+                iv: vec![1; 8],
+                subsamples: vec![subsample(2, 6)],
+                kid: None,
+                constant_iv: None,
+            }),
+            "per-sample の IV と sub-sample map を読み戻せること"
+        );
+        assert_eq!(
+            recorded.samples[1].encryption_info,
+            Some(SampleEncryptionInfo {
+                iv: vec![2; 8],
+                subsamples: vec![subsample(1, 4)],
+                kid: None,
+                constant_iv: None,
+            }),
+            "2 つ目の sample の暗号化情報も読み戻せること"
+        );
+        // sample entry は最初の sample にだけ載る
+        let entry = recorded.samples[0]
+            .sample_entry
+            .as_ref()
+            .expect("最初の sample は CMAF Header の sample entry を持つこと");
+        let SampleEntry::Encv(encv_box) = entry else {
+            panic!("保護された映像の sample entry は encv であること: {entry:?}");
+        };
+        let tenc = encv_box
+            .sinf_box
+            .schi_box
+            .as_ref()
+            .and_then(|schi_box| schi_box.tenc_box.as_ref())
+            .expect("tenc を持つこと");
+        assert_eq!(tenc.default_is_protected, 1, "保護された track であること");
+        assert_eq!(tenc.default_kid, TEST_KID, "KID が入力と同じであること");
+        assert!(
+            recorded.samples[1].sample_entry.is_none(),
+            "2 つ目以降の sample は sample entry を持たないこと"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 録画する全 track の最初の chunk が揃うまでファイルを作らないこと
+    ///
+    /// fragmented MP4 の init segment は全 track の sample entry が揃ってから書く。
+    #[test]
+    fn fragmented_recording_waits_for_every_first_chunk() {
+        let path = output_path("waiting");
+        std::fs::remove_file(&path).ok();
+        let setup = Setup {
+            video: Some(VideoSetup {
+                codec: "vp8".to_string(),
+                fps: 30.0,
+                sample_entry: Some(protected_vp8_sample_entry(
+                    *b"cenc",
+                    tenc_box(8, None, None),
+                )),
+            }),
+            audio: Some(AudioSetup {
+                sample_rate: 48_000,
+                channels: 1,
+                sample_entry: Some(protected_opus_sample_entry(
+                    *b"cenc",
+                    tenc_box(8, None, None),
+                )),
+            }),
+            fragmented: true,
+            pssh_boxes: Vec::new(),
+        };
+        let recorder = Recorder::start(path.clone(), setup).expect("録画を開始できること");
+        let sender = recorder.sender();
+        // 音声の最初の chunk だけを送り、映像の最初の chunk を送らない
+        sender.fragmented_chunk(
+            TrackId::Audio,
+            AUDIO_TIMESCALE,
+            vec![encrypted_sample(
+                0,
+                AUDIO_DURATION,
+                b"audio",
+                vec![3; 8],
+                Vec::new(),
+            )],
+        );
+        recorder.finish().expect("録画を確定できること");
+        assert!(
+            !path.exists(),
+            "全 track の最初の chunk が揃うまでファイルを作らないこと"
+        );
+    }
+
+    /// 最初の chunk が届かないまま上限に達したら録画を失敗させること
+    ///
+    /// 全 track の最初の chunk が揃うまでファイルを書かない設計のため、揃わないまま
+    /// 保持し続けるとメモリを消費し尽くす。上限に達したら、欠落した track を持つ録画を
+    /// 黙って作らずに失敗させる。
+    #[test]
+    fn fragmented_recording_fails_when_a_first_chunk_never_arrives() {
+        let path = output_path("pending-cap");
+        std::fs::remove_file(&path).ok();
+        let setup = Setup {
+            video: Some(VideoSetup {
+                codec: "vp8".to_string(),
+                fps: 30.0,
+                sample_entry: Some(protected_vp8_sample_entry(
+                    *b"cenc",
+                    tenc_box(8, None, None),
+                )),
+            }),
+            audio: Some(AudioSetup {
+                sample_rate: 48_000,
+                channels: 1,
+                sample_entry: Some(protected_opus_sample_entry(
+                    *b"cenc",
+                    tenc_box(8, None, None),
+                )),
+            }),
+            fragmented: true,
+            pssh_boxes: Vec::new(),
+        };
+        let recorder = Recorder::start(path.clone(), setup).expect("録画を開始できること");
+        let sender = recorder.sender();
+        // 映像だけを上限を超えて送り、音声の最初の chunk を送らない
+        for index in 0..=super::MAX_PENDING_CHUNKS {
+            sender.fragmented_chunk(
+                TrackId::Video,
+                90_000,
+                vec![encrypted_sample(
+                    3_000 * u64::from(index as u32),
+                    3_000,
+                    b"video",
+                    vec![1; 8],
+                    Vec::new(),
+                )],
+            );
+        }
+        assert!(
+            recorder.finish().is_err(),
+            "最初の chunk が揃わないまま上限に達したら録画を失敗させること"
+        );
+        assert!(
+            !path.exists(),
+            "欠落した track を持つ録画ファイルを作らないこと"
+        );
+    }
+
+    /// 遅れて始まる track の最初の sample の尺に開始の差を加えること
+    ///
+    /// 既存の `Mp4FileMuxer` 経路と同じ規則で A/V の開始時刻を揃える。`Fmp4SegmentMuxer` は
+    /// tfdt を 0 から始めるため、最初の sample の duration を差の分だけ伸ばして相対時刻を
+    /// 保つ。
+    #[test]
+    fn fragmented_recording_aligns_the_first_duration_of_a_late_track() {
+        let path = output_path("align");
+        std::fs::remove_file(&path).ok();
+        let setup = Setup {
+            video: Some(VideoSetup {
+                codec: "vp8".to_string(),
+                fps: 30.0,
+                sample_entry: Some(protected_vp8_sample_entry(
+                    *b"cenc",
+                    tenc_box(8, None, None),
+                )),
+            }),
+            audio: Some(AudioSetup {
+                sample_rate: 48_000,
+                channels: 1,
+                sample_entry: Some(protected_opus_sample_entry(
+                    *b"cenc",
+                    tenc_box(8, None, None),
+                )),
+            }),
+            fragmented: true,
+            pssh_boxes: Vec::new(),
+        };
+        let recorder = Recorder::start(path.clone(), setup).expect("録画を開始できること");
+        let sender = recorder.sender();
+        // 音声は 0 から、映像は 1 秒 (90 kHz の 90,000) から始まる
+        sender.fragmented_chunk(
+            TrackId::Audio,
+            AUDIO_TIMESCALE,
+            vec![encrypted_sample(
+                0,
+                AUDIO_DURATION,
+                b"audio",
+                vec![3; 8],
+                Vec::new(),
+            )],
+        );
+        sender.fragmented_chunk(
+            TrackId::Video,
+            TIMESCALE,
+            vec![encrypted_sample(
+                u64::from(TIMESCALE),
+                SAMPLE_DURATION,
+                b"video",
+                vec![4; 8],
+                Vec::new(),
+            )],
+        );
+        recorder.finish().expect("録画を確定できること");
+
+        let recorded = read_fmp4_file(&path);
+        let audio = recorded
+            .samples
+            .iter()
+            .find(|sample| sample.kind == TrackKind::Audio)
+            .expect("音声の sample を読めること");
+        let video = recorded
+            .samples
+            .iter()
+            .find(|sample| sample.kind == TrackKind::Video)
+            .expect("映像の sample を読めること");
+        assert_eq!(
+            audio.duration, AUDIO_DURATION,
+            "基準時刻の音声は尺を変えないこと"
+        );
+        assert_eq!(
+            video.duration,
+            SAMPLE_DURATION + TIMESCALE,
+            "1 秒遅れて始まる映像の最初の尺に開始の差を加えること"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 最初の chunk が届く前に放棄した映像を録画対象から外すこと
+    ///
+    /// 0 でない composition time offset を持つ track は録画しない。映像の最初の chunk が
+    /// 届かない間は音声を保持し、放棄されたら音声だけで録画を始める。
+    #[test]
+    fn fragmented_recording_drops_an_abandoned_video_track() {
+        let path = output_path("abandon");
+        std::fs::remove_file(&path).ok();
+        let setup = Setup {
+            video: Some(VideoSetup {
+                codec: "vp8".to_string(),
+                fps: 30.0,
+                sample_entry: Some(protected_vp8_sample_entry(
+                    *b"cenc",
+                    tenc_box(8, None, None),
+                )),
+            }),
+            audio: Some(AudioSetup {
+                sample_rate: 48_000,
+                channels: 1,
+                sample_entry: Some(protected_opus_sample_entry(
+                    *b"cenc",
+                    tenc_box(8, None, None),
+                )),
+            }),
+            fragmented: true,
+            pssh_boxes: Vec::new(),
+        };
+        let recorder = Recorder::start(path.clone(), setup).expect("録画を開始できること");
+        let sender = recorder.sender();
+        sender.fragmented_chunk(
+            TrackId::Audio,
+            AUDIO_TIMESCALE,
+            vec![encrypted_sample(
+                0,
+                AUDIO_DURATION,
+                b"audio",
+                vec![5; 8],
+                Vec::new(),
+            )],
+        );
+        sender.abandon_video();
+        recorder.finish().expect("録画を確定できること");
+
+        let recorded = read_fmp4_file(&path);
+        assert_eq!(
+            recorded.tracks,
+            vec![TrackKind::Audio],
+            "放棄した映像を録画対象から外すこと"
+        );
+        assert_eq!(recorded.samples.len(), 1, "音声だけを書くこと");
+        assert_eq!(recorded.samples[0].data, b"audio");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// cbcs の constant IV と full-sample 暗号化を fragmented MP4 に書くこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.1: `cbcs` は per-sample IV を持たず、constant IV と
+    /// パターンを tenc に持つ。sub-sample map が無い sample は暗号化情報の全フィールドが空に
+    /// なり、読み戻しても同じ値になる。
+    #[test]
+    fn fragmented_recording_writes_cbcs_constant_iv_without_subsamples() {
+        let path = output_path("cbcs-full");
+        std::fs::remove_file(&path).ok();
+        let constant_iv = vec![0x55; 16];
+        let setup = Setup {
+            video: Some(VideoSetup {
+                codec: "vp8".to_string(),
+                fps: 30.0,
+                sample_entry: Some(protected_vp8_sample_entry(
+                    *b"cbcs",
+                    tenc_box(0, Some(constant_iv.clone()), Some((1, 9))),
+                )),
+            }),
+            audio: None,
+            fragmented: true,
+            pssh_boxes: Vec::new(),
+        };
+        let recorder = Recorder::start(path.clone(), setup).expect("録画を開始できること");
+        let sender = recorder.sender();
+        sender.fragmented_chunk(
+            TrackId::Video,
+            TIMESCALE,
+            vec![FragmentedSample {
+                timestamp: 0,
+                duration: SAMPLE_DURATION,
+                keyframe: true,
+                data: b"keyframe".to_vec(),
+                encryption_info: Some(SampleEncryptionInfo {
+                    iv: Vec::new(),
+                    subsamples: Vec::new(),
+                    kid: None,
+                    constant_iv: None,
+                }),
+            }],
+        );
+        recorder.finish().expect("録画を確定できること");
+
+        let recorded = read_fmp4_file(&path);
+        assert_eq!(recorded.samples.len(), 1, "1 sample を書くこと");
+        assert_eq!(
+            recorded.samples[0].encryption_info,
+            Some(SampleEncryptionInfo {
+                iv: Vec::new(),
+                subsamples: Vec::new(),
+                kid: None,
+                constant_iv: None,
+            }),
+            "補助情報の無い sample は全フィールドが空の暗号化情報として読み戻すこと"
+        );
+        let entry = recorded.samples[0]
+            .sample_entry
+            .as_ref()
+            .expect("最初の sample は sample entry を持つこと");
+        let SampleEntry::Encv(encv_box) = entry else {
+            panic!("保護された映像の sample entry は encv であること: {entry:?}");
+        };
+        let tenc = encv_box
+            .sinf_box
+            .schi_box
+            .as_ref()
+            .and_then(|schi_box| schi_box.tenc_box.as_ref())
+            .expect("tenc を持つこと");
+        assert_eq!(
+            tenc.default_per_sample_iv_size, 0,
+            "constant IV の track は per-sample IV を持たないこと"
+        );
+        assert_eq!(
+            tenc.default_constant_iv.as_deref(),
+            Some(constant_iv.as_slice()),
+            "constant IV を引き継ぐこと"
+        );
+        assert_eq!(
+            tenc.default_crypt_byte_block.map(|value| value.get()),
+            Some(1),
+            "パターン値を引き継ぐこと"
+        );
+        assert_eq!(
+            tenc.default_skip_byte_block.map(|value| value.get()),
+            Some(9),
+            "パターン値を引き継ぐこと"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// cbcs の constant IV と sub-sample map を fragmented MP4 に書くこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §15.8: per-sample IV が無く sub-sample map がある場合も
+    /// `senc` / `saiz` / `saio` を書き、読み戻した暗号化情報に sub-sample map が残る。
+    #[test]
+    fn fragmented_recording_writes_cbcs_subsamples() {
+        let path = output_path("cbcs-subsamples");
+        std::fs::remove_file(&path).ok();
+        let setup = Setup {
+            video: Some(VideoSetup {
+                codec: "vp8".to_string(),
+                fps: 30.0,
+                sample_entry: Some(protected_vp8_sample_entry(
+                    *b"cbcs",
+                    tenc_box(0, Some(vec![0x66; 16]), Some((1, 9))),
+                )),
+            }),
+            audio: None,
+            fragmented: true,
+            pssh_boxes: Vec::new(),
+        };
+        let recorder = Recorder::start(path.clone(), setup).expect("録画を開始できること");
+        let sender = recorder.sender();
+        sender.fragmented_chunk(
+            TrackId::Video,
+            TIMESCALE,
+            vec![FragmentedSample {
+                timestamp: 0,
+                duration: SAMPLE_DURATION,
+                keyframe: true,
+                data: b"keyframe".to_vec(),
+                encryption_info: Some(SampleEncryptionInfo {
+                    iv: Vec::new(),
+                    subsamples: vec![subsample(2, 6)],
+                    kid: None,
+                    constant_iv: None,
+                }),
+            }],
+        );
+        recorder.finish().expect("録画を確定できること");
+
+        let recorded = read_fmp4_file(&path);
+        assert_eq!(
+            recorded.samples[0].encryption_info,
+            Some(SampleEncryptionInfo {
+                iv: Vec::new(),
+                subsamples: vec![subsample(2, 6)],
+                kid: None,
+                constant_iv: None,
+            }),
+            "sub-sample map が入力と同じであること"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 保護されていない track を保護された track と一緒に fragmented MP4 で書くこと
+    ///
+    /// 保護の有無で録画対象を変えない。保護されていない track の sample は
+    /// `encryption_info` を持たないまま書く。
+    #[test]
+    fn fragmented_recording_mixes_protected_and_clear_tracks() {
+        let path = output_path("mixed");
+        std::fs::remove_file(&path).ok();
+        let setup = Setup {
+            video: Some(VideoSetup {
+                codec: "vp8".to_string(),
+                fps: 30.0,
+                sample_entry: Some(protected_vp8_sample_entry(
+                    *b"cenc",
+                    tenc_box(8, None, None),
+                )),
+            }),
+            audio: Some(AudioSetup {
+                sample_rate: 48_000,
+                channels: 1,
+                sample_entry: Some(opus_sample_entry()),
+            }),
+            fragmented: true,
+            pssh_boxes: Vec::new(),
+        };
+        let recorder = Recorder::start(path.clone(), setup).expect("録画を開始できること");
+        let sender = recorder.sender();
+        sender.fragmented_chunk(
+            TrackId::Video,
+            TIMESCALE,
+            vec![encrypted_sample(
+                0,
+                SAMPLE_DURATION,
+                b"video",
+                vec![6; 8],
+                Vec::new(),
+            )],
+        );
+        sender.fragmented_chunk(
+            TrackId::Audio,
+            AUDIO_TIMESCALE,
+            vec![FragmentedSample {
+                timestamp: 0,
+                duration: AUDIO_DURATION,
+                keyframe: true,
+                data: b"audio".to_vec(),
+                encryption_info: None,
+            }],
+        );
+        recorder.finish().expect("録画を確定できること");
+
+        let recorded = read_fmp4_file(&path);
+        assert_eq!(recorded.tracks.len(), 2, "映像と音声の 2 track を書くこと");
+        let video = recorded
+            .samples
+            .iter()
+            .find(|sample| sample.kind == TrackKind::Video)
+            .expect("映像の sample を読めること");
+        let audio = recorded
+            .samples
+            .iter()
+            .find(|sample| sample.kind == TrackKind::Audio)
+            .expect("音声の sample を読めること");
+        assert!(
+            video.encryption_info.is_some(),
+            "保護された映像は暗号化情報を持つこと"
+        );
+        assert!(
+            audio.encryption_info.is_none(),
+            "保護されていない音声は暗号化情報を持たないこと"
+        );
+        assert_eq!(audio.data, b"audio");
+        let entry = audio
+            .sample_entry
+            .as_ref()
+            .expect("音声の sample entry を持つこと");
+        assert!(
+            matches!(entry, SampleEntry::Opus(_)),
+            "音声は CMAF Header の平文 sample entry を使うこと"
         );
         std::fs::remove_file(&path).ok();
     }

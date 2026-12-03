@@ -82,7 +82,8 @@ use crate::locmaf::{
     LocmafTrack, decode_time_us,
 };
 use crate::mp4::{
-    AudioSample, AudioSetup, Recorder, RecorderSender, Setup, VideoSample, VideoSetup,
+    AudioSample, AudioSetup, FragmentedSample, Recorder, RecorderSender, Setup, TrackId,
+    VideoSample, VideoSetup,
 };
 use crate::stream_reader::{self, StreamType};
 
@@ -807,16 +808,7 @@ impl AudioDelivery<'_> {
 
         // 録画は復号の可否に関わらず行う
         if let Some(recorder) = self.recorder {
-            for sample in samples {
-                let timestamp_us = decode_time_us(sample.decode_time, timescale);
-                recorder.audio(AudioSample {
-                    timestamp: Some(u64::try_from(timestamp_us).unwrap_or(u64::MAX)),
-                    timescale: Some(1_000_000),
-                    // CMAF Header の sample entry を録画器が持つため、sample ごとの設定は不要
-                    config: None,
-                    data: sample.data.clone(),
-                });
-            }
+            record_locmaf_audio_samples(recorder, samples, timescale);
         }
         let Some(decoder) = decoder else {
             return true;
@@ -1035,9 +1027,15 @@ struct VideoTrackInfo {
     stream_mapping: StreamMapping,
     /// LOCMAF の track の再構成情報 (loc packaging の track は `None`)
     ///
-    /// CENC は本実装の対象外であり、保護された track は [`select_track`] の段階で除外して
-    /// いるため、ここに残るのは平文の track だけである。
+    /// 保護された track は復号しないが、CENC の per-sample 情報を保持したまま録画するため
+    /// ここに残る。
     locmaf: Option<Arc<LocmafTrack>>,
+    /// CENC で保護された track か
+    ///
+    /// カタログの `contentProtectionRefIDs` と CMAF Header の `tenc` の両方が保護を示す
+    /// 場合だけ `true` になる (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。保護された track は
+    /// 復号できないため再生せず、購読と録画だけを行う。
+    protected: bool,
 }
 
 /// カタログから取得した音声トラック情報
@@ -1050,6 +1048,8 @@ struct AudioTrackInfo {
     channel_config: String,
     /// LOCMAF の track の再構成情報 (loc packaging の track は `None`)
     locmaf: Option<Arc<LocmafTrack>>,
+    /// CENC で保護された track か (規則は [`VideoTrackInfo::protected`] と同じ)
+    protected: bool,
 }
 
 /// 停滞の切り分け用の診断ログを出すかどうか。
@@ -4568,7 +4568,10 @@ async fn subscribe_video_track(context: SubscribeVideoContext<'_>) -> Result<()>
 
     // ビデオデコーダの初期化確認 (再生を行わない場合はデコードしないため省略する)。
     // 録画中はデコーダが使えなくても録画を続けるため、警告に留める。
-    if playback {
+    //
+    // 保護された track は復号できないため、デコーダのプローブも行わない。カタログの
+    // codec をそのまま受け入れる (再生しないことはカタログ解決時に警告済み)
+    if playback && !v.protected {
         match decoder::build_video_decoder(&v.codec) {
             Ok(_probe) => {
                 drop(_probe);
@@ -4700,7 +4703,7 @@ fn start_media_recorder(
 ) -> Result<(Option<Recorder>, Option<RecorderSender>)> {
     // 録画対象のトラック情報を確定してライタースレッドを起動する。stream task が動き出す前に
     // 起動するため、最初のサンプルより先にセットアップが反映される。
-    let video_setup = if subscribe_video {
+    let mut video_setup = if subscribe_video {
         let v = video_info.as_ref().expect("video_info is Some");
         Some(VideoSetup {
             codec: v.codec.clone(),
@@ -4723,7 +4726,7 @@ fn start_media_recorder(
     // Opus のサンプルエントリーを構築し、録画するデータは圧縮 payload そのものであるため、
     // AAC を録画するとコンテナの表記と実際のペイロードが食い違う。AAC の LOC track では
     // 音声を録画せず警告する (映像のみの MP4 になる)
-    let audio_setup = match (audio_params, audio_codec, locmaf_audio_entry) {
+    let mut audio_setup = match (audio_params, audio_codec, locmaf_audio_entry) {
         (Some((sample_rate, channels)), Some(_codec), Some(sample_entry)) => Some(AudioSetup {
             sample_rate,
             channels,
@@ -4744,12 +4747,71 @@ fn start_media_recorder(
         }
         _ => None,
     };
+
+    // 録画する track に CENC で保護されたものが含まれる場合だけ fragmented MP4 にする。
+    // CENC の per-sample 情報は非 fragmented MP4 の `Mp4FileMuxer` では表現できない
+    // (ISO/IEC 23001-7:2023 7.2)。保護が 1 つも含まれない場合は従来の非 fragmented の
+    // 経路をそのまま使う。
+    let video_protected =
+        video_setup.is_some() && video_info.as_ref().is_some_and(|video| video.protected);
+    let audio_protected =
+        audio_setup.is_some() && audio_info.as_ref().is_some_and(|audio| audio.protected);
+    // 録画しない場合は形式も録画対象も決めない (警告も出さない)
+    let fragmented = config.mp4.is_some() && (video_protected || audio_protected);
+    let mut pssh_boxes = Vec::new();
+    if fragmented {
+        // fragmented 経路に載せられるのは LOCMAF の track だけである。loc packaging の
+        // track は chunk 単位の sample 列と CMAF Header の sample entry を持たないため、
+        // 録画対象から外す
+        let mut excluded = Vec::new();
+        if let Some(video) = video_info.as_ref()
+            && video_setup.is_some()
+            && video.locmaf.is_none()
+        {
+            excluded.push(video.track_name.clone());
+            video_setup = None;
+        }
+        if let Some(audio) = audio_info.as_ref()
+            && audio_setup.is_some()
+            && audio.locmaf.is_none()
+        {
+            excluded.push(audio.track_name.clone());
+            audio_setup = None;
+        }
+        if !excluded.is_empty() {
+            tracing::warn!(
+                "Excluding non-LOCMAF tracks from the fragmented MP4 recording: tracks={excluded:?}"
+            );
+        }
+        // 録画する track の CMAF Header の pssh を和集合にする (映像、音声の順)。
+        // 同一の box だけを重複から除く。カタログの pssh は Base64 文字列であり init
+        // segment の box と同一とは限らないため、init segment を正とする
+        let mut append_pssh = |locmaf: &LocmafTrack| {
+            for pssh_box in locmaf.pssh_boxes() {
+                if !pssh_boxes.contains(pssh_box) {
+                    pssh_boxes.push(pssh_box.clone());
+                }
+            }
+        };
+        if video_setup.is_some()
+            && let Some(locmaf) = video_info.as_ref().and_then(|video| video.locmaf.as_ref())
+        {
+            append_pssh(locmaf);
+        }
+        if audio_setup.is_some()
+            && let Some(locmaf) = audio_info.as_ref().and_then(|audio| audio.locmaf.as_ref())
+        {
+            append_pssh(locmaf);
+        }
+    }
     let recorder = match config.mp4.as_deref() {
         Some(path) => Some(Recorder::start(
             path,
             Setup {
                 video: video_setup,
                 audio: audio_setup,
+                fragmented,
+                pssh_boxes,
             },
         )?),
         None => None,
@@ -4779,44 +4841,52 @@ fn prepare_recorders_and_decoders(inputs: RecorderSetup<'_>) -> Result<PreparedR
     // デコーダは録画のセットアップより先に作る。AAC は AudioToolbox の出力がステレオ固定で
     // catalog の channelConfig と食い違うことがあり、再生と録画に渡すチャンネル数を
     // デコーダの出力に合わせるためである。
-    let audio_decoder = match (playback, audio_params, audio_codec) {
-        (true, Some((sample_rate, channels)), Some(codec)) => {
-            match AudioDecoder::build(codec, sample_rate, channels) {
-                Ok(decoder) => {
-                    tracing::info!(
-                        "Audio decoder available (codec={}, sample_rate={}, channels={})",
-                        codec,
-                        sample_rate,
-                        decoder.channels()
-                    );
-                    // AAC は入力がモノラルでも AudioToolbox がステレオへアップミックスする。
-                    // catalog の channelConfig と食い違っても再生と録画は継続する
-                    // (Opus の OpusHead 検証と同じ方針)
-                    if decoder.channels() != channels {
-                        tracing::warn!(
-                            "Audio decoder output channels {} do not match catalog channelConfig {} (playback continues)",
-                            decoder.channels(),
-                            channels,
+    //
+    // CENC で保護された track は復号できないため、デコーダを作らない (再生しない)。
+    // 判定はカタログ解決時の [`resolve_locmaf_protection`] が track ごとに 1 回だけ行う。
+    let audio_protected = audio_info.as_ref().is_some_and(|audio| audio.protected);
+    let audio_decoder = if audio_protected {
+        None
+    } else {
+        match (playback, audio_params, audio_codec) {
+            (true, Some((sample_rate, channels)), Some(codec)) => {
+                match AudioDecoder::build(codec, sample_rate, channels) {
+                    Ok(decoder) => {
+                        tracing::info!(
+                            "Audio decoder available (codec={}, sample_rate={}, channels={})",
+                            codec,
+                            sample_rate,
+                            decoder.channels()
                         );
+                        // AAC は入力がモノラルでも AudioToolbox がステレオへアップミックスする。
+                        // catalog の channelConfig と食い違っても再生と録画は継続する
+                        // (Opus の OpusHead 検証と同じ方針)
+                        if decoder.channels() != channels {
+                            tracing::warn!(
+                                "Audio decoder output channels {} do not match catalog channelConfig {} (playback continues)",
+                                decoder.channels(),
+                                channels,
+                            );
+                        }
+                        Some(decoder)
                     }
-                    Some(decoder)
+                    Err(e) if recording_requested => {
+                        tracing::warn!(
+                            "Audio decoder is unavailable; recording without audio playback: {e}"
+                        );
+                        None
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) if recording_requested => {
-                    tracing::warn!(
-                        "Audio decoder is unavailable; recording without audio playback: {e}"
-                    );
-                    None
-                }
-                Err(e) => return Err(e),
             }
+            // `audio_params` が Some なら catalog の audio track は codec を持つ
+            // (extract_audio_info が codec を必須とする) ため、この経路は型上の防御である
+            (true, Some(_), None) => {
+                tracing::warn!("Audio track has no codec; audio playback is disabled");
+                None
+            }
+            _ => None,
         }
-        // `audio_params` が Some なら catalog の audio track は codec を持つ
-        // (extract_audio_info が codec を必須とする) ため、この経路は型上の防御である
-        (true, Some(_), None) => {
-            tracing::warn!("Audio track has no codec; audio playback is disabled");
-            None
-        }
-        _ => None,
     };
 
     let (recorder, recorder_sender) = start_media_recorder(
@@ -9946,15 +10016,14 @@ fn catalog_track_compression(properties: &TrackProperties) -> Result<Option<MsfC
 ///
 /// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling): 受信側は、未対応の版の LOCMAF
 /// track と `packagingMetadata` に `version` キーを持たない LOCMAF track を購読してはならない
-/// (MUST NOT)。Content Protection を持つ track は CENC のメタデータを再構成に使う必要があり、
-/// 平文だけを扱う本実装では購読しない。CMAF Header は `initRef` の `inline` entry からしか
-/// 取り出せないため、それ以外を指す track も購読しない。
+/// (MUST NOT)。CMAF Header は `initRef` の `inline` entry からしか取り出せないため、
+/// それ以外を指す track も購読しない。Content Protection を持つ track は購読対象に含める
+/// ため、ここでは警告しない (保護の判定は [`resolve_locmaf_protection`] が行う)。
 ///
 /// 選別そのものは [`select_track`] の述語が行う。ここでは、除外された track があることを
 /// 運用者が気づけるよう、カタログごとに 1 回だけ英語で警告する。
 fn warn_unusable_locmaf_tracks(catalog: &MsfCatalog) {
     let mut version_rejected = Vec::new();
-    let mut protected_rejected = Vec::new();
     let mut init_ref_rejected = Vec::new();
     for track in &catalog.tracks {
         if !matches!(track.packaging, MsfPackaging::Locmaf) {
@@ -9971,24 +10040,15 @@ fn warn_unusable_locmaf_tracks(catalog: &MsfCatalog) {
                 false
             }
         };
-        let plain = track.content_protection_ref_ids.is_none();
-        if !plain {
-            protected_rejected.push(track.name.clone());
-        }
         // CMAF Header は `initRef` の `inline` entry からしか取り出せない。選別は
         // [`select_track`] の述語が行うため、ここでは同じ判定を警告のために繰り返す
-        if usable_version && plain && !locmaf_init_ref_is_inline(catalog, track) {
+        if usable_version && !locmaf_init_ref_is_inline(catalog, track) {
             init_ref_rejected.push(track.name.clone());
         }
     }
     if !version_rejected.is_empty() {
         tracing::warn!(
             "Not subscribing to LOCMAF tracks with an unsupported or missing packaging version: tracks={version_rejected:?}"
-        );
-    }
-    if !protected_rejected.is_empty() {
-        tracing::warn!(
-            "Not subscribing to protected LOCMAF tracks (CENC is not supported): tracks={protected_rejected:?}"
         );
     }
     if !init_ref_rejected.is_empty() {
@@ -10613,6 +10673,17 @@ fn extract_video_info(
     if matches!(track.packaging, MsfPackaging::Locmaf) && locmaf.is_none() {
         return Ok(None);
     }
+    // 保護の有無はカタログと CMAF Header の両方で判定する。食い違う track は購読対象から
+    // 外す (警告は resolve_locmaf_protection が 1 回だけ出す)
+    let protected = match locmaf.as_ref() {
+        Some(locmaf) => {
+            let Some(protected) = resolve_locmaf_protection(track, catalog, locmaf) else {
+                return Ok(None);
+            };
+            protected
+        }
+        None => false,
+    };
     // draft-einarsson-moq-locmaf-02 §5: LOCMAF は streamMapping を定義しない。1 group の
     // Object を単一の subgroup に載せるため、常に group モードとして扱う
     // (draft-einarsson-moq-locmaf-02 §3)。LOC の track は従来どおり streamMapping を解釈する
@@ -10636,6 +10707,7 @@ fn extract_video_info(
         fps,
         stream_mapping,
         locmaf,
+        protected,
     }))
 }
 
@@ -10667,6 +10739,16 @@ fn extract_audio_info(
     if matches!(track.packaging, MsfPackaging::Locmaf) && locmaf.is_none() {
         return Ok(None);
     }
+    // 保護の有無はカタログと CMAF Header の両方で判定する (映像と同じ規則)
+    let protected = match locmaf.as_ref() {
+        Some(locmaf) => {
+            let Some(protected) = resolve_locmaf_protection(track, catalog, locmaf) else {
+                return Ok(None);
+            };
+            protected
+        }
+        None => false,
+    };
     // LOCMAF の Opus track は、catalog の samplerate / channelConfig と dOps から作った
     // OpusHead の整合を起動時に確かめる (LOC 経路の validate_audio_config と同じ規則)
     if let Some(locmaf) = locmaf.as_ref()
@@ -10691,6 +10773,7 @@ fn extract_audio_info(
         samplerate,
         channel_config,
         locmaf,
+        protected,
     }))
 }
 
@@ -10744,6 +10827,160 @@ fn resolve_locmaf_track(
     let locmaf = locmaf::decode_init_segment(&bytes, role, codec)
         .map_err(|e| Error::Other(format!("LOCMAF track {:?}: {e}", track.name)))?;
     Ok(Some(Arc::new(locmaf)))
+}
+
+/// カタログと CMAF Header から LOCMAF の track の保護を判定した結果
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocmafProtectionFacts {
+    /// 保護されていない
+    Unprotected,
+    /// 保護されている
+    Protected {
+        /// CMAF Header の `schm.scheme_type` (`cenc` / `cbcs`)
+        scheme: &'static str,
+        /// 参照先の `contentProtections` が示す DRM システム ID
+        system_ids: Vec<String>,
+    },
+}
+
+/// カタログと CMAF Header から LOCMAF の track の保護を判定する (ログを出さない)
+///
+/// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): `contentProtectionRefIDs`
+/// を持つ track は CENC で保護されており、持たない track は保護されていない。一方、
+/// §4.2 (Initialization data for protected tracks): 保護された track の CMAF Header は
+/// `sinf` / `schm` / `schi` / `tenc` を持たなければならない。この 2 つが食い違う track は
+/// 購読対象から外す。
+///
+/// 保護されている場合は、参照先の `contentProtections` の `scheme` がすべて同じで、
+/// CMAF Header の `schm.scheme_type` と一致することを要求する。一致しない track も購読対象
+/// から外す。
+///
+/// `Err` は購読対象から外す理由 (英語) である。警告は呼び出し側の
+/// [`resolve_locmaf_protection`] が 1 回だけ出す。
+fn classify_locmaf_protection(
+    track: &MsfTrack,
+    catalog: &MsfCatalog,
+    locmaf: &LocmafTrack,
+) -> std::result::Result<LocmafProtectionFacts, String> {
+    let catalog_ids = track.content_protection_ref_ids.as_deref();
+    let init_protected = locmaf.is_protected();
+    match (catalog_ids, init_protected) {
+        (None, false) => Ok(LocmafProtectionFacts::Unprotected),
+        (None, true) => Err(
+            "the CMAF Header is CENC-protected but the catalog has no contentProtectionRefIDs (draft-ietf-moq-cmsf-01 §4.1.2)"
+                .to_string(),
+        ),
+        (Some(_), false) => Err(
+            "the catalog declares contentProtectionRefIDs but the CMAF Header is not CENC-protected (draft-ietf-moq-cmsf-01 §4.2)"
+                .to_string(),
+        ),
+        (Some(ids), true) => {
+            // root の contentProtections を refID で引き当てる
+            let mut schemes: Vec<&str> = Vec::new();
+            let mut system_ids = Vec::new();
+            for id in ids {
+                let Some(entry) = catalog
+                    .content_protections
+                    .iter()
+                    .find(|entry| &entry.ref_id == id)
+                else {
+                    // カタログの decode が参照の解決を検証しているため通常は起きない
+                    return Err(format!(
+                        "contentProtectionRefIDs entry {id:?} is not declared in contentProtections"
+                    ));
+                };
+                schemes.push(entry.scheme.as_str());
+                system_ids.push(entry.drm_system.system_id.clone());
+            }
+            let Some(tenc) = locmaf.track_defaults().tenc.as_ref() else {
+                // `is_protected` が true なら tenc は必ず存在する
+                return Err("the CMAF Header has no tenc defaults".to_string());
+            };
+            let scheme = match &tenc.scheme_type {
+                b"cenc" => "cenc",
+                b"cbcs" => "cbcs",
+                other => {
+                    return Err(format!(
+                        "the CMAF Header uses the unsupported protection scheme '{}' (draft-ietf-moq-cmsf-01 §4.1.1.3)",
+                        String::from_utf8_lossy(other)
+                    ));
+                }
+            };
+            if !schemes.iter().all(|catalog_scheme| *catalog_scheme == scheme) {
+                return Err(format!(
+                    "the catalog schemes {schemes:?} do not match the CMAF Header scheme '{scheme}'"
+                ));
+            }
+            Ok(LocmafProtectionFacts::Protected { scheme, system_ids })
+        }
+    }
+}
+
+/// カタログと CMAF Header の両方から LOCMAF の track の保護を解決する
+///
+/// 判定は [`classify_locmaf_protection`] が行い、この関数は結果のログだけを担当する。
+/// 購読対象から外す場合は理由を英語で 1 回だけ警告する。保護されている場合は、CMAF Header の
+/// `pssh` の systemID が参照先の `contentProtections` にあるかを確かめる。`pssh` は
+/// §4.1.1.4.5 で Optional であり、カタログの `pssh` と init segment の box も同一とは限らない
+/// (Base64 表現であるため) ので、一致しない場合は警告に留める。
+///
+/// 戻り値は保護されているかどうかである。`None` は購読対象から外すことを表す。
+fn resolve_locmaf_protection(
+    track: &MsfTrack,
+    catalog: &MsfCatalog,
+    locmaf: &LocmafTrack,
+) -> Option<bool> {
+    let facts = match classify_locmaf_protection(track, catalog, locmaf) {
+        Ok(facts) => facts,
+        Err(reason) => {
+            tracing::warn!(
+                "Not subscribing to the LOCMAF track {:?}: {reason}",
+                track.name
+            );
+            return None;
+        }
+    };
+    let LocmafProtectionFacts::Protected { scheme, system_ids } = facts else {
+        return Some(false);
+    };
+    // CMAF Header の pssh が参照先の systemID と一致するかを確かめる
+    for pssh_box in locmaf.pssh_boxes() {
+        let system_id = uuid_string(&pssh_box.system_id);
+        if !system_ids
+            .iter()
+            .any(|declared| declared.eq_ignore_ascii_case(&system_id))
+        {
+            tracing::warn!(
+                "The CMAF Header of the protected LOCMAF track {:?} has a pssh box for systemID {system_id} which is not declared in the catalog contentProtections",
+                track.name
+            );
+        }
+    }
+    tracing::info!(
+        "Subscribing to the protected LOCMAF track {:?} without playback (scheme={scheme}, system_ids={system_ids:?})",
+        track.name
+    );
+    // 保護された track は復号できないため再生しない。判定は track ごとに 1 回だけ行う
+    tracing::warn!(
+        "Not playing the protected LOCMAF track {:?}: CENC decryption is not supported by this subscriber",
+        track.name
+    );
+    Some(true)
+}
+
+/// 16 バイトの値を CMSF の UUID 表記 (`8-4-4-4-12`) にする
+///
+/// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID): systemID は
+/// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` 形式の UUID 文字列で通知する。
+fn uuid_string(bytes: &[u8; 16]) -> String {
+    let mut text = String::new();
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
 }
 
 /// 受け入れた 1 本の data stream を処理する
@@ -10980,22 +11217,28 @@ async fn deliver_video_fetch_response(
             .as_ref()
             .expect("LOCMAF video state is created with the unsupported state");
         let skip_decode = ctx.display_backlog.load(Ordering::Relaxed) > MAX_DISPLAY_BACKLOG;
-        let mut video_decoder = match build_stream_video_decoder(
-            ctx.playback,
-            skip_decode,
-            codec,
-            ctx.stream_num,
-            ctx.recorder.is_some(),
-        ) {
-            Ok(decoder) => decoder,
-            Err(e) => {
-                tracing::warn!(
-                    "Stream #{}: failed to create video decoder: {e}",
-                    ctx.stream_num
-                );
-                let _ = ctx.data_plane.send_data_stream_stop_sending(stream_id);
-                let _ = drain_registered_stream_to_end(stream, &ctx.data_plane, stream_id).await;
-                return;
+        // 保護された track は復号できないため、復号器を作らない (再生しない)
+        let mut video_decoder = if !locmaf_video_decoding_enabled(track) {
+            None
+        } else {
+            match build_stream_video_decoder(
+                ctx.playback,
+                skip_decode,
+                codec,
+                ctx.stream_num,
+                ctx.recorder.is_some(),
+            ) {
+                Ok(decoder) => decoder,
+                Err(e) => {
+                    tracing::warn!(
+                        "Stream #{}: failed to create video decoder: {e}",
+                        ctx.stream_num
+                    );
+                    let _ = ctx.data_plane.send_data_stream_stop_sending(stream_id);
+                    let _ =
+                        drain_registered_stream_to_end(stream, &ctx.data_plane, stream_id).await;
+                    return;
+                }
             }
         };
         read_video_fetch_stream(
@@ -11139,6 +11382,15 @@ async fn deliver_catalog_fetch_response(
 ///
 /// 再生しない場合と、表示待ちの超過でデコードをスキップする場合は `None` を返す。
 /// 録画中は decoder が使えなくても録画を継続するため `None` を返して警告する。
+/// LOCMAF の track を復号してよいか
+///
+/// draft-einarsson-moq-locmaf-02 §13: CENC で保護された track の sample は暗号化されており、
+/// 本実装は復号を行わない。そのため保護された track ではデコーダを作らない。
+/// 判定はカタログ解決時の [`resolve_locmaf_protection`] が決めた値をそのまま使う。
+fn locmaf_video_decoding_enabled(track: &crate::locmaf::LocmafTrack) -> bool {
+    !track.is_protected()
+}
+
 fn build_stream_video_decoder(
     playback: bool,
     skip_decode: bool,
@@ -11378,22 +11630,31 @@ async fn decode_subgroup_video_group_mode(
 ) {
     // 表示待ちが上限を超えているときは復号器を作らず、読み切って録画だけを続ける
     let skip_decode = ctx.display_backlog.load(Ordering::Relaxed) > MAX_DISPLAY_BACKLOG;
-    let mut decoder = match build_stream_video_decoder(
-        ctx.playback,
-        skip_decode,
-        codec,
-        ctx.stream_num,
-        ctx.recorder.is_some(),
-    ) {
-        Ok(decoder) => decoder,
-        Err(e) => {
-            tracing::warn!(
-                "Stream #{}: failed to create video decoder: {e}",
-                ctx.stream_num
-            );
-            let _ = ctx.data_plane.send_data_stream_stop_sending(stream_id);
-            let _ = drain_registered_stream_to_end(stream, &ctx.data_plane, stream_id).await;
-            return;
+    // 保護された track は復号できないため、復号器を作らない (再生しない)
+    let protected = ctx
+        .locmaf_video
+        .as_ref()
+        .is_some_and(|track| !locmaf_video_decoding_enabled(track));
+    let mut decoder = if protected {
+        None
+    } else {
+        match build_stream_video_decoder(
+            ctx.playback,
+            skip_decode,
+            codec,
+            ctx.stream_num,
+            ctx.recorder.is_some(),
+        ) {
+            Ok(decoder) => decoder,
+            Err(e) => {
+                tracing::warn!(
+                    "Stream #{}: failed to create video decoder: {e}",
+                    ctx.stream_num
+                );
+                let _ = ctx.data_plane.send_data_stream_stop_sending(stream_id);
+                let _ = drain_registered_stream_to_end(stream, &ctx.data_plane, stream_id).await;
+                return;
+            }
         }
     };
     // gate を通すのは再生する (decoder を持つ) stream だけである。録画のみの
@@ -12926,11 +13187,19 @@ async fn deliver_locmaf_video_object(
 /// 録画器のトラックタイムスケールはマイクロ秒 (1,000,000) 固定であるため、DTS を
 /// マイクロ秒へ換算した値をタイムスタンプとして渡す。composition time offset は書かない
 /// (LOCMAF の映像は届いた順 (復号順) に表示される)。
+///
+/// 録画する track に保護されたものが含まれる場合は fragmented MP4 で書くため、sample を
+/// chunk 単位の [`FragmentedSample`] として渡す。このとき timestamp / duration はソースの
+/// CMAF chunk の値をそのまま使い、マイクロ秒へ換算しない。
 fn record_locmaf_video_samples(
     recorder: &RecorderSender,
     samples: &[LocmafSample],
     timescale: u32,
 ) {
+    if recorder.is_fragmented() {
+        recorder.fragmented_chunk(TrackId::Video, timescale, fragmented_samples(samples));
+        return;
+    }
     for sample in samples {
         let timestamp_us = decode_time_us(sample.decode_time, timescale);
         recorder.video(VideoSample {
@@ -12942,6 +13211,50 @@ fn record_locmaf_video_samples(
             data: sample.data.clone(),
         });
     }
+}
+
+/// LOCMAF の音声 sample を録画器へ送る
+///
+/// 非 fragmented の経路では 1 sample ずつマイクロ秒へ換算して渡す。fragmented の経路では
+/// chunk 単位の [`FragmentedSample`] として渡し、timestamp / duration はソースの CMAF
+/// chunk の値をそのまま使う。
+fn record_locmaf_audio_samples(
+    recorder: &RecorderSender,
+    samples: &[LocmafSample],
+    timescale: u32,
+) {
+    if recorder.is_fragmented() {
+        recorder.fragmented_chunk(TrackId::Audio, timescale, fragmented_samples(samples));
+        return;
+    }
+    for sample in samples {
+        let timestamp_us = decode_time_us(sample.decode_time, timescale);
+        recorder.audio(AudioSample {
+            timestamp: Some(u64::try_from(timestamp_us).unwrap_or(u64::MAX)),
+            timescale: Some(1_000_000),
+            // CMAF Header の sample entry を録画器が持つため、sample ごとの設定は不要
+            config: None,
+            data: sample.data.clone(),
+        });
+    }
+}
+
+/// LOCMAF の sample 列を fragmented MP4 用の sample 列へ写す
+///
+/// CENC の per-sample 情報は demux した `Sample::encryption_info` をそのまま写す。保護された
+/// track では全 sample が `Some` であり、`cbcs` の full-sample 暗号化 + constant IV では
+/// 全フィールドが空の `Some` になる (draft-einarsson-moq-locmaf-02 §15.8)。
+fn fragmented_samples(samples: &[LocmafSample]) -> Vec<FragmentedSample> {
+    samples
+        .iter()
+        .map(|sample| FragmentedSample {
+            timestamp: sample.decode_time,
+            duration: sample.duration,
+            keyframe: sample.keyframe,
+            data: sample.data.clone(),
+            encryption_info: sample.encryption_info.clone(),
+        })
+        .collect()
 }
 
 /// 映像 Object 1 つを復号する
@@ -17152,6 +17465,8 @@ mod tests {
         let recorder = Recorder::start(
             path.clone(),
             Setup {
+                fragmented: false,
+                pssh_boxes: Vec::new(),
                 video: None,
                 audio: Some(AudioSetup {
                     sample_rate: 48_000,
@@ -17323,6 +17638,8 @@ mod tests {
         let recorder = Recorder::start(
             path.clone(),
             Setup {
+                fragmented: false,
+                pssh_boxes: Vec::new(),
                 video: None,
                 audio: Some(AudioSetup {
                     sample_rate: 48_000,
@@ -18275,6 +18592,8 @@ mod tests {
         let recorder = Recorder::start(
             path.clone(),
             Setup {
+                fragmented: false,
+                pssh_boxes: Vec::new(),
                 video: None,
                 audio: Some(AudioSetup {
                     sample_rate: 48_000,
@@ -19452,6 +19771,8 @@ mod tests {
             let recorder = Recorder::start(
                 path.clone(),
                 Setup {
+                    fragmented: false,
+                    pssh_boxes: Vec::new(),
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
@@ -23260,6 +23581,8 @@ mod tests {
             let recorder = Recorder::start(
                 path.clone(),
                 Setup {
+                    fragmented: false,
+                    pssh_boxes: Vec::new(),
                     video: Some(VideoSetup {
                         codec: TEST_CODEC.to_string(),
                         fps: 30.0,
@@ -23388,6 +23711,8 @@ mod tests {
             let recorder = Recorder::start(
                 path.clone(),
                 Setup {
+                    fragmented: false,
+                    pssh_boxes: Vec::new(),
                     video: Some(VideoSetup {
                         codec: TEST_CODEC.to_string(),
                         fps: 30.0,
@@ -23584,6 +23909,1005 @@ mod tests {
                 termination_rx.try_recv().is_err(),
                 "書式違反としてセッション終了を依頼しないこと"
             );
+        }
+    }
+
+    mod protected_locmaf_tests {
+        use std::sync::Arc;
+
+        use shiguredo_moqt::msf::{
+            CmsfContentProtection, CmsfDrmSystem, CmsfScheme, MsfCatalog, MsfInitData,
+            MsfInitDataKind, MsfPackaging, MsfTrack,
+        };
+        use shiguredo_mp4::TrackKind;
+        use shiguredo_mp4::boxes::{SampleEncryptionInfo, SampleEntry};
+
+        use super::super::*;
+        use super::*;
+        use crate::locmaf::test_support::{
+            PLAYREADY_SYSTEM_ID, SAMPLE_DURATION, TEST_CODEC, TEST_KID, TIMESCALE,
+            WIDEVINE_SYSTEM_ID, build_init_and_chunks, build_init_and_chunks_with_kind,
+            build_protected_track, locmaf_cenc_from_encryption_infos, opus_sample_entry,
+            protected_locmaf_payloads, protected_opus_sample_entry, protected_vp8_sample_entry,
+            read_fmp4_file, subsample, tenc_box, test_pssh,
+        };
+
+        /// テスト用のキーフレームのデータ
+        const KEYFRAME: &[u8] = b"keyframe";
+        /// テスト用の delta sample のデータ
+        const DELTA: &[u8] = b"delta";
+        /// テストで使う音声の timescale (48 kHz)
+        const AUDIO_TIMESCALE: u32 = 48_000;
+        /// テストで使う音声の 1 sample の尺 (20 ms)
+        const AUDIO_DURATION: u32 = 960;
+
+        /// テストごとに一意な出力パスを作る
+        fn output_path(name: &str) -> std::path::PathBuf {
+            std::env::temp_dir().join(format!(
+                "moq-sub-protected-{name}-{}.mp4",
+                std::process::id()
+            ))
+        }
+
+        /// テスト用の Config (`--mp4` 指定、再生なし)
+        fn test_config_with_mp4(path: &std::path::Path) -> Config {
+            Config {
+                url: parse_url("moqt://127.0.0.1:4443/")
+                    .expect("テスト用の URL をパースできること"),
+                transport: Transport::Quic,
+                cert: None,
+                insecure: true,
+                multipath: tokio_moq::multipath::MultipathOptions::default(),
+                namespace: test_namespace("moq-example"),
+                video_enabled: true,
+                audio_enabled: true,
+                audio_output_device: crate::cli::AudioOutputDevice::None,
+                audio_min_delay_ms: 50,
+                mp4: Some(path.to_string_lossy().to_string()),
+                no_play: true,
+                subscribe_tracks: false,
+                rendezvous_timeout_ms: 10_000,
+            }
+        }
+
+        /// テスト用の Content Protection エントリ
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root の配列に置き、track は
+        /// `contentProtectionRefIDs` で参照する。
+        fn protection_entry(scheme: CmsfScheme, system_id: [u8; 16]) -> CmsfContentProtection {
+            CmsfContentProtection {
+                ref_id: "drm".to_string(),
+                default_kids: vec![uuid_string(&TEST_KID)],
+                scheme,
+                drm_system: CmsfDrmSystem {
+                    system_id: uuid_string(&system_id),
+                    la_url: None,
+                    cert_url: None,
+                    pssh: None,
+                },
+            }
+        }
+
+        /// テスト用のカタログ (inline の initData と Content Protection を持つ)
+        fn catalog_with(init: &[u8], protections: Vec<CmsfContentProtection>) -> MsfCatalog {
+            let mut catalog = MsfCatalog::new();
+            catalog.init_data_list.push(MsfInitData {
+                id: "init".to_string(),
+                kind: MsfInitDataKind::Inline,
+                data: Base64::encode_string(init),
+            });
+            catalog.content_protections = protections;
+            catalog
+        }
+
+        /// テスト用の LOCMAF の映像 track を作る
+        fn video_track() -> MsfTrack {
+            let mut track = MsfTrack::new("video".to_string(), MsfPackaging::Locmaf, true);
+            track.codec = Some(TEST_CODEC.to_string());
+            track.role = Some("video".to_string());
+            track.width = Some(64);
+            track.height = Some(48);
+            track.packaging_metadata = Some(format!("version={LOCMAF_VERSION}"));
+            track.init_ref = Some("init".to_string());
+            track
+        }
+
+        /// テスト用の LOCMAF の音声 track を作る
+        fn audio_track() -> MsfTrack {
+            let mut track = MsfTrack::new("audio".to_string(), MsfPackaging::Locmaf, true);
+            track.codec = Some("opus".to_string());
+            track.role = Some("audio".to_string());
+            track.samplerate = Some(48_000);
+            track.channel_config = Some("1".to_string());
+            track.packaging_metadata = Some(format!("version={LOCMAF_VERSION}"));
+            track.init_ref = Some("init".to_string());
+            track
+        }
+
+        /// テスト用の VideoTrackInfo を作る
+        fn video_info(locmaf: Option<Arc<LocmafTrack>>, protected: bool) -> VideoTrackInfo {
+            VideoTrackInfo {
+                namespace: test_namespace("moq-example"),
+                track_name: "video".to_string(),
+                codec: TEST_CODEC.to_string(),
+                width: 64,
+                height: 48,
+                fps: 30.0,
+                stream_mapping: StreamMapping::Group,
+                locmaf,
+                protected,
+            }
+        }
+
+        /// テスト用の AudioTrackInfo を作る
+        fn audio_info(locmaf: Option<Arc<LocmafTrack>>, protected: bool) -> AudioTrackInfo {
+            AudioTrackInfo {
+                namespace: test_namespace("moq-example"),
+                track_name: "audio".to_string(),
+                codec: "opus".to_string(),
+                samplerate: 48_000,
+                channel_config: "1".to_string(),
+                locmaf,
+                protected,
+            }
+        }
+
+        /// テスト用の暗号化情報 (per-sample IV のみ) を作る
+        fn encrypted_info(
+            iv: Vec<u8>,
+            subsamples: Vec<shiguredo_mp4::boxes::Subsample>,
+        ) -> SampleEncryptionInfo {
+            SampleEncryptionInfo {
+                iv,
+                subsamples,
+                kid: None,
+                constant_iv: None,
+            }
+        }
+
+        /// 保護された映像の init segment と、その暗号化情報を作る
+        fn protected_video_init() -> (Vec<u8>, Vec<SampleEncryptionInfo>) {
+            let entry = protected_vp8_sample_entry(*b"cenc", tenc_box(8, None, None));
+            let infos = vec![encrypted_info(vec![1; 8], Vec::new())];
+            let (init, _) = build_init_and_chunks_with_encryption_for_test(
+                TrackKind::Video,
+                &entry,
+                vec![test_pssh(WIDEVINE_SYSTEM_ID, b"widevine")],
+                &[(true, KEYFRAME)],
+                &infos,
+            );
+            (init, infos)
+        }
+
+        /// 保護された音声の init segment を作る
+        fn protected_audio_init() -> (Vec<u8>, Vec<SampleEncryptionInfo>) {
+            let entry = protected_opus_sample_entry(*b"cenc", tenc_box(8, None, None));
+            let infos = vec![encrypted_info(vec![2; 8], Vec::new())];
+            let (init, _) = build_init_and_chunks_with_encryption_for_test(
+                TrackKind::Audio,
+                &entry,
+                vec![test_pssh(PLAYREADY_SYSTEM_ID, b"playready")],
+                &[(true, b"audio")],
+                &infos,
+            );
+            (init, infos)
+        }
+
+        /// 保護された fMP4 を組み立てる (test_support の関数の薄い別名)
+        fn build_init_and_chunks_with_encryption_for_test(
+            kind: TrackKind,
+            entry: &SampleEntry,
+            pssh_boxes: Vec<shiguredo_mp4::boxes::PsshBox>,
+            chunks: &[(bool, &[u8])],
+            infos: &[SampleEncryptionInfo],
+        ) -> (Vec<u8>, Vec<Vec<u8>>) {
+            crate::locmaf::test_support::build_init_and_chunks_with_encryption(
+                kind, entry, pssh_boxes, chunks, infos,
+            )
+        }
+
+        /// 保護された LOCMAF の映像 track を組み立てる
+        fn build_protected_video_track()
+        -> (Arc<LocmafTrack>, Vec<Vec<u8>>, Vec<SampleEncryptionInfo>) {
+            let entry = protected_vp8_sample_entry(*b"cenc", tenc_box(8, None, None));
+            let infos = vec![
+                encrypted_info(vec![1; 8], vec![subsample(2, 6)]),
+                encrypted_info(vec![2; 8], vec![subsample(1, 4)]),
+            ];
+            let chunks = [(true, KEYFRAME), (false, DELTA)];
+            let (track, _, source) = build_protected_track(
+                TrackRole::Video,
+                TrackKind::Video,
+                TEST_CODEC,
+                &entry,
+                vec![test_pssh(WIDEVINE_SYSTEM_ID, b"widevine")],
+                &chunks,
+                &infos,
+            );
+            let cencs: Vec<Option<shiguredo_moqt::locmaf::LocmafCenc>> = source
+                .iter()
+                .map(|info| locmaf_cenc_from_encryption_infos(std::slice::from_ref(info)))
+                .collect();
+            let payloads = protected_locmaf_payloads(&track, &chunks, &cencs);
+            (Arc::new(track), payloads, source)
+        }
+
+        /// カタログの `contentProtectionRefIDs` と CMAF Header の tenc の両方が保護を示す
+        /// track だけを購読すること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.2 / §4.2: カタログと init data の片方だけが保護を
+        /// 示す track は食い違っているため購読しない。`scheme` と `schm.scheme_type` の
+        /// 不一致も購読対象から外す。
+        #[test]
+        fn protected_locmaf_track_requires_catalog_and_header_protection() {
+            let namespace = test_namespace("moq-example");
+            // 両方が保護を示す
+            let (protected_init, _) = protected_video_init();
+            let catalog = catalog_with(
+                &protected_init,
+                vec![protection_entry(CmsfScheme::Cenc, WIDEVINE_SYSTEM_ID)],
+            );
+            let mut track = video_track();
+            track.content_protection_ref_ids = Some(vec!["drm".to_string()]);
+            let info = extract_video_info(&track, &namespace, &catalog)
+                .expect("保護された LOCMAF の情報を取り出せること")
+                .expect("両方が保護を示す track は購読対象に残ること");
+            assert!(info.protected, "保護された track であること");
+            assert!(
+                info.locmaf
+                    .as_ref()
+                    .expect("再構成情報を持つこと")
+                    .is_protected(),
+                "CMAF Header も保護を示すこと"
+            );
+
+            // カタログだけが保護を示す (init data は平文)
+            let (plain_init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
+            let catalog = catalog_with(
+                &plain_init,
+                vec![protection_entry(CmsfScheme::Cenc, WIDEVINE_SYSTEM_ID)],
+            );
+            assert!(
+                extract_video_info(&track, &namespace, &catalog)
+                    .expect("食い違いは起動の失敗にしないこと")
+                    .is_none(),
+                "カタログだけが保護を示す track は購読しないこと"
+            );
+
+            // CMAF Header だけが保護を示す (カタログに contentProtectionRefIDs が無い)
+            let catalog = catalog_with(
+                &protected_init,
+                vec![protection_entry(CmsfScheme::Cenc, WIDEVINE_SYSTEM_ID)],
+            );
+            let plain_track = video_track();
+            assert!(
+                extract_video_info(&plain_track, &namespace, &catalog)
+                    .expect("食い違いは起動の失敗にしないこと")
+                    .is_none(),
+                "CMAF Header だけが保護を示す track は購読しないこと"
+            );
+
+            // scheme と schm.scheme_type が一致しない
+            let catalog = catalog_with(
+                &protected_init,
+                vec![protection_entry(CmsfScheme::Cbcs, WIDEVINE_SYSTEM_ID)],
+            );
+            assert!(
+                extract_video_info(&track, &namespace, &catalog)
+                    .expect("scheme の不一致は起動の失敗にしないこと")
+                    .is_none(),
+                "scheme が一致しない track は購読しないこと"
+            );
+
+            // どちらも保護を示さない平文の track は従来どおり購読する
+            let (plain_init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
+            let catalog = catalog_with(&plain_init, Vec::new());
+            let info = extract_video_info(&plain_track, &namespace, &catalog)
+                .expect("平文の LOCMAF の情報を取り出せること")
+                .expect("平文の track は購読対象に残ること");
+            assert!(!info.protected, "平文の track は protected でないこと");
+        }
+
+        /// カタログと CMAF Header の食い違いを購読対象から外す理由として返すこと
+        ///
+        /// `resolve_locmaf_protection` は判定結果につき 1 回だけ警告するため、判定を
+        /// ログを出さない `classify_locmaf_protection` として取り出し、購読対象から外す
+        /// 条件と理由を直接固定する。
+        #[test]
+        fn one_sided_protection_is_rejected_with_a_reason() {
+            let (protected_init, _) = protected_video_init();
+            let (plain_init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
+            let mut protected_track = video_track();
+            protected_track.content_protection_ref_ids = Some(vec!["drm".to_string()]);
+
+            // 両方が保護を示す
+            let catalog = catalog_with(
+                &protected_init,
+                vec![protection_entry(CmsfScheme::Cenc, WIDEVINE_SYSTEM_ID)],
+            );
+            let protected_video =
+                crate::locmaf::decode_init_segment(&protected_init, TrackRole::Video, TEST_CODEC)
+                    .expect("保護された映像の CMAF Header を解析できること");
+            assert_eq!(
+                classify_locmaf_protection(&protected_track, &catalog, &protected_video)
+                    .expect("両方が保護を示す track は購読対象に残ること"),
+                LocmafProtectionFacts::Protected {
+                    scheme: "cenc",
+                    system_ids: vec![uuid_string(&WIDEVINE_SYSTEM_ID)],
+                },
+                "カタログの scheme と systemID を取り出すこと"
+            );
+
+            // カタログだけが保護を示す (init data は平文)
+            let catalog = catalog_with(
+                &plain_init,
+                vec![protection_entry(CmsfScheme::Cenc, WIDEVINE_SYSTEM_ID)],
+            );
+            let plain_video =
+                crate::locmaf::decode_init_segment(&plain_init, TrackRole::Video, TEST_CODEC)
+                    .expect("平文の映像の CMAF Header を解析できること");
+            let reason = classify_locmaf_protection(&protected_track, &catalog, &plain_video)
+                .expect_err("カタログだけが保護を示す track は購読対象から外すこと");
+            assert!(
+                reason.contains("not CENC-protected"),
+                "食い違いの理由を英語で返すこと: {reason}"
+            );
+
+            // CMAF Header だけが保護を示す
+            let catalog = catalog_with(
+                &protected_init,
+                vec![protection_entry(CmsfScheme::Cenc, WIDEVINE_SYSTEM_ID)],
+            );
+            let plain_track = video_track();
+            let reason = classify_locmaf_protection(&plain_track, &catalog, &protected_video)
+                .expect_err("CMAF Header だけが保護を示す track は購読対象から外すこと");
+            assert!(
+                reason.contains("no contentProtectionRefIDs"),
+                "食い違いの理由を英語で返すこと: {reason}"
+            );
+
+            // scheme と schm.scheme_type が一致しない
+            let catalog = catalog_with(
+                &protected_init,
+                vec![protection_entry(CmsfScheme::Cbcs, WIDEVINE_SYSTEM_ID)],
+            );
+            let reason = classify_locmaf_protection(&protected_track, &catalog, &protected_video)
+                .expect_err("scheme が一致しない track は購読対象から外すこと");
+            assert!(
+                reason.contains("do not match"),
+                "scheme の不一致の理由を英語で返すこと: {reason}"
+            );
+
+            // どちらも保護を示さない平文の track
+            let catalog = catalog_with(&plain_init, Vec::new());
+            assert_eq!(
+                classify_locmaf_protection(&plain_track, &catalog, &plain_video)
+                    .expect("平文の track は購読対象に残ること"),
+                LocmafProtectionFacts::Unprotected,
+                "平文の track は保護されていないこと"
+            );
+        }
+
+        /// 保護された音声の LOCMAF track も購読対象になること
+        #[test]
+        fn protected_locmaf_audio_track_is_subscribed() {
+            let (init, _) = protected_audio_init();
+            let catalog = catalog_with(
+                &init,
+                vec![protection_entry(CmsfScheme::Cenc, PLAYREADY_SYSTEM_ID)],
+            );
+            let mut track = audio_track();
+            track.content_protection_ref_ids = Some(vec!["drm".to_string()]);
+            let info = extract_audio_info(&track, &test_namespace("moq-example"), &catalog)
+                .expect("保護された音声の情報を取り出せること")
+                .expect("保護された音声の track は購読対象に残ること");
+            assert!(info.protected, "保護された track であること");
+            assert!(
+                info.locmaf
+                    .as_ref()
+                    .expect("再構成情報を持つこと")
+                    .pssh_boxes()
+                    .first()
+                    .is_some_and(|pssh| pssh.system_id == PLAYREADY_SYSTEM_ID),
+                "CMAF Header の pssh を保持すること"
+            );
+        }
+
+        /// 保護された track を含む場合だけ fragmented MP4 で録画すること
+        ///
+        /// draft-einarsson-moq-locmaf-02 §13: CENC の per-sample 情報は非 fragmented MP4 では
+        /// 表現できない。保護が 1 つも含まれない場合は従来の非 fragmented の経路を使う。
+        #[test]
+        fn fragmented_mp4_is_used_only_when_a_protected_track_is_recorded() {
+            // 平文の locmaf の映像と音声だけを録画する
+            let (plain_init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
+            let plain_video = Arc::new(
+                crate::locmaf::decode_init_segment(&plain_init, TrackRole::Video, TEST_CODEC)
+                    .expect("平文の映像の CMAF Header を解析できること"),
+            );
+            let (plain_audio_init, _) = build_init_and_chunks_with_kind(
+                TrackKind::Audio,
+                &opus_sample_entry(),
+                &[(true, b"audio")],
+            );
+            let plain_audio = Arc::new(
+                crate::locmaf::decode_init_segment(&plain_audio_init, TrackRole::Audio, "opus")
+                    .expect("平文の音声の CMAF Header を解析できること"),
+            );
+            let path = output_path("plain");
+            std::fs::remove_file(&path).ok();
+            let config = test_config_with_mp4(&path);
+            let (recorder, sender) = start_media_recorder(
+                &config,
+                true,
+                &Some(video_info(Some(plain_video), false)),
+                &Some(audio_info(Some(plain_audio), false)),
+                Some((48_000, 1)),
+                Some("opus"),
+            )
+            .expect("録画を開始できること");
+            assert!(
+                !sender.expect("送り口があること").is_fragmented(),
+                "保護が無ければ非 fragmented MP4 の経路を使うこと"
+            );
+            recorder
+                .expect("録画器があること")
+                .finish()
+                .expect("録画を確定できること");
+
+            // 保護された映像だけを録画する
+            let (init, _) = protected_video_init();
+            let protected_video = Arc::new(
+                crate::locmaf::decode_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                    .expect("保護された映像の CMAF Header を解析できること"),
+            );
+            let path = output_path("protected");
+            std::fs::remove_file(&path).ok();
+            let config = test_config_with_mp4(&path);
+            let (recorder, sender) = start_media_recorder(
+                &config,
+                true,
+                &Some(video_info(Some(protected_video), true)),
+                &None,
+                None,
+                None,
+            )
+            .expect("録画を開始できること");
+            assert!(
+                sender.expect("送り口があること").is_fragmented(),
+                "保護された track を含む場合は fragmented MP4 で書くこと"
+            );
+            recorder
+                .expect("録画器があること")
+                .finish()
+                .expect("録画を確定できること");
+
+            // 保護された映像と平文の音声 (どちらも locmaf) は両方を fragmented で録画する
+            let (plain_audio_init, _) = build_init_and_chunks_with_kind(
+                TrackKind::Audio,
+                &opus_sample_entry(),
+                &[(true, b"audio")],
+            );
+            let plain_audio = Arc::new(
+                crate::locmaf::decode_init_segment(&plain_audio_init, TrackRole::Audio, "opus")
+                    .expect("平文の音声の CMAF Header を解析できること"),
+            );
+            let (init, _) = protected_video_init();
+            let protected_video = Arc::new(
+                crate::locmaf::decode_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                    .expect("保護された映像の CMAF Header を解析できること"),
+            );
+            let path = output_path("mixed");
+            std::fs::remove_file(&path).ok();
+            let config = test_config_with_mp4(&path);
+            let (recorder, sender) = start_media_recorder(
+                &config,
+                true,
+                &Some(video_info(Some(protected_video), true)),
+                &Some(audio_info(Some(plain_audio), false)),
+                Some((48_000, 1)),
+                Some("opus"),
+            )
+            .expect("録画を開始できること");
+            assert!(
+                sender.expect("送り口があること").is_fragmented(),
+                "保護された track が 1 つでも含まれれば fragmented MP4 で書くこと"
+            );
+            recorder
+                .expect("録画器があること")
+                .finish()
+                .expect("録画を確定できること");
+        }
+
+        /// 保護された音声 track では音声デコーダを作らないこと
+        ///
+        /// 保護された track は復号できないため再生しない。デコーダの生成を試みないことを
+        /// 資源の準備結果で確かめる。
+        #[test]
+        fn protected_audio_track_does_not_build_an_audio_decoder() {
+            let (init, _) = protected_audio_init();
+            let protected_audio = Arc::new(
+                crate::locmaf::decode_init_segment(&init, TrackRole::Audio, "opus")
+                    .expect("保護された音声の CMAF Header を解析できること"),
+            );
+            let path = output_path("decoder");
+            std::fs::remove_file(&path).ok();
+            let config = test_config_with_mp4(&path);
+            let resources = prepare_recorders_and_decoders(RecorderSetup {
+                config: &config,
+                playback: true,
+                recording_requested: true,
+                subscribe_video: false,
+                video_info: &None,
+                audio_info: &Some(audio_info(Some(protected_audio), true)),
+                audio_params: Some((48_000, 1)),
+                audio_codec: Some("opus"),
+            })
+            .expect("再生と録画の資源を準備できること");
+            assert!(
+                resources.audio_decoder.is_none(),
+                "保護された track では音声デコーダを作らないこと"
+            );
+            if let Some(recorder) = resources.recorder {
+                recorder.finish().expect("録画を確定できること");
+            }
+        }
+
+        /// 保護された映像 track では復号しないこと
+        ///
+        /// draft-einarsson-moq-locmaf-02 §13: 保護された sample は暗号化されており、本実装は
+        /// 復号しない。映像の stream task はこの判定でデコーダを作らない。
+        #[test]
+        fn protected_video_track_skips_decoding() {
+            let (track, _, _) = build_protected_video_track();
+            assert!(track.is_protected(), "保護された track であること");
+            assert!(
+                !locmaf_video_decoding_enabled(&track),
+                "保護された映像 track は復号しないこと"
+            );
+        }
+
+        /// fragmented 録画では loc の track を外し、pssh を和集合にすること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1.4.5: pssh は init segment に引き継ぐ。録画する
+        /// track が複数ある場合は、CMAF Header の pssh を映像、音声の順に和集合にする。
+        #[test]
+        fn fragmented_recording_excludes_loc_tracks_and_unions_pssh_boxes() {
+            let (audio_init, _) = protected_audio_init();
+            let protected_audio = Arc::new(
+                crate::locmaf::decode_init_segment(&audio_init, TrackRole::Audio, "opus")
+                    .expect("保護された音声の CMAF Header を解析できること"),
+            );
+            // loc packaging の映像は fragmented 経路に載せられないため録画対象から外れる
+            let path = output_path("loc-mixed");
+            std::fs::remove_file(&path).ok();
+            let config = test_config_with_mp4(&path);
+            let (recorder, sender) = start_media_recorder(
+                &config,
+                true,
+                &Some(video_info(None, false)),
+                &Some(audio_info(Some(protected_audio), true)),
+                Some((48_000, 1)),
+                Some("opus"),
+            )
+            .expect("録画を開始できること");
+            let sender = sender.expect("送り口があること");
+            assert!(sender.is_fragmented(), "fragmented MP4 で書くこと");
+            sender.fragmented_chunk(
+                TrackId::Audio,
+                AUDIO_TIMESCALE,
+                vec![FragmentedSample {
+                    timestamp: 0,
+                    duration: AUDIO_DURATION,
+                    keyframe: true,
+                    data: b"audio".to_vec(),
+                    encryption_info: Some(encrypted_info(vec![2; 8], Vec::new())),
+                }],
+            );
+            recorder
+                .expect("録画器があること")
+                .finish()
+                .expect("録画を確定できること");
+            let recorded = read_fmp4_file(&path);
+            assert_eq!(
+                recorded.tracks,
+                vec![TrackKind::Audio],
+                "loc packaging の映像を録画対象から外すこと"
+            );
+            assert_eq!(
+                recorded.pssh_boxes,
+                vec![test_pssh(PLAYREADY_SYSTEM_ID, b"playready")],
+                "録画する track の pssh を引き継ぐこと"
+            );
+            std::fs::remove_file(&path).ok();
+
+            // 両方保護で、異なる pssh を持つ track を両方録画する
+            let (video_init, _) = protected_video_init();
+            let protected_video = Arc::new(
+                crate::locmaf::decode_init_segment(&video_init, TrackRole::Video, TEST_CODEC)
+                    .expect("保護された映像の CMAF Header を解析できること"),
+            );
+            let (audio_init, _) = protected_audio_init();
+            let protected_audio = Arc::new(
+                crate::locmaf::decode_init_segment(&audio_init, TrackRole::Audio, "opus")
+                    .expect("保護された音声の CMAF Header を解析できること"),
+            );
+            let path = output_path("union");
+            std::fs::remove_file(&path).ok();
+            let config = test_config_with_mp4(&path);
+            let (recorder, sender) = start_media_recorder(
+                &config,
+                true,
+                &Some(video_info(Some(protected_video), true)),
+                &Some(audio_info(Some(protected_audio), true)),
+                Some((48_000, 1)),
+                Some("opus"),
+            )
+            .expect("録画を開始できること");
+            let sender = sender.expect("送り口があること");
+            sender.fragmented_chunk(
+                TrackId::Video,
+                TIMESCALE,
+                vec![FragmentedSample {
+                    timestamp: 0,
+                    duration: SAMPLE_DURATION,
+                    keyframe: true,
+                    data: KEYFRAME.to_vec(),
+                    encryption_info: Some(encrypted_info(vec![1; 8], Vec::new())),
+                }],
+            );
+            sender.fragmented_chunk(
+                TrackId::Audio,
+                AUDIO_TIMESCALE,
+                vec![FragmentedSample {
+                    timestamp: 0,
+                    duration: AUDIO_DURATION,
+                    keyframe: true,
+                    data: b"audio".to_vec(),
+                    encryption_info: Some(encrypted_info(vec![2; 8], Vec::new())),
+                }],
+            );
+            recorder
+                .expect("録画器があること")
+                .finish()
+                .expect("録画を確定できること");
+            let recorded = read_fmp4_file(&path);
+            assert_eq!(
+                recorded.tracks,
+                vec![TrackKind::Video, TrackKind::Audio],
+                "保護された映像と音声の両方を録画すること"
+            );
+            assert_eq!(
+                recorded.pssh_boxes,
+                vec![
+                    test_pssh(WIDEVINE_SYSTEM_ID, b"widevine"),
+                    test_pssh(PLAYREADY_SYSTEM_ID, b"playready"),
+                ],
+                "pssh を映像、音声の順の和集合にすること"
+            );
+            // 音声の CMAF Header の sample entry と tenc も引き継ぐ
+            let audio = recorded
+                .samples
+                .iter()
+                .find(|sample| sample.kind == TrackKind::Audio)
+                .expect("音声の sample を読めること");
+            let entry = audio
+                .sample_entry
+                .as_ref()
+                .expect("音声の最初の sample は sample entry を持つこと");
+            let SampleEntry::Enca(enca_box) = entry else {
+                panic!("保護された音声の sample entry は enca であること: {entry:?}");
+            };
+            let tenc = enca_box
+                .sinf_box
+                .schi_box
+                .as_ref()
+                .and_then(|schi_box| schi_box.tenc_box.as_ref())
+                .expect("tenc を持つこと");
+            assert_eq!(
+                tenc.default_per_sample_iv_size, 8,
+                "音声の per-sample IV サイズを引き継ぐこと"
+            );
+            assert_eq!(tenc.default_kid, TEST_KID, "音声の KID を引き継ぐこと");
+            std::fs::remove_file(&path).ok();
+
+            // 同一の pssh を持つ track が複数ある場合は、box の bytes が同じものを重複させない
+            let (video_init, _) = protected_video_init();
+            let protected_video = Arc::new(
+                crate::locmaf::decode_init_segment(&video_init, TrackRole::Video, TEST_CODEC)
+                    .expect("保護された映像の CMAF Header を解析できること"),
+            );
+            let entry = protected_opus_sample_entry(*b"cenc", tenc_box(8, None, None));
+            let infos = vec![encrypted_info(vec![2; 8], Vec::new())];
+            let (audio_init, _) = build_init_and_chunks_with_encryption_for_test(
+                TrackKind::Audio,
+                &entry,
+                vec![test_pssh(WIDEVINE_SYSTEM_ID, b"widevine")],
+                &[(true, b"audio")],
+                &infos,
+            );
+            let protected_audio = Arc::new(
+                crate::locmaf::decode_init_segment(&audio_init, TrackRole::Audio, "opus")
+                    .expect("保護された音声の CMAF Header を解析できること"),
+            );
+            let path = output_path("dedupe");
+            std::fs::remove_file(&path).ok();
+            let config = test_config_with_mp4(&path);
+            let (recorder, sender) = start_media_recorder(
+                &config,
+                true,
+                &Some(video_info(Some(protected_video), true)),
+                &Some(audio_info(Some(protected_audio), true)),
+                Some((48_000, 1)),
+                Some("opus"),
+            )
+            .expect("録画を開始できること");
+            let sender = sender.expect("送り口があること");
+            sender.fragmented_chunk(
+                TrackId::Video,
+                TIMESCALE,
+                vec![FragmentedSample {
+                    timestamp: 0,
+                    duration: SAMPLE_DURATION,
+                    keyframe: true,
+                    data: KEYFRAME.to_vec(),
+                    encryption_info: Some(encrypted_info(vec![1; 8], Vec::new())),
+                }],
+            );
+            sender.fragmented_chunk(
+                TrackId::Audio,
+                AUDIO_TIMESCALE,
+                vec![FragmentedSample {
+                    timestamp: 0,
+                    duration: AUDIO_DURATION,
+                    keyframe: true,
+                    data: b"audio".to_vec(),
+                    encryption_info: Some(encrypted_info(vec![2; 8], Vec::new())),
+                }],
+            );
+            recorder
+                .expect("録画器があること")
+                .finish()
+                .expect("録画を確定できること");
+            let recorded = read_fmp4_file(&path);
+            assert_eq!(
+                recorded.pssh_boxes,
+                vec![test_pssh(WIDEVINE_SYSTEM_ID, b"widevine")],
+                "同一の pssh を重複させないこと"
+            );
+            std::fs::remove_file(&path).ok();
+        }
+
+        /// 保護された LOCMAF の映像を CENC のメタデータ付きで録画すること
+        ///
+        /// draft-einarsson-moq-locmaf-02 §15.8: 再構成した `senc` / `saiz` / `saio` を demux
+        /// した `Sample::encryption_info` をそのまま録画に使う。録画した fMP4 を読み戻し、
+        /// IV と sub-sample map、sample entry の `tenc` が入力と同じであることを確かめる。
+        #[tokio::test(flavor = "multi_thread")]
+        async fn protected_locmaf_video_samples_are_recorded_with_cenc_metadata() {
+            let (track, payloads, source) = build_protected_video_track();
+            let pssh = test_pssh(WIDEVINE_SYSTEM_ID, b"widevine");
+            let path = output_path("video-cenc");
+            std::fs::remove_file(&path).ok();
+            let recorder = Recorder::start(
+                path.clone(),
+                Setup {
+                    video: Some(VideoSetup {
+                        codec: TEST_CODEC.to_string(),
+                        fps: 30.0,
+                        sample_entry: Some(track.sample_entry().clone()),
+                    }),
+                    audio: None,
+                    fragmented: true,
+                    pssh_boxes: vec![pssh.clone()],
+                },
+            )
+            .expect("録画を開始できること");
+            let recorder_sender = recorder.sender();
+
+            let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+            let display_backlog = std::sync::atomic::AtomicI64::new(0);
+            let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
+            let decode_order =
+                std::sync::Arc::new(tokio::sync::Mutex::new(VideoDecodeOrder::new()));
+            let delivery_order =
+                std::sync::Arc::new(std::sync::Mutex::new(VideoDeliveryOrder::new(None)));
+            let last_received_locations =
+                std::sync::Arc::new(std::sync::Mutex::new(LastReceivedLocations::default()));
+            let sink = FrameSink {
+                frame_tx: &frame_tx,
+                display_backlog: &display_backlog,
+            };
+            let delivery = VideoObjectDelivery {
+                video_decode_order: &decode_order,
+                video_delivery_order: &delivery_order,
+                sink: &sink,
+                recorder: Some(&recorder_sender),
+                last_received_locations: &last_received_locations,
+                termination_tx: &termination_tx,
+            };
+            let unsupported = crate::locmaf::LocmafUnsupportedTrack::new();
+            let mut receiver = LocmafGroupReceiver::new(Arc::clone(&track));
+
+            assert!(
+                track.is_protected(),
+                "この fixture が保護された track であること"
+            );
+            // 保護された track は復号器を作らず (呼び出し側がデコーダを渡さない)、
+            // 復号も frame の送出も行わない。ここでは配送関数に `None` のデコーダを渡して
+            // 録画と frame 非送出を固定し、デコーダを作らないこと自体は
+            // `protected_video_track_skips_the_decoder` で固定する
+            for (index, payload) in payloads.iter().enumerate() {
+                let result = deliver_locmaf_video_object(
+                    10,
+                    index as u64,
+                    None,
+                    payload,
+                    &mut receiver,
+                    None,
+                    &delivery,
+                    &unsupported,
+                )
+                .await;
+                assert_eq!(
+                    result,
+                    VideoDelivery::Delivered(0),
+                    "保護された track はフレームを送出しないこと"
+                );
+            }
+            assert!(
+                frame_rx.try_iter().next().is_none(),
+                "保護された track のフレームを frame_tx へ送出しないこと"
+            );
+            assert!(
+                termination_rx.try_recv().is_err(),
+                "書式違反としてセッション終了を依頼しないこと"
+            );
+
+            recorder.finish().expect("録画を確定できること");
+            let recorded = read_fmp4_file(&path);
+            assert_eq!(
+                recorded.tracks,
+                vec![TrackKind::Video],
+                "映像を録画すること"
+            );
+            assert_eq!(recorded.pssh_boxes, vec![pssh], "pssh を引き継ぐこと");
+            assert_eq!(recorded.samples.len(), 2, "2 sample を録画すること");
+            assert_eq!(
+                recorded.samples[0].encryption_info.as_ref(),
+                Some(&source[0]),
+                "1 つ目の sample の IV と sub-sample map が入力と同じであること"
+            );
+            assert_eq!(
+                recorded.samples[1].encryption_info.as_ref(),
+                Some(&source[1]),
+                "2 つ目の sample の IV と sub-sample map が入力と同じであること"
+            );
+            let entry = recorded.samples[0]
+                .sample_entry
+                .as_ref()
+                .expect("最初の sample は CMAF Header の sample entry を持つこと");
+            let SampleEntry::Encv(encv_box) = entry else {
+                panic!("保護された映像の sample entry は encv であること: {entry:?}");
+            };
+            let tenc = encv_box
+                .sinf_box
+                .schi_box
+                .as_ref()
+                .and_then(|schi_box| schi_box.tenc_box.as_ref())
+                .expect("tenc を持つこと");
+            assert_eq!(
+                tenc.default_per_sample_iv_size, 8,
+                "入力の tenc の per-sample IV サイズを引き継ぐこと"
+            );
+            assert_eq!(tenc.default_kid, TEST_KID, "入力の KID を引き継ぐこと");
+            std::fs::remove_file(&path).ok();
+        }
+
+        /// 保護された LOCMAF の音声を CENC のメタデータ付きで録画すること
+        #[tokio::test(flavor = "multi_thread")]
+        async fn protected_locmaf_audio_samples_are_recorded_with_cenc_metadata() {
+            let entry = protected_opus_sample_entry(*b"cenc", tenc_box(8, None, None));
+            let infos = vec![encrypted_info(vec![3; 8], Vec::new())];
+            let chunks: [(bool, &[u8]); 1] = [(true, b"audio")];
+            let (track, _, source) = build_protected_track(
+                TrackRole::Audio,
+                TrackKind::Audio,
+                "opus",
+                &entry,
+                vec![test_pssh(PLAYREADY_SYSTEM_ID, b"playready")],
+                &chunks,
+                &infos,
+            );
+            let cencs: Vec<Option<shiguredo_moqt::locmaf::LocmafCenc>> = source
+                .iter()
+                .map(|info| locmaf_cenc_from_encryption_infos(std::slice::from_ref(info)))
+                .collect();
+            let payloads = protected_locmaf_payloads(&track, &chunks, &cencs);
+            let track = Arc::new(track);
+
+            let path = output_path("audio-cenc");
+            std::fs::remove_file(&path).ok();
+            let recorder = Recorder::start(
+                path.clone(),
+                Setup {
+                    video: None,
+                    audio: Some(AudioSetup {
+                        sample_rate: 48_000,
+                        channels: 1,
+                        sample_entry: Some(track.sample_entry().clone()),
+                    }),
+                    fragmented: true,
+                    pssh_boxes: vec![test_pssh(PLAYREADY_SYSTEM_ID, b"playready")],
+                },
+            )
+            .expect("録画を開始できること");
+            let recorder_sender = recorder.sender();
+
+            let (audio_tx, audio_rx) = super::test_audio_channel();
+            let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
+            let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
+            let catch_up = std::sync::Mutex::new(
+                shiguredo_moqt::playout::catch_up::AudioReceiveCatchUp::new(),
+            );
+            let delivery_order = std::sync::Mutex::new(AudioDeliveryOrder::new(None));
+            let delivery = super::test_audio_delivery(
+                &audio_tx,
+                &audio_config_validated_generation,
+                1,
+                &termination_tx,
+                &catch_up,
+                &delivery_order,
+                Some(&recorder_sender),
+            );
+            let mut receiver = LocmafGroupReceiver::new(Arc::clone(&track));
+            let samples = match receiver.accept_object(0, &payloads[0]) {
+                LocmafObjectOutcome::Samples(samples) => samples,
+                other => panic!("LOCMAF の音声 Object から sample を取り出せること: {other:?}"),
+            };
+            // 保護された track は復号器を持たない。録画だけを行う
+            let ok = delivery
+                .deliver_locmaf_object(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    &samples,
+                    TIMESCALE,
+                    None,
+                )
+                .await;
+            assert!(ok, "音声の配送を継続すること");
+            assert!(
+                audio_rx.try_recv().is_err(),
+                "保護された track の音声フレームを送出しないこと"
+            );
+            assert!(
+                termination_rx.try_recv().is_err(),
+                "書式違反としてセッション終了を依頼しないこと"
+            );
+
+            recorder.finish().expect("録画を確定できること");
+            let recorded = read_fmp4_file(&path);
+            assert_eq!(
+                recorded.tracks,
+                vec![TrackKind::Audio],
+                "音声を録画すること"
+            );
+            assert_eq!(
+                recorded.samples[0].encryption_info.as_ref(),
+                Some(&source[0]),
+                "音声の IV が入力と同じであること"
+            );
+            let entry = recorded.samples[0]
+                .sample_entry
+                .as_ref()
+                .expect("最初の sample は CMAF Header の sample entry を持つこと");
+            assert!(
+                matches!(entry, SampleEntry::Enca(_)),
+                "保護された音声の sample entry は enca であること: {entry:?}"
+            );
+            std::fs::remove_file(&path).ok();
         }
     }
 }

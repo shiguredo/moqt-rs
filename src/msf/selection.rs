@@ -6,8 +6,10 @@
 //! 継承する (§5.2.2 (Track namespace))。
 //!
 //! draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling) は packaging 値 `locmaf` を追加する。
-//! `locmaf` の track は同じ version の受信側だけが購読できるため、選択の述語で version と
-//! Content Protection の有無を検査する。
+//! `locmaf` の track は同じ version の受信側だけが購読できるため、選択の述語で version を
+//! 検査する。Content Protection を持つ `locmaf` の track も購読候補にする。保護の有無は
+//! カタログと CMAF Header の両方で判定する必要があるため、選択の述語ではなく呼び出し側が
+//! track ごとに検査する。
 //!
 //! Sans I/O である。コーデックの対応可否は呼び出し側の述語で受け取り、I/O も時刻も持たない。
 
@@ -92,16 +94,15 @@ pub fn is_loc_packaging(track: &MsfTrack) -> bool {
 /// track と `version` キーを持たない track を購読してはならない (MUST NOT)。本実装が対応する
 /// 版は [`LOCMAF_VERSION`] だけである。
 ///
-/// Content Protection を持つ track は CENC のメタデータを再構成に使う必要があるため、
-/// 平文だけを扱う本実装では購読しない。カタログ側で保護された track を平文の track と
-/// 取り違えないよう、`contentProtectionRefIDs` の有無で判定する
-/// (draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs))。
+/// Content Protection を持つ track (draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection
+/// Reference IDs)) も購読候補にする。保護の有無と保護スキームは、カタログの
+/// `contentProtectionRefIDs` だけでなく CMAF Header の `tenc` / `schm` とも突き合わせる
+/// 必要があるため、本述語では判定しない。
 ///
 /// この仕様は draft 由来であり、将来の改訂で変更される可能性がある。
 pub fn is_locmaf_packaging(track: &MsfTrack) -> bool {
     matches!(track.packaging, MsfPackaging::Locmaf)
         && track.locmaf_version() == Some(LOCMAF_VERSION)
-        && track.content_protection_ref_ids.is_none()
 }
 
 /// loc 系列 (loc / locmaf) の packaging を持つ track か
@@ -164,8 +165,11 @@ pub fn role_allows_audio(track: &MsfTrack) -> bool {
 /// 合い、かつ `supported` が真を返す最初の track を返す。`supported` は呼び出し側の
 /// デコーダが扱える codec かを表す述語である (ライブラリは特定のコーデック実装に依存しない)。
 ///
-/// `locmaf` の track は購読できる版と平文のときだけ候補になる。同じ source を `loc` でも
-/// 提供しているカタログでは、`locmaf` の track が除外されても `loc` の track が選ばれる。
+/// `locmaf` の track は購読できる版のときだけ候補になる。保護された `locmaf` の track も
+/// 候補になるため、保護の判定と録画の可否は呼び出し側が決める。同じ source を `loc` でも
+/// 提供しているカタログでは、`locmaf` の track が版または `initRef` の理由で除外されても
+/// `loc` の track が選ばれる。保護の判定は選択後に行うため、その理由で除外された場合は
+/// 次の候補に戻らない。
 pub fn select_track(
     catalog: &MsfCatalog,
     role: TrackRole,
@@ -480,23 +484,18 @@ mod tests {
         assert_eq!(selected.name, "video-loc");
     }
 
-    /// Content Protection を持つ locmaf packaging を選ばないこと
+    /// Content Protection を持つ locmaf packaging も選ぶこと
+    ///
+    /// 保護の有無と保護スキームはカタログと CMAF Header の両方で判定する必要があるため、
+    /// 選択の述語では除外しない (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。
     #[test]
-    fn selection_skips_a_protected_locmaf_track() {
+    fn selection_accepts_a_protected_locmaf_track() {
         let mut catalog = MsfCatalog::new();
-        let mut locmaf = track(
-            "video",
-            MsfPackaging::Locmaf,
-            Some("video"),
-            Some("av01.0.08M.08"),
-        );
-        locmaf.packaging_metadata = Some("version=0.4".to_string());
-        locmaf.content_protection_ref_ids = Some(vec!["drm".to_string()]);
-        catalog.tracks.push(locmaf);
-        assert!(
-            select_track(&catalog, TrackRole::Video, |_| true).is_none(),
-            "保護された locmaf を購読しないこと"
-        );
+        let index = push_locmaf_track(&mut catalog, "video", "video", "av01.0.08M.08");
+        catalog.tracks[index].content_protection_ref_ids = Some(vec!["drm".to_string()]);
+        let selected = select_track(&catalog, TrackRole::Video, |_| true)
+            .expect("保護された locmaf を選ぶこと");
+        assert!(selected.content_protection_ref_ids.is_some());
     }
 
     /// render group が同じ track の targetLatency を使うこと

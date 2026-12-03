@@ -538,6 +538,224 @@ fn write_locmaf_cmaf(path: &std::path::Path) {
     std::fs::write(path, file).expect("テスト用の CMAF ファイルを書けること");
 }
 
+/// 保護された LOCMAF の入力になる fMP4 (CMAF) ファイルの情報
+///
+/// 録画した MP4 の検証に使う。暗号化された sample の平文は持たないため、IV と KID、pssh を
+/// 入力の正として保持する。
+struct ProtectedCmafFixture {
+    /// CMAF Header の pssh
+    pssh: shiguredo_mp4::boxes::PsshBox,
+    /// tenc の既定 KID
+    kid: [u8; 16],
+    /// chunk ごとの per-sample IV
+    ivs: Vec<Vec<u8>>,
+}
+
+/// テスト用の保護された LOCMAF の入力になる fMP4 (CMAF) ファイルを組み立てる
+///
+/// 実 VP8 の sample entry (`vp08`) を `Encv` で保護し、`sinf` / `schm` / `schi` / `tenc` と
+/// `pssh` を持つ init segment を `Fmp4SegmentMuxer` で組み立てる。sample は per-sample IV
+/// (8 バイト) を持つ cenc であり、payload は暗号化済みの任意のバイト列である (subscriber は
+/// 復号しない)。
+fn write_protected_locmaf_cmaf(path: &std::path::Path) -> ProtectedCmafFixture {
+    use std::num::NonZeroU32;
+
+    use shiguredo_mp4::TrackKind;
+    use shiguredo_mp4::bitstream::vp8::{Vp8SampleEntryConfig, build_vp08_box};
+    use shiguredo_mp4::boxes::{
+        EncvBox, FrmaBox, PsshBox, SampleEncryptionInfo, SampleEntry, SchiBox, SchmBox, SinfBox,
+        TencBox, UnknownBox,
+    };
+    use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Sample, SegmentMuxerOptions};
+    use shiguredo_mp4::{Decode, Encode};
+
+    const TIMESCALE: u32 = 90_000;
+    const DURATION: u32 = 3_000;
+    /// テストで使う KID
+    const KID: [u8; 16] = [0x11; 16];
+    /// テストで使う Widevine の system ID
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID) の Table 4 の値である。
+    const WIDEVINE_SYSTEM_ID: [u8; 16] = [
+        0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21,
+        0xed,
+    ];
+
+    let vp8_box = build_vp08_box(&Vp8SampleEntryConfig {
+        video_full_range_flag: false,
+        colour_primaries: Vp8SampleEntryConfig::COLOUR_PRIMARIES_BT709,
+        transfer_characteristics: Vp8SampleEntryConfig::TRANSFER_CHARACTERISTICS_BT709,
+        matrix_coefficients: Vp8SampleEntryConfig::MATRIX_COEFFICIENTS_BT709,
+        width: 64,
+        height: 48,
+    });
+    // 保護された sample entry の内側の codec 設定は unknown_boxes に置く。moq-pub は
+    // `frma` が指す codec の設定 box から catalog の codec 文字列を導く
+    let vpcc_bytes = vp8_box
+        .vpcc_box
+        .encode_to_vec()
+        .expect("vpcc box をエンコードできること");
+    let (vpcc_box, _) = UnknownBox::decode(&vpcc_bytes).expect("vpcc box を読めること");
+    let entry = SampleEntry::Encv(EncvBox {
+        visual: vp8_box.visual,
+        sinf_box: SinfBox {
+            frma_box: FrmaBox {
+                data_format: *b"vp08",
+            },
+            schm_box: Some(SchmBox {
+                scheme_type: *b"cenc",
+                scheme_version: 0x0001_0000,
+                scheme_uri: None,
+            }),
+            schi_box: Some(SchiBox {
+                tenc_box: Some(TencBox {
+                    default_is_protected: 1,
+                    default_per_sample_iv_size: 8,
+                    default_kid: KID,
+                    default_constant_iv: None,
+                    default_crypt_byte_block: None,
+                    default_skip_byte_block: None,
+                }),
+                unknown_boxes: Vec::new(),
+            }),
+            unknown_boxes: Vec::new(),
+        },
+        unknown_boxes: vec![vpcc_box],
+    });
+    let pssh = PsshBox {
+        version: 0,
+        system_id: WIDEVINE_SYSTEM_ID,
+        kids: Vec::new(),
+        data: b"widevine".to_vec(),
+    };
+    let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+        pssh_boxes: vec![pssh.clone()],
+        ..Default::default()
+    })
+    .expect("pssh 付きの fMP4 muxer を作成できること");
+    let timescale = NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること");
+    let mut media = Vec::new();
+    let mut ivs = Vec::new();
+    for (index, (keyframe, data)) in [(true, b"keyframe".as_slice()), (false, b"delta".as_slice())]
+        .into_iter()
+        .enumerate()
+    {
+        let iv = vec![index as u8 + 1; 8];
+        ivs.push(iv.clone());
+        let sample = Sample {
+            track_kind: TrackKind::Video,
+            sample_entry: (index == 0).then(|| entry.clone()),
+            keyframe,
+            timescale,
+            duration: DURATION,
+            composition_time_offset: None,
+            data_offset: 0,
+            data_size: data.len(),
+            encryption_info: Some(SampleEncryptionInfo {
+                iv,
+                subsamples: Vec::new(),
+                kid: None,
+                constant_iv: None,
+            }),
+        };
+        let metadata = muxer
+            .create_media_segment_metadata(&[sample])
+            .expect("保護されたメディアセグメントを組み立てられること");
+        media.extend_from_slice(&metadata);
+        media.extend_from_slice(data);
+    }
+    let mut file = muxer
+        .init_segment_bytes()
+        .expect("保護された初期化セグメントを組み立てられること");
+    file.extend_from_slice(&media);
+    std::fs::write(path, file).expect("テスト用の保護された CMAF ファイルを書けること");
+    ProtectedCmafFixture {
+        pssh,
+        kid: KID,
+        ivs,
+    }
+}
+
+/// 録画した fMP4 を読み戻した 1 sample
+struct RecordedFmp4Sample {
+    /// トラック種別
+    kind: shiguredo_mp4::TrackKind,
+    /// エンコード済みペイロード
+    data: Vec<u8>,
+    /// CENC の per-sample 情報
+    encryption_info: Option<shiguredo_mp4::boxes::SampleEncryptionInfo>,
+    /// その sample の sample entry
+    sample_entry: Option<shiguredo_mp4::boxes::SampleEntry>,
+}
+
+/// 録画した fMP4 を読み戻した結果
+struct RecordedFmp4 {
+    /// init segment の pssh
+    pssh_boxes: Vec<shiguredo_mp4::boxes::PsshBox>,
+    /// トラック種別 (init segment の順)
+    tracks: Vec<shiguredo_mp4::TrackKind>,
+    /// サンプル列
+    samples: Vec<RecordedFmp4Sample>,
+}
+
+/// 録画した fMP4 を `Fmp4FileDemuxer` で読み戻す
+fn read_recorded_fmp4(path: &std::path::Path) -> RecordedFmp4 {
+    use shiguredo_mp4::demux::{DemuxError, Fmp4FileDemuxer, Input};
+
+    let bytes = std::fs::read(path).expect("録画した fMP4 を読めること");
+    let mut demuxer = Fmp4FileDemuxer::new();
+    let feed = |demuxer: &mut Fmp4FileDemuxer| {
+        while let Some(required) = demuxer.required_input() {
+            let start = required.position as usize;
+            let end = required
+                .size
+                .map(|size| start.saturating_add(size))
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
+            demuxer.handle_input(Input {
+                position: required.position,
+                data: bytes.get(start..end).unwrap_or(&[]),
+            });
+        }
+    };
+    feed(&mut demuxer);
+    let tracks = demuxer
+        .tracks()
+        .expect("録画した fMP4 のトラックを読めること")
+        .iter()
+        .map(|track| track.kind)
+        .collect();
+    let pssh_boxes = demuxer.pssh_boxes().to_vec();
+    let mut samples = Vec::new();
+    loop {
+        match demuxer.next_sample() {
+            Ok(Some(sample)) => {
+                let start = sample.data_offset as usize;
+                let end = start
+                    .checked_add(sample.data_size)
+                    .expect("sample の範囲が usize に収まること");
+                samples.push(RecordedFmp4Sample {
+                    kind: sample.track.kind,
+                    data: bytes
+                        .get(start..end)
+                        .expect("sample の範囲がファイル内にあること")
+                        .to_vec(),
+                    encryption_info: sample.encryption_info.clone(),
+                    sample_entry: sample.sample_entry.cloned(),
+                });
+            }
+            Ok(None) => break,
+            Err(DemuxError::InputRequired(_)) => feed(&mut demuxer),
+            Err(e) => panic!("録画した fMP4 を demux できること: {e}"),
+        }
+    }
+    RecordedFmp4 {
+        pssh_boxes,
+        tracks,
+        samples,
+    }
+}
+
 /// publisher のパイプラインを起動する
 fn spawn_publisher(config: moq_pub::cli::Config) -> Publisher {
     let shutdown = ShutdownController::new();
@@ -690,6 +908,113 @@ async fn start_subscriber(
                 tokio::time::sleep(RETRY_INTERVAL).await;
             }
         }
+    }
+}
+
+/// 保護された LOCMAF の subscriber を起動し、録画ファイルができるまで待つ
+///
+/// 保護された track は復号しないため映像フレームは届かない。購読と録画が始まったことは
+/// `--mp4` の出力ファイルが作られたことで判定する。録画ファイルは、録画する全 track の
+/// 最初の chunk が届いてから作られる。
+async fn start_protected_subscriber(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+    mp4_path: &std::path::Path,
+    publisher: &mut Publisher,
+) -> Subscriber {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    let mp4_path = mp4_path.to_string_lossy().to_string();
+    let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    loop {
+        let mut args = vec![
+            "--url",
+            url.as_str(),
+            "--transport",
+            transport,
+            "--no-audio",
+            "--mp4",
+            &mp4_path,
+        ];
+        if e2e_insecure() {
+            args.push("--insecure");
+        }
+        let config = moq_sub::cli::parse_args(&args)
+            .expect("subscriber のオプションを解釈できること")
+            .expect("subscriber の設定が返ること");
+
+        let (frame_tx, frames) = std::sync::mpsc::channel();
+        let (audio_tx, audio_frames) = std::sync::mpsc::channel();
+        let (player_stop, player_stop_rx) = tokio::sync::oneshot::channel();
+        let shutdown = ShutdownController::new();
+        let backlog = Arc::new(AtomicI64::new(0));
+        let target_latency_ms = Arc::new(AtomicI64::new(-1));
+        let video_subscribed = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(moq_sub::pipeline::run(
+            config,
+            moq_sub::pipeline::PipelineIo {
+                frame_tx,
+                audio_tx: audio_tx.into(),
+                display_backlog: Arc::clone(&backlog),
+                target_latency_ms,
+                video_subscribed,
+                player_stop: player_stop_rx,
+            },
+            tokio_metrics::TaskMonitor::new(),
+            shutdown.subscribe(),
+        ));
+
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if std::fs::metadata(mp4_path.as_str())
+                .map(|metadata| metadata.len() > 0)
+                .unwrap_or(false)
+            {
+                ready = true;
+                break;
+            }
+            if task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if ready {
+            // 最初の media segment が書かれてから停止できるよう、少しだけ受信を続ける
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return Subscriber {
+                shutdown,
+                task,
+                frames,
+                audio_frames,
+                _player_stop: player_stop,
+                backlog,
+                first_frame_size: None,
+                first_audio_params: None,
+                first_video_latency_us: None,
+                first_audio_latency_us: None,
+            };
+        }
+
+        // 起動に失敗した理由を残して再試行する
+        tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown.shutdown())
+            .await
+            .ok();
+        let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, task).await;
+        let last_error = match result {
+            Ok(Ok(Err(e))) => e.to_string(),
+            Ok(Err(e)) => format!("タスクが失敗しました: {e}"),
+            Ok(Ok(Ok(()))) => "録画ファイルが作られないまま終了しました".to_string(),
+            Err(_) => "タスクが終了しませんでした".to_string(),
+        };
+        if publisher.is_finished() {
+            let result = publisher.take_result().await;
+            panic!("subscriber が録画を開始できないうちに publisher が終了しました: {result:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "subscriber が {READY_TIMEOUT:?} 以内に録画を開始できませんでした (最後の失敗: {last_error})"
+        );
+        tokio::time::sleep(RETRY_INTERVAL).await;
     }
 }
 
@@ -870,6 +1195,99 @@ async fn publish_and_subscribe_locmaf_roundtrip() {
     // 5. どちらも graceful shutdown で正常終了する
     subscriber.stop().await;
     publisher.stop().await;
+}
+
+/// relay を介した保護された LOCMAF packaging の映像の往復を検証する
+///
+/// publisher は `--input-cmaf` で保護された fMP4 の映像トラックを LOCMAF packaging として
+/// 配信し、subscriber は catalog の `locmaf` track を購読して CENC のメタデータを保持したまま
+/// fragmented MP4 に録画する。保護された track は復号しないため、再生フレームではなく
+/// 録画した MP4 の `senc` / `tenc` / `pssh` を検証する。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_protected_locmaf_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("locmaf-cenc");
+    let dir = WorkDir::new("locmaf-cenc");
+    let cmaf_path = dir.path().join("input.mp4");
+    let mp4_path = dir.path().join("subscriber-locmaf-cenc.mp4");
+    let fixture = write_protected_locmaf_cmaf(&cmaf_path);
+
+    // 1. publisher を起動して、保護された LOCMAF packaging の PUBLISH を完了させる
+    let mut publisher = start_locmaf_publisher(&url, &transport, &namespace, &cmaf_path);
+
+    // 2. subscriber を起動し、保護された track の購読と録画の開始を待つ
+    let subscriber =
+        start_protected_subscriber(&url, &transport, &namespace, &mp4_path, &mut publisher).await;
+    assert!(
+        subscriber.frames.try_iter().next().is_none(),
+        "保護された track のフレームは送出されないこと"
+    );
+
+    // 3. どちらも graceful shutdown で正常終了する
+    subscriber.stop().await;
+    publisher.stop().await;
+
+    // 4. 録画した MP4 を読み戻し、CENC のメタデータを検証する
+    let recorded = read_recorded_fmp4(&mp4_path);
+    assert_eq!(
+        recorded.tracks,
+        vec![shiguredo_mp4::TrackKind::Video],
+        "保護された映像だけを fragmented MP4 に録画すること"
+    );
+    assert_eq!(
+        recorded.pssh_boxes,
+        vec![fixture.pssh.clone()],
+        "CMAF Header の pssh を init segment に引き継ぐこと"
+    );
+    assert!(
+        !recorded.samples.is_empty(),
+        "保護された sample を録画すること"
+    );
+    for sample in &recorded.samples {
+        assert_eq!(
+            sample.kind,
+            shiguredo_mp4::TrackKind::Video,
+            "保護された映像トラックの sample を録画すること"
+        );
+        let encryption_info = sample.encryption_info.as_ref().unwrap_or_else(|| {
+            panic!(
+                "保護された sample は暗号化情報を持つこと: {:?}",
+                sample.data
+            )
+        });
+        assert_eq!(
+            encryption_info.iv.len(),
+            8,
+            "tenc の per-sample IV サイズと同じ IV を持つこと"
+        );
+        assert!(
+            fixture.ivs.contains(&encryption_info.iv),
+            "入力の chunk の IV と同じ IV を持つこと: {:?}",
+            encryption_info.iv
+        );
+    }
+    let entry = recorded.samples[0]
+        .sample_entry
+        .as_ref()
+        .expect("最初の sample は CMAF Header の sample entry を持つこと");
+    let shiguredo_mp4::boxes::SampleEntry::Encv(encv_box) = entry else {
+        panic!("保護された映像の sample entry は encv であること: {entry:?}");
+    };
+    let tenc = encv_box
+        .sinf_box
+        .schi_box
+        .as_ref()
+        .and_then(|schi_box| schi_box.tenc_box.as_ref())
+        .expect("tenc を持つこと");
+    assert_eq!(tenc.default_is_protected, 1, "保護された track であること");
+    assert_eq!(
+        tenc.default_per_sample_iv_size, 8,
+        "入力の tenc の per-sample IV サイズを引き継ぐこと"
+    );
+    assert_eq!(tenc.default_kid, fixture.kid, "入力の KID を引き継ぐこと");
 }
 
 /// relay を介した datagram 音声の往復を検証する
@@ -1170,6 +1588,55 @@ mod tests {
             "前回の実行が残した成果物を持ち越さないこと"
         );
         assert!(second.path().exists(), "ディレクトリは作り直されること");
+    }
+
+    /// 保護された LOCMAF の CMAF fixture が実 fMP4 として読めること
+    ///
+    /// 実 relay が無い環境でも、E2E テストの入力が CENC のメタデータを持つ正しい fMP4 で
+    /// あることを固定する。録画した MP4 の検証に使う `read_recorded_fmp4` そのものの
+    /// 動作確認にもなる。
+    #[test]
+    fn protected_cmaf_fixture_is_well_formed() {
+        let dir = WorkDir::new("protected-cmaf-fixture");
+        let path = dir.path().join("input.mp4");
+        let fixture = write_protected_locmaf_cmaf(&path);
+        let recorded = read_recorded_fmp4(&path);
+        assert_eq!(
+            recorded.tracks,
+            vec![shiguredo_mp4::TrackKind::Video],
+            "映像 1 track の fMP4 であること"
+        );
+        assert_eq!(
+            recorded.pssh_boxes,
+            vec![fixture.pssh.clone()],
+            "init segment に pssh を持つこと"
+        );
+        assert_eq!(recorded.samples.len(), 2, "2 sample を持つこと");
+        for (sample, iv) in recorded.samples.iter().zip(&fixture.ivs) {
+            let encryption_info = sample
+                .encryption_info
+                .as_ref()
+                .expect("各 sample は暗号化情報を持つこと");
+            assert_eq!(&encryption_info.iv, iv, "per-sample IV を保持していること");
+        }
+        let entry = recorded.samples[0]
+            .sample_entry
+            .as_ref()
+            .expect("最初の sample は sample entry を持つこと");
+        let shiguredo_mp4::boxes::SampleEntry::Encv(encv_box) = entry else {
+            panic!("保護された映像の sample entry は encv であること: {entry:?}");
+        };
+        let tenc = encv_box
+            .sinf_box
+            .schi_box
+            .as_ref()
+            .and_then(|schi_box| schi_box.tenc_box.as_ref())
+            .expect("tenc を持つこと");
+        assert_eq!(tenc.default_kid, fixture.kid, "KID を持つこと");
+        assert_eq!(
+            tenc.default_per_sample_iv_size, 8,
+            "per-sample IV サイズを持つこと"
+        );
     }
 
     /// 遅延の p95 が外れ値 1 件で上限を超えないこと

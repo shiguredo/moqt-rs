@@ -1,7 +1,7 @@
 # moq-sub の LOCMAF で CENC のメタデータを扱う
 
 - Created: 2026-12-02
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -192,3 +192,16 @@ LOCMAF は CENC の per-sample メタデータを locmafHeader の field とし�
 - `cenc` / `cbcs` 以外の scheme (`cbc1` / `cens`)。CMSF-01 §4.1.1.3 の許容値にないため、カタログの decode の段階で 0470 が拒否する。本 issue では追加対応しない。
 - カタログの `pssh` による init segment の補完。CMAF Header の `pssh` を正とする。
 - 0 でない composition offset を持つ track。0478 の規則で対応外になり、録画されない。
+
+## 解決方法
+
+moq-sub で保護された LOCMAF の track を購読し、CENC のメタデータを保持したまま fragmented MP4 へ録画できるようにした。復号は行わない。
+
+- `select_track` から `contentProtectionRefIDs` の除外を外し、保護判定を呼び出し側に移した。カタログの `contentProtectionRefIDs` と CMAF Header の `tenc` / `schm` の両方で保護を判定し、片方だけの保護と scheme の不一致は警告つきで購読対象から外す
+- `decode_init_segment` で `Encv` / `Enca` を受理し、`frma` から内側の codec を判定してカタログの codec と照合する。`sinf` / `schm` / `schi` / `tenc` から `LocmafTencDefaults` を組み立て、保護された track では avcC / hvcC のパラメータセットを検査しない
+- 再構成した CMAF chunk を demux した `Sample::encryption_info` を `LocmafSample` に保持し、録画へ引き継ぐ。`senc` / `saiz` / `saio` の再構成は `LocmafChunk::reconstruct` に任せる
+- 保護された track を含む録画だけ fragmented MP4 に切り替え、`Fmp4SegmentMuxer` と `SegmentMuxerOptions::pssh_boxes` で `tenc` 付きの sample entry と `pssh` を書く。全 track の最初の chunk が揃うまでファイルを作らず、待ち続けて上限に達した場合は欠落した track を持つ録画を作らずに失敗させる
+- 録画する track の CMAF Header の `pssh` を映像、音声の順に和集合にして init segment へ書く。カタログの `pssh` は使わず、CMAF Header を正とする
+- fragmented 録画では `loc` の track を録画対象から外す。保護された track は復号も再生もせず、映像と音声のデコーダを作らない
+- 保持した chunk を track ごとに DTS の昇順へ並べ替えてから書き、到着順の逆転で tfdt がソースと逆転しないようにした
+- 実 fMP4・実録画器・`Fmp4FileDemuxer` を使う単体テストと、moq-pub の保護 LOCMAF 配信を送信側に使う `#[ignore]` 付きの E2E テストを追加した

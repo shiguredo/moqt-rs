@@ -12,6 +12,9 @@ catalog の packaging が `locmaf` の映像 / 音声トラックも購読でき
 `initRef` の inline な `initDataList` entry から CMAF Header を受け取り、Object を CMAF
 chunk に戻して sample 単位で再生と `--mp4` 録画に載せる。
 
+CENC で保護された LOCMAF の track も購読できる。保護された track は復号しないため再生せず、
+`--mp4` では暗号化された sample のまま fragmented MP4 に録画する。
+
 AAC-LC は macOS の Audio Toolbox、H.264 / H.265 は macOS の Video Toolbox を使うため macOS 限定である。
 VP8 / VP9 は libvpx を使う (Windows は x86_64-pc-windows-msvc のみ対応する)。
 
@@ -103,7 +106,7 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --re
 | `--no-audio` | | 音声トラックの購読を無効化する |
 | `--audio-output-device` | `default` | 音声の出力先。`none` はスピーカーへ出力せず受信とデコードだけを続ける (`default` と `none` のみ対応) |
 | `--audio-min-delay-ms` | `50` | 音声の待ち時間の下限 (0〜100 ms)。到着の揺らぎと実出力の先行量から決まる自動予算の下限になる |
-| `--mp4` | | 受信した音声 / 映像を MP4 ファイルへ保存する (再エンコードせずに mux する。loc packaging の音声は Opus のみで、AAC-LC のトラックでは音声を録画せず警告する。locmaf packaging のトラックは CMAF Header の sample entry をそのまま使うため VP8 / VP9 / AAC-LC も録画する。既存ファイルは上書きし、音声は subgroup stream と datagram のどちらで届いても保存する) |
+| `--mp4` | | 受信した音声 / 映像を MP4 ファイルへ保存する (再エンコードせずに mux する。loc packaging の音声は Opus のみで、AAC-LC のトラックでは音声を録画せず警告する。locmaf packaging のトラックは CMAF Header の sample entry をそのまま使うため VP8 / VP9 / AAC-LC も録画する。保護 track を含む録画は fragmented MP4 になる。既存ファイルは上書きし、音声は subgroup stream と datagram のどちらで届いても保存する) |
 | `--no-play` | | 再生を行わない (SDL を初期化せず、デコードもしない) |
 | `--subscribe-tracks` | | namespace prefix の SUBSCRIBE_TRACKS を送り、publisher からの PUBLISH を受理する。受信した Object は再生に使わず読み捨てる (catalog からの購読は変わらない) |
 | `--rendezvous-timeout-ms` | `10000` | SUBSCRIBE に載せる `RENDEZVOUS_TIMEOUT` (0〜25000 ms)。publisher がまだ居ない track への購読を relay が保持する時間 (draft-ietf-moq-transport-23 §9.19.6)。0 は待たずに `DOES_NOT_EXIST` を返させる指定であり、既定の 10 秒は publisher の起動が購読より遅れる場合に備える |
@@ -234,14 +237,18 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
 
 - `packagingMetadata` の `version` が `0.4` と一致する track だけを購読する。version が無い
   track と一致しない track は購読せず、英語の警告を catalog ごとに 1 回出す
-- `contentProtectionRefIDs` を持つ track は購読しない (CENC のメタデータは扱わない)。英語の
-  警告を catalog ごとに 1 回出す
+- `contentProtectionRefIDs` を持つ track も購読する。カタログの `scheme` と CMAF Header の
+  `schm.scheme_type` が一致することを確かめる。カタログと CMAF Header の片方だけが保護を
+  示す track と、scheme が一致しない track は購読対象から外し、英語の警告を 1 回出す
+- 保護された track は復号できないため再生しない。デコーダも生成せず、フレームも送出しない。
+  購読と `--mp4` 録画だけを行う
 - `initRef` が inline の `initDataList` entry を指す track だけを購読する。inline 以外を指す
   track は CMAF Header を取得できないため購読対象から外し、英語の警告を 1 回出す
 - LOCMAF は `streamMapping` を定義しないため解釈せず、group モードとして受信する
 - CMAF Header の moov は単一の trak を持ち、trex の track_ID が一致し、stsd の entry が
   catalog の codec と一致することを起動時に検査する。満たさない場合は英語のエラーで起動を
-  失敗させる
+  失敗させる。保護された track の sample entry (`Encv` / `Enca`) は内側の codec を `sinf` の
+  `frma` から判定する。復号しないため、内側の avcC / hvcC のパラメータセットは検査しない
 - Object は full / delta の参照状態を group ごとに適用して CMAF chunk に戻し、
   `Fmp4SegmentDemuxer` で sample を取り出す。Object ID の飛びを検出したら参照状態を捨て、
   次の full chunk または rawBoxes Object から再開する
@@ -255,9 +262,27 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
 - LOCMAF は Datagram Delivery Mode を使わないため、`locmaf` の track の Object が datagram で
   届いた場合は破棄し、英語の警告をトラックごとに 1 回出す
 
-`--mp4` 録画では、再構成した CMAF chunk を demux した sample を sample ごとに書き、CMAF
-Header の stsd の sample entry をそのまま使う。そのため locmaf packaging の track は VP8 / VP9 /
-AAC-LC も録画できる。
+`--mp4` 録画では、再構成した CMAF chunk を demux した sample を書き、CMAF Header の stsd の
+sample entry をそのまま使う。そのため locmaf packaging の track は VP8 / VP9 / AAC-LC も
+録画できる。
+
+録画する track に CENC で保護されたものが 1 つも含まれない場合は、非 fragmented MP4 の経路を
+そのまま使う。保護された track を含む場合は fragmented MP4 に切り替え、次の CENC の
+メタデータを引き継ぐ。
+
+- `senc` / `saiz` / `saio` は、再構成した CMAF chunk を `Fmp4SegmentDemuxer` で demux した
+  per-sample の暗号化情報 (`iv` / `subsamples`) をそのまま録画器へ渡し、fragmented MP4 の
+  moof に書く
+- `tenc` と `Encv` / `Enca` の sample entry は CMAF Header の stsd をそのまま使う
+- `pssh` は録画する track の CMAF Header のものを init segment に引き継ぐ。複数 track が
+  ある場合は box の bytes が同一のものだけを除いた和集合にする。カタログの `pssh` は
+  Base64 文字列であり init segment の box と同一とは限らないため使わない
+- fragmented MP4 の録画対象は LOCMAF の track に限る。録画する track に `loc` packaging の
+  track が混ざる場合は、その track を録画対象から外して英語の警告を 1 回出す
+
+録画のファイルは、録画する全 track の最初の chunk が届いてから作られる (届かないまま保持した chunk が上限に達した場合は、欠落した track を持つ録画を作らずに失敗する)。A/V の開始時刻は
+既存の非 fragmented MP4 の経路と同じ規則で、基準時刻より遅れて始まる track の最初の sample の
+尺に開始の差を加えて揃える。
 
 ## ログ
 

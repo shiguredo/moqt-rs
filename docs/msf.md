@@ -142,6 +142,16 @@ CENC の signaling を型として扱う。暗号化・復号そのものは範�
 - delta update の root に `contentProtections` があるカタログは拒否する。§4.1.1 はこれを root field とし、MSF-02 §5.3 は delta update に他の Root Catalog fields を含めることを禁じている
 - `Debug` は `laURL` / `certURL` の `url` と `pssh` の値を伏せ、バイト長だけを表示する。URL は認証トークンを含み得るためで、`connectionURI` / `trackBaseKey` / `authInfo` と同じ扱いである
 
+#### moq-sub の受信側の判断
+
+ライブラリは CENC の signaling を型として扱い、保護された track の購読可否は購読側が決める。moq-sub は次の判断をする。
+
+- 保護された LOCMAF の track を購読対象に含める。カタログの `contentProtectionRefIDs` と CMAF Header の `tenc.default_is_protected` の両方が保護を示す track だけを購読し、片方だけが保護を示す track と、`scheme` が `schm.scheme_type` と一致しない track は購読対象から外して英語の警告を 1 回出す。`scheme` の許容値は §4.1.1.3 の `cenc` / `cbcs` だけである
+- 保護された track は復号できないため再生しない。デコーダを生成せず、フレームも送出しない。購読と `--mp4` 録画だけを行う
+- `senc` / `saiz` / `saio` は、再構成した CMAF chunk を `Fmp4SegmentDemuxer` で demux した per-sample の暗号化情報 (`iv` / `subsamples`) を fragmented MP4 の moof にそのまま書く。`tenc` と sample entry (`Encv` / `Enca`) は CMAF Header の stsd をそのまま使う
+- `pssh` は CMAF Header のものだけを init segment に引き継ぐ。複数 track がある場合は box の bytes が同一のものだけを除いた和集合にする。カタログの `pssh` は Base64 文字列であり init segment の box と同一とは限らないため使わない
+- 録画する track に保護されたものが含まれる場合だけ fragmented MP4 にし、含まれない場合は非 fragmented MP4 の経路を変えない。fragmented MP4 に載せられるのは LOCMAF の track だけであり、`loc` packaging の track が混ざる場合はその track を録画対象から外す
+
 ### 実装しない CMSF のフィールド
 
 - §4.1.1.4.4 (Authorization URL) と §4.1.1.4.6 (Robustness) は JSON key 名を定めていないため実装しない。未知 key として無視する
