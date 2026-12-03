@@ -58,7 +58,7 @@ use crate::catalog;
 use crate::cli::{Config, VideoCodec};
 use crate::cmaf::{CmafAudioReader, CmafVideoReader, LocmafInput};
 use crate::datagram_writer::DatagramWriter;
-use crate::drm::DrmOptions;
+use crate::drm::{self, DrmOptions};
 use shiguredo_moqt::playout::publish_catch_up::{
     AudioPublishCatchUp, AudioPublishCatchUpChunk, AudioPublishCatchUpFrame,
     AudioPublishCatchUpSendComplete, AudioPublishCatchUpSendStart, AudioPublishCatchUpStats,
@@ -495,6 +495,11 @@ struct CatalogAudioTrack {
     bitrate: u32,
     /// Object に Audio Config を載せるか (catalog の initRef の判定に使う)
     audio_config_in_objects: bool,
+    /// この track が参照する Content Protection エントリの `refID`
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された track だけが
+    /// root の entry を参照する。平文の track は `None`。
+    content_protection_ref_ids: Option<Vec<String>>,
 }
 
 impl CatalogContext {
@@ -528,6 +533,7 @@ impl CatalogContext {
             channel_config: &audio.channel_config,
             bitrate: audio.bitrate,
             audio_config_in_objects: audio.audio_config_in_objects,
+            content_protection_ref_ids: audio.content_protection_ref_ids.clone(),
         });
         (video, audio)
     }
@@ -1235,8 +1241,8 @@ fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
         None => None,
     };
     // CMAF 入力も接続前にファイルを読み込んで走査する。DRM のオプションは保護された
-    // 映像 track の Content Protection entry にだけ使い、GOAWAY 移行後のカタログ再構築でも
-    // 同じ値を使えるよう CatalogContext へ渡す
+    // 映像 / 音声 track の Content Protection entry に使い、GOAWAY 移行後のカタログ再構築
+    // でも同じ値を使えるよう CatalogContext へ渡す
     let drm = DrmOptions {
         system: config.drm_system,
         la_url: config.drm_la_url.as_deref(),
@@ -1247,7 +1253,7 @@ fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
     };
     // CMAF 音声入力も接続前にファイルを読み込んで走査する
     let cmaf_audio_reader: Option<CmafAudioReader> = match config.input_cmaf_audio.as_deref() {
-        Some(path) => Some(CmafAudioReader::open(path)?),
+        Some(path) => Some(CmafAudioReader::open(path, drm)?),
         None => None,
     };
     // MP4 再エンコードも接続前にファイルを読み込んで検証する
@@ -1295,18 +1301,39 @@ fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
     }
     // DRM オプションは保護された track にだけ意味を持つ。映像と音声の両方を開いた後に
     // 1 回だけ警告する (track ごとに警告すると、保護された映像 + 平文の音声という構成で
-    // 実際には使われているオプションを「無視した」と誤って伝える)
+    // 実際には使われているオプションを「無視した」と誤って伝える)。どちらかの track が
+    // 保護されていれば、オプションはその track に使われているため警告しない
     let drm_ignored = cmaf_reader
         .as_ref()
         .is_some_and(|reader| reader.drm_options_were_ignored())
         || cmaf_audio_reader
             .as_ref()
             .is_some_and(|reader| reader.drm_options_were_ignored());
-    if drm_ignored {
+    let any_protected = cmaf_reader
+        .as_ref()
+        .is_some_and(|reader| !reader.content_protections().is_empty())
+        || cmaf_audio_reader
+            .as_ref()
+            .is_some_and(|reader| !reader.content_protections().is_empty());
+    if drm_ignored && !any_protected {
         tracing::warn!(
             "Ignoring --drm-system and --drm-la-url because the input tracks are not protected"
         );
     }
+    // 映像と音声で DRM システムが異なる入力に `--drm-la-url` を指定した場合は、接続前に
+    // ここで検出する (入力だけで決まる不正を relay の接続可否に依存せず報告するため)。
+    // カタログの組み立てでも同じ関数を通すが、値は同じなので二重の検査にはならない
+    drm::concatenate_content_protections(
+        cmaf_reader
+            .as_ref()
+            .map(|reader| reader.content_protections())
+            .unwrap_or_default(),
+        cmaf_audio_reader
+            .as_ref()
+            .map(|reader| reader.content_protections())
+            .unwrap_or_default(),
+        drm,
+    )?;
 
     // 再エンコードで映像を配信しない場合、配信できるトラックが無ければエラーにする
     if config.input_mp4_reencode.is_some()
@@ -5533,13 +5560,41 @@ struct CatalogTracks {
 ///
 /// エンコーダは `Sync` ではないため、非同期のカタログ送信へはエンコーダの参照ではなく
 /// 組み立て済みの値を渡す (async fn の引数に残すと `run` の future が `Send` にならない)。
+///
+/// Content Protection は映像と音声の entry を連結したものをカタログ root に載せる
+/// (draft-ietf-moq-cmsf-01 §4.1.1)。保護された track が 1 つも無ければ空になる。
+///
+/// # Errors
+///
+/// - 映像と音声で DRM システムが異なる入力に `--drm-system` 未指定の `--drm-la-url` を
+///   指定した ([`drm::concatenate_content_protections`] を参照)
 fn prepare_catalog_tracks(
     config: &Config,
     inputs: &PreparedInputs,
     video: &PreparedVideoEncoder,
     audio: &PreparedAudioEncoder,
-) -> CatalogTracks {
-    CatalogTracks {
+) -> Result<CatalogTracks> {
+    // 保護された CMAF 入力だけが Content Protection を持つ。映像と音声の両方が保護されて
+    // いる場合も、root の contentProtections に両方の entry を並べ、各 track は自分の
+    // refID だけを参照する。異なる DRM システムをまたぐ `--drm-la-url` の検査は
+    // 連結時点で行う
+    let content_protections = drm::concatenate_content_protections(
+        inputs
+            .cmaf_reader
+            .as_ref()
+            .map(|reader| reader.content_protections())
+            .unwrap_or_default(),
+        inputs
+            .cmaf_audio_reader
+            .as_ref()
+            .map(|reader| reader.content_protections())
+            .unwrap_or_default(),
+        DrmOptions {
+            system: config.drm_system,
+            la_url: config.drm_la_url.as_deref(),
+        },
+    )?;
+    Ok(CatalogTracks {
         video: if let Some(reader) = inputs.cmaf_reader.as_ref() {
             // CMAF 入力は LOCMAF packaging で配信する。カタログには CMAF Header を
             // inline の initDataList entry として載せるため、init segment を保持する
@@ -5621,6 +5676,11 @@ fn prepare_catalog_tracks(
                 bitrate: info.bitrate_kbps,
                 // LOCMAF の Object に Audio Config を載せない
                 audio_config_in_objects: false,
+                // 保護された音声の CMAF 入力では、CMAF Header の pssh から作った
+                // Content Protection の entry を参照する (draft-ietf-moq-cmsf-01 §4.1.2)
+                content_protection_ref_ids: reader
+                    .content_protection_ref_ids()
+                    .map(<[String]>::to_vec),
             })
         } else {
             audio.encoder.as_ref().map(|enc| CatalogAudioTrack {
@@ -5632,15 +5692,12 @@ fn prepare_catalog_tracks(
                 bitrate: config.audio_bitrate,
                 // Opus (OpusHead) / AAC (AudioSpecificConfig) とも、Audio Config を Object に載せる
                 audio_config_in_objects: true,
+                // エンコーダ経路は CENC で保護しない
+                content_protection_ref_ids: None,
             })
         },
-        // 保護された CMAF 入力だけが Content Protection を持つ
-        content_protections: inputs
-            .cmaf_reader
-            .as_ref()
-            .map(|reader| reader.content_protections().to_vec())
-            .unwrap_or_default(),
-    }
+        content_protections,
+    })
 }
 
 /// MSF カタログを組み立てて送信する
@@ -6291,7 +6348,7 @@ pub async fn run(
     let catalog = prepare_catalog(
         &config,
         &mut connected,
-        prepare_catalog_tracks(&config, &inputs, &video, &audio),
+        prepare_catalog_tracks(&config, &inputs, &video, &audio)?,
     )
     .await?;
 
@@ -9315,6 +9372,7 @@ mod tests {
                     samplerate: AUDIO_SAMPLE_RATE,
                     channel_config: AUDIO_CHANNEL_CONFIG.to_string(),
                     audio_config_in_objects: true,
+                    content_protection_ref_ids: None,
                     bitrate: 64,
                 }),
                 content_protections: Vec::new(),
@@ -9383,6 +9441,7 @@ mod tests {
                     samplerate: AUDIO_SAMPLE_RATE,
                     channel_config: AUDIO_CHANNEL_CONFIG.to_string(),
                     audio_config_in_objects: true,
+                    content_protection_ref_ids: None,
                     bitrate: 64,
                 }),
                 content_protections: Vec::new(),
@@ -9514,6 +9573,7 @@ mod tests {
                     channel_config: "1".to_string(),
                     bitrate: 64,
                     audio_config_in_objects: false,
+                    content_protection_ref_ids: None,
                 }),
                 content_protections: Vec::new(),
             };
@@ -9635,6 +9695,7 @@ mod tests {
                     channel_config: "1".to_string(),
                     bitrate: 64,
                     audio_config_in_objects: true,
+                    content_protection_ref_ids: None,
                 }),
                 content_protections: Vec::new(),
             };
@@ -11278,9 +11339,10 @@ mod tests {
         use shiguredo_mp4::bitstream::av1::{
             Av1SampleEntryConfig, build_av01_box_from_config_obus,
         };
+        use shiguredo_mp4::bitstream::opus::{ChannelCount, OpusSampleEntryConfig, build_opus_box};
         use shiguredo_mp4::boxes::{
-            Brand, EncvBox, FrmaBox, PsshBox, SampleEncryptionInfo, SampleEntry, SchiBox, SchmBox,
-            SinfBox, StypBox, TencBox, UnknownBox, VisualSampleEntryFields,
+            Brand, EncaBox, EncvBox, FrmaBox, PsshBox, SampleEncryptionInfo, SampleEntry, SchiBox,
+            SchmBox, SinfBox, StypBox, TencBox, UnknownBox, VisualSampleEntryFields,
         };
         use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Mp4FileMuxer, Sample, SegmentMuxerOptions};
         use shiguredo_mp4::{Decode, Encode, TrackKind};
@@ -11431,6 +11493,9 @@ mod tests {
         /// テストプロセスで 1 度だけ購読を設定する。全テストのログが流れるため、待つ側は
         /// 目的のメッセージだけを選ぶ。run を起動する前に呼ぶこと (購読開始より前のログは
         /// 届かない)。
+        /// DRM の警告を見るテストを直列化するためのロック
+        static DRM_LOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
         fn subscribe_run_logs() -> tokio::sync::broadcast::Receiver<String> {
             use std::sync::OnceLock;
 
@@ -12296,12 +12361,6 @@ mod tests {
         /// (ISO/IEC 23001-7:2023 6 / 8.1)。sample は per-sample IV (8 バイト) を持つ
         /// cenc の chunk 1 つである。
         fn write_protected_cmaf_fixture(path: &Path) -> Vec<u8> {
-            /// 入力のタイムスケール (90 kHz)
-            const TIMESCALE: u32 = 90_000;
-            /// 1 sample の尺 (30 fps)
-            const SAMPLE_DURATION: u32 = 3_000;
-            /// テストで使う KID
-            const KID: [u8; 16] = [0x11; 16];
             /// テストで使う Widevine の system ID
             ///
             /// draft-ietf-moq-cmsf-01 (Content Protection) §4.1.1.4.1 Table 4 の値である。
@@ -12309,6 +12368,21 @@ mod tests {
                 0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d,
                 0x21, 0xed,
             ];
+            write_protected_cmaf_fixture_with_system(path, WIDEVINE_SYSTEM_ID)
+        }
+
+        /// テスト用の保護された fMP4 (CMAF) fixture を、pssh の system ID を指定して
+        /// 書き出す
+        fn write_protected_cmaf_fixture_with_system(
+            path: &Path,
+            pssh_system_id: [u8; 16],
+        ) -> Vec<u8> {
+            /// 入力のタイムスケール (90 kHz)
+            const TIMESCALE: u32 = 90_000;
+            /// 1 sample の尺 (30 fps)
+            const SAMPLE_DURATION: u32 = 3_000;
+            /// テストで使う KID
+            const KID: [u8; 16] = [0x11; 16];
 
             let av01_box = build_av01_box_from_config_obus(
                 AV1_CONFIG_OBUS,
@@ -12362,7 +12436,7 @@ mod tests {
             let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
                 pssh_boxes: vec![PsshBox {
                     version: 0,
-                    system_id: WIDEVINE_SYSTEM_ID,
+                    system_id: pssh_system_id,
                     kids: Vec::new(),
                     data: b"widevine".to_vec(),
                 }],
@@ -12396,6 +12470,111 @@ mod tests {
             file_bytes.extend_from_slice(data);
             std::fs::write(path, &file_bytes).expect("保護された CMAF ファイルを書き込めること");
             file_bytes
+        }
+
+        /// テスト用の保護された音声 fMP4 (CMAF) fixture を書き出す
+        ///
+        /// 実 Opus の sample entry を `Enca` で保護し、`sinf` / `schm` / `schi` / `tenc` と
+        /// Widevine の pssh を持つ init segment を `Fmp4SegmentMuxer` で組み立てる。sample は
+        /// per-sample IV (8 バイト) を持つ cenc の 2 chunk である。
+        fn write_protected_cmaf_audio_fixture(path: &Path) {
+            /// 入力のタイムスケール (48 kHz)
+            const TIMESCALE: u32 = 48_000;
+            /// 1 sample の尺 (Opus の 20 ms)
+            const SAMPLE_DURATION: u32 = 960;
+            /// テストで使う KID
+            const KID: [u8; 16] = [0x22; 16];
+            /// テストで使う Widevine の system ID
+            ///
+            /// draft-ietf-moq-cmsf-01 (Content Protection) §4.1.1.4.1 Table 4 の値である。
+            const WIDEVINE_SYSTEM_ID: [u8; 16] = [
+                0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d,
+                0x21, 0xed,
+            ];
+
+            let opus_box = build_opus_box(&OpusSampleEntryConfig {
+                channel_count: ChannelCount::Mono,
+                pre_skip: 312,
+                input_sample_rate: TIMESCALE,
+                output_gain: 0,
+            });
+            // 保護された sample entry の内側のコーデックの設定 box は `unknown_boxes` に置く
+            let dops_bytes = opus_box
+                .dops_box
+                .encode_to_vec()
+                .expect("dOps box をエンコードできること");
+            let (dops_box, _) = UnknownBox::decode(&dops_bytes).expect("dOps box を読めること");
+            let entry = SampleEntry::Enca(EncaBox {
+                audio: opus_box.audio,
+                sinf_box: SinfBox {
+                    frma_box: FrmaBox {
+                        data_format: *b"Opus",
+                    },
+                    schm_box: Some(SchmBox {
+                        scheme_type: *b"cenc",
+                        scheme_version: 0x0001_0000,
+                        scheme_uri: None,
+                    }),
+                    schi_box: Some(SchiBox {
+                        tenc_box: Some(TencBox {
+                            default_is_protected: 1,
+                            default_per_sample_iv_size: 8,
+                            default_kid: KID,
+                            default_constant_iv: None,
+                            default_crypt_byte_block: None,
+                            default_skip_byte_block: None,
+                        }),
+                        unknown_boxes: Vec::new(),
+                    }),
+                    unknown_boxes: Vec::new(),
+                },
+                unknown_boxes: vec![dops_box],
+            });
+            let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+                pssh_boxes: vec![PsshBox {
+                    version: 0,
+                    system_id: WIDEVINE_SYSTEM_ID,
+                    kids: Vec::new(),
+                    data: b"widevine".to_vec(),
+                }],
+                ..Default::default()
+            })
+            .expect("pssh 付きの fMP4 muxer を作成できること");
+            let timescale = NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること");
+            let mut media = Vec::new();
+            for (index, (keyframe, data)) in
+                [(true, b"opus0".as_slice()), (false, b"opus1".as_slice())]
+                    .into_iter()
+                    .enumerate()
+            {
+                let sample = Sample {
+                    track_kind: TrackKind::Audio,
+                    sample_entry: (index == 0).then(|| entry.clone()),
+                    keyframe,
+                    timescale,
+                    duration: SAMPLE_DURATION,
+                    composition_time_offset: None,
+                    data_offset: 0,
+                    data_size: data.len(),
+                    encryption_info: Some(SampleEncryptionInfo {
+                        iv: vec![index as u8 + 1; 8],
+                        subsamples: Vec::new(),
+                        kid: None,
+                        constant_iv: None,
+                    }),
+                };
+                let metadata = muxer
+                    .create_media_segment_metadata(&[sample])
+                    .expect("保護された音声のメディアセグメントを組み立てられること");
+                media.extend_from_slice(&metadata);
+                media.extend_from_slice(data);
+            }
+            let mut file_bytes = muxer
+                .init_segment_bytes()
+                .expect("保護された音声の初期化セグメントを組み立てられること");
+            file_bytes.extend_from_slice(&media);
+            std::fs::write(path, &file_bytes)
+                .expect("保護された音声の CMAF ファイルを書き込めること");
         }
 
         /// 指定した番号の moof の直後に free box を挿入し、moof と mdat の間に box が
@@ -13464,7 +13643,8 @@ mod tests {
                 config_bytes: None,
             };
 
-            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio);
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+                .expect("カタログのトラックを組み立てられること");
             assert_eq!(
                 tracks.content_protections.len(),
                 1,
@@ -13554,7 +13734,8 @@ mod tests {
                 "生成したカタログが往復すること"
             );
 
-            let plain_tracks = prepare_catalog_tracks(&plain_config, &plain_inputs, &video, &audio);
+            let plain_tracks = prepare_catalog_tracks(&plain_config, &plain_inputs, &video, &audio)
+                .expect("平文のカタログのトラックを組み立てられること");
             assert!(
                 plain_tracks.content_protections.is_empty(),
                 "平文の配信は Content Protection を持たないこと"
@@ -13610,7 +13791,8 @@ mod tests {
                 timescale: None,
                 config_bytes: None,
             };
-            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio);
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+                .expect("カタログのトラックを組み立てられること");
             assert_eq!(
                 tracks.content_protections.len(),
                 1,
@@ -13705,7 +13887,8 @@ mod tests {
             ]);
             let plain_inputs = prepare_inputs(&mut plain_config)
                 .expect("平文の CMAF と DRM オプションを扱えること");
-            let plain_tracks = prepare_catalog_tracks(&plain_config, &plain_inputs, &video, &audio);
+            let plain_tracks = prepare_catalog_tracks(&plain_config, &plain_inputs, &video, &audio)
+                .expect("平文のカタログのトラックを組み立てられること");
             assert!(
                 plain_tracks.content_protections.is_empty(),
                 "保護されていない track では Content Protection を作らないこと"
@@ -13741,7 +13924,8 @@ mod tests {
                 reencode_reader: None,
                 cmaf_reader: None,
                 cmaf_audio_reader: Some(
-                    CmafAudioReader::open(fixture.path()).expect("音声の CMAF を開けること"),
+                    CmafAudioReader::open(fixture.path(), DrmOptions::default())
+                        .expect("音声の CMAF を開けること"),
                 ),
             };
             // CMAF 音声入力はエンコーダを使わないため、カタログに使う値だけを埋める
@@ -13760,7 +13944,8 @@ mod tests {
                 config_bytes: None,
             };
 
-            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio);
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+                .expect("カタログのトラックを組み立てられること");
             assert!(
                 tracks.video.is_none(),
                 "音声だけの入力は映像トラックを載せないこと"
@@ -13795,6 +13980,10 @@ mod tests {
             assert!(
                 !catalog_audio.audio_config_in_objects,
                 "Audio Config を Object property で送らないこと"
+            );
+            assert!(
+                catalog_audio.content_protection_ref_ids.is_none(),
+                "保護されていない音声 track は contentProtectionRefIDs を持たないこと"
             );
 
             // 生成した track をカタログ JSON に通し、映像なしの音声だけのカタログとして
@@ -13834,6 +14023,312 @@ mod tests {
             );
         }
 
+        /// `--input-cmaf-audio` の保護された音声 track が Content Protection をカタログへ
+        /// 渡すこと
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections) / §4.1.2 (Content Protection
+        /// Reference IDs): 保護された音声 track は、CMAF Header の pssh から組み立てた entry を
+        /// root に載せ、`contentProtectionRefIDs` で参照する。refID は映像と衝突しない
+        /// `cp-audio-` prefix を使う。
+        #[test]
+        fn prepare_catalog_tracks_uses_the_protected_cmaf_audio_track() {
+            let fixture = TempMp4::new("cmaf-audio-protected");
+            write_protected_cmaf_audio_fixture(fixture.path());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&["--input-cmaf-audio", fixture_path]);
+            let inputs =
+                prepare_inputs(&mut config).expect("保護された音声の CMAF を準備できること");
+            // CMAF 音声入力はエンコーダを使わないため、カタログに使う値だけを埋める
+            let video = PreparedVideoEncoder {
+                encoder: None,
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 0,
+                encode_height: 0,
+                encode_fps: 0,
+            };
+            let audio = PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: None,
+                timescale: None,
+                config_bytes: None,
+            };
+
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+                .expect("保護された音声のカタログのトラックを組み立てられること");
+            assert_eq!(
+                tracks.content_protections.len(),
+                1,
+                "pssh ごとに 1 つの Content Protection を持つこと"
+            );
+            let entry = &tracks.content_protections[0];
+            assert_eq!(
+                entry.ref_id, "cp-audio-0",
+                "音声の refID が映像と衝突しない prefix であること"
+            );
+            assert_eq!(
+                entry.default_kids,
+                vec!["22222222-2222-2222-2222-222222222222".to_string()],
+                "defaultKID が tenc の KID の UUID 表記であること"
+            );
+            assert_eq!(
+                entry.scheme.as_str(),
+                "cenc",
+                "schm の scheme_type が scheme に載ること"
+            );
+            assert_eq!(
+                entry.drm_system.system_id, "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+                "systemID が pssh の system ID の UUID 表記であること"
+            );
+            // pssh は入力の PSSH box を再エンコードした Base64 である
+            use base64ct::{Base64, Encoding};
+
+            let pssh_base64 = entry
+                .drm_system
+                .pssh
+                .as_deref()
+                .expect("保護された音声 track は pssh を持つこと");
+            let pssh_bytes =
+                Base64::decode_vec(pssh_base64).expect("カタログの pssh が Base64 であること");
+            let (decoded_pssh, _) = shiguredo_mp4::boxes::PsshBox::decode(&pssh_bytes)
+                .expect("カタログの pssh が PSSH box として decode できること");
+            assert_eq!(
+                decoded_pssh,
+                PsshBox {
+                    version: 0,
+                    system_id: [
+                        0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc,
+                        0xd5, 0x1d, 0x21, 0xed
+                    ],
+                    kids: Vec::new(),
+                    data: b"widevine".to_vec(),
+                },
+                "カタログの pssh が入力の PSSH box と同じであること"
+            );
+            let catalog_audio = tracks.audio.as_ref().expect("音声トラックを持つこと");
+            assert_eq!(
+                catalog_audio.content_protection_ref_ids.as_deref(),
+                Some(&["cp-audio-0".to_string()][..]),
+                "音声 track が自分の entry を参照すること"
+            );
+
+            // カタログ JSON の decode / encode で往復できることを固定する
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: config.track_name.clone(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: u64::from(config.target_latency_ms),
+                },
+                video: tracks.video.take(),
+                audio: tracks.audio.take(),
+                content_protections: tracks.content_protections.clone(),
+            };
+            let json = context
+                .json(&[])
+                .expect("保護された音声のカタログ JSON を組み立てられること");
+            let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("生成したカタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("完全カタログであること");
+            };
+            assert_eq!(
+                catalog.content_protections.len(),
+                1,
+                "root の contentProtections が 1 要素であること"
+            );
+            assert_eq!(
+                catalog.tracks[0].content_protection_ref_ids.as_deref(),
+                Some(&["cp-audio-0".to_string()][..]),
+                "音声 track の contentProtectionRefIDs が decode を往復すること"
+            );
+            let encoded = document
+                .encode(MsfCompression::None)
+                .expect("生成したカタログを encode できること");
+            assert_eq!(
+                MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+                    .expect("encode 結果を decode できること"),
+                document,
+                "生成したカタログが往復すること"
+            );
+        }
+
+        /// 映像と音声の両方が保護されているカタログで、refID が衝突せず各 track が自分の
+        /// entry だけを参照すること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1.1 (Reference ID) / §4.1.2 (Content Protection
+        /// Reference IDs): refID はカタログ内で一意であり、track は自分の entry だけを参照する。
+        /// 映像と音声が同じ DRM システムなら、同じ laURL を両方の entry に載せられる。
+        #[test]
+        fn prepare_catalog_tracks_keeps_video_and_audio_ref_ids_apart() {
+            let video_fixture = TempMp4::new("cmaf-protected-av-video");
+            write_protected_cmaf_fixture(video_fixture.path());
+            let audio_fixture = TempMp4::new("cmaf-protected-av-audio");
+            write_protected_cmaf_audio_fixture(audio_fixture.path());
+            let video_path = video_fixture
+                .path()
+                .to_str()
+                .expect("一時映像 CMAF のパスが UTF-8 であること");
+            let audio_path = audio_fixture
+                .path()
+                .to_str()
+                .expect("一時音声 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                video_path,
+                "--input-cmaf-audio",
+                audio_path,
+                "--drm-la-url",
+                "https://example.com/license",
+            ]);
+            let inputs =
+                prepare_inputs(&mut config).expect("保護された A/V の CMAF を準備できること");
+            let video = PreparedVideoEncoder {
+                encoder: None,
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 0,
+                encode_height: 0,
+                encode_fps: 0,
+            };
+            let audio = PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: None,
+                timescale: None,
+                config_bytes: None,
+            };
+
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+                .expect("保護された映像と音声のカタログのトラックを組み立てられること");
+            assert_eq!(
+                tracks.content_protections.len(),
+                2,
+                "映像と音声の entry が並ぶこと"
+            );
+            assert_eq!(
+                tracks.content_protections[0].ref_id, "cp-0",
+                "映像の refID が規則どおりであること"
+            );
+            assert_eq!(
+                tracks.content_protections[1].ref_id, "cp-audio-0",
+                "音声の refID が映像と衝突しないこと"
+            );
+            for entry in &tracks.content_protections {
+                assert_eq!(
+                    entry.drm_system.la_url,
+                    Some(CmsfDrmUrl {
+                        url: "https://example.com/license".to_string(),
+                        kind: None,
+                    }),
+                    "同じ Widevine の両方の entry に laURL を載せること"
+                );
+            }
+            let catalog_video = tracks.video.as_ref().expect("映像トラックを持つこと");
+            assert_eq!(
+                catalog_video.content_protection_ref_ids.as_deref(),
+                Some(&["cp-0".to_string()][..]),
+                "映像 track が自分の entry だけを参照すること"
+            );
+            let catalog_audio = tracks.audio.as_ref().expect("音声トラックを持つこと");
+            assert_eq!(
+                catalog_audio.content_protection_ref_ids.as_deref(),
+                Some(&["cp-audio-0".to_string()][..]),
+                "音声 track が自分の entry だけを参照すること"
+            );
+
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: config.track_name.clone(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: u64::from(config.target_latency_ms),
+                },
+                video: tracks.video.take(),
+                audio: tracks.audio.take(),
+                content_protections: tracks.content_protections.clone(),
+            };
+            let json = context
+                .json(&[])
+                .expect("保護された映像と音声のカタログ JSON を組み立てられること");
+            let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("生成したカタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("完全カタログであること");
+            };
+            assert_eq!(
+                catalog.content_protections.len(),
+                2,
+                "root の contentProtections が映像と音声を持つこと"
+            );
+            let video_track = catalog
+                .tracks
+                .iter()
+                .find(|track| track.role.as_deref() == Some("video"))
+                .expect("映像 track を持つこと");
+            assert_eq!(
+                video_track.content_protection_ref_ids.as_deref(),
+                Some(&["cp-0".to_string()][..]),
+                "映像 track の contentProtectionRefIDs が往復すること"
+            );
+            let audio_track = catalog
+                .tracks
+                .iter()
+                .find(|track| track.role.as_deref() == Some("audio"))
+                .expect("音声 track を持つこと");
+            assert_eq!(
+                audio_track.content_protection_ref_ids.as_deref(),
+                Some(&["cp-audio-0".to_string()][..]),
+                "音声 track の contentProtectionRefIDs が往復すること"
+            );
+        }
+
+        /// 映像と音声の DRM システムが異なるとき、`--drm-system` 未指定の `--drm-la-url` を
+        /// カタログ連結時に英語のエラーにすること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): laURL は 1 つの DRM システムに
+        /// 対するライセンスサーバーである。両方の入力は単独では laURL を載せられる組み合わせ
+        /// であり、連結時のシステム数の検査だけがエラーの理由になる。
+        #[test]
+        fn prepare_inputs_rejects_different_drm_systems_with_a_license_url() {
+            /// ClearKey の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4 / §4.3)
+            const CLEARKEY_SYSTEM_ID: [u8; 16] = [
+                0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2,
+                0xfb, 0x4b,
+            ];
+
+            let video_fixture = TempMp4::new("cmaf-protected-mixed-video");
+            write_protected_cmaf_fixture_with_system(video_fixture.path(), CLEARKEY_SYSTEM_ID);
+            let audio_fixture = TempMp4::new("cmaf-protected-mixed-audio");
+            write_protected_cmaf_audio_fixture(audio_fixture.path());
+            let video_path = video_fixture
+                .path()
+                .to_str()
+                .expect("一時映像 CMAF のパスが UTF-8 であること");
+            let audio_path = audio_fixture
+                .path()
+                .to_str()
+                .expect("一時音声 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                video_path,
+                "--input-cmaf-audio",
+                audio_path,
+                "--drm-la-url",
+                "https://example.com/license",
+            ]);
+            // 入力だけで決まる不正のため、relay へ接続する前の入力の準備で検出する
+            let Err(error) = prepare_inputs(&mut config) else {
+                panic!("DRM システムの異なる A/V に --drm-la-url を指定したらエラーになること");
+            };
+            let message = format!("{error}");
+            assert!(
+                message.contains("--drm-system"),
+                "エラーが --drm-system の指定を促すこと: {message}"
+            );
+        }
         /// テスト用の Opus の音声 fMP4 (CMAF) fixture を書き出し、そのバイト列を返す
         ///
         /// 実 Opus の sample entry を持ち、segment を 2 つ、各 segment を 2 つの chunk
@@ -14417,6 +14912,49 @@ mod tests {
             file[start..end].copy_from_slice(&bytes);
         }
 
+        /// 保護された映像と平文の音声を併用したときは DRM の警告を出さないこと
+        ///
+        /// DRM のオプションは保護された track に使われる。片方でも保護されていれば
+        /// 「保護されていないので無視した」と伝えるのは誤りである
+        /// (draft-ietf-moq-cmsf-01 §4.1.2 は保護されていない track に refID を載せない)。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn drm_options_with_a_protected_track_do_not_warn() {
+            let _guard = DRM_LOG_LOCK.lock().await;
+            let mut logs = subscribe_run_logs();
+            let video_fixture = TempMp4::new("cmaf-drm-protected-video");
+            write_protected_cmaf_fixture(video_fixture.path());
+            let audio_fixture = TempMp4::new("cmaf-drm-plain-audio");
+            write_cmaf_audio_fixture(audio_fixture.path());
+            let video_path = video_fixture
+                .path()
+                .to_str()
+                .expect("一時映像 CMAF のパスが UTF-8 であること");
+            let audio_path = audio_fixture
+                .path()
+                .to_str()
+                .expect("一時音声 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                video_path,
+                "--input-cmaf-audio",
+                audio_path,
+                "--drm-system",
+                "widevine",
+            ]);
+            prepare_inputs(&mut config).expect("入力を準備できること");
+            // 保護された映像があるため、オプションを無視したという警告は出ない
+            let mut warned = false;
+            while let Ok(message) = logs.try_recv() {
+                if message.contains("not protected") {
+                    warned = true;
+                }
+            }
+            assert!(
+                !warned,
+                "保護された track があるときは無視した警告を出さないこと"
+            );
+        }
+
         /// 保護されていない入力に DRM オプションを指定すると警告が 1 回だけ出ること
         ///
         /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 暗号化されて
@@ -14424,6 +14962,9 @@ mod tests {
         /// そのことを 1 回だけ英語で知らせる (映像と音声で二重に警告しない)。
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn drm_options_on_a_plain_cmaf_input_warn_once() {
+            // ログはテストバイナリ全体で共有されるため、DRM の警告を見るテスト同士を
+            // 直列化する (他のテストの警告を拾わないようにする)
+            let _guard = DRM_LOG_LOCK.lock().await;
             let mut logs = subscribe_run_logs();
             let fixture = TempMp4::new("cmaf-drm-plain");
             write_cmaf_fixture(fixture.path());
@@ -14467,7 +15008,8 @@ mod tests {
                 reencode_reader: None,
                 cmaf_reader: None,
                 cmaf_audio_reader: Some(
-                    CmafAudioReader::open(fixture.path()).expect("音声の CMAF を開けること"),
+                    CmafAudioReader::open(fixture.path(), DrmOptions::default())
+                        .expect("音声の CMAF を開けること"),
                 ),
             };
             let audio =

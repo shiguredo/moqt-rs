@@ -24,12 +24,12 @@ use shiguredo_moqt::locmaf::{
 };
 use shiguredo_moqt::msf::CmsfContentProtection;
 use shiguredo_mp4::boxes::{
-    FtypBox, MdatBox, MoofBox, MoovBox, PsshBox, SampleEncryptionInfo, SampleEntry, StypBox,
-    TfdtBox, TrafBox, TrakBox, TrunSamples, UnknownBox,
+    DopsBox, EncaBox, FtypBox, MdatBox, MoofBox, MoovBox, PsshBox, SampleEncryptionInfo,
+    SampleEntry, StypBox, TfdtBox, TrafBox, TrakBox, TrunSamples, UnknownBox,
 };
 use shiguredo_mp4::codec_string;
 use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
-use shiguredo_mp4::{BoxHeader, BoxSize, BoxType, Decode, SampleFlags};
+use shiguredo_mp4::{BoxHeader, BoxSize, BoxType, Decode, Encode, SampleFlags};
 use tokio::sync::mpsc;
 
 use crate::drm::{self, DrmOptions};
@@ -373,7 +373,8 @@ impl ScannedCmaf {
 /// - 先頭が ftyp でない、moov が無い、CMAF Header の後に ftyp / moov が現れる
 /// - moov の前提 (trak が 1 つ、handler が track 種別と一致する、stsd の entry が 1 つ、
 ///   trex が 1 つで track_ID が一致する) を満たさない
-/// - 音声 track の stsd の entry が `Opus` / `mp4a` 以外、または samplerate / channelcount が 0
+/// - 音声 track の stsd の entry が `Opus` / `mp4a` / その 2 つを内側に持つ `enca` 以外、
+///   または samplerate / channelcount が 0
 /// - 保護された sample entry の `schm` / `tenc` が無い、`tenc` の既定値が不正、
 ///   保護スキームが `cenc` / `cbcs` 以外である
 /// - 保護された track の Content Protection を組み立てられない (DRM システムが入力と
@@ -1082,6 +1083,10 @@ fn cmaf_codec_string(kind: CmafKind, sample_entry: &SampleEntry) -> Result<Strin
 /// 受信側のデコーダ設定 (OpusHead) とカタログの値が食い違う。`refs/` に Opus-in-ISOBMFF の
 /// 一次資料がないため、この一致の要求は本 publisher の実装判断であり、既存の moq-sub の
 /// 録画と同じ扱いに揃えている。
+///
+/// 保護された音声 track (`enca`) では、内側のコーデックを `sinf.frma` で示し、`dOps` は
+/// `unknown_boxes` に置かれる (ISO/IEC 14496-12 8.12.1)。そのため `frma` が `Opus` の
+/// `enca` は `unknown_boxes` の `dOps` を読んで同じ一致検査をする。
 fn build_audio_fields(sample_entry: &SampleEntry) -> Result<(u32, u16)> {
     let samplerate = sample_entry
         .audio_sample_rate()
@@ -1102,6 +1107,21 @@ fn build_audio_fields(sample_entry: &SampleEntry) -> Result<(u32, u16)> {
             opus_box.audio.channelcount
         }
         SampleEntry::Mp4a(mp4a_box) => mp4a_box.audio.channelcount,
+        SampleEntry::Enca(enca_box) => {
+            // draft-einarsson-moq-locmaf-02 §13.1 / ISO/IEC 14496-12 8.12.1: 保護された
+            // sample entry の内側のコーデックは `frma` が示す。`frma` が `Opus` のときだけ
+            // `dOps` の出力チャンネル数と `channelcount` の一致を要求する
+            if enca_box.sinf_box.frma_box.data_format == *b"Opus" {
+                let dops_box = enca_dops_box(enca_box)?;
+                if u16::from(dops_box.output_channel_count) != enca_box.audio.channelcount {
+                    return Err(Error::Other(format!(
+                        "CMAF audio sample entry 'enca' with frma 'Opus' has channelcount {} but dOps output channel count {}",
+                        enca_box.audio.channelcount, dops_box.output_channel_count
+                    )));
+                }
+            }
+            enca_box.audio.channelcount
+        }
         other => {
             return Err(Error::Other(format!(
                 "CMAF audio sample entry is not a supported audio sample entry: {}",
@@ -1115,6 +1135,29 @@ fn build_audio_fields(sample_entry: &SampleEntry) -> Result<(u32, u16)> {
         ));
     }
     Ok((u32::from(samplerate), channelcount))
+}
+
+/// 保護された音声 sample entry (`enca`) の `unknown_boxes` から `dOps` を読む
+///
+/// ISO/IEC 14496-12 8.12.1: 保護された sample entry は内側のコーデックの設定 box を
+/// `unknown_boxes` に持つ。`dOps` は ISO BMFF の Opus バインディングで `channelcount` と
+/// 同じ値を出力チャンネル数として持つため、カタログの channelConfig の検査に使う。
+fn enca_dops_box(enca_box: &EncaBox) -> Result<DopsBox> {
+    let dops = enca_box
+        .unknown_boxes
+        .iter()
+        .find(|unknown_box| unknown_box.box_type == DopsBox::TYPE)
+        .ok_or_else(|| {
+            Error::Other(
+                "CMAF audio sample entry 'enca' with frma 'Opus' has no dOps box".to_string(),
+            )
+        })?;
+    let bytes = dops
+        .encode_to_vec()
+        .map_err(|e| Error::Other(format!("failed to encode the dOps box of 'enca': {e}")))?;
+    let (dops_box, _) = DopsBox::decode(&bytes)
+        .map_err(|e| Error::Other(format!("failed to decode the dOps box of 'enca': {e}")))?;
+    Ok(dops_box)
 }
 
 /// sample entry の種類を返す (エラーメッセージ用)
@@ -1142,11 +1185,12 @@ fn sample_entry_name(sample_entry: &SampleEntry) -> String {
 ///
 /// draft-einarsson-moq-locmaf-02 §4.1 / §6: CMAF Header の moov は単一の trak を持ち、
 /// 再構成には track_ID / mdhd.timescale / trex の既定値 / hdlr の handler type /
-/// elst の有無を使う。保護された映像 track (`encv`) は `sinf` の `schm` と `schi.tenc`
-/// から CENC の既定値を組み立てる (§13.1)。
+/// elst の有無を使う。保護された track (`encv` / `enca`) は `sinf` の `schm` と
+/// `schi.tenc` から CENC の既定値を組み立てる (§13.1)。
 ///
-/// 音声 track は平文の `Opus` / `mp4a` だけを受け付ける。音声の CENC はこの publisher の
-/// 範囲外であるため、保護された sample entry (`enca`) は起動時に拒否する。
+/// 音声 track は平文の `Opus` / `mp4a` と、内側のコーデックが `Opus` / `mp4a` の保護された
+/// `enca` を受け付ける。`enca` は `sinf` に `schm` と `schi.tenc` を持ち、
+/// `tenc.default_is_protected` が 1 であることを要求する (§13.1)。
 fn build_track_defaults(
     moov: &MoovBox,
     kind: CmafKind,
@@ -1176,19 +1220,7 @@ fn build_track_defaults(
         )));
     }
     let sample_entry = sample_entries[0].clone();
-    if matches!(sample_entry, SampleEntry::Enca(_)) {
-        return Err(Error::Other(format!(
-            "CMAF Header trak {track_id} uses a protected 'enca' sample entry; protected audio sample entries are not supported"
-        )));
-    }
-    if kind == CmafKind::Audio
-        && !matches!(sample_entry, SampleEntry::Opus(_) | SampleEntry::Mp4a(_))
-    {
-        return Err(Error::Other(format!(
-            "CMAF Header trak {track_id} uses an unsupported audio sample entry '{}'; expected 'Opus' or 'mp4a'",
-            sample_entry_name(&sample_entry)
-        )));
-    }
+    validate_sample_entry(kind, track_id, &sample_entry)?;
     let tenc = build_tenc_defaults(track_id, &sample_entry)?;
     // draft-einarsson-moq-locmaf-02 §13.2: sgpd / sbgp による chunk 内の KID 変更と subs は
     // 対象外であり、素の CMAF packaging を使う MUST がある。平文の track では sgpd / sbgp
@@ -1234,6 +1266,37 @@ fn build_track_defaults(
     Ok((track_defaults, sample_entry))
 }
 
+/// track 種別と sample entry の組み合わせを検査する
+///
+/// 映像 track は平文の sample entry と `encv` を、音声 track は平文の `Opus` / `mp4a` と
+/// 内側のコーデックがその 2 つである `enca` を受け付ける。保護された音声 track の内側の
+/// コーデックは `sinf.frma` が示すため (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-01
+/// §4.2)、平文の音声 track と同じ 2 つに限る。
+fn validate_sample_entry(kind: CmafKind, track_id: u32, sample_entry: &SampleEntry) -> Result<()> {
+    match (kind, sample_entry) {
+        (CmafKind::Video, SampleEntry::Enca(_)) => Err(Error::Other(format!(
+            "CMAF Header trak {track_id} uses a protected 'enca' sample entry; only 'encv' is supported for a protected video track"
+        ))),
+        (CmafKind::Audio, SampleEntry::Opus(_) | SampleEntry::Mp4a(_)) => Ok(()),
+        (CmafKind::Audio, SampleEntry::Enca(enca_box)) => {
+            let data_format = enca_box.sinf_box.frma_box.data_format;
+            if data_format == *b"Opus" || data_format == *b"mp4a" {
+                Ok(())
+            } else {
+                Err(Error::Other(format!(
+                    "CMAF Header trak {track_id} uses an 'enca' sample entry whose frma is '{}'; expected 'Opus' or 'mp4a'",
+                    String::from_utf8_lossy(&data_format)
+                )))
+            }
+        }
+        (CmafKind::Audio, other) => Err(Error::Other(format!(
+            "CMAF Header trak {track_id} uses an unsupported audio sample entry '{}'; expected 'Opus' or 'mp4a'",
+            sample_entry_name(other)
+        ))),
+        (CmafKind::Video, _) => Ok(()),
+    }
+}
+
 /// stbl 内の LOCMAF が扱わない CENC の box を拒否する
 ///
 /// draft-einarsson-moq-locmaf-02 §13.2 は `sgpd` / `sbgp` による KID の変更と `subs` を
@@ -1257,17 +1320,20 @@ fn reject_unsupported_stbl_boxes(trak: &TrakBox, track_id: u32) -> Result<()> {
 /// と `schm.scheme_type` で示し、どちらも CMAF Header に置く。`tenc` は CMAF Header に
 /// そのまま入り、per-sample の情報だけを locmafHeader で運ぶ。平文の sample entry は
 /// `None` を返し、平文の track の挙動を変えない。
+///
+/// `encv` と `enca` は同じ構造の `sinf` を持つため、track 種別によらず同じ写像を使う。
 fn build_tenc_defaults(
     track_id: u32,
     sample_entry: &SampleEntry,
 ) -> Result<Option<LocmafTencDefaults>> {
-    let SampleEntry::Encv(encv_box) = sample_entry else {
-        return Ok(None);
+    let (sinf_box, entry_name) = match sample_entry {
+        SampleEntry::Encv(encv_box) => (&encv_box.sinf_box, "encv"),
+        SampleEntry::Enca(enca_box) => (&enca_box.sinf_box, "enca"),
+        _ => return Ok(None),
     };
-    let sinf_box = &encv_box.sinf_box;
     let schm_box = sinf_box.schm_box.as_ref().ok_or_else(|| {
         Error::Other(format!(
-            "CMAF Header trak {track_id} uses an 'encv' sample entry without a schm box"
+            "CMAF Header trak {track_id} uses an '{entry_name}' sample entry without a schm box"
         ))
     })?;
     let tenc_box = sinf_box
@@ -1276,13 +1342,13 @@ fn build_tenc_defaults(
         .and_then(|schi_box| schi_box.tenc_box.as_ref())
         .ok_or_else(|| {
             Error::Other(format!(
-                "CMAF Header trak {track_id} uses an 'encv' sample entry without a tenc box"
+                "CMAF Header trak {track_id} uses an '{entry_name}' sample entry without a tenc box"
             ))
         })?;
     // `TencBox` のデコードは 0 / 1 以外を拒否するが、手組みの値もここで弾く
     if tenc_box.default_is_protected != 1 {
         return Err(Error::Other(format!(
-            "CMAF Header trak {track_id} uses an 'encv' sample entry whose tenc default_is_protected is 0"
+            "CMAF Header trak {track_id} uses an '{entry_name}' sample entry whose tenc default_is_protected is 0"
         )));
     }
     // `TencBox` のデコードは 0 / 8 / 16 以外を拒否するが、手組みの値もここで弾く
@@ -1958,14 +2024,15 @@ pub(crate) struct CmafAudioReader {
 impl CmafAudioReader {
     /// fMP4 ファイルを読み込んで CMAF Header / segment / chunk を検証する
     ///
+    /// `drm` は保護された track をカタログへ載せるための設定である。
+    ///
     /// # Errors
     ///
     /// - ファイルを読めない
     /// - 入力が [`scan_with_drm`] の前提を満たさない
-    pub(crate) fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        // 音声の CENC は扱わないため、DRM の設定は既定値 (オプション未指定) にする
+    pub(crate) fn open<P: AsRef<Path>>(path: P, drm: DrmOptions<'_>) -> Result<Self> {
         Ok(Self {
-            reader: CmafReader::open(path, CmafKind::Audio, DrmOptions::default())?,
+            reader: CmafReader::open(path, CmafKind::Audio, drm)?,
         })
     }
 
@@ -1973,18 +2040,25 @@ impl CmafAudioReader {
     ///
     /// ファイルの読み込みと走査を分け、I/O を持たないテストから直接呼べるようにする。
     #[cfg(test)]
-    fn from_bytes(data: Vec<u8>) -> Result<Self> {
+    fn from_bytes(data: Vec<u8>, drm: DrmOptions<'_>) -> Result<Self> {
         Ok(Self {
-            reader: CmafReader::from_bytes(data, CmafKind::Audio, DrmOptions::default())?,
+            reader: CmafReader::from_bytes(data, CmafKind::Audio, drm)?,
         })
     }
 
     /// 保護されていない track に DRM オプションが指定されたかを返す
-    ///
-    /// 音声の DRM オプションは音声の CENC に対応するまで受け付けないため、常に偽になる。
-    /// 映像と同じ形の accessor を用意し、呼び出し側が両方を同じ規則で扱えるようにする。
     pub(crate) fn drm_options_were_ignored(&self) -> bool {
         self.reader.drm_options_were_ignored()
+    }
+
+    /// カタログ root に載せる Content Protection を返す
+    pub(crate) fn content_protections(&self) -> &[CmsfContentProtection] {
+        self.reader.content_protections()
+    }
+
+    /// カタログの track に載せる `contentProtectionRefIDs` を返す
+    pub(crate) fn content_protection_ref_ids(&self) -> Option<&[String]> {
+        self.reader.content_protection_ref_ids()
     }
 
     /// カタログに載せる音声トラック情報を返す
@@ -2087,8 +2161,8 @@ mod tests {
     use shiguredo_mp4::bitstream::h264::{H264SampleEntryConfig, LengthSize, build_avc1_box};
     use shiguredo_mp4::bitstream::opus::{ChannelCount, OpusSampleEntryConfig, build_opus_box};
     use shiguredo_mp4::boxes::{
-        AudioSampleEntryFields, EdtsBox, ElstBox, ElstEntry, EncaBox, EncvBox, FrmaBox, MfhdBox,
-        PsshBox, SchiBox, SchmBox, SinfBox, Subsample, TencBox, TfhdBox, TrafBox, TrunBox,
+        AudioSampleEntryFields, DopsBox, EdtsBox, ElstBox, ElstEntry, EncaBox, EncvBox, FrmaBox,
+        MfhdBox, PsshBox, SchiBox, SchmBox, SinfBox, Subsample, TencBox, TfhdBox, TrafBox, TrunBox,
         TrunSample, TrunSamples, UnknownBox, VisualSampleEntryFields, Vp08Box, VpccBox,
     };
     use shiguredo_mp4::mux::{
@@ -2097,6 +2171,8 @@ mod tests {
     use shiguredo_mp4::{FixedPointNumber, SampleFlags, TrackKind, Uint};
 
     use super::*;
+
+    use crate::cli::DrmSystem;
 
     use base64ct::{Base64, Encoding};
 
@@ -2613,10 +2689,13 @@ mod tests {
 
     /// テスト用の sinf box を作る
     fn sinf_box(scheme_type: [u8; 4], tenc: TencBox) -> SinfBox {
+        sinf_box_with_frma(*b"avc1", scheme_type, tenc)
+    }
+
+    /// テスト用の sinf box を、保護される前の 4CC を指定して作る
+    fn sinf_box_with_frma(frma: [u8; 4], scheme_type: [u8; 4], tenc: TencBox) -> SinfBox {
         SinfBox {
-            frma_box: FrmaBox {
-                data_format: *b"avc1",
-            },
+            frma_box: FrmaBox { data_format: frma },
             schm_box: Some(SchmBox {
                 scheme_type,
                 scheme_version: 0x0001_0000,
@@ -2656,16 +2735,42 @@ mod tests {
     }
 
     /// テスト用の保護された音声サンプルエントリー (enca) を作る
-    fn protected_audio_sample_entry() -> SampleEntry {
+    ///
+    /// `frma` は保護される前の sample entry の 4CC である。`Opus` と `mp4a` では、内側の
+    /// コーデックの設定 box (`dOps` / `esds`) を `unknown_boxes` に置く
+    /// (ISO/IEC 14496-12 8.12.1)。それ以外の 4CC は設定 box を持たない。
+    fn protected_audio_sample_entry(
+        frma: [u8; 4],
+        scheme_type: [u8; 4],
+        tenc: TencBox,
+    ) -> SampleEntry {
+        let (audio, unknown_boxes) = match &frma {
+            b"Opus" => {
+                let SampleEntry::Opus(opus_box) = build_test_opus_entry(ChannelCount::Mono) else {
+                    panic!("テスト用の Opus の sample entry であること");
+                };
+                (opus_box.audio, vec![unknown_box_of(&opus_box.dops_box)])
+            }
+            b"mp4a" => {
+                let SampleEntry::Mp4a(mp4a_box) = build_test_mp4a_entry() else {
+                    panic!("テスト用の mp4a の sample entry であること");
+                };
+                (mp4a_box.audio, vec![unknown_box_of(&mp4a_box.esds_box)])
+            }
+            _ => (
+                AudioSampleEntryFields {
+                    data_reference_index: AudioSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
+                    channelcount: 1,
+                    samplesize: AudioSampleEntryFields::DEFAULT_SAMPLESIZE,
+                    samplerate: FixedPointNumber::new(48_000, 0),
+                },
+                Vec::new(),
+            ),
+        };
         SampleEntry::Enca(EncaBox {
-            audio: AudioSampleEntryFields {
-                data_reference_index: AudioSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
-                channelcount: 2,
-                samplesize: AudioSampleEntryFields::DEFAULT_SAMPLESIZE,
-                samplerate: FixedPointNumber::new(48_000, 0),
-            },
-            sinf_box: sinf_box(*b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
-            unknown_boxes: Vec::new(),
+            audio,
+            sinf_box: sinf_box_with_frma(frma, scheme_type, tenc),
+            unknown_boxes,
         })
     }
 
@@ -2765,6 +2870,60 @@ mod tests {
         let init = muxer
             .init_segment_bytes()
             .expect("保護された初期化セグメントを組み立てられること");
+        let mut file = init;
+        file.extend_from_slice(&media);
+        file
+    }
+
+    /// テスト用の保護された音声 CMAF (CMAF Header + 1 segment) を組み立てる
+    ///
+    /// `Fmp4SegmentMuxer` は `tenc` を sample entry の `sinf` から init segment に書き、
+    /// `pssh` を `SegmentMuxerOptions::pssh_boxes` から moov に書く。sample の IV と
+    /// subsample は `SampleEncryptionInfo` から `senc` に書かれる。
+    fn build_protected_audio_cmaf(
+        sample_entry: &SampleEntry,
+        pssh_boxes: Vec<PsshBox>,
+        chunks: &[Vec<TestProtectedSample>],
+    ) -> Vec<u8> {
+        let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+            pssh_boxes,
+            ..Default::default()
+        })
+        .expect("pssh 付きの fMP4 muxer を作成できること");
+        let mut media = styp_bytes();
+        let mut first_sample = true;
+        for chunk in chunks {
+            let mut payload = Vec::new();
+            let mut samples = Vec::new();
+            for sample in chunk {
+                samples.push(Sample {
+                    track_kind: TrackKind::Audio,
+                    sample_entry: if first_sample {
+                        Some(sample_entry.clone())
+                    } else {
+                        None
+                    },
+                    keyframe: sample.keyframe,
+                    timescale: NonZeroU32::new(AUDIO_TIMESCALE)
+                        .expect("timescale は非ゼロであること"),
+                    duration: AUDIO_SAMPLE_DURATION,
+                    composition_time_offset: None,
+                    data_offset: payload.len() as u64,
+                    data_size: sample.data.len(),
+                    encryption_info: Some(sample.encryption_info.clone()),
+                });
+                payload.extend_from_slice(&sample.data);
+                first_sample = false;
+            }
+            let metadata = muxer
+                .create_media_segment_metadata(&samples)
+                .expect("保護された音声のメディアセグメントを組み立てられること");
+            media.extend_from_slice(&metadata);
+            media.extend_from_slice(&payload);
+        }
+        let init = muxer
+            .init_segment_bytes()
+            .expect("保護された音声の初期化セグメントを組み立てられること");
         let mut file = init;
         file.extend_from_slice(&media);
         file
@@ -3085,7 +3244,11 @@ mod tests {
                 .minf_box
                 .stbl_box
                 .stsd_box
-                .entries[0] = protected_audio_sample_entry();
+                .entries[0] = protected_audio_sample_entry(
+                *b"Opus",
+                *b"cenc",
+                tenc_box(1, 8, TEST_KID, None, None),
+            );
         }
 
         /// moov を書き換える関数
@@ -5510,30 +5673,841 @@ mod tests {
         );
     }
 
-    /// 音声の入力で保護された sample entry を拒否すること
+    /// 音声の入力で保護された sample entry (`enca`) の cenc を受け付けること
     ///
-    /// 音声の CENC はこの publisher の範囲外であり、`enca` は起動時に拒否する。
+    /// draft-einarsson-moq-locmaf-02 §13.1 / §13.2: 保護された音声 track は `enca` の
+    /// `sinf` に `schm` と `schi.tenc` を持ち、per-sample IV を chunk ごとに運ぶ。内側の
+    /// コーデックは `frma` が示し、平文と同じ `Opus` / `mp4a` に限る。per-sample IV の
+    /// サイズは 8 と 16 の両方を受け付ける。
     #[test]
-    fn scan_audio_rejects_a_protected_sample_entry() {
-        // muxer は保護された sample entry に per-sample の暗号化情報を要求するため、
-        // 平文で組み立てた入力の stsd を `enca` に差し替えて保護された track を模す
+    fn scan_audio_accepts_a_cenc_protected_track() {
+        for iv_size in [8u8, 16u8] {
+            for (frma, expected_codec) in [(*b"Opus", "opus"), (*b"mp4a", "mp4a.40.2")] {
+                let ivs: Vec<Vec<u8>> = vec![
+                    (0..iv_size).collect(),
+                    (0..iv_size).map(|value| value + iv_size).collect(),
+                ];
+                let file = build_protected_audio_cmaf(
+                    &protected_audio_sample_entry(
+                        frma,
+                        *b"cenc",
+                        tenc_box(1, iv_size, TEST_KID, None, None),
+                    ),
+                    vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+                    &[vec![
+                        protected_sample(
+                            true,
+                            b"abcdefgh",
+                            per_sample_encryption_info(&ivs[0], Vec::new()),
+                        ),
+                        protected_sample(
+                            false,
+                            b"ijklm",
+                            per_sample_encryption_info(&ivs[1], Vec::new()),
+                        ),
+                    ]],
+                );
+                let scanned = scan(&file, CmafKind::Audio)
+                    .expect("保護された音声の cenc の CMAF を走査できること");
+
+                let tenc = scanned
+                    .track_defaults()
+                    .tenc
+                    .as_ref()
+                    .expect("保護された音声 track は tenc の既定値を持つこと");
+                assert!(tenc.default_is_protected, "保護された track であること");
+                assert_eq!(
+                    tenc.default_per_sample_iv_size, iv_size,
+                    "tenc の per-sample IV サイズを写すこと"
+                );
+                assert!(
+                    tenc.default_constant_iv.is_empty(),
+                    "per-sample IV の track は constant IV を持たないこと"
+                );
+                assert_eq!(tenc.default_kid, TEST_KID, "tenc の KID を写すこと");
+                assert_eq!(tenc.scheme_type, *b"cenc", "schm の scheme_type を写すこと");
+
+                let info = scanned
+                    .info()
+                    .audio()
+                    .expect("保護された音声 track の情報を持つこと");
+                assert_eq!(
+                    info.codec, expected_codec,
+                    "frma が指す内側のコーデックから codec を組み立てること"
+                );
+                assert_eq!(
+                    info.samplerate, AUDIO_TIMESCALE,
+                    "enca の samplerate を写すこと"
+                );
+                assert_eq!(info.channel_count, 1, "enca の channelcount を写すこと");
+
+                let cenc = scanned.segments[0].chunks[0]
+                    .cenc
+                    .as_ref()
+                    .expect("chunk が CENC 情報を持つこと");
+                let mut expected_ivs = Vec::new();
+                for iv in &ivs {
+                    expected_ivs.extend_from_slice(iv);
+                }
+                assert_cenc(
+                    &ExpectedCenc::PerSample {
+                        per_sample_iv_size: iv_size,
+                        initialization_vectors: expected_ivs,
+                        subsample_map: None,
+                    },
+                    Some(cenc),
+                );
+
+                let protections = scanned.content_protections();
+                assert_eq!(protections.len(), 1, "pssh ごとに 1 entry を作ること");
+                let entry = &protections[0];
+                assert_eq!(
+                    entry.ref_id, "cp-audio-0",
+                    "音声の refID が映像と衝突しない prefix であること"
+                );
+                assert_eq!(
+                    entry.default_kids,
+                    vec!["11111111-1111-1111-1111-111111111111".to_string()],
+                    "defaultKID が tenc の KID の UUID 表記であること"
+                );
+                assert_eq!(entry.scheme, CmsfScheme::Cenc, "scheme が cenc であること");
+                assert_eq!(
+                    entry.drm_system.system_id, "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+                    "systemID が pssh の system_id の UUID 表記であること"
+                );
+                assert_eq!(
+                    scanned.content_protection_ref_ids(),
+                    Some(&["cp-audio-0".to_string()][..]),
+                    "音声 track が全 entry の refID を参照すること"
+                );
+            }
+        }
+    }
+
+    /// 音声の入力で保護された cbcs の sample entry を受け付けること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.1: cbcs は constant IV とパターンを CMAF Header に
+    /// 置き、senc には per-sample IV を現さない。subsample map は senc に現れる。
+    #[test]
+    fn scan_audio_accepts_a_cbcs_protected_track_with_subsamples() {
+        let constant_iv: Vec<u8> = (0x80..0x90).collect();
+        let file = build_protected_audio_cmaf(
+            &protected_audio_sample_entry(
+                *b"Opus",
+                *b"cbcs",
+                tenc_box(1, 0, TEST_KID, Some(constant_iv.clone()), Some((1, 9))),
+            ),
+            vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+            &[vec![
+                protected_sample(
+                    true,
+                    b"abcdefgh",
+                    SampleEncryptionInfo {
+                        iv: Vec::new(),
+                        subsamples: vec![Subsample {
+                            bytes_of_clear_data: 5,
+                            bytes_of_protected_data: 3,
+                        }],
+                        kid: None,
+                        constant_iv: None,
+                    },
+                ),
+                protected_sample(
+                    false,
+                    b"ijklm",
+                    SampleEncryptionInfo {
+                        iv: Vec::new(),
+                        subsamples: Vec::new(),
+                        kid: None,
+                        constant_iv: None,
+                    },
+                ),
+            ]],
+        );
+        let scanned =
+            scan(&file, CmafKind::Audio).expect("保護された音声の cbcs の CMAF を走査できること");
+
+        let tenc = scanned
+            .track_defaults()
+            .tenc
+            .as_ref()
+            .expect("保護された音声 track は tenc の既定値を持つこと");
+        assert_eq!(
+            tenc.default_per_sample_iv_size, 0,
+            "cbcs の per-sample IV サイズは 0 であること"
+        );
+        assert_eq!(
+            tenc.default_constant_iv, constant_iv,
+            "tenc の constant IV を写すこと"
+        );
+        assert_eq!(
+            (tenc.default_crypt_byte_block, tenc.default_skip_byte_block),
+            (1, 9),
+            "tenc の pattern を写すこと"
+        );
+        assert_eq!(tenc.scheme_type, *b"cbcs", "scheme_type が cbcs であること");
+        assert_eq!(
+            scanned.content_protections()[0].scheme,
+            CmsfScheme::Cbcs,
+            "カタログの scheme が cbcs であること"
+        );
+        assert_cenc(
+            &ExpectedCenc::SubsampleOnly(LocmafSubsampleMap {
+                counts: vec![1, 0],
+                bytes_of_clear_data: vec![5],
+                bytes_of_protected_data: vec![3],
+            }),
+            scanned.segments[0].chunks[0].cenc.as_ref(),
+        );
+    }
+
+    /// 音声の複数の pssh からシステムごとの Content Protection を作ること
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): 1 つの track が複数の DRM
+    /// システムを持つ場合、システムごとに 1 つの要素を作り、track は全ての `refID` を
+    /// `contentProtectionRefIDs` に並べる。音声の `refID` は映像と衝突しない
+    /// `cp-audio-` prefix を使う。
+    #[test]
+    fn scan_audio_builds_one_content_protection_per_pssh_box() {
+        let file = build_protected_audio_cmaf(
+            &protected_audio_sample_entry(*b"Opus", *b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            vec![
+                pssh_box(WIDEVINE_SYSTEM_ID, b"widevine"),
+                pssh_box(PLAYREADY_SYSTEM_ID, b"playready"),
+            ],
+            &[vec![protected_sample(
+                true,
+                b"abcdefgh",
+                per_sample_encryption_info(&[0; 8], Vec::new()),
+            )]],
+        );
+        let scanned =
+            scan(&file, CmafKind::Audio).expect("複数の pssh を持つ音声の CMAF を走査できること");
+        let protections = scanned.content_protections();
+        assert_eq!(
+            protections.len(),
+            2,
+            "DRM システムごとに 1 つの entry を作ること"
+        );
+        assert_eq!(
+            protections[0].ref_id, "cp-audio-0",
+            "1 番目の音声の refID であること"
+        );
+        assert_eq!(
+            protections[1].ref_id, "cp-audio-1",
+            "2 番目の音声の refID であること"
+        );
+        assert_eq!(
+            protections[0].drm_system.system_id, "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+            "1 番目の systemID が Widevine であること"
+        );
+        assert_eq!(
+            protections[1].drm_system.system_id, "9a04f079-9840-4286-ab92-e65be0885f95",
+            "2 番目の systemID が PlayReady であること"
+        );
+        assert_eq!(
+            scanned.content_protection_ref_ids(),
+            Some(&["cp-audio-0".to_string(), "cp-audio-1".to_string()][..]),
+            "音声 track が全 entry の refID を参照すること"
+        );
+    }
+
+    /// 保護された音声 chunk を LOCMAF で配信して戻すと CENC の情報が一致すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13 / §15.8: per-sample IV と subsample map を field で
+    /// 運び、受信側が senc / saiz / saio を再構成する。per-sample IV あり / subsample のみ /
+    /// 補助情報なしの 3 状態と、cenc 8 / 16 と cbcs の constant IV を固定する。音声は負の
+    /// composition time offset を持たないため、再構成した trun は version 0 になる。
+    #[test]
+    fn protected_audio_chunks_round_trip_through_locmaf() {
+        struct Case {
+            name: &'static str,
+            sample_entry: SampleEntry,
+            chunks: Vec<Vec<TestProtectedSample>>,
+            expected_cenc: Vec<ExpectedCenc>,
+        }
+
+        let cenc_iv8 =
+            protected_audio_sample_entry(*b"Opus", *b"cenc", tenc_box(1, 8, TEST_KID, None, None));
+        let cenc_iv16 =
+            protected_audio_sample_entry(*b"mp4a", *b"cenc", tenc_box(1, 16, TEST_KID, None, None));
+        let cbcs_subsample = protected_audio_sample_entry(
+            *b"Opus",
+            *b"cbcs",
+            tenc_box(1, 0, TEST_KID, Some((0x80..0x90).collect()), Some((1, 9))),
+        );
+        let cbcs_full_sample = protected_audio_sample_entry(
+            *b"Opus",
+            *b"cbcs",
+            tenc_box(1, 0, TEST_KID, Some((0x40..0x48).collect()), Some((1, 9))),
+        );
+
+        let cases = vec![
+            Case {
+                name: "cenc per-sample IV 8",
+                sample_entry: cenc_iv8,
+                chunks: vec![vec![
+                    protected_sample(
+                        true,
+                        b"abcdefgh",
+                        per_sample_encryption_info(&[1; 8], Vec::new()),
+                    ),
+                    protected_sample(
+                        false,
+                        b"ijklm",
+                        per_sample_encryption_info(&[2; 8], Vec::new()),
+                    ),
+                ]],
+                expected_cenc: vec![ExpectedCenc::PerSample {
+                    per_sample_iv_size: 8,
+                    initialization_vectors: [vec![1; 8], vec![2; 8]].concat(),
+                    subsample_map: None,
+                }],
+            },
+            Case {
+                name: "cenc per-sample IV 16 with subsamples",
+                sample_entry: cenc_iv16,
+                chunks: vec![vec![
+                    protected_sample(
+                        true,
+                        b"abcdefgh",
+                        per_sample_encryption_info(
+                            &[0x11; 16],
+                            vec![Subsample {
+                                bytes_of_clear_data: 5,
+                                bytes_of_protected_data: 3,
+                            }],
+                        ),
+                    ),
+                    protected_sample(
+                        false,
+                        b"ijklm",
+                        per_sample_encryption_info(&[0x22; 16], Vec::new()),
+                    ),
+                ]],
+                expected_cenc: vec![ExpectedCenc::PerSample {
+                    per_sample_iv_size: 16,
+                    initialization_vectors: [vec![0x11; 16], vec![0x22; 16]].concat(),
+                    subsample_map: Some(LocmafSubsampleMap {
+                        counts: vec![1, 0],
+                        bytes_of_clear_data: vec![5],
+                        bytes_of_protected_data: vec![3],
+                    }),
+                }],
+            },
+            Case {
+                name: "cbcs constant IV with subsamples",
+                sample_entry: cbcs_subsample,
+                chunks: vec![vec![
+                    protected_sample(
+                        true,
+                        b"abcdefgh",
+                        SampleEncryptionInfo {
+                            iv: Vec::new(),
+                            subsamples: vec![Subsample {
+                                bytes_of_clear_data: 5,
+                                bytes_of_protected_data: 3,
+                            }],
+                            kid: None,
+                            constant_iv: None,
+                        },
+                    ),
+                    protected_sample(
+                        false,
+                        b"ijklm",
+                        SampleEncryptionInfo {
+                            iv: Vec::new(),
+                            subsamples: Vec::new(),
+                            kid: None,
+                            constant_iv: None,
+                        },
+                    ),
+                ]],
+                expected_cenc: vec![ExpectedCenc::SubsampleOnly(LocmafSubsampleMap {
+                    counts: vec![1, 0],
+                    bytes_of_clear_data: vec![5],
+                    bytes_of_protected_data: vec![3],
+                })],
+            },
+            Case {
+                name: "cbcs constant IV without subsamples",
+                sample_entry: cbcs_full_sample,
+                chunks: vec![vec![
+                    protected_sample(
+                        true,
+                        b"abcdefgh",
+                        SampleEncryptionInfo {
+                            iv: Vec::new(),
+                            subsamples: Vec::new(),
+                            kid: None,
+                            constant_iv: None,
+                        },
+                    ),
+                    protected_sample(
+                        false,
+                        b"ijklm",
+                        SampleEncryptionInfo {
+                            iv: Vec::new(),
+                            subsamples: Vec::new(),
+                            kid: None,
+                            constant_iv: None,
+                        },
+                    ),
+                ]],
+                expected_cenc: vec![ExpectedCenc::None],
+            },
+        ];
+
+        for case in cases {
+            let file = build_protected_audio_cmaf(
+                &case.sample_entry,
+                vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+                &case.chunks,
+            );
+            let scanned =
+                scan(&file, CmafKind::Audio).expect("保護された音声の CMAF を走査できること");
+            let defaults = scanned.track_defaults().clone();
+            let mut demuxer = Fmp4SegmentDemuxer::new();
+            demuxer
+                .handle_init_segment(scanned.init_segment())
+                .expect("CMAF Header を demuxer に渡せること");
+
+            let mut encoder_state = LocmafGroupState::new(defaults.clone());
+            let mut decoder_state = LocmafGroupState::new(defaults.clone());
+            for (index, plan) in scanned.segments[0].chunks.iter().enumerate() {
+                let chunk =
+                    build_locmaf_chunk(plan, &file, 0).expect("LocmafChunk を組み立てられること");
+                let object = if index == 0 {
+                    encoder_state
+                        .encode_full(&chunk)
+                        .expect("full header を組み立てられること")
+                } else {
+                    encoder_state
+                        .encode_delta(&chunk)
+                        .expect("delta header を組み立てられること")
+                };
+                let payload = object
+                    .encode()
+                    .expect("Object payload をエンコードできること");
+                let decoded =
+                    LocmafObject::decode(&payload).expect("Object payload をデコードできること");
+                let reconstructed_chunk = decoder_state
+                    .apply(&decoded)
+                    .expect("Object を参照状態へ適用できること")
+                    .expect("moof を持つ Object であること");
+                assert_cenc(
+                    &case.expected_cenc[index],
+                    reconstructed_chunk.cenc.as_ref(),
+                );
+
+                let bytes = reconstructed_chunk
+                    .reconstruct(&defaults)
+                    .expect("CMAF chunk を再構成できること");
+                assert_eq!(
+                    reconstructed_trun_version(&bytes),
+                    0,
+                    "負の composition time offset が無い音声の trun version は 0 であること ({})",
+                    case.name
+                );
+                let samples = demuxer
+                    .handle_media_segment(&bytes)
+                    .expect("再構成した chunk を demux できること");
+                assert_eq!(
+                    samples.len(),
+                    case.chunks[index].len(),
+                    "再構成した chunk の sample 数が一致すること ({})",
+                    case.name
+                );
+                for (sample, expected) in samples.iter().zip(&case.chunks[index]) {
+                    assert_eq!(
+                        sample.encryption_info.as_ref(),
+                        Some(&expected.encryption_info),
+                        "CENC の情報が往復で保たれること ({})",
+                        case.name
+                    );
+                    let offset = sample.data_offset as usize;
+                    assert_eq!(
+                        &bytes[offset..offset + sample.data_size],
+                        expected.data.as_slice(),
+                        "sample のデータが一致すること ({})",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// 保護された音声 track の tenc と sample entry の不正を英語のエラーにすること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.1: `tenc.default_isProtected = 1`、0 / 8 / 16 の
+    /// per-sample IV サイズ、`schm.scheme_type` が保護スキームを示す。draft-ietf-moq-cmsf-01
+    /// §4.1.1.3 が許容する scheme は cenc / cbcs だけであり、内側のコーデックは `frma` が
+    /// 示す。
+    #[test]
+    fn scan_audio_rejects_invalid_protected_sample_entries() {
+        let base = build_protected_audio_cmaf(
+            &protected_audio_sample_entry(*b"Opus", *b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+            &[vec![protected_sample(
+                true,
+                b"abcdefgh",
+                per_sample_encryption_info(&[0; 8], Vec::new()),
+            )]],
+        );
+
+        // tenc の default_is_protected = 0
+        let file = rewrite_moov(&base, |moov| {
+            if let SampleEntry::Enca(enca_box) = &mut moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries[0]
+                && let Some(tenc_box) = enca_box
+                    .sinf_box
+                    .schi_box
+                    .as_mut()
+                    .and_then(|schi_box| schi_box.tenc_box.as_mut())
+            {
+                tenc_box.default_is_protected = 0;
+            }
+        });
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("default_is_protected が 0 の音声の入力を拒否すること");
+        };
+        assert!(
+            format!("{error}").contains("default_is_protected is 0"),
+            "エラーが tenc の既定値を示すこと: {error}"
+        );
+
+        // schm の scheme_type が cbc1
+        let file = rewrite_moov(&base, |moov| {
+            if let SampleEntry::Enca(enca_box) = &mut moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries[0]
+                && let Some(schm_box) = enca_box.sinf_box.schm_box.as_mut()
+            {
+                schm_box.scheme_type = *b"cbc1";
+            }
+        });
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("cbc1 の音声の入力を拒否すること");
+        };
+        assert!(
+            format!("{error}").contains("unsupported protection scheme"),
+            "エラーが保護スキームを示すこと: {error}"
+        );
+
+        // frma が Opus / mp4a 以外
+        let file = rewrite_moov(&base, |moov| {
+            if let SampleEntry::Enca(enca_box) = &mut moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries[0]
+            {
+                enca_box.sinf_box.frma_box.data_format = *b"fLaC";
+            }
+        });
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("frma が Opus / mp4a 以外の音声の入力を拒否すること");
+        };
+        assert!(
+            format!("{error}").contains("frma is 'fLaC'"),
+            "エラーが内側のコーデックを示すこと: {error}"
+        );
+
+        // init segment の stbl に sgpd を持つ入力
+        //
+        // draft-einarsson-moq-locmaf-02 §13.2: sgpd / sbgp による chunk 内の KID 変更は
+        // 対象外であり、素の CMAF packaging を使う MUST がある。音声でも同じ規則を使う。
+        let file = rewrite_moov(&base, |moov| {
+            moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .unknown_boxes
+                .push(make_test_unknown_box(*b"sgpd", &[0u8; 4]));
+        });
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("sgpd を持つ保護された音声の入力を拒否すること");
+        };
+        assert!(
+            format!("{error}").contains("plain CMAF packaging is required"),
+            "エラーが素の CMAF packaging を求めること: {error}"
+        );
+
+        // schm / tenc が無い入力は encoder が作れないため、moov をデコードしたまま
+        // build_track_defaults に渡す (EncvBox / EncaBox の encode は CENC の保護情報を要求する)
+        let mut moov = decoded_moov(&base);
+        if let SampleEntry::Enca(enca_box) = &mut moov.trak_boxes[0]
+            .mdia_box
+            .minf_box
+            .stbl_box
+            .stsd_box
+            .entries[0]
+        {
+            enca_box.sinf_box.schm_box = None;
+            enca_box.sinf_box.schi_box = None;
+        }
+        let error = build_track_defaults(&moov, CmafKind::Audio)
+            .map(|(defaults, _)| defaults)
+            .expect_err("schm の無い音声の保護 sample entry を拒否すること");
+        assert!(
+            format!("{error}").contains("without a schm box"),
+            "エラーが schm の欠如を示すこと: {error}"
+        );
+
+        let mut moov = decoded_moov(&base);
+        if let SampleEntry::Enca(enca_box) = &mut moov.trak_boxes[0]
+            .mdia_box
+            .minf_box
+            .stbl_box
+            .stsd_box
+            .entries[0]
+            && let Some(schi_box) = enca_box.sinf_box.schi_box.as_mut()
+        {
+            schi_box.tenc_box = None;
+        }
+        let error = build_track_defaults(&moov, CmafKind::Audio)
+            .map(|(defaults, _)| defaults)
+            .expect_err("tenc の無い音声の保護 sample entry を拒否すること");
+        assert!(
+            format!("{error}").contains("without a tenc box"),
+            "エラーが tenc の欠如を示すこと: {error}"
+        );
+
+        // Opus の `enca` が `dOps` を持たない入力
+        let file = rewrite_moov(&base, |moov| {
+            if let SampleEntry::Enca(enca_box) = &mut moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries[0]
+            {
+                enca_box
+                    .unknown_boxes
+                    .retain(|unknown_box| unknown_box.box_type != DopsBox::TYPE);
+            }
+        });
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("Opus の enca が dOps を持たない入力を拒否すること");
+        };
+        assert!(
+            format!("{error}").contains("has no dOps box"),
+            "エラーが dOps の欠如を示すこと: {error}"
+        );
+
+        // `dOps` の出力チャンネル数と `channelcount` が食い違う入力
+        let file = rewrite_moov(&base, |moov| {
+            if let SampleEntry::Enca(enca_box) = &mut moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries[0]
+                && let Some(index) = enca_box
+                    .unknown_boxes
+                    .iter()
+                    .position(|unknown_box| unknown_box.box_type == DopsBox::TYPE)
+            {
+                let bytes = enca_box.unknown_boxes[index]
+                    .encode_to_vec()
+                    .expect("dOps box をエンコードできること");
+                let (mut dops_box, _) = DopsBox::decode(&bytes).expect("dOps box を読めること");
+                dops_box.output_channel_count = 2;
+                enca_box.unknown_boxes[index] = unknown_box_of(&dops_box);
+            }
+        });
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("dOps の出力チャンネル数が食い違う入力を拒否すること");
+        };
+        assert!(
+            format!("{error}").contains("dOps output channel count"),
+            "エラーが dOps の出力チャンネル数を示すこと: {error}"
+        );
+
+        // 映像 track の stsd が `enca` の入力を拒否する
         let file = rewrite_moov(
-            &build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]),
+            &build_test_cmaf(&[segment(true, vec![vec![sample(true, b"a")]])]),
             |moov| {
                 moov.trak_boxes[0]
                     .mdia_box
                     .minf_box
                     .stbl_box
                     .stsd_box
-                    .entries[0] = protected_audio_sample_entry();
+                    .entries[0] = protected_audio_sample_entry(
+                    *b"Opus",
+                    *b"cenc",
+                    tenc_box(1, 8, TEST_KID, None, None),
+                );
             },
         );
-        let Err(error) = scan(&file, CmafKind::Audio) else {
-            panic!("保護された音声の sample entry はエラーになること");
+        let Err(error) = scan(&file, CmafKind::Video) else {
+            panic!("映像 track の enca を拒否すること");
         };
         assert!(
-            format!("{error}").contains("protected audio sample entries are not supported"),
-            "保護された音声 track を拒否することが分かるエラーであること: {error}"
+            format!("{error}").contains("only 'encv' is supported"),
+            "エラーが映像 track の sample entry を示すこと: {error}"
+        );
+    }
+
+    /// pssh を持たない保護された音声 track を、`--drm-system clearkey` のときだけ
+    /// `tenc.default_kid` から合成した version 1 の PSSH box で通知すること
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.3: ClearKey の pssh は version 1、Common System ID、
+    /// KID リストを持つ SHOULD の値である。システムを指定しない入力を ClearKey と
+    /// 最初の `moof` から `senc` / `saiz` / `saio` を取り除く
+    ///
+    /// 保護された sample entry を持ちながら sample の暗号化情報を運ばない media segment を
+    /// 作るために使う。`TrafBox` は `senc` / `saiz` / `saio` を未知の box として保持するため、
+    /// moof を decode して未知の box を絞り、encode し直す。
+    fn remove_senc_from_the_first_moof(file: &[u8]) -> Vec<u8> {
+        let mut result = Vec::with_capacity(file.len());
+        let mut pos = 0;
+        let mut removed = false;
+        while pos + 8 <= file.len() {
+            let size = u32::from_be_bytes([file[pos], file[pos + 1], file[pos + 2], file[pos + 3]])
+                as usize;
+            if size < 8 || pos + size > file.len() {
+                break;
+            }
+            let box_type = &file[pos + 4..pos + 8];
+            if box_type == b"moof" && !removed {
+                let (mut moof, _) = MoofBox::decode(&file[pos..pos + size])
+                    .expect("テスト用の moof を decode できること");
+                for traf in &mut moof.traf_boxes {
+                    traf.unknown_boxes.retain(|unknown| {
+                        !matches!(
+                            unknown.box_type,
+                            BoxType::Normal(name)
+                                if name == *b"senc" || name == *b"saiz" || name == *b"saio"
+                        )
+                    });
+                }
+                let encoded = moof
+                    .encode_to_vec()
+                    .expect("テスト用の moof を encode できること");
+                result.extend_from_slice(&encoded);
+                removed = true;
+            } else {
+                result.extend_from_slice(&file[pos..pos + size]);
+            }
+            pos += size;
+        }
+        result.extend_from_slice(&file[pos..]);
+        assert!(removed, "テスト用の入力に moof があること");
+        result
+    }
+
+    /// per-sample IV の必要な保護 track で sample の暗号化情報が無い入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.1: `tenc.default_per_sample_iv_size` が 8 / 16 の
+    /// track は、各 sample の IV を `senc` (CMAF の sample auxiliary information) で運ぶ。
+    /// `senc` を欠いた media segment は再構成できないため、入力の時点で英語のエラーにする。
+    #[test]
+    fn scan_audio_rejects_a_protected_chunk_without_sample_encryption() {
+        let base = build_protected_audio_cmaf(
+            &protected_audio_sample_entry(*b"Opus", *b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+            &[vec![protected_sample(
+                true,
+                b"abcdefgh",
+                per_sample_encryption_info(&[0; 8], Vec::new()),
+            )]],
+        );
+
+        let file = remove_senc_from_the_first_moof(&base);
+        let Err(error) = scan(&file, CmafKind::Audio) else {
+            panic!("per-sample IV が必要な track で senc の無い media segment はエラーになること");
+        };
+        assert!(
+            !format!("{error}").is_empty(),
+            "エラーに理由が含まれること: {error}"
+        );
+    }
+
+    /// `pssh` を持たない保護音声に `--drm-system clearkey` を指定すると PSSH box を合成すること
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.3: ClearKey の `pssh` は version 1、Common System ID、KID
+    /// リストを持つ SHOULD の値である。`tenc.default_kid` から合成し、システムを指定しない
+    /// 入力は ClearKey と誤って通知しない。
+    #[test]
+    fn scan_audio_synthesizes_a_clearkey_pssh_box_when_no_pssh() {
+        let file = build_protected_audio_cmaf(
+            &protected_audio_sample_entry(*b"Opus", *b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            Vec::new(),
+            &[vec![protected_sample(
+                true,
+                b"abcdefgh",
+                per_sample_encryption_info(&[0; 8], Vec::new()),
+            )]],
+        );
+
+        let Err(error) = scan_with_drm(&file, CmafKind::Audio, DrmOptions::default()) else {
+            panic!("pssh の無い保護された音声 track はシステム未指定ではエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("no pssh box"),
+            "エラーが pssh の欠如を示すこと: {error}"
+        );
+
+        let scanned = scan_with_drm(
+            &file,
+            CmafKind::Audio,
+            DrmOptions {
+                system: Some(DrmSystem::ClearKey),
+                la_url: None,
+            },
+        )
+        .expect("ClearKey として合成した音声の Content Protection を組み立てられること");
+        let entry = &scanned.content_protections()[0];
+        assert_eq!(
+            entry.ref_id, "cp-audio-0",
+            "音声の refID が規則どおりであること"
+        );
+        assert_eq!(
+            entry.drm_system.system_id, "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
+            "systemID が ClearKey であること"
+        );
+        assert_eq!(
+            scanned.content_protection_ref_ids(),
+            Some(&["cp-audio-0".to_string()][..]),
+            "音声 track が合成した entry を参照すること"
+        );
+
+        // 合成した PSSH box の形式を確かめる
+        let bytes = Base64::decode_vec(
+            entry
+                .drm_system
+                .pssh
+                .as_deref()
+                .expect("合成した pssh を持つこと"),
+        )
+        .expect("pssh が Base64 であること");
+        let (pssh_box, _) = PsshBox::decode(&bytes).expect("pssh を PSSH box に戻せること");
+        assert_eq!(pssh_box.version, 1, "version 1 であること");
+        assert_eq!(
+            pssh_box.system_id,
+            [
+                0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2,
+                0xfb, 0x4b,
+            ],
+            "systemID が ClearKey であること"
+        );
+        assert_eq!(
+            pssh_box.kids,
+            vec![TEST_KID],
+            "KID リストが tenc.default_kid であること"
+        );
+        assert!(
+            pssh_box.data.is_empty(),
+            "system ID と KID リストだけを持つこと"
         );
     }
 
@@ -5677,7 +6651,8 @@ mod tests {
             segment(true, vec![vec![audio_sample(true, b"a")]]),
             segment(true, vec![vec![audio_sample(true, b"b")]]),
         ]);
-        let mut reader = CmafAudioReader::from_bytes(file).expect("音声リーダーを作れること");
+        let mut reader = CmafAudioReader::from_bytes(file, DrmOptions::default())
+            .expect("音声リーダーを作れること");
         let stop = AtomicBool::new(false);
         let mut starts_groups = Vec::new();
         for _ in 0..4 {
@@ -5699,7 +6674,8 @@ mod tests {
     #[test]
     fn audio_reader_exposes_track_defaults_and_init_segment() {
         let file = build_test_opus_cmaf(&[segment(true, vec![vec![audio_sample(true, b"a")]])]);
-        let reader = CmafAudioReader::from_bytes(file.clone()).expect("音声リーダーを作れること");
+        let reader = CmafAudioReader::from_bytes(file.clone(), DrmOptions::default())
+            .expect("音声リーダーを作れること");
         assert_eq!(
             reader.info().codec,
             "opus",
@@ -5721,5 +6697,48 @@ mod tests {
             "track の timescale を返すこと"
         );
         assert_eq!(reader.first_timestamp(), 0, "先頭 sample の DTS を返すこと");
+    }
+
+    /// 保護された音声リーダーが tenc と Content Protection を公開すること
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2: 保護された音声 track はカタログ root の
+    /// entry を `contentProtectionRefIDs` で参照する。配信経路は映像リーダーと同じ形の
+    /// accessor から値を受け取る。
+    #[test]
+    fn protected_audio_reader_exposes_content_protections() {
+        let file = build_protected_audio_cmaf(
+            &protected_audio_sample_entry(*b"Opus", *b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+            &[vec![protected_sample(
+                true,
+                b"abcdefgh",
+                per_sample_encryption_info(&[0; 8], Vec::new()),
+            )]],
+        );
+        let reader = CmafAudioReader::from_bytes(file, DrmOptions::default())
+            .expect("音声リーダーを作れること");
+        assert!(
+            reader.track_defaults().tenc.is_some(),
+            "保護された音声 track は tenc の既定値を持つこと"
+        );
+        assert_eq!(
+            reader.content_protections().len(),
+            1,
+            "pssh ごとに 1 entry を公開すること"
+        );
+        assert_eq!(
+            reader.content_protections()[0].ref_id,
+            "cp-audio-0",
+            "音声の refID が映像と衝突しない prefix であること"
+        );
+        assert_eq!(
+            reader.content_protection_ref_ids(),
+            Some(&["cp-audio-0".to_string()][..]),
+            "保護された音声 track の refID を公開すること"
+        );
+        assert!(
+            !reader.drm_options_were_ignored(),
+            "保護された track では DRM オプションを無視しないこと"
+        );
     }
 }

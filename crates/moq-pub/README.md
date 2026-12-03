@@ -102,8 +102,13 @@ cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --in
 
 # fMP4 (CMAF) ファイルの音声トラックを LOCMAF packaging で配信する
 # 音声だけを配信するため、映像キャプチャと映像エンコーダは開かない。
-# trak が 1 つの音声専用ファイルを受け付け、sample entry は Opus か mp4a に限る。
+# trak が 1 つの音声専用ファイルを受け付け、sample entry は平文が Opus か mp4a、保護された track は内側がその 2 つの `enca` に限る。
+# 保護された音声 track (`enca`) は復号せず、CENC のメタデータ付きでそのまま配信する。
 cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-cmaf-audio input-audio-fmp4.mp4
+
+# 保護された音声 fMP4 を Widevine として配信し、ライセンスサーバーの URL をカタログに載せる
+# 音声 track は contentProtectionRefIDs から cp-audio- で始まる refID を参照する
+cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-cmaf-audio input-audio-cmaf.mp4 --drm-la-url https://example.com/license
 
 # 映像と音声を別々の fMP4 ファイルから 1 つのカタログで配信する
 # 1 つの moov に複数の trak を入れられないため、track ごとにファイルを分ける。
@@ -152,9 +157,9 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--input-mp4` | | MP4 ファイルの映像トラックを再エンコードせずに配信する (AV1 / H.264 / H.265。音声は配信せず、B フレームを含む MP4 は拒否する) |
 | `--input-mp4-reencode` | | MP4 ファイルの音声 / 映像をデコードして再エンコード配信する (音声は Opus のみ、映像は AV1 / H.264 / H.265。解像度 / フレームレートは MP4 から自動検出する) |
 | `--input-cmaf` | | fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object。音声は配信せず、CMAF Header をカタログの inline の initDataList entry で運ぶ) |
-| `--input-cmaf-audio` | | fMP4 (CMAF) ファイルの音声トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object、常に subgroup 配送。単独で指定すると音声だけを配信し、`--input-cmaf` と併用すると映像と音声を 1 つのカタログで配信する) |
-| `--drm-system` | | 入力 CMAF の DRM システム (`clearkey` / `widevine`)。`--input-cmaf` が必須である。`pssh` を持たない保護 track は `--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から version 1 の PSSH box を合成する。Widevine は入力の `pssh` を必須とする |
-| `--drm-la-url` | | カタログの `drmSystem.laURL` に載せるライセンスサーバーの URL。`--input-cmaf` が必須である。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーメッセージには値を出さない。ClearKey と Widevine の entry にだけ載せ、複数の DRM システムを持つ入力では `--drm-system` で 1 つを選ぶ |
+| `--input-cmaf-audio` | | fMP4 (CMAF) ファイルの音声トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object、常に subgroup 配送。単独で指定すると音声だけを配信し、`--input-cmaf` と併用すると映像と音声を 1 つのカタログで配信する)。保護された音声 track (`enca`) は復号せず、カタログに `contentProtections` と `contentProtectionRefIDs` を載せる |
+| `--drm-system` | | 入力 CMAF の DRM システム (`clearkey` / `widevine`)。`--input-cmaf` または `--input-cmaf-audio` が必須である。`pssh` を持たない保護 track は `--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から version 1 の PSSH box を合成する。Widevine は入力の `pssh` を必須とする |
+| `--drm-la-url` | | カタログの `drmSystem.laURL` に載せるライセンスサーバーの URL。`--input-cmaf` または `--input-cmaf-audio` が必須である。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーメッセージには値を出さない。ClearKey と Widevine の entry にだけ載せ、複数の DRM システムを持つ入力では `--drm-system` で 1 つを選ぶ |
 | `--video-codec` | `av1` | 映像コーデック (vp8 / vp9 / av1 / h264 / h265。h264 / h265 は macOS 限定) |
 | `--no-video` | | 映像トラックの送信を無効化する |
 | `--no-audio` | | 音声トラックの送信を無効化する |
@@ -172,7 +177,8 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 
 - 先頭に `ftyp` と、単一の `trak` を持つ `moov` を置く。`trak` の handler type は `--input-cmaf` が `vide`、`--input-cmaf-audio` が `soun` である
 - `mvex` に track_ID が一致する `trex` を 1 つ持つ
-- `stsd` の entry は 1 つだけである。`--input-cmaf` が扱う保護された sample entry (`encv`) は `sinf` の `schm` と `schi.tenc` を持ち、保護スキームは `cenc` / `cbcs` であること。`--input-cmaf-audio` は Opus (`Opus`) か mp4a (`mp4a`) を受け付け、保護された sample entry (`enca`) は音声の CENC を扱わないため拒否する
+- `stsd` の entry は 1 つだけである。`--input-cmaf` が扱う保護された sample entry (`encv`) は `sinf` の `schm` と `schi.tenc` を持ち、保護スキームは `cenc` / `cbcs` であること
+- `--input-cmaf-audio` は Opus (`Opus`) か mp4a (`mp4a`)、および内側のコーデック (`sinf.frma`) がその 2 つである保護された sample entry (`enca`) を受け付ける。`enca` は `schm` と `schi.tenc` を持ち、`tenc.default_is_protected` が 1 であること
 - 音声の sample entry は samplerate と channelcount が 0 でないこと。Opus は `dOps` の出力チャンネル数と `channelcount` が一致すること
 - `styp` で CMAF segment を区切る。`styp` が無い場合は `moov` の直後から末尾までを 1 segment とする
 - 各 segment の先頭 chunk の先頭 sample がキーフレームであること
@@ -181,7 +187,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 
 ## DRM (Content Protection)
 
-保護された LOCMAF の映像 track は、CMAF Header の `pssh` と `tenc` から `contentProtections` を組み立ててカタログに載せ、track の `contentProtectionRefIDs` から参照する (draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2)。暗号化と復号、ライセンスの取得は行わない。
+保護された LOCMAF の映像 track (`encv`) と音声 track (`enca`) は、CMAF Header の `pssh` と `tenc` から `contentProtections` を組み立ててカタログに載せ、track の `contentProtectionRefIDs` から参照する (draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2)。暗号化と復号、ライセンスの取得は行わない。映像の `refID` は `cp-{index}`、音声は `cp-audio-{index}` であり、1 つのカタログに並べても衝突しない。
 
 - `pssh` は `moov` 内に置かれたものだけを使う。media segment のトップレベルや `moof` / `traf` 内の `pssh` は対象外であり、入力に含まれる場合は起動時にエラーになる
 - `pssh` ごとに 1 つの entry を作り、同じ system ID の `pssh` が複数ある場合は先頭だけを使う
@@ -192,14 +198,17 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
   - 値は全購読者に配信される。認証トークンなどを含む URL は指定しないこと
   - 値はログとエラーメッセージに出さない
   - ClearKey と Widevine の entry にだけ載せる。複数の DRM システムを持つ入力では `--drm-system` で 1 つを選ぶ。指定しなかった場合と、ClearKey / Widevine 以外のシステムしかない場合はエラーになる
-- 保護されていない track に `--drm-system` / `--drm-la-url` を指定した場合は、警告を 1 回出して無視する。暗号化されていない track に `contentProtectionRefIDs` を載せてはならないためである (draft-ietf-moq-cmsf-01 §4.1.2)
-- `--input-cmaf-audio` の音声 track の保護は扱わない。保護された音声の sample entry (`enca`) は起動時にエラーになる
+- 音声 track も映像と同じ規則で Content Protection を組み立てる。1 つの音声 track が複数の `pssh` を持つ場合はシステムごとに要素を作り、`contentProtectionRefIDs` は全要素の `refID` を並べる
+- `--input-cmaf` と `--input-cmaf-audio` を併用して映像と音声の両方が保護されている場合、root の `contentProtections` は両方の entry を連結したものになる。各 track は自分の entry だけを参照する
+  - 同じ DRM システムなら、entry が複数並んでも `--drm-la-url` を両方に載せられる
+  - `--drm-system` を指定せず `--drm-la-url` を指定した場合、映像と音声の DRM システムが異なるとエラーになる。1 つの URL を 2 つのシステムに割り当てないためである
+- 映像と音声のどちらも保護されていない入力に `--drm-system` / `--drm-la-url` を指定した場合は、警告を 1 回出して無視する。暗号化されていない track に `contentProtectionRefIDs` を載せてはならないためである (draft-ietf-moq-cmsf-01 §4.1.2)。片方でも保護されていれば、オプションはその track に使われる
 
 ## 注意事項
 
 `--input-mp4` / `--input-mp4-reencode` / `--input-cmaf` / `--input-cmaf-audio` には併用の制約がある。併用できないオプションを指定した場合はエラーになり、無視されるオプションを指定した場合は警告ログが出る。
 
-- `--drm-system` / `--drm-la-url` は `--input-cmaf` との併用が必須である。他の入力 (入力の指定が無い場合を含む) と指定した場合はエラーになる。`--input-cmaf-audio` の音声 track の保護は扱わない
+- `--drm-system` / `--drm-la-url` は `--input-cmaf` または `--input-cmaf-audio` との併用が必須である。他の入力 (入力の指定が無い場合を含む) と指定した場合はエラーになる
 - `--input-mp4` と併用できないオプション
   - `--video-codec`
   - `--width`

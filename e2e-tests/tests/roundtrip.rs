@@ -912,6 +912,149 @@ fn write_protected_locmaf_cmaf(
     }
 }
 
+/// 保護された LOCMAF の音声入力になる fMP4 (CMAF) ファイルの情報
+///
+/// 録画した MP4 の検証に使う。暗号化された sample の平文は持たないため、入力の CENC の
+/// 既定値と sample ごとの `SampleEncryptionInfo` を正として保持する。
+struct ProtectedAudioCmafFixture {
+    /// CMAF Header に置いた pssh
+    pssh: Vec<shiguredo_mp4::boxes::PsshBox>,
+    /// tenc の既定 KID
+    kid: [u8; 16],
+    /// schm の scheme_type
+    scheme_type: [u8; 4],
+    /// tenc の per-sample IV サイズ
+    per_sample_iv_size: u8,
+    /// chunk ごとの暗号化情報
+    samples: Vec<shiguredo_mp4::boxes::SampleEncryptionInfo>,
+}
+
+/// テスト用の保護された LOCMAF の音声入力になる fMP4 (CMAF) ファイルを組み立てる
+///
+/// 実 Opus の sample entry (`dOps` 付き) を `Enca` で保護し、`sinf` / `schm` / `schi` /
+/// `tenc` と Widevine の pssh を持つ init segment を `Fmp4SegmentMuxer` で組み立てる。
+/// sample は per-sample IV (8 バイト) を持つ cenc であり、1 つ目の sample は subsample map を
+/// 持つ。payload は暗号化済みの任意のバイト列である (subscriber は復号しない)。
+fn write_protected_locmaf_audio_cmaf(path: &std::path::Path) -> ProtectedAudioCmafFixture {
+    use std::num::NonZeroU32;
+
+    use shiguredo_mp4::TrackKind;
+    use shiguredo_mp4::bitstream::opus::{ChannelCount, OpusSampleEntryConfig, build_opus_box};
+    use shiguredo_mp4::boxes::{
+        EncaBox, FrmaBox, PsshBox, SampleEncryptionInfo, SampleEntry, SchiBox, SchmBox, SinfBox,
+        Subsample, TencBox, UnknownBox,
+    };
+    use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Sample, SegmentMuxerOptions};
+    use shiguredo_mp4::{Decode, Encode};
+
+    const TIMESCALE: u32 = 48_000;
+    const DURATION: u32 = 960;
+    const SCHEME_TYPE: [u8; 4] = *b"cenc";
+    const PER_SAMPLE_IV_SIZE: u8 = 8;
+    let kid = cmsf_test_kid();
+
+    let opus_box = build_opus_box(&OpusSampleEntryConfig {
+        channel_count: ChannelCount::Mono,
+        pre_skip: 312,
+        input_sample_rate: TIMESCALE,
+        output_gain: 0,
+    });
+    // 保護された sample entry の内側のコーデックの設定 box は `unknown_boxes` に置く。
+    // moq-pub は `frma` が `Opus` の `enca` で `dOps` のチャンネル数を検査する
+    let dops_bytes = opus_box
+        .dops_box
+        .encode_to_vec()
+        .expect("dOps box をエンコードできること");
+    let (dops_box, _) = UnknownBox::decode(&dops_bytes).expect("dOps box を読めること");
+    let entry = SampleEntry::Enca(EncaBox {
+        audio: opus_box.audio,
+        sinf_box: SinfBox {
+            frma_box: FrmaBox {
+                data_format: *b"Opus",
+            },
+            schm_box: Some(SchmBox {
+                scheme_type: SCHEME_TYPE,
+                scheme_version: 0x0001_0000,
+                scheme_uri: None,
+            }),
+            schi_box: Some(SchiBox {
+                tenc_box: Some(TencBox {
+                    default_is_protected: 1,
+                    default_per_sample_iv_size: PER_SAMPLE_IV_SIZE,
+                    default_kid: kid,
+                    default_constant_iv: None,
+                    default_crypt_byte_block: None,
+                    default_skip_byte_block: None,
+                }),
+                unknown_boxes: Vec::new(),
+            }),
+            unknown_boxes: Vec::new(),
+        },
+        unknown_boxes: vec![dops_box],
+    });
+    let pssh = PsshBox {
+        version: 0,
+        system_id: CMSF_WIDEVINE_SYSTEM_ID,
+        kids: Vec::new(),
+        data: b"widevine".to_vec(),
+    };
+    let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+        pssh_boxes: vec![pssh.clone()],
+        ..Default::default()
+    })
+    .expect("pssh 付きの fMP4 muxer を作成できること");
+    let timescale = NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること");
+    let samples = vec![
+        SampleEncryptionInfo {
+            iv: vec![1; 8],
+            subsamples: vec![Subsample {
+                bytes_of_clear_data: 5,
+                bytes_of_protected_data: 3,
+            }],
+            kid: None,
+            constant_iv: None,
+        },
+        SampleEncryptionInfo {
+            iv: vec![2; 8],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        },
+    ];
+    let sample_data: [&[u8]; 2] = [b"abcdefgh", b"ijklm"];
+    let mut media = Vec::new();
+    for (index, (encryption_info, data)) in samples.iter().zip(sample_data).enumerate() {
+        let sample = Sample {
+            track_kind: TrackKind::Audio,
+            sample_entry: (index == 0).then(|| entry.clone()),
+            keyframe: index == 0,
+            timescale,
+            duration: DURATION,
+            composition_time_offset: None,
+            data_offset: 0,
+            data_size: data.len(),
+            encryption_info: Some(encryption_info.clone()),
+        };
+        let metadata = muxer
+            .create_media_segment_metadata(&[sample])
+            .expect("保護された音声のメディアセグメントを組み立てられること");
+        media.extend_from_slice(&metadata);
+        media.extend_from_slice(data);
+    }
+    let mut file = muxer
+        .init_segment_bytes()
+        .expect("保護された音声の初期化セグメントを組み立てられること");
+    file.extend_from_slice(&media);
+    std::fs::write(path, file).expect("テスト用の保護された音声 CMAF ファイルを書けること");
+    ProtectedAudioCmafFixture {
+        pssh: vec![pssh],
+        kid,
+        scheme_type: SCHEME_TYPE,
+        per_sample_iv_size: PER_SAMPLE_IV_SIZE,
+        samples,
+    }
+}
+
 /// 録画した fMP4 を読み戻した 1 sample
 struct RecordedFmp4Sample {
     /// トラック種別
@@ -1163,29 +1306,32 @@ async fn start_subscriber(
 
 /// 保護された LOCMAF の subscriber を起動し、録画ファイルができるまで待つ
 ///
-/// 保護された track は復号しないため映像フレームは届かない。購読と録画が始まったことは
-/// `--mp4` の出力ファイルが作られたことで判定する。録画ファイルは、録画する全 track の
-/// 最初の chunk が届いてから作られる。
+/// 保護された track は復号しないためデコード済みフレームは届かない。購読と録画が始まった
+/// ことは `--mp4` の出力ファイルが作られたことで判定する。録画ファイルは、録画する全 track
+/// の最初の chunk が届いてから作られる。`track` は購読する保護された track であり、購読
+/// しない側の track を `--no-video` / `--no-audio` で無効にする。
 async fn start_protected_subscriber(
     url: &str,
     transport: &str,
     namespace: &str,
     mp4_path: &std::path::Path,
     publisher: &mut Publisher,
+    track: TestTrack,
 ) -> Subscriber {
     let deadline = Instant::now() + READY_TIMEOUT;
     let mp4_path = mp4_path.to_string_lossy().to_string();
     let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    let disabled_track = match track {
+        TestTrack::Video => Some("--no-audio"),
+        TestTrack::Audio => Some("--no-video"),
+        TestTrack::Both => None,
+    };
     loop {
-        let mut args = vec![
-            "--url",
-            url.as_str(),
-            "--transport",
-            transport,
-            "--no-audio",
-            "--mp4",
-            &mp4_path,
-        ];
+        let mut args = vec!["--url", url.as_str(), "--transport", transport];
+        if let Some(disabled_track) = disabled_track {
+            args.push(disabled_track);
+        }
+        args.extend_from_slice(&["--mp4", &mp4_path]);
         if e2e_insecure() {
             args.push("--insecure");
         }
@@ -1302,8 +1448,6 @@ fn cmsf_uuid_string(bytes: &[u8; 16]) -> String {
 }
 
 /// LOCMAF の保護された映像と DRM のオプションを指定して publisher を起動する
-///
-/// `--input-cmaf` の DRM オプションは保護された CMAF 映像 track にだけ配線される。
 fn start_locmaf_drm_publisher(
     url: &str,
     transport: &str,
@@ -1320,6 +1464,41 @@ fn start_locmaf_drm_publisher(
         transport,
         "--input-cmaf",
         &cmaf_path,
+    ];
+    args.extend_from_slice(drm_args);
+    if e2e_insecure() {
+        args.push("--insecure");
+    }
+    let config = moq_pub::cli::parse_args(&args)
+        .expect("publisher のオプションを解釈できること")
+        .expect("publisher の設定が返ること");
+    assert!(
+        config.drm_system.is_some() || config.drm_la_url.is_some(),
+        "DRM オプションが設定に載ること: {drm_args:?}"
+    );
+    spawn_publisher(config)
+}
+
+/// LOCMAF の保護された音声と DRM のオプションを指定して publisher を起動する
+///
+/// `--input-cmaf-audio` の DRM オプションは保護された CMAF 音声 track に配線される。
+fn start_locmaf_protected_audio_publisher(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+    cmaf_path: &std::path::Path,
+    drm_args: &[&str],
+) -> Publisher {
+    let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    let cmaf_path = cmaf_path.to_string_lossy().to_string();
+    let mut args = vec![
+        "--url",
+        url.as_str(),
+        "--transport",
+        transport,
+        "--input-cmaf-audio",
+        &cmaf_path,
+        "--no-video",
     ];
     args.extend_from_slice(drm_args);
     if e2e_insecure() {
@@ -2183,8 +2362,15 @@ async fn publish_and_subscribe_protected_locmaf_roundtrip() {
     let mut publisher = start_locmaf_publisher(&url, &transport, &namespace, &cmaf_path);
 
     // 2. subscriber を起動し、保護された track の購読と録画の開始を待つ
-    let subscriber =
-        start_protected_subscriber(&url, &transport, &namespace, &mp4_path, &mut publisher).await;
+    let subscriber = start_protected_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Video,
+    )
+    .await;
     assert!(
         subscriber.frames.try_iter().next().is_none(),
         "保護された track のフレームは送出されないこと"
@@ -2249,6 +2435,179 @@ async fn publish_and_subscribe_protected_locmaf_roundtrip() {
     assert_eq!(tenc.default_is_protected, 1, "保護された track であること");
     assert_eq!(
         tenc.default_per_sample_iv_size, 8,
+        "入力の tenc の per-sample IV サイズを引き継ぐこと"
+    );
+    assert_eq!(tenc.default_kid, fixture.kid, "入力の KID を引き継ぐこと");
+}
+
+/// relay を介した保護された LOCMAF packaging の音声の往復を検証する
+///
+/// publisher は `--input-cmaf-audio` で保護された fMP4 の音声トラックを LOCMAF packaging と
+/// して配信し、subscriber は catalog の `locmaf` の音声 track を購読して CENC のメタデータを
+/// 保持したまま fragmented MP4 に録画する。保護された track は復号しないため、再生フレーム
+/// ではなく録画した MP4 の `senc` / `tenc` / `pssh` を検証する。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_protected_locmaf_audio_roundtrip() {
+    use base64ct::{Base64, Encoding};
+    use shiguredo_moqt::msf::{CmsfDrmUrl, CmsfScheme};
+    use shiguredo_mp4::Decode;
+    use shiguredo_mp4::boxes::PsshBox;
+
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("locmaf-cenc-audio");
+    let dir = WorkDir::new("locmaf-cenc-audio");
+    let cmaf_path = dir.path().join("input-audio.mp4");
+    let mp4_path = dir.path().join("subscriber-locmaf-cenc-audio.mp4");
+    let fixture = write_protected_locmaf_audio_cmaf(&cmaf_path);
+
+    // 1. publisher を起動して、保護された LOCMAF 音声の PUBLISH を完了させる
+    let mut publisher = start_locmaf_protected_audio_publisher(
+        &url,
+        &transport,
+        &namespace,
+        &cmaf_path,
+        &["--drm-la-url", CMSF_TEST_LA_URL],
+    );
+
+    // 2. subscriber を起動し、保護された音声 track の購読と録画の開始を待つ
+    let subscriber = start_protected_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Audio,
+    )
+    .await;
+    assert!(
+        subscriber.audio_frames.try_iter().next().is_none(),
+        "保護された音声のフレームは送出されないこと"
+    );
+
+    // 3. catalog track を購読して contentProtections を確かめる
+    let catalog = fetch_catalog(&url, &transport, &namespace).await;
+    assert_eq!(
+        catalog.content_protections.len(),
+        1,
+        "保護された音声の system ごとに 1 つの entry を持つこと"
+    );
+    let entry = &catalog.content_protections[0];
+    assert_eq!(
+        entry.ref_id, "cp-audio-0",
+        "音声の refID が映像と衝突しない prefix であること"
+    );
+    assert_eq!(
+        entry.drm_system.system_id, "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+        "systemID が入力の DRM システムであること"
+    );
+    assert_eq!(
+        entry.default_kids,
+        vec![cmsf_uuid_string(&fixture.kid)],
+        "defaultKID が tenc の KID であること"
+    );
+    assert_eq!(entry.scheme, CmsfScheme::Cenc, "scheme が cenc であること");
+    assert_eq!(
+        entry.drm_system.la_url,
+        Some(CmsfDrmUrl {
+            url: CMSF_TEST_LA_URL.to_string(),
+            kind: None,
+        }),
+        "--drm-la-url が音声の laURL に載ること"
+    );
+    let pssh_base64 = entry
+        .drm_system
+        .pssh
+        .as_deref()
+        .expect("カタログの entry が pssh を持つこと");
+    let pssh_bytes = Base64::decode_vec(pssh_base64).expect("カタログの pssh が Base64 であること");
+    let (catalog_pssh, _) =
+        PsshBox::decode(&pssh_bytes).expect("カタログの pssh を PSSH box に戻せること");
+    assert_eq!(
+        Some(catalog_pssh),
+        fixture.pssh.first().cloned(),
+        "入力の pssh を再エンコードした値であること"
+    );
+    assert_eq!(catalog.tracks.len(), 1, "音声 track だけを持つこと");
+    assert_eq!(
+        catalog.tracks[0].content_protection_ref_ids.as_deref(),
+        Some(&["cp-audio-0".to_string()][..]),
+        "音声 track が entry の refID を参照すること"
+    );
+
+    // 4. どちらも graceful shutdown で正常終了する
+    subscriber.stop().await;
+    publisher.stop().await;
+
+    // 5. 録画した MP4 の CENC の既定値と sample の暗号化情報を入力と比べる
+    let recorded = read_recorded_fmp4(&mp4_path);
+    assert_eq!(
+        recorded.tracks,
+        vec![shiguredo_mp4::TrackKind::Audio],
+        "保護された音声だけを fragmented MP4 に録画すること"
+    );
+    assert_eq!(
+        recorded.pssh_boxes, fixture.pssh,
+        "CMAF Header の pssh を init segment に引き継ぐこと"
+    );
+    assert!(
+        !recorded.samples.is_empty(),
+        "保護された sample を録画すること"
+    );
+    for sample in &recorded.samples {
+        assert_eq!(
+            sample.kind,
+            shiguredo_mp4::TrackKind::Audio,
+            "保護された音声トラックの sample を録画すること"
+        );
+        let encryption_info = sample.encryption_info.as_ref().unwrap_or_else(|| {
+            panic!(
+                "保護された sample は暗号化情報を持つこと: {:?}",
+                sample.data
+            )
+        });
+        assert_eq!(
+            encryption_info.iv.len(),
+            usize::from(fixture.per_sample_iv_size),
+            "tenc の per-sample IV サイズと同じ IV を持つこと"
+        );
+        assert!(
+            fixture.samples.iter().any(|expected| {
+                expected.iv == encryption_info.iv
+                    && expected.subsamples == encryption_info.subsamples
+                    && expected.kid == encryption_info.kid
+                    && expected.constant_iv == encryption_info.constant_iv
+            }),
+            "入力の sample の暗号化情報と同じであること: {encryption_info:?}"
+        );
+    }
+    let entry = recorded.samples[0]
+        .sample_entry
+        .as_ref()
+        .expect("最初の sample は CMAF Header の sample entry を持つこと");
+    let shiguredo_mp4::boxes::SampleEntry::Enca(enca_box) = entry else {
+        panic!("保護された音声の sample entry は enca であること: {entry:?}");
+    };
+    let schm_box = enca_box
+        .sinf_box
+        .schm_box
+        .as_ref()
+        .expect("録画した sample entry が schm を持つこと");
+    assert_eq!(
+        schm_box.scheme_type, fixture.scheme_type,
+        "入力の schm.scheme_type を引き継ぐこと"
+    );
+    let tenc = enca_box
+        .sinf_box
+        .schi_box
+        .as_ref()
+        .and_then(|schi_box| schi_box.tenc_box.as_ref())
+        .expect("tenc を持つこと");
+    assert_eq!(tenc.default_is_protected, 1, "保護された track であること");
+    assert_eq!(
+        tenc.default_per_sample_iv_size, fixture.per_sample_iv_size,
         "入力の tenc の per-sample IV サイズを引き継ぐこと"
     );
     assert_eq!(tenc.default_kid, fixture.kid, "入力の KID を引き継ぐこと");
@@ -2344,9 +2703,15 @@ async fn run_cmsf_drm_roundtrip(case: CmsfDrmCase) {
         start_locmaf_drm_publisher(&base_url, &transport, &namespace, &cmaf_path, case.drm_args);
 
     // 2. subscriber を起動し、保護された track の購読と録画の開始を待つ
-    let subscriber =
-        start_protected_subscriber(&base_url, &transport, &namespace, &mp4_path, &mut publisher)
-            .await;
+    let subscriber = start_protected_subscriber(
+        &base_url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Video,
+    )
+    .await;
     assert!(
         subscriber.frames.try_iter().next().is_none(),
         "保護された track のフレームは送出されないこと"

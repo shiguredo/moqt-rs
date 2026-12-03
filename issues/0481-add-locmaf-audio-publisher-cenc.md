@@ -1,7 +1,7 @@
 # moq-pub の LOCMAF 音声で CENC の Content Protection を扱う
 
 - Created: 2026-12-03
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -165,3 +165,14 @@
 - `sgpd` / `sbgp` による chunk 内の KID 変更、per-fragment `pssh`、`subs`。LOCMAF-02 §13.2 のとおり対象外であり、これらの source は素の CMAF packaging を使う。
 - `cenc` / `cbcs` 以外の scheme (`cbc1` / `cens`)。CMSF-01 §4.1.1.3 の許容値にないため、本 issue では受け付けない。
 - moq-sub 側の音声 CENC 購読と録画の実装 (0479)。
+
+## 解決方法
+
+moq-pub が CENC で保護された CMAF 音声 track (`enca`) を LOCMAF packaging で配信できるようにした。復号は行わない。
+
+- `--input-cmaf-audio` で保護された音声 sample entry (`enca`) を受理し、`sinf.frma` が `Opus` / `mp4a` のときだけ通す。`schm` / `schi.tenc` の欠如、`tenc.default_is_protected` が 0、`cenc` / `cbcs` 以外の scheme、不正な per-sample IV サイズ、`dOps` のチャンネル数不一致は英語のエラーで拒否する
+- `LocmafTrackDefaults` に `tenc` と `schm.scheme_type` を写し、`LocmafChunk::cenc` を per-sample IV (8 / 16)、subsample map のみ、cbcs の constant IV の 3 状態で組み立てる
+- 音声のカタログに root の `contentProtections` と track の `contentProtectionRefIDs` を載せる。`refID` は `cp-audio-{index}` で、映像の `cp-{index}` と衝突しない。`laURL` は映像と同じ規則で組み立て、JSON には `url` だけを入れる
+- `--drm-system` / `--drm-la-url` を音声の入力にも配線し、映像と音声で DRM システムが異なる入力に `--drm-la-url` を指定した場合は接続前の入力の準備でエラーにする
+- 映像と音声のどちらかが保護されていれば、DRM オプションを無視したという警告を出さない
+- 実 fMP4 を使う単体テスト (受理 / 拒否 / 往復 / カタログ JSON) と、moq-sub の保護 LOCMAF 購読・録画を使う `#[ignore]` 付きの E2E テストを追加した

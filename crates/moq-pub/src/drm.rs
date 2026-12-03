@@ -286,6 +286,45 @@ fn build_content_protection_without_pssh(
     })
 }
 
+/// 映像と音声の Content Protection entry を 1 つのカタログ用の配列に連結する
+///
+/// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): `contentProtections` はカタログ
+/// root に 1 つだけ置き、各 track は自分の `refID` だけを参照する。映像は `cp-{index}`、
+/// 音声は `cp-audio-{index}` を払い出すため (§4.1.1.1 の一意性)、連結しても衝突しない。
+///
+/// `--drm-system` を指定しない `--drm-la-url` は、1 つのライセンスサーバーを 1 つの DRM
+/// システムに割り当てる (§4.1.1.4.2)。track 単位の組み立てではもう一方の track の
+/// システムを見られないため、連結後に 2 つ以上のシステムが並ぶ場合をここで英語のエラーに
+/// する。両方の track が同じシステムなら、entry が 2 つでも URL の割り当て先は 1 つである。
+///
+/// # Errors
+///
+/// - `--drm-system` 未指定で `--drm-la-url` が指定され、連結後の entry に 2 つ以上の
+///   DRM システムが並ぶ
+pub(crate) fn concatenate_content_protections(
+    video: &[CmsfContentProtection],
+    audio: &[CmsfContentProtection],
+    options: DrmOptions<'_>,
+) -> Result<Vec<CmsfContentProtection>> {
+    if options.system.is_none() && options.la_url.is_some() {
+        let mut system_ids: Vec<&str> = Vec::new();
+        for entry in video.iter().chain(audio.iter()) {
+            if !system_ids.contains(&entry.drm_system.system_id.as_str()) {
+                system_ids.push(&entry.drm_system.system_id);
+            }
+        }
+        if system_ids.len() > 1 {
+            return Err(Error::Other(
+                "--drm-la-url cannot be assigned because the protected video and audio tracks signal different DRM systems; specify --drm-system to select the DRM system that receives the license URL"
+                    .to_string(),
+            ));
+        }
+    }
+    let mut merged = video.to_vec();
+    merged.extend_from_slice(audio);
+    Ok(merged)
+}
+
 /// `tenc` の `schm.scheme_type` を CMSF の scheme に変換する
 ///
 /// draft-ietf-moq-cmsf-01 §4.1.1.3 (Scheme): 許容するのは `cenc` / `cbcs` だけである。
@@ -645,6 +684,160 @@ mod tests {
         .expect("音声用の prefix で entry を組み立てられること");
         let entries = outcome.content_protections;
         assert_eq!(entries[0].ref_id, "cp-audio-0", "渡した prefix を使うこと");
+    }
+
+    /// 同じ DRM システムの映像と音声を連結しても、両方の entry と laURL を残すこと
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): laURL の割り当て先は DRM システムで
+    /// 決まり、entry の数ではない。映像と音声が同じ Widevine なら、entry が 2 つ並んでも
+    /// 両方に同じ URL を載せられる。
+    #[test]
+    fn the_same_system_can_be_concatenated_with_a_license_url() {
+        let kid = test_kid();
+        let video_pssh = pssh(WIDEVINE_SYSTEM_ID, 0, Vec::new(), b"video-widevine");
+        let audio_pssh = pssh(WIDEVINE_SYSTEM_ID, 0, Vec::new(), b"audio-widevine");
+        let options = DrmOptions {
+            system: None,
+            la_url: Some(TEST_LA_URL),
+        };
+        let video = build_content_protections(
+            Some(&tenc(kid, *b"cenc")),
+            std::slice::from_ref(&video_pssh),
+            options,
+            "cp-",
+        )
+        .expect("映像の Content Protection を組み立てられること")
+        .content_protections;
+        let audio = build_content_protections(
+            Some(&tenc(kid, *b"cenc")),
+            std::slice::from_ref(&audio_pssh),
+            options,
+            "cp-audio-",
+        )
+        .expect("音声の Content Protection を組み立てられること")
+        .content_protections;
+
+        let merged = concatenate_content_protections(&video, &audio, options)
+            .expect("同じシステムの映像と音声を連結できること");
+        assert_eq!(merged.len(), 2, "映像と音声の entry を連結すること");
+        assert_eq!(
+            merged[0].ref_id, "cp-0",
+            "映像の refID が規則どおりであること"
+        );
+        assert_eq!(
+            merged[1].ref_id, "cp-audio-0",
+            "音声の refID が映像と衝突しないこと"
+        );
+        for entry in &merged {
+            assert_eq!(
+                entry.drm_system.la_url,
+                Some(CmsfDrmUrl {
+                    url: TEST_LA_URL.to_string(),
+                    kind: None,
+                }),
+                "同じシステムの両方の entry に laURL を載せること"
+            );
+        }
+    }
+
+    /// 映像と音声で DRM システムが異なるとき、`--drm-system` 未指定の `--drm-la-url` を
+    /// 連結時点で英語のエラーにすること
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): laURL は 1 つの DRM システムに
+    /// 対するライセンスサーバーである。track 単位の組み立てではもう一方の track の
+    /// システムを見られないため、連結後にシステムが 2 つ並ぶ場合をここで拒否する。
+    #[test]
+    fn concatenation_rejects_different_systems_with_a_license_url() {
+        let kid = test_kid();
+        let options = DrmOptions {
+            system: None,
+            la_url: Some(TEST_LA_URL),
+        };
+        let video = build_content_protections(
+            Some(&tenc(kid, *b"cenc")),
+            &[pssh(CLEARKEY_SYSTEM_ID, 1, vec![kid], b"clearkey")],
+            options,
+            "cp-",
+        )
+        .expect("映像の Content Protection を組み立てられること")
+        .content_protections;
+        let audio = build_content_protections(
+            Some(&tenc(kid, *b"cenc")),
+            &[pssh(WIDEVINE_SYSTEM_ID, 0, Vec::new(), b"widevine")],
+            options,
+            "cp-audio-",
+        )
+        .expect("音声の Content Protection を組み立てられること")
+        .content_protections;
+
+        let error = concatenate_content_protections(&video, &audio, options)
+            .expect_err("システムの異なる映像と音声への laURL はエラーになること");
+        let message = format!("{error}");
+        assert!(
+            message.contains("different DRM systems") && message.contains("--drm-system"),
+            "エラーがシステムの選択を求めること: {message}"
+        );
+
+        // laURL を指定しなければ、システムが 2 つ並ぶカタログを作れる
+        let merged = concatenate_content_protections(
+            &video,
+            &audio,
+            DrmOptions {
+                system: None,
+                la_url: None,
+            },
+        )
+        .expect("laURL が無ければ異なるシステムを連結できること");
+        assert_eq!(merged.len(), 2, "異なるシステムの entry を連結すること");
+    }
+
+    /// 音声の entry の laURL が `url` だけを持ち、`type` を持たないこと
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): `type` は Optional であり、この
+    /// publisher は `--drm-la-url` から URL だけを受け取る。
+    #[test]
+    fn the_audio_entry_license_url_has_no_type() {
+        let kid = test_kid();
+        let input = pssh(WIDEVINE_SYSTEM_ID, 0, Vec::new(), b"widevine");
+        let options = DrmOptions {
+            system: Some(DrmSystem::Widevine),
+            la_url: Some(TEST_LA_URL),
+        };
+        let outcome = build_content_protections(
+            Some(&tenc(kid, *b"cenc")),
+            std::slice::from_ref(&input),
+            options,
+            "cp-audio-",
+        )
+        .expect("音声の entry を組み立てられること");
+        let entries = outcome.content_protections;
+        assert_eq!(
+            entries[0].ref_id, "cp-audio-0",
+            "音声の refID が規則どおりであること"
+        );
+
+        let catalog = shiguredo_moqt::msf::MsfCatalog {
+            version: MSF_VERSION.to_string(),
+            generated_at: None,
+            is_complete: false,
+            tracks: Vec::new(),
+            publish_tracks: Vec::new(),
+            init_data_list: Vec::new(),
+            content_protections: entries,
+            removed_tracks: Default::default(),
+        };
+        let json = MsfCatalogDocument::Full(catalog)
+            .encode(MsfCompression::None)
+            .expect("音声の entry を持つカタログを JSON にできること");
+        let text = String::from_utf8(json).expect("カタログ JSON が UTF-8 であること");
+        assert!(
+            text.contains(r#""laURL":{"url":"https://example.com/license"}"#),
+            "音声の laURL の JSON が url だけを持つこと: {text}"
+        );
+        assert!(
+            !text.contains(r#""laURL":{"url":"https://example.com/license","type""#),
+            "音声の laURL に type が入らないこと: {text}"
+        );
     }
 
     /// pssh が無く ClearKey として扱えない入力を英語のエラーにすること

@@ -154,15 +154,16 @@ CENC の signaling を型として扱う。暗号化・復号そのものは範�
 
 #### moq-pub の送信側の判断
 
-publisher は保護された CMAF 映像 track の `contentProtections` entry を、入力の `pssh` と `tenc` から組み立てる。組み立ては moq-pub の DRM モジュールの関数が担い、track 種別に依存せず、`refID` の prefix だけを呼び出し側から受け取る。映像は `cp-`、音声は `cp-audio-` を渡し、1 つのカタログに両方の track が載っても `refID` が衝突しないようにする。
+publisher は保護された CMAF 映像 / 音声 track の `contentProtections` entry を、入力の `pssh` と `tenc` から組み立てる。組み立ては moq-pub の DRM モジュールの関数が担い、track 種別に依存せず、`refID` の prefix だけを呼び出し側から受け取る。映像は `cp-`、音声は `cp-audio-` を渡し、1 つのカタログに両方の track が載っても `refID` が衝突しないようにする。
 
 - 入力の `pssh` は `moov` 内のものだけを扱う。media segment のトップレベル / `moof` / `traf` の `pssh` は per-fragment の `pssh` として拒否する (LOCMAF-02 §13.2)
 - `pssh` ごとに 1 entry を作り、同じ system ID は先頭だけを使う。`defaultKID` は `tenc.default_kid`、`scheme` は `schm.scheme_type` を写す
 - ClearKey は `systemID` を `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` に固定し、`pssh` を持たない入力では `tenc.default_kid` から version 1 の PSSH box を合成する。合成は `--drm-system clearkey` を指定したときだけで、`pssh` が無い保護 track を未指定や `widevine` で受けた場合は英語のエラーにする。Widevine は入力の `pssh` を必須とする (§4.1.1.4.5)
 - `--drm-la-url` を指定したときだけ `laURL` を `{ "url": ... }` で載せる。値は全購読者に配信されるためログとエラーメッセージに出さない。ClearKey / Widevine 以外の entry と、複数システムで `--drm-system` が無い入力には載せず、英語のエラーにする
 - FairPlay は範囲外である。§4.1.1.4.3 が `certURL` を REQUIRED とするが、入力の `pssh` から証明書サーバーの URL を得られないため、FairPlay の `pssh` を持つ保護 track の入力を英語のエラーにする
-- 保護されていない track に DRM のオプションを指定した場合は、警告を 1 回出して無視する。§4.1.2 により暗号化されていない track に `contentProtectionRefIDs` を載せない
-- 音声 (`--input-cmaf-audio`) の保護 track は範囲外であり、`enca` は起動時にエラーになる
+- 映像と音声のどちらも保護されていない入力に DRM のオプションを指定した場合は、警告を 1 回出して無視する。§4.1.2 により暗号化されていない track に `contentProtectionRefIDs` を載せない
+- 音声 (`--input-cmaf-audio`) の保護 track も同じ規則で扱う。`enca` は `sinf` の `schm` と `schi.tenc` を持ち、`tenc.default_is_protected` が 1 であることを要求する。内側のコーデックは `sinf.frma` が示す `Opus` / `mp4a` に限る
+- 映像と音声の両方が保護されている場合、root の `contentProtections` は両方の entry を連結したものになる。各 track は自分の entry だけを参照する。同じ DRM システムなら `--drm-la-url` を両方の entry に載せられるが、`--drm-system` を指定せずに 2 つ以上の DRM システムが並ぶ場合は英語のエラーにする
 
 ### 実装しない CMSF のフィールド
 

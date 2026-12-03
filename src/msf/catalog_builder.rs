@@ -139,6 +139,11 @@ pub struct AudioTrackParams<'a> {
     /// 載せる track には、draft-ietf-moq-msf-02 §12.2 (Initialization properties) の MUST に
     /// 従い、type `object-property` の initDataList entry を指す initRef を載せる。
     pub audio_config_in_objects: bool,
+    /// このトラックが参照する Content Protection エントリの `refID`
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された track は
+    /// root の `contentProtections` の entry を `refID` で参照する。平文の track は `None`。
+    pub content_protection_ref_ids: Option<Vec<String>>,
 }
 
 /// publisher が音声・映像の両トラックへ共通で載せる同期用のメタデータ
@@ -280,6 +285,9 @@ fn build_catalog(
         track.target_latency = Some(sync.target_latency_ms);
         track.render_group = Some(sync.render_group);
         track.auth_info = auth_info.map(|infos| infos.to_vec());
+        // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された
+        // 音声 track も映像と同じく root の entry を refID で参照する
+        track.content_protection_ref_ids = a.content_protection_ref_ids.clone();
         match a.packaging {
             MsfPackaging::Loc => {
                 if a.audio_config_in_objects {
@@ -450,6 +458,7 @@ mod tests {
             samplerate: 48_000,
             channel_config: "2",
             audio_config_in_objects: true,
+            content_protection_ref_ids: None,
             bitrate: 128,
         };
         let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None, &[])
@@ -491,6 +500,7 @@ mod tests {
             samplerate: 48_000,
             channel_config: "1",
             audio_config_in_objects: true,
+            content_protection_ref_ids: None,
             bitrate: 64,
         };
         let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None, &[])
@@ -666,6 +676,7 @@ mod tests {
             samplerate: 48_000,
             channel_config: "1",
             audio_config_in_objects: true,
+            content_protection_ref_ids: None,
             bitrate: 64,
         };
         let catalog = build_catalog(None, Some(&audio), TEST_SYNC, None, &[])
@@ -705,6 +716,7 @@ mod tests {
             samplerate: 48_000,
             channel_config: "2",
             audio_config_in_objects: true,
+            content_protection_ref_ids: None,
             bitrate: 128,
         };
         let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None, &[])
@@ -826,6 +838,7 @@ mod tests {
             channel_config: "1",
             bitrate: 64,
             audio_config_in_objects: true,
+            content_protection_ref_ids: None,
         };
         let MsfCatalogDocument::Full(catalog) =
             build_catalog(Some(&video), Some(&audio), TEST_SYNC, None, &[])
@@ -957,6 +970,7 @@ mod tests {
             samplerate: 48_000,
             channel_config: "1",
             audio_config_in_objects: true,
+            content_protection_ref_ids: None,
             bitrate: 64,
         };
 
@@ -1033,6 +1047,7 @@ mod tests {
             samplerate: 48_000,
             channel_config: "2",
             audio_config_in_objects: true,
+            content_protection_ref_ids: None,
             bitrate: 128,
         };
 
@@ -1158,6 +1173,7 @@ mod tests {
             samplerate: 48_000,
             channel_config: "1",
             audio_config_in_objects: true,
+            content_protection_ref_ids: None,
             bitrate: 64,
         };
         assert!(
@@ -1191,6 +1207,7 @@ mod tests {
             samplerate: 48_000,
             channel_config: "1",
             audio_config_in_objects: true,
+            content_protection_ref_ids: None,
             bitrate: 64,
         };
         let json = build_catalog_json(None, Some(&audio), TEST_SYNC, &[], &[])
@@ -1474,5 +1491,123 @@ mod tests {
             full.content_protections.is_empty(),
             "平文の配信は contentProtections を持たないこと"
         );
+    }
+
+    /// 保護された音声 track のカタログが `contentProtectionRefIDs` を載せ、映像と並べても
+    /// refID が衝突しないこと
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): `contentProtections` はカタログ
+    /// root に 1 つだけ置き、各 track は自分の `refID` だけを参照する。§4.1.1.1 (Reference ID)
+    /// は `refID` の一意性を要求するため、映像は `cp-`、音声は `cp-audio-` の prefix を使う。
+    #[test]
+    fn protected_audio_track_catalog_carries_its_own_content_protection() {
+        let pssh = Base64::encode_string(&[0x00, 0x00, 0x00, 0x10]);
+        let content_protections = vec![
+            CmsfContentProtection {
+                ref_id: "cp-0".to_string(),
+                default_kids: vec!["11111111-1111-1111-1111-111111111111".to_string()],
+                scheme: CmsfScheme::Cenc,
+                drm_system: CmsfDrmSystem {
+                    system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".to_string(),
+                    la_url: None,
+                    cert_url: None,
+                    pssh: Some(pssh.clone()),
+                },
+            },
+            CmsfContentProtection {
+                ref_id: "cp-audio-0".to_string(),
+                default_kids: vec!["22222222-2222-2222-2222-222222222222".to_string()],
+                scheme: CmsfScheme::Cbcs,
+                drm_system: CmsfDrmSystem {
+                    system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".to_string(),
+                    la_url: None,
+                    cert_url: None,
+                    pssh: Some(pssh.clone()),
+                },
+            },
+        ];
+        let video_init_segment = b"ftypcmfcmoovvideo".to_vec();
+        let audio_init_segment = b"ftypcmfcmoovaudio".to_vec();
+        let video = VideoTrackParams {
+            track_name: "video",
+            packaging: MsfPackaging::Locmaf,
+            init_segment: Some(&video_init_segment),
+            namespace: "moq-example",
+            codec: TEST_AVC_CATALOG_CODEC_STRING,
+            width: 1280,
+            height: 720,
+            fps: None,
+            bitrate: 5_000,
+            max_group_duration_ms: None,
+            stream_mapping: StreamMapping::Group,
+            video_config_in_objects: false,
+            content_protection_ref_ids: Some(vec!["cp-0".to_string()]),
+        };
+        let audio = AudioTrackParams {
+            track_name: "audio",
+            packaging: MsfPackaging::Locmaf,
+            init_segment: Some(&audio_init_segment),
+            namespace: "moq-example",
+            codec: TEST_OPUS_CATALOG_CODEC_STRING,
+            samplerate: 48_000,
+            channel_config: "1",
+            audio_config_in_objects: false,
+            content_protection_ref_ids: Some(vec!["cp-audio-0".to_string()]),
+            bitrate: 64,
+        };
+        let catalog = build_catalog(
+            Some(&video),
+            Some(&audio),
+            TEST_SYNC,
+            None,
+            &content_protections,
+        )
+        .expect("保護された音声と映像のカタログを構築できること");
+        let encoded = catalog
+            .encode(MsfCompression::None)
+            .expect("保護された音声と映像のカタログが encode に成功すること");
+        let text = String::from_utf8(encoded.clone()).expect("カタログは UTF-8 の JSON であること");
+        assert!(
+            text.contains(r#""contentProtectionRefIDs":["cp-0"]"#),
+            "映像 track が自分の refID だけを参照すること: {text}"
+        );
+        assert!(
+            text.contains(r#""contentProtectionRefIDs":["cp-audio-0"]"#),
+            "音声 track が自分の refID だけを参照すること: {text}"
+        );
+
+        let decoded = MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+            .expect("encode したカタログを decode できること");
+        let MsfCatalogDocument::Full(full) = &decoded else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        assert_eq!(
+            full.content_protections.as_slice(),
+            content_protections.as_slice(),
+            "root の entry が映像と音声の両方を持つこと"
+        );
+        let video_track = full
+            .tracks
+            .iter()
+            .find(|track| track.role.as_deref() == Some(MSF_ROLE_VIDEO))
+            .expect("映像 track を持つこと");
+        assert_eq!(
+            video_track.content_protection_ref_ids.as_deref(),
+            Some(&["cp-0".to_string()][..]),
+            "映像 track の contentProtectionRefIDs が往復で保たれること"
+        );
+        let audio_track = full
+            .tracks
+            .iter()
+            .find(|track| track.role.as_deref() == Some(MSF_ROLE_AUDIO))
+            .expect("音声 track を持つこと");
+        assert_eq!(
+            audio_track.content_protection_ref_ids.as_deref(),
+            Some(&["cp-audio-0".to_string()][..]),
+            "音声 track の contentProtectionRefIDs が往復で保たれること"
+        );
+        decoded
+            .encode(MsfCompression::None)
+            .expect("decode したカタログを再び encode できること");
     }
 }
