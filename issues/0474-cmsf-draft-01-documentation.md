@@ -2,21 +2,21 @@
 
 - Created: 2026-11-23
 - Completed: {YYYY-MM-DD}
-- Branch: feature/add-cmsf-draft-01
+- Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-11-23
-- Refreshed: 2026-11-23
+- Refreshed: 2026-12-03
 
 ## 目的
 
-CMSF 対応 (0467〜0472) が揃ったら、利用者向けの入口になる文書と、対応仕様を名乗る crate doc やモジュール doc に CMSF draft-01 を載せる。0437 (MSF の版表記) や 0420 (C4M の文書) と同じく、機能の issue とは分けて最後に更新する。
+CMSF 対応 (0467〜0472) が揃ったら、利用者向けの入口になる文書と、対応仕様を名乗る crate doc やモジュール doc に CMSF draft-01 を載せる。0437 (MSF の版表記) や 0420 (C4M の文書) と同じく、CMSF の機能の issue とは分けて最後に更新する。0476 / 0478 は 0471 / 0472 の前提であり、本 issue の開始条件に含める。
 
-開始条件に 0473 (prft による壁時計の同期) は含めない。CMSF-01 は prft を定めておらず、0473 は moq-sub の実装上の選択である。0473 がなくても、CMSF を対応仕様として載せる内容に偽りはない。0473 は、着手前の確認ができなければ pending になり得る。
+開始条件に 0473 (prft による壁時計の同期) は含めない。CMSF-01 は prft を定めておらず、0473 は本実装が CMSF に加える実装上の選択 (moq-pub の prft 付与、moq-codec の時刻変換、moq-sub の読み取り) である。0473 がなくても、CMSF を対応仕様として載せる内容に偽りはない。0473 は、着手前の確認ができなければ pending になり得る。
 
 次の文書は、それぞれの機能の issue が自分の分を更新するので、本 issue の対象外である。
 
-- `docs/msf.md` の CMSF の節 (0467 が新設し、0469〜0473 が追記する。0468 は Catalog の節を直す)。ただし、CMSF の節の外にある冒頭の対応仕様の文は本 issue で直す
-- `crates/moq-pub/README.md` (0471)
-- `crates/moq-sub/README.md` (0472)
+- `docs/msf.md` の CMSF の節 (0467 が新設し、0469〜0473 と 0479 / 0484 / 0485 が追記する。0468 は Catalog の節を直す)。ただし、CMSF の節の外にある冒頭の対応仕様の文は本 issue で直す
+- `crates/moq-pub/README.md` (0471 / 0480 / 0481 / 0484 / 0485)
+- `crates/moq-sub/README.md` (0472 / 0478 / 0479 / 0483)
 - `crates/moq-codec` の crate doc (0473)
 
 ## 現状
@@ -29,7 +29,7 @@ CMSF 対応 (0467〜0472) が揃ったら、利用者向けの入口になる文
   - 「## 準拠仕様」の節。MSF の行は「draft-ietf-moq-msf-01 - MOQT Streaming Format」と、その URL のままである。0437 は完了条件で SKILL.md の MSF の版表記と URL を draft-02 にするとしていたが、この節を更新し損ねている
 - `skills/shiguredo-moqt/SKILL.md` の MSF の API の記載:
   - 型の一覧は「`MsfCatalog` / `MsfDeltaOperation` / `MsfDeltaUpdate` / `MsfTrack` / `MsfCloneTrack` / `MsfUpdateTrack` / `MsfRemoveTrack` / `MsfInitData` / `MsfBuffers` / `MsfPackaging`」と、定数 `MSF_CATALOG_TRACK_NAME` / `MSF_VERSION` である。
-  - ライブラリは re-export をしないので、SKILL.md は「型は定義元モジュールから直接 import すること」としている。`msf` モジュールには `src/msf.rs` 本体のほかに、サブモジュール `uri` / `log` / `metrics` (`src/msf/`) がある。
+  - ライブラリは re-export をしないので、SKILL.md は「型は定義元モジュールから直接 import すること」としている。`msf` モジュールには `src/msf.rs` 本体のほかに、サブモジュール `catalog_builder` / `compression` / `group` / `log` / `metrics` / `receiver` / `selection` / `uri` / `variant` (`src/msf/`) がある。
   - `MsfTrack` のフィールドは「`name` / `namespace` / … などを持つ単一構造体」と書かれている。`MsfCloneTrack` のフィールドの記載はない。
   - `MsfTrack::stream_mapping` と `StreamMapping` の記載はない。
 - 対応仕様を名乗る記載が、ほかに次の場所にある。どれも CMSF を含まない。
@@ -42,16 +42,16 @@ CMSF 対応 (0467〜0472) が揃ったら、利用者向けの入口になる文
     - その表の「`initDataList` の `inline` / `track-property` 型、`initRef` の読み取り」の行 (`MsfInitDataKind::Inline` / `TrackProperty`、`MsfTrack::init_ref`、MSF §5.1.7 / §5.2.14 / §12.2) は、「moq-pub は `object-property` 型の entry と initRef だけを載せる (5.14)。moq-sub は initRef を読まず、in-band の Video Config / Audio Config を使う」と書いている。
     - 0471 は cmaf の track の init segment を initDataList の inline entry に入れて initRef から参照し、0472 はそれを読む。そのため、完了後は cmaf の track で `MsfInitData` (`MsfInitDataKind::Inline`) と initRef が両方の crate から使われる。
     - 一方、`MsfInitDataKind::TrackProperty` の entry は、完了後もどちらの crate からも使われない。
-    - loc の track の initRef と `ObjectProperty` の entry は moq-pub が載せる (`crates/moq-pub/src/catalog.rs`。Video Config を Object に載せない VP8 / VP9 の映像 track を除く) が、moq-sub は loc の track の initRef を読まない。0472 は LOC 経路を変えないので、loc の track では in-band の Video Config / Audio Config を使うままである。
-    - 0471 / 0472 の完了で、ほかにも次の記述が事実と食い違う。
-      - 5.12: 「`crates/moq-pub/src/catalog.rs` が設定するのは name / namespace / … / authInfo である。」loc の track の initRef と root の `object-property` 型の initDataList がすでに加わっているので、現状でも食い違っている。0471 で、cmaf の track の initRef と root の `inline` 型の entry が加わる
-      - 6.5: 「トラックを選ぶ条件は codec の一致だけで、`packaging` (§5.2.4) と `isLive` (§5.2.8) を判定していない。」現状でも `is_loc_packaging` で loc 以外を除外しているので食い違っており、0472 で cmaf の track も選ぶようになる
-      - 6.13: 「録画は MP4 のみで音声は Opus に限る (AAC は警告して音声を録画しない)。」0472 で、cmaf の track では AAC / VP8 / VP9 も録画する
-      - 5.14: 「Video Config / Audio Config を Object に載せる track (VP8 / VP9 の映像を除く) に `object-property` 型の entry を指す initRef を載せる」。0471 の cmaf の track は Object に LOC property を付けず、object-property の initRef も載せないので、loc の track に限る記述になる
+    - loc の track の initRef と `ObjectProperty` の entry は moq-pub が載せる (`src/msf/catalog_builder.rs`。Video Config を Object に載せない VP8 / VP9 の映像 track を除く) が、moq-sub は loc の track の initRef を読まない。LOC 経路を変えないので、loc の track では in-band の Video Config / Audio Config を使うままである。
+    - 0471 / 0472 (前提の 0476 / 0478 を含む) の完了で、ほかにも次の記述が事実と食い違う。
+      - 5.12: 「`src/msf/catalog_builder.rs` が設定するのは name / namespace / … / authInfo である。」loc の track の initRef と root の `object-property` 型の initDataList がすでに加わっているので、現状でも食い違っている。0476 / 0478 で locmaf の track、0471 で cmaf の track の initRef と root の `inline` 型の entry が加わる
+      - 6.5: 「トラックを選ぶ条件は codec の一致だけで、`packaging` (§5.2.4) と `isLive` (§5.2.8) を判定していない。」現状でも `is_loc_packaging` で loc 以外を除外しているので食い違っており、0478 で locmaf、0472 で cmaf の track も選ぶようになる
+      - 6.13: 「録画は MP4 のみで音声は Opus に限る (AAC は警告して音声を録画しない)。」0478 で locmaf、0472 で cmaf の track では AAC / VP8 / VP9 も録画し、LOC 経路は 0483 で対応する。6.13 の更新は 0483 が担当する
+      - 5.14: 「Video Config / Audio Config を Object に載せる track (VP8 / VP9 の映像を除く) に `object-property` 型の entry を指す initRef を載せる」。0476 / 0478 の locmaf と 0471 の cmaf の track は Object に LOC property を付けず、object-property の initRef も載せないので、loc の track に限る記述になる
     - 0467〜0470 で増える CMSF の公開 API のうち、次は完了後も `crates/` から呼ばれない。
       - `MsfTrack` / `MsfCloneTrack` の `max_grp_sap_starting_type` / `max_obj_sap_starting_type`。0471〜0473 は設定も参照もしない
       - SAP Type timeline の型と相互変換。0469 は moq-pub / moq-sub での発行と購読を範囲外にしている
-      - `MsfCatalog::content_protections` と `Cmsf*` の Content Protection の型。0471 は Content Protection の発行を範囲外にしており、0472 は track の `contentProtectionRefIDs` で除外するだけで root を読まない
+      - `MsfCatalog::content_protections` と `Cmsf*` の Content Protection の型は、0477 / 0479 / 0481 / 0484 / 0485 が `crates/` から使うため、この行の対象から外す
 - `refs/moq/draft-ietf-moq-cmsf-01.txt` の表題は「CMSF- a CMAF compliant implementation of MOQT Streaming Format」である。
 
 ## 設計方針
@@ -65,7 +65,7 @@ CMSF 対応 (0467〜0472) が揃ったら、利用者向けの入口になる文
 ### SKILL.md
 
 - 対応仕様に関わる 4 か所を更新する。
-  - description: 「LOC / MSF / CMSF の codec」にする。CMSF についての質問でもスキルが起動するようにするためである。
+  - description: 「LOC / MSF / CMSF / LOCMAF の codec」にする。CMSF についての質問でもスキルが起動するようにするためである。LOCMAF は 0482 が追加するので、消さずに残す。
   - 特徴の箇条の対応仕様: MSF の後に CMSF `draft-01` を加える。
   - モジュール構成の表の `msf` 行: CMSF の型も持つことが分かるように、「MSF / CMSF Catalog / Timeline / URI」にする。
   - 準拠仕様の節: 「draft-ietf-moq-cmsf-01 - CMAF compliant implementation of MOQT Streaming Format」と URL を加える。
@@ -99,18 +99,18 @@ CMSF 対応 (0467〜0472) が揃ったら、利用者向けの入口になる文
     - 機能: `track-property` 型の initDataList entry と、loc の track の `initRef` の読み取り
     - API: `MsfInitDataKind::TrackProperty`、`MsfTrack::init_ref` (loc の track の読み取り)
     - 仕様: MSF §5.1.7 / §5.2.14 / §12.2 (現在の列のまま)
-    - 影響: moq-pub は loc の track に `object-property` 型の entry を指す initRef を載せる (5.14) が、moq-sub は読まず、in-band の Video Config / Audio Config を使う。cmaf の track では moq-pub / moq-sub とも inline entry の init segment を使う。`track-property` 型はどちらの crate も使わない
-  - 0471 / 0472 の完了で事実と食い違う記述 (現状に挙げた 5.12 / 5.14 / 6.5 / 6.13) を、完了後の挙動に合わせて直す。
-  - 第 3 節の表に、完了後も `crates/` から呼ばれない CMSF の公開 API (現状に挙げた SAP starting type のフィールド、SAP Type timeline、Content Protection) の行を加える。第 3 節の収録基準 (`crates/` から呼ばれていない公開 API) に当たるためである。仕様の列は CMSF-01 の節番号 (§3.5.2 / §3.6 / §4) で書く。
+    - 影響: moq-pub は loc の track に `object-property` 型の entry を指す initRef を載せる (5.14) が、moq-sub は loc の track では読まず、in-band の Video Config / Audio Config を使う。cmaf と locmaf の track では moq-pub / moq-sub とも inline entry の init segment を使う。`track-property` 型はどちらの crate も使わない
+  - 0471 / 0472 (前提の 0476 / 0478 を含む) の完了で事実と食い違う記述 (現状に挙げた 5.12 / 5.14 / 6.5) を、完了後の挙動に合わせて直す。6.13 は 0483 が更新する。
+  - 第 3 節の表に、完了後も `crates/` から呼ばれない CMSF の公開 API (現状に挙げた SAP starting type のフィールド、SAP Type timeline) の行を加える。第 3 節の収録基準 (`crates/` から呼ばれていない公開 API) に当たるためである。仕様の列は CMSF-01 の節番号 (§3.5.2 / §3.6) で書く。
   - 0473 (prft による壁時計の同期) の有無に関わる cmaf の時刻の制約は、第 6 節に書かない (実装判断)。記述が 0473 の完了の有無で変わり、0473 が後から完了したときに誰が消すかの引き継ぎが要るので、0474 の中で閉じないためである。
   - 本 issue で書き直す箇所 (表の initDataList の行、新しく加える行、5.12 / 5.14 / 6.5 / 6.13 の節) の中にある節番号は、すべて MSF-02 / CMSF-01 の番号にする。
-- `docs/msf.md` の冒頭の対応仕様の文に、`draft-ietf-moq-cmsf-01` (CMSF の節) を加える。
+- `docs/msf.md` の冒頭の対応仕様の文に、`draft-ietf-moq-cmsf-01` (CMSF の節) と `draft-einarsson-moq-locmaf-02` (LOCMAF の節。0482 が追加する) を加える。
 
 ## 完了条件
 
 - `README.md` の対応仕様に、設計方針の表記で CMSF draft-01 の行があること。
 - `skills/shiguredo-moqt/SKILL.md`:
-  - description、特徴の対応仕様、モジュール構成の表の `msf` 行、準拠仕様の節に、CMSF draft-01 があること。
+  - description、特徴の対応仕様、モジュール構成の表の `msf` 行、準拠仕様の節に、CMSF draft-01 があること。description には LOCMAF も残っていること。
   - 準拠仕様の節の MSF の行が、draft-ietf-moq-msf-02 とその URL になっていること。
   - 0467〜0470 で `src/` に追加・削除・変更された pub 項目 (シグネチャとフィールドの型の変更を含む) が、すべて記載されていること。`MsfCloneTrack` のフィールド、0469 の相互変換、`MsfTrack::stream_mapping` を含む。確かめ方は、`src/` の差分の pub 項目と、SKILL.md の記載を突き合わせることである。
   - CLI の記載を加えていないこと。
@@ -118,8 +118,8 @@ CMSF 対応 (0467〜0472) が揃ったら、利用者向けの入口になる文
 - `docs/missing-features.md`:
   - 対象仕様に CMSF があること。
   - 「`initDataList` の `inline` / `track-property` 型、`initRef` の読み取り」の行が、`track-property` 型の entry と loc の track の initRef の読み取りに絞られ、仕様の列が MSF §5.1.7 / §5.2.14 / §12.2 であり、moq-pub が loc の track に `object-property` の initRef を載せることと、cmaf の track で inline entry を使うことの両方と食い違っていないこと。
-  - 5.12 / 5.14 / 6.5 / 6.13 が、0471 / 0472 の完了後の挙動と食い違っていないこと。
-  - 第 3 節に、完了後も `crates/` から呼ばれない CMSF の公開 API の行があること。
+  - 5.12 / 5.14 / 6.5 が、0471 / 0472 (前提の 0476 / 0478 を含む) の完了後の挙動と食い違っていないこと。6.13 は 0483 が更新するため、本 issue の対象外であること。
+  - 第 3 節に、完了後も `crates/` から呼ばれない CMSF の公開 API (SAP starting type のフィールド、SAP Type timeline) の行があること。
   - 本 issue で書き直した箇所の中の節番号が、すべて MSF-02 / CMSF-01 の番号であること。
-- `docs/msf.md` の冒頭の対応仕様の文に、`draft-ietf-moq-cmsf-01` があること。
+- `docs/msf.md` の冒頭の対応仕様の文に、`draft-ietf-moq-cmsf-01` と `draft-einarsson-moq-locmaf-02` があること。
 - `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
