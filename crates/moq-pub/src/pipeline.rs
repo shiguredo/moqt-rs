@@ -1298,7 +1298,10 @@ fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
     // 実際には使われているオプションを「無視した」と誤って伝える)
     let drm_ignored = cmaf_reader
         .as_ref()
-        .is_some_and(|reader| reader.drm_options_were_ignored());
+        .is_some_and(|reader| reader.drm_options_were_ignored())
+        || cmaf_audio_reader
+            .as_ref()
+            .is_some_and(|reader| reader.drm_options_were_ignored());
     if drm_ignored {
         tracing::warn!(
             "Ignoring --drm-system and --drm-la-url because the input tracks are not protected"
@@ -14412,6 +14415,38 @@ mod tests {
                 "tfdt の書き換えで moof のサイズが変わらないこと"
             );
             file[start..end].copy_from_slice(&bytes);
+        }
+
+        /// 保護されていない入力に DRM オプションを指定すると警告が 1 回だけ出ること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 暗号化されて
+        /// いない track に `contentProtectionRefIDs` を載せてはならない。オプションは無視し、
+        /// そのことを 1 回だけ英語で知らせる (映像と音声で二重に警告しない)。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn drm_options_on_a_plain_cmaf_input_warn_once() {
+            let mut logs = subscribe_run_logs();
+            let fixture = TempMp4::new("cmaf-drm-plain");
+            write_cmaf_fixture(fixture.path());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                fixture_path,
+                "--drm-system",
+                "clearkey",
+                "--drm-la-url",
+                "https://example.com/license",
+            ]);
+            prepare_inputs(&mut config).expect("入力を準備できること");
+            wait_for_log(&mut logs, "not protected").await;
+            // 追加の警告が無いことを確かめる (次のログを待たずに確認する)
+            let extra = logs.try_recv();
+            assert!(
+                extra.is_err() || !extra.expect("ログを読めること").contains("not protected"),
+                "警告は 1 回だけ出ること"
+            );
         }
 
         /// CMAF 音声の入力では音声エンコーダを作らないこと

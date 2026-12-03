@@ -160,7 +160,7 @@ publisher は保護された CMAF 映像 track の `contentProtections` entry �
 - `pssh` ごとに 1 entry を作り、同じ system ID は先頭だけを使う。`defaultKID` は `tenc.default_kid`、`scheme` は `schm.scheme_type` を写す
 - ClearKey は `systemID` を `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` に固定し、`pssh` を持たない入力では `tenc.default_kid` から version 1 の PSSH box を合成する。合成は `--drm-system clearkey` を指定したときだけで、`pssh` が無い保護 track を未指定や `widevine` で受けた場合は英語のエラーにする。Widevine は入力の `pssh` を必須とする (§4.1.1.4.5)
 - `--drm-la-url` を指定したときだけ `laURL` を `{ "url": ... }` で載せる。値は全購読者に配信されるためログとエラーメッセージに出さない。ClearKey / Widevine 以外の entry と、複数システムで `--drm-system` が無い入力には載せず、英語のエラーにする
-- FairPlay は範囲外である。§4.1.1.4.3 が `certURL` を REQUIRED とするが、入力の `pssh` から証明書サーバーの URL を得られないため、保護された track が FairPlay の `pssh` を持つ入力を英語のエラーにする
+- FairPlay は範囲外である。§4.1.1.4.3 が `certURL` を REQUIRED とするが、入力の `pssh` から証明書サーバーの URL を得られないため、FairPlay の `pssh` を持つ保護 track の入力を英語のエラーにする
 - 保護されていない track に DRM のオプションを指定した場合は、警告を 1 回出して無視する。§4.1.2 により暗号化されていない track に `contentProtectionRefIDs` を載せない
 - 音声 (`--input-cmaf-audio`) の保護 track は範囲外であり、`enca` は起動時にエラーになる
 

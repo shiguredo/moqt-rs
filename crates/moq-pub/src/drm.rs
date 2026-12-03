@@ -97,7 +97,8 @@ pub(crate) struct ContentProtectionOutcome {
 
 /// `tenc` と `pssh` からカタログの Content Protection を組み立てる
 ///
-/// 戻り値は root の `contentProtections` と、track の `contentProtectionRefIDs` である。
+/// 戻り値 [`ContentProtectionOutcome`] は root の `contentProtections`、track の
+/// `contentProtectionRefIDs`、DRM オプションを無視したかを持つ。
 /// 保護されていない track では両方を作らない (draft-ietf-moq-cmsf-01 §4.1.2 は
 /// 暗号化されていない track に `contentProtectionRefIDs` を載せてはならない)。
 ///
@@ -202,6 +203,7 @@ pub(crate) fn build_content_protections(
                 })?
             }
         };
+        // 直前の検査で対象システムの pssh があることを確かめているため、ここでは見つかる
         let entry = entries
             .iter_mut()
             .find(|entry| entry.drm_system.system_id == uuid_string(&target.system_id()))

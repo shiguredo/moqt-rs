@@ -1979,6 +1979,14 @@ impl CmafAudioReader {
         })
     }
 
+    /// 保護されていない track に DRM オプションが指定されたかを返す
+    ///
+    /// 音声の DRM オプションは音声の CENC に対応するまで受け付けないため、常に偽になる。
+    /// 映像と同じ形の accessor を用意し、呼び出し側が両方を同じ規則で扱えるようにする。
+    pub(crate) fn drm_options_were_ignored(&self) -> bool {
+        self.reader.drm_options_were_ignored()
+    }
+
     /// カタログに載せる音声トラック情報を返す
     pub(crate) fn info(&self) -> &CmafAudioInfo {
         // 走査は音声トラックとして行うため、他の種別にはならない
@@ -3885,8 +3893,11 @@ mod tests {
 
     /// moov の外にあるトップレベルの pssh はカタログに使わないこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.5 (PSSH): カタログに載せる pssh は CMAF Header の
-    /// moov 内のものだけを使う。moov の外の pssh は入力走査の対象外であり、entry を作らない。
+    /// draft-ietf-moq-cmsf-01 §4.1.1.4.5 (PSSH) はカタログの `pssh` が Base64 の PSSH box
+    /// であることだけを定める。入力のどの pssh を使うかは実装判断であり、ここでは CMAF Header
+    /// の moov 内のものだけを使う。media segment の per-fragment pssh は
+    /// draft-einarsson-moq-locmaf-02 §13.2 が対象外とするため、moov の外の pssh は entry を
+    /// 作らない。
     #[test]
     fn scan_ignores_a_top_level_pssh_outside_the_moov() {
         let widevine = pssh_box(WIDEVINE_SYSTEM_ID, b"widevine");
