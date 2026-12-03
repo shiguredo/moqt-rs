@@ -1,7 +1,7 @@
 # moq-sub の LOC 録画で VP8 / VP9 / AAC を扱えるようにする
 
 - Created: 2026-12-03
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -113,12 +113,12 @@ catalog の codec 文字列と sample entry を次のように対応させる。
   - VP9: `SampleEntry::Vp09` であり、`vpcC` の profile / bit depth / chroma_subsampling / video_full_range_flag が keyframe の `Vp9FrameHeader` と一致し、level が 0 であること。
   - AAC: `SampleEntry::Mp4a` であり、`esds` の `DecoderSpecificInfo` が `encode_audio_specific_config` の正規形と一致し、channelcount / samplerate が ASC 由来であること。
 - Video Config を持たない VP8 / VP9 の keyframe で録画が始まること、および Opus の音声を併せて録画できることを固定する。
-- mixed time base の入力で、keyframe の後に 60 秒以上前の timestamp を持つ delta が届いても、VP9 の sample entry が keyframe の payload から作られることを固定する。
+- mixed time base の入力で、keyframe の後に 60 秒以上前の timestamp を持つ delta が届いても、VP9 の sample entry が keyframe の payload から作られることを固定する。AV1 では keyframe の Video Config が sample entry に使われることも固定する。
 - AAC の Audio Config を持たない音声でも catalog から `mp4a` の sample entry を作って録画できること、Audio Config の ASC と catalog が食い違う場合に警告が出ることを固定する。
 - 最初の音声サンプルが破棄された場合でも、そのサンプルが運んだ ASC が sample entry に使われることを固定する。
 - `is_recordable_audio_codec` が `opus` / `mp4a` / `mp4a.40.2` を真、`mp4a.40.5` を偽にすること。bare `mp4a` の録画可否は、ASC の解析結果を見て `build_audio_entry` が決める。
 - ASC が届いて解析に失敗した場合、音声の録画が止まり、英語の警告が 1 回出ること。bare `mp4a` で ASC が無い場合も録画しないこと。
-- 音声サンプルの期待尺が、Opus は 20 ms、AAC-LC は 1024 / sample rate になること。
+- 音声サンプルの期待尺が、Opus は 20 ms、loc packaging の AAC-LC は 1024 / sample rate になること。locmaf packaging の track は CMAF Header の sample entry を使うため、1 フレームのサンプル数を codec 文字列から決められず 20 ms のままになる。
 - 既存の Opus / AV1 / H.264 / H.265 の録画の挙動が変わらないこと (関数のシグネチャ変更に伴うテストコードの修正は除く)。`build_video_entry_rejects_unsupported_codec` の未対応 codec の例は `vp09.00.10.08` 以外に変える。
 - 録画のテストは shiguredo_mp4 だけで完結するため、macOS 以外でも実行できる。
 
@@ -147,3 +147,14 @@ catalog の codec 文字列と sample entry を次のように対応させる。
 - AAC-LC 以外の object type (HE-AAC など) の録画。
 - リレーを必要とする E2E テストの追加。stsd は単体テストで固定する。
 - 0478 が扱う LOCMAF の受信経路と、B フレーム (composition offset) の扱い。
+
+## 解決方法
+
+moq-sub の `--mp4` 録画で、LOC packaging の VP8 / VP9 の映像と AAC-LC の音声を扱えるようにした。
+
+- `VideoSetup` に catalog の幅・高さ、`AudioSetup` に codec を足した。VP8 は `build_vp08_box` で固定の `vpcC` と catalog の寸法、VP9 は最初のキーフレームの uncompressed header と catalog の寸法から `vp09` の sample entry を組み立てる
+- Video Config を持たない VP8 / VP9 は、最初のキーフレームだけで録画を開始する。`Writer` は最初に受け入れたキーフレームの payload と Video Config を保持し、mixed time base で delta が先に flush されても keyframe から sample entry を作る
+- AAC は `AudioSpecificConfig` を `AudioConfigState` で「未観測」「Opus」「AAC」「解析失敗」に区別し、`mp4a` の sample entry と `esds` を組み立てる。ASC が無い `mp4a.40.2` は catalog から AAC-LC の ASC を合成し、解析に失敗した場合と ASC を持たない bare `mp4a` は音声を録画しない
+- ASC と catalog の samplerate / channelConfig が食い違う場合は英語の警告を出し、sample entry は ASC を正とする
+- 期待尺を codec に応じて変えた (Opus 20 ms、loc packaging の AAC-LC は 1024 / sample rate)。locmaf packaging は CMAF Header の sample entry を使うため従来の 20 ms のままにした
+- 実 VP8 / VP9 キーフレームと実 ASC を使う単体テストを追加し、README と `docs/missing-features.md` を更新した

@@ -82,8 +82,9 @@ use crate::locmaf::{
     LocmafTrack, decode_time_us,
 };
 use crate::mp4::{
-    AudioSample, AudioSetup, FragmentedSample, Recorder, RecorderSender, Setup, TrackId,
-    VideoSample, VideoSetup,
+    AudioCodecKind, AudioConfigState, AudioSample, AudioSetup, FragmentedSample, Recorder,
+    RecorderSender, Setup, TrackId, VideoSample, VideoSetup, is_recordable_audio_codec,
+    parse_audio_config,
 };
 use crate::stream_reader::{self, StreamType};
 
@@ -482,7 +483,8 @@ fn subgroup_object_location(header: &SubgroupHeader, object: &DecodedSubgroupObj
 struct AudioDelivery<'a> {
     /// デコード済み音声フレームの送り先
     audio_tx: &'a AudioFrameSender,
-    /// Audio Config の処理 (Opus は検証、AAC は非解釈) を試みた session の世代
+    /// Audio Config の処理 (Opus はここで検証し、AAC は録画器が解釈する) を試みた
+    /// session の世代
     /// (購読で 1 つ共有する)
     ///
     /// 移行のたびに main ループが session の世代を進める。自分が読む session の世代が
@@ -490,8 +492,8 @@ struct AudioDelivery<'a> {
     audio_config_validated_generation: &'a std::sync::atomic::AtomicU64,
     /// この配送経路が読む session の世代
     session_generation: u64,
-    /// catalog の codec が Opus かどうか (Audio Config の中身は codec 依存のため)
-    is_opus_codec: bool,
+    /// catalog の codec 種別 (Audio Config の中身は codec 依存のため)
+    codec: AudioCodecKind,
     /// catalog が宣言したサンプルレート (Audio Config の検証に使う)
     catalog_sample_rate: u32,
     /// catalog が宣言したチャンネル数 (Audio Config の検証に使う)
@@ -607,12 +609,12 @@ impl AudioDelivery<'_> {
                 timestamp,
                 timescale,
                 audio_config.as_deref(),
-                self.is_opus_codec,
+                self.codec,
                 payload,
             );
         }
-        // Audio Config (OpusHead) を含む Object を受信した session ごとに、最初の 1 回だけ
-        // 処理する (途中参加で OpusHead を受信しない場合はスキップされる)。subgroup stream と
+        // Audio Config を含む Object を受信した session ごとに、最初の 1 回だけ
+        // 処理する (途中参加で Audio Config を受信しない場合はスキップされる)。subgroup stream と
         // datagram のどちらで届いても 1 回で済むよう、状態は購読で共有する。
         // 処理済みの世代と自分の session の世代を比べるため、移行前の session の Object が
         // 後から届いても、移行後の session の処理状態を巻き戻さない。
@@ -622,33 +624,42 @@ impl AudioDelivery<'_> {
                 self.session_generation,
             )
         {
-            if self.is_opus_codec {
-                match shiguredo_moqt::loc::audio_config::OpusHead::parse(config_bytes) {
-                    Some(head) => {
-                        for warning in validate_audio_config(
-                            &head,
-                            self.catalog_sample_rate,
-                            self.catalog_channels,
-                        ) {
-                            tracing::warn!("{warning}");
+            match self.codec {
+                AudioCodecKind::Opus => {
+                    match shiguredo_moqt::loc::audio_config::OpusHead::parse(config_bytes) {
+                        Some(head) => {
+                            for warning in validate_audio_config(
+                                &head,
+                                self.catalog_sample_rate,
+                                self.catalog_channels,
+                            ) {
+                                tracing::warn!("{warning}");
+                            }
+                        }
+                        None => {
+                            tracing::warn!(
+                                "Failed to parse Audio Config (OpusHead): len={}, head={:02x?}",
+                                config_bytes.len(),
+                                &config_bytes[..config_bytes.len().min(8)],
+                            );
                         }
                     }
-                    None => {
-                        tracing::warn!(
-                            "Failed to parse Audio Config (OpusHead): len={}, head={:02x?}",
-                            config_bytes.len(),
-                            &config_bytes[..config_bytes.len().min(8)],
-                        );
-                    }
                 }
-            } else {
-                // AAC (mp4a.*) の Audio Config は AudioSpecificConfig であり、OpusHead として
-                // 解釈しない。AudioToolbox のデコーダは catalog のサンプルレートと
-                // チャンネル数だけで構成できる
-                tracing::debug!(
-                    "Audio Config is not interpreted for codecs other than opus: len={}",
-                    config_bytes.len(),
-                );
+                AudioCodecKind::Aac => {
+                    // AAC (mp4a.*) の Audio Config は AudioSpecificConfig であり、OpusHead とは
+                    // 別の形式である。録画の sample entry は録画器が Audio Config から構築し、
+                    // 再生のデコーダは catalog のサンプルレートとチャンネル数で構成する
+                    tracing::debug!(
+                        "Audio Config (AudioSpecificConfig) is used for MP4 recording: len={}",
+                        config_bytes.len(),
+                    );
+                }
+                AudioCodecKind::Other => {
+                    tracing::debug!(
+                        "Audio Config is not interpreted for codecs other than opus and aac: len={}",
+                        config_bytes.len(),
+                    );
+                }
             }
         }
         if before_boundary {
@@ -3676,10 +3687,10 @@ async fn run_side_session(
                                     audio_config_validated_generation: &shared
                                         .audio_config_validated_generation,
                                     session_generation: shared.generation,
-                                    is_opus_codec: shared
+                                    codec: shared
                                         .audio_codec
                                         .as_deref()
-                                        .is_some_and(decoder::is_opus_codec),
+                                        .map_or(AudioCodecKind::Other, AudioCodecKind::from_codec),
                                     catalog_sample_rate: shared
                                         .audio_params
                                         .map_or(0, |(sample_rate, _)| sample_rate),
@@ -3986,10 +3997,10 @@ async fn deliver_datagram(
                 audio_tx: &context.audio_tx,
                 audio_config_validated_generation: &context.audio_config_validated_generation,
                 session_generation: session.generation,
-                is_opus_codec: context
+                codec: context
                     .audio_codec
                     .as_deref()
-                    .is_some_and(decoder::is_opus_codec),
+                    .map_or(AudioCodecKind::Other, AudioCodecKind::from_codec),
                 catalog_sample_rate: context
                     .audio_params
                     .map_or(0, |(sample_rate, _)| sample_rate),
@@ -4708,6 +4719,8 @@ fn start_media_recorder(
         Some(VideoSetup {
             codec: v.codec.clone(),
             fps: v.fps,
+            width: v.width,
+            height: v.height,
             sample_entry: v
                 .locmaf
                 .as_ref()
@@ -4722,26 +4735,28 @@ fn start_media_recorder(
         .as_ref()
         .and_then(|audio| audio.locmaf.as_ref())
         .map(|locmaf| locmaf.sample_entry().clone());
-    // LOC の MP4 録画の音声トラックは Opus のみに対応する。mp4.rs の `build_audio_entry` は
-    // Opus のサンプルエントリーを構築し、録画するデータは圧縮 payload そのものであるため、
-    // AAC を録画するとコンテナの表記と実際のペイロードが食い違う。AAC の LOC track では
-    // 音声を録画せず警告する (映像のみの MP4 になる)
+    // LOC の MP4 録画の音声トラックは Opus と AAC-LC に対応する。bare `mp4a` は AAC-LC を
+    // 特定しない (RFC 6381 §3.3) ため、音声の録画対象には入れるが、Audio Config が AAC-LC と
+    // 解析できた場合だけ sample entry を作る (録画器が判定する)。それ以外の codec は音声を
+    // 録画せず警告する (映像のみの MP4 になる)
     let mut audio_setup = match (audio_params, audio_codec, locmaf_audio_entry) {
-        (Some((sample_rate, channels)), Some(_codec), Some(sample_entry)) => Some(AudioSetup {
+        (Some((sample_rate, channels)), Some(codec), Some(sample_entry)) => Some(AudioSetup {
             sample_rate,
             channels,
+            codec: codec.to_string(),
             sample_entry: Some(sample_entry),
         }),
-        (Some((sample_rate, channels)), Some(codec), None) if decoder::is_opus_codec(codec) => {
+        (Some((sample_rate, channels)), Some(codec), None) if is_recordable_audio_codec(codec) => {
             Some(AudioSetup {
                 sample_rate,
                 channels,
+                codec: codec.to_string(),
                 sample_entry: None,
             })
         }
         (Some(_), Some(codec), None) if config.mp4.is_some() => {
             tracing::warn!(
-                "MP4 recording supports Opus audio only for loc packaging; audio is not recorded (catalog codec: {codec})"
+                "MP4 recording supports Opus and AAC-LC audio for loc packaging; audio is not recorded (catalog codec: {codec})"
             );
             None
         }
@@ -11727,9 +11742,9 @@ async fn handle_subgroup_audio_stream(
         None => None,
     };
     // Audio Config の中身はコーデック依存 (draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config))
-    // のため、catalog の codec が opus の場合のみ OpusHead として解釈する。AAC (mp4a.*)
-    // の Audio Config は AudioSpecificConfig であり、AudioToolbox のデコーダは入力の
-    // サンプルレートとチャンネル数だけで構成できるため解釈しない。
+    // のため、catalog の codec に応じて OpusHead / AudioSpecificConfig として解釈する。
+    // 再生のデコーダは catalog のサンプルレートとチャンネル数だけで構成できるため、
+    // 検証は OpusHead の catalog との整合に限る。
     // 検証済み世代は subscription で共有する: decode_audio_stream は subgroup stream
     // ごとに呼ばれるが、OpusHead はセッションで 1 回しか送られないため、共有しないと
     // 2 本目以降の stream が OpusHead を待ち続けて音声が途切れる。datagram 配送の
@@ -11738,10 +11753,10 @@ async fn handle_subgroup_audio_stream(
         audio_tx: &ctx.audio_tx,
         audio_config_validated_generation: &ctx.audio_config_validated_generation,
         session_generation: ctx.session_generation,
-        is_opus_codec: ctx
+        codec: ctx
             .audio_codec
             .as_deref()
-            .is_some_and(decoder::is_opus_codec),
+            .map_or(AudioCodecKind::Other, AudioCodecKind::from_codec),
         catalog_sample_rate: sample_rate,
         catalog_channels: channels,
         recorder: ctx.recorder.as_ref(),
@@ -13233,7 +13248,7 @@ fn record_locmaf_audio_samples(
             timestamp: Some(u64::try_from(timestamp_us).unwrap_or(u64::MAX)),
             timescale: Some(1_000_000),
             // CMAF Header の sample entry を録画器が持つため、sample ごとの設定は不要
-            config: None,
+            config: AudioConfigState::None,
             data: sample.data.clone(),
         });
     }
@@ -13423,24 +13438,21 @@ fn record_video_object(
 
 /// audio object を録画用に writer へ送る
 ///
-/// Audio Config (OpusHead) は opus codec の場合のみ解釈する (中身はコーデック依存のため)。
+/// Audio Config の中身はコーデック依存 (draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config)) の
+/// ため、codec 種別に応じて OpusHead / AudioSpecificConfig として解釈する。解析できない
+/// 設定は [`AudioConfigState::Invalid`] として渡し、録画器が「未観測」と取り違えないようにする。
 fn record_audio_object(
     recorder: &RecorderSender,
     timestamp: Option<u64>,
     timescale: Option<u64>,
     audio_config: Option<&[u8]>,
-    is_opus_codec: bool,
+    codec: AudioCodecKind,
     payload: &[u8],
 ) {
-    let config = if is_opus_codec {
-        audio_config.and_then(shiguredo_moqt::loc::audio_config::OpusHead::parse)
-    } else {
-        None
-    };
     recorder.audio(AudioSample {
         timestamp,
         timescale,
-        config,
+        config: parse_audio_config(codec, audio_config),
         data: payload.to_vec(),
     });
 }
@@ -16956,7 +16968,7 @@ mod tests {
             audio_tx,
             audio_config_validated_generation,
             session_generation,
-            is_opus_codec: true,
+            codec: AudioCodecKind::Opus,
             catalog_sample_rate: 48_000,
             catalog_channels: 1,
             recorder,
@@ -17471,6 +17483,7 @@ mod tests {
                 audio: Some(AudioSetup {
                     sample_rate: 48_000,
                     channels: 1,
+                    codec: "opus".to_string(),
                     sample_entry: None,
                 }),
             },
@@ -17644,6 +17657,7 @@ mod tests {
                 audio: Some(AudioSetup {
                     sample_rate: 48_000,
                     channels: 1,
+                    codec: "opus".to_string(),
                     sample_entry: None,
                 }),
             },
@@ -18598,6 +18612,7 @@ mod tests {
                 audio: Some(AudioSetup {
                     sample_rate: 48_000,
                     channels: 1,
+                    codec: "opus".to_string(),
                     sample_entry: None,
                 }),
             },
@@ -19776,6 +19791,8 @@ mod tests {
                     video: Some(VideoSetup {
                         codec: "av01.0.08M.08".to_string(),
                         fps: 30.0,
+                        width: 640,
+                        height: 360,
                         sample_entry: None,
                     }),
                     audio: None,
@@ -23586,6 +23603,8 @@ mod tests {
                     video: Some(VideoSetup {
                         codec: TEST_CODEC.to_string(),
                         fps: 30.0,
+                        width: 640,
+                        height: 360,
                         sample_entry: Some(track.sample_entry().clone()),
                     }),
                     audio: None,
@@ -23716,11 +23735,14 @@ mod tests {
                     video: Some(VideoSetup {
                         codec: TEST_CODEC.to_string(),
                         fps: 30.0,
+                        width: 640,
+                        height: 360,
                         sample_entry: Some(track.sample_entry().clone()),
                     }),
                     audio: Some(AudioSetup {
                         sample_rate: 48_000,
                         channels: 1,
+                        codec: "opus".to_string(),
                         sample_entry: None,
                     }),
                 },
@@ -23731,7 +23753,7 @@ mod tests {
             recorder_sender.audio(AudioSample {
                 timestamp: Some(0),
                 timescale: Some(1_000_000),
-                config: None,
+                config: AudioConfigState::None,
                 data: b"audio-before".to_vec(),
             });
 
@@ -23785,7 +23807,7 @@ mod tests {
             recorder_sender.audio(AudioSample {
                 timestamp: Some(20_000),
                 timescale: Some(1_000_000),
-                config: None,
+                config: AudioConfigState::None,
                 data: b"audio-after".to_vec(),
             });
             recorder.finish().expect("MP4 を finalize できること");
@@ -24313,6 +24335,63 @@ mod tests {
             );
         }
 
+        /// loc packaging の AAC-LC の音声を録画対象にすること
+        ///
+        /// `start_media_recorder` は catalog の codec が `mp4a.40.2` (AAC-LC) のときも
+        /// `AudioSetup` を作る。Audio Config (AudioSpecificConfig) を持たない音声でも
+        /// catalog の samplerate / channelConfig から ASC を合成して `mp4a` を書く。
+        #[test]
+        fn start_media_recorder_accepts_loc_aac_lc_audio() {
+            let path = output_path("loc-aac");
+            std::fs::remove_file(&path).ok();
+            let config = test_config_with_mp4(&path);
+            let (recorder, sender) = start_media_recorder(
+                &config,
+                false,
+                &None,
+                &None,
+                Some((48_000, 1)),
+                Some("mp4a.40.2"),
+            )
+            .expect("録画を開始できること");
+            let recorder = recorder.expect("録画器があること");
+            let sender = sender.expect("送り口があること");
+            assert!(
+                !sender.is_fragmented(),
+                "保護が無ければ非 fragmented MP4 の経路を使うこと"
+            );
+            // 2 件目が届いて先頭サンプルの duration が確定するとファイルが作られる
+            for timestamp in [0u64, 20_000] {
+                sender.audio(AudioSample {
+                    timestamp: Some(timestamp),
+                    timescale: Some(1_000_000),
+                    config: AudioConfigState::None,
+                    data: vec![0xAA; 16],
+                });
+            }
+            recorder.finish().expect("録画を確定できること");
+
+            let bytes = std::fs::read(&path).expect("MP4 ファイルを読めること");
+            let mut demuxer = shiguredo_mp4::demux::Mp4FileDemuxer::new();
+            while let Some(required) = demuxer.required_input() {
+                let position = required.position as usize;
+                demuxer.handle_input(shiguredo_mp4::demux::Input {
+                    position: required.position,
+                    data: &bytes[position..],
+                });
+            }
+            let sample = demuxer
+                .next_sample()
+                .expect("サンプルを読めること")
+                .expect("サンプルがあること");
+            let Some(SampleEntry::Mp4a(mp4a)) = sample.sample_entry else {
+                panic!("AAC-LC の sample entry が書かれること");
+            };
+            assert_eq!(mp4a.audio.channelcount, 1, "catalog の 1 チャンネル");
+            assert_eq!(mp4a.audio.samplerate.integer, 48_000, "catalog の 48 kHz");
+            std::fs::remove_file(&path).ok();
+        }
+
         /// 保護された track を含む場合だけ fragmented MP4 で録画すること
         ///
         /// draft-einarsson-moq-locmaf-02 §13: CENC の per-sample 情報は非 fragmented MP4 では
@@ -24695,6 +24774,8 @@ mod tests {
                     video: Some(VideoSetup {
                         codec: TEST_CODEC.to_string(),
                         fps: 30.0,
+                        width: 640,
+                        height: 360,
                         sample_entry: Some(track.sample_entry().clone()),
                     }),
                     audio: None,
@@ -24835,6 +24916,7 @@ mod tests {
                     audio: Some(AudioSetup {
                         sample_rate: 48_000,
                         channels: 1,
+                        codec: "opus".to_string(),
                         sample_entry: Some(track.sample_entry().clone()),
                     }),
                     fragmented: true,

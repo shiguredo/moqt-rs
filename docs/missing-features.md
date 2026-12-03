@@ -530,8 +530,11 @@ Media / Event Timeline (§7 / §8)、`msf::uri` の範囲パラメータ (§11.1
 シーク、一時停止、音量、トラック切替、字幕、複数映像の同時表示、帯域適応、
 統計表示のいずれも無い (`crates/moq-sub/src/main.rs` に該当する処理が無く、
 `poll_events()` でウィンドウクローズだけを見る)。映像は codec 一致の 1 本のみである。
-音声出力は `default` / `none` のみ (`cli.rs`)、録画は MP4 のみで
-音声は Opus に限る (AAC は警告して音声を録画しない)。
+音声出力は `default` / `none` のみ (`cli.rs`)、録画は MP4 のみである。loc packaging で
+録画できる codec は映像が VP8 / VP9 / AV1 / H.264 / H.265、音声が Opus / AAC-LC に限る
+(AAC-LC 以外の `mp4a.*` と、Audio Config を持たない `mp4a` 単独は音声を録画しない)。
+locmaf packaging は CMAF Header の sample entry をそのまま録画に使うため、この制限は
+当てはまらない。
 
 ### 6.14 datagram は音声しか扱わない
 

@@ -106,7 +106,7 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --re
 | `--no-audio` | | 音声トラックの購読を無効化する |
 | `--audio-output-device` | `default` | 音声の出力先。`none` はスピーカーへ出力せず受信とデコードだけを続ける (`default` と `none` のみ対応) |
 | `--audio-min-delay-ms` | `50` | 音声の待ち時間の下限 (0〜100 ms)。到着の揺らぎと実出力の先行量から決まる自動予算の下限になる |
-| `--mp4` | | 受信した音声 / 映像を MP4 ファイルへ保存する (再エンコードせずに mux する。loc packaging の音声は Opus のみで、AAC-LC のトラックでは音声を録画せず警告する。locmaf packaging のトラックは CMAF Header の sample entry をそのまま使うため VP8 / VP9 / AAC-LC も録画する。保護 track を含む録画は fragmented MP4 になる。既存ファイルは上書きし、音声は subgroup stream と datagram のどちらで届いても保存する) |
+| `--mp4` | | 受信した音声 / 映像を MP4 ファイルへ保存する (再エンコードせずに mux する。loc の映像は VP8 / VP9 / AV1 / H.264 / H.265、音声は Opus / AAC-LC を録画できる。locmaf のトラックは CMAF Header の sample entry をそのまま使う。保護 track を含む録画は fragmented MP4 になる。既存ファイルは上書きし、音声は subgroup stream と datagram のどちらで届いても保存する) |
 | `--no-play` | | 再生を行わない (SDL を初期化せず、デコードもしない) |
 | `--subscribe-tracks` | | namespace prefix の SUBSCRIBE_TRACKS を送り、publisher からの PUBLISH を受理する。受信した Object は再生に使わず読み捨てる (catalog からの購読は変わらない) |
 | `--rendezvous-timeout-ms` | `10000` | SUBSCRIBE に載せる `RENDEZVOUS_TIMEOUT` (0〜25000 ms)。publisher がまだ居ない track への購読を relay が保持する時間 (draft-ietf-moq-transport-23 §9.19.6)。0 は待たずに `DOES_NOT_EXIST` を返させる指定であり、既定の 10 秒は publisher の起動が購読より遅れる場合に備える |
@@ -263,8 +263,15 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
   届いた場合は破棄し、英語の警告をトラックごとに 1 回出す
 
 `--mp4` 録画では、再構成した CMAF chunk を demux した sample を書き、CMAF Header の stsd の
-sample entry をそのまま使う。そのため locmaf packaging の track は VP8 / VP9 / AAC-LC も
-録画できる。
+sample entry をそのまま使う。そのため locmaf packaging の track は CMAF Header が持つ
+codec をそのまま録画できる。loc packaging の track は CMAF Header を持たないため、映像は
+Video Config (AV1 / H.264 / H.265) または最初のキーフレームの payload (VP8 / VP9)、音声は
+Audio Config (OpusHead / AudioSpecificConfig) または catalog の値から sample entry を
+組み立てる。
+
+loc packaging の音声は Opus と AAC-LC (`mp4a.40.2`) を録画する。bare `mp4a` は Audio Config
+が AAC-LC と解析できた場合だけ録画し、AAC-LC 以外の `mp4a.*` と Audio Config を持たない
+`mp4a` 単独は音声を録画せず英語の警告を出す。
 
 録画する track に CENC で保護されたものが 1 つも含まれない場合は、非 fragmented MP4 の経路を
 そのまま使う。保護された track を含む場合は fragmented MP4 に切り替え、次の CENC の
