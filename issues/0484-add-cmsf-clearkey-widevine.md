@@ -3,7 +3,7 @@
 - Created: 2026-12-03
 - Completed: {YYYY-MM-DD}
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-03
 
 ## 目的
 
@@ -23,12 +23,13 @@ CMSF-01 §4.3 は ClearKey について、`systemID` を `1077efec-c0b2-4d02-ace
 | issue | 内容 | 本 issue での扱い |
 | --- | --- | --- |
 | 0470 | CMSF の Content Protection をカタログで扱う | 前提。`CmsfContentProtection` / `CmsfDrmSystem` / `CmsfDrmUrl` を使う |
+| 0476 | moq-pub の LOCMAF 配信 | 前提。`--input-cmaf` の入力走査と `LocmafTrackDefaults` を使う |
 | 0477 | moq-pub の LOCMAF + CENC 配信 | 前提。`--input-cmaf` の保護 track と `pssh` の経路を使う |
 | 0478 / 0479 | moq-sub の LOCMAF 購読 / CENC 録画 | E2E の購読側。保護 track の購読と録画は 0479 を使う |
 | 0480 / 0481 | moq-pub の音声 LOCMAF / 音声 CENC | 0481 の音声保護 track が本 issue のヘルパーを使う。0480 は平文の音声である |
 | 0485 | FairPlay | 本 issue では FairPlay を英語のエラーのままにする |
 
-実装順は 0470 → 0476 → 0477 → 0484 とする。0480 → 0481 が続き、0481 が音声経路に同じオプションと組み立て関数を配線する。E2E には 0478 / 0479 が必要である。
+実装順は 0470 → 0476 → 0477 → (0480 と 0484 は相互に独立) → 0481 とする。0481 が音声経路に同じオプションと組み立て関数を配線する。E2E は 0478 / 0479 の完了後に実施する。
 
 ## 現状
 
@@ -55,14 +56,20 @@ CMSF-01 §4.3 は ClearKey について、`systemID` を `1077efec-c0b2-4d02-ace
 
 `--drm-system` を追加する理由は、`pssh` が無い入力では `systemID` を入力から得られないためである。ClearKey は `pssh` を省略できるが、Widevine の `pssh` 無し入力を ClearKey と誤って通知してはならない。`--drm-system clearkey` を明示したときだけ `pssh` 無しを ClearKey として扱う。
 
-`--drm-la-url` の値はカタログとして全購読者に配信される。認証トークンなどを含む URL を指定しないことを README に書く。
+`--drm-la-url` の値はカタログとして全購読者に配信される。認証トークンなどを含む URL を指定しないことを README に書く。値はログとエラーメッセージに出さない。
 
 ### DRM システムの決定
 
 - 入力に `pssh` がある場合、各 `PsshBox::system_id` から DRM システムを決める。`--drm-system` がある場合は、そのシステムの `pssh` が 1 つ以上あることを要求し、無ければ英語のエラーにする。`pssh` が 1 つも無い入力は次の項目で扱う。
-- 入力に `pssh` が無い場合、`--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から `pssh` を組み立てる。`--drm-system widevine` または未指定なら英語のエラーにする。
+- 入力に `pssh` が無く、保護された track (`tenc` が `Some`) の場合、`--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から `pssh` を組み立てる。`--drm-system widevine` または未指定なら英語のエラーにする。
 - `systemID` が FairPlay (`94ce86fb-07ff-4f43-adb8-93d2fa968ca2`) の `pssh` は、0477 と同じく英語のエラーにする。0485 で扱う。
 - `--drm-la-url` は、ClearKey または Widevine の entry にだけ載せる。それ以外のシステムに指定した場合と、複数の DRM システムがあり `--drm-system` も無い場合は、1 つの URL を複数のシステムに割り当てないため英語のエラーにする。
+- `pssh` は moov 内に置かれたものだけを扱う。トップレベルの `pssh` は 0476 / 0477 の入力走査の対象外であり、本 issue も扱わない。
+
+### 保護されていない track
+
+- `tenc` が `None` の track は保護されていない。`--drm-system` / `--drm-la-url` が指定されていても、英語の警告を 1 回出して無視し、`contentProtections` も `contentProtectionRefIDs` も作らない。CMSF-01 §4.1.2 により、暗号化されていない track に `contentProtectionRefIDs` を載せてはならないためである。0485 の `--drm-cert-url` と同じ扱いにする。
+- 保護されていない track が入力に `pssh` を持つ場合も、その `pssh` は無視する。0477 の平文経路を変えない。
 
 ### ClearKey
 
@@ -74,17 +81,19 @@ CMSF-01 §4.3 は ClearKey について、`systemID` を `1077efec-c0b2-4d02-ace
 
 ### Widevine
 
-- Widevine は入力の `pssh` を必須とし、0477 の経路でそのまま使う。CMSF §4.1.1.4.5 では SHOULD だが、`drmSystem.systemID` を通知できないため本実装では必須にする。`systemID` は `edef8ba9-79d6-4ace-a3c8-27dcd51d21ed` (Table 4) であり、`pssh` が無い場合は英語のエラーにする。
+- Widevine は入力の `pssh` を必須とし、0477 の経路でそのまま使う。`systemID` は `--drm-system widevine` で通知できるが、`pssh` がライセンス取得に必要な DRM 固有の初期化データを含み (CMSF §4.1.1.4.5)、`tenc` から合成できないため、`pssh` が無い場合は英語のエラーにする。`systemID` は `edef8ba9-79d6-4ace-a3c8-27dcd51d21ed` (Table 4) である。
 - `--drm-la-url` を指定でき、`laURL` に載せる。`laURL` は CMSF §4.1.1.4.2 で Optional であり、未指定なら `None` にする。
 - `tenc` / `schm` / `defaultKID` / `scheme` の扱いは 0477 のまま変えない。
 
 ### カタログの組み立て
 
-- 0477 が追加する `CatalogContext::content_protections` の組み立てを、新しいモジュール (`crates/moq-pub/src/drm.rs`) の関数に集約する。入力は `LocmafTrackDefaults` の `tenc`、init segment の `pssh_boxes`、`--drm-system`、`--drm-la-url` とする。
+- 0477 が追加する `CatalogContext::content_protections` の組み立てを、新しいモジュール (`crates/moq-pub/src/drm.rs`) の関数に集約する。入力は `LocmafTrackDefaults` の `tenc`、init segment の `pssh_boxes`、`--drm-system`、`--drm-la-url`、`ref_id_prefix` とする。
 - 映像 / 音声のトラック種別に依存しない関数にし、0481 の音声経路からも呼べるようにする。
+- `refID` は `ref_id_prefix` を使って払い出す。映像は `cp-`、0481 の音声は `cp-audio-` を渡す。映像と音声で `refID` が衝突しないようにするためである。
 - 各 `PsshBox` を 1 つの `CmsfContentProtection` にする 0477 の規則 (同じ system ID は 1 つにまとめる) を維持する。合成した ClearKey の entry も同じ規則で `refID` を払い出す。
 - `src/msf/catalog_builder.rs` の `build_catalog` / `build_catalog_json` は 0477 の signature のままで、DRM システムごとの分岐を持たない。publisher 側で entry を完成させてから渡す。
 - `--input-cmaf` を開いた時点で `LocmafTrackDefaults` と `pssh_boxes` が得られるため、その時点で entry を組み立て、`CatalogContext` に保持する。GOAWAY 移行後のカタログ再構築でも同じ値を使う。
+- `pssh` の Base64 化に `base64ct` を使うため、`crates/moq-pub/Cargo.toml` に `base64ct` を追加する。
 
 ## テスト
 
@@ -94,7 +103,9 @@ CMSF-01 §4.3 は ClearKey について、`systemID` を `1077efec-c0b2-4d02-ace
   - ClearKey の `pssh` なし: 生成した Base64 を `PsshBox::decode` で戻し、version 1 / ClearKey の systemID / KID リスト = `tenc.default_kid` / `data` が空であることを確かめる。
   - Widevine の `pssh` あり: 入力の `PsshBox` を使うこと。`laURL` が `CmsfDrmUrl { url, kind: None }` になること。
   - `--drm-la-url` の未指定で `laURL` が `None` になること。
-  - 次の英語のエラー: `pssh` なしで `--drm-system` 未指定 / `widevine`、ClearKey の `pssh` と `--drm-system widevine` の不一致、Widevine の `pssh` と `--drm-system clearkey` の不一致、FairPlay、複数システムで `--drm-system` なしの `--drm-la-url`、ClearKey / Widevine 以外への `--drm-la-url`。
+  - 次の英語のエラー: `pssh` なしで `--drm-system` 未指定 / `widevine`、ClearKey の `pssh` だけがある入力で `--drm-system widevine`、Widevine の `pssh` だけがある入力で `--drm-system clearkey`、FairPlay、複数システムで `--drm-system` なしの `--drm-la-url`、ClearKey / Widevine 以外への `--drm-la-url`。
+  - ClearKey と Widevine の両方の `pssh` を持つ入力に `--drm-system widevine` を指定した場合、両方の entry が残り、`laURL` は Widevine の entry にだけ載ること。
+  - 保護されていない track に `--drm-system` / `--drm-la-url` を指定した場合、英語の警告が 1 回出て無視され、entry も `contentProtectionRefIDs` も作られないこと。
 - カタログの JSON を `MsfCatalogDocument::decode` で戻し、`contentProtections` の `systemID` / `defaultKID` / `scheme` / `laURL` / `pssh` と、track の `contentProtectionRefIDs` を確かめる。`laURL` の JSON に `url` だけが入り、`type` が入らないことも確かめる。
 - E2E テストを `e2e-tests/tests/roundtrip.rs` に `#[ignore]` 付きで追加する。実際の保護 CMAF は `shiguredo_mp4` の `Fmp4SegmentMuxer` で組み立て、モックは使わない。
   - ClearKey の `pssh` あり + `--drm-la-url`
@@ -112,14 +123,16 @@ CMSF-01 §4.3 は ClearKey について、`systemID` を `1077efec-c0b2-4d02-ace
 - ClearKey の入力に `pssh` があるとき、その `PsshBox` を Base64 にした値が `pssh` に出ること。
 - ClearKey の入力に `pssh` が無く `--drm-system clearkey` のとき、version 1 で `systemID` が ClearKey、KID リストが `tenc.default_kid` の `pssh` が生成され、Base64 で出ること。
 - ClearKey の入力に `pssh` が無く `--drm-system` が無い、または `widevine` のとき、英語のエラーになること。
-- ClearKey の `pssh` と `--drm-system widevine` の不一致、Widevine の `pssh` と `--drm-system clearkey` の不一致が英語のエラーになること。
+- ClearKey の `pssh` だけがある入力で `--drm-system widevine`、Widevine の `pssh` だけがある入力で `--drm-system clearkey` が英語のエラーになること。両方の `pssh` を持つ入力では、選択したシステムの entry にだけ `laURL` が載り、他のシステムの entry も残ること。
 - Widevine の入力で、入力の `pssh` をそのまま使った `contentProtections` entry がカタログに出ること。
+- `pssh` は moov 内に置かれたものを扱い、トップレベルの `pssh` は対象外であること。
 - `--drm-la-url` を指定したとき、対象の entry の `laURL` が `{ "url": <指定値> }` になり、`defaultKID` / `scheme` / `systemID` が 0477 の値と一致すること。
 - `contentProtectionRefIDs` が、合成した ClearKey の entry も含めて全 entry の `refID` を参照すること。
 - FairPlay の `pssh` が引き続き英語のエラーになること。
 - 設計方針に挙げた `--drm-system` / `--drm-la-url` の不正 (空の URL、`--input-cmaf` 以外での指定、複数システムで `--drm-system` を指定しない `--drm-la-url`、ClearKey / Widevine 以外への `--drm-la-url`) が英語のエラーになること。
 - 0477 の平文 track と、DRM オプションを指定しない保護 track の挙動が変わらないこと。
-- E2E の 3 ケースで、カタログの `contentProtections` と録画 MP4 の `tenc` が入力と一致すること。
+- 保護されていない track に `--drm-system` / `--drm-la-url` を指定した場合、英語の警告が 1 回出て無視され、`contentProtections` も `contentProtectionRefIDs` も作られないこと。
+- E2E の 3 ケースで、カタログの `contentProtections` と録画 MP4 の `tenc` が入力と一致すること。ただし `pssh` なし ClearKey は、カタログの `pssh` が `tenc.default_kid` から合成した値であることを確かめる。
 - `crates/moq-pub/README.md` に `--drm-system` / `--drm-la-url` と `--input-cmaf` の DRM の制約を追記し、`docs/msf.md` の CMSF の節に publisher 側の ClearKey / Widevine の扱いと FairPlay を範囲外とする判断を追記すること。
 - `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
 
