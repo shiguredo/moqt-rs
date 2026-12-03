@@ -8,7 +8,8 @@
 //! フィールドを持ち得るため、Properties は Properties Length varint を含む生バイト列として保持する
 //! ([`LocProperties::encode`](crate::loc::LocProperties::encode) の結果をそのまま持つ。空でも長さ 0 を含む。§11.1.2)。
 //! LOCMAF のように Properties フィールド自体を載せない packaging の Object は、
-//! [`MediaCache::insert_without_properties`] で保持し、`has_properties` を偽にする。
+//! [`MediaCache::insert_without_properties`](crate::fetch_cache::MediaCache::insert_without_properties)
+//! で保持し、`has_properties` を偽にする。
 //!
 //! Sans I/O である。現在時刻は [`MediaCache::tick`](crate::fetch_cache::MediaCache::tick) で呼び出し側から渡す。
 
