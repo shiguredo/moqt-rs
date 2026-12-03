@@ -9,10 +9,17 @@ use std::process::Command;
 
 /// 引数を渡して moq-pub を実行し、終了コードと標準出力・標準エラーを返す
 fn run(args: &[&str]) -> (Option<i32>, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_moq-pub"))
-        .args(args)
-        .output()
-        .expect("moq-pub を実行できること");
+    run_with_env(args, &[])
+}
+
+/// 環境変数を渡して moq-pub を実行し、終了コードと標準出力・標準エラーを返す
+fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_moq-pub"));
+    command.args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().expect("moq-pub を実行できること");
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -262,4 +269,106 @@ fn invalid_url_error_does_not_echo_the_url() {
             "入力 URL の値を反射しないこと ({url}): {stdout}{stderr}"
         );
     }
+}
+
+/// `--input-cmaf` と併用できないオプションがエラーになること
+///
+/// CMAF 入力は packaging を locmaf に固定し、codec と解像度を入力から決める。
+/// LOCMAF は streamMapping を定義しないため、明示指定も受け付けない。
+#[test]
+fn input_cmaf_rejects_incompatible_options() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["--input-mp4", "input.mp4"], "cannot be used together"),
+        (
+            &["--no-video"],
+            "--input-cmaf cannot be used with --no-video",
+        ),
+        (
+            &["--video-codec", "h264"],
+            "--input-cmaf cannot be used with --video-codec",
+        ),
+        (
+            &["--width", "640"],
+            "--input-cmaf cannot be used with --width / --height / --fps",
+        ),
+        (
+            &["--fps", "60"],
+            "--input-cmaf cannot be used with --width / --height / --fps",
+        ),
+        (
+            &["--stream-mapping", "group"],
+            "--input-cmaf cannot be used with --stream-mapping",
+        ),
+    ];
+    for (extra, expected) in cases {
+        let mut args = vec![
+            "--url",
+            "moqt://127.0.0.1:4443#msf:moq-example--video",
+            "--input-cmaf",
+            "input.mp4",
+        ];
+        args.extend_from_slice(extra);
+        let (code, stdout, stderr) = run(&args);
+        assert_eq!(
+            code,
+            Some(1),
+            "異常終了すること ({extra:?}): {stdout}{stderr}"
+        );
+        assert!(
+            stderr.contains(expected),
+            "併用できない理由が表示されること ({extra:?}): {stdout}{stderr}"
+        );
+    }
+}
+
+/// `--input-cmaf` で入力から決まるオプションが警告されて無視されること
+///
+/// `--bitrate` / `--gop-duration` と音声関係のオプションは入力から決まるため、
+/// 警告して無視する (`--input-mp4` と同じ規則)。警告は tracing の warn で出るため、
+/// `RUST_LOG=warn` を渡して警告を標準出力へ出力させる。入力ファイルは存在しないため、
+/// 警告の後にファイル読み込みのエラーで終了する。
+#[test]
+fn input_cmaf_warns_about_options_decided_by_the_input() {
+    let (code, stdout, stderr) = run_with_env(
+        &[
+            "--url",
+            "moqt://127.0.0.1:4443#msf:moq-example--video",
+            "--input-cmaf",
+            "/nonexistent/cmaf-input.mp4",
+            "--bitrate",
+            "5000",
+            "--gop-duration",
+            "1000",
+            "--audio-device-id",
+            "device",
+            "--audio-bitrate",
+            "96",
+            "--audio-subgroup",
+            "--audio-redundancy",
+            "2",
+            "--datagram-max-size",
+            "1200",
+        ],
+        &[("RUST_LOG", "warn")],
+    );
+    assert_eq!(code, Some(1), "異常終了すること: {stdout}{stderr}");
+    // tracing のログは既定で標準出力へ出る (パイプ時も ANSI は付かない)
+    for expected in [
+        "--bitrate is ignored when --input-cmaf is set",
+        "--gop-duration is ignored when --input-cmaf is set",
+        "--audio-device-id is ignored when --input-cmaf is set",
+        "--audio-bitrate is ignored when --input-cmaf is set",
+        "--audio-subgroup is ignored",
+        "--audio-redundancy is ignored",
+        "--datagram-max-size is ignored",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "警告が表示されること ({expected}): {stdout}{stderr}"
+        );
+    }
+    assert!(
+        stdout.contains("failed to read CMAF file"),
+        "警告の後にファイル読み込みのエラーになること: {stdout}{stderr}"
+    );
 }

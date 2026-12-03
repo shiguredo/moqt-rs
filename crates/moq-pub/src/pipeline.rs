@@ -17,6 +17,7 @@ use shiguredo_moqt::{
         REQUEST_NOT_SUPPORTED,
     },
     loc::LocProperties,
+    locmaf::{LocmafChunk, LocmafError, LocmafGroupState, LocmafObject, LocmafTrackDefaults},
     media_clock::WallClockMapper,
     message::ControlMessage,
     message::Fetch,
@@ -24,6 +25,7 @@ use shiguredo_moqt::{
     message::common::TrackNamespace,
     message_parameter::{LocationFilter, LocationFilterContext, MessageParameters},
     msf::MSF_CATALOG_TRACK_NAME,
+    msf::MsfPackaging,
     msf::StreamMapping,
     msf::serialize_catalog_namespace,
     name::serialize_namespace,
@@ -53,6 +55,7 @@ use crate::audio_capture;
 use crate::capture;
 use crate::catalog;
 use crate::cli::{Config, VideoCodec};
+use crate::cmaf::{CmafVideoReader, LocmafInput};
 use crate::datagram_writer::DatagramWriter;
 use shiguredo_moqt::playout::publish_catch_up::{
     AudioPublishCatchUp, AudioPublishCatchUpChunk, AudioPublishCatchUpFrame,
@@ -105,6 +108,10 @@ pub(crate) enum VideoInput {
         /// 入力トラックの timescale 単位のタイムスタンプ (PTS)
         timestamp: u64,
     },
+    /// CMAF chunk (LOCMAF packaging)
+    ///
+    /// 入力の fMP4 を LOCMAF の Object として送る。エンコーダは通さない。
+    Locmaf(LocmafInput),
 }
 
 /// パイプラインへ渡す音声入力
@@ -319,15 +326,24 @@ fn video_track_properties(cache_duration_ms: u64) -> TrackProperties {
 
 /// 映像トラックの PUBLISH に載せる Track Properties を入力モードから決める
 ///
-/// MP4 パススルーはエンコーダを使わないため、購読者からの `NEW_GROUP_REQUEST` に応じて
-/// Group を開始できない。できないことを告知しないよう、`DYNAMIC_GROUPS` は映像を
-/// エンコードするときだけ載せる。`MAX_CACHE_DURATION` はパススルーでも保持するため載せる。
-fn video_publish_properties(mp4_passthrough: bool, cache_duration_ms: u64) -> TrackProperties {
-    if mp4_passthrough {
+/// MP4 / CMAF のパススルーはエンコーダを使わずキーフレームを要求できないため、
+/// 購読者からの `NEW_GROUP_REQUEST` に応じて Group を開始できない。できないことを告知
+/// しないよう、`DYNAMIC_GROUPS` は映像をエンコードするときだけ載せる。
+/// `MAX_CACHE_DURATION` はパススルーでも保持するため載せる。
+fn video_publish_properties(video_passthrough: bool, cache_duration_ms: u64) -> TrackProperties {
+    if video_passthrough {
         cache_duration_properties(cache_duration_ms)
     } else {
         video_track_properties(cache_duration_ms)
     }
+}
+
+/// 映像をエンコーダなしで入力からそのまま配信するか
+///
+/// MP4 パススルー (`--input-mp4`) と CMAF 入力 (`--input-cmaf`) はキーフレームを
+/// 要求できないため、`DYNAMIC_GROUPS` を告知せず `NEW_GROUP_REQUEST` も受け付けない。
+fn video_passthrough(config: &Config) -> bool {
+    config.input_mp4.is_some() || config.input_cmaf.is_some()
 }
 
 /// SUBSCRIBE_OK に載せる Track Properties
@@ -338,11 +354,11 @@ fn video_publish_properties(mp4_passthrough: bool, cache_duration_ms: u64) -> Tr
 /// `MAX_CACHE_DURATION` だけを載せ、カタログには何も載せない。
 fn subscribe_ok_properties(
     track: PublishedTrack,
-    mp4_passthrough: bool,
+    video_passthrough: bool,
     cache_duration_ms: u64,
 ) -> TrackProperties {
     match track {
-        PublishedTrack::Video => video_publish_properties(mp4_passthrough, cache_duration_ms),
+        PublishedTrack::Video => video_publish_properties(video_passthrough, cache_duration_ms),
         PublishedTrack::Audio => cache_duration_properties(cache_duration_ms),
         PublishedTrack::Catalog => TrackProperties::new(),
     }
@@ -351,7 +367,7 @@ fn subscribe_ok_properties(
 /// 受信したパラメータから、映像のキーフレーム要求として受け付ける `NEW_GROUP_REQUEST` を取り出す
 ///
 /// `can_force_keyframe` は要求を映像のキーフレーム要求として扱えるかどうかである。映像
-/// トラック宛てであっても、キーフレームを強制できない経路 (MP4 パススルー) では扱わない。
+/// トラック宛てであっても、キーフレームを強制できない経路 (MP4 / CMAF パススルー) では扱わない。
 /// 値が 0 (購読者が Group の情報を持たない) か、現在の Group より大きいときだけ受け付ける
 /// (draft-ietf-moq-transport-23 §9.19.19)。受け付けない要求は debug ログに残す。
 /// 呼び出し側は購読が成立した後に [`GopTracker::request_new_group`] を呼ぶ。
@@ -384,6 +400,8 @@ fn accepted_new_group_request(
 /// 変わったときは authInfo を載せ替える必要があるため
 /// (draft-ietf-moq-msf-02 §5.2.42 (Authorization Info))、エンコーダ / MP4 リーダーへの参照では
 /// なく、組み立てに必要な値だけを所有して保持する。
+/// packaging と CMAF Header は [`CatalogVideoTrack`] / [`CatalogAudioTrack`] が保持し、
+/// [`CatalogContext::track_params`] が [`VideoTrackParams`] / [`AudioTrackParams`] へ渡す。
 struct CatalogContext {
     /// Track Namespace の draft-ietf-moq-msf-02 §5.2.2 (Track namespace) の `/` 区切り表現
     namespace_text: String,
@@ -399,6 +417,12 @@ struct CatalogContext {
 
 /// カタログに載せる映像トラックの値
 struct CatalogVideoTrack {
+    /// このトラックの packaging
+    packaging: MsfPackaging,
+    /// CMAF Header (ftyp + moov) の生 bytes
+    ///
+    /// `locmaf` のときだけ `Some` になり、カタログの inline の initDataList entry に載る。
+    init_segment: Option<Vec<u8>>,
     /// RFC 6381 形式の codec 文字列 (例: `av01.0.08M.08`)
     codec: String,
     /// 映像幅 (px)
@@ -406,7 +430,9 @@ struct CatalogVideoTrack {
     /// 映像高さ (px)
     height: u32,
     /// フレームレート
-    fps: u32,
+    ///
+    /// `locmaf` ではカタログに載せないため `None` になる。
+    fps: Option<u32>,
     /// 単位は kbps。
     bitrate: u32,
     /// 映像トラックの最大 Group 長 (ms)
@@ -422,6 +448,13 @@ struct CatalogVideoTrack {
 
 /// カタログに載せる音声トラックの値
 struct CatalogAudioTrack {
+    /// このトラックの packaging
+    packaging: MsfPackaging,
+    /// CMAF Header (ftyp + moov) の生 bytes
+    ///
+    /// `locmaf` のときだけ `Some` になる。この publisher は音声の LOCMAF を配信しないが、
+    /// カタログの組み立ては音声トラックにも同じ規則を適用する。
+    init_segment: Option<Vec<u8>>,
     /// RFC 6381 形式の codec 文字列 (例: `opus`)
     codec: String,
     /// サンプリングレート (Hz)
@@ -443,6 +476,8 @@ impl CatalogContext {
         let video = self.video.as_ref().map(|video| VideoTrackParams {
             track_name: &self.track_name,
             namespace: &self.namespace_text,
+            packaging: video.packaging,
+            init_segment: video.init_segment.as_deref(),
             codec: &video.codec,
             width: video.width,
             height: video.height,
@@ -455,6 +490,8 @@ impl CatalogContext {
         let audio = self.audio.as_ref().map(|audio| AudioTrackParams {
             track_name: AUDIO_TRACK_NAME,
             namespace: &self.namespace_text,
+            packaging: audio.packaging,
+            init_segment: audio.init_segment.as_deref(),
             codec: &audio.codec,
             samplerate: audio.samplerate,
             channel_config: &audio.channel_config,
@@ -501,10 +538,12 @@ fn catalog_video_track(
     video_config_in_objects: bool,
 ) -> CatalogVideoTrack {
     CatalogVideoTrack {
+        packaging: MsfPackaging::Loc,
+        init_segment: None,
         codec,
         width,
         height,
-        fps,
+        fps: Some(fps),
         bitrate,
         // 時間ベースの判定は入力フレームの Timestamp の差分で行うため、宣言は公称 fps で
         // 境界の 1 フレーム分を見込んだ値にする
@@ -600,7 +639,7 @@ fn configure_publisher_session(client: &mut MoqtClient) {
 
 /// 映像トラックの PUBLISH を発行し、request id を返す
 ///
-/// MP4 パススルーはキーフレームを要求できないため `DYNAMIC_GROUPS` を告知しない
+/// MP4 / CMAF のパススルーはキーフレームを要求できないため `DYNAMIC_GROUPS` を告知しない
 /// ([`video_publish_properties`])。
 async fn publish_video_track(
     client: &mut MoqtClient,
@@ -612,7 +651,7 @@ async fn publish_video_track(
             namespace.clone(),
             config.track_name.as_bytes().to_vec(),
             VIDEO_TRACK_ALIAS,
-            video_publish_properties(config.input_mp4.is_some(), config.cache_duration_ms),
+            video_publish_properties(video_passthrough(config), config.cache_duration_ms),
         )
         .await?)
 }
@@ -846,6 +885,8 @@ struct PublishFinishContext<'a> {
     mp4_source: &'a mut Option<mp4::ReaderGuard>,
     /// 再エンコード入力のリーダー
     reencode_source: &'a mut Option<mp4::ReaderGuard>,
+    /// CMAF 入力のリーダー
+    cmaf_source: &'a mut Option<mp4::ReaderGuard>,
     /// 開いている映像の Subgroup writer
     current_video_writer: &'a mut Option<SubgroupWriter>,
     /// 映像 PUBLISH の request id
@@ -1011,6 +1052,7 @@ async fn finish_publisher(context: PublishFinishContext<'_>) -> Result<()> {
         old_session_closers,
         mp4_source,
         reencode_source,
+        cmaf_source,
         current_video_writer,
         video_request_id,
         client,
@@ -1039,7 +1081,7 @@ async fn finish_publisher(context: PublishFinishContext<'_>) -> Result<()> {
         tracing::debug!("Aborted the old session close task");
     }
 
-    // MP4 リーダーのスレッドを停止して実行時エラーを拾う
+    // 入力リーダーのスレッドを停止して実行時エラーを拾う
     // (open 時に全サンプルを検証しているため通常は到達しないが、異常終了を正常終了と
     // 混同しないようにする)
     let mp4_reader_result = match mp4_source.take() {
@@ -1047,6 +1089,10 @@ async fn finish_publisher(context: PublishFinishContext<'_>) -> Result<()> {
         None => Ok(()),
     };
     let reencode_result = match reencode_source.take() {
+        Some(source) => source.stop(),
+        None => Ok(()),
+    };
+    let cmaf_result = match cmaf_source.take() {
         Some(source) => source.stop(),
         None => Ok(()),
     };
@@ -1093,10 +1139,10 @@ async fn finish_publisher(context: PublishFinishContext<'_>) -> Result<()> {
     request_migration_sessions.clear();
 
     tracing::info!("Pipeline stopped");
-    mp4_reader_result.and(reencode_result)
+    mp4_reader_result.and(reencode_result).and(cmaf_result)
 }
 
-/// 入力ソース (MP4 / 再エンコード) を開いて検証する
+/// 入力ソース (MP4 / 再エンコード / CMAF) を開いて検証する
 ///
 /// 読み込みと検証はここで完了させ、後段はリーダーからサンプルを取り出すだけにする。
 fn prepare_input_sources(
@@ -1104,9 +1150,15 @@ fn prepare_input_sources(
 ) -> Result<(
     Option<mp4::Mp4VideoReader>,
     Option<mp4::reencode::Mp4ReencodeReader>,
+    Option<CmafVideoReader>,
 )> {
     let mp4_reader: Option<mp4::Mp4VideoReader> = match config.input_mp4.as_deref() {
         Some(path) => Some(mp4::Mp4VideoReader::open(path)?),
+        None => None,
+    };
+    // CMAF 入力も接続前にファイルを読み込んで走査する
+    let cmaf_reader: Option<CmafVideoReader> = match config.input_cmaf.as_deref() {
+        Some(path) => Some(CmafVideoReader::open(path)?),
         None => None,
     };
     // MP4 再エンコードも接続前にファイルを読み込んで検証する
@@ -1119,6 +1171,22 @@ fn prepare_input_sources(
             )?),
             None => None,
         };
+    // CMAF 入力は映像トラックだけを配信し、音声を配信しない。CLI でも同じ値を設定するが、
+    // 手組みの Config から音声を有効にされても audio_input が無い状態でループが止まらない
+    // よう、ここでも無効にする。
+    if config.input_cmaf.is_some() {
+        config.audio_enabled = false;
+        // 映像を無効にするとカタログだけ映像 track を広告して Object を配信しない状態に
+        // なるため拒否する (CLI の --no-video と同じ扱い)
+        if !config.video_enabled {
+            return Err(Error::Other(
+                "--input-cmaf requires video to be enabled (the CMAF video track is the publishing source)"
+                    .to_string(),
+            ));
+        }
+        // LOCMAF は streamMapping を定義しないため、手組みの Config でも group 固定にする
+        config.stream_mapping = shiguredo_moqt::msf::StreamMapping::Group;
+    }
     // 再エンコードで映像を配信しない場合、配信できるトラックが無ければエラーにする
     if config.input_mp4_reencode.is_some()
         && let Some(reader) = reencode_reader.as_ref()
@@ -1134,7 +1202,7 @@ fn prepare_input_sources(
         config.audio_enabled = false;
     }
 
-    Ok((mp4_reader, reencode_reader))
+    Ok((mp4_reader, reencode_reader, cmaf_reader))
 }
 
 /// セットアップ済みの入力ソース
@@ -1143,16 +1211,19 @@ struct PreparedInputs {
     mp4_reader: Option<mp4::Mp4VideoReader>,
     /// MP4 再エンコード配信のリーダー (`--input-mp4-reencode` の指定が無い場合は `None`)
     reencode_reader: Option<mp4::reencode::Mp4ReencodeReader>,
+    /// CMAF 入力のリーダー (`--input-cmaf` の指定が無い場合は `None`)
+    cmaf_reader: Option<CmafVideoReader>,
 }
 
-/// 入力ソース (MP4 / 再エンコード) を開いて検証する
+/// 入力ソース (MP4 / 再エンコード / CMAF) を開いて検証する
 ///
 /// 読み込みと検証はここで完了させ、後段はリーダーからサンプルを取り出すだけにする。
 fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
-    let (mp4_reader, reencode_reader) = prepare_input_sources(config)?;
+    let (mp4_reader, reencode_reader, cmaf_reader) = prepare_input_sources(config)?;
     Ok(PreparedInputs {
         mp4_reader,
         reencode_reader,
+        cmaf_reader,
     })
 }
 
@@ -1184,6 +1255,7 @@ struct PublisherPipelineState<'a> {
     audio_group_id: &'a mut u64,
     audio_frame_count: &'a mut u64,
     current_video_writer: &'a mut Option<SubgroupWriter>,
+    locmaf_group_state: &'a mut Option<LocmafGroupState>,
     video_object_id: &'a mut u64,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     next_peer_alias: &'a mut u64,
@@ -1474,6 +1546,7 @@ struct VideoInputContext<'a> {
     video_group_id: &'a mut u64,
     started_video_group_id: &'a mut Option<u64>,
     current_video_writer: &'a mut Option<SubgroupWriter>,
+    locmaf_group_state: &'a mut Option<LocmafGroupState>,
     video_object_id: &'a mut u64,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     gop_tracker: &'a mut GopTracker,
@@ -1496,6 +1569,12 @@ async fn encode_video_input_frames(
     video_input: VideoInput,
 ) -> Result<(Vec<EncodedFrame>, std::vec::IntoIter<Option<u64>>)> {
     let (mut encoded_frames, input_timestamp, output_timescale) = match video_input {
+        // LOCMAF の入力は `run_video_input_body` がエンコーダを通さずに処理する
+        VideoInput::Locmaf(_) => {
+            return Err(Error::Other(
+                "LOCMAF input must be handled before video encoding".to_string(),
+            ));
+        }
         VideoInput::Raw(frame) => {
             let encoder = context
                 .video_encoder
@@ -1868,6 +1947,12 @@ async fn run_video_input_body(
     context: &mut VideoInputContext<'_>,
     video_input: VideoInput,
 ) -> Result<()> {
+    // CMAF 入力はエンコード済み sample の列ではなく CMAF chunk を運ぶため、
+    // エンコーダと LOC property の経路を通さず LOCMAF の Object を組み立てて送る
+    let video_input = match video_input {
+        VideoInput::Locmaf(input) => return send_locmaf_input(context, input).await,
+        other => other,
+    };
     // カメラ / 疑似キャプチャは生フレームをエンコードし、MP4 パススルーは
     // エンコード済みサンプルをそのまま送り、MP4 再エンコードはデコード済みの
     // 生フレームをエンコードする
@@ -1876,6 +1961,205 @@ async fn run_video_input_body(
     let (encoded_frames, observed_group_durations_us) =
         encode_video_input_frames(context, video_input).await?;
     send_encoded_video_frames(context, encoded_frames, observed_group_durations_us).await
+}
+
+/// CMAF segment の先頭で LOCMAF の group を開始する
+///
+/// 1 group = 1 CMAF segment であり、group の全 Object を単一の subgroup に載せる
+/// (draft-einarsson-moq-locmaf-02 §3)。LOCMAF の Object は Properties を載せないため、
+/// `SubgroupWriter` には `has_properties: false` を渡す。
+async fn begin_locmaf_group(context: &mut VideoInputContext<'_>) -> Result<()> {
+    let video_request_id = context.video_request_id.expect("video request_id enabled");
+    let (video_handle, video_data_plane) = publish_sink(
+        context.video_publish_target.as_ref(),
+        context.handle,
+        context.data_plane,
+    );
+    if let Some(writer) = context.current_video_writer.take() {
+        close_video_writer(
+            context.client,
+            context.video_publish_target,
+            video_request_id,
+            writer,
+        )
+        .await?;
+    }
+    // 受信 SUBSCRIBE の購読も同じ group 境界で writer を閉じて開き直す。
+    // Group の途中で受理した購読は次の Group から届く
+    for peer in context.peer_subscriptions.iter_mut() {
+        if peer.track != PublishedTrack::Video || peer.ended {
+            continue;
+        }
+        if let Some(writer) = peer.writer.take()
+            && let Err(e) = writer
+                .finish(context.client.subscription_filter_start(peer.request_id))
+                .await
+        {
+            tracing::debug!(
+                "Failed to finish a peer video stream: request_id={}, {e}",
+                peer.request_id
+            );
+        }
+        if !peer.ended {
+            let writer = SubgroupWriter::new(
+                context.handle,
+                context.data_plane,
+                peer.request_id,
+                peer.alias,
+                *context.video_group_id,
+                SubgroupIdMode::Zero,
+                0,
+                DEFAULT_PUBLISHER_PRIORITY,
+                false,
+                context.client.subscription_filter_start(peer.request_id),
+            )
+            .await?;
+            peer.writer = Some(writer);
+        }
+    }
+    *context.current_video_writer = Some(
+        SubgroupWriter::new(
+            video_handle,
+            video_data_plane,
+            video_request_id,
+            VIDEO_TRACK_ALIAS,
+            *context.video_group_id,
+            SubgroupIdMode::Zero,
+            0,
+            DEFAULT_PUBLISHER_PRIORITY,
+            false,
+            publish_start_location(
+                context.client,
+                context.video_publish_target.as_ref(),
+                video_request_id,
+            ),
+        )
+        .await?,
+    );
+    // 送信した group を記録してから次の group id へ進める
+    *context.started_video_group_id = Some(*context.video_group_id);
+    tracing::debug!("Started new CMAF group {}", context.video_group_id);
+    *context.video_group_id = group_id::next_group_id(*context.video_group_id)?;
+    // group の先頭では参照状態を捨て、最初の moof を持つ Object を full header にする
+    if let Some(state) = context.locmaf_group_state.as_mut() {
+        state.reset();
+    }
+    Ok(())
+}
+
+/// 1 つの LOCMAF Object を組み立てて PUBLISH / 購読者 / FETCH 用の保持へ配る
+///
+/// 組み立てた bytes は PUBLISH、受信 SUBSCRIBE の購読者、`media_cache` で同じものを使う。
+/// 経路ごとに組み立てると同じ Location の payload が変わり、MOQT の Malformed 条件に触れる。
+async fn send_locmaf_object(context: &mut VideoInputContext<'_>, payload: &[u8]) -> Result<()> {
+    let properties = LocProperties::new();
+    let writer = context
+        .current_video_writer
+        .as_mut()
+        .expect("LOCMAF subgroup writer is open");
+    let location = writer.next_object_location();
+    let outcome = writer.write_object(payload, &properties).await?;
+    if outcome == ObjectFilterOutcome::Pass {
+        // フィルタを通過して実際に送った Object だけを保持する
+        context.media_cache.insert_without_properties(
+            context.namespace,
+            context.config.track_name.as_bytes(),
+            location,
+            payload,
+        );
+    }
+    // 受信 SUBSCRIBE の購読者にも同じ bytes を送る
+    for peer in context.peer_subscriptions.iter_mut() {
+        if peer.track != PublishedTrack::Video || peer.ended {
+            continue;
+        }
+        let Some(writer) = peer.writer.as_mut() else {
+            continue;
+        };
+        if let Err(e) = writer.write_object(payload, &properties).await {
+            if is_peer_stream_reset(&e) {
+                tracing::info!(
+                    "Peer video stream was reset by peer; dropping the subscription: request_id={}",
+                    peer.request_id
+                );
+                peer.writer = None;
+                peer.ended = true;
+            } else {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// CMAF chunk 1 件を LOCMAF の Object として送る
+///
+/// group の最初の chunk は full header、以降は delta header で組み立てる。次の場合は
+/// full header に切り替える (draft-einarsson-moq-locmaf-02 §7.1 / §12.2 / §8.4)。
+///
+/// - `encode_delta` が [`LocmafError::ChunkMismatch`] を返したとき (BMDT の導出と合わない)
+/// - rawBoxes Object を出した直後 (参照状態を捨てるため、次の moof は full header になる)
+async fn send_locmaf_input(context: &mut VideoInputContext<'_>, input: LocmafInput) -> Result<()> {
+    if input.starts_group() {
+        begin_locmaf_group(context).await?;
+    } else if context.current_video_writer.is_none() {
+        // 購読者の reset や session 移行で書き込み先を閉じた後、同じ segment の残りを
+        // 中途半端な group として送らない。次の segment (group) の先頭から再開する
+        tracing::debug!("Skipping a LOCMAF chunk without an open subgroup stream");
+        return Ok(());
+    }
+
+    let payload = match input {
+        LocmafInput::Chunk { chunk, .. } => {
+            let state = context
+                .locmaf_group_state
+                .as_mut()
+                .expect("LOCMAF group state is initialized");
+            let object = encode_locmaf_object(state, &chunk).map_err(locmaf_encode_error)?;
+            object.encode().map_err(locmaf_encode_error)?
+        }
+        LocmafInput::RawBoxes { boxes, .. } => {
+            let object = LocmafObject::new_raw_boxes(boxes).map_err(locmaf_encode_error)?;
+            let payload = object.encode().map_err(locmaf_encode_error)?;
+            // rawBoxes Object は in-group の参照状態を捨てる (§9.3)。次の moof を持つ
+            // Object は full header になる
+            if let Some(state) = context.locmaf_group_state.as_mut() {
+                state.reset();
+            }
+            payload
+        }
+    };
+    send_locmaf_object(context, &payload).await
+}
+
+/// LOCMAF の codec エラーを publisher のエラーへ写す
+fn locmaf_encode_error(error: LocmafError) -> Error {
+    Error::Other(format!("failed to encode a LOCMAF object: {error}"))
+}
+
+/// effective 値の chunk から LOCMAF Object を組み立てる
+///
+/// 参照状態が無いとき (group の先頭、rawBoxes の直後、新しい segment の先頭) は full header
+/// で出す (draft-einarsson-moq-locmaf-02 §7.1 / §9.3)。参照状態があるときは delta header を
+/// 試し、BMDT が前の chunk の尺の合計から導出した値と合わない (`ChunkMismatch`) 場合は
+/// full header に切り替える (§12.2 は、ずれた chunk を full header で出す MUST を課す)。
+fn encode_locmaf_object(
+    state: &mut LocmafGroupState,
+    chunk: &LocmafChunk,
+) -> std::result::Result<LocmafObject, LocmafError> {
+    if !state.has_reference() {
+        return state.encode_full(chunk);
+    }
+    match state.encode_delta(chunk) {
+        Ok(object) => Ok(object),
+        Err(LocmafError::ChunkMismatch) => {
+            tracing::debug!(
+                "LOCMAF chunk does not continue the previous timeline; sending a full header"
+            );
+            state.encode_full(chunk)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// 映像入力の処理結果をループの流れへ写す
@@ -1937,6 +2221,7 @@ async fn handle_video_input(
         video_group_id: &mut *state.video_group_id,
         started_video_group_id: &mut *state.started_video_group_id,
         current_video_writer: &mut *state.current_video_writer,
+        locmaf_group_state: &mut *state.locmaf_group_state,
         video_object_id: &mut *state.video_object_id,
         peer_subscriptions: &mut *state.peer_subscriptions,
         gop_tracker: &mut *state.gop_tracker,
@@ -3601,7 +3886,7 @@ async fn handle_publisher_update_event(
         .subscription_track_name(update.request_id)
         .is_some_and(|track_name| track_name.as_slice() == context.config.track_name.as_bytes());
     let new_group_request = accepted_new_group_request(
-        is_video_subscription && context.config.input_mp4.is_none(),
+        is_video_subscription && !video_passthrough(context.config),
         &update.parameters,
         *context.started_video_group_id,
     );
@@ -4595,7 +4880,22 @@ struct PreparedVideoEncoder {
 ///
 /// `--input-mp4` の場合はエンコーダを使わず、MP4 の映像トラック情報を catalog に使う。
 /// `--input-mp4-reencode` の場合は解像度とフレームレートを MP4 から自動検出する。
+/// `--input-cmaf` の場合は CMAF Header から映像トラック情報を取るため、エンコーダを作らない。
 fn prepare_video_encoder(config: &Config, inputs: &PreparedInputs) -> Result<PreparedVideoEncoder> {
+    // CMAF 入力はエンコーダを使わない。解像度は CMAF Header の sample entry から取るが、
+    // カタログの組み立ては `prepare_catalog_tracks` がリーダーの情報を直接使うため、
+    // ここではエンコーダを作らないことだけを決める
+    if let Some(reader) = inputs.cmaf_reader.as_ref() {
+        let info = reader.info();
+        return Ok(PreparedVideoEncoder {
+            encoder: None,
+            timescale: None,
+            reencode_timescale: None,
+            encode_width: info.width,
+            encode_height: info.height,
+            encode_fps: 0,
+        });
+    }
     let reencode_video_info = inputs.reencode_reader.as_ref().and_then(|r| r.video_info());
     let (encode_width, encode_height, encode_fps) = match &reencode_video_info {
         Some(info) => (info.width, info.height, info.fps),
@@ -4827,38 +5127,66 @@ fn prepare_catalog_tracks(
     audio: &PreparedAudioEncoder,
 ) -> CatalogTracks {
     CatalogTracks {
-        video: match (&inputs.mp4_reader, video.encoder.as_ref()) {
-            (Some(reader), _) => {
-                let info = reader.info();
-                Some(CatalogVideoTrack {
-                    codec: info.codec.clone(),
-                    width: info.width,
-                    height: info.height,
-                    fps: info.fps,
-                    bitrate: info.bitrate_kbps,
-                    // MP4 パススルーは Group が MP4 のキーフレームで進み、--gop-duration を
-                    // 使わないため、Group 長を宣言しない。MP4 から最大キーフレーム間隔を
-                    // 算出するには VideoTrackInfo に値を持たせる必要がある (本変更の範囲外)
-                    max_group_duration_ms: None,
-                    stream_mapping: config.stream_mapping,
-                    // MP4 パススルーが扱う avc1 / hvc1 / hev1 / av01 は、sample entry の構成情報を
-                    // キーフレームの Object に Video Config として載せる
-                    video_config_in_objects: true,
-                })
+        video: if let Some(reader) = inputs.cmaf_reader.as_ref() {
+            // CMAF 入力は LOCMAF packaging で配信する。カタログには CMAF Header を
+            // inline の initDataList entry として載せるため、init segment を保持する
+            let info = reader.info();
+            Some(CatalogVideoTrack {
+                packaging: MsfPackaging::Locmaf,
+                init_segment: Some(reader.init_segment().to_vec()),
+                codec: info.codec.clone(),
+                width: info.width,
+                height: info.height,
+                // LOCMAF は framerate を要求しない (cmaf と同じく optional)。CMAF Header から
+                // framerate を求めないため載せない
+                fps: None,
+                bitrate: info.bitrate_kbps,
+                // 1 group = 1 CMAF segment であり、Group 長は入力の segment 長で決まる。
+                // LOCMAF では maxGroupDuration を載せない
+                max_group_duration_ms: None,
+                // LOCMAF は streamMapping を定義しないため使われない
+                stream_mapping: config.stream_mapping,
+                // LOCMAF の Object に Video Config を載せない
+                video_config_in_objects: false,
+            })
+        } else {
+            match (&inputs.mp4_reader, video.encoder.as_ref()) {
+                (Some(reader), _) => {
+                    let info = reader.info();
+                    Some(CatalogVideoTrack {
+                        packaging: MsfPackaging::Loc,
+                        init_segment: None,
+                        codec: info.codec.clone(),
+                        width: info.width,
+                        height: info.height,
+                        fps: Some(info.fps),
+                        bitrate: info.bitrate_kbps,
+                        // MP4 パススルーは Group が MP4 のキーフレームで進み、--gop-duration を
+                        // 使わないため、Group 長を宣言しない。MP4 から最大キーフレーム間隔を
+                        // 算出するには VideoTrackInfo に値を持たせる必要がある (本変更の範囲外)
+                        max_group_duration_ms: None,
+                        stream_mapping: config.stream_mapping,
+                        // MP4 パススルーが扱う avc1 / hvc1 / hev1 / av01 は、sample entry の構成情報を
+                        // キーフレームの Object に Video Config として載せる
+                        video_config_in_objects: true,
+                    })
+                }
+                (None, Some(enc)) => Some(catalog_video_track(
+                    enc.catalog_codec_string().to_string(),
+                    video.encode_width,
+                    video.encode_height,
+                    video.encode_fps,
+                    config.bitrate,
+                    config.gop_duration_ms,
+                    config.stream_mapping,
+                    enc.carries_video_config(),
+                )),
+                (None, None) => None,
             }
-            (None, Some(enc)) => Some(catalog_video_track(
-                enc.catalog_codec_string().to_string(),
-                video.encode_width,
-                video.encode_height,
-                video.encode_fps,
-                config.bitrate,
-                config.gop_duration_ms,
-                config.stream_mapping,
-                enc.carries_video_config(),
-            )),
-            (None, None) => None,
         },
         audio: audio.encoder.as_ref().map(|enc| CatalogAudioTrack {
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             codec: enc.catalog_codec_string().to_string(),
             samplerate: AUDIO_SAMPLE_RATE,
             channel_config: AUDIO_CHANNEL_CONFIG.to_string(),
@@ -4939,11 +5267,13 @@ struct StartedInputTasks {
     mp4_source: Option<mp4::ReaderGuard>,
     /// MP4 再エンコード入力のリーダー
     reencode_source: Option<mp4::ReaderGuard>,
+    /// CMAF 入力のリーダー
+    cmaf_source: Option<mp4::ReaderGuard>,
 }
 
 /// 映像 / 音声の入力タスクを起動する
 ///
-/// MP4 リーダーの停止は Drop で行う。Drop は宣言と逆順に実行されるため、受信側
+/// 入力リーダーの停止は Drop で行う。Drop は宣言と逆順に実行されるため、受信側
 /// (`video_input_rx` / `audio_input_rx`) を先に閉じてから join できるよう、リーダーの
 /// 生存管理を先に宣言する。
 ///
@@ -4962,12 +5292,32 @@ fn start_input_tasks<'a>(
     let PreparedInputs {
         mp4_reader,
         reencode_reader,
+        cmaf_reader,
     } = inputs;
     let mut mp4_source: Option<mp4::ReaderGuard> = None;
     let mut reencode_source: Option<mp4::ReaderGuard> = None;
+    let mut cmaf_source: Option<mp4::ReaderGuard> = None;
     let (video_input_tx, video_input_rx) = mpsc::channel::<VideoInput>(4);
     let (audio_input_tx, audio_input_rx) = mpsc::channel::<AudioInput>(8);
     let mut audio_capture_session = None;
+    if let Some(reader) = cmaf_reader {
+        // CMAF 入力は映像 track だけを供給する。音声は配信しない
+        cmaf_source = Some(reader.start(video_input_tx)?);
+        // 音声の入力を作らないことを受信側にも伝える
+        drop(audio_input_tx);
+        return Ok((
+            StartedInputTasks {
+                _video_capture: None,
+                _fake_audio_capture: None,
+                video_input_rx,
+                audio_input_rx,
+                mp4_source,
+                reencode_source,
+                cmaf_source,
+            },
+            audio_capture_session,
+        ));
+    }
     if let Some(reader) = reencode_reader {
         // MP4 再エンコード: リーダーが映像と音声の両方を供給する
         let video_input_tx = config.video_enabled.then_some(video_input_tx);
@@ -4981,6 +5331,7 @@ fn start_input_tasks<'a>(
                 audio_input_rx,
                 mp4_source,
                 reencode_source,
+                cmaf_source,
             },
             audio_capture_session,
         ));
@@ -5029,6 +5380,7 @@ fn start_input_tasks<'a>(
             audio_input_rx,
             mp4_source,
             reencode_source,
+            cmaf_source,
         },
         audio_capture_session,
     ))
@@ -5063,6 +5415,12 @@ struct PublisherLoopState {
     audio_frame_count: u64,
     /// 開いている映像の Subgroup writer
     current_video_writer: Option<SubgroupWriter>,
+    /// LOCMAF の in-group 参照状態 (CMAF 入力を配信しない場合は `None`)
+    ///
+    /// 1 group = 1 CMAF segment であり、segment の先頭で作り直す。full / delta の選択と
+    /// `ChunkMismatch` のときの full への切り替えはループ側が行う
+    /// (draft-einarsson-moq-locmaf-02 §7.1 / §12.2)。
+    locmaf_group_state: Option<LocmafGroupState>,
     /// object モードで次に送る Object の Group 内の Object ID
     ///
     /// draft-ietf-moq-msf-02 §6.2 (Object Numbering): Group 内で 0 から 1 ずつ増やす。
@@ -5195,7 +5553,15 @@ fn new_catalog_republish_interval() -> tokio::time::Interval {
 
 impl PublisherLoopState {
     /// データループが書き換える状態を初期化する
-    fn new(client: &MoqtClient, gop_duration_ms: u32, cache_duration_ms: u64) -> Result<Self> {
+    ///
+    /// `locmaf_track_defaults` は CMAF 入力を配信するときの再構成既定値である。
+    /// `--input-cmaf` を使わない場合は `None` になり、LOCMAF の状態を持たない。
+    fn new(
+        client: &MoqtClient,
+        gop_duration_ms: u32,
+        cache_duration_ms: u64,
+        locmaf_track_defaults: Option<LocmafTrackDefaults>,
+    ) -> Result<Self> {
         // request stream の GOAWAY で別 URL の session へ PUBLISH を移す side session から
         // イベントを受け取るチャネル。送信側 (`request_migration_tx`) は main ループが保持し
         // 続けるため、受信は常に待てる
@@ -5209,6 +5575,7 @@ impl PublisherLoopState {
             audio_group_id: group_id::allocate_initial_group_id()?,
             audio_frame_count: 0,
             current_video_writer: None,
+            locmaf_group_state: locmaf_track_defaults.map(LocmafGroupState::new),
             video_object_id: 0,
             peer_subscriptions: Vec::new(),
             next_peer_alias: AUDIO_TRACK_ALIAS + 1,
@@ -5274,6 +5641,10 @@ struct PublisherSetup {
 
 impl PublisherSetup {
     /// セットアップ結果をまとめ、データループの初期状態を用意する
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "起動時に準備した入力・エンコーダ・カタログ・接続を 1 箇所へ引き渡すため"
+    )]
     fn new(
         config: Config,
         task_monitor: tokio_metrics::TaskMonitor,
@@ -5282,11 +5653,13 @@ impl PublisherSetup {
         encoders: PreparedEncoders,
         catalog: PreparedCatalog,
         input_tasks: StartedInputTasks,
+        locmaf_track_defaults: Option<LocmafTrackDefaults>,
     ) -> Result<Self> {
         let loop_state = PublisherLoopState::new(
             &connected.session.client,
             config.gop_duration_ms,
             config.cache_duration_ms,
+            locmaf_track_defaults,
         )?;
         // フィールドの宣言順は drop 順でもある。元のローカル変数と同じく、データループの
         // 状態、入力タスク、session の順に後始末される並びにしている
@@ -5345,6 +5718,7 @@ impl PublisherSetup {
             audio_group_id: &mut self.loop_state.audio_group_id,
             audio_frame_count: &mut self.loop_state.audio_frame_count,
             current_video_writer: &mut self.loop_state.current_video_writer,
+            locmaf_group_state: &mut self.loop_state.locmaf_group_state,
             video_object_id: &mut self.loop_state.video_object_id,
             peer_subscriptions: &mut self.loop_state.peer_subscriptions,
             next_peer_alias: &mut self.loop_state.next_peer_alias,
@@ -5391,6 +5765,7 @@ impl PublisherSetup {
             old_session_closers: &mut self.loop_state.old_session_closers,
             mp4_source: &mut self.input_tasks.mp4_source,
             reencode_source: &mut self.input_tasks.reencode_source,
+            cmaf_source: &mut self.input_tasks.cmaf_source,
             current_video_writer: &mut self.loop_state.current_video_writer,
             video_request_id: self.connected.session.video_request_id,
             client: &mut self.connected.session.client,
@@ -5412,9 +5787,15 @@ pub async fn run(
     task_monitor: tokio_metrics::TaskMonitor,
     shutdown_monitor: tokio_utils::ShutdownMonitor,
 ) -> Result<()> {
-    // MP4 パススルーは接続前にファイルを読み込んで検証する
+    // MP4 / CMAF パススルーは接続前にファイルを読み込んで検証する
     // (不正な入力を relay の接続可否に依存せず報告するため)
     let inputs = prepare_inputs(&mut config)?;
+    // CMAF 入力の再構成既定値は、入力タスクへ渡す前に控える。データループは
+    // ここから `LocmafGroupState` を組み立てる
+    let locmaf_track_defaults = inputs
+        .cmaf_reader
+        .as_ref()
+        .map(|reader| reader.track_defaults().clone());
     // 1. 接続を確立し、namespace を準備して PUBLISH を張る
     let mut connected = connect_and_publish(&config, &task_monitor).await?;
 
@@ -5449,6 +5830,7 @@ pub async fn run(
         PreparedEncoders { video, audio },
         catalog,
         input_tasks,
+        locmaf_track_defaults,
     )?;
     run_publisher_loop(setup.pipeline_state()).await?;
     finish_publisher(setup.finish_context()).await
@@ -6908,7 +7290,7 @@ async fn serve_peer_request(
                     // 要求する経路であり、映像トラックのときだけ受け付ける。MP4 パススルーは
                     // キーフレームを要求できないため受け付けない
                     let new_group_request = accepted_new_group_request(
-                        track == PublishedTrack::Video && config.input_mp4.is_none(),
+                        track == PublishedTrack::Video && !video_passthrough(config),
                         &subscribe.parameters,
                         started_video_group_id,
                     );
@@ -6918,7 +7300,7 @@ async fn serve_peer_request(
                     // NEW_GROUP_REQUEST を送れるようになる (§9.19.19 の MUST NOT)
                     let subscribe_properties = subscribe_ok_properties(
                         track,
-                        config.input_mp4.is_some(),
+                        video_passthrough(config),
                         config.cache_duration_ms,
                     );
                     client
@@ -7326,18 +7708,23 @@ async fn serve_fetch_entries(
                 // Priority を変えられない (draft-ietf-moq-transport-23 §12.1 (Malformed Tracks))。
                 // 元の配送が datagram でも、応答は 1 本の stream に載せるため Subgroup ID 0 の
                 // Object として書く
+                // LOC packaging の Object は Properties Length を含むブロックを運び、
+                // LOCMAF packaging の Object は Properties フィールド自体を運ばない。
+                // 保持した Object の値に合わせて FETCH 応答でも同じ形にする
                 let input = FetchObjectInput {
                     group_id: object.location.group_id,
                     subgroup_id: 0,
                     object_id: object.location.object_id,
                     publisher_priority: DEFAULT_PUBLISHER_PRIORITY,
-                    // 保持する Properties は常に Properties Length varint を含む
-                    has_properties: true,
+                    has_properties: object.has_properties,
                     is_datagram_origin: false,
                     payload_length: object.payload.len() as u64,
                 };
+                let properties_data = object
+                    .has_properties
+                    .then_some(object.properties_data.as_slice());
                 writer
-                    .write_object(&input, &object.payload, Some(&object.properties_data))
+                    .write_object(&input, &object.payload, properties_data)
                     .await?;
             }
         }
@@ -8419,6 +8806,8 @@ mod tests {
                 },
                 video: None,
                 audio: Some(CatalogAudioTrack {
+                    packaging: MsfPackaging::Loc,
+                    init_segment: None,
                     codec: "opus".to_string(),
                     samplerate: AUDIO_SAMPLE_RATE,
                     channel_config: AUDIO_CHANNEL_CONFIG.to_string(),
@@ -8471,16 +8860,20 @@ mod tests {
                     target_latency_ms: 200,
                 },
                 video: Some(CatalogVideoTrack {
+                    packaging: MsfPackaging::Loc,
+                    init_segment: None,
                     codec: "av01.0.08M.08".to_string(),
                     width: 1920,
                     height: 1080,
-                    fps: 30,
+                    fps: Some(30),
                     bitrate: 5_000,
                     max_group_duration_ms: Some(2_000),
                     stream_mapping: StreamMapping::Group,
                     video_config_in_objects: true,
                 }),
                 audio: Some(CatalogAudioTrack {
+                    packaging: MsfPackaging::Loc,
+                    init_segment: None,
                     codec: "opus".to_string(),
                     samplerate: AUDIO_SAMPLE_RATE,
                     channel_config: AUDIO_CHANNEL_CONFIG.to_string(),
@@ -8502,7 +8895,7 @@ mod tests {
             );
             assert_eq!(video.width, 1920, "映像の幅が渡ること");
             assert_eq!(video.height, 1080, "映像の高さが渡ること");
-            assert_eq!(video.fps, 30, "映像のフレームレートが渡ること");
+            assert_eq!(video.fps, Some(30), "映像のフレームレートが渡ること");
             assert_eq!(video.bitrate, 5_000, "映像の bitrate が渡ること");
             assert_eq!(
                 video.max_group_duration_ms,
@@ -8529,6 +8922,58 @@ mod tests {
                 "音声の channelConfig が渡ること"
             );
             assert_eq!(audio.bitrate, 64, "音声の bitrate が渡ること");
+        }
+
+        /// CatalogContext が保持した packaging と CMAF Header をカタログへ渡すこと
+        ///
+        /// LOCMAF packaging の track は packagingMetadata に version を持ち、
+        /// CMAF Header (ftyp + moov) を inline の initDataList entry として initRef から指す
+        /// (draft-einarsson-moq-locmaf-02 §5 / §6)。GOAWAY 移行後の再構築でも同じ値を使えるよう、
+        /// CatalogContext から build_catalog_json へ渡ることを固定する。
+        #[test]
+        fn catalog_context_passes_locmaf_packaging_and_init_segment() {
+            let init_segment = b"ftypcmfcmoov".to_vec();
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: "video".to_string(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: 200,
+                },
+                video: Some(CatalogVideoTrack {
+                    packaging: MsfPackaging::Locmaf,
+                    init_segment: Some(init_segment),
+                    codec: "av01.0.08M.08".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    fps: None,
+                    bitrate: 5_000,
+                    max_group_duration_ms: None,
+                    stream_mapping: StreamMapping::Group,
+                    video_config_in_objects: false,
+                }),
+                audio: None,
+            };
+            let json = context
+                .json(&[])
+                .expect("locmaf のカタログを組み立てられること");
+            let text = String::from_utf8(json).expect("カタログは UTF-8 の JSON であること");
+            assert!(
+                text.contains(r#""packaging":"locmaf""#),
+                "packaging が locmaf であること: {text}"
+            );
+            assert!(
+                text.contains(r#""packagingMetadata":"version=0.4""#),
+                "packagingMetadata が version=0.4 であること: {text}"
+            );
+            assert!(
+                text.contains(r#""type":"inline""#),
+                "CMAF Header を inline の entry で運ぶこと: {text}"
+            );
+            assert!(
+                !text.contains("streamMapping"),
+                "LOCMAF は streamMapping を定義しないこと: {text}"
+            );
         }
 
         /// C4M トークンの並びが同じときだけ再構築しないこと
@@ -8723,7 +9168,7 @@ mod tests {
             assert_eq!(track.codec, "av01.0.08M.08", "codec 文字列が載ること");
             assert_eq!(track.width, 640, "幅が載ること");
             assert_eq!(track.height, 360, "高さが載ること");
-            assert_eq!(track.fps, 30, "fps が載ること");
+            assert_eq!(track.fps, Some(30), "fps が載ること");
             assert_eq!(track.bitrate, 1_500, "bitrate が載ること");
             assert_eq!(
                 track.stream_mapping,
@@ -10052,6 +10497,7 @@ mod tests {
         use std::path::{Path, PathBuf};
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+        use shiguredo_moqt::locmaf::{LocmafHeaderKind, LocmafTrexDefaults};
         use shiguredo_moqt::message::{
             ControlMessage, Publish, RequestError, RequestOk, Subscribe, SubscribeOk,
         };
@@ -10063,12 +10509,13 @@ mod tests {
         use shiguredo_moqt::stream::decoder::{
             DecodedFetchEntry, DecodedSubgroupObject, FetchStreamDecoder, SubgroupStreamDecoder,
         };
+        use shiguredo_mp4::Encode;
         use shiguredo_mp4::TrackKind;
         use shiguredo_mp4::bitstream::av1::{
             Av1SampleEntryConfig, build_av01_box_from_config_obus,
         };
-        use shiguredo_mp4::boxes::SampleEntry;
-        use shiguredo_mp4::mux::{Mp4FileMuxer, Sample};
+        use shiguredo_mp4::boxes::{Brand, SampleEntry, StypBox};
+        use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Mp4FileMuxer, Sample};
         use tokio_moq::peer_harness::{RequestStreamRead, TestPeer, TestPeerServer};
         use tokio_moq::transport::RecvChunk;
 
@@ -10424,10 +10871,12 @@ mod tests {
                 Some(&VideoTrackParams {
                     track_name: "video",
                     namespace: "moq-example",
+                    packaging: MsfPackaging::Loc,
+                    init_segment: None,
                     codec: "av01.0.08M.08",
                     width: 64,
                     height: 64,
-                    fps: 30,
+                    fps: Some(30),
                     bitrate: 200,
                     max_group_duration_ms: Some(u64::from(DEFAULT_GOP_DURATION_MS)),
                     stream_mapping: StreamMapping::Group,
@@ -10657,6 +11106,47 @@ mod tests {
             (header.track_alias, header.group_id, objects)
         }
 
+        /// peer が受け取った uni stream を 1 本読み、Subgroup の識別子と Object の payload を返す
+        ///
+        /// LOCMAF の検証のように payload のバイト列そのものを見るテストで使う。
+        async fn recv_subgroup_with_payloads(
+            peer: &mut TestPeer,
+        ) -> (u64, u64, Option<u64>, Vec<(DecodedSubgroupObject, Vec<u8>)>) {
+            let bytes = wait_for(peer.recv_uni_data_stream())
+                .await
+                .expect("uni stream を終端まで読めること");
+            let mut decoder = SubgroupStreamDecoder::new();
+            decoder.push(&bytes);
+            let header = decoder
+                .try_decode_header()
+                .expect("SUBGROUP_HEADER を decode できること")
+                .expect("SUBGROUP_HEADER があること");
+            let subgroup_id = match header.subgroup_id {
+                SubgroupIdMode::Zero => Some(0),
+                SubgroupIdMode::Explicit(id) => Some(id),
+                SubgroupIdMode::FirstObjectId => None,
+            };
+            let mut objects = Vec::new();
+            while let Some(object) = decoder
+                .try_decode_object()
+                .expect("SUBGROUP_OBJECT を decode できること")
+            {
+                let payload = if object.payload_length > 0 {
+                    decoder
+                        .try_read_payload()
+                        .expect("Object の payload を読めること")
+                        .to_vec()
+                } else {
+                    Vec::new()
+                };
+                objects.push((object, payload));
+            }
+            decoder
+                .finish()
+                .expect("FIN までに全 Object を読み切ること");
+            (header.track_alias, header.group_id, subgroup_id, objects)
+        }
+
         /// 次の Subgroup stream を読み、ヘッダの識別子と Object の一覧を返す
         ///
         /// `subgroup_id` はデコードした Subgroup ID である (`FirstObjectId` は最初の
@@ -10754,6 +11244,34 @@ mod tests {
             }
             decoder.finish().expect("応答が FIN で終端すること");
             entries
+        }
+
+        /// FETCH 応答 stream を decode する
+        ///
+        /// 受信した uni stream が指定の Request ID の FETCH 応答でない場合は `None` を返す。
+        /// 配信中の映像 stream が混ざる位置から読む用途に使う。
+        fn match_fetch_stream(
+            bytes: &[u8],
+            expected_request_id: u64,
+        ) -> Option<Vec<(DecodedFetchEntry, Vec<u8>)>> {
+            let mut decoder = FetchStreamDecoder::new();
+            decoder.push(bytes);
+            let header = decoder.try_decode_header().ok()??;
+            if header.request_id != expected_request_id {
+                return None;
+            }
+            let mut entries = Vec::new();
+            while let Some(entry) = decoder.try_decode_entry().ok()? {
+                let payload = match &entry {
+                    DecodedFetchEntry::Object(object) if object.payload_length > 0 => {
+                        decoder.try_read_payload()?
+                    }
+                    _ => Vec::new(),
+                };
+                entries.push((entry, payload));
+            }
+            decoder.finish().ok()?;
+            Some(entries)
         }
 
         /// Object の LOC Properties を decode する
@@ -10924,6 +11442,107 @@ mod tests {
                     .expect("ファイナライズ後のボックスを書き込めること");
             }
             file.flush().expect("MP4 ファイルを書き込めること");
+        }
+
+        /// テスト用の fMP4 (CMAF) fixture を書き出し、そのバイト列を返す
+        ///
+        /// CMAF segment を 2 つ持ち、各 segment は 2 つの chunk (1 chunk = 1 sample) からなる。
+        /// segment の先頭 chunk の先頭 sample だけをキーフレームにする。
+        fn write_cmaf_fixture(path: &Path) -> Vec<u8> {
+            /// 各 chunk の sample データ (キーフレーム, 差分, キーフレーム, 差分)
+            const SAMPLE_DATA: &[&[u8]] = &[b"key0", b"delta0", b"key1", b"delta1"];
+            write_cmaf_fixture_with(path, SAMPLE_DATA, 2)
+        }
+
+        /// テスト用の fMP4 (CMAF) fixture を、sample データと 1 segment あたりの chunk 数を
+        /// 指定して書き出す
+        fn write_cmaf_fixture_with(
+            path: &Path,
+            sample_data: &[&[u8]],
+            chunks_per_segment: usize,
+        ) -> Vec<u8> {
+            /// 入力のタイムスケール (90 kHz)
+            const TIMESCALE: u32 = 90_000;
+            /// 1 sample の尺 (30 fps)
+            const SAMPLE_DURATION: u32 = 3_000;
+
+            let entry = SampleEntry::Av01(
+                build_av01_box_from_config_obus(
+                    AV1_CONFIG_OBUS,
+                    &Av1SampleEntryConfig {
+                        initial_presentation_delay_minus_one: None,
+                    },
+                )
+                .expect("AV1 サンプルエントリーを構築できること"),
+            );
+            let styp = StypBox {
+                major_brand: Brand::new(*b"cmfs"),
+                minor_version: 0,
+                compatible_brands: vec![Brand::new(*b"cmfs")],
+            }
+            .encode_to_vec()
+            .expect("styp をエンコードできること");
+            let mut muxer = Fmp4SegmentMuxer::new().expect("fMP4 muxer を作成できること");
+            let mut media = Vec::new();
+            let mut first_sample = true;
+            for chunk_data in sample_data.chunks(chunks_per_segment) {
+                media.extend_from_slice(&styp);
+                for (chunk, data) in chunk_data.iter().enumerate() {
+                    let sample = Sample {
+                        track_kind: TrackKind::Video,
+                        sample_entry: first_sample.then(|| entry.clone()),
+                        keyframe: chunk == 0,
+                        timescale: NonZeroU32::new(TIMESCALE)
+                            .expect("timescale は非ゼロであること"),
+                        duration: SAMPLE_DURATION,
+                        composition_time_offset: None,
+                        data_offset: 0,
+                        data_size: data.len(),
+                        encryption_info: None,
+                    };
+                    let metadata = muxer
+                        .create_media_segment_metadata(&[sample])
+                        .expect("メディアセグメントを組み立てられること");
+                    media.extend_from_slice(&metadata);
+                    media.extend_from_slice(data);
+                    first_sample = false;
+                }
+            }
+            let init = muxer
+                .init_segment_bytes()
+                .expect("初期化セグメントを組み立てられること");
+            let mut file_bytes = init;
+            file_bytes.extend_from_slice(&media);
+            std::fs::write(path, &file_bytes).expect("CMAF ファイルを書き込めること");
+            file_bytes
+        }
+
+        /// 指定した番号の moof の直後に free box を挿入し、moof と mdat の間に box が
+        /// ある入力を返す
+        fn insert_between_box(file: &mut Vec<u8>, moof_index: usize) {
+            /// moof の FourCC
+            const MOOF: &[u8; 4] = b"moof";
+            let position = file
+                .windows(MOOF.len())
+                .enumerate()
+                .filter(|(_, window)| *window == MOOF)
+                .nth(moof_index)
+                .map(|(position, _)| position)
+                .expect("fixture に moof があること");
+            let start = position - 4;
+            let size = u32::from_be_bytes(
+                file[start..position]
+                    .try_into()
+                    .expect("moof のサイズフィールド"),
+            ) as usize;
+            let end = start + size;
+            let payload = b"between";
+            let box_size = u32::try_from(8 + payload.len()).expect("free box のサイズ");
+            let mut free = Vec::new();
+            free.extend_from_slice(&box_size.to_be_bytes());
+            free.extend_from_slice(b"free");
+            free.extend_from_slice(payload);
+            file.splice(end..end, free);
         }
 
         /// video / audio / catalog の SUBSCRIBE が SUBSCRIBE_OK になり、
@@ -11104,7 +11723,7 @@ mod tests {
 
         /// NEW_GROUP_REQUEST が MP4 パススルーの映像では受理されないこと
         ///
-        /// MP4 パススルーはキーフレームを要求できないため、`NEW_GROUP_REQUEST` を
+        /// MP4 / CMAF のパススルーはキーフレームを要求できないため、`NEW_GROUP_REQUEST` を
         /// `GopTracker` へ配線しない。このテストは `serve_peer_request` だけを呼ぶため、
         /// MP4 ファイルは開かない (パスは入力モードの判定にだけ使う)。
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11574,6 +12193,7 @@ mod tests {
 
                 let object = CachedObject {
                     location: end_location,
+                    has_properties: true,
                     properties_data: vec![0x00],
                     payload: b"entry".to_vec(),
                 };
@@ -11649,6 +12269,97 @@ mod tests {
                         assert_eq!(payload.as_slice(), b"entry", "payload が一致すること");
                     }
                     other => panic!("3 件目が Object であること: {other:?}"),
+                }
+            })
+            .await;
+        }
+
+        /// Properties を持たない Object (LOCMAF) の FETCH 応答が Properties Length を載せないこと
+        ///
+        /// draft-einarsson-moq-locmaf-02 §7: LOCMAF の Object payload は genBox / locmafHeader /
+        /// mdat だけで、Properties フィールドを運ばない。FETCH 応答でも保持した
+        /// `has_properties` に従い、Properties の無い Object として書く。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn serve_fetch_entries_keeps_objects_without_properties() {
+            run_with_timeout(async {
+                let config = peer_config(&[]);
+                let mut server = start_peer_server().await;
+                let (mut peer, mut client) = connect_client(&mut server, &config).await;
+                drop(server);
+
+                let location = Location {
+                    group_id: 2,
+                    object_id: 0,
+                };
+                let request_id = peer
+                    .next_request_id()
+                    .expect("peer 側の Request ID を採番できること");
+                let request = start_peer_request(
+                    &mut peer,
+                    &mut client,
+                    ControlMessage::Fetch(Fetch {
+                        request_id,
+                        track_namespace: config.namespace.clone(),
+                        track_name: b"video".to_vec(),
+                        parameters: location_filter_parameters(
+                            LocationFilter::AbsoluteRangeWithEnd {
+                                start: Location {
+                                    group_id: 0,
+                                    object_id: 0,
+                                },
+                                end_group_delta: location.group_id,
+                                end_object: location.object_id,
+                            },
+                        ),
+                    }),
+                )
+                .await;
+                let request_id = request.request_id;
+
+                let object = CachedObject {
+                    location,
+                    has_properties: false,
+                    properties_data: Vec::new(),
+                    payload: b"locmaf-object".to_vec(),
+                };
+                wait_for(serve_fetch_entries(
+                    &mut client,
+                    request_id,
+                    b"video",
+                    location,
+                    Some(location),
+                    &[FetchResponseEntry::Object(&object)],
+                ))
+                .await
+                .expect("FETCH 応答を書けること");
+                expect_request_ok(
+                    wait_for(peer.recv_response(request_id))
+                        .await
+                        .expect("FETCH_OK を読めること"),
+                );
+                let (bytes, end) = wait_for(peer.recv_uni_data_stream_end())
+                    .await
+                    .expect("FETCH 応答 stream を読めること");
+                assert_eq!(
+                    end,
+                    RequestStreamEnd::Fin,
+                    "FETCH 応答 stream が FIN で閉じること"
+                );
+                let entries = decode_fetch_stream(&bytes, request_id);
+                assert_eq!(entries.len(), 1, "Object 1 件が載ること");
+                match &entries[0] {
+                    (DecodedFetchEntry::Object(object), payload) => {
+                        assert!(
+                            object.properties_bytes.is_none(),
+                            "Properties を持たない Object は Properties フィールドも載せないこと"
+                        );
+                        assert_eq!(
+                            payload.as_slice(),
+                            b"locmaf-object",
+                            "payload が保持したバイト列と同じであること"
+                        );
+                    }
+                    other => panic!("Object 以外の entry が載らないこと: {other:?}"),
                 }
             })
             .await;
@@ -11828,6 +12539,387 @@ mod tests {
 
                 let result = publisher.stop().await;
                 assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+            })
+            .await;
+        }
+
+        /// `run` を `--input-cmaf` で起動し、LOCMAF packaging の Object が配信されること
+        ///
+        /// draft-einarsson-moq-locmaf-02 §3: 1 MOQT group = 1 CMAF segment、1 MOQT Object =
+        /// 1 CMAF chunk であり、group の全 Object を単一の subgroup (Subgroup ID 0) に載せる。
+        /// §7.1: group の最初の moof を持つ Object は full header、以降は delta header である。
+        /// LOCMAF の Object payload は genBox / locmafHeader / mdat だけであり、Properties を
+        /// 運ばない。catalog は LOCMAF の catalog signaling を持つ。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_cmaf_input_publishes_locmaf_objects() {
+            run_with_timeout(async {
+                /// 入力のタイムスケール (90 kHz)
+                const TIMESCALE: u32 = 90_000;
+                /// 1 chunk 分の sample データ (fixture と同じ並び)
+                const SAMPLE_DATA: &[&[u8]] = &[b"key0", b"delta0", b"key1", b"delta1"];
+
+                let fixture = TempMp4::new("cmaf");
+                let file_bytes = write_cmaf_fixture(fixture.path());
+                let mut server = start_peer_server().await;
+                let url = format!("moqt://{}", server.local_addr());
+                let fixture_path = fixture
+                    .path()
+                    .to_str()
+                    .expect("一時 CMAF のパスが UTF-8 であること");
+                let config = peer_config_for_url(&url, &["--input-cmaf", fixture_path]);
+                assert!(!config.audio_enabled, "CMAF 入力は音声を配信しないこと");
+                let namespace = config.namespace.clone();
+
+                let publisher = RunningPublisher::start(config);
+                let mut peer = accept_publisher(&mut server).await;
+                // 音声を配信しないため、PUBLISH は video と catalog の 2 本になる
+                accept_initial_publishes(&mut peer, &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME])
+                    .await;
+
+                let mut catalog = None;
+                let (group_id, subgroup_id, objects) = loop {
+                    let (track_alias, group_id, subgroup_id, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    match track_alias {
+                        CATALOG_TRACK_ALIAS => {
+                            assert_eq!(objects.len(), 1, "catalog は 1 Object であること");
+                            catalog = Some(objects[0].1.clone());
+                        }
+                        VIDEO_TRACK_ALIAS => break (group_id, subgroup_id, objects),
+                        other => panic!("配信していない track alias の stream が届いた: {other}"),
+                    }
+                };
+
+                // catalog が LOCMAF の signaling を持つこと
+                let catalog = catalog.expect("catalog の Object を受信できること");
+                let text = String::from_utf8(catalog).expect("catalog は UTF-8 の JSON であること");
+                assert!(
+                    text.contains(r#""packaging":"locmaf""#),
+                    "catalog の packaging が locmaf であること: {text}"
+                );
+                assert!(
+                    text.contains(r#""packagingMetadata":"version=0.4""#),
+                    "catalog の packagingMetadata が version=0.4 であること: {text}"
+                );
+                assert!(
+                    text.contains(r#""type":"inline""#),
+                    "CMAF Header が inline の initDataList entry で運ばれること: {text}"
+                );
+                assert!(
+                    !text.contains("streamMapping"),
+                    "LOCMAF は streamMapping を定義しないこと: {text}"
+                );
+
+                // 1 group = 1 CMAF segment の 2 chunk が、Subgroup 0 に Object ID 0 から順に載る
+                assert_eq!(
+                    subgroup_id,
+                    Some(0),
+                    "LOCMAF の group は単一の Subgroup 0 に載せること"
+                );
+                assert_eq!(
+                    objects.len(),
+                    2,
+                    "1 segment の 2 chunk が 2 Object として届くこと: group_id={group_id}"
+                );
+                for (index, (object, payload)) in objects.iter().enumerate() {
+                    assert_eq!(
+                        object.object_id, index as u64,
+                        "Object ID が group 内で 0 から 1 ずつ増えること"
+                    );
+                    assert!(
+                        object.properties_bytes.is_none(),
+                        "LOCMAF の Object は Properties を載せないこと"
+                    );
+                    let decoded =
+                        LocmafObject::decode(payload).expect("LOCMAF Object をデコードできること");
+                    let expected_kind = if index == 0 {
+                        LocmafHeaderKind::Full
+                    } else {
+                        LocmafHeaderKind::Delta
+                    };
+                    assert_eq!(
+                        decoded.header_kind(),
+                        Some(expected_kind),
+                        "group の最初は full header、以降は delta header であること"
+                    );
+                }
+
+                // 2 番目の segment (group) の先頭 Object が full header に戻ること
+                // (segment の境界で参照状態を捨てる実配管の検証)
+                let second_group = loop {
+                    let (track_alias, group_id, _, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    if track_alias == VIDEO_TRACK_ALIAS {
+                        break (group_id, objects);
+                    }
+                };
+                assert_eq!(
+                    second_group.1.len(),
+                    2,
+                    "2 番目の segment の 2 chunk が 2 Object として届くこと: group_id={}",
+                    second_group.0
+                );
+                let decoded = LocmafObject::decode(&second_group.1[0].1)
+                    .expect("2 番目の group の Object をデコードできること");
+                assert_eq!(
+                    decoded.header_kind(),
+                    Some(LocmafHeaderKind::Full),
+                    "segment が変わったら先頭 Object は full header に戻ること"
+                );
+                let decoded = LocmafObject::decode(&second_group.1[1].1)
+                    .expect("2 番目の group の Object をデコードできること");
+                assert_eq!(
+                    decoded.header_kind(),
+                    Some(LocmafHeaderKind::Delta),
+                    "同じ segment の 2 番目の Object は delta header であること"
+                );
+
+                // 受信 SUBSCRIBE の購読者にも PUBLISH と同じ bytes を送ること
+                //
+                // draft-ietf-moq-transport-23 §3.1: publisher は一致する購読ごとに Object を
+                // 1 回送る。同じ Location の payload を経路ごとに組み立て直すと、同じ Object の
+                // bytes が変わり Malformed 条件に触れるため、同じ payload を共有する。
+                let subscribe_request_id = peer
+                    .next_request_id()
+                    .expect("peer 側の Request ID を採番できること");
+                wait_for(peer.send_request_start(ControlMessage::Subscribe(Subscribe {
+                    request_id: subscribe_request_id,
+                    track_namespace: namespace.clone(),
+                    track_name: b"video".to_vec(),
+                    parameters: MessageParameters::new(),
+                })))
+                .await
+                .expect("SUBSCRIBE を送信できること");
+                expect_subscribe_ok(
+                    wait_for(peer.recv_response(subscribe_request_id))
+                        .await
+                        .expect("SUBSCRIBE_OK を読めること"),
+                );
+
+                let mut publish_groups: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                let mut peer_groups: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                let mut matched = None;
+                while matched.is_none() {
+                    let (track_alias, group_id, _, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    if track_alias == CATALOG_TRACK_ALIAS {
+                        continue;
+                    }
+                    let payloads: Vec<Vec<u8>> = objects
+                        .iter()
+                        .map(|(_, payload)| payload.clone())
+                        .collect();
+                    if track_alias == VIDEO_TRACK_ALIAS {
+                        publish_groups.insert(group_id, payloads);
+                    } else {
+                        peer_groups.insert(group_id, payloads);
+                    }
+                    matched = publish_groups.iter().find_map(|(group_id, publish_payloads)| {
+                        peer_groups.get(group_id).map(|peer_payloads| {
+                            (
+                                *group_id,
+                                publish_payloads.clone(),
+                                peer_payloads.clone(),
+                            )
+                        })
+                    });
+                }
+                let (matched_group_id, publish_payloads, peer_payloads) =
+                    matched.expect("同じ group の PUBLISH と購読の stream が揃うこと");
+                assert_eq!(
+                    publish_payloads, peer_payloads,
+                    "PUBLISH と受信 SUBSCRIBE の購読で同じ bytes を送ること: group_id={matched_group_id}"
+                );
+
+                // FETCH 応答でも PUBLISH と同じ bytes を返すこと
+                //
+                // draft-ietf-moq-transport-23 §11.4 (Fetch): FETCH の応答は保持している
+                // Object の payload をそのまま運ぶ。Properties を持たない LOCMAF の Object は
+                // Properties Length も載せない。
+                let fetch_request_id = peer
+                    .next_request_id()
+                    .expect("peer 側の Request ID を採番できること");
+                let end_object = u64::try_from(publish_payloads.len() - 1)
+                    .expect("group の Object 数が u64 に収まること");
+                wait_for(peer.send_request_start(ControlMessage::Fetch(Fetch {
+                    request_id: fetch_request_id,
+                    track_namespace: namespace.clone(),
+                    track_name: b"video".to_vec(),
+                    parameters: location_filter_parameters(LocationFilter::AbsoluteRangeWithEnd {
+                        start: Location {
+                            group_id: matched_group_id,
+                            object_id: 0,
+                        },
+                        end_group_delta: 0,
+                        end_object,
+                    }),
+                })))
+                .await
+                .expect("FETCH を送信できること");
+                expect_request_ok(
+                    wait_for(peer.recv_response(fetch_request_id))
+                        .await
+                        .expect("FETCH_OK を読めること"),
+                );
+                // 配信中の映像 stream が混ざり得るため、FETCH 応答の Request ID が一致する
+                // stream を見つけるまで読み進める
+                let mut fetched = None;
+                for _ in 0..16 {
+                    let (bytes, end) = wait_for(peer.recv_uni_data_stream_end())
+                        .await
+                        .expect("FETCH 応答 stream を読めること");
+                    if end != RequestStreamEnd::Fin {
+                        continue;
+                    }
+                    if let Some(entries) = match_fetch_stream(&bytes, fetch_request_id) {
+                        fetched = Some(entries);
+                        break;
+                    }
+                }
+                let entries = fetched.expect("FETCH 応答を受け取れること");
+                let fetched_payloads: Vec<Vec<u8>> = entries
+                    .iter()
+                    .map(|(entry, payload)| match entry {
+                        DecodedFetchEntry::Object(object) => {
+                            assert!(
+                                object.properties_bytes.is_none(),
+                                "LOCMAF の Object は FETCH 応答でも Properties を載せないこと"
+                            );
+                            payload.clone()
+                        }
+                        other => panic!("FETCH 応答は Object だけであること: {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    fetched_payloads, publish_payloads,
+                    "FETCH 応答が PUBLISH と同じ bytes を返すこと: group_id={matched_group_id}"
+                );
+
+                // 再構成した sample が入力の sample と一致すること
+                let init_end = {
+                    let ftyp_size =
+                        u32::from_be_bytes(file_bytes[..4].try_into().expect("ftyp の size"))
+                            as usize;
+                    let moov_size = u32::from_be_bytes(
+                        file_bytes[ftyp_size..ftyp_size + 4]
+                            .try_into()
+                            .expect("moov の size"),
+                    ) as usize;
+                    ftyp_size + moov_size
+                };
+                let mut demuxer = shiguredo_mp4::demux::Fmp4SegmentDemuxer::new();
+                demuxer
+                    .handle_init_segment(&file_bytes[..init_end])
+                    .expect("CMAF Header を demuxer に渡せること");
+                let defaults = LocmafTrackDefaults {
+                    track_id: 1,
+                    timescale: TIMESCALE,
+                    handler_type: *b"vide",
+                    has_edit_list: false,
+                    trex: LocmafTrexDefaults {
+                        default_sample_description_index: 1,
+                        default_sample_duration: 0,
+                        default_sample_size: 0,
+                        default_sample_flags: 0,
+                    },
+                    tenc: None,
+                };
+                let mut state = LocmafGroupState::new(defaults.clone());
+                for (index, (_, payload)) in objects.iter().enumerate() {
+                    let decoded =
+                        LocmafObject::decode(payload).expect("LOCMAF Object をデコードできること");
+                    let chunk = state
+                        .apply(&decoded)
+                        .expect("Object を参照状態へ適用できること")
+                        .expect("moof を持つ Object であること");
+                    let bytes = chunk
+                        .reconstruct(&defaults)
+                        .expect("CMAF chunk を再構成できること");
+                    let samples = demuxer
+                        .handle_media_segment(&bytes)
+                        .expect("再構成した chunk を demux できること");
+                    assert_eq!(samples.len(), 1, "1 chunk = 1 sample であること");
+                    let sample = &samples[0];
+                    let offset = sample.data_offset as usize;
+                    assert_eq!(
+                        &bytes[offset..offset + sample.data_size],
+                        SAMPLE_DATA[index],
+                        "入力の sample データが再構成できること"
+                    );
+                }
+
+                let result = publisher.stop().await;
+                assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+            })
+            .await;
+        }
+
+        /// moof と mdat の間の box を持つ chunk が rawBoxes Object として届き、
+        /// その直後の Object が full header に戻ること
+        ///
+        /// draft-einarsson-moq-locmaf-02 §8.4: moof と mdat の間に box がある CMAF chunk は、
+        /// box を移さずに rawBoxes Object として運ぶ。§9.3: rawBoxes は in-group の参照状態を
+        /// 捨てるため、次の moof を持つ Object は full header になる。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_cmaf_input_sends_raw_boxes_objects() {
+            run_with_timeout(async {
+                /// 3 chunk (1 chunk = 1 sample) の segment
+                const SAMPLE_DATA: &[&[u8]] = &[b"key0", b"delta0", b"key1"];
+                let fixture = TempMp4::new("cmaf-raw");
+                let mut file_bytes =
+                    write_cmaf_fixture_with(fixture.path(), SAMPLE_DATA, SAMPLE_DATA.len());
+                // group の 2 番目の chunk を rawBoxes にする。group の先頭ではないため、
+                // rawBoxes の直後に full header へ戻るかどうかを検証できる
+                insert_between_box(&mut file_bytes, 1);
+                std::fs::write(fixture.path(), &file_bytes).expect("CMAF を書き込めること");
+                let mut server = start_peer_server().await;
+                let url = format!("moqt://{}", server.local_addr());
+                let fixture_path = fixture
+                    .path()
+                    .to_str()
+                    .expect("一時 CMAF のパスが UTF-8 であること");
+                let config = peer_config_for_url(&url, &["--input-cmaf", fixture_path]);
+                let publisher = RunningPublisher::start(config);
+                let mut peer = accept_publisher(&mut server).await;
+                accept_initial_publishes(&mut peer, &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME])
+                    .await;
+
+                let (group_id, objects) = loop {
+                    let (track_alias, group_id, _, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    if track_alias == VIDEO_TRACK_ALIAS {
+                        break (group_id, objects);
+                    }
+                };
+                assert_eq!(
+                    objects.len(),
+                    3,
+                    "1 segment の 3 chunk が 3 Object として届くこと: group_id={group_id}"
+                );
+                let first = LocmafObject::decode(&objects[0].1)
+                    .expect("LOCMAF Object をデコードできること");
+                assert_eq!(
+                    first.header_kind(),
+                    Some(LocmafHeaderKind::Full),
+                    "group の最初の Object は full header であること"
+                );
+                let second = LocmafObject::decode(&objects[1].1)
+                    .expect("LOCMAF Object をデコードできること");
+                assert!(
+                    second.header_kind().is_none(),
+                    "moof と mdat の間に box を持つ chunk は rawBoxes Object になること"
+                );
+                let third = LocmafObject::decode(&objects[2].1)
+                    .expect("LOCMAF Object をデコードできること");
+                assert_eq!(
+                    third.header_kind(),
+                    Some(LocmafHeaderKind::Full),
+                    "rawBoxes の直後の Object は full header であること"
+                );
+                publisher
+                    .stop()
+                    .await
+                    .expect("publisher がエラーなく停止すること");
             })
             .await;
         }
@@ -12328,6 +13420,150 @@ mod tests {
             media_time_from_micros(u64::MAX, u64::MAX),
             u64::MAX,
             "u64 に収まらない値は飽和すること"
+        );
+    }
+}
+
+/// LOCMAF の Object 選択 (full / delta) のテスト
+#[cfg(test)]
+mod locmaf_tests {
+    use super::*;
+    use shiguredo_moqt::locmaf::{LocmafHeaderKind, LocmafTrexDefaults};
+
+    /// テスト用の再構成既定値
+    fn track_defaults() -> LocmafTrackDefaults {
+        LocmafTrackDefaults {
+            track_id: 1,
+            timescale: 90_000,
+            handler_type: *b"vide",
+            has_edit_list: false,
+            trex: LocmafTrexDefaults {
+                default_sample_description_index: 1,
+                default_sample_duration: 3_000,
+                default_sample_size: 5,
+                default_sample_flags: 0,
+            },
+            tenc: None,
+        }
+    }
+
+    /// テスト用の 1 sample の chunk を作る
+    fn chunk(sequence_number: u32, base_media_decode_time: u64) -> LocmafChunk {
+        LocmafChunk {
+            sample_count: 1,
+            base_media_decode_time,
+            sequence_number,
+            sample_description_index: 1,
+            sample_durations: vec![3_000],
+            sample_sizes: vec![5],
+            sample_flags: vec![0],
+            composition_time_offsets: vec![0],
+            cenc: None,
+            gen_boxes: Vec::new(),
+            mdat_payload: b"abcde".to_vec(),
+        }
+    }
+
+    /// group の最初は full header、続く chunk は delta header になること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §3 / §7.1: group の最初の moof を持つ Object は完全な
+    /// 参照を持つ full header でなければならない。以降は直前の chunk との差分でよい。
+    #[test]
+    fn first_chunk_is_full_and_later_chunks_are_delta() {
+        let mut state = LocmafGroupState::new(track_defaults());
+        let first =
+            encode_locmaf_object(&mut state, &chunk(1, 0)).expect("Object を組み立てられること");
+        assert_eq!(
+            first.header_kind(),
+            Some(LocmafHeaderKind::Full),
+            "group の最初の chunk は full header であること"
+        );
+        let second = encode_locmaf_object(&mut state, &chunk(2, 3_000))
+            .expect("Object を組み立てられること");
+        assert_eq!(
+            second.header_kind(),
+            Some(LocmafHeaderKind::Delta),
+            "2 番目以降の chunk は delta header であること"
+        );
+        let third = encode_locmaf_object(&mut state, &chunk(3, 6_000))
+            .expect("Object を組み立てられること");
+        assert_eq!(
+            third.header_kind(),
+            Some(LocmafHeaderKind::Delta),
+            "delta header が続くこと"
+        );
+    }
+
+    /// segment (group) の切り替えで full header に戻ること
+    ///
+    /// 1 group = 1 CMAF segment であるため、segment の先頭では `LocmafGroupState` を作り直し、
+    /// 最初の chunk を full header にする (draft-einarsson-moq-locmaf-02 §3)。
+    #[test]
+    fn a_new_group_starts_with_a_full_header() {
+        let mut first_segment = LocmafGroupState::new(track_defaults());
+        encode_locmaf_object(&mut first_segment, &chunk(1, 0))
+            .expect("Object を組み立てられること");
+        let second = encode_locmaf_object(&mut first_segment, &chunk(2, 3_000))
+            .expect("Object を組み立てられること");
+        assert_eq!(
+            second.header_kind(),
+            Some(LocmafHeaderKind::Delta),
+            "同じ segment の 2 番目の chunk は delta であること"
+        );
+
+        // segment の切り替えは新しい group state を作り直す
+        let mut second_segment = LocmafGroupState::new(track_defaults());
+        let first = encode_locmaf_object(&mut second_segment, &chunk(3, 6_000))
+            .expect("Object を組み立てられること");
+        assert_eq!(
+            first.header_kind(),
+            Some(LocmafHeaderKind::Full),
+            "segment の先頭の chunk は full header に戻ること"
+        );
+    }
+
+    /// BMDT が導出値と合わない chunk は full header で出し直すこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §12.2: delta の BMDT は前の chunk の effective な
+    /// sample duration の合計から導出される。ずれた chunk (splice など) は full header で
+    /// 出さなければならない。
+    #[test]
+    fn a_timeline_discontinuity_sends_a_full_header() {
+        let mut state = LocmafGroupState::new(track_defaults());
+        encode_locmaf_object(&mut state, &chunk(1, 0)).expect("Object を組み立てられること");
+        // 直前の chunk の duration は 3000 であるため、BMDT 9000 は導出値 3000 と合わない
+        let discontinuous = encode_locmaf_object(&mut state, &chunk(2, 9_000))
+            .expect("Object を組み立てられること");
+        assert_eq!(
+            discontinuous.header_kind(),
+            Some(LocmafHeaderKind::Full),
+            "ChunkMismatch の chunk は full header になること"
+        );
+        // full header で参照を作り直したため、次の chunk は再び delta になる
+        let next = encode_locmaf_object(&mut state, &chunk(3, 12_000))
+            .expect("Object を組み立てられること");
+        assert_eq!(
+            next.header_kind(),
+            Some(LocmafHeaderKind::Delta),
+            "full header の後は delta header に戻ること"
+        );
+    }
+
+    /// rawBoxes の直後は full header に戻ること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §9.3: rawBoxes Object は in-group の参照状態を捨てる。
+    /// 次の moof を持つ Object は full header でなければならない。
+    #[test]
+    fn raw_boxes_reset_returns_to_a_full_header() {
+        let mut state = LocmafGroupState::new(track_defaults());
+        encode_locmaf_object(&mut state, &chunk(1, 0)).expect("Object を組み立てられること");
+        state.reset();
+        let after_reset = encode_locmaf_object(&mut state, &chunk(2, 3_000))
+            .expect("Object を組み立てられること");
+        assert_eq!(
+            after_reset.header_kind(),
+            Some(LocmafHeaderKind::Full),
+            "rawBoxes の直後の chunk は full header になること"
         );
     }
 }

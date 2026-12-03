@@ -3,8 +3,10 @@
 //! カメラ / マイクから取得した映像・音声をエンコードし、MOQT relay へ PUBLISH する。
 //! `--input-mp4` を指定した場合はカメラ / マイクを使わず、MP4 ファイルの映像トラックを
 //! 再エンコードせずに PUBLISH する。`--input-mp4-reencode` を指定した場合は MP4 ファイルの
-//! 映像 / 音声をデコードして再エンコードして PUBLISH する。
-//! draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02 に準拠。
+//! 映像 / 音声をデコードして再エンコードして PUBLISH する。`--input-cmaf` を指定した場合は
+//! fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で PUBLISH する。
+//! draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02、
+//! draft-einarsson-moq-locmaf-02 の LOCMAF packaging に準拠。
 //!
 //! 使い方:
 //!   cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --fake-capture-device

@@ -5,8 +5,10 @@
 //! なく「不明」であるため、End of Unknown Range で示す (§2.1.2 / §10.3)。
 //!
 //! 保持するのは payload と LOC Properties の両方である。FETCH 応答の Object は Properties
-//! フィールドを持つため、Properties は Properties Length varint を含む生バイト列として保持する
+//! フィールドを持ち得るため、Properties は Properties Length varint を含む生バイト列として保持する
 //! ([`LocProperties::encode`](crate::loc::LocProperties::encode) の結果をそのまま持つ。空でも長さ 0 を含む。§11.1.2)。
+//! LOCMAF のように Properties フィールド自体を載せない packaging の Object は、
+//! [`MediaCache::insert_without_properties`] で保持し、`has_properties` を偽にする。
 //!
 //! Sans I/O である。現在時刻は [`MediaCache::tick`](crate::fetch_cache::MediaCache::tick) で呼び出し側から渡す。
 
@@ -29,7 +31,15 @@ const GROUP_ORDER_DESCENDING: u8 = 0x02;
 pub struct CachedObject {
     /// この Object の Location
     pub location: Location,
+    /// Object が Properties フィールドを運ぶか
+    ///
+    /// LOC packaging の Object は Properties Length varint を含むブロックを運ぶため真になる。
+    /// LOCMAF packaging の Object は Properties フィールドを運ばないため偽になる
+    /// (draft-einarsson-moq-locmaf-02 §7: Object payload は genBox / locmafHeader / mdat だけである)。
+    pub has_properties: bool,
     /// Properties Length varint を含む LOC Properties の生バイト列
+    ///
+    /// `has_properties` が偽のときは空である。
     pub properties_data: Vec<u8>,
     /// Object のペイロード
     pub payload: Vec<u8>,
@@ -249,6 +259,43 @@ impl MediaCache {
         // encode に失敗した場合はキャッシュを変えないよう、evict より先に検証する。
         let properties_data = properties.encode()?;
 
+        self.insert_object(
+            namespace,
+            track_name,
+            location,
+            true,
+            properties_data,
+            payload,
+        );
+        Ok(())
+    }
+
+    /// Properties フィールドを持たない Object を保持する
+    ///
+    /// LOCMAF packaging の track は Properties を載せない
+    /// (draft-einarsson-moq-locmaf-02 §7: Object payload は genBox / locmafHeader / mdat だけである)。
+    /// FETCH 応答でも Properties Length を載せないよう、保持する Object の `has_properties` を
+    /// 偽にする。Properties のエンコードを行わないため失敗しない。
+    pub fn insert_without_properties(
+        &mut self,
+        namespace: &TrackNamespace,
+        track_name: &[u8],
+        location: Location,
+        payload: &[u8],
+    ) {
+        self.insert_object(namespace, track_name, location, false, Vec::new(), payload);
+    }
+
+    /// Object の保持内容を共通の手順で追加する
+    fn insert_object(
+        &mut self,
+        namespace: &TrackNamespace,
+        track_name: &[u8],
+        location: Location,
+        has_properties: bool,
+        properties_data: Vec<u8>,
+        payload: &[u8],
+    ) {
         self.evict_expired();
 
         let now = self.now_ms;
@@ -271,6 +318,7 @@ impl MediaCache {
             location.object_id,
             CachedObject {
                 location,
+                has_properties,
                 properties_data,
                 payload: payload.to_vec(),
             },
@@ -283,7 +331,6 @@ impl MediaCache {
             Some(first) => first.min(location),
             None => location,
         });
-        Ok(())
     }
 
     /// publish 済みの Largest Object を返す (1 件も publish していなければ `None`)
@@ -1109,6 +1156,37 @@ mod tests {
             objects[0].properties_data,
             vec![0x00],
             "空の Properties でも長さ 0 を含むこと"
+        );
+    }
+
+    /// Properties フィールドを持たない Object を保持できること
+    ///
+    /// LOCMAF packaging の Object は Properties フィールドを運ばないため、保持する
+    /// Properties のバイト列も空にし、`has_properties` を偽にする。FETCH 応答はこの値を見て
+    /// Properties Length を書かない (draft-einarsson-moq-locmaf-02 §7)。
+    #[test]
+    fn insert_without_properties_keeps_the_object_without_a_properties_block() {
+        let mut cache = MediaCache::new(60_000);
+        cache.insert_without_properties(&namespace(), TRACK, loc(1, 0), b"payload");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0));
+        let (_, _, objects) = serve_parts(plan);
+        assert!(
+            !objects[0].has_properties,
+            "Properties フィールドを運ばない Object として保持すること"
+        );
+        assert!(
+            objects[0].properties_data.is_empty(),
+            "Properties を保持しないこと"
+        );
+        assert_eq!(
+            objects[0].payload, b"payload",
+            "payload は Properties なしでも保持すること"
+        );
+        assert_eq!(
+            cache.largest(&namespace(), TRACK),
+            Some(loc(1, 0)),
+            "Largest Object として数えること"
         );
     }
 

@@ -1,0 +1,2568 @@
+//! fMP4 (CMAF) ファイルの走査と LOCMAF Object の組み立て
+//!
+//! `--input-cmaf` で受け取る 1 つの fMP4 ファイルを、CMAF Header (ftyp + moov) と
+//! CMAF segment / chunk に分解し、MOQT Object の payload になる [`LocmafChunk`] を組み立てる。
+//! draft-einarsson-moq-locmaf-02 §3 / §6 / §8 / §9 / §15 と、CMAF の構造
+//! (ISO/IEC 14496-12 の moof / mdat) に基づく。
+//!
+//! 走査は I/O を持たない関数で行い、単体テストから fMP4 のバイト列を直接渡せるようにする。
+//! ファイルの読み込みと実時間ペーシングは [`CmafVideoReader`] が担う。
+
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use shiguredo_moqt::locmaf::{
+    LocmafChunk, LocmafGenBox, LocmafObject, LocmafTrackDefaults, LocmafTrexDefaults,
+};
+use shiguredo_mp4::boxes::{
+    FtypBox, MdatBox, MoofBox, MoovBox, SampleEntry, StypBox, TfdtBox, TrafBox, TrunSamples,
+};
+use shiguredo_mp4::codec_string;
+use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
+use shiguredo_mp4::{BoxHeader, BoxSize, BoxType, Decode, SampleFlags};
+use tokio::sync::mpsc;
+
+use crate::error::{Error, Result};
+use crate::mp4::{SampleMeta, max_bitrate_kbps, send_with_backpressure};
+use crate::pipeline::VideoInput;
+
+/// CMAF segment の先頭に置かれる box の FourCC
+const STYP: BoxType = StypBox::TYPE;
+
+/// 1 つの CMAF chunk をパイプラインへ渡す入力
+///
+/// draft-einarsson-moq-locmaf-02 §8 / §9: moof を持つ chunk は [`LocmafChunk`] から
+/// full / delta header の Object を組み立て、moof と mdat の間に box を持つ chunk は
+/// chunk 全体を rawBoxes Object として運ぶ。
+pub(crate) enum LocmafInput {
+    /// moof を持つ chunk
+    Chunk {
+        /// effective 値と mdat payload
+        ///
+        /// `LocmafChunk` は sample の列を所有するため、queue に載せる要素を小さくする目的で
+        /// box する (channel には高々数件しか滞留しない)。
+        chunk: Box<LocmafChunk>,
+        /// この chunk で新しい group (CMAF segment) を開始するか
+        starts_group: bool,
+    },
+    /// rawBoxes で運ぶ chunk (moof と mdat の間に box を持つ場合)
+    RawBoxes {
+        /// chunk 全体の ISO BMFF box 列
+        boxes: Vec<u8>,
+        /// この chunk で新しい group (CMAF segment) を開始するか
+        starts_group: bool,
+    },
+}
+
+impl LocmafInput {
+    /// この chunk で新しい group を開始するか
+    pub(crate) fn starts_group(&self) -> bool {
+        match self {
+            Self::Chunk { starts_group, .. } | Self::RawBoxes { starts_group, .. } => *starts_group,
+        }
+    }
+}
+
+/// CMAF 入力の映像トラック情報
+#[derive(Debug, Clone)]
+pub(crate) struct CmafVideoInfo {
+    /// RFC 6381 形式の codec 文字列 (例: `avc1.640028`)
+    pub(crate) codec: String,
+    /// 映像幅 (px)
+    pub(crate) width: u32,
+    /// 映像高さ (px)
+    pub(crate) height: u32,
+    /// 最大ビットレート (kbps、切り上げ)
+    pub(crate) bitrate_kbps: u32,
+}
+
+/// 走査した 1 つの CMAF segment
+struct CmafSegmentPlan {
+    /// segment 内の chunk (CMAF chunk の順)
+    chunks: Vec<CmafChunkPlan>,
+}
+
+/// 走査した 1 つの CMAF chunk
+struct CmafChunkPlan {
+    /// moof より前の genBox 列
+    gen_boxes: Vec<LocmafGenBox>,
+    /// chunk 全体 (rawBoxes で運ぶ場合は moof より前の box を含む) のファイル内範囲
+    byte_range: Range<usize>,
+    /// moof と mdat の間に box があるため rawBoxes で運ぶか
+    raw_boxes: bool,
+    /// rawBoxes で運ぶ chunk の tfdt の値のファイル内範囲
+    ///
+    /// 周回時に BMDT を進めるため、値の位置と幅を保持する。rawBoxes でない chunk は
+    /// `LocmafChunk` の BMDT を書き換えるため使わない。
+    tfdt_value: Option<CmafTfdtValue>,
+    /// mfhd の sequence_number
+    sequence_number: u32,
+    /// effective な sample_description_index
+    sample_description_index: u32,
+    /// sample ごとの情報
+    samples: Vec<CmafSamplePlan>,
+}
+
+impl CmafChunkPlan {
+    /// chunk の先頭 sample の decode time (BMDT) を返す
+    fn base_media_decode_time(&self) -> u64 {
+        // 走査の時点で sample が 1 つ以上あることを検証している
+        self.samples
+            .first()
+            .expect("CMAF chunk has at least one sample")
+            .timestamp
+    }
+
+    /// rawBoxes Object として運ぶ chunk 全体の bytes を返す
+    ///
+    /// 周回を重ねた場合は moof の tfdt の値を `loop_offset` だけ進める。rawBoxes は
+    /// 他の box を byte 単位でそのまま運ぶため、box のサイズを変えずに tfdt の値だけを
+    /// 書き換える。書き換えられない場合 (tfdt が見つからない、32 bit の値を超える) は
+    /// エラーにする。
+    fn raw_boxes_bytes(&self, data: &[u8], loop_offset: u64) -> Result<Vec<u8>> {
+        let mut bytes = data
+            .get(self.byte_range.clone())
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| {
+                Error::Other("CMAF chunk range is out of the file bounds".to_string())
+            })?;
+        if loop_offset != 0 {
+            let tfdt = self
+                .tfdt_value
+                .as_ref()
+                .ok_or_else(|| Error::Other("CMAF rawBoxes chunk has no tfdt box".to_string()))?;
+            let start = tfdt
+                .value_range
+                .start
+                .checked_sub(self.byte_range.start)
+                .ok_or_else(|| Error::Other("CMAF tfdt range is out of the chunk".to_string()))?;
+            let end = tfdt
+                .value_range
+                .end
+                .checked_sub(self.byte_range.start)
+                .filter(|end| *end <= bytes.len())
+                .ok_or_else(|| Error::Other("CMAF tfdt range is out of the chunk".to_string()))?;
+            let value = self
+                .base_media_decode_time()
+                .checked_add(loop_offset)
+                .ok_or_else(|| {
+                    Error::Other("CMAF base media decode time is out of range".to_string())
+                })?;
+            match tfdt.width {
+                4 => {
+                    let value = u32::try_from(value).map_err(|_| {
+                        Error::Other("CMAF loop offset exceeds the 32-bit tfdt range".to_string())
+                    })?;
+                    bytes[start..end].copy_from_slice(&value.to_be_bytes());
+                }
+                8 => bytes[start..end].copy_from_slice(&value.to_be_bytes()),
+                _ => {
+                    return Err(Error::Other(
+                        "CMAF tfdt value has an unsupported width".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+/// rawBoxes で運ぶ chunk の tfdt の値の位置
+struct CmafTfdtValue {
+    /// 値のファイル内範囲
+    value_range: Range<usize>,
+    /// 値の幅 (4 または 8 バイト)
+    width: u8,
+}
+
+/// 走査した 1 つの sample
+struct CmafSamplePlan {
+    /// decode timestamp (トラックの timescale 単位)
+    timestamp: u64,
+    /// サンプルの尺 (トラックの timescale 単位)
+    duration: u32,
+    /// サンプルデータのサイズ (バイト)
+    size: u32,
+    /// サンプルの sample_flags (32 bit 全体)
+    flags: u32,
+    /// composition time offset
+    composition_time_offset: i32,
+    /// ファイル内のサンプルデータ範囲
+    data_range: Range<usize>,
+}
+
+/// fMP4 ファイルを走査した結果
+pub(crate) struct ScannedCmaf {
+    /// CMAF Header (ftyp + moov)
+    init_segment: Vec<u8>,
+    /// CMAF segment (MOQT group に対応する)
+    segments: Vec<CmafSegmentPlan>,
+    /// 再構成の既定値
+    track_defaults: LocmafTrackDefaults,
+    /// カタログに載せる映像トラック情報
+    info: CmafVideoInfo,
+    /// 周回 1 周分のメディア尺 (トラックの timescale 単位)
+    loop_duration: u64,
+    /// 最初の sample の decode timestamp
+    first_timestamp: u64,
+}
+
+impl ScannedCmaf {
+    /// CMAF Header (ftyp + moov) を返す
+    fn init_segment(&self) -> &[u8] {
+        &self.init_segment
+    }
+
+    /// 再構成の既定値を返す
+    fn track_defaults(&self) -> &LocmafTrackDefaults {
+        &self.track_defaults
+    }
+
+    /// カタログに載せる映像トラック情報を返す
+    fn info(&self) -> &CmafVideoInfo {
+        &self.info
+    }
+}
+
+/// fMP4 ファイルを走査して CMAF Header と segment / chunk を取り出す
+///
+/// 先頭の ftyp + moov を CMAF Header とし、以降を top-level box 単位で走査する。
+/// `styp` は CMAF segment の開始を表すため、`styp` を見つけたら新しい segment を開始する。
+/// `styp` を持たない入力では、CMAF Header の直後から末尾までを 1 つの segment として扱う。
+///
+/// genBox は moof より前の top-level box である (draft-einarsson-moq-locmaf-02 §8)。
+/// segment の外にある box (前 segment の最後の mdat から次の styp まで、CMAF Header の直後から
+/// 最初の styp まで、最後の mdat より後) はどの segment にも属さないため運ばない (§8.4)。
+///
+/// # Errors
+///
+/// - 先頭が ftyp でない、moov が無い、CMAF Header の後に ftyp / moov が現れる
+/// - moov の前提 (trak が 1 つ、handler が `vide`、stsd の entry が 1 つ、trex が 1 つで
+///   track_ID が一致する) を満たさない
+/// - 保護された sample entry (`encv` / `enca`) を持つ
+/// - segment の先頭 chunk の先頭 sample がキーフレームでない
+/// - moof に対応する mdat が無い、box のサイズがファイル末尾を超える
+fn scan(data: &[u8]) -> Result<ScannedCmaf> {
+    // ─── CMAF Header (ftyp + moov) ───────────────────────────────────────────
+    let first = next_top_level_box(data, 0)?
+        .ok_or_else(|| Error::Other("CMAF input is empty".to_string()))?;
+    if first.box_type != FtypBox::TYPE {
+        return Err(Error::Other(
+            "CMAF input does not start with an ftyp box".to_string(),
+        ));
+    }
+    let mut init_end = None;
+    let mut moov_start = None;
+    let mut pos = first.end;
+    while let Some(top) = next_top_level_box(data, pos)? {
+        match top.box_type {
+            t if t == MoovBox::TYPE => {
+                moov_start = Some(top.start);
+                init_end = Some(top.end);
+                break;
+            }
+            t if t == MoofBox::TYPE || t == STYP => {
+                return Err(Error::Other(
+                    "CMAF input has a media segment before the moov box".to_string(),
+                ));
+            }
+            _ => pos = top.end,
+        }
+    }
+    let moov_start = moov_start
+        .ok_or_else(|| Error::Other("CMAF input does not contain a moov box".to_string()))?;
+    // init_end は moov_start が見つかった時点で必ず設定される
+    let init_end = init_end
+        .ok_or_else(|| Error::Other("CMAF input does not contain a moov box".to_string()))?;
+    let (moov, _) = MoovBox::decode(&data[moov_start..init_end])
+        .map_err(|e| Error::Other(format!("failed to decode the CMAF Header: {e}")))?;
+    let (track_defaults, sample_entry) = build_track_defaults(&moov)?;
+    let init_segment = data[..init_end].to_vec();
+    // 以降の走査は CMAF Header の直後から始める
+    pos = init_end;
+
+    let mut demuxer = Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init_segment)
+        .map_err(|e| Error::Other(format!("failed to parse the CMAF Header: {e}")))?;
+    {
+        let tracks = demuxer
+            .tracks()
+            .map_err(|e| Error::Other(format!("failed to read CMAF tracks: {e}")))?;
+        if tracks.len() != 1 {
+            return Err(Error::Other(format!(
+                "CMAF Header must contain exactly one video track, found {}",
+                tracks.len()
+            )));
+        }
+        if tracks[0].track_id != track_defaults.track_id {
+            return Err(Error::Other(format!(
+                "CMAF track_id mismatch: moov has {}, demuxer has {}",
+                track_defaults.track_id, tracks[0].track_id
+            )));
+        }
+    }
+
+    let codec = codec_string::from_sample_entry(&sample_entry)
+        .map_err(|e| Error::Other(format!("failed to detect the CMAF codec: {e}")))?;
+    let (width, height) = sample_entry
+        .video_resolution()
+        .ok_or_else(|| Error::Other("CMAF video sample entry has no resolution".to_string()))?;
+
+    // ─── media segment / chunk ──────────────────────────────────────────────
+    let mut segments: Vec<CmafSegmentPlan> = Vec::new();
+    let mut current_segment: Option<CmafSegmentPlan> = None;
+    // 次に現れる moof の genBox 候補 (moof より前の top-level box)
+    let mut pending_gen_boxes: Vec<LocmafGenBox> = Vec::new();
+    // pending_gen_boxes の先頭のファイル内位置。rawBoxes で chunk 全体を運ぶときに使う
+    let mut pending_start = init_end;
+    let mut sample_metas: Vec<SampleMeta> = Vec::new();
+    let mut first_timestamp: Option<u64> = None;
+    let mut last_end: Option<u64> = None;
+    let mut last_timestamp: Option<u64> = None;
+
+    while let Some(top) = next_top_level_box(data, pos)? {
+        // draft-einarsson-moq-locmaf-02 §6: CMAF Header は moov に 1 つだけ
+        if top.box_type == FtypBox::TYPE || top.box_type == MoovBox::TYPE {
+            return Err(Error::Other(format!(
+                "CMAF input has another ftyp / moov box after the init segment (byte offset {})",
+                top.start
+            )));
+        }
+        if top.box_type == STYP {
+            // styp より前に集めた候補はどの segment にも属さない (§8.4)
+            pending_gen_boxes.clear();
+            if let Some(segment) = current_segment.take()
+                && !segment.chunks.is_empty()
+            {
+                segments.push(segment);
+            }
+            current_segment = Some(CmafSegmentPlan { chunks: Vec::new() });
+            // styp は新しい segment の最初の chunk の genBox になる (§8)
+            pending_start = top.start;
+            pending_gen_boxes.push(gen_box(data, &top)?);
+            pos = top.end;
+            continue;
+        }
+        if top.box_type == MoofBox::TYPE {
+            if current_segment.is_none() {
+                // styp を持たない入力は CMAF Header の直後から末尾までを 1 segment とする
+                current_segment = Some(CmafSegmentPlan { chunks: Vec::new() });
+            }
+            let gen_boxes = std::mem::take(&mut pending_gen_boxes);
+            let raw_start = pending_start;
+
+            // moof に続く mdat を探す。間にある box は rawBoxes で運ぶ対象になる (§8.4)
+            let mut child_pos = top.end;
+            let mut has_between_boxes = false;
+            let mdat_end = loop {
+                let Some(child) = next_top_level_box(data, child_pos)? else {
+                    return Err(Error::Other(format!(
+                        "CMAF chunk at byte offset {} has no mdat box",
+                        top.start
+                    )));
+                };
+                match child.box_type {
+                    t if t == MdatBox::TYPE => break child.end,
+                    t if t == MoofBox::TYPE || t == STYP => {
+                        return Err(Error::Other(format!(
+                            "CMAF chunk at byte offset {} has no mdat box",
+                            top.start
+                        )));
+                    }
+                    // CMAF Header は 1 つだけであり、moof と mdat の間に現れるのも不正である
+                    t if t == FtypBox::TYPE || t == MoovBox::TYPE => {
+                        return Err(Error::Other(format!(
+                            "CMAF input has another ftyp / moov box after the init segment (byte offset {})",
+                            child.start
+                        )));
+                    }
+                    _ => {
+                        has_between_boxes = true;
+                        child_pos = child.end;
+                    }
+                }
+            };
+            let moof_slice_end = mdat_end;
+            let moof_slice = &data[top.start..moof_slice_end];
+            // スライスの先頭がファイルの何バイト目かを渡し、tfhd.base_data_offset が
+            // ファイル先頭からの絶対値である入力でもサンプル位置を正しく解決する
+            let samples = demuxer
+                .handle_media_segment_with_file_offset(
+                    moof_slice,
+                    u64::try_from(top.start).map_err(|_| {
+                        Error::Other("CMAF chunk offset is out of range".to_string())
+                    })?,
+                )
+                .map_err(|e| Error::Other(format!("failed to demux a CMAF chunk: {e}")))?;
+            let (moof, moof_size) = MoofBox::decode(moof_slice)
+                .map_err(|e| Error::Other(format!("failed to decode a CMAF moof box: {e}")))?;
+            // LOCMAF がモデル化しない moof / traf 内の box (sdtp / sgpd / sbgp / subs /
+            // per-fragment pssh / senc など) は、canonical な moof を組み立て直す過程で
+            // 失われる。draft-einarsson-moq-locmaf-02 §9 はこうした chunk を rawBoxes で
+            // 運ぶと定め、§13.2 は DRM の box を持つ source に素の CMAF packaging を
+            // 要求する。publisher は rawBoxes の組み立てと cmaf packaging を持たないため、
+            // 起動時に拒否する。
+            reject_unsupported_moof_boxes(&moof)?;
+            let (sequence_number, sample_description_index, sample_flags) =
+                resolve_moof_metadata(&moof, track_defaults.track_id, &track_defaults.trex)?;
+            if samples.len() != sample_flags.len() {
+                return Err(Error::Other(format!(
+                    "CMAF chunk has {} samples but {} sample flags",
+                    samples.len(),
+                    sample_flags.len()
+                )));
+            }
+            if samples.is_empty() {
+                return Err(Error::Other("CMAF chunk has no samples".to_string()));
+            }
+            let first_sample_is_keyframe = samples[0].keyframe;
+            // 平文の track でも traf に CENC の signaling がある入力は、暗号化された
+            // payload を CENC signaling なしに配信することになる。CENC はこの publisher の
+            // 範囲外であるため起動時に拒否する (draft-einarsson-moq-locmaf-02 §13.2)。
+            if samples
+                .iter()
+                .any(|sample| sample.encryption_info.is_some())
+            {
+                return Err(Error::Other(
+                    "CMAF chunk has CENC signaling but this publisher only supports clear samples"
+                        .to_string(),
+                ));
+            }
+            let mut sample_plans = Vec::new();
+            for (sample, flags) in samples.iter().zip(sample_flags) {
+                let timestamp = sample.timestamp;
+                if let Some(previous) = last_timestamp
+                    && timestamp < previous
+                {
+                    return Err(Error::Other(
+                        "CMAF media timestamps are not monotonic".to_string(),
+                    ));
+                }
+                last_timestamp = Some(timestamp);
+                let offset = usize::try_from(sample.data_offset)
+                    .map_err(|_| Error::Other("CMAF sample offset is out of range".to_string()))?;
+                let start = top.start.checked_add(offset).ok_or_else(|| {
+                    Error::Other("CMAF sample offset is out of range".to_string())
+                })?;
+                let end = start.checked_add(sample.data_size).ok_or_else(|| {
+                    Error::Other("CMAF sample offset is out of range".to_string())
+                })?;
+                if end > data.len() {
+                    return Err(Error::Other(
+                        "CMAF sample data is out of the file bounds".to_string(),
+                    ));
+                }
+                let size = u32::try_from(sample.data_size)
+                    .map_err(|_| Error::Other("CMAF sample size exceeds 32 bits".to_string()))?;
+                let composition_time_offset =
+                    i32::try_from(sample.composition_time_offset.unwrap_or(0)).map_err(|_| {
+                        Error::Other("CMAF composition time offset exceeds 32 bits".to_string())
+                    })?;
+                sample_plans.push(CmafSamplePlan {
+                    timestamp,
+                    duration: sample.duration,
+                    size,
+                    flags,
+                    composition_time_offset,
+                    data_range: start..end,
+                });
+                let sample_end = u64::from(sample.duration)
+                    .checked_add(timestamp)
+                    .ok_or_else(|| {
+                        Error::Other("CMAF sample timestamp is out of range".to_string())
+                    })?;
+                last_end = Some(last_end.map_or(sample_end, |previous| previous.max(sample_end)));
+                first_timestamp.get_or_insert(timestamp);
+                sample_metas.push(SampleMeta {
+                    timestamp,
+                    duration: sample.duration,
+                    size: u64::try_from(sample.data_size).map_err(|_| {
+                        Error::Other("CMAF sample size is out of range".to_string())
+                    })?,
+                });
+            }
+
+            let byte_range = if has_between_boxes {
+                // rawBoxes は moof より前の box も含めた chunk 全体を運ぶ (§8.4)
+                raw_start..mdat_end
+            } else {
+                top.start..mdat_end
+            };
+            let tfdt_value = if has_between_boxes {
+                let bmdt = sample_plans
+                    .first()
+                    .map(|sample| sample.timestamp)
+                    .ok_or_else(|| Error::Other("CMAF chunk has no samples".to_string()))?;
+                Some(find_tfdt_value(
+                    data,
+                    top.start,
+                    top.start + moof_size,
+                    bmdt,
+                )?)
+            } else {
+                None
+            };
+            if has_between_boxes {
+                // 構築した bytes が rawBoxes の制約 (32 bit の size を持つ完全な box 列) を
+                // 満たすことを起動時に検証する
+                LocmafObject::new_raw_boxes(
+                    data.get(byte_range.clone())
+                        .ok_or_else(|| {
+                            Error::Other("CMAF chunk range is out of the file bounds".to_string())
+                        })?
+                        .to_vec(),
+                )
+                .map_err(|e| {
+                    Error::Other(format!(
+                        "CMAF chunk at byte offset {} cannot be carried as rawBoxes: {e}",
+                        top.start
+                    ))
+                })?;
+            }
+
+            let segment = current_segment.as_mut().ok_or_else(|| {
+                Error::Other("CMAF chunk is outside any media segment".to_string())
+            })?;
+            if segment.chunks.is_empty() && !first_sample_is_keyframe {
+                return Err(Error::Other(format!(
+                    "CMAF segment at byte offset {} does not start with a keyframe",
+                    top.start
+                )));
+            }
+            segment.chunks.push(CmafChunkPlan {
+                gen_boxes,
+                byte_range,
+                raw_boxes: has_between_boxes,
+                tfdt_value,
+                sequence_number,
+                sample_description_index,
+                samples: sample_plans,
+            });
+            pos = mdat_end;
+            pending_start = mdat_end;
+            continue;
+        }
+        if top.box_type == MdatBox::TYPE {
+            // moof を持たない mdat は chunk の一部ではない。直前の genBox 候補も
+            // どの moof にも属さないため捨てる
+            pending_gen_boxes.clear();
+            pos = top.end;
+            pending_start = top.end;
+            continue;
+        }
+        // moof より前の top-level box は genBox 候補になる (§8)
+        if pending_gen_boxes.is_empty() {
+            pending_start = top.start;
+        }
+        pending_gen_boxes.push(gen_box(data, &top)?);
+        pos = top.end;
+    }
+
+    // 最後の segment を閉じる。末尾に残った genBox 候補はどの moof にも属さないため捨てる (§8.4)
+    if let Some(segment) = current_segment.take()
+        && !segment.chunks.is_empty()
+    {
+        segments.push(segment);
+    }
+    if segments.is_empty() {
+        return Err(Error::Other("CMAF input has no media segments".to_string()));
+    }
+
+    let first_timestamp = first_timestamp
+        .ok_or_else(|| Error::Other("CMAF input has no media samples".to_string()))?;
+    let last_end =
+        last_end.ok_or_else(|| Error::Other("CMAF input has no media samples".to_string()))?;
+    let loop_duration = last_end
+        .checked_sub(first_timestamp)
+        .ok_or_else(|| Error::Other("CMAF media timeline is not monotonic".to_string()))?;
+    if loop_duration == 0 {
+        return Err(Error::Other(
+            "CMAF input has zero media duration".to_string(),
+        ));
+    }
+    let bitrate_kbps = max_bitrate_kbps(
+        &sample_metas,
+        u64::from(track_defaults.timescale),
+        loop_duration,
+    )?;
+    Ok(ScannedCmaf {
+        init_segment,
+        segments,
+        track_defaults,
+        info: CmafVideoInfo {
+            codec,
+            width: u32::from(width),
+            height: u32::from(height),
+            bitrate_kbps,
+        },
+        loop_duration,
+        first_timestamp,
+    })
+}
+
+/// rawBoxes で運ぶ moof から tfdt の値の位置を見つける
+///
+/// `moof_start` から `moof_end` までが moof box である。traf の中の tfdt を探し、
+/// `expected` と値が一致することを確かめてから、値の範囲と幅を返す。周回時に box の
+/// サイズを変えずに値だけを書き換えるために使う。
+fn find_tfdt_value(
+    data: &[u8],
+    moof_start: usize,
+    moof_end: usize,
+    expected: u64,
+) -> Result<CmafTfdtValue> {
+    let moof_header = box_header_len(data, moof_start)?;
+    let mut pos = moof_start
+        .checked_add(moof_header)
+        .filter(|pos| *pos <= moof_end)
+        .ok_or_else(|| Error::Other("CMAF moof box is truncated".to_string()))?;
+    while pos < moof_end {
+        let top = next_top_level_box(data, pos)?
+            .ok_or_else(|| Error::Other("CMAF moof box is truncated".to_string()))?;
+        if top.end > moof_end {
+            return Err(Error::Other(
+                "CMAF moof child box extends past the moof".to_string(),
+            ));
+        }
+        if top.box_type == TrafBox::TYPE {
+            let traf_header = box_header_len(data, top.start)?;
+            let mut child = top
+                .start
+                .checked_add(traf_header)
+                .filter(|child| *child <= top.end)
+                .ok_or_else(|| Error::Other("CMAF traf box is truncated".to_string()))?;
+            while child < top.end {
+                let record = next_top_level_box(data, child)?
+                    .ok_or_else(|| Error::Other("CMAF traf box is truncated".to_string()))?;
+                if record.end > top.end {
+                    return Err(Error::Other(
+                        "CMAF traf child box extends past the traf".to_string(),
+                    ));
+                }
+                if record.box_type == TfdtBox::TYPE {
+                    let header = box_header_len(data, record.start)?;
+                    let payload_start = record
+                        .start
+                        .checked_add(header)
+                        .filter(|start| *start + 8 <= record.end)
+                        .ok_or_else(|| Error::Other("CMAF tfdt box is truncated".to_string()))?;
+                    let version = data
+                        .get(payload_start)
+                        .copied()
+                        .ok_or_else(|| Error::Other("CMAF tfdt box is truncated".to_string()))?;
+                    // version 0 は 32 bit、version 1 は 64 bit の値を持つ
+                    let value_start = payload_start + 4;
+                    let (value_range, width, actual) = match version {
+                        0 => {
+                            let end = value_start + 4;
+                            let actual = u64::from(u32::from_be_bytes(
+                                data.get(value_start..end)
+                                    .ok_or_else(|| {
+                                        Error::Other("CMAF tfdt box is truncated".to_string())
+                                    })?
+                                    .try_into()
+                                    .map_err(|_| {
+                                        Error::Other("CMAF tfdt box is truncated".to_string())
+                                    })?,
+                            ));
+                            (value_start..end, 4u8, actual)
+                        }
+                        1 => {
+                            let end = value_start + 8;
+                            let actual = u64::from_be_bytes(
+                                data.get(value_start..end)
+                                    .ok_or_else(|| {
+                                        Error::Other("CMAF tfdt box is truncated".to_string())
+                                    })?
+                                    .try_into()
+                                    .map_err(|_| {
+                                        Error::Other("CMAF tfdt box is truncated".to_string())
+                                    })?,
+                            );
+                            (value_start..end, 8u8, actual)
+                        }
+                        other => {
+                            return Err(Error::Other(format!(
+                                "CMAF tfdt box has an unsupported version {other}"
+                            )));
+                        }
+                    };
+                    if actual != expected {
+                        return Err(Error::Other(format!(
+                            "CMAF tfdt value {actual} does not match the first sample timestamp {expected}"
+                        )));
+                    }
+                    return Ok(CmafTfdtValue { value_range, width });
+                }
+                child = record.end;
+            }
+        }
+        pos = top.end;
+    }
+    Err(Error::Other(
+        "CMAF rawBoxes chunk has no tfdt box".to_string(),
+    ))
+}
+
+/// box のヘッダ長 (サイズフィールドの 32 bit / 64 bit) を返す
+fn box_header_len(data: &[u8], pos: usize) -> Result<usize> {
+    let (header, _) = BoxHeader::decode(data.get(pos..).ok_or_else(|| {
+        Error::Other(format!(
+            "ISO BMFF box offset {pos} is out of the file bounds"
+        ))
+    })?)
+    .map_err(|e| {
+        Error::Other(format!(
+            "failed to decode an ISO BMFF box at byte offset {pos}: {e}"
+        ))
+    })?;
+    match header.box_size {
+        BoxSize::U32(_) => Ok(8),
+        BoxSize::U64(_) => Ok(16),
+    }
+}
+
+/// LOCMAF がモデル化しない moof / traf 内の box を拒否する
+///
+/// draft-einarsson-moq-locmaf-02 §9 (Verbatim chunk carriage) は、LOCMAF の field model に
+/// 無い構造を持つ chunk を rawBoxes で運ぶと定める。§13.2 は `sgpd` / `sbgp` / `subs` /
+/// per-fragment `pssh` を持つ source に素の CMAF packaging を使う MUST を課す。この
+/// publisher はどちらも持たないため、canonical な moof を組み立て直して box を黙って
+/// 落とすより、起動時に英語のエラーで拒否する。
+fn reject_unsupported_moof_boxes(moof: &MoofBox) -> Result<()> {
+    if !moof.unknown_boxes.is_empty() {
+        return Err(Error::Other(format!(
+            "CMAF moof has {} box(es) that LOCMAF does not model",
+            moof.unknown_boxes.len()
+        )));
+    }
+    for traf in &moof.traf_boxes {
+        if !traf.unknown_boxes.is_empty() {
+            return Err(Error::Other(format!(
+                "CMAF traf has {} box(es) that LOCMAF does not model",
+                traf.unknown_boxes.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// moov の単一 trak から LOCMAF の再構成既定値を組み立てる
+///
+/// draft-einarsson-moq-locmaf-02 §4.1 / §6: CMAF Header の moov は単一の trak を持ち、
+/// 再構成には track_ID / mdhd.timescale / trex の既定値 / hdlr の handler type /
+/// elst の有無を使う。保護された sample entry は CENC の signaling を伴わずに平文の
+/// track として配信することになるため拒否する。
+fn build_track_defaults(moov: &MoovBox) -> Result<(LocmafTrackDefaults, SampleEntry)> {
+    if moov.trak_boxes.len() != 1 {
+        return Err(Error::Other(format!(
+            "CMAF Header must contain exactly one trak box, found {}",
+            moov.trak_boxes.len()
+        )));
+    }
+    let trak = &moov.trak_boxes[0];
+    let track_id = trak.tkhd_box.track_id;
+    let handler_type = trak.mdia_box.hdlr_box.handler_type;
+    if handler_type != *b"vide" {
+        return Err(Error::Other(format!(
+            "CMAF Header trak {} has handler type '{}'; only video tracks are supported",
+            track_id,
+            String::from_utf8_lossy(&handler_type)
+        )));
+    }
+    let sample_entries = &trak.mdia_box.minf_box.stbl_box.stsd_box.entries;
+    if sample_entries.len() != 1 {
+        return Err(Error::Other(format!(
+            "CMAF Header stsd box must contain exactly one sample entry for trak {track_id}, found {}",
+            sample_entries.len()
+        )));
+    }
+    let sample_entry = sample_entries[0].clone();
+    if matches!(sample_entry, SampleEntry::Encv(_) | SampleEntry::Enca(_)) {
+        return Err(Error::Other(format!(
+            "CMAF Header trak {track_id} uses a protected sample entry; CENC is not supported by this publisher"
+        )));
+    }
+    let mvex = moov
+        .mvex_box
+        .as_ref()
+        .ok_or_else(|| Error::Other("CMAF Header does not contain a mvex box".to_string()))?;
+    if mvex.trex_boxes.len() != 1 {
+        return Err(Error::Other(format!(
+            "CMAF Header mvex box must contain exactly one trex box, found {}",
+            mvex.trex_boxes.len()
+        )));
+    }
+    let trex = &mvex.trex_boxes[0];
+    if trex.track_id != track_id {
+        return Err(Error::Other(format!(
+            "CMAF Header trex track_id {} does not match trak track_id {}",
+            trex.track_id, track_id
+        )));
+    }
+    let has_edit_list = trak
+        .edts_box
+        .as_ref()
+        .is_some_and(|edts| edts.elst_box.is_some());
+    let track_defaults = LocmafTrackDefaults {
+        track_id,
+        timescale: trak.mdia_box.mdhd_box.timescale.get(),
+        handler_type,
+        has_edit_list,
+        trex: LocmafTrexDefaults {
+            default_sample_description_index: trex.default_sample_description_index,
+            default_sample_duration: trex.default_sample_duration,
+            default_sample_size: trex.default_sample_size,
+            default_sample_flags: trex.default_sample_flags.get(),
+        },
+        // 平文の track だけを扱う。CENC の既定値は CENC 対応の packaging で扱う
+        tenc: None,
+    };
+    Ok((track_defaults, sample_entry))
+}
+
+/// moof から Object に載せる chunk メタデータを取り出す
+///
+/// draft-einarsson-moq-locmaf-02 §15.1: sequence number は mfhd、sample_description_index は
+/// tfhd の値 (無ければ trex の既定値)、sample_flags は trun の first_sample_flags
+/// (その run の先頭 sample のみ) → trun の per-sample flags → tfhd の既定値 →
+/// trex の既定値の順に解決する。
+fn resolve_moof_metadata(
+    moof: &MoofBox,
+    track_id: u32,
+    trex: &LocmafTrexDefaults,
+) -> Result<(u32, u32, Vec<u32>)> {
+    if moof.traf_boxes.len() != 1 {
+        return Err(Error::Other(format!(
+            "CMAF moof box must contain exactly one traf box, found {}",
+            moof.traf_boxes.len()
+        )));
+    }
+    let traf = &moof.traf_boxes[0];
+    if traf.tfhd_box.track_id != track_id {
+        return Err(Error::Other(format!(
+            "CMAF moof box is for track_id {}, expected {track_id}",
+            traf.tfhd_box.track_id
+        )));
+    }
+    let sample_description_index = traf
+        .tfhd_box
+        .sample_description_index
+        .unwrap_or(trex.default_sample_description_index);
+    let default_flags = traf
+        .tfhd_box
+        .default_sample_flags
+        .map(SampleFlags::get)
+        .unwrap_or(trex.default_sample_flags);
+    let mut sample_flags = Vec::new();
+    for trun in &traf.trun_boxes {
+        match &trun.samples {
+            TrunSamples::CountOnly(count) => {
+                for index in 0..*count {
+                    let flags = if index == 0 {
+                        trun.first_sample_flags
+                            .map(SampleFlags::get)
+                            .unwrap_or(default_flags)
+                    } else {
+                        default_flags
+                    };
+                    sample_flags.push(flags);
+                }
+            }
+            TrunSamples::PerSample(samples) => {
+                for (index, sample) in samples.iter().enumerate() {
+                    let flags = match (index == 0, trun.first_sample_flags, sample.flags) {
+                        (true, Some(first), _) => first.get(),
+                        (_, _, Some(flags)) => flags.get(),
+                        _ => default_flags,
+                    };
+                    sample_flags.push(flags);
+                }
+            }
+        }
+    }
+    Ok((
+        moof.mfhd_box.sequence_number,
+        sample_description_index,
+        sample_flags,
+    ))
+}
+
+/// 走査した chunk から [`LocmafChunk`] を組み立てる
+///
+/// draft-einarsson-moq-locmaf-02 §15.1: BMDT は先頭 sample の decode timestamp、
+/// mdat payload は sample のデータをチャンク順に連結したものである。
+fn build_locmaf_chunk(plan: &CmafChunkPlan, data: &[u8], loop_offset: u64) -> Result<LocmafChunk> {
+    let mut mdat_payload = Vec::new();
+    for sample in &plan.samples {
+        mdat_payload.extend_from_slice(data.get(sample.data_range.clone()).ok_or_else(|| {
+            Error::Other("CMAF sample data range is out of the file bounds".to_string())
+        })?);
+    }
+    Ok(LocmafChunk {
+        sample_count: u32::try_from(plan.samples.len())
+            .map_err(|_| Error::Other("CMAF chunk has too many samples".to_string()))?,
+        // 周回を重ねた分だけ BMDT を進める。進めないと同じ group の BMDT が毎周
+        // 巻き戻り、CMAF の decode timeline が不連続になる。
+        base_media_decode_time: plan
+            .base_media_decode_time()
+            .checked_add(loop_offset)
+            .ok_or_else(|| {
+                Error::Other("CMAF base media decode time is out of range".to_string())
+            })?,
+        sequence_number: plan.sequence_number,
+        sample_description_index: plan.sample_description_index,
+        sample_durations: plan.samples.iter().map(|sample| sample.duration).collect(),
+        sample_sizes: plan.samples.iter().map(|sample| sample.size).collect(),
+        sample_flags: plan.samples.iter().map(|sample| sample.flags).collect(),
+        composition_time_offsets: plan
+            .samples
+            .iter()
+            .map(|sample| sample.composition_time_offset)
+            .collect(),
+        cenc: None,
+        gen_boxes: plan.gen_boxes.clone(),
+        mdat_payload,
+    })
+}
+
+/// top-level box の位置
+struct TopLevelBox {
+    /// box の種別
+    box_type: BoxType,
+    /// box 全体の先頭 (size フィールドの位置)
+    start: usize,
+    /// box 全体の終端 (排他的)
+    end: usize,
+    /// 32 bit の size フィールドでサイズを表しているか
+    ///
+    /// LOCMAF の genBox は 32 bit の実サイズを持つ box だけを運べる (§8.3)。
+    compact_size: bool,
+}
+
+/// ファイル先頭から `pos` にある top-level box を読む
+fn next_top_level_box(data: &[u8], pos: usize) -> Result<Option<TopLevelBox>> {
+    if pos == data.len() {
+        return Ok(None);
+    }
+    if pos > data.len() {
+        return Err(Error::Other(format!(
+            "ISO BMFF box offset {pos} is out of the file bounds"
+        )));
+    }
+    let (header, _) = BoxHeader::decode(&data[pos..]).map_err(|e| {
+        Error::Other(format!(
+            "failed to decode an ISO BMFF box at byte offset {pos}: {e}"
+        ))
+    })?;
+    let (size, compact_size) = match header.box_size {
+        // size 0 はファイル末尾までの box を表す
+        BoxSize::U32(0) => (data.len() - pos, false),
+        BoxSize::U32(size) => (size as usize, true),
+        BoxSize::U64(0) => {
+            // size=1 + largesize=0 は box の長さが 0 になり、走査が進まなくなる
+            return Err(Error::Other(format!(
+                "ISO BMFF box at byte offset {pos} uses size=1 with largesize=0"
+            )));
+        }
+        BoxSize::U64(size) => (
+            usize::try_from(size)
+                .map_err(|_| Error::Other("ISO BMFF box size is out of range".to_string()))?,
+            false,
+        ),
+    };
+    let end = pos
+        .checked_add(size)
+        .filter(|end| *end <= data.len())
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "ISO BMFF box at byte offset {pos} extends past the end of the file"
+            ))
+        })?;
+    Ok(Some(TopLevelBox {
+        box_type: header.box_type,
+        start: pos,
+        end,
+        compact_size,
+    }))
+}
+
+/// top-level box を genBox に変換する
+///
+/// draft-einarsson-moq-locmaf-02 §8.1: payload は 8 バイトの ISO box header を除いた内容で、
+/// uuid box の 16 バイト usertype は payload の先頭に含める。
+fn gen_box(data: &[u8], top: &TopLevelBox) -> Result<LocmafGenBox> {
+    if !top.compact_size {
+        return Err(Error::Other(format!(
+            "ISO BMFF box '{}' at byte offset {} cannot be carried as a LOCMAF genBox because it uses a size escape",
+            String::from_utf8_lossy(top.box_type.as_bytes()),
+            top.start
+        )));
+    }
+    // 8 バイトの box header (size + box_name) を除いた内容。uuid の usertype は payload に含む
+    let payload = data
+        .get(top.start + 8..top.end)
+        .ok_or_else(|| Error::Other("ISO BMFF box is out of the file bounds".to_string()))?;
+    let box_name = match top.box_type {
+        BoxType::Normal(name) => name,
+        // UUID の usertype は payload の先頭 16 バイトに入るため、FourCC は 'uuid' にする
+        BoxType::Uuid(_) => *b"uuid",
+    };
+    Ok(LocmafGenBox::new(box_name, payload.to_vec()))
+}
+
+/// fMP4 ファイルの映像トラックを読み出すリーダー
+///
+/// ファイル全体をメモリに読み込んで走査し、CMAF segment と chunk を実時間で供給する。
+/// 末尾に達したら先頭へ戻って周回し、タイムスタンプを 1 周分ずつ加算する。
+pub(crate) struct CmafVideoReader {
+    /// ファイル全体 (走査結果の範囲はこのバッファを指す)
+    data: Vec<u8>,
+    /// 走査結果
+    scanned: ScannedCmaf,
+    /// 次に送る segment の index
+    next_segment: usize,
+    /// 現在の segment で次に送る chunk の index
+    next_chunk: usize,
+    /// 周回を重ねた分のタイムスタンプ加算値
+    loop_offset: u64,
+    /// 現在の周回のペーシング基準時刻
+    loop_start: Instant,
+}
+
+impl CmafVideoReader {
+    /// fMP4 ファイルを読み込んで CMAF Header / segment / chunk を検証する
+    ///
+    /// ファイル全体をメモリに読み込んで走査する。カタログを送る前に init segment と
+    /// 最大ビットレートを確定する必要があるため、先にファイル全体を走査してから chunk を流す。
+    ///
+    /// # Errors
+    ///
+    /// - ファイルを読めない
+    /// - 入力が [`scan`] の前提を満たさない
+    pub(crate) fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref();
+        let data = std::fs::read(path).map_err(|e| {
+            Error::Other(format!(
+                "failed to read CMAF file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Self::from_bytes(data)
+            .map_err(|e| Error::Other(format!("CMAF file '{}': {e}", path.display())))
+    }
+
+    /// ファイル全体のバイト列からリーダーを作る
+    ///
+    /// ファイルの読み込みと走査を分け、I/O を持たないテストから直接呼べるようにする。
+    fn from_bytes(data: Vec<u8>) -> Result<Self> {
+        let scanned = scan(&data)?;
+        let chunk_count: usize = scanned
+            .segments
+            .iter()
+            .map(|segment| segment.chunks.len())
+            .sum();
+        tracing::info!(
+            "CMAF loaded: codec={} size={}x{} bitrate={}kbps segments={} chunks={}",
+            scanned.info.codec,
+            scanned.info.width,
+            scanned.info.height,
+            scanned.info.bitrate_kbps,
+            scanned.segments.len(),
+            chunk_count,
+        );
+        Ok(Self {
+            data,
+            scanned,
+            next_segment: 0,
+            next_chunk: 0,
+            loop_offset: 0,
+            loop_start: Instant::now(),
+        })
+    }
+
+    /// カタログに載せる映像トラック情報を返す
+    pub(crate) fn info(&self) -> &CmafVideoInfo {
+        self.scanned.info()
+    }
+
+    /// CMAF Header (ftyp + moov) を返す
+    pub(crate) fn init_segment(&self) -> &[u8] {
+        self.scanned.init_segment()
+    }
+
+    /// 再構成の既定値を返す
+    pub(crate) fn track_defaults(&self) -> &LocmafTrackDefaults {
+        self.scanned.track_defaults()
+    }
+
+    /// 実時間ペーシングで chunk を供給する専用スレッドを開始する
+    ///
+    /// 戻り値を drop すると停止要求を出してスレッドを join する。
+    pub(crate) fn start(self, sender: mpsc::Sender<VideoInput>) -> Result<super::mp4::ReaderGuard> {
+        let mut reader = self;
+        // ペーシングの起点はスレッド開始時刻にする (カタログ送信などで open から時間が
+        // 経過していても、開始直後に追い上げ送信しないようにするため)
+        reader.loop_start = Instant::now();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("cmaf-reader".to_string())
+            .spawn(move || run_reader(reader, stop_thread, sender))
+            .map_err(|e| Error::Other(format!("failed to spawn CMAF reader thread: {e}")))?;
+        Ok(super::mp4::ReaderGuard::new(stop, handle))
+    }
+
+    /// 次の chunk を実時間ペーシングで返す
+    ///
+    /// 停止要求を受けた場合は `Ok(None)` を返す。末尾に達したら 1 周分のメディア尺が
+    /// 経過するまで待ってから先頭に戻り、タイムスタンプを 1 周分ずつ加算する。
+    fn next_input_paced(&mut self, stop: &AtomicBool) -> Result<Option<LocmafInput>> {
+        loop {
+            if self.next_segment >= self.scanned.segments.len() {
+                // 1 周分のメディア尺が経過するまで待ってから次の周回へ入る。待たずに
+                // 再開すると、周回ごとに最終 chunk の尺だけ実時間より速く進んでしまう
+                let loop_end = self.pacing_deadline(self.scanned.loop_duration)?;
+                let now = Instant::now();
+                if loop_end > now {
+                    if crate::fake_capture::sleep_interruptibly(stop, loop_end - now) {
+                        return Ok(None);
+                    }
+                    // ペーシングの基準を 1 周分だけ進め、周回をまたいでも平均速度を保つ
+                    self.loop_start = loop_end;
+                } else {
+                    // 送信が遅れて周回の終端を過ぎている場合は、追い上げ送信を避けるため
+                    // 基準を現在時刻に戻す
+                    self.loop_start = now;
+                }
+                self.loop_offset = self
+                    .loop_offset
+                    .checked_add(self.scanned.loop_duration)
+                    .ok_or_else(|| Error::Other("CMAF loop offset is out of range".to_string()))?;
+                self.next_segment = 0;
+                self.next_chunk = 0;
+                continue;
+            }
+
+            let chunk_count = self.scanned.segments[self.next_segment].chunks.len();
+            // メディア時刻は最初の sample を 0 とした相対値にする。CMAF の BMDT は
+            // 0 から始まらないことがあるため、先頭 sample からの経過時間でペーシングする
+            let plan = &self.scanned.segments[self.next_segment].chunks[self.next_chunk];
+            let relative = self.relative_media_time(plan)?;
+            let deadline = self.pacing_deadline(relative)?;
+            let now = Instant::now();
+            if deadline > now && crate::fake_capture::sleep_interruptibly(stop, deadline - now) {
+                return Ok(None);
+            }
+
+            let starts_group = self.next_chunk == 0;
+            let input = if plan.raw_boxes {
+                LocmafInput::RawBoxes {
+                    boxes: plan.raw_boxes_bytes(&self.data, self.loop_offset)?,
+                    starts_group,
+                }
+            } else {
+                LocmafInput::Chunk {
+                    chunk: Box::new(build_locmaf_chunk(plan, &self.data, self.loop_offset)?),
+                    starts_group,
+                }
+            };
+            self.next_chunk += 1;
+            if self.next_chunk >= chunk_count {
+                self.next_segment += 1;
+                self.next_chunk = 0;
+            }
+            return Ok(Some(input));
+        }
+    }
+
+    /// ペーシングに使うメディア時刻 (先頭 sample からの相対値) を返す
+    ///
+    /// 周回分の `loop_offset` は含めない。`loop_start` が周回ごとに 1 周分進むため、
+    /// ここで加算すると周回を重ねるほど待ち時間が累積する。
+    fn relative_media_time(&self, plan: &CmafChunkPlan) -> Result<u64> {
+        plan.base_media_decode_time()
+            .checked_sub(self.scanned.first_timestamp)
+            .ok_or_else(|| Error::Other("CMAF media timestamp is out of range".to_string()))
+    }
+
+    /// メディア時刻に対応するペーシング期限を返す
+    fn pacing_deadline(&self, media_time: u64) -> Result<Instant> {
+        let micros =
+            u128::from(media_time) * 1_000_000 / u128::from(self.scanned.track_defaults.timescale);
+        let offset = Duration::from_micros(u64::try_from(micros).unwrap_or(u64::MAX));
+        self.loop_start
+            .checked_add(offset)
+            .ok_or_else(|| Error::Other("CMAF pacing deadline is out of range".to_string()))
+    }
+}
+
+/// リーダースレッドの本体
+fn run_reader(
+    mut reader: CmafVideoReader,
+    stop: Arc<AtomicBool>,
+    sender: mpsc::Sender<VideoInput>,
+) -> Result<()> {
+    loop {
+        match reader.next_input_paced(&stop) {
+            Ok(Some(input)) => {
+                if !send_with_backpressure(&sender, &stop, VideoInput::Locmaf(input)) {
+                    return Ok(());
+                }
+            }
+            // 停止要求
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use shiguredo_moqt::locmaf::{LocmafGroupState, LocmafHeaderKind, LocmafObject};
+    use shiguredo_mp4::Encode;
+    use shiguredo_mp4::bitstream::h264::{H264SampleEntryConfig, LengthSize, build_avc1_box};
+    use shiguredo_mp4::boxes::{
+        EdtsBox, ElstBox, ElstEntry, EncvBox, FrmaBox, MfhdBox, SchiBox, SchmBox, SinfBox, TencBox,
+        TfhdBox, TrafBox, TrunBox, TrunSample, TrunSamples, UnknownBox, VisualSampleEntryFields,
+    };
+    use shiguredo_mp4::mux::{
+        EditList, Fmp4SegmentMuxer, Sample, SegmentMuxerOptions, TrackMetadata,
+    };
+    use shiguredo_mp4::{FixedPointNumber, SampleFlags, TrackKind};
+
+    use super::*;
+
+    /// テストで使うタイムスケール (90 kHz)
+    const TIMESCALE: u32 = 90_000;
+
+    /// テストで使う 1 sample の尺 (30 fps)
+    const SAMPLE_DURATION: u32 = 3_000;
+
+    /// shiguredo_mp4 のテストデータ (`tests/testdata/h264-sps-pps-annexb.bin`) の SPS
+    const H264_SPS: &[u8] = &[
+        0x67, 0x64, 0x00, 0x1E, 0xAC, 0xD9, 0x40, 0xA0, 0x3D, 0xB0, 0x11, 0x00, 0x00, 0x03, 0x00,
+        0x01, 0x00, 0x00, 0x03, 0x00, 0x32, 0x0F, 0x16, 0x2D, 0x96,
+    ];
+
+    /// shiguredo_mp4 のテストデータ (`tests/testdata/h264-sps-pps-annexb.bin`) の PPS
+    const H264_PPS: &[u8] = &[0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+
+    /// テスト用の H.264 サンプルエントリーを構築する
+    fn build_test_sample_entry() -> SampleEntry {
+        let entry = build_avc1_box(
+            &[H264_SPS.to_vec()],
+            &[H264_PPS.to_vec()],
+            &H264SampleEntryConfig {
+                length_size: LengthSize::from_length_size_minus_one(3)
+                    .expect("length_size は有効な値であること"),
+            },
+        )
+        .expect("H.264 サンプルエントリーを構築できること");
+        SampleEntry::Avc1(entry)
+    }
+
+    /// テスト用の 1 chunk 分のサンプル
+    struct TestSample {
+        keyframe: bool,
+        duration: u32,
+        data: Vec<u8>,
+    }
+
+    /// テスト用の 1 segment
+    struct TestSegment {
+        /// 先頭に styp を置くか
+        styp: bool,
+        /// segment 内の chunk
+        chunks: Vec<Vec<TestSample>>,
+    }
+
+    /// テスト用の chunk を作る
+    fn sample(keyframe: bool, data: &[u8]) -> TestSample {
+        TestSample {
+            keyframe,
+            duration: SAMPLE_DURATION,
+            data: data.to_vec(),
+        }
+    }
+
+    /// テスト用の segment を作る
+    fn segment(styp: bool, chunks: Vec<Vec<TestSample>>) -> TestSegment {
+        TestSegment { styp, chunks }
+    }
+
+    /// テストで使う styp box の bytes を作る
+    fn styp_bytes() -> Vec<u8> {
+        StypBox {
+            major_brand: shiguredo_mp4::boxes::Brand::new(*b"cmfs"),
+            minor_version: 0,
+            compatible_brands: vec![shiguredo_mp4::boxes::Brand::new(*b"cmfs")],
+        }
+        .encode_to_vec()
+        .expect("styp をエンコードできること")
+    }
+
+    /// テストで使う free box の bytes を作る
+    fn free_box(payload: &[u8]) -> Vec<u8> {
+        free_box_with_type(b"free", payload)
+    }
+
+    /// テストで使う任意種別の box の bytes を作る
+    fn free_box_with_type(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + payload.len()).expect("box のサイズが u32 に収まること");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&size.to_be_bytes());
+        bytes.extend_from_slice(box_type);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// テスト用の fMP4 ファイルを組み立てる
+    ///
+    /// `init_segments` の各要素は (styp を置くか, chunk 列) である。chunk 列の各要素は
+    /// 1 つの moof + mdat になり、1 つの CMAF chunk に対応する。
+    fn build_test_cmaf(segments: &[TestSegment]) -> Vec<u8> {
+        build_test_cmaf_with_muxer(
+            segments,
+            Fmp4SegmentMuxer::new().expect("fMP4 muxer を作成できること"),
+        )
+    }
+
+    /// テスト用の fMP4 ファイルを指定の muxer で組み立てる
+    fn build_test_cmaf_with_muxer(
+        segments: &[TestSegment],
+        mut muxer: Fmp4SegmentMuxer,
+    ) -> Vec<u8> {
+        let entry = build_test_sample_entry();
+        let mut media = Vec::new();
+        let mut first_sample = true;
+        for segment in segments {
+            if segment.styp {
+                media.extend_from_slice(&styp_bytes());
+            }
+            for chunk in &segment.chunks {
+                let mut payload = Vec::new();
+                let mut samples = Vec::new();
+                for sample in chunk {
+                    samples.push(Sample {
+                        track_kind: TrackKind::Video,
+                        sample_entry: if first_sample {
+                            Some(entry.clone())
+                        } else {
+                            None
+                        },
+                        keyframe: sample.keyframe,
+                        timescale: NonZeroU32::new(TIMESCALE)
+                            .expect("timescale は非ゼロであること"),
+                        duration: sample.duration,
+                        composition_time_offset: None,
+                        data_offset: payload.len() as u64,
+                        data_size: sample.data.len(),
+                        encryption_info: None,
+                    });
+                    payload.extend_from_slice(&sample.data);
+                    first_sample = false;
+                }
+                let metadata = muxer
+                    .create_media_segment_metadata(&samples)
+                    .expect("メディアセグメントを組み立てられること");
+                media.extend_from_slice(&metadata);
+                media.extend_from_slice(&payload);
+            }
+        }
+        let init = muxer
+            .init_segment_bytes()
+            .expect("初期化セグメントを組み立てられること");
+        let mut file = init;
+        file.extend_from_slice(&media);
+        file
+    }
+
+    /// テスト用の fMP4 を 1 つの segment (2 chunk) として組み立てる
+    fn build_basic_cmaf() -> Vec<u8> {
+        build_test_cmaf(&[segment(
+            true,
+            vec![
+                vec![sample(true, b"keyframe"), sample(false, b"delta")],
+                vec![sample(false, b"third")],
+            ],
+        )])
+    }
+
+    /// top-level box の範囲を返す
+    fn top_level_ranges(data: &[u8]) -> Vec<(BoxType, Range<usize>)> {
+        let mut ranges = Vec::new();
+        let mut pos = 0;
+        while pos < data.len() {
+            let top = next_top_level_box(data, pos)
+                .expect("テスト入力の box を読めること")
+                .expect("テスト入力の box があること");
+            ranges.push((top.box_type, top.start..top.end));
+            pos = top.end;
+        }
+        ranges
+    }
+
+    /// 初期化セグメントの長さ (ftyp + moov) を返す
+    fn init_len(data: &[u8]) -> usize {
+        let ranges = top_level_ranges(data);
+        ranges
+            .iter()
+            .find(|(box_type, _)| *box_type == MoovBox::TYPE)
+            .map(|(_, range)| range.end)
+            .expect("テスト入力に moov があること")
+    }
+
+    /// 初期化セグメントの moov を書き換えたファイルを作る
+    fn rewrite_moov(data: &[u8], edit: impl FnOnce(&mut MoovBox)) -> Vec<u8> {
+        let init_len = init_len(data);
+        let ranges = top_level_ranges(data);
+        let (_, moov_range) = ranges
+            .iter()
+            .find(|(box_type, _)| *box_type == MoovBox::TYPE)
+            .expect("テスト入力に moov があること");
+        let (mut moov, _) =
+            MoovBox::decode(&data[moov_range.clone()]).expect("moov をデコードできること");
+        edit(&mut moov);
+        let mut file = data[..ranges[0].1.end].to_vec();
+        file.extend_from_slice(&moov.encode_to_vec().expect("moov をエンコードできること"));
+        file.extend_from_slice(&data[init_len..]);
+        file
+    }
+
+    /// 指定位置に bytes を挿入する
+    fn insert_at(data: &mut Vec<u8>, pos: usize, bytes: &[u8]) {
+        data.splice(pos..pos, bytes.iter().copied());
+    }
+
+    /// 最初の moof の範囲を返す
+    fn first_moof_range(data: &[u8]) -> Range<usize> {
+        top_level_ranges(data)
+            .into_iter()
+            .find(|(box_type, _)| *box_type == MoofBox::TYPE)
+            .map(|(_, range)| range)
+            .expect("テスト入力に moof があること")
+    }
+
+    /// top-level box のうち free の数を返す
+    fn count_free_boxes(data: &[u8]) -> usize {
+        top_level_ranges(data)
+            .iter()
+            .filter(|(box_type, _)| *box_type == BoxType::Normal(*b"free"))
+            .count()
+    }
+
+    /// elst を持つ init segment を生成する muxer を作る
+    fn muxer_with_edit_list() -> Fmp4SegmentMuxer {
+        Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+            video_track: TrackMetadata {
+                edit_list: Some(EditList {
+                    movie_timescale: NonZeroU32::new(1_000).expect("movie_timescale は非ゼロ"),
+                    media_timescale: NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロ"),
+                    elst_box: ElstBox {
+                        entries: vec![ElstEntry {
+                            edit_duration: 0,
+                            media_time: 0,
+                            media_rate: FixedPointNumber::new(1, 0),
+                        }],
+                    },
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .expect("編集リスト付きの muxer を作成できること")
+    }
+
+    /// テスト用の保護されたサンプルエントリー (encv) を作る
+    fn protected_sample_entry() -> SampleEntry {
+        SampleEntry::Encv(EncvBox {
+            visual: VisualSampleEntryFields {
+                data_reference_index: VisualSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
+                width: 320,
+                height: 240,
+                horizresolution: VisualSampleEntryFields::DEFAULT_HORIZRESOLUTION,
+                vertresolution: VisualSampleEntryFields::DEFAULT_VERTRESOLUTION,
+                frame_count: VisualSampleEntryFields::DEFAULT_FRAME_COUNT,
+                compressorname: [0; 32],
+                depth: VisualSampleEntryFields::DEFAULT_DEPTH,
+            },
+            sinf_box: SinfBox {
+                frma_box: FrmaBox {
+                    data_format: *b"avc1",
+                },
+                schm_box: Some(SchmBox {
+                    scheme_type: *b"cenc",
+                    scheme_version: 0x0001_0000,
+                    scheme_uri: None,
+                }),
+                schi_box: Some(SchiBox {
+                    tenc_box: Some(TencBox {
+                        default_is_protected: 1,
+                        default_per_sample_iv_size: 8,
+                        default_kid: [0; 16],
+                        default_constant_iv: None,
+                        default_crypt_byte_block: None,
+                        default_skip_byte_block: None,
+                    }),
+                    unknown_boxes: Vec::new(),
+                }),
+                unknown_boxes: Vec::new(),
+            },
+            unknown_boxes: Vec::new(),
+        })
+    }
+
+    /// ftyp と moov を取り出し、segment が styp で区切られること
+    #[test]
+    fn scan_splits_segments_at_styp() {
+        let file = build_test_cmaf(&[
+            segment(
+                true,
+                vec![vec![sample(true, b"a")], vec![sample(false, b"b")]],
+            ),
+            segment(true, vec![vec![sample(true, b"c")]]),
+        ]);
+        let scanned = scan(&file).expect("CMAF を走査できること");
+
+        assert_eq!(
+            scanned.info().codec,
+            "avc1.64001e",
+            "sample entry から codec 文字列を取り出すこと"
+        );
+        assert_eq!(scanned.segments.len(), 2, "styp ごとに segment を切ること");
+        assert_eq!(
+            scanned.segments[0].chunks.len(),
+            2,
+            "最初の segment の chunk 数が一致すること"
+        );
+        assert_eq!(
+            scanned.segments[1].chunks.len(),
+            1,
+            "2 番目の segment の chunk 数が一致すること"
+        );
+        assert_eq!(
+            scanned.segments[0].chunks[0]
+                .gen_boxes
+                .first()
+                .map(|gen_box| gen_box.box_name),
+            Some(*b"styp"),
+            "styp は新しい segment の最初の chunk の genBox になること"
+        );
+        assert_eq!(
+            scanned.segments[1].chunks[0]
+                .gen_boxes
+                .first()
+                .map(|gen_box| gen_box.box_name),
+            Some(*b"styp"),
+            "segment ごとに styp を genBox として運ぶこと"
+        );
+        assert!(
+            scanned.init_segment().starts_with(b"\x00\x00\x00"),
+            "CMAF Header は ftyp から始まること"
+        );
+    }
+
+    /// styp を持たない入力は 1 つの segment として扱うこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §3: 1 group = 1 CMAF segment である。styp が無い入力でも
+    /// CMAF Header の直後から末尾までを 1 segment とみなす。
+    #[test]
+    fn scan_without_styp_uses_one_segment() {
+        let file = build_test_cmaf(&[segment(
+            false,
+            vec![vec![sample(true, b"a")], vec![sample(false, b"b")]],
+        )]);
+        let scanned = scan(&file).expect("styp の無い CMAF を走査できること");
+        assert_eq!(scanned.segments.len(), 1, "1 segment として扱うこと");
+        assert_eq!(
+            scanned.segments[0].chunks.len(),
+            2,
+            "moof + mdat の組ごとに chunk を作ること"
+        );
+        assert!(
+            scanned.segments[0].chunks[0].gen_boxes.is_empty(),
+            "moof より前に box が無ければ genBox も無いこと"
+        );
+        assert!(
+            scanned.segments[0].chunks[1].gen_boxes.is_empty(),
+            "mdat と次の moof の間に box が無ければ genBox も無いこと"
+        );
+    }
+
+    /// styp を持たない入力でも、CMAF Header の直後から最初の moof までの box を genBox にすること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §8: moof より前の top-level box は genBox として運ぶ。
+    /// §8.4: mdat の後に続く box はどの segment にも属さないため運ばない。
+    #[test]
+    fn scan_carries_boxes_before_the_first_moof_as_gen_boxes() {
+        let mut file = build_test_cmaf(&[segment(false, vec![vec![sample(true, b"a")]])]);
+        let init_len = init_len(&file);
+        insert_at(&mut file, init_len, &free_box(b"before-moof"));
+
+        let scanned = scan(&file).expect("genBox を伴う CMAF を走査できること");
+        let gen_boxes = &scanned.segments[0].chunks[0].gen_boxes;
+        assert_eq!(gen_boxes.len(), 1, "moof より前の box を genBox にすること");
+        assert_eq!(
+            gen_boxes[0].box_name, *b"free",
+            "box_name をそのまま genBox に載せること"
+        );
+        assert_eq!(
+            gen_boxes[0].payload, b"before-moof",
+            "8 バイトの box header を除いた内容を payload にすること"
+        );
+    }
+
+    /// segment の外にある box を genBox として運ばないこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §8.4: 前 segment の最後の mdat から次の styp まで、
+    /// CMAF Header の直後から最初の styp まで、最後の mdat より後の box はどの segment にも
+    /// 属さないため運ばない。
+    #[test]
+    fn scan_drops_boxes_outside_segments() {
+        let mut file = build_test_cmaf(&[
+            segment(
+                true,
+                vec![vec![sample(true, b"a")], vec![sample(false, b"b")]],
+            ),
+            segment(true, vec![vec![sample(true, b"c")]]),
+        ]);
+        // CMAF Header の直後から最初の styp まで
+        let init_len = init_len(&file);
+        insert_at(&mut file, init_len, &free_box(b"before-first-styp"));
+        // 前 segment の最後の mdat から次の styp まで
+        let second_styp_start = top_level_ranges(&file)
+            .iter()
+            .filter(|(box_type, _)| *box_type == STYP)
+            .nth(1)
+            .map(|(_, range)| range.start)
+            .expect("2 番目の styp があること");
+        insert_at(
+            &mut file,
+            second_styp_start,
+            &free_box(b"before-second-styp"),
+        );
+        // 最後の mdat の後
+        file.extend_from_slice(&free_box(b"after-last-mdat"));
+
+        assert_eq!(
+            count_free_boxes(&file),
+            3,
+            "3 つの free box を持つ入力であること"
+        );
+        let scanned = scan(&file).expect("segment の外の box を無視して走査できること");
+        for (segment_index, segment) in scanned.segments.iter().enumerate() {
+            for (chunk_index, chunk) in segment.chunks.iter().enumerate() {
+                for gen_box in &chunk.gen_boxes {
+                    assert_ne!(
+                        gen_box.box_name, *b"free",
+                        "segment の外の box を genBox として運ばないこと \
+                         (segment={segment_index}, chunk={chunk_index})"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            scanned.segments[0].chunks[0].gen_boxes.len(),
+            1,
+            "最初の chunk の genBox は styp だけであること"
+        );
+        assert_eq!(
+            scanned.segments[0].chunks[0].gen_boxes[0].box_name, *b"styp",
+            "styp は segment に属する genBox であること"
+        );
+        assert_eq!(
+            scanned.segments[1].chunks[0].gen_boxes.len(),
+            1,
+            "2 番目の segment の最初の chunk の genBox は styp だけであること"
+        );
+    }
+
+    /// CMAF Header の後に ftyp / moov が現れる入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §6: CMAF Header は先頭に 1 つだけ置く。
+    #[test]
+    fn scan_rejects_another_init_segment_after_the_header() {
+        let file = build_test_cmaf(&[segment(true, vec![vec![sample(true, b"a")]])]);
+        let ranges = top_level_ranges(&file);
+        let ftyp = file[ranges[0].1.clone()].to_vec();
+        let moov = file[ranges[1].1.clone()].to_vec();
+        let init_len = init_len(&file);
+        for (box_name, bytes) in [("ftyp", ftyp), ("moov", moov)] {
+            let mut broken = file.clone();
+            insert_at(&mut broken, init_len, &bytes);
+            let Err(error) = scan(&broken) else {
+                panic!("{box_name} が init segment の後に現れる入力はエラーになること");
+            };
+            assert!(
+                format!("{error}").contains("another ftyp / moov"),
+                "{box_name} のエラーが init segment の重複を示すこと: {error}"
+            );
+        }
+    }
+
+    /// moof と mdat の間の ftyp / moov を拒否すること
+    ///
+    /// CMAF Header はファイルの先頭に 1 つだけであり、chunk の途中に現れるのも不正である。
+    /// rawBoxes としてそのまま運ぶと、購読側が初期化をやり直す契機を失う。
+    #[test]
+    fn scan_rejects_an_init_segment_between_moof_and_mdat() {
+        let file = build_test_cmaf(&[segment(true, vec![vec![sample(true, b"a")]])]);
+        let ranges = top_level_ranges(&file);
+        let ftyp = file[ranges[0].1.clone()].to_vec();
+        let moov = file[ranges[1].1.clone()].to_vec();
+        let moof_range = first_moof_range(&file);
+        for (box_name, bytes) in [("ftyp", ftyp), ("moov", moov)] {
+            let mut broken = file.clone();
+            insert_at(&mut broken, moof_range.end, &bytes);
+            let Err(error) = scan(&broken) else {
+                panic!("{box_name} が moof と mdat の間に現れる入力はエラーになること");
+            };
+            assert!(
+                format!("{error}").contains("another ftyp / moov"),
+                "{box_name} のエラーが init segment の重複を示すこと: {error}"
+            );
+        }
+    }
+
+    /// LOCMAF がモデル化しない box を持つ moof / traf を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §9 は field model に無い構造を持つ chunk を rawBoxes で
+    /// 運ぶと定め、§13.2 は DRM の box を持つ source に素の CMAF packing を要求する。
+    /// canonical な moof を組み立て直すと box が失われるため、起動時に拒否する。
+    #[test]
+    fn scan_rejects_a_moof_with_unmodeled_boxes() {
+        let file = build_test_cmaf(&[segment(true, vec![vec![sample(true, b"a")]])]);
+        let moof_range = first_moof_range(&file);
+        let (mut moof, _) =
+            MoofBox::decode(&file[moof_range.clone()]).expect("moof をデコードできること");
+        let payload = vec![0u8];
+        moof.unknown_boxes.push(UnknownBox {
+            box_type: BoxType::Normal(*b"sdtp"),
+            box_size: BoxSize::U32(9),
+            payload,
+        });
+        let new_moof = moof.encode_to_vec().expect("moof をエンコードできること");
+        let mut broken = file.clone();
+        // moof のサイズが変わるため、moof を差し替えたうえで mdat の位置を保つよう
+        // trun の data_offset を調整する。ここでは scan が moof の箱を検査するだけなので、
+        // moof の差し替えのみでよい
+        broken.splice(moof_range.clone(), new_moof);
+        let Err(error) = scan(&broken) else {
+            panic!("LOCMAF がモデル化しない box を持つ moof はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("LOCMAF does not model"),
+            "エラーが未対応の box を示すこと: {error}"
+        );
+    }
+
+    /// size=1 かつ largesize=0 の box を拒否すること
+    ///
+    /// この組み合わせは box の長さが 0 になり、走査が同じ位置に留まって終了しなくなる。
+    /// 入力の検証で英語のエラーにして停止する。
+    #[test]
+    fn scan_rejects_a_zero_length_large_box() {
+        let mut file = Vec::new();
+        file.extend_from_slice(&1u32.to_be_bytes());
+        file.extend_from_slice(b"ftyp");
+        file.extend_from_slice(&0u64.to_be_bytes());
+        file.extend_from_slice(b"isom");
+        let Err(error) = scan(&file) else {
+            panic!("size=1 + largesize=0 の box を持つ入力はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("size=1 with largesize=0"),
+            "エラーが不正なサイズを示すこと: {error}"
+        );
+    }
+
+    /// moov の前提を満たさない入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §4.1 / §6: moov は単一の trak (handler は `vide`) を持ち、
+    /// stsd の entry と trex はそれぞれ 1 つで track_ID が一致しなければならない。
+    /// 保護された sample entry は CENC の signaling なしに平文の track として配信できない。
+    #[test]
+    fn scan_rejects_invalid_track_layouts() {
+        fn duplicate_trak(moov: &mut MoovBox) {
+            let trak = moov.trak_boxes[0].clone();
+            moov.trak_boxes.push(trak);
+        }
+        fn set_audio_handler(moov: &mut MoovBox) {
+            moov.trak_boxes[0].mdia_box.hdlr_box.handler_type = *b"soun";
+        }
+        fn duplicate_sample_entry(moov: &mut MoovBox) {
+            let entry = moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries[0]
+                .clone();
+            moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries
+                .push(entry);
+        }
+        fn remove_trex(moov: &mut MoovBox) {
+            if let Some(mvex) = moov.mvex_box.as_mut() {
+                mvex.trex_boxes.clear();
+            }
+        }
+        fn mismatch_trex_track_id(moov: &mut MoovBox) {
+            if let Some(trex) = moov
+                .mvex_box
+                .as_mut()
+                .and_then(|mvex| mvex.trex_boxes.first_mut())
+            {
+                trex.track_id = trex.track_id.wrapping_add(1);
+            }
+        }
+        fn replace_with_protected_entry(moov: &mut MoovBox) {
+            moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries[0] = protected_sample_entry();
+        }
+
+        /// moov を書き換える関数
+        type MoovEdit = fn(&mut MoovBox);
+
+        let base = build_basic_cmaf();
+        let cases: &[(&str, MoovEdit)] = &[
+            ("exactly one trak", duplicate_trak),
+            ("handler type", set_audio_handler),
+            ("exactly one sample entry", duplicate_sample_entry),
+            ("exactly one trex", remove_trex),
+            ("trex track_id", mismatch_trex_track_id),
+            ("protected sample entry", replace_with_protected_entry),
+        ];
+        for (keyword, edit) in cases {
+            let file = rewrite_moov(&base, *edit);
+            let Err(error) = scan(&file) else {
+                panic!("{keyword} の入力はエラーになること");
+            };
+            assert!(
+                format!("{error}").contains(keyword),
+                "{keyword} のエラーに理由が含まれること: {error}"
+            );
+        }
+    }
+
+    /// segment の先頭 chunk の先頭 sample がキーフレームでない入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §3: group の境界は random access point に一致する。
+    /// CMAF は segment が SAP type 1 / 2 で始まることを前提とする。
+    #[test]
+    fn scan_rejects_a_segment_not_starting_with_a_keyframe() {
+        let file = build_test_cmaf(&[segment(true, vec![vec![sample(false, b"a")]])]);
+        let Err(error) = scan(&file) else {
+            panic!("キーフレームで始まらない segment はエラーになること");
+        };
+        assert!(
+            format!("{error}").contains("keyframe"),
+            "キーフレームに関するエラーであること: {error}"
+        );
+    }
+
+    /// elst の有無から `has_edit_list` を決めること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §6 / §15.6: 再構成の trun version は trak が
+    /// EditListBox (elst) を持つかで決まる。edts があっても elst を持たないことがあるため、
+    /// edts の有無ではなく elst の有無で判定する。
+    #[test]
+    fn scan_builds_track_defaults_from_the_cmaf_header() {
+        // どちらも無い
+        let file = build_basic_cmaf();
+        let scanned = scan(&file).expect("CMAF を走査できること");
+        let defaults = scanned.track_defaults();
+        assert_eq!(defaults.track_id, 1, "tkhd の track_ID を使うこと");
+        assert_eq!(
+            defaults.timescale, TIMESCALE,
+            "mdhd の timescale を使うこと"
+        );
+        assert_eq!(
+            defaults.handler_type, *b"vide",
+            "hdlr の handler type を使うこと"
+        );
+        assert!(!defaults.has_edit_list, "elst が無いこと");
+        assert_eq!(
+            defaults.trex.default_sample_description_index, 1,
+            "trex の既定値を使うこと"
+        );
+        assert!(
+            defaults.tenc.is_none(),
+            "平文の track は CENC の既定値を持たないこと"
+        );
+
+        // elst がある
+        let file = build_test_cmaf_with_muxer(
+            &[segment(true, vec![vec![sample(true, b"a")]])],
+            muxer_with_edit_list(),
+        );
+        assert!(
+            scan(&file)
+                .expect("elst 付きの CMAF を走査できること")
+                .track_defaults()
+                .has_edit_list,
+            "elst を持つ track は has_edit_list が真になること"
+        );
+
+        // edts はあるが elst が無い
+        let file = rewrite_moov(&build_basic_cmaf(), |moov| {
+            moov.trak_boxes[0].edts_box = Some(EdtsBox {
+                elst_box: None,
+                unknown_boxes: Vec::new(),
+            });
+        });
+        assert!(
+            !scan(&file)
+                .expect("edts だけを持つ CMAF を走査できること")
+                .track_defaults()
+                .has_edit_list,
+            "edts があっても elst が無ければ has_edit_list は偽になること"
+        );
+    }
+
+    /// chunk の BMDT / sequence number / sample_description_index / sample_flags を組み立てること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §15.1: BMDT は先頭 sample の decode timestamp、
+    /// sequence number は mfhd、sample_description_index は tfhd の値 (無ければ trex の既定値)、
+    /// sample_flags は trun の per-sample flags から解決する。
+    #[test]
+    fn scan_builds_the_effective_chunk_values() {
+        let file = build_basic_cmaf();
+        let scanned = scan(&file).expect("CMAF を走査できること");
+        let first = &scanned.segments[0].chunks[0];
+        let first_chunk =
+            build_locmaf_chunk(first, &file, 0).expect("LocmafChunk を組み立てられること");
+        assert_eq!(first_chunk.sample_count, 2, "sample 数を載せること");
+        assert_eq!(
+            first_chunk.base_media_decode_time, 0,
+            "先頭 sample の decode timestamp を BMDT にすること"
+        );
+        assert_eq!(
+            first_chunk.sequence_number, 1,
+            "mfhd の sequence number を載せること"
+        );
+        assert_eq!(
+            first_chunk.sample_description_index, 1,
+            "tfhd の sample_description_index を載せること"
+        );
+        assert_eq!(
+            first_chunk.sample_durations,
+            vec![SAMPLE_DURATION, SAMPLE_DURATION],
+            "sample ごとの尺を載せること"
+        );
+        assert_eq!(
+            first_chunk.sample_sizes,
+            vec![8, 5],
+            "sample ごとの size を載せること"
+        );
+        assert_eq!(
+            first_chunk.composition_time_offsets,
+            vec![0, 0],
+            "composition time offset を載せること"
+        );
+        assert_eq!(
+            first_chunk.mdat_payload, b"keyframedelta",
+            "sample のデータをチャンク順に連結した mdat payload にすること"
+        );
+        assert_eq!(
+            first_chunk
+                .gen_boxes
+                .first()
+                .map(|gen_box| gen_box.box_name),
+            Some(*b"styp"),
+            "moof より前の styp を genBox として載せること"
+        );
+
+        // per-sample flags は moof の trun から読める値と一致すること
+        let moof_range = first_moof_range(&file);
+        let (moof, _) = MoofBox::decode(&file[moof_range]).expect("moof をデコードできること");
+        let trun = &moof.traf_boxes[0].trun_boxes[0];
+        let TrunSamples::PerSample(samples) = &trun.samples else {
+            panic!("muxer は per-sample の trun を書き出すこと");
+        };
+        let expected_flags: Vec<u32> = samples
+            .iter()
+            .map(|sample| {
+                sample
+                    .flags
+                    .expect("muxer は per-sample flags を書き出すこと")
+                    .get()
+            })
+            .collect();
+        assert_eq!(
+            first_chunk.sample_flags, expected_flags,
+            "sample_flags を trun の per-sample flags から解決すること"
+        );
+
+        let second = build_locmaf_chunk(&scanned.segments[0].chunks[1], &file, 0)
+            .expect("LocmafChunk を組み立てられること");
+        assert_eq!(
+            second.base_media_decode_time,
+            u64::from(SAMPLE_DURATION) * 2,
+            "2 番目の chunk は前の sample の尺の合計を BMDT にすること"
+        );
+        assert_eq!(second.sequence_number, 2, "sequence number が進むこと");
+        assert!(
+            second.gen_boxes.is_empty(),
+            "moof より前に box が無ければ genBox も無いこと"
+        );
+    }
+
+    /// trun.first_sample_flags が先頭 sample の flags として使われること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §15.1 の解決順は first_sample_flags → per-sample flags →
+    /// tfhd の既定値 → trex の既定値である。Fmp4SegmentMuxer は first_sample_flags を生成しない
+    /// ため、生成した moof の per-sample flags を first_sample_flags へ移して同じサイズのまま
+    /// 書き換える。
+    #[test]
+    fn scan_uses_trun_first_sample_flags() {
+        let mut file = build_test_cmaf(&[segment(false, vec![vec![sample(true, b"a")]])]);
+        let moof_range = first_moof_range(&file);
+        let (mut moof, _) =
+            MoofBox::decode(&file[moof_range.clone()]).expect("moof をデコードできること");
+        let trun = &mut moof.traf_boxes[0].trun_boxes[0];
+        let TrunSamples::PerSample(samples) = &mut trun.samples else {
+            panic!("muxer は per-sample の trun を書き出すこと");
+        };
+        let first_flags = samples[0]
+            .flags
+            .take()
+            .expect("muxer は per-sample flags を書き出すこと");
+        trun.first_sample_flags = Some(first_flags);
+        let rewritten = moof.encode_to_vec().expect("moof をエンコードできること");
+        assert_eq!(
+            rewritten.len(),
+            moof_range.end - moof_range.start,
+            "first_sample_flags への置き換えで moof のサイズが変わらないこと"
+        );
+        file.splice(moof_range, rewritten);
+
+        let scanned = scan(&file).expect("書き換えた CMAF を走査できること");
+        let chunk = build_locmaf_chunk(&scanned.segments[0].chunks[0], &file, 0)
+            .expect("LocmafChunk を組み立てられること");
+        assert_eq!(
+            chunk.sample_flags,
+            vec![first_flags.get()],
+            "first_sample_flags を先頭 sample の flags にすること (trex の既定値 0 ではない)"
+        );
+    }
+
+    /// moof と mdat の間の box を持つ chunk を rawBoxes で運ぶこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §8.4: そのような chunk は moof より前の box も含めて
+    /// chunk 全体を rawBoxes で運ぶ。moof より前の box を genBox に移してはならない。
+    #[test]
+    fn scan_marks_boxes_between_moof_and_mdat_as_raw_boxes() {
+        let mut file = build_test_cmaf(&[segment(
+            true,
+            vec![vec![sample(true, b"a")], vec![sample(false, b"b")]],
+        )]);
+        let moof_range = first_moof_range(&file);
+        insert_at(&mut file, moof_range.end, &free_box(b"between"));
+
+        let scanned = scan(&file).expect("rawBoxes で運べる chunk を走査できること");
+        let first = &scanned.segments[0].chunks[0];
+        assert!(
+            first.raw_boxes,
+            "moof と mdat の間の box を持つ chunk は rawBoxes にすること"
+        );
+        let raw = file[first.byte_range.clone()].to_vec();
+        assert!(
+            raw.starts_with(&styp_bytes()),
+            "rawBoxes は moof より前の box も含むこと"
+        );
+        assert!(
+            raw.windows(8).any(|window| &window[4..8] == b"free"),
+            "rawBoxes は moof と mdat の間の box を含むこと"
+        );
+        LocmafObject::new_raw_boxes(raw).expect("rawBoxes の制約を満たすこと");
+        assert!(
+            !scanned.segments[0].chunks[1].raw_boxes,
+            "moof と mdat の間に box が無ければ rawBoxes にしないこと"
+        );
+    }
+
+    /// 組み立てた Object を decode → apply → reconstruct → demux に通すと入力の sample と一致すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §15: full / delta header から正規形の CMAF chunk を再構成し、
+    /// 元の sample の keyframe / timestamp / duration / size / データを復元できることを固定する。
+    #[test]
+    fn locmaf_objects_reconstruct_the_input_samples() {
+        let file = build_test_cmaf(&[
+            segment(
+                true,
+                vec![
+                    vec![sample(true, b"aa"), sample(false, b"bb")],
+                    vec![sample(false, b"cc")],
+                ],
+            ),
+            segment(true, vec![vec![sample(true, b"dd")]]),
+        ]);
+        let scanned = scan(&file).expect("CMAF を走査できること");
+        let defaults = scanned.track_defaults().clone();
+        let mut demuxer = Fmp4SegmentDemuxer::new();
+        demuxer
+            .handle_init_segment(scanned.init_segment())
+            .expect("CMAF Header を demuxer に渡せること");
+
+        for segment in &scanned.segments {
+            let mut encoder_state = LocmafGroupState::new(defaults.clone());
+            let mut decoder_state = LocmafGroupState::new(defaults.clone());
+            for (index, plan) in segment.chunks.iter().enumerate() {
+                let chunk =
+                    build_locmaf_chunk(plan, &file, 0).expect("LocmafChunk を組み立てられること");
+                let object = if index == 0 {
+                    encoder_state
+                        .encode_full(&chunk)
+                        .expect("full header を組み立てられること")
+                } else {
+                    encoder_state
+                        .encode_delta(&chunk)
+                        .expect("delta header を組み立てられること")
+                };
+                let expected_kind = if index == 0 {
+                    LocmafHeaderKind::Full
+                } else {
+                    LocmafHeaderKind::Delta
+                };
+                assert_eq!(
+                    object.header_kind(),
+                    Some(expected_kind),
+                    "segment の先頭は full、以降は delta header であること"
+                );
+
+                let payload = object
+                    .encode()
+                    .expect("Object payload をエンコードできること");
+                let decoded =
+                    LocmafObject::decode(&payload).expect("Object payload をデコードできること");
+                let reconstructed_chunk = decoder_state
+                    .apply(&decoded)
+                    .expect("Object を参照状態へ適用できること")
+                    .expect("moof を持つ Object であること");
+                let bytes = reconstructed_chunk
+                    .reconstruct(&defaults)
+                    .expect("CMAF chunk を再構成できること");
+                let samples = demuxer
+                    .handle_media_segment(&bytes)
+                    .expect("再構成した chunk を demux できること");
+                assert_eq!(
+                    samples.len(),
+                    plan.samples.len(),
+                    "再構成した chunk の sample 数が一致すること"
+                );
+                for (sample, expected) in samples.iter().zip(&plan.samples) {
+                    assert_eq!(
+                        sample.timestamp, expected.timestamp,
+                        "timestamp が一致すること"
+                    );
+                    assert_eq!(
+                        sample.duration, expected.duration,
+                        "duration が一致すること"
+                    );
+                    assert_eq!(
+                        sample.data_size, expected.size as usize,
+                        "sample の size が一致すること"
+                    );
+                    let offset = sample.data_offset as usize;
+                    assert_eq!(
+                        &bytes[offset..offset + sample.data_size],
+                        &file[expected.data_range.clone()],
+                        "sample のデータが一致すること"
+                    );
+                    let depends_on = sample_flags_at(expected.flags);
+                    assert_eq!(
+                        sample.keyframe,
+                        depends_on == 2,
+                        "keyframe の判定が sample_flags (sample_depends_on) と一致すること"
+                    );
+                }
+            }
+        }
+    }
+
+    /// sample_flags の解決順が仕様どおりであること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §15.1: sample_description_index は tfhd の値、無ければ
+    /// trex の既定値。sample_flags は trun の first_sample_flags (その run の先頭 sample のみ)
+    /// → trun の per-sample flags → tfhd の既定値 → trex の既定値の順に解決する。
+    #[test]
+    fn resolve_moof_metadata_follows_the_effective_value_order() {
+        let trex = LocmafTrexDefaults {
+            default_sample_description_index: 3,
+            default_sample_duration: 3_000,
+            default_sample_size: 5,
+            default_sample_flags: 0x0200_0000,
+        };
+        let tfhd =
+            |sample_description_index: Option<u32>, default_sample_flags: Option<u32>| TfhdBox {
+                track_id: 1,
+                base_data_offset: None,
+                sample_description_index,
+                default_sample_duration: None,
+                default_sample_size: None,
+                default_sample_flags: default_sample_flags.map(SampleFlags::new),
+                duration_is_empty: false,
+                default_base_is_moof: true,
+            };
+        let trun = |samples: TrunSamples, first_sample_flags: Option<u32>| TrunBox {
+            data_offset: None,
+            first_sample_flags: first_sample_flags.map(SampleFlags::new),
+            samples,
+        };
+        let moof = |tfhd: TfhdBox, trun: TrunBox| MoofBox {
+            mfhd_box: MfhdBox { sequence_number: 7 },
+            traf_boxes: vec![TrafBox {
+                tfhd_box: tfhd,
+                tfdt_box: None,
+                trun_boxes: vec![trun],
+                unknown_boxes: Vec::new(),
+            }],
+            unknown_boxes: Vec::new(),
+        };
+        let per_sample = |flags: &[u32]| {
+            TrunSamples::PerSample(
+                flags
+                    .iter()
+                    .map(|flags| TrunSample {
+                        duration: None,
+                        size: None,
+                        flags: Some(SampleFlags::new(*flags)),
+                        composition_time_offset: None,
+                    })
+                    .collect(),
+            )
+        };
+
+        // tfhd に sample_description_index が無ければ trex の既定値を使う。
+        // CountOnly の run では先頭 sample だけ first_sample_flags を使い、残りは trex の既定値
+        let (sequence_number, sample_description_index, sample_flags) = resolve_moof_metadata(
+            &moof(
+                tfhd(None, None),
+                trun(TrunSamples::CountOnly(2), Some(0x1111_1111)),
+            ),
+            1,
+            &trex,
+        )
+        .expect("moof のメタデータを解決できること");
+        assert_eq!(sequence_number, 7, "mfhd の sequence number を使うこと");
+        assert_eq!(
+            sample_description_index, 3,
+            "tfhd に値が無ければ trex の既定値を使うこと"
+        );
+        assert_eq!(
+            sample_flags,
+            vec![0x1111_1111, 0x0200_0000],
+            "first_sample_flags は run の先頭 sample だけに使い、残りは trex の既定値にすること"
+        );
+
+        // per-sample flags より first_sample_flags が先
+        let (_, _, sample_flags) = resolve_moof_metadata(
+            &moof(
+                tfhd(None, None),
+                trun(per_sample(&[0x2222_2222, 0x3333_3333]), Some(0x1111_1111)),
+            ),
+            1,
+            &trex,
+        )
+        .expect("moof のメタデータを解決できること");
+        assert_eq!(
+            sample_flags,
+            vec![0x1111_1111, 0x3333_3333],
+            "first_sample_flags を per-sample flags より優先すること"
+        );
+
+        // per-sample flags が無ければ tfhd の既定値
+        let (_, _, sample_flags) = resolve_moof_metadata(
+            &moof(
+                tfhd(None, Some(0x4444_4444)),
+                trun(TrunSamples::CountOnly(1), None),
+            ),
+            1,
+            &trex,
+        )
+        .expect("moof のメタデータを解決できること");
+        assert_eq!(
+            sample_flags,
+            vec![0x4444_4444],
+            "per-sample flags が無ければ tfhd の既定値を使うこと"
+        );
+
+        // tfhd にも既定値が無ければ trex の既定値
+        let (_, _, sample_flags) = resolve_moof_metadata(
+            &moof(tfhd(None, None), trun(TrunSamples::CountOnly(1), None)),
+            1,
+            &trex,
+        )
+        .expect("moof のメタデータを解決できること");
+        assert_eq!(
+            sample_flags,
+            vec![0x0200_0000],
+            "tfhd にも既定値が無ければ trex の既定値を使うこと"
+        );
+
+        // tfhd に sample_description_index があればそちらを優先する
+        let (_, sample_description_index, _) = resolve_moof_metadata(
+            &moof(tfhd(Some(2), None), trun(TrunSamples::CountOnly(1), None)),
+            1,
+            &trex,
+        )
+        .expect("moof のメタデータを解決できること");
+        assert_eq!(
+            sample_description_index, 2,
+            "tfhd の sample_description_index を優先すること"
+        );
+
+        // 別の track の traf は拒否する
+        let mut wrong_track = moof(tfhd(None, None), trun(TrunSamples::CountOnly(1), None));
+        wrong_track.traf_boxes[0].tfhd_box.track_id = 2;
+        assert!(
+            resolve_moof_metadata(&wrong_track, 1, &trex).is_err(),
+            "別の track_id の traf はエラーになること"
+        );
+    }
+
+    /// sample_flags の sample_depends_on を返す
+    fn sample_flags_at(flags: u32) -> u32 {
+        (flags >> 24) & 0b11
+    }
+
+    /// tfhd の base_data_offset がファイル先頭からの絶対値でもサンプル位置を解決できること
+    ///
+    /// CMAF は default-base-is-moof を使うが、他の muxer は base_data_offset を絶対値で
+    /// 書くことがある。スライスのファイル先頭からの位置を demuxer に渡さないと、
+    /// サンプルデータを誤った位置から切り出してしまう。
+    #[test]
+    fn scan_resolves_an_absolute_base_data_offset() {
+        let mut file = build_test_cmaf(&[segment(
+            true,
+            vec![vec![sample(true, b"keyframe"), sample(false, b"delta")]],
+        )]);
+        let moof_range = first_moof_range(&file);
+        let (mut moof, _) =
+            MoofBox::decode(&file[moof_range.clone()]).expect("moof をデコードできること");
+        let old_tfhd_size = moof.traf_boxes[0]
+            .tfhd_box
+            .encode_to_vec()
+            .expect("tfhd をエンコードできること")
+            .len();
+        moof.traf_boxes[0].tfhd_box.base_data_offset = Some(moof_range.start as u64);
+        moof.traf_boxes[0].tfhd_box.default_base_is_moof = false;
+        let new_tfhd_size = moof.traf_boxes[0]
+            .tfhd_box
+            .encode_to_vec()
+            .expect("tfhd をエンコードできること")
+            .len();
+        let difference = new_tfhd_size - old_tfhd_size;
+        for trun in &mut moof.traf_boxes[0].trun_boxes {
+            if let Some(offset) = trun.data_offset.as_mut() {
+                *offset += i32::try_from(difference).expect("差分が i32 に収まること");
+            }
+        }
+        let new_moof = moof.encode_to_vec().expect("moof をエンコードできること");
+        file.splice(moof_range.clone(), new_moof);
+
+        let scanned = scan(&file).expect("CMAF を走査できること");
+        let chunk = build_locmaf_chunk(&scanned.segments[0].chunks[0], &file, 0)
+            .expect("LocmafChunk を組み立てられること");
+        assert_eq!(
+            chunk.mdat_payload, b"keyframedelta",
+            "base_data_offset が絶対値でもサンプルデータを正しく切り出すこと"
+        );
+    }
+
+    /// 周回しても BMDT が 1 周分ずつ進み、decode timeline が巻き戻らないこと
+    ///
+    /// 末尾に達したら 1 周分のメディア尺が経過するまで待ち、次の周回の chunk の BMDT を
+    /// 1 周分進める。進めないと同じ BMDT が繰り返し現れ、CMAF の decode timeline が
+    /// 不連続になる。
+    #[test]
+    fn looping_advances_the_chunk_timestamps() {
+        let file = build_test_cmaf(&[segment(
+            true,
+            vec![
+                vec![sample(true, b"keyframe")],
+                vec![sample(false, b"delta")],
+            ],
+        )]);
+        let mut reader = CmafVideoReader::from_bytes(file).expect("リーダーを作れること");
+        let stop = AtomicBool::new(false);
+        let mut timestamps = Vec::new();
+        for _ in 0..5 {
+            let input = reader
+                .next_input_paced(&stop)
+                .expect("chunk を読めること")
+                .expect("停止していないこと");
+            match input {
+                LocmafInput::Chunk { chunk, .. } => {
+                    timestamps.push(chunk.base_media_decode_time);
+                }
+                LocmafInput::RawBoxes { .. } => panic!("rawBoxes ではないこと"),
+            }
+        }
+        assert_eq!(
+            timestamps,
+            vec![
+                0,
+                SAMPLE_DURATION as u64,
+                2 * SAMPLE_DURATION as u64,
+                3 * SAMPLE_DURATION as u64,
+                4 * SAMPLE_DURATION as u64
+            ],
+            "周回ごとに BMDT が 1 周分ずつ進むこと"
+        );
+    }
+
+    /// 周回時に rawBoxes の tfdt を box のサイズを変えずに書き換えること
+    ///
+    /// rawBoxes は他の box を byte 単位でそのまま運ぶため、周回時は tfdt の値だけを
+    /// 進める。tfdt の位置は走査時に特定しておく。
+    #[test]
+    fn looping_rewrites_the_raw_boxes_tfdt_in_place() {
+        let mut file = build_test_cmaf(&[segment(true, vec![vec![sample(true, b"keyframe")]])]);
+        let moof_range = first_moof_range(&file);
+        insert_at(&mut file, moof_range.end, &free_box(b"between"));
+        let mut reader = CmafVideoReader::from_bytes(file).expect("リーダーを作れること");
+        let stop = AtomicBool::new(false);
+        let mut payloads = Vec::new();
+        for _ in 0..2 {
+            let input = reader
+                .next_input_paced(&stop)
+                .expect("chunk を読めること")
+                .expect("停止していないこと");
+            match input {
+                LocmafInput::RawBoxes { boxes, .. } => payloads.push(boxes),
+                LocmafInput::Chunk { .. } => panic!("rawBoxes であること"),
+            }
+        }
+        assert_eq!(payloads.len(), 2, "2 周分の chunk を読めること");
+        assert_eq!(
+            raw_boxes_tfdt(&payloads[0]),
+            0,
+            "1 周目の tfdt は入力のままであること"
+        );
+        assert_eq!(
+            raw_boxes_tfdt(&payloads[1]),
+            u64::from(SAMPLE_DURATION),
+            "2 周目の tfdt は 1 周分進むこと"
+        );
+        // サイズを変えずに値だけを書き換えるため、box の並びは 1 周目と一致すること
+        assert_eq!(
+            payloads[0].len(),
+            payloads[1].len(),
+            "周回で rawBoxes のサイズが変わらないこと"
+        );
+    }
+
+    /// ペーシングに使うメディア時刻に周回分の加算が入らないこと
+    ///
+    /// `loop_start` は周回ごとに 1 周分進むため、ここで `loop_offset` を足すと待ち時間が
+    /// 周回ごとに累積する。`loop_offset` を設定した状態でも相対値が変わらないことを固定する。
+    #[test]
+    fn pacing_media_time_excludes_the_loop_offset() {
+        let file = build_test_cmaf(&[segment(true, vec![vec![sample(true, b"keyframe")]])]);
+        let mut reader = CmafVideoReader::from_bytes(file).expect("リーダーを作れること");
+        let plan = &reader.scanned.segments[0].chunks[0];
+        assert_eq!(
+            reader
+                .relative_media_time(plan)
+                .expect("相対値を求めること"),
+            0,
+            "先頭 chunk の相対メディア時刻は 0 であること"
+        );
+        reader.loop_offset = 10 * u64::from(SAMPLE_DURATION);
+        assert_eq!(
+            reader
+                .relative_media_time(plan)
+                .expect("相対値を求めること"),
+            0,
+            "周回分の加算はペーシングの相対値に含めないこと"
+        );
+    }
+
+    /// 64 bit の tfdt (version 1) を持つ rawBoxes でも周回時に値を書き換えられること
+    ///
+    /// tfdt の version 1 は値を 8 バイトで持つ。実在の fMP4 で一般的な形であり、
+    /// rawBoxes の値の位置と幅を version に応じて扱えることを固定する。
+    #[test]
+    fn looping_rewrites_a_64_bit_tfdt() {
+        let mut file = build_test_cmaf(&[segment(true, vec![vec![sample(true, b"keyframe")]])]);
+        let moof_range = first_moof_range(&file);
+        let (mut moof, _) =
+            MoofBox::decode(&file[moof_range.clone()]).expect("moof をデコードできること");
+        // tfdt を version 1 にする (値は 0 のまま)。サイズが 4 バイト増えるため、
+        // mdat の位置を保つよう trun の data_offset を 4 バイト進める
+        let tfdt = moof.traf_boxes[0]
+            .tfdt_box
+            .as_mut()
+            .expect("tfdt を持つこと");
+        tfdt.version = 1;
+        for trun in &mut moof.traf_boxes[0].trun_boxes {
+            if let Some(offset) = trun.data_offset.as_mut() {
+                *offset += 4;
+            }
+        }
+        let new_moof = moof.encode_to_vec().expect("moof をエンコードできること");
+        // 元の moof を、4 バイト長い version 1 の moof に置き換える
+        file.splice(moof_range.clone(), new_moof);
+        // rawBoxes にするため free box を moof の直後に置く
+        let moof_end = first_moof_range(&file).end;
+        insert_at(&mut file, moof_end, &free_box(b"between"));
+
+        let mut reader = CmafVideoReader::from_bytes(file).expect("リーダーを作れること");
+        let stop = AtomicBool::new(false);
+        let mut tfdt_values = Vec::new();
+        for _ in 0..2 {
+            let input = reader
+                .next_input_paced(&stop)
+                .expect("chunk を読めること")
+                .expect("停止していないこと");
+            match input {
+                LocmafInput::RawBoxes { boxes, .. } => {
+                    tfdt_values.push(raw_boxes_tfdt(&boxes));
+                }
+                LocmafInput::Chunk { .. } => panic!("rawBoxes であること"),
+            }
+        }
+        assert_eq!(
+            tfdt_values,
+            vec![0, u64::from(SAMPLE_DURATION)],
+            "64 bit の tfdt でも周回分だけ値が進むこと"
+        );
+    }
+
+    /// rawBoxes の payload から moof の tfdt を読む
+    fn raw_boxes_tfdt(payload: &[u8]) -> u64 {
+        let mut pos = 0;
+        while let Some(top) = next_top_level_box(payload, pos).expect("box を走査できること")
+        {
+            if top.box_type == MoofBox::TYPE {
+                let (moof, _) = MoofBox::decode(&payload[top.start..top.end])
+                    .expect("moof をデコードできること");
+                return moof.traf_boxes[0]
+                    .tfdt_box
+                    .as_ref()
+                    .expect("tfdt を持つこと")
+                    .base_media_decode_time;
+            }
+            pos = top.end;
+        }
+        panic!("payload に moof が無い");
+    }
+}

@@ -1,7 +1,7 @@
 # moq-pub の LOCMAF 配信に対応する
 
 - Created: 2026-12-02
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -166,3 +166,16 @@ LOCMAF 対応は複数の issue に分ける。本 issue は平文の CMAF だ�
 - `--input-cmaf` と `--input-mp4` / `--input-mp4-reencode` の併用、`--no-video`、`--video-codec` / `--width` / `--height` / `--fps`、`--stream-mapping` の明示指定がエラーになること。
 - 組み立てた Object を `LocmafObject::decode` / `LocmafGroupState::apply` / `LocmafChunk::reconstruct` / `Fmp4SegmentDemuxer` に通して得た sample が、入力の sample と一致すること。
 - 設計方針のテスト節に挙げたテストを `crates/moq-pub` の単体テストと CLI のテストに追加し、含めて `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+`--input-cmaf` で fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で配信できるようにした。
+
+- `crates/moq-pub/src/cmaf.rs` を追加し、fMP4 の走査 (CMAF Header、`styp` 区切りの segment、chunk、genBox、rawBoxes)、`LocmafTrackDefaults` の組み立て、`LocmafChunk` の組み立て、実時間ペーシングと周回を I/O を持たない関数と `CmafVideoReader` に分けて実装した
+- group の先頭 chunk は full header、以降は delta header とし、segment の切り替え・`ChunkMismatch`・rawBoxes の直後は full header に戻す
+- `VideoInput::Locmaf` を追加し、`prepare_inputs` / `start_input_tasks` / `PublisherLoopState` に配線した。エンコーダを作らず、音声も配信しない
+- `VideoTrackParams` / `AudioTrackParams` と `CatalogVideoTrack` / `CatalogAudioTrack` に packaging と init segment の欄を足し、`build_catalog` を loc / locmaf で分岐した。locmaf は `version=0.4`、inline の initDataList entry を指す initRef、`bitrate` を持ち、`streamMapping` と object-property の entry を持たない
+- 送出は group ごとに `SubgroupWriter` を 1 本開き、Subgroup 0 と `has_properties: false` を使う。`MediaCache` を Properties なしで保持できるようにし、`serve_fetch_entries` を保持した Object の `has_properties` で分岐させた
+- CLI に `--input-cmaf` を追加し、`--input-mp4` / `--input-mp4-reencode` / `--no-video` / `--video-codec` / `--width` / `--height` / `--fps` / 明示 `--stream-mapping` との併用をエラーにし、`--bitrate` / `--gop-duration` / 音声関係のオプションを警告して無視する
+- 入力の前提 (trak が 1 つ、handler が `vide`、stsd の entry が 1 つ、trex の既定値、保護 sample entry、キーフレーム、単調増加するタイムスタンプ、LOCMAF がモデル化しない moof / traf の box、CENC signaling) を英語のエラーで拒否する
+- `Fmp4SegmentMuxer` で組み立てた実 fMP4 を使い、走査・chunk の組み立て・full / delta・rawBoxes・周回時の BMDT と tfdt・カタログの往復・CLI・実 QUIC の peer を使った PUBLISH / SUBSCRIBE / FETCH の同一 bytes を単体テストと E2E で固定した

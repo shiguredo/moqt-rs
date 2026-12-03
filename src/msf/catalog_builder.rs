@@ -4,6 +4,9 @@
 //! (role / codec / 解像度 / ビットレート / targetLatency / renderGroup /
 //! packagingMetadata / maxGopDuration / maxGroupDuration) を載せ、Object で初期化データを
 //! 送るトラックには initDataList の `object-property` entry を指す initRef を付ける。
+//! LOCMAF packaging のトラックには、CMAF Header (ftyp + moov) を `inline` の initDataList
+//! entry として運び、`packagingMetadata` に version を載せる
+//! (draft-einarsson-moq-locmaf-02 §5 / §6)。
 //!
 //! Sans I/O である。送信は行わず、カタログの組み立てと JSON へのエンコードだけを行う。
 //! 送信は呼び出し側が担う。
@@ -15,10 +18,12 @@ use alloc::vec::Vec;
 
 use crate::error::MessageError;
 use crate::loc::{PROP_AUDIO_CONFIG, PROP_VIDEO_CONFIG};
+use crate::locmaf::LOCMAF_VERSION;
 use crate::msf::{
     MSF_VERSION, MsfAuthInfo, MsfCatalog, MsfCatalogDocument, MsfCompression, MsfInitData,
     MsfInitDataKind, MsfPackaging, MsfTrack, StreamMapping,
 };
+use base64ct::{Base64, Encoding};
 
 /// 映像トラックの role (draft-ietf-moq-msf-02 §5.2.7 (Track role) Table 10)
 const MSF_ROLE_VIDEO: &str = "video";
@@ -45,15 +50,39 @@ const VIDEO_CONFIG_INIT_DATA_ID: &str = "video-config";
 /// 音声の Audio Config を指す initDataList entry の id
 const AUDIO_CONFIG_INIT_DATA_ID: &str = "audio-config";
 
+/// 映像の CMAF Header (ftyp + moov) を運ぶ initDataList entry の id
+///
+/// draft-einarsson-moq-locmaf-02 §6: LOCMAF の CMAF Header は initRef から参照する
+/// initDataList entry で運ぶ。id は catalog の中で一意である。
+const VIDEO_INIT_DATA_ID: &str = "video-init";
+
+/// 音声の CMAF Header (ftyp + moov) を運ぶ initDataList entry の id
+const AUDIO_INIT_DATA_ID: &str = "audio-init";
+
 /// 映像トラックの catalog 情報
 pub struct VideoTrackParams<'a> {
     pub track_name: &'a str,
     pub namespace: &'a str,
+    /// このトラックの packaging
+    ///
+    /// `loc` は LOC packaging、`locmaf` は LOCMAF packaging としてカタログを組み立てる。
+    /// それ以外の値はこの publisher が扱わないためエラーになる。
+    pub packaging: MsfPackaging,
+    /// CMAF Header (ftyp + moov) の生 bytes
+    ///
+    /// `locmaf` では必須で、`inline` の initDataList entry として Base64 で運ぶ。
+    /// `loc` では使わないため `None` にする。
+    pub init_segment: Option<&'a [u8]>,
     /// RFC 6381 形式の codec 文字列 (例: `av01.0.08M.08`)
     pub codec: &'a str,
     pub width: u32,
     pub height: u32,
-    pub fps: u32,
+    /// フレームレート
+    ///
+    /// `loc` では `framerate` として載せる。`locmaf` では載せない
+    /// (draft-einarsson-moq-locmaf-02 §5 は cmaf と同じ packaging に従うと定め、
+    /// framerate は optional である)。入力から求められない場合は `None`。
+    pub fps: Option<u32>,
     /// 単位は kbps。
     pub bitrate: u32,
     /// 映像トラックの最大 Group 長 (ms)
@@ -80,6 +109,15 @@ pub struct VideoTrackParams<'a> {
 pub struct AudioTrackParams<'a> {
     pub track_name: &'a str,
     pub namespace: &'a str,
+    /// このトラックの packaging
+    ///
+    /// `loc` / `locmaf` を扱う。それ以外の値はこの publisher が扱わないためエラーになる。
+    pub packaging: MsfPackaging,
+    /// CMAF Header (ftyp + moov) の生 bytes
+    ///
+    /// `locmaf` では必須で、`inline` の initDataList entry として Base64 で運ぶ。
+    /// `loc` では使わないため `None` にする。
+    pub init_segment: Option<&'a [u8]>,
     /// RFC 6381 形式の codec 文字列 (例: `opus`)
     pub codec: &'a str,
     /// サンプリングレート Hz
@@ -157,7 +195,7 @@ fn build_catalog(
     let mut init_data_list = Vec::new();
 
     if let Some(v) = video {
-        let mut track = MsfTrack::new(v.track_name.to_string(), MsfPackaging::Loc, true);
+        let mut track = MsfTrack::new(v.track_name.to_string(), v.packaging, true);
         track.namespace = Some(v.namespace.to_string());
         // draft-ietf-moq-msf-02 §5.2.7 (Track role) Table 10 の予約 role を載せる。
         // 受信側は codec だけでなく role からも content の種別を判定できる
@@ -165,31 +203,59 @@ fn build_catalog(
         track.codec = Some(v.codec.to_string());
         track.width = Some(v.width as u64);
         track.height = Some(v.height as u64);
-        track.framerate = Some(v.fps as f64);
         track.bitrate = Some(v.bitrate as u64 * 1000);
-        // Group 長の宣言。Group = 1 GOP のため maxGopDuration (§5.2.25) と
-        // maxGroupDuration (§5.2.26) に同じ値を載せる。購読者はバッファ量の見積もりに使う
-        track.max_gop_duration = v.max_group_duration_ms;
-        track.max_group_duration = v.max_group_duration_ms;
         track.target_latency = Some(sync.target_latency_ms);
         track.render_group = Some(sync.render_group);
         track.auth_info = auth_info.map(|infos| infos.to_vec());
-        // draft-ietf-moq-msf-02 §4.1.1 / §5.2.5: LOC packaging の Object から MOQT Stream
-        // への割り当てモードを per-track に通知する。キーが無い場合は `group` と仮定される
-        // ため、`group` でも publisher が選んだモードを明示する
-        track.packaging_metadata = Some(format!("streamMapping={}", v.stream_mapping.as_str()));
-        if v.video_config_in_objects {
-            track.init_ref = Some(VIDEO_CONFIG_INIT_DATA_ID.to_string());
-            init_data_list.push(object_property_init_data(
-                VIDEO_CONFIG_INIT_DATA_ID,
-                PROP_VIDEO_CONFIG,
-            ));
+        match v.packaging {
+            MsfPackaging::Loc => {
+                track.framerate = v.fps.map(f64::from);
+                // Group 長の宣言。Group = 1 GOP のため maxGopDuration (§5.2.25) と
+                // maxGroupDuration (§5.2.26) に同じ値を載せる。購読者はバッファ量の見積もりに使う
+                track.max_gop_duration = v.max_group_duration_ms;
+                track.max_group_duration = v.max_group_duration_ms;
+                // draft-ietf-moq-msf-02 §4.1.1 / §5.2.5: LOC packaging の Object から MOQT Stream
+                // への割り当てモードを per-track に通知する。キーが無い場合は `group` と仮定される
+                // ため、`group` でも publisher が選んだモードを明示する
+                track.packaging_metadata =
+                    Some(format!("streamMapping={}", v.stream_mapping.as_str()));
+                if v.video_config_in_objects {
+                    track.init_ref = Some(VIDEO_CONFIG_INIT_DATA_ID.to_string());
+                    init_data_list.push(object_property_init_data(
+                        VIDEO_CONFIG_INIT_DATA_ID,
+                        PROP_VIDEO_CONFIG,
+                    ));
+                }
+            }
+            MsfPackaging::Locmaf => {
+                // draft-einarsson-moq-locmaf-02 §5: locmaf の track は packagingMetadata に
+                // version キーを MUST で持つ。streamMapping は定義されないため載せない。
+                // framerate / maxGopDuration / maxGroupDuration は cmaf と同じく optional であり、
+                // この publisher は CMAF Header から framerate を求めないため載せない。
+                track.packaging_metadata = Some(format!("version={LOCMAF_VERSION}"));
+                // draft-einarsson-moq-locmaf-02 §5 / §6: 全 role で initRef が必須で、
+                // 参照先の entry の type は問わない。CMAF Header を inline の entry で運ぶ。
+                let init_segment = v.init_segment.ok_or_else(|| {
+                    MessageError::InvalidCatalog(format!(
+                        "track '{}' with packaging 'locmaf' MUST carry the CMAF Header",
+                        v.track_name
+                    ))
+                })?;
+                track.init_ref = Some(VIDEO_INIT_DATA_ID.to_string());
+                init_data_list.push(inline_init_data(VIDEO_INIT_DATA_ID, init_segment));
+            }
+            other => {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "track '{}' uses packaging '{other:?}' which this catalog builder does not support",
+                    v.track_name
+                )));
+            }
         }
         tracks.push(track);
     }
 
     if let Some(a) = audio {
-        let mut track = MsfTrack::new(a.track_name.to_string(), MsfPackaging::Loc, true);
+        let mut track = MsfTrack::new(a.track_name.to_string(), a.packaging, true);
         track.namespace = Some(a.namespace.to_string());
         // draft-ietf-moq-msf-02 §5.2.7 (Track role) Table 10 の予約 role を載せる。
         // 受信側は codec だけでなく role からも content の種別を判定できる
@@ -201,12 +267,35 @@ fn build_catalog(
         track.target_latency = Some(sync.target_latency_ms);
         track.render_group = Some(sync.render_group);
         track.auth_info = auth_info.map(|infos| infos.to_vec());
-        if a.audio_config_in_objects {
-            track.init_ref = Some(AUDIO_CONFIG_INIT_DATA_ID.to_string());
-            init_data_list.push(object_property_init_data(
-                AUDIO_CONFIG_INIT_DATA_ID,
-                PROP_AUDIO_CONFIG,
-            ));
+        match a.packaging {
+            MsfPackaging::Loc => {
+                if a.audio_config_in_objects {
+                    track.init_ref = Some(AUDIO_CONFIG_INIT_DATA_ID.to_string());
+                    init_data_list.push(object_property_init_data(
+                        AUDIO_CONFIG_INIT_DATA_ID,
+                        PROP_AUDIO_CONFIG,
+                    ));
+                }
+            }
+            MsfPackaging::Locmaf => {
+                // 映像と同じく、CMAF Header を inline の initDataList entry で運ぶ
+                // (draft-einarsson-moq-locmaf-02 §5 / §6)。
+                track.packaging_metadata = Some(format!("version={LOCMAF_VERSION}"));
+                let init_segment = a.init_segment.ok_or_else(|| {
+                    MessageError::InvalidCatalog(format!(
+                        "track '{}' with packaging 'locmaf' MUST carry the CMAF Header",
+                        a.track_name
+                    ))
+                })?;
+                track.init_ref = Some(AUDIO_INIT_DATA_ID.to_string());
+                init_data_list.push(inline_init_data(AUDIO_INIT_DATA_ID, init_segment));
+            }
+            other => {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "track '{}' uses packaging '{other:?}' which this catalog builder does not support",
+                    a.track_name
+                )));
+            }
         }
         tracks.push(track);
     }
@@ -238,6 +327,19 @@ fn object_property_init_data(id: &str, property_type: u64) -> MsfInitData {
         id: id.to_string(),
         kind: MsfInitDataKind::ObjectProperty,
         data: format!("0x{property_type:02X}"),
+    }
+}
+
+/// CMAF Header (ftyp + moov) を運ぶ inline の initDataList entry を作る
+///
+/// draft-ietf-moq-msf-02 §5.1.7 (Initialization Data List) Table 3: type `inline` の data は
+/// Base64 (RFC 4648 §4) である。decode 側 (`src/msf.rs` の `base64_decode`) と同じ標準の
+/// alphabet を使う。
+fn inline_init_data(id: &str, init_segment: &[u8]) -> MsfInitData {
+    MsfInitData {
+        id: id.to_string(),
+        kind: MsfInitDataKind::Inline,
+        data: Base64::encode_string(init_segment),
     }
 }
 
@@ -303,11 +405,13 @@ mod tests {
     fn publisher_catalog_tracks_encode() {
         let video = VideoTrackParams {
             track_name: "video",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_AV1_CATALOG_CODEC_STRING,
             width: 1920,
             height: 1080,
-            fps: 30,
+            fps: Some(30),
             bitrate: 5_000,
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
@@ -315,6 +419,8 @@ mod tests {
         };
         let audio = AudioTrackParams {
             track_name: "audio",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_OPUS_CATALOG_CODEC_STRING,
             samplerate: 48_000,
@@ -339,11 +445,13 @@ mod tests {
     fn publisher_catalog_sets_sync_metadata_on_both_tracks() {
         let video = VideoTrackParams {
             track_name: "video",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_AV1_CATALOG_CODEC_STRING,
             width: 1920,
             height: 1080,
-            fps: 30,
+            fps: Some(30),
             bitrate: 5_000,
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
@@ -351,6 +459,8 @@ mod tests {
         };
         let audio = AudioTrackParams {
             track_name: "audio",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_OPUS_CATALOG_CODEC_STRING,
             samplerate: 48_000,
@@ -415,11 +525,13 @@ mod tests {
         ] {
             let video = VideoTrackParams {
                 track_name: "video",
+                packaging: MsfPackaging::Loc,
+                init_segment: None,
                 namespace: "ns",
                 codec: TEST_AV1_CATALOG_CODEC_STRING,
                 width: 1920,
                 height: 1080,
-                fps: 30,
+                fps: Some(30),
                 bitrate: 5_000,
                 max_group_duration_ms: None,
                 stream_mapping: mapping,
@@ -455,11 +567,13 @@ mod tests {
     fn publisher_catalog_sets_max_gop_and_group_duration() {
         let mut video = VideoTrackParams {
             track_name: "video",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_AV1_CATALOG_CODEC_STRING,
             width: 1920,
             height: 1080,
-            fps: 30,
+            fps: Some(30),
             bitrate: 5_000,
             max_group_duration_ms: Some(2_034),
             stream_mapping: StreamMapping::Group,
@@ -518,6 +632,8 @@ mod tests {
     fn publisher_aac_audio_codec_encodes() {
         let audio = AudioTrackParams {
             track_name: "audio",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: "mp4a.40.2",
             samplerate: 48_000,
@@ -540,11 +656,13 @@ mod tests {
     fn publisher_catalog_sets_reserved_track_roles() {
         let video = VideoTrackParams {
             track_name: "video",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_AV1_CATALOG_CODEC_STRING,
             width: 1920,
             height: 1080,
-            fps: 30,
+            fps: Some(30),
             bitrate: 5_000,
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
@@ -552,6 +670,8 @@ mod tests {
         };
         let audio = AudioTrackParams {
             track_name: "audio",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_OPUS_CATALOG_CODEC_STRING,
             samplerate: 48_000,
@@ -624,11 +744,13 @@ mod tests {
         ] {
             let video = VideoTrackParams {
                 track_name: "video",
+                packaging: MsfPackaging::Loc,
+                init_segment: None,
                 namespace: "ns",
                 codec,
                 width: 1920,
                 height: 1080,
-                fps: 30,
+                fps: Some(30),
                 bitrate: 5_000,
                 max_group_duration_ms: None,
                 stream_mapping: StreamMapping::Group,
@@ -652,11 +774,13 @@ mod tests {
     fn tracks_with_config_in_objects_reference_object_property_init_data() {
         let video = VideoTrackParams {
             track_name: "video",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_AVC_CATALOG_CODEC_STRING,
             width: 1920,
             height: 1080,
-            fps: 30,
+            fps: Some(30),
             bitrate: 5_000,
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
@@ -664,6 +788,8 @@ mod tests {
         };
         let audio = AudioTrackParams {
             track_name: "audio",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: "opus",
             samplerate: 48_000,
@@ -724,11 +850,13 @@ mod tests {
     fn video_track_without_config_in_objects_has_no_init_ref() {
         let video = VideoTrackParams {
             track_name: "video",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: "vp8",
             width: 1920,
             height: 1080,
-            fps: 30,
+            fps: Some(30),
             bitrate: 5_000,
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
@@ -790,6 +918,8 @@ mod tests {
     fn build_catalog_json_reflects_cat_tokens() {
         let audio = AudioTrackParams {
             track_name: "audio",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_OPUS_CATALOG_CODEC_STRING,
             samplerate: 48_000,
@@ -849,11 +979,13 @@ mod tests {
     fn publisher_catalog_sets_auth_info_on_both_tracks_for_c4m() {
         let video = VideoTrackParams {
             track_name: "video",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_AV1_CATALOG_CODEC_STRING,
             width: 1920,
             height: 1080,
-            fps: 30,
+            fps: Some(30),
             bitrate: 5_000,
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
@@ -861,6 +993,8 @@ mod tests {
         };
         let audio = AudioTrackParams {
             track_name: "audio",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "ns",
             codec: TEST_OPUS_CATALOG_CODEC_STRING,
             samplerate: 48_000,
@@ -938,11 +1072,13 @@ mod tests {
     fn publisher_catalog_writes_v02_namespace() {
         let video = VideoTrackParams {
             track_name: "video",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "customer/livestream/123",
             codec: TEST_AV1_CATALOG_CODEC_STRING,
             width: 1920,
             height: 1080,
-            fps: 30,
+            fps: Some(30),
             bitrate: 5_000,
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
@@ -980,6 +1116,8 @@ mod tests {
     fn publisher_catalog_rejects_unrepresentable_namespace() {
         let audio = AudioTrackParams {
             track_name: "audio",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: "a//b",
             codec: TEST_OPUS_CATALOG_CODEC_STRING,
             samplerate: 48_000,
@@ -1011,6 +1149,8 @@ mod tests {
 
         let audio = AudioTrackParams {
             track_name: "audio",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
             namespace: &namespace_text,
             codec: TEST_OPUS_CATALOG_CODEC_STRING,
             samplerate: 48_000,
@@ -1029,6 +1169,163 @@ mod tests {
             catalog.tracks[0].namespace.as_deref(),
             Some("customer/ライブ"),
             "Track Namespace の各 field が '/' 区切りで載ること"
+        );
+    }
+
+    /// LOCMAF のカタログが packaging / packagingMetadata / inline の initRef を載せること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling): locmaf の track は
+    /// packagingMetadata に version キーを MUST で持ち、streamMapping を持たない。
+    /// §6 (CMAF Header Delivery): CMAF Header (ftyp + moov) を initRef から参照する
+    /// initDataList entry で運ぶ。framerate / maxGopDuration / maxGroupDuration は
+    /// cmaf と同じく optional であるため載せない。bitrate は MSF が media track に MUST で
+    /// 要求するため載せる (draft-ietf-moq-msf-02 §5.2.23)。
+    #[test]
+    fn locmaf_catalog_carries_packaging_metadata_and_inline_init_data() {
+        // CMAF Header は publisher が解析せずバイト列のまま運ぶため、内容は任意でよい。
+        // 末尾に 0x00 を含め、Base64 のパディングも含めて往復できることを確かめる
+        let init_segment = vec![
+            0x00, 0x00, 0x00, 0x10, b'f', b't', b'y', b'p', b'c', b'm', b'f', b'c', 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ];
+        let video = VideoTrackParams {
+            track_name: "video",
+            packaging: MsfPackaging::Locmaf,
+            init_segment: Some(&init_segment),
+            namespace: "moq-example",
+            codec: TEST_AVC_CATALOG_CODEC_STRING,
+            width: 1280,
+            height: 720,
+            fps: None,
+            bitrate: 5_000,
+            // locmaf では載せないため、指定してもカタログに出ないことを固定する
+            max_group_duration_ms: Some(2_000),
+            stream_mapping: StreamMapping::Object,
+            video_config_in_objects: true,
+        };
+        let catalog = build_catalog(Some(&video), None, TEST_SYNC, None)
+            .expect("locmaf のカタログを構築できること");
+        let MsfCatalogDocument::Full(full) = &catalog else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        let track = &full.tracks[0];
+        assert_eq!(
+            track.packaging,
+            MsfPackaging::Locmaf,
+            "packaging が locmaf であること"
+        );
+        assert_eq!(
+            track.packaging_metadata.as_deref(),
+            Some("version=0.4"),
+            "packagingMetadata が version=0.4 であること"
+        );
+        assert_eq!(
+            track.init_ref.as_deref(),
+            Some(VIDEO_INIT_DATA_ID),
+            "initRef が CMAF Header の entry を指すこと"
+        );
+        assert_eq!(
+            track.framerate, None,
+            "locmaf では framerate を載せないこと"
+        );
+        assert_eq!(
+            track.max_gop_duration, None,
+            "locmaf では maxGopDuration を載せないこと"
+        );
+        assert_eq!(
+            track.max_group_duration, None,
+            "locmaf では maxGroupDuration を載せないこと"
+        );
+        assert_eq!(
+            track.bitrate,
+            Some(5_000_000),
+            "bitrate は kbps から bps へ換算して載せること"
+        );
+        assert_eq!(
+            full.init_data_list.len(),
+            1,
+            "initDataList の entry は CMAF Header の 1 件だけであること"
+        );
+        let entry = &full.init_data_list[0];
+        assert_eq!(entry.id, VIDEO_INIT_DATA_ID, "entry の id が一致すること");
+        assert_eq!(
+            entry.kind,
+            MsfInitDataKind::Inline,
+            "entry の type が inline であること"
+        );
+        assert_eq!(
+            Base64::decode_vec(&entry.data)
+                .expect("inline の data を Base64 としてデコードできること"),
+            init_segment,
+            "entry の data が CMAF Header の Base64 であること"
+        );
+
+        // ライブラリの検証を通り、encode / decode を往復できること
+        let encoded = catalog
+            .encode(MsfCompression::None)
+            .expect("locmaf のカタログが encode に成功すること");
+        let text = String::from_utf8(encoded.clone()).expect("カタログは UTF-8 の JSON であること");
+        assert!(
+            text.contains(r#""packaging":"locmaf""#),
+            "JSON に packaging が載ること: {text}"
+        );
+        assert!(
+            text.contains(r#""packagingMetadata":"version=0.4""#),
+            "JSON に packagingMetadata が載ること: {text}"
+        );
+        assert!(
+            text.contains(r#""type":"inline""#),
+            "JSON に inline の initDataList entry が載ること: {text}"
+        );
+        assert!(
+            !text.contains("streamMapping"),
+            "locmaf は streamMapping を定義しないこと: {text}"
+        );
+        assert!(
+            !text.contains("object-property"),
+            "locmaf は object-property の initRef を載せないこと: {text}"
+        );
+
+        let decoded = MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+            .expect("encode した locmaf のカタログを decode できること");
+        let MsfCatalogDocument::Full(decoded) = decoded else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        assert_eq!(
+            decoded.tracks[0].packaging,
+            MsfPackaging::Locmaf,
+            "往復しても packaging が保たれること"
+        );
+        assert_eq!(
+            decoded.init_data_list[0].kind,
+            MsfInitDataKind::Inline,
+            "往復しても initDataList entry の type が保たれること"
+        );
+    }
+
+    /// locmaf の track に CMAF Header が無い場合はカタログを構築しないこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §6: locmaf の track は initRef から CMAF Header を
+    /// 参照しなければならない。参照先を作れない入力を黙って壊れたカタログにしない。
+    #[test]
+    fn locmaf_catalog_requires_the_cmaf_header() {
+        let video = VideoTrackParams {
+            track_name: "video",
+            packaging: MsfPackaging::Locmaf,
+            init_segment: None,
+            namespace: "moq-example",
+            codec: TEST_AVC_CATALOG_CODEC_STRING,
+            width: 1280,
+            height: 720,
+            fps: None,
+            bitrate: 5_000,
+            max_group_duration_ms: None,
+            stream_mapping: StreamMapping::Group,
+            video_config_in_objects: true,
+        };
+        assert!(
+            build_catalog(Some(&video), None, TEST_SYNC, None).is_err(),
+            "CMAF Header の無い locmaf の track はエラーになること"
         );
     }
 }

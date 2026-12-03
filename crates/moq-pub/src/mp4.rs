@@ -89,13 +89,13 @@ enum Mp4VideoCodec {
 /// MP4 全体を走査して集計するサンプルのメタデータ
 ///
 /// 1 周分の尺・平均フレームレート・最大ビットレートの算出に使う。
-struct SampleMeta {
+pub(crate) struct SampleMeta {
     /// サンプルのタイムスタンプ (トラックの timescale 単位)
-    timestamp: u64,
+    pub(crate) timestamp: u64,
     /// サンプルの尺 (トラックの timescale 単位)
-    duration: u32,
+    pub(crate) duration: u32,
     /// サンプルデータのサイズ (バイト)
-    size: u64,
+    pub(crate) size: u64,
 }
 
 /// demux した 1 サンプル分の供給データ
@@ -508,7 +508,7 @@ impl ReaderGuard {
         match self.handle.take() {
             Some(handle) => handle
                 .join()
-                .map_err(|_| Error::Other("MP4 reader thread panicked".to_string()))?,
+                .map_err(|_| Error::Other("reader thread panicked".to_string()))?,
             None => Ok(()),
         }
     }
@@ -678,7 +678,11 @@ fn average_fps(sample_count: u64, duration_units: u64, timescale: u64) -> Result
 /// 平均する。周回配信ではウィンドウがファイル末尾と先頭をまたぐため、先頭サンプルを
 /// 1 周分ずらした列も評価する。kbps は過小報告を避けるため切り上げる。
 /// サンプルは DTS 昇順であることを前提とする。
-fn max_bitrate_kbps(metas: &[SampleMeta], timescale: u64, duration_units: u64) -> Result<u32> {
+pub(crate) fn max_bitrate_kbps(
+    metas: &[SampleMeta],
+    timescale: u64,
+    duration_units: u64,
+) -> Result<u32> {
     if metas.is_empty() || duration_units == 0 {
         return Err(Error::Other(
             "cannot compute the bitrate of an empty MP4 video track".to_string(),

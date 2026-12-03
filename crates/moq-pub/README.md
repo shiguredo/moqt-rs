@@ -7,7 +7,7 @@ MoQ リレーへ catalog / audio / video track を PUBLISH する publisher ク�
 AAC-LC は macOS の Audio Toolbox、H.264 / H.265 は macOS の Video Toolbox を使うため macOS 限定である。
 VP8 / VP9 は libvpx を使う (Windows は x86_64-pc-windows-msvc のみ対応する)。
 
-入力はカメラとマイクのほかに MP4 ファイルに対応し、`--input-mp4` は映像トラックを再エンコードせずに配信し、`--input-mp4-reencode` は音声 / 映像をデコードして再エンコードして配信する。
+入力はカメラとマイクのほかに MP4 / fMP4 ファイルに対応し、`--input-mp4` は映像トラックを再エンコードせずに配信し、`--input-mp4-reencode` は音声 / 映像をデコードして再エンコードして配信し、`--input-cmaf` は fMP4 の映像トラックを LOCMAF packaging で配信する。
 
 publisher / subscriber の接続先となる MoQ リレーは別途用意する。
 `--url` の URL スキーム、`--transport`、`--namespace`、C4M 認可トークン、TLS 証明書の指定は publisher と subscriber で共通である。規則は [tokio-moq](../tokio-moq/README.md) を参照すること。
@@ -93,6 +93,13 @@ cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --in
 # 音声は Opus のみ対応する
 cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-mp4-reencode input.mp4
 
+# fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で配信する
+# 1 segment = 1 Group、1 chunk = 1 Object として配信し、音声は配信しない。
+# trak が 1 つの映像専用ファイルを受け付ける (音声 track を持つファイルは起動時にエラーになる)。
+# LOCMAF の delta header は同じ Group の直前の Object を参照するため、購読と FETCH は
+# Group の先頭 Object から開始する必要がある (途中から開始すると復号できない)
+cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-cmaf input-fmp4.mp4
+
 # MSF fragment から Track Namespace を取る (`--namespace` を省略)
 cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --fake-capture-device
 ```
@@ -127,6 +134,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--fake-capture-device` | | 実デバイスの代わりに 440 Hz サイン波音声と raden 生成の疑似映像を使う |
 | `--input-mp4` | | MP4 ファイルの映像トラックを再エンコードせずに配信する (AV1 / H.264 / H.265。音声は配信せず、B フレームを含む MP4 は拒否する) |
 | `--input-mp4-reencode` | | MP4 ファイルの音声 / 映像をデコードして再エンコード配信する (音声は Opus のみ、映像は AV1 / H.264 / H.265。解像度 / フレームレートは MP4 から自動検出する) |
+| `--input-cmaf` | | fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object。音声は配信せず、CMAF Header をカタログの inline の initDataList entry で運ぶ) |
 | `--video-codec` | `av1` | 映像コーデック (vp8 / vp9 / av1 / h264 / h265。h264 / h265 は macOS 限定) |
 | `--no-video` | | 映像トラックの送信を無効化する |
 | `--no-audio` | | 音声トラックの送信を無効化する |
@@ -140,7 +148,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 
 ## 注意事項
 
-`--input-mp4` と `--input-mp4-reencode` には同時指定の制約がある。併用できないオプションを指定した場合はエラーになり、無視されるオプションを指定した場合は警告ログが出る。
+`--input-mp4` / `--input-mp4-reencode` / `--input-cmaf` には併用の制約がある。併用できないオプションを指定した場合はエラーになり、無視されるオプションを指定した場合は警告ログが出る。
 
 - `--input-mp4` と併用できないオプション
   - `--video-codec`
@@ -167,6 +175,25 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
   - `--device-id`
   - `--fake-capture-device`
   - `--audio-device-id`
+- `--input-cmaf` と併用できないオプション
+  - `--input-mp4`
+  - `--input-mp4-reencode`
+  - `--video-codec`
+  - `--width`
+  - `--height`
+  - `--fps`
+  - `--no-video`
+  - `--stream-mapping` (LOCMAF は `streamMapping` を定義しない)
+- `--input-cmaf` と同時に指定すると無視されるオプション
+  - `--device-id`
+  - `--fake-capture-device`
+  - `--gop-duration`
+  - `--bitrate`
+  - `--audio-device-id`
+  - `--audio-bitrate`
+  - `--audio-subgroup`
+  - `--audio-redundancy`
+  - `--datagram-max-size`
 
 WebTransport 経路 (`--transport wt-h3` / `--transport wt-h2`) は Extended CONNECT でセッションを確立する。
 `wt-h3` は tobi-quic を使うため、すべての対応プラットフォームで選べる。
@@ -190,7 +217,7 @@ moq-pub はこの要求を次のように扱う。
 - 受け付けるのは映像トラックの購読だけである。値が 0 か、現在の Group より大きい値のときだけ受け付ける。まだ Group を始めていない間は値にかかわらず受け付ける。最初の Group は最初のキーフレームで始まるため、要求はそこで満たされる
 - 直前の Group が 300 ms に達するまでは前倒ししない。300 ms に達した後の最初の入力フレームでキーフレームを作る。`--gop-duration` による通常の境界が先に来れば、そこで Group が始まる
 - Group ID は publisher が決めるため、要求された値と一致させる必要はない
-- `--input-mp4` のパススルー配信はキーフレームを作れないため、`DYNAMIC_GROUPS` を告知せず、要求も受け付けない
+- `--input-mp4` / `--input-cmaf` のパススルー配信はキーフレームを作れないため、`DYNAMIC_GROUPS` を告知せず、要求も受け付けない
 
 仕様上の扱いは draft-ietf-moq-transport-23 §9.19.19 (NEW_GROUP_REQUEST)、§10.6 (DYNAMIC_GROUPS)、§3.5.1 (Dynamically Starting New Groups) を参照すること。
 
