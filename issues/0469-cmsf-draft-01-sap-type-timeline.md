@@ -2,8 +2,9 @@
 
 - Created: 2026-11-23
 - Completed: {YYYY-MM-DD}
-- Branch: feature/add-cmsf-draft-01
+- Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-11-23
+- Refreshed: 2026-12-03
 
 ## 目的
 
@@ -11,7 +12,7 @@ CMSF-01 §3.6 は、Event Timeline の特別な形として SAP Type timeline �
 
 現行実装は Event Timeline を汎用の JSON として扱うだけで、SAP Type timeline の規則 (index、data の形、値域) を検証できない。本 issue では、SAP Type timeline の型付き API をライブラリに追加する。
 
-CMSF 対応全体の方針は 0467 を参照すること。コードの前提はないが、`docs/msf.md` の CMSF の節は 0467 で新設するので、0467 の後に着手する。
+CMSF 対応全体の方針は 0467 を参照すること。コードの前提はない。`docs/msf.md` の CMSF の節は 0467 (closed) で新設済みであり、その節に追記する。
 
 ## 現状
 
