@@ -3,7 +3,7 @@
 - Created: 2026-12-02
 - Completed: {YYYY-MM-DD}
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-03
 
 ## 目的
 
@@ -12,21 +12,30 @@
 
 本 issue では、保護された CMAF chunk を LOCMAF で配信できるようにする。復号は範囲外であり、暗号化された payload をそのまま運ぶ。
 
-前提は 0476 (LOCMAF 配信) と 0470 (カタログの Content Protection) である。0470 は CMSF の `contentProtections` / `contentProtectionRefIDs` を型として扱うが、本作業で locmaf にも scope を広げる。
+前提は 0476 (LOCMAF 配信) と 0470 (カタログの Content Protection) である。どちらも open で、本 issue は 0470 → 0476 → 0477 の順に実装する。0470 は `contentProtections` / `contentProtectionRefIDs` を cmaf と locmaf の共通 scope として設計済みである。0476 は保護された sample entry を英語のエラーで拒否するので、本 issue でその拒否を外し、保護された track の経路を足す。
+
+本 issue が扱うのは 0476 と同じく映像 track (`Encv`、handler `vide`) だけである。音声 (`Enca`) は 0476 が音声を配信しないため、後続 issue に分ける。
 
 ## 現状
 
-- 0476 の `--input-cmaf` は平文の CMAF だけを扱い、`LocmafChunk::cenc` を常に `None` にし、`LocmafTrackDefaults::tenc` を常に `None` にする。保護された入力を渡すと、demux した `Sample::encryption_info` が `Some` でも捨てられる。
+- 0476 の `--input-cmaf` は平文の CMAF だけを扱い、`LocmafChunk::cenc` を常に `None` にし、`LocmafTrackDefaults::tenc` を常に `None` にする。保護された sample entry (`Encv` / `Enca`) は前提検査で拒否する。
 - `shiguredo_mp4` 2026.6.0-canary.3 には次の型がある。
-  - `boxes_cenc` の `SencBox` / `SaizBox` / `SaioBox` / `TencBox` / `SinfBox` / `SchmBox` / `PsshBox` と `Subsample`。
-  - `boxes::SampleEncryptionInfo` で、`iv: Vec<u8>` / `subsamples: Vec<Subsample>` / `kid: Option<[u8; 16]>` / `constant_iv: Option<Vec<u8>>` を持つ。
-  - `demux::Sample::encryption_info: Option<SampleEncryptionInfo>`。`Fmp4SegmentDemuxer` は `senc` / `saiz` / `saio` から復元して詰める。`senc` の IV サイズは tenc から決まるため、init segment に `tenc` がない track では常に `None` になる。
-  - `TencBox` は `default_is_protected: u8` / `default_per_sample_iv_size: u8` / `default_kid: [u8; 16]` / `default_constant_iv: Option<Vec<u8>>` / `default_crypt_byte_block: Option<Uint<u8, 4>>` / `default_skip_byte_block: Option<Uint<u8, 4>>` を持つ。
-  - `SinfBox` は `frma_box` / `schm_box` / `schi_box` を持ち、`schi_box` の `tenc_box` に `TencBox` が入る。保護された sample entry は `Encv` / `Enca` である。
-  - `Fmp4SegmentMuxer` は `Sample::encryption_info` から `senc` / `saiz` / `saio` を書き、`tenc` を init segment に書く。テスト用の保護 chunk の生成に使える。
-- `src/locmaf.rs` の `LocmafChunk` は `cenc: Option<LocmafCenc>` を持つ。`LocmafCenc` は `per_sample_iv_size` / `initialization_vectors` / `subsample_map` を持ち、`LocmafSubsampleMap` は `counts` / `bytes_of_clear_data` / `bytes_of_protected_data` を持つ。`LocmafTencDefaults` は `LocmafTrackDefaults::tenc` に入る。
-- `src/locmaf.rs` の `validate_chunk` は、保護されていない track の CENC field を `CencOnUnprotectedTrack` で拒否し、保護された track で per-sample IV が必要なのに `cenc` が `None` の chunk を `InvalidCenc` で拒否する。per_sample_iv_size と IV の長さ、subsample map の要素数と合計も検証する。
-- 0470 の `MsfCatalog` / `MsfTrack` の `contentProtections` / `contentProtectionRefIDs` は cmaf と locmaf を 1 つの scope として扱う。0476 の `build_catalog` はどちらも載せていない。
+  - `boxes_cenc` の `SencBox` / `SaizBox` / `SaioBox` / `TencBox` / `SinfBox` / `SchmBox` / `PsshBox` と `Subsample`。`SampleEncryptionInfo` は `boxes_cenc` で定義され、`boxes` からも再エクスポートされる。
+  - `boxes::SampleEncryptionInfo` は `iv: Vec<u8>` / `subsamples: Vec<Subsample>` / `kid: Option<[u8; 16]>` / `constant_iv: Option<Vec<u8>>` を持つ。`iv` は constant IV を使う sample では空になる。`kid` / `constant_iv` の `Some` は「実効値が tenc の既定値と異なる」ことを表し、同じ値は `None` に正規化される。
+  - `demux::Sample::encryption_info: Option<SampleEncryptionInfo>`。`Fmp4SegmentDemuxer` は `senc` / `saiz` / `saio` から復元して詰める。`senc` の IV サイズは tenc から決まるため、init segment に `tenc` がない track では常に `None` になる。保護された track でも、per-sample 補助情報がない chunk では `Some` で全フィールドが空になる。
+  - `TencBox` は `default_is_protected: u8` / `default_per_sample_iv_size: u8` / `default_kid: [u8; 16]` / `default_constant_iv: Option<Vec<u8>>` を持つ。
+    - `default_crypt_byte_block` / `default_skip_byte_block` は `Option<Uint<u8, 4>>` で、version 1 のときだけ存在する。
+    - `default_constant_iv` は `default_is_protected == 1 && default_per_sample_iv_size == 0` のときだけ存在する。
+  - `SinfBox` は `frma_box` / `schm_box` / `schi_box` を持ち、`schi_box.tenc_box` に `TencBox` が入る。保護された sample entry は `Encv` / `Enca` である。
+  - `Fmp4SegmentMuxer` は `Sample::encryption_info` から `senc` / `saiz` / `saio` を書く。`tenc` は `encryption_info` ではなく、渡した `Encv` の sample entry の `sinf` から init segment に書く。init segment の `pssh` は `SegmentMuxerOptions::pssh_boxes` で指定する。
+- `src/locmaf.rs` の `LocmafChunk` は `cenc: Option<LocmafCenc>` を持つ。
+  - `LocmafCenc` は `per_sample_iv_size: u8` / `initialization_vectors: Vec<u8>` / `subsample_map: Option<LocmafSubsampleMap>` を持つ。
+  - `LocmafSubsampleMap` は `counts: Vec<u16>` / `bytes_of_clear_data: Vec<u16>` / `bytes_of_protected_data: Vec<u32>` を持つ。
+  - `LocmafTencDefaults` は `default_is_protected: bool` / `default_per_sample_iv_size: u8` / `default_constant_iv: Vec<u8>` / `default_kid: [u8; 16]` / `scheme_type: [u8; 4]` / `default_crypt_byte_block: u8` / `default_skip_byte_block: u8` を持ち、`LocmafTrackDefaults::tenc` に入る。
+- `src/locmaf.rs` の `validate_chunk` は、保護されていない track の CENC field を `CencOnUnprotectedTrack` で拒否し、保護された track で per-sample IV が必要なのに `cenc` が `None` の chunk を `InvalidCenc` で拒否する。
+  - `cenc = Some { per_sample_iv_size: 0, subsample_map: None }` は、tenc の既定 IV サイズが 0 のとき冗長な上書きとして `InvalidCenc` になる。
+  - per_sample_iv_size と IV の長さ、subsample map の要素数と合計も検証する。
+- 0470 の `MsfCatalog` / `MsfTrack` の `contentProtections` / `contentProtectionRefIDs` は cmaf と locmaf を 1 つの scope として扱う。0470 は未実装であり、`src/msf.rs` に該当する型はまだない。0476 の `build_catalog` はどちらも載せていない。
 
 ## 仕様の要点
 
@@ -34,11 +43,11 @@
 
 - LOCMAF は scheme-agnostic である。保護スキームは `tenc.default_isProtected = 1` と、`schm` の `scheme_type` で示す。どちらも CMAF Header に置く。
 - per-sample IV を使う scheme (cenc / cbc1 / cens) は、IV を `sencInitializationVector` (ID 9) で毎 chunk 運ぶ。LOCMAF は IV の導出や予測の規則を持たない。
-- cbcs (AES-128-CBC のパターン暗号化) は、constant IV と pattern (`default_crypt_byte_block` / `default_skip_byte_block`) を CMAF Header に置く。`senc` に per-sample IV は現れず、`per_sample_IV_size` は 0、ID 9 は空、ID 16 は 0 か省略である。再構成した `senc` は flags = 0x000002 を立て、subsample map を運ぶ。
+- cbcs (AES-128-CBC のパターン暗号化) は、constant IV と pattern (`default_crypt_byte_block` / `default_skip_byte_block`) を CMAF Header に置く。`senc` に per-sample IV は現れず、`per_sample_IV_size` は 0、ID 9 は空、ID 16 は 0 か省略である。再構成した `senc` は subsample map があるときだけ flags = 0x000002 を立てる。
 
 ### Box の扱い (§13.2)
 
-- `senc` の per-sample IV と subsample map は、locmafHeader の field 9 / 11 / 13 / 15 / 16 で運ぶ。
+- `senc` の per-sample IV と subsample map は、locmafHeader の field 9 / 11 / 13 / 15 / 16 で運ぶ。実際に出す field は §11.1 の emission rule に従う (既定値と同じ field は出さない)。
 - `saiz` / `saio` は運ばず、受信側が再構成する。publisher も wire に載せない。
 - `tenc` は CMAF Header にそのまま入る。
 - `sgpd` / `sbgp` による chunk 内の KID 変更、per-fragment の `pssh`、`subs` は対象外である。これらが必要な source は素の CMAF packaging を使う (MUST)。
@@ -50,78 +59,110 @@
 - `saio` は version 0 / flags 0 / entry_count 1 で、offset は moof 内の `senc` の位置 + 16 である。
 - 保護された chunk で per-sample 補助情報がない場合 (cbcs の full-sample 暗号化 + constant IV など) は、3 つの box を出さない。
 
+### カタログ (§4, CMSF-01)
+
+- root の `contentProtections` は配列で、各要素は単一の DRM システムを表す。1 つの track が複数の DRM システムを持つ場合、システムごとに要素を作り、track の `contentProtectionRefIDs` からすべてを参照する (CMSF-01 §5.2 の例)。
+- 各要素は `refID` / `defaultKID` / `scheme` / `drmSystem` を持ち、`drmSystem` は `systemID` と任意の `pssh` を持つ。
+- `pssh` は Base64 の PSSH box で、Optional (Widevine / PlayReady では SHOULD) である。
+
 ## 設計方針
+
+### 対象とする入力
+
+- 0476 と同じく、moov の trak が 1 つで handler が `vide` の入力だけを扱う。保護された sample entry は `Encv` だけを対象にする。`Enca` は音声 track 用であり、0476 が音声を配信しないため本 issue の経路には現れない。
+- 保護された track では、stsd の entry が `Encv` の 1 つだけで、`sinf` に `schm` と `schi.tenc` があることを要求する。`schm` がない入力、`tenc` がない入力は英語のエラーにする。
+- `tenc.default_is_protected == 1` であることを要求する。0 の `tenc` を持つ `Encv` は英語のエラーにする。
+- 次を持つ入力は英語のエラーで拒否する。
+  - moov の stbl の unknown box に `sgpd` / `sbgp` / `subs` がある入力。
+  - media segment の moof または traf の unknown box に `sgpd` / `sbgp` / `subs` / `pssh` がある入力。
+  - media segment のトップレベルに `pssh` がある入力 (per-fragment pssh は LOCMAF の対象外)。
+  - chunk 内で KID か constant IV が変わる入力。`SampleEncryptionInfo::kid` または `constant_iv` が `Some` なら、実効値が tenc の既定値と異なる。
+- `sample_entry` の `sinf` の変化による検出は行わない。0476 が stsd の単一 entry を前提にしており、`Sample::sample_entry` は最初の sample 以外では `None` になるためである。
+- 平文の track は 0476 の挙動を変えない。
 
 ### CMAF Header から `LocmafTencDefaults` へ
 
-- init segment の単一 trak の sample entry が `Encv` / `Enca` のとき、`sinf_box.schm_box` と `sinf_box.schi_box.tenc_box` から `LocmafTencDefaults` を作る。0476 の `LocmafTrackDefaults` の組み立てに、保護されている場合の分岐を足す。
-  - `default_is_protected` は `tenc.default_is_protected == 1` とする。0 か 1 以外は英語のエラーにする。
-  - `default_per_sample_iv_size` は `tenc.default_per_sample_iv_size` をそのまま写す。
-  - `default_constant_iv` は `tenc.default_constant_iv` をそのまま写す。
-  - `default_kid` は `tenc.default_kid` をそのまま写す。
-  - `scheme_type` は `schm.scheme_type` を写す。`schm` がない保護 sample entry は英語のエラーにする。
-  - `default_crypt_byte_block` / `default_skip_byte_block` は `tenc` の `Option<Uint<u8, 4>>` を `u8` にし、`None` は 0 にする。tenc の version 0 では pattern が現れないためである。
+- init segment の `Encv` の `sinf_box.schm_box` と `sinf_box.schi_box.tenc_box` から `LocmafTencDefaults` を作る。0476 の `LocmafTrackDefaults` の組み立てに、保護されている場合の分岐を足す。
+  - `default_is_protected` は `tenc.default_is_protected == 1` を `bool` にする。`TencBox` の decode が 0 / 1 以外を拒否する。
+  - `default_per_sample_iv_size` は `tenc.default_per_sample_iv_size` を写す。0 / 8 / 16 以外は英語のエラーにする。
+  - `default_constant_iv` は `tenc.default_constant_iv` の `Option<Vec<u8>>` を `Vec<u8>` にする。`None` は空の `Vec` にする。
+  - `default_kid` は `tenc.default_kid` を写す。
+  - `scheme_type` は `schm.scheme_type` を写す。
+  - `default_crypt_byte_block` / `default_skip_byte_block` は `tenc` の `Option<Uint<u8, 4>>` を `u8` にし、`None` は 0 にする (tenc version 0 では pattern が現れない)。
 - 平文の sample entry では `tenc` を `None` にし、0476 の挙動を変えない。
-- 保護された track では、`init segment` の `pssh` を CMSF の `contentProtections` に載せる材料にする。`Fmp4SegmentDemuxer::pssh_boxes()` は init segment の `pssh` を返す。
 
 ### `SampleEncryptionInfo` から `LocmafCenc` へ
 
-- demux した `Sample::encryption_info` から chunk 単位の `LocmafCenc` を組み立てる。
-  - `per_sample_iv_size` は、sample の `iv` の長さが全 sample で同じならその値 (0 / 8 / 16)、そうでなければ英語のエラーにする。`LocmafCenc::per_sample_iv_size` は `u8` なので 255 以下であることを確かめる。
-  - `initialization_vectors` は sample 順に `iv` を連結する。`per_sample_iv_size` が 0 のときは空にする。
-  - `subsample_map` は、全 sample の `subsamples` が空で、かつ track の `tenc` が subsample 暗号化を示さない場合は `None` にする。そうでなければ `counts[i]` を `subsamples.len()` にし、`bytes_of_clear_data` / `bytes_of_protected_data` を sample 順に連結する。
-  - `SampleEncryptionInfo::kid` と `constant_iv` は、`tenc` の既定値と同じ値が正規化されて `None` になる。`Some` が返った場合は、chunk 内で KID か constant IV が変わっている。LOCMAF §4.1 は chunk 内の KID 変更を禁じ、constant IV の変更も `tenc` に置く前提である。そのため `Some` は英語のエラーにし、素の CMAF packaging を使うよう促す。
+- demux した `Sample::encryption_info` から chunk 単位の `LocmafCenc` を組み立てる。`LocmafChunk::cenc` は次の 3 状態を取る。
+  - `per_sample_iv_size > 0`: `Some(LocmafCenc { per_sample_iv_size, initialization_vectors, subsample_map })`。subsample が 1 つでもあれば map を持ち、なければ `None` にする。
+  - `per_sample_iv_size == 0` で、いずれかの sample に subsample がある: `Some(LocmafCenc { per_sample_iv_size: 0, initialization_vectors: Vec::new(), subsample_map: Some(map) })`。
+  - `per_sample_iv_size == 0` で、全 sample に subsample がない: `None`。`validate_chunk` は tenc の既定 IV サイズが 0 の `Some { 0, None }` を冗長な上書きとして拒否するため、この状態は `None` で表す。
+- `per_sample_iv_size` は `tenc.default_per_sample_iv_size` を正とし、各 sample の `iv` の長さと一致することを確かめる。一致しない入力は英語のエラーにする。
+- `initialization_vectors` は sample 順に `iv` を連結する。`per_sample_iv_size` が 0 のときは空にする。
+- `subsample_map` は、全 sample の `subsamples` が空なら `None` にする。そうでなければ `counts[i]` を `subsamples.len()` にし、`bytes_of_clear_data` / `bytes_of_protected_data` を sample 順に連結する。
+  - `tenc` に subsample 暗号化の有無を示すフィールドはない。`default_crypt_byte_block` / `default_skip_byte_block` は cbcs のパターンであり、subsample 暗号化の有無ではないため判定に使わない。
+  - `senc` の flags = 0x000002 で全 sample の subsample_count が 0 の入力は、`SampleEncryptionInfo` から「senc がない」場合と区別できない。どちらも `subsample_map = None` に正規化し、再構成した `senc` の flags が 0 になることを許容する。
+- `SampleEncryptionInfo::kid` と `constant_iv` が `Some` なら英語のエラーにし、素の CMAF packaging を使うよう促す。chunk 内で KID か constant IV が変わっているか、`seig` で実効値が tenc の既定値と異なるためである。
 - `LocmafChunk` の残りのフィールドの写像は 0476 のままである。CENC で追加の写像が要るのは `cenc` だけである。
-  - `sample_description_index` は保護された sample entry の index になる。`Encv` / `Enca` が stsd の 1 つ目にある前提で、0476 と同じく tfhd の値と trex の既定値から解決する。
+  - `sample_description_index` は保護された sample entry の index になる。`Encv` が stsd の 1 つ目にある前提で、0476 と同じく tfhd の値と trex の既定値から解決する。
   - `sample_flags` は sample ごとの 32 bit 全体で、CENC でも値の意味は変わらない。trun / tfhd / trex から 0476 と同じ規則で解決する。
   - `first_sample_flags` は trun の値であり、chunk の先頭 sample の flags として `sample_flags[0]` に入る。`LocmafChunk` に別の欄は要らない。
   - `sample_sizes` は暗号化後の sample の size である。demux した `data_size` をそのまま使う。
-- `encode_full` / `encode_delta` は `cenc` を field 9 / 11 / 13 / 15 / 16 として書き出す。per-sample 情報がない保護 chunk (cbcs の constant IV) は、`cenc` を `None` にしたうえで `tenc.default_per_sample_iv_size == 0` を満たす。`validate_chunk` の検証を通ること。
+- `encode_full` / `encode_delta` は `cenc` を field 9 / 11 / 13 / 15 / 16 として書き出す。どの field を出すかは §11.1 の emission rule と参照状態の差分で決まり、既存の `encode_full` / `encode_delta` に任せる。
 
 ### カタログ
 
-- 0470 の `CmsfContentProtection` / `CmsfDrmSystem` / `CmsfDrmUrl` を root の `contentProtections` に載せ、track の `contentProtectionRefIDs` から指す。0470 で追加する型をそのまま使う。
-- 0470 の `build_catalog` への追加は本 issue で行う。0476 の `CatalogVideoTrack` に `content_protections` と `content_protection_ref_ids` の欄を足す。
-  - `ref_id` は入力の init segment から一意に決まる値にする。同じ配信で 1 つだけ作るため、固定の文字列でよい (例: `"cenc"`)。
+- root の `contentProtections` はカタログ全体の値である。`CatalogContext` が保持し、`build_catalog_json` に渡す。track には `contentProtectionRefIDs` だけを載せる (CMSF-01 §4.1.1 は track level への重複を禁じる)。
+- 変更対象は次のとおりである。
+  - `src/msf/catalog_builder.rs` の `VideoTrackParams` に `content_protection_ref_ids: Option<Vec<String>>` を足し、`build_catalog` / `build_catalog_json` に `content_protections: &[CmsfContentProtection]` を渡す。
+  - `crates/moq-pub/src/pipeline.rs` の `CatalogContext` に `content_protections` を、`CatalogVideoTrack` に `content_protection_ref_ids` を足す。
+  - `crates/moq-pub/src/catalog.rs` の `CatalogParams` から両方を渡す。
+- `pssh` ごとに 1 つの `CmsfContentProtection` を作る。1 つの保護 track が Widevine / PlayReady のような複数 DRM を持つ場合、システムごとに要素を作り、`contentProtectionRefIDs` は全要素の `refID` を並べる。
+  - `ref_id` は `cp-{index}` のような配信内で一意な値にする。システム ID を含めてもよいが、同じ system ID の `pssh` が複数ある場合は 1 つにまとめる (先頭を使い、英語の警告を出す)。
   - `default_kids` は `tenc.default_kid` を `8-4-4-4-12` の UUID 表記にした 1 要素にする。
-  - `scheme` は `schm.scheme_type` が `cenc` なら `cenc`、`cbcs` なら `cbcs` にする。それ以外 (`cbc1` / `cens`) は CMSF §4.1.1.3 の許容値にないため、英語のエラーにする。LOCMAF §13.1 は scheme-agnostic だが、カタログで通知できるのは CMSF の 2 値だけである。
-  - `drm_system` は `pssh` の `system_id` から作る。`pssh` が複数ある場合は先頭の 1 つを使い、英語の警告を出す。`pssh` がない場合は `system_id` を全ゼロにした 1 要素にする。CMSF §4.1.1.4 は `drmSystem` を必須とするが、`pssh` を持たない保護 track もあり得るため、値の決め方を実装時に確定する。
-  - `pssh` は init segment の `pssh` box の bytes を Base64 にした値にする。CMSF §4.1.1.4.5 は Base64 の `pssh` box を要求する。
-  - `laURL` / `certURL` は入力から得られないため載せない。`system_id` が FairPlay で `certURL` がない場合、0470 の検証が `InvalidCatalog` にする。FairPlay の入力は本 issue の範囲外とし、英語のエラーで起動を失敗させる。
+  - `scheme` は `schm.scheme_type` が `cenc` なら `cenc`、`cbcs` なら `cbcs` にする。それ以外 (`cbc1` / `cens`) は CMSF §4.1.1.3 の許容値にないため、英語のエラーにする。
+  - `drm_system.system_id` は `pssh` の `system_id` から作る。`la_url` / `cert_url` は入力から得られないため `None` にする。
+  - `pssh` は `PsshBox` を再エンコードした box の bytes を Base64 にした値にする。CMSF §4.1.1.4.5 の値は Base64 の PSSH box である。
+  - `pssh` を持たない保護 track は英語のエラーにする。`drmSystem.systemID` を通知できないため、実在しない UUID (全ゼロなど) を送らない。
+  - FairPlay の `pssh` は英語のエラーにする。0470 は FairPlay の `certURL` を必須とするが、`certURL` を入力から得られないためである。
 - `contentProtectionRefIDs` は保護された track にだけ載せる。平文の track では `None` にする。
 - 0470 の decode / encode の往復は、本 issue で作ったカタログで確かめる。
 
-### 入力と検証
-
-- `--input-cmaf` の入力の前提に、次を加える。
-  - moov の trak が 1 つであること (0476 のまま)。
-  - 保護された track では、stsd の entry が `Encv` / `Enca` の 1 つだけで、`sinf` に `schm` と `schi.tenc` があること。
-  - `tenc.default_is_protected == 1` であること。0 の `tenc` を持つ `Encv` / `Enca` は英語のエラーにする。
-  - `sgpd` / `sbgp` を持つ init segment と、chunk 内で KID が変わる入力は拒否する (§4.1, §13.2)。検出は `SampleEncryptionInfo::kid` が `Some` になることと、demux した sample entry の `sinf` の変化で行う。
-- 保護された track の Object は、暗号化された mdat payload をそのまま運ぶ。復号は行わない。
-- 平文の track は 0476 の挙動を変えない。`tenc` を持たない入力では `LocmafChunk::cenc` を `None` にし、`validate_chunk` の `CencOnUnprotectedTrack` を踏まない。
-
 ### テスト
 
-- `Fmp4SegmentMuxer` で保護された CMAF chunk を組み立て、`--input-cmaf` の経路に入れて LOCMAF の Object を作る。muxer は `Sample::encryption_info` から `senc` / `saiz` / `saio` を書き、`tenc` を init segment に書く。
+- `Fmp4SegmentMuxer` で保護された CMAF chunk を組み立て、`--input-cmaf` の経路に入れて LOCMAF の Object を作る。
+  - `Encv` の sample entry に `sinf` / `schm` / `schi` / `tenc` を組み立てて渡す。`tenc` は `encryption_info` ではなく sample entry から init segment に書かれる。
+  - init segment の `pssh` は `SegmentMuxerOptions::pssh_boxes` で渡す。
   - per-sample IV (cenc、`default_per_sample_iv_size` が 8 と 16) と constant IV (cbcs、`default_per_sample_iv_size` が 0) の両方を固定する。
-  - subsample map あり / なしの両方を固定する。
-- 組み立てた Object を `LocmafObject::decode` → `LocmafGroupState::apply` に通し、得た `LocmafChunk` の `cenc` が入力の `SampleEncryptionInfo` と一致することを固定する。`per_sample_iv_size` / `initialization_vectors` / `subsample_map` の 3 つを比べる。
+  - subsample map あり / なしの両方を固定する。cbcs で subsample map を持つケースも含める。
+  - 複数 `pssh` (Widevine と PlayReady) を持つ入力を固定し、カタログに 2 要素ができて両方が `contentProtectionRefIDs` から参照されることを確かめる。
+- 組み立てた Object を `LocmafObject::decode` → `LocmafGroupState::apply` に通し、得た `LocmafChunk` の `cenc` を入力と比べる。比較は 3 状態で分ける。
+  - per-sample IV あり: `per_sample_iv_size` / `initialization_vectors` / `subsample_map` の 3 つを比べる。
+  - per-sample IV なしで subsample あり: `per_sample_iv_size == 0` と `subsample_map` を比べる。
+  - per-sample IV なしで subsample なし: `cenc == None` を確かめる。
 - `LocmafChunk::reconstruct` で CMAF chunk を組み立て、`Fmp4SegmentDemuxer::handle_media_segment` に戻して `Sample::encryption_info` が一致することを固定する。0475 の `reconstruct` が `senc` / `saiz` / `saio` を再構成するため、往復で値が保たれることを確かめられる。
-- カタログの JSON が root の `contentProtections` と track の `contentProtectionRefIDs` を持ち、`MsfCatalog` の decode で往復できることを固定する。
+- カタログの JSON が root の `contentProtections` と track の `contentProtectionRefIDs` を持ち、`MsfCatalog` の decode / encode で往復できることを固定する。entry の `refID` / `defaultKID` / `scheme` / `systemID` / `pssh` の値も確かめる。
 - 次の不正が英語のエラーになることを固定する。
   - `schm` がない保護 sample entry
-  - `tenc` のない保護 sample entry
+  - `tenc` がない保護 sample entry
+  - `tenc.default_is_protected == 0` の `Encv`
   - `scheme_type` が `cenc` / `cbcs` 以外
-  - chunk 内で KID が変わる入力
+  - `pssh` がない入力
+  - FairPlay の `pssh`
+  - `sgpd` / `sbgp` / `subs` を持つ init segment
+  - media segment のトップレベル / moof / traf の `pssh`
+  - chunk 内で KID か constant IV が変わる入力
   - `iv` の長さが sample ごとに違う入力
+- `iv` の長さが sample ごとに違う入力は、fMP4 の `tenc` と `senc` の構造からは作れない。`SampleEncryptionInfo` を手で組み立てた単体テストで固定する。
 
 ## 完了条件
 
-- 保護された CMAF chunk (`Encv` / `Enca` + `sinf` / `schm` / `schi` / `tenc`) を `--input-cmaf` で読み、LOCMAF で配信できること。
-- `LocmafTencDefaults` が `tenc` の `default_is_protected` / `default_per_sample_iv_size` / `default_constant_iv` / `default_kid` / `default_crypt_byte_block` / `default_skip_byte_block` と `schm` の `scheme_type` を写していること。
-- `LocmafChunk::cenc` が `SampleEncryptionInfo` の `iv` / `subsamples` から作られ、`per_sample_iv_size` / `initialization_vectors` / `subsample_map` が一致すること。
-- カタログが root の `contentProtections` と track の `contentProtectionRefIDs` を持ち、`MsfCatalog` の decode / encode で往復できること。
+- 保護された CMAF chunk (`Encv` + `sinf` / `schm` / `schi` / `tenc`) を `--input-cmaf` で読み、LOCMAF で配信できること。`Enca` は対象外であること。
+- `LocmafTencDefaults` が `tenc` の `default_is_protected` / `default_per_sample_iv_size` / `default_kid` / `default_crypt_byte_block` / `default_skip_byte_block` と `schm` の `scheme_type` を写し、`default_constant_iv` の `None` を空の `Vec` にしていること。
+- `LocmafChunk::cenc` が `SampleEncryptionInfo` の `iv` / `subsamples` から作られ、per-sample IV あり / subsample のみ / 補助情報なしの 3 状態で正しく一致すること。
+- カタログが root の `contentProtections` と track の `contentProtectionRefIDs` を持ち、`MsfCatalog` の decode / encode で往復できること。`refID` が一意で規則どおりであり、`defaultKID` / `scheme` / `systemID` / `pssh` が入力と一致すること。
+- 複数 `pssh` を持つ入力で、システムごとに 1 つの `CmsfContentProtection` ができ、track が全 `refID` を参照すること。
 - `Fmp4SegmentMuxer` で作った暗号化 CMAF chunk を入力し、LOCMAF で配信し、`LocmafObject::decode` / `LocmafGroupState::apply` / `LocmafChunk::reconstruct` で `LocmafChunk` に戻したとき CENC の値が一致すること。constant IV (cbcs) と per-sample IV (cenc、8 と 16 の両方) の両方を固定すること。
+- 上記の不正入力 (`schm` / `tenc` の欠如、`default_is_protected == 0`、`scheme_type` が `cenc` / `cbcs` 以外、`pssh` なし、FairPlay、`sgpd` / `sbgp` / `subs`、media segment のトップレベル / moof / traf の `pssh`、KID / constant IV の変更、`iv` の長さの不一致) が英語のエラーになること。
 - 平文の track の挙動が 0476 から変わらないこと。
-- `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+- 設計方針のテスト節に挙げたテストを `crates/moq-pub` の単体テストと CLI のテストに追加し、含めて `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
