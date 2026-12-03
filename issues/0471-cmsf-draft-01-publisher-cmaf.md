@@ -106,7 +106,7 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
 ### CLI と Object の形
 
 - CLI に `--packaging <loc|cmaf>` を追加する。既定は `loc` である。cmaf は、moq-pub が扱う全 codec (AV1 / H.264 / H.265 / VP8 / VP9 / Opus / AAC) を対象にする。
-  - 0476 が追加する `--input-cmaf` は packaging を `locmaf` に固定する。`--input-cmaf` と `--packaging` の併用は英語のエラーにする。`--packaging` の値集合に `locmaf` を含めない (`--input-cmaf` だけが locmaf を選ぶ)。
+  - 0476 が追加する `--input-cmaf` は packaging を `locmaf` に固定する。`--input-cmaf` と `--packaging` の併用は英語のエラーにする。`--packaging` の値集合に `locmaf` を含めない (`--input-cmaf` と、0480 が追加する `--input-cmaf-audio` が locmaf を選ぶ)。
 - cmaf の Object は 1 sample 分の CMAF chunk とし、LOC と同じく 1 sample を 1 Object にする。
   - 映像は 1 GOP を 1 Group とし、Group 先頭の Object を keyframe にする。Group の境界と CMAF Fragment の境界は一致する。
     - CMSF §3.4 が求めるのは「Group が SAP type 1 か 2 の Object で始まること」であり、SAP type 2 は先行ピクチャを許すため keyframe より広い。
