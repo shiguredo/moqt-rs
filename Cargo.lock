@@ -887,6 +887,7 @@ dependencies = [
 name = "moq-pub"
 version = "2026.0.0"
 dependencies = [
+ "base64ct",
  "bytes",
  "happy-eyeballs",
  "moq-codec",

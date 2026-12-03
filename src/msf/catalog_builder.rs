@@ -7,12 +7,14 @@
 //! LOCMAF packaging のトラックには、CMAF Header (ftyp + moov) を `inline` の initDataList
 //! entry として運び、`packagingMetadata` に version を載せる
 //! (draft-einarsson-moq-locmaf-02 §5 / §6)。
+//! CENC で保護されたトラックでは、DRM システムごとの `contentProtections` entry を root に
+//! 載せ、track の `contentProtectionRefIDs` から参照する (draft-ietf-moq-cmsf-01 §4.1)。
 //!
 //! Sans I/O である。送信は行わず、カタログの組み立てと JSON へのエンコードだけを行う。
 //! 送信は呼び出し側が担う。
 
 use alloc::format;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -20,8 +22,8 @@ use crate::error::MessageError;
 use crate::loc::{PROP_AUDIO_CONFIG, PROP_VIDEO_CONFIG};
 use crate::locmaf::LOCMAF_VERSION;
 use crate::msf::{
-    MSF_VERSION, MsfAuthInfo, MsfCatalog, MsfCatalogDocument, MsfCompression, MsfInitData,
-    MsfInitDataKind, MsfPackaging, MsfTrack, StreamMapping,
+    CmsfContentProtection, MSF_VERSION, MsfAuthInfo, MsfCatalog, MsfCatalogDocument,
+    MsfCompression, MsfInitData, MsfInitDataKind, MsfPackaging, MsfTrack, StreamMapping,
 };
 use base64ct::{Base64, Encoding};
 
@@ -103,6 +105,11 @@ pub struct VideoTrackParams<'a> {
     /// 載せる track には、draft-ietf-moq-msf-02 §12.2 (Initialization properties) の MUST に
     /// 従い、type `object-property` の initDataList entry を指す initRef を載せる。
     pub video_config_in_objects: bool,
+    /// このトラックが参照する Content Protection エントリの `refID`
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された track は
+    /// root の `contentProtections` の entry を `refID` で参照する。平文の track は `None`。
+    pub content_protection_ref_ids: Option<Vec<String>>,
 }
 
 /// 音声トラックの catalog 情報
@@ -180,12 +187,15 @@ fn auth_info_for_cat_tokens(cat_tokens: &[Vec<u8>]) -> Option<Vec<MsfAuthInfo>> 
 /// 構築せずにエラーを返す。
 /// `auth_info` は track 単位のフィールドのため、載せるときは全ての track に同じ値を載せる
 /// (draft-ietf-moq-msf-02 §5.2.42 (Authorization Info))。
+/// `content_protections` はカタログ全体の値であり、track には `refID` だけを載せる
+/// (draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2)。
 /// draft-ietf-moq-msf-02 §5 (Catalog)
 fn build_catalog(
     video: Option<&VideoTrackParams<'_>>,
     audio: Option<&AudioTrackParams<'_>>,
     sync: CatalogSyncParams,
     auth_info: Option<&[MsfAuthInfo]>,
+    content_protections: &[CmsfContentProtection],
 ) -> Result<MsfCatalogDocument, MessageError> {
     let mut tracks = Vec::new();
     // draft-ietf-moq-msf-02 §12.2 (Initialization properties): 初期化データを Object property で
@@ -207,6 +217,9 @@ fn build_catalog(
         track.target_latency = Some(sync.target_latency_ms);
         track.render_group = Some(sync.render_group);
         track.auth_info = auth_info.map(|infos| infos.to_vec());
+        // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された
+        // track だけが root の entry を参照する。平文の track では None のままにする。
+        track.content_protection_ref_ids = v.content_protection_ref_ids.clone();
         match v.packaging {
             MsfPackaging::Loc => {
                 track.framerate = v.fps.map(f64::from);
@@ -314,7 +327,7 @@ fn build_catalog(
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
         init_data_list,
-        content_protections: Vec::new(),
+        content_protections: content_protections.to_vec(),
     }))
 }
 
@@ -348,6 +361,8 @@ fn inline_init_data(id: &str, init_segment: &[u8]) -> MsfInitData {
 /// track の authInfo は渡した C4M 認可トークンから作るため、GOAWAY 移行で移行先の `cat` が
 /// 変わったときは新しいトークンで呼び直す
 /// (draft-ietf-moq-msf-02 §5.2.42 (Authorization Info) / §5.2.43 (Token Delivery via URI))。
+/// `content_protections` はカタログ root に載せる Content Protection であり、保護された
+/// track を持つ配信だけが空でない値を持つ (draft-ietf-moq-cmsf-01 §4.1.1)。
 /// 送信は行わない (送信は呼び出し側が担う)。
 /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
 /// draft-ietf-moq-msf-02 §5 (Catalog)
@@ -356,9 +371,16 @@ pub fn build_catalog_json(
     audio: Option<&AudioTrackParams<'_>>,
     sync: CatalogSyncParams,
     cat_tokens: &[Vec<u8>],
+    content_protections: &[CmsfContentProtection],
 ) -> Result<Vec<u8>, MessageError> {
     let auth_info = auth_info_for_cat_tokens(cat_tokens);
-    let catalog = build_catalog(video, audio, sync, auth_info.as_deref())?;
+    let catalog = build_catalog(
+        video,
+        audio,
+        sync,
+        auth_info.as_deref(),
+        content_protections,
+    )?;
     catalog.encode(MsfCompression::None)
 }
 
@@ -372,6 +394,7 @@ pub const CATALOG_PUBLISHER_PRIORITY: u8 = 64;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msf::{CmsfDrmSystem, CmsfScheme};
     use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -416,6 +439,7 @@ mod tests {
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
             video_config_in_objects: true,
+            content_protection_ref_ids: None,
         };
         let audio = AudioTrackParams {
             track_name: "audio",
@@ -428,7 +452,7 @@ mod tests {
             audio_config_in_objects: true,
             bitrate: 128,
         };
-        let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None)
+        let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None, &[])
             .expect("カタログを構築できること");
         catalog
             .encode(MsfCompression::None)
@@ -456,6 +480,7 @@ mod tests {
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
             video_config_in_objects: true,
+            content_protection_ref_ids: None,
         };
         let audio = AudioTrackParams {
             track_name: "audio",
@@ -468,7 +493,7 @@ mod tests {
             audio_config_in_objects: true,
             bitrate: 64,
         };
-        let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None)
+        let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None, &[])
             .expect("カタログを構築できること");
         let encoded = catalog
             .encode(MsfCompression::None)
@@ -536,8 +561,9 @@ mod tests {
                 max_group_duration_ms: None,
                 stream_mapping: mapping,
                 video_config_in_objects: true,
+                content_protection_ref_ids: None,
             };
-            let catalog = build_catalog(Some(&video), None, TEST_SYNC, None)
+            let catalog = build_catalog(Some(&video), None, TEST_SYNC, None, &[])
                 .expect("カタログを構築できること");
             let MsfCatalogDocument::Full(full) = catalog else {
                 panic!("publisher は Full カタログを送ること");
@@ -578,9 +604,10 @@ mod tests {
             max_group_duration_ms: Some(2_034),
             stream_mapping: StreamMapping::Group,
             video_config_in_objects: true,
+            content_protection_ref_ids: None,
         };
-        let catalog =
-            build_catalog(Some(&video), None, TEST_SYNC, None).expect("カタログを構築できること");
+        let catalog = build_catalog(Some(&video), None, TEST_SYNC, None, &[])
+            .expect("カタログを構築できること");
         let encoded = catalog
             .encode(MsfCompression::None)
             .expect("publisher のカタログが encode に成功すること");
@@ -603,8 +630,8 @@ mod tests {
 
         // Group 長を宣言できない経路 (MP4 パススルー) ではどちらも載せない
         video.max_group_duration_ms = None;
-        let catalog =
-            build_catalog(Some(&video), None, TEST_SYNC, None).expect("カタログを構築できること");
+        let catalog = build_catalog(Some(&video), None, TEST_SYNC, None, &[])
+            .expect("カタログを構築できること");
         let encoded = catalog
             .encode(MsfCompression::None)
             .expect("publisher のカタログが encode に成功すること");
@@ -641,8 +668,8 @@ mod tests {
             audio_config_in_objects: true,
             bitrate: 64,
         };
-        let catalog =
-            build_catalog(None, Some(&audio), TEST_SYNC, None).expect("カタログを構築できること");
+        let catalog = build_catalog(None, Some(&audio), TEST_SYNC, None, &[])
+            .expect("カタログを構築できること");
         catalog
             .encode(MsfCompression::None)
             .expect("AAC-LC の audio codec でも encode に成功すること");
@@ -667,6 +694,7 @@ mod tests {
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
             video_config_in_objects: true,
+            content_protection_ref_ids: None,
         };
         let audio = AudioTrackParams {
             track_name: "audio",
@@ -679,7 +707,7 @@ mod tests {
             audio_config_in_objects: true,
             bitrate: 128,
         };
-        let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None)
+        let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None, &[])
             .expect("カタログを構築できること");
         let encoded = catalog
             .encode(MsfCompression::None)
@@ -700,8 +728,8 @@ mod tests {
             "音声トラックに role 'audio' が載ること"
         );
         // 映像だけ・音声だけのカタログでも role が載ること
-        let video_only =
-            build_catalog(Some(&video), None, TEST_SYNC, None).expect("カタログを構築できること");
+        let video_only = build_catalog(Some(&video), None, TEST_SYNC, None, &[])
+            .expect("カタログを構築できること");
         let MsfCatalogDocument::Full(full) = video_only
             .encode(MsfCompression::None)
             .and_then(|encoded| MsfCatalogDocument::decode(&encoded, MsfCompression::None))
@@ -714,8 +742,8 @@ mod tests {
             Some(MSF_ROLE_VIDEO),
             "映像のみのカタログにも role が載ること"
         );
-        let audio_only =
-            build_catalog(None, Some(&audio), TEST_SYNC, None).expect("カタログを構築できること");
+        let audio_only = build_catalog(None, Some(&audio), TEST_SYNC, None, &[])
+            .expect("カタログを構築できること");
         let MsfCatalogDocument::Full(full) = audio_only
             .encode(MsfCompression::None)
             .and_then(|encoded| MsfCatalogDocument::decode(&encoded, MsfCompression::None))
@@ -755,8 +783,9 @@ mod tests {
                 max_group_duration_ms: None,
                 stream_mapping: StreamMapping::Group,
                 video_config_in_objects: true,
+                content_protection_ref_ids: None,
             };
-            let catalog = build_catalog(Some(&video), None, TEST_SYNC, None)
+            let catalog = build_catalog(Some(&video), None, TEST_SYNC, None, &[])
                 .expect("カタログを構築できること");
             catalog
                 .encode(MsfCompression::None)
@@ -785,6 +814,7 @@ mod tests {
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
             video_config_in_objects: true,
+            content_protection_ref_ids: None,
         };
         let audio = AudioTrackParams {
             track_name: "audio",
@@ -798,7 +828,7 @@ mod tests {
             audio_config_in_objects: true,
         };
         let MsfCatalogDocument::Full(catalog) =
-            build_catalog(Some(&video), Some(&audio), TEST_SYNC, None)
+            build_catalog(Some(&video), Some(&audio), TEST_SYNC, None, &[])
                 .expect("カタログを構築できること")
         else {
             panic!("独立カタログが期待される");
@@ -861,9 +891,11 @@ mod tests {
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
             video_config_in_objects: false,
+            content_protection_ref_ids: None,
         };
         let MsfCatalogDocument::Full(catalog) =
-            build_catalog(Some(&video), None, TEST_SYNC, None).expect("カタログを構築できること")
+            build_catalog(Some(&video), None, TEST_SYNC, None, &[])
+                .expect("カタログを構築できること")
         else {
             panic!("独立カタログが期待される");
         };
@@ -881,7 +913,7 @@ mod tests {
     #[test]
     fn empty_catalog_is_rejected() {
         assert!(
-            build_catalog(None, None, TEST_SYNC, None).is_err(),
+            build_catalog(None, None, TEST_SYNC, None, &[]).is_err(),
             "トラックが 1 つも無い場合はエラーになること"
         );
     }
@@ -929,7 +961,7 @@ mod tests {
         };
 
         // cat が無ければ authInfo を載せない
-        let without_tokens = build_catalog_json(None, Some(&audio), TEST_SYNC, &[])
+        let without_tokens = build_catalog_json(None, Some(&audio), TEST_SYNC, &[], &[])
             .expect("cat 無しでもカタログを組み立てられること");
         let decoded = MsfCatalogDocument::decode(&without_tokens, MsfCompression::None)
             .expect("組み立てたカタログを decode できること");
@@ -943,7 +975,7 @@ mod tests {
 
         // cat があれば authInfo を載せる
         let tokens = vec![b"publisher-token".to_vec()];
-        let with_tokens = build_catalog_json(None, Some(&audio), TEST_SYNC, &tokens)
+        let with_tokens = build_catalog_json(None, Some(&audio), TEST_SYNC, &tokens, &[])
             .expect("cat 有りでもカタログを組み立てられること");
         let decoded = MsfCatalogDocument::decode(&with_tokens, MsfCompression::None)
             .expect("組み立てたカタログを decode できること");
@@ -990,6 +1022,7 @@ mod tests {
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
             video_config_in_objects: true,
+            content_protection_ref_ids: None,
         };
         let audio = AudioTrackParams {
             track_name: "audio",
@@ -1004,7 +1037,7 @@ mod tests {
         };
 
         // cat が無い場合は authInfo を載せない
-        let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None)
+        let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None, &[])
             .expect("カタログを構築できること");
         let MsfCatalogDocument::Full(full) = catalog else {
             panic!("publisher は Full カタログを送ること");
@@ -1022,6 +1055,7 @@ mod tests {
             Some(&audio),
             TEST_SYNC,
             Some(auth_info.as_slice()),
+            &[],
         )
         .expect("カタログを構築できること");
         let encoded = catalog
@@ -1083,8 +1117,9 @@ mod tests {
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
             video_config_in_objects: true,
+            content_protection_ref_ids: None,
         };
-        let json = build_catalog_json(Some(&video), None, TEST_SYNC, &[])
+        let json = build_catalog_json(Some(&video), None, TEST_SYNC, &[], &[])
             .expect("v02 の namespace でカタログを組み立てられること");
         let text = String::from_utf8(json.clone()).expect("JSON は UTF-8 であること");
         assert!(
@@ -1126,7 +1161,7 @@ mod tests {
             bitrate: 64,
         };
         assert!(
-            build_catalog_json(None, Some(&audio), TEST_SYNC, &[]).is_err(),
+            build_catalog_json(None, Some(&audio), TEST_SYNC, &[], &[]).is_err(),
             "空の field を含む namespace をカタログに書かないこと"
         );
     }
@@ -1158,7 +1193,7 @@ mod tests {
             audio_config_in_objects: true,
             bitrate: 64,
         };
-        let json = build_catalog_json(None, Some(&audio), TEST_SYNC, &[])
+        let json = build_catalog_json(None, Some(&audio), TEST_SYNC, &[], &[])
             .expect("変換した namespace でカタログを組み立てられること");
         let decoded = MsfCatalogDocument::decode(&json, crate::msf::MsfCompression::None)
             .expect("テストフィクスチャの前提条件を満たす");
@@ -1202,8 +1237,9 @@ mod tests {
             max_group_duration_ms: Some(2_000),
             stream_mapping: StreamMapping::Object,
             video_config_in_objects: true,
+            content_protection_ref_ids: None,
         };
-        let catalog = build_catalog(Some(&video), None, TEST_SYNC, None)
+        let catalog = build_catalog(Some(&video), None, TEST_SYNC, None, &[])
             .expect("locmaf のカタログを構築できること");
         let MsfCatalogDocument::Full(full) = &catalog else {
             panic!("publisher は Full カタログを送ること");
@@ -1322,10 +1358,121 @@ mod tests {
             max_group_duration_ms: None,
             stream_mapping: StreamMapping::Group,
             video_config_in_objects: true,
+            content_protection_ref_ids: None,
         };
         assert!(
-            build_catalog(Some(&video), None, TEST_SYNC, None).is_err(),
+            build_catalog(Some(&video), None, TEST_SYNC, None, &[]).is_err(),
             "CMAF Header の無い locmaf の track はエラーになること"
+        );
+    }
+
+    /// 保護された track のカタログが root の contentProtections と track の
+    /// contentProtectionRefIDs を載せ、decode / encode を往復できること
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): 各要素は refID / defaultKID /
+    /// scheme / drmSystem を持ち、track level への重複は禁止される。§4.1.2 (Content
+    /// Protection Reference IDs): track は root の entry を refID で参照する。平文の track は
+    /// どちらも持たない。
+    #[test]
+    fn protected_track_catalog_carries_content_protections() {
+        let widevine_pssh = Base64::encode_string(&[0x00, 0x00, 0x00, 0x10]);
+        let content_protections = vec![
+            CmsfContentProtection {
+                ref_id: "cp-0".to_string(),
+                default_kids: vec!["11111111-1111-1111-1111-111111111111".to_string()],
+                scheme: CmsfScheme::Cenc,
+                drm_system: CmsfDrmSystem {
+                    system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".to_string(),
+                    la_url: None,
+                    cert_url: None,
+                    pssh: Some(widevine_pssh.clone()),
+                },
+            },
+            CmsfContentProtection {
+                ref_id: "cp-1".to_string(),
+                default_kids: vec!["22222222-2222-2222-2222-222222222222".to_string()],
+                scheme: CmsfScheme::Cbcs,
+                drm_system: CmsfDrmSystem {
+                    system_id: "9a04f079-9840-4286-ab92-e65be0885f95".to_string(),
+                    la_url: None,
+                    cert_url: None,
+                    pssh: Some(widevine_pssh.clone()),
+                },
+            },
+        ];
+        let init_segment = b"ftypcmfcmoov".to_vec();
+        let video = VideoTrackParams {
+            track_name: "video",
+            packaging: MsfPackaging::Locmaf,
+            init_segment: Some(&init_segment),
+            namespace: "moq-example",
+            codec: TEST_AVC_CATALOG_CODEC_STRING,
+            width: 1280,
+            height: 720,
+            fps: None,
+            bitrate: 5_000,
+            max_group_duration_ms: None,
+            stream_mapping: StreamMapping::Group,
+            video_config_in_objects: false,
+            content_protection_ref_ids: Some(vec!["cp-0".to_string(), "cp-1".to_string()]),
+        };
+        let catalog = build_catalog(Some(&video), None, TEST_SYNC, None, &content_protections)
+            .expect("保護された track のカタログを構築できること");
+        let encoded = catalog
+            .encode(MsfCompression::None)
+            .expect("保護された track のカタログが encode に成功すること");
+        let text = String::from_utf8(encoded.clone()).expect("カタログは UTF-8 の JSON であること");
+        assert!(
+            text.contains(r#""contentProtections""#),
+            "root に contentProtections が載ること: {text}"
+        );
+        assert!(
+            text.contains(r#""contentProtectionRefIDs":["cp-0","cp-1"]"#),
+            "track が全 entry の refID を参照すること: {text}"
+        );
+
+        let decoded = MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+            .expect("encode したカタログを decode できること");
+        let MsfCatalogDocument::Full(full) = &decoded else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        assert_eq!(
+            full.content_protections.as_slice(),
+            content_protections.as_slice(),
+            "root の entry が入力と一致すること"
+        );
+        assert_eq!(
+            full.tracks[0].content_protection_ref_ids.as_deref(),
+            Some(["cp-0".to_string(), "cp-1".to_string()].as_slice()),
+            "track の contentProtectionRefIDs が往復で保たれること"
+        );
+        assert_eq!(
+            full.content_protections[0].drm_system.pssh.as_deref(),
+            Some(widevine_pssh.as_str()),
+            "pssh が往復で保たれること"
+        );
+        // decode したカタログをもう一度 encode できること
+        decoded
+            .encode(MsfCompression::None)
+            .expect("decode したカタログを再び encode できること");
+
+        // 平文の track は contentProtectionRefIDs を持たない
+        let plain = VideoTrackParams {
+            content_protection_ref_ids: None,
+            ..video
+        };
+        let catalog = build_catalog(Some(&plain), None, TEST_SYNC, None, &[])
+            .expect("平文の track のカタログを構築できること");
+        let MsfCatalogDocument::Full(full) = catalog else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        assert!(
+            full.tracks[0].content_protection_ref_ids.is_none(),
+            "平文の track は contentProtectionRefIDs を持たないこと"
+        );
+        assert!(
+            full.content_protections.is_empty(),
+            "平文の配信は contentProtections を持たないこと"
         );
     }
 }

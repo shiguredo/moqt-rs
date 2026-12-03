@@ -7,6 +7,7 @@
 use shiguredo_moqt::loc::LocProperties;
 use shiguredo_moqt::message::common::Location;
 use shiguredo_moqt::message_parameter::{LocationFilter, LocationFilterContext};
+use shiguredo_moqt::msf::CmsfContentProtection;
 use shiguredo_moqt::msf::catalog_builder::{
     AudioTrackParams, CATALOG_PUBLISHER_PRIORITY, CatalogSyncParams, VideoTrackParams,
     build_catalog_json,
@@ -43,6 +44,11 @@ pub struct CatalogParams<'a> {
     /// SETUP の AUTHORIZATION TOKEN (0x03) として送るトークンであり、空でないときは
     /// 映像 / 音声の track に authInfo を載せる (draft-ietf-moq-msf-02 §5.2.42)。
     pub cat_tokens: &'a [Vec<u8>],
+    /// カタログ root に載せる Content Protection
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): 保護された track を持つ配信は、
+    /// root の配列に DRM システムごとの entry を載せる。平文の配信では空。
+    pub content_protections: &'a [CmsfContentProtection],
     pub video: Option<VideoTrackParams<'a>>,
     pub audio: Option<AudioTrackParams<'a>>,
 }
@@ -63,6 +69,7 @@ pub async fn send_catalog(params: CatalogParams<'_>) -> Result<Vec<u8>> {
         params.audio.as_ref(),
         params.sync,
         params.cat_tokens,
+        params.content_protections,
     )?;
     tracing::info!(
         "Sending MSF catalog ({} bytes): {}",

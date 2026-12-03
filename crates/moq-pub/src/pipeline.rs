@@ -24,6 +24,7 @@ use shiguredo_moqt::{
     message::common::Location,
     message::common::TrackNamespace,
     message_parameter::{LocationFilter, LocationFilterContext, MessageParameters},
+    msf::CmsfContentProtection,
     msf::MSF_CATALOG_TRACK_NAME,
     msf::MsfPackaging,
     msf::StreamMapping,
@@ -413,6 +414,11 @@ struct CatalogContext {
     video: Option<CatalogVideoTrack>,
     /// カタログに載せる音声トラック (音声を配信しない場合は `None`)
     audio: Option<CatalogAudioTrack>,
+    /// カタログ root に載せる Content Protection
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): 保護された track を持つ配信は、
+    /// root の配列に DRM システムごとの entry を載せる。平文の配信では空。
+    content_protections: Vec<CmsfContentProtection>,
 }
 
 /// カタログに載せる映像トラックの値
@@ -444,6 +450,11 @@ struct CatalogVideoTrack {
     stream_mapping: StreamMapping,
     /// キーフレームの Object に Video Config を載せるか (catalog の initRef の判定に使う)
     video_config_in_objects: bool,
+    /// この track が参照する Content Protection エントリの `refID`
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された track だけが
+    /// root の entry を参照する。平文の track は `None`。
+    content_protection_ref_ids: Option<Vec<String>>,
 }
 
 /// カタログに載せる音声トラックの値
@@ -486,6 +497,7 @@ impl CatalogContext {
             max_group_duration_ms: video.max_group_duration_ms,
             stream_mapping: video.stream_mapping,
             video_config_in_objects: video.video_config_in_objects,
+            content_protection_ref_ids: video.content_protection_ref_ids.clone(),
         });
         let audio = self.audio.as_ref().map(|audio| AudioTrackParams {
             track_name: AUDIO_TRACK_NAME,
@@ -507,8 +519,14 @@ impl CatalogContext {
     /// 送信は行わない (送信は [`catalog::send_catalog`] / [`republish_catalog_at_group`])。
     fn json(&self, cat_tokens: &[Vec<u8>]) -> Result<Vec<u8>> {
         let (video, audio) = self.track_params();
-        build_catalog_json(video.as_ref(), audio.as_ref(), self.sync, cat_tokens)
-            .map_err(Error::from)
+        build_catalog_json(
+            video.as_ref(),
+            audio.as_ref(),
+            self.sync,
+            cat_tokens,
+            &self.content_protections,
+        )
+        .map_err(Error::from)
     }
 }
 
@@ -550,6 +568,8 @@ fn catalog_video_track(
         max_group_duration_ms: Some(catalog_max_duration_ms(fps, gop_duration_ms)),
         stream_mapping,
         video_config_in_objects,
+        // エンコーダ経路は CENC で保護しない
+        content_protection_ref_ids: None,
     }
 }
 
@@ -575,6 +595,7 @@ fn catalog_params<'a>(
         start_location,
         sync: context.sync,
         cat_tokens,
+        content_protections: &context.content_protections,
         video,
         audio,
     }
@@ -5114,6 +5135,11 @@ struct CatalogTracks {
     video: Option<CatalogVideoTrack>,
     /// カタログに載せる音声トラック (音声を配信しない場合は `None`)
     audio: Option<CatalogAudioTrack>,
+    /// カタログ root に載せる Content Protection
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): CENC で保護された CMAF 入力を
+    /// 配信するときだけ、CMAF Header の pssh から組み立てた entry を持つ。
+    content_protections: Vec<CmsfContentProtection>,
 }
 
 /// カタログに載せる映像 / 音声トラックを組み立てる
@@ -5148,6 +5174,11 @@ fn prepare_catalog_tracks(
                 stream_mapping: config.stream_mapping,
                 // LOCMAF の Object に Video Config を載せない
                 video_config_in_objects: false,
+                // 保護された CMAF 入力では、CMAF Header の pssh から作った
+                // Content Protection の entry を参照する (draft-ietf-moq-cmsf-01 §4.1.2)
+                content_protection_ref_ids: reader
+                    .content_protection_ref_ids()
+                    .map(<[String]>::to_vec),
             })
         } else {
             match (&inputs.mp4_reader, video.encoder.as_ref()) {
@@ -5169,6 +5200,8 @@ fn prepare_catalog_tracks(
                         // MP4 パススルーが扱う avc1 / hvc1 / hev1 / av01 は、sample entry の構成情報を
                         // キーフレームの Object に Video Config として載せる
                         video_config_in_objects: true,
+                        // MP4 パススルーは CENC で保護しない
+                        content_protection_ref_ids: None,
                     })
                 }
                 (None, Some(enc)) => Some(catalog_video_track(
@@ -5194,6 +5227,12 @@ fn prepare_catalog_tracks(
             // Opus (OpusHead) / AAC (AudioSpecificConfig) とも、Audio Config を Object に載せる
             audio_config_in_objects: true,
         }),
+        // 保護された CMAF 入力だけが Content Protection を持つ
+        content_protections: inputs
+            .cmaf_reader
+            .as_ref()
+            .map(|reader| reader.content_protections().to_vec())
+            .unwrap_or_default(),
     }
 }
 
@@ -5228,6 +5267,7 @@ async fn prepare_catalog(
         },
         video: tracks.video,
         audio: tracks.audio,
+        content_protections: tracks.content_protections,
     };
     // `cat` が指定された配信は、映像 / 音声の track に authInfo を載せる (§5.2.42)
     let catalog_json = catalog::send_catalog(catalog_params(
@@ -8793,6 +8833,8 @@ mod tests {
     /// draft-ietf-moq-msf-02 §5.2.42 (Authorization Info): 移行先 URL の `cat` が変わると
     /// catalog の track に載せる authInfo も変わる。
     mod catalog_rebuild_tests {
+        use shiguredo_moqt::msf::{CmsfDrmSystem, CmsfScheme, MsfCatalogDocument, MsfCompression};
+
         use super::*;
 
         /// テスト用の CatalogContext (音声トラック 1 本だけを持つ)
@@ -8814,6 +8856,7 @@ mod tests {
                     audio_config_in_objects: true,
                     bitrate: 64,
                 }),
+                content_protections: Vec::new(),
             }
         }
 
@@ -8870,6 +8913,7 @@ mod tests {
                     max_group_duration_ms: Some(2_000),
                     stream_mapping: StreamMapping::Group,
                     video_config_in_objects: true,
+                    content_protection_ref_ids: None,
                 }),
                 audio: Some(CatalogAudioTrack {
                     packaging: MsfPackaging::Loc,
@@ -8880,6 +8924,7 @@ mod tests {
                     audio_config_in_objects: true,
                     bitrate: 64,
                 }),
+                content_protections: Vec::new(),
             };
 
             let (video, audio) = context.track_params();
@@ -8951,8 +8996,10 @@ mod tests {
                     max_group_duration_ms: None,
                     stream_mapping: StreamMapping::Group,
                     video_config_in_objects: false,
+                    content_protection_ref_ids: None,
                 }),
                 audio: None,
+                content_protections: Vec::new(),
             };
             let json = context
                 .json(&[])
@@ -8973,6 +9020,73 @@ mod tests {
             assert!(
                 !text.contains("streamMapping"),
                 "LOCMAF は streamMapping を定義しないこと: {text}"
+            );
+        }
+
+        /// CatalogContext が保持した Content Protection をカタログへ渡すこと
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections) / §4.1.2 (Content Protection
+        /// Reference IDs): 保護の情報は root にだけ置き、track は refID で参照する。
+        /// GOAWAY 移行後の再構築でも同じ値を渡せるよう、CatalogContext から
+        /// `build_catalog_json` へ渡ることを固定する。
+        #[test]
+        fn catalog_context_passes_content_protections() {
+            let content_protections = vec![CmsfContentProtection {
+                ref_id: "cp-0".to_string(),
+                default_kids: vec!["11111111-1111-1111-1111-111111111111".to_string()],
+                scheme: CmsfScheme::Cenc,
+                drm_system: CmsfDrmSystem {
+                    system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".to_string(),
+                    la_url: None,
+                    cert_url: None,
+                    pssh: Some("AAAAEHBzc2g=".to_string()),
+                },
+            }];
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: "video".to_string(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: 200,
+                },
+                video: Some(CatalogVideoTrack {
+                    packaging: MsfPackaging::Locmaf,
+                    init_segment: Some(b"ftypcmfcmoov".to_vec()),
+                    codec: "av01.0.08M.08".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    fps: None,
+                    bitrate: 5_000,
+                    max_group_duration_ms: None,
+                    stream_mapping: StreamMapping::Group,
+                    video_config_in_objects: false,
+                    content_protection_ref_ids: Some(vec!["cp-0".to_string()]),
+                }),
+                audio: None,
+                content_protections,
+            };
+            let json = context
+                .json(&[])
+                .expect("保護された track のカタログを組み立てられること");
+            let decoded = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("組み立てたカタログを decode できること");
+            let MsfCatalogDocument::Full(full) = decoded else {
+                panic!("publisher は Full カタログを組み立てること");
+            };
+            assert_eq!(
+                full.content_protections.len(),
+                1,
+                "root に Content Protection が載ること"
+            );
+            assert_eq!(
+                full.content_protections[0].drm_system.system_id,
+                "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+                "systemID が載ること"
+            );
+            assert_eq!(
+                full.tracks[0].content_protection_ref_ids.as_deref(),
+                Some(&["cp-0".to_string()][..]),
+                "track が refID を参照すること"
             );
         }
 
@@ -10505,17 +10619,20 @@ mod tests {
             LocationFilter, MessageParameter, MessageParameterValue, PARAM_GROUP_ORDER,
             PARAM_LOCATION_FILTER, PARAM_NEW_GROUP_REQUEST, PARAM_PAUSED, PARAM_SUBGROUP_FILTER,
         };
+        use shiguredo_moqt::msf::{MsfCatalogDocument, MsfCompression};
         use shiguredo_moqt::session::types::RequestStreamEnd;
         use shiguredo_moqt::stream::decoder::{
             DecodedFetchEntry, DecodedSubgroupObject, FetchStreamDecoder, SubgroupStreamDecoder,
         };
-        use shiguredo_mp4::Encode;
-        use shiguredo_mp4::TrackKind;
         use shiguredo_mp4::bitstream::av1::{
             Av1SampleEntryConfig, build_av01_box_from_config_obus,
         };
-        use shiguredo_mp4::boxes::{Brand, SampleEntry, StypBox};
-        use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Mp4FileMuxer, Sample};
+        use shiguredo_mp4::boxes::{
+            Brand, EncvBox, FrmaBox, PsshBox, SampleEncryptionInfo, SampleEntry, SchiBox, SchmBox,
+            SinfBox, StypBox, TencBox, UnknownBox, VisualSampleEntryFields,
+        };
+        use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Mp4FileMuxer, Sample, SegmentMuxerOptions};
+        use shiguredo_mp4::{Decode, Encode, TrackKind};
         use tokio_moq::peer_harness::{RequestStreamRead, TestPeer, TestPeerServer};
         use tokio_moq::transport::RecvChunk;
 
@@ -10881,12 +10998,14 @@ mod tests {
                     max_group_duration_ms: Some(u64::from(DEFAULT_GOP_DURATION_MS)),
                     stream_mapping: StreamMapping::Group,
                     video_config_in_objects: true,
+                    content_protection_ref_ids: None,
                 }),
                 None,
                 CatalogSyncParams {
                     render_group: CATALOG_RENDER_GROUP,
                     target_latency_ms: u64::from(crate::cli::DEFAULT_TARGET_LATENCY_MS),
                 },
+                &[],
                 &[],
             )
             .expect("テスト用のカタログを組み立てられること")
@@ -11514,6 +11633,115 @@ mod tests {
             let mut file_bytes = init;
             file_bytes.extend_from_slice(&media);
             std::fs::write(path, &file_bytes).expect("CMAF ファイルを書き込めること");
+            file_bytes
+        }
+
+        /// テスト用の保護された fMP4 (CMAF) fixture を書き出す
+        ///
+        /// `tenc` と `schm` は sample entry の `sinf` から init segment に書かれ、
+        /// moov の `pssh` は `SegmentMuxerOptions::pssh_boxes` から書かれる
+        /// (ISO/IEC 23001-7:2023 6 / 8.1)。sample は per-sample IV (8 バイト) を持つ
+        /// cenc の chunk 1 つである。
+        fn write_protected_cmaf_fixture(path: &Path) -> Vec<u8> {
+            /// 入力のタイムスケール (90 kHz)
+            const TIMESCALE: u32 = 90_000;
+            /// 1 sample の尺 (30 fps)
+            const SAMPLE_DURATION: u32 = 3_000;
+            /// テストで使う KID
+            const KID: [u8; 16] = [0x11; 16];
+            /// テストで使う Widevine の system ID
+            ///
+            /// draft-ietf-moq-cmsf-01 (Content Protection) §4.1.1.4.1 Table 4 の値である。
+            const WIDEVINE_SYSTEM_ID: [u8; 16] = [
+                0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d,
+                0x21, 0xed,
+            ];
+
+            let av01_box = build_av01_box_from_config_obus(
+                AV1_CONFIG_OBUS,
+                &Av1SampleEntryConfig {
+                    initial_presentation_delay_minus_one: None,
+                },
+            )
+            .expect("AV1 サンプルエントリーを構築できること");
+            // codec 文字列の検出は frma が指す codec の設定 box を Encv の未知の box から
+            // 探すため (ISO/IEC 14496-12 8.12.1)、av1C をそのまま入れる
+            let av1c_bytes = av01_box
+                .av1c_box
+                .encode_to_vec()
+                .expect("av1C box をエンコードできること");
+            let (av1c_box, _) = UnknownBox::decode(&av1c_bytes).expect("av1C box を読めること");
+            let entry = SampleEntry::Encv(EncvBox {
+                visual: VisualSampleEntryFields {
+                    data_reference_index: VisualSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
+                    width: 64,
+                    height: 64,
+                    horizresolution: VisualSampleEntryFields::DEFAULT_HORIZRESOLUTION,
+                    vertresolution: VisualSampleEntryFields::DEFAULT_VERTRESOLUTION,
+                    frame_count: VisualSampleEntryFields::DEFAULT_FRAME_COUNT,
+                    compressorname: [0; 32],
+                    depth: VisualSampleEntryFields::DEFAULT_DEPTH,
+                },
+                sinf_box: SinfBox {
+                    frma_box: FrmaBox {
+                        data_format: *b"av01",
+                    },
+                    schm_box: Some(SchmBox {
+                        scheme_type: *b"cenc",
+                        scheme_version: 0x0001_0000,
+                        scheme_uri: None,
+                    }),
+                    schi_box: Some(SchiBox {
+                        tenc_box: Some(TencBox {
+                            default_is_protected: 1,
+                            default_per_sample_iv_size: 8,
+                            default_kid: KID,
+                            default_constant_iv: None,
+                            default_crypt_byte_block: None,
+                            default_skip_byte_block: None,
+                        }),
+                        unknown_boxes: Vec::new(),
+                    }),
+                    unknown_boxes: Vec::new(),
+                },
+                unknown_boxes: vec![av1c_box],
+            });
+            let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+                pssh_boxes: vec![PsshBox {
+                    version: 0,
+                    system_id: WIDEVINE_SYSTEM_ID,
+                    kids: Vec::new(),
+                    data: b"widevine".to_vec(),
+                }],
+                ..Default::default()
+            })
+            .expect("pssh 付きの fMP4 muxer を作成できること");
+            let data = b"protected";
+            let sample = Sample {
+                track_kind: TrackKind::Video,
+                sample_entry: Some(entry),
+                keyframe: true,
+                timescale: NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること"),
+                duration: SAMPLE_DURATION,
+                composition_time_offset: None,
+                data_offset: 0,
+                data_size: data.len(),
+                encryption_info: Some(SampleEncryptionInfo {
+                    iv: vec![0; 8],
+                    subsamples: Vec::new(),
+                    kid: None,
+                    constant_iv: None,
+                }),
+            };
+            let metadata = muxer
+                .create_media_segment_metadata(&[sample])
+                .expect("保護されたメディアセグメントを組み立てられること");
+            let mut file_bytes = muxer
+                .init_segment_bytes()
+                .expect("保護された初期化セグメントを組み立てられること");
+            file_bytes.extend_from_slice(&metadata);
+            file_bytes.extend_from_slice(data);
+            std::fs::write(path, &file_bytes).expect("保護された CMAF ファイルを書き込めること");
             file_bytes
         }
 
@@ -12541,6 +12769,148 @@ mod tests {
                 assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
             })
             .await;
+        }
+
+        /// CMAF 入力のカタログが Content Protection と refID を渡すこと
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections) / §4.1.2 (Content Protection
+        /// Reference IDs): 保護された CMAF 入力を配信するときは、CMAF Header の pssh から
+        /// 作った entry を root に載せ、track が refID で参照する。平文の入力ではどちらも
+        /// 持たない。
+        #[test]
+        fn prepare_catalog_tracks_passes_protected_cmaf_content_protections() {
+            let fixture = TempMp4::new("cmaf-protected");
+            write_protected_cmaf_fixture(fixture.path());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let config = peer_config(&["--input-cmaf", fixture_path]);
+            let inputs = PreparedInputs {
+                mp4_reader: None,
+                reencode_reader: None,
+                cmaf_reader: Some(
+                    CmafVideoReader::open(fixture.path()).expect("保護された CMAF を開けること"),
+                ),
+            };
+            // CMAF 入力はエンコーダを使わないため、カタログに使う値だけを埋める
+            let video = PreparedVideoEncoder {
+                encoder: None,
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 64,
+                encode_height: 64,
+                encode_fps: 0,
+            };
+            let audio = PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: None,
+                timescale: None,
+                config_bytes: None,
+            };
+
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio);
+            assert_eq!(
+                tracks.content_protections.len(),
+                1,
+                "pssh ごとに 1 つの Content Protection を持つこと"
+            );
+            assert_eq!(
+                tracks.content_protections[0].ref_id, "cp-0",
+                "refID が規則どおりであること"
+            );
+            let catalog_video = tracks.video.as_ref().expect("映像トラックを持つこと");
+            assert_eq!(
+                catalog_video.content_protection_ref_ids.as_deref(),
+                Some(&["cp-0".to_string()][..]),
+                "track が Content Protection を参照すること"
+            );
+
+            // 平文の CMAF 入力は Content Protection を持たない
+            let plain_fixture = TempMp4::new("cmaf-clear");
+            write_cmaf_fixture(plain_fixture.path());
+            let plain_path = plain_fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let plain_config = peer_config(&["--input-cmaf", plain_path]);
+            let plain_inputs = PreparedInputs {
+                mp4_reader: None,
+                reencode_reader: None,
+                cmaf_reader: Some(
+                    CmafVideoReader::open(plain_fixture.path()).expect("平文の CMAF を開けること"),
+                ),
+            };
+            // 生成した Content Protection をカタログ JSON に通し、入力由来の UUID が
+            // MsfCatalog の検証と decode / encode の往復を通ることを固定する
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: config.track_name.clone(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: u64::from(config.target_latency_ms),
+                },
+                video: tracks.video.take(),
+                audio: None,
+                content_protections: tracks.content_protections.clone(),
+            };
+            let json = context
+                .json(&[])
+                .expect("カタログ JSON を組み立てられること");
+            let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("生成したカタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("完全カタログであること");
+            };
+            assert_eq!(
+                catalog.content_protections.len(),
+                1,
+                "root の contentProtections が 1 要素であること"
+            );
+            assert_eq!(
+                catalog.content_protections[0].drm_system.system_id,
+                "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+                "Widevine の systemID が UUID 表記で載ること"
+            );
+            assert_eq!(
+                catalog.content_protections[0].default_kids,
+                vec!["11111111-1111-1111-1111-111111111111".to_string()],
+                "tenc の KID が UUID 表記で載ること"
+            );
+            assert_eq!(
+                catalog.content_protections[0].scheme.as_str(),
+                "cenc",
+                "schm の scheme_type が scheme に載ること"
+            );
+            assert_eq!(
+                catalog.tracks[0].content_protection_ref_ids.as_deref(),
+                Some(&["cp-0".to_string()][..]),
+                "track が contentProtectionRefIDs を持つこと"
+            );
+            let encoded = document
+                .encode(MsfCompression::None)
+                .expect("生成したカタログを encode できること");
+            assert_eq!(
+                MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+                    .expect("encode 結果を decode できること"),
+                document,
+                "生成したカタログが往復すること"
+            );
+
+            let plain_tracks = prepare_catalog_tracks(&plain_config, &plain_inputs, &video, &audio);
+            assert!(
+                plain_tracks.content_protections.is_empty(),
+                "平文の配信は Content Protection を持たないこと"
+            );
+            assert!(
+                plain_tracks
+                    .video
+                    .as_ref()
+                    .expect("映像トラックを持つこと")
+                    .content_protection_ref_ids
+                    .is_none(),
+                "平文の track は refID を持たないこと"
+            );
         }
 
         /// `run` を `--input-cmaf` で起動し、LOCMAF packaging の Object が配信されること

@@ -1,7 +1,7 @@
 # moq-pub の LOCMAF で CENC の Content Protection を扱う
 
 - Created: 2026-12-02
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -166,3 +166,16 @@
 - 上記の不正入力 (`schm` / `tenc` の欠如、`default_is_protected == 0`、`scheme_type` が `cenc` / `cbcs` 以外、`pssh` なし、FairPlay、`sgpd` / `sbgp` / `subs`、media segment のトップレベル / moof / traf の `pssh`、KID / constant IV の変更、`iv` の長さの不一致) が英語のエラーになること。
 - 平文の track の挙動が 0476 から変わらないこと。
 - 設計方針のテスト節に挙げたテストを `crates/moq-pub` の単体テストと CLI のテストに追加し、含めて `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+`--input-cmaf` で CENC で保護された CMAF chunk を LOCMAF で配信できるようにした。
+
+- 保護された sample entry (`Encv` + `sinf` / `schm` / `schi` / `tenc`) を受理し、`LocmafTencDefaults` に `tenc` の既定値と `schm.scheme_type` を写す
+  - `schm` / `tenc` の欠如、`default_is_protected == 0`、`default_per_sample_iv_size` が 0 / 8 / 16 以外、`scheme_type` が `cenc` / `cbcs` 以外は英語のエラーにする
+  - cbcs と per-sample IV の矛盾、cenc と constant IV の矛盾も英語のエラーにする
+- `SampleEncryptionInfo` から `LocmafChunk::cenc` を per-sample IV あり / subsample のみ / 補助情報なしの 3 状態で組み立てる。`iv` の長さ不一致、`kid` / `constant_iv` の変更は英語のエラーにする。subsample の合計と size、`saiz` の aux_size の上限は起動時に検証する
+- `sgpd` / `sbgp` / `subs` による KID 変更、media segment のトップレベル / moof / traf の `pssh`、保護された chunk の rawBoxes を英語のエラーで拒否する。`sgpd` / `sbgp` の拒否は保護された track だけに適用し、平文の track の受理集合を変えない
+- カタログの root に `contentProtections` を、track に `contentProtectionRefIDs` を載せる。`pssh` ごとに 1 entry を作り、`refID` は `cp-{index}`、`defaultKID` は tenc の KID の UUID 表記、`scheme` は cenc / cbcs、`systemID` は pssh の system_id、`pssh` は Base64 の PSSH box にする。同一 system ID は先頭の pssh を使い、pssh なしと FairPlay は英語のエラーにする
+- `VideoTrackParams` / `build_catalog_json` に Content Protection の配管を足し、`CatalogContext` / `CatalogVideoTrack` / `CatalogParams` を通す
+- `Fmp4SegmentMuxer` で組み立てた保護 CMAF を使い、`LocmafObject::decode` / `LocmafGroupState::apply` / `LocmafChunk::reconstruct` / `Fmp4SegmentDemuxer` の往復で `SampleEncryptionInfo` が一致することを cenc 8 / 16、cbcs、subsample あり / なしの 5 ケースで固定した。カタログは生成値を `MsfCatalogDocument` の decode / encode に通して往復を固定した

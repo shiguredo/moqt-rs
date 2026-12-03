@@ -5,7 +5,15 @@
 //! namespace を取れること (取れない場合はエラーになること) は、引数の解釈結果ではなく
 //! プロセスの終了コードと出力で確認する必要がある (実際の利用者の見え方と同じ経路で確かめる)。
 
+use std::num::NonZeroU32;
 use std::process::Command;
+
+use shiguredo_mp4::TrackKind;
+use shiguredo_mp4::boxes::{
+    EncvBox, FrmaBox, PsshBox, SampleEncryptionInfo, SampleEntry, SchiBox, SchmBox, SinfBox,
+    TencBox, VisualSampleEntryFields,
+};
+use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Sample, SegmentMuxerOptions};
 
 /// 引数を渡して moq-pub を実行し、終了コードと標準出力・標準エラーを返す
 fn run(args: &[&str]) -> (Option<i32>, String, String) {
@@ -370,5 +378,128 @@ fn input_cmaf_warns_about_options_decided_by_the_input() {
     assert!(
         stdout.contains("failed to read CMAF file"),
         "警告の後にファイル読み込みのエラーになること: {stdout}{stderr}"
+    );
+}
+
+/// テスト用の FairPlay の pssh を持つ保護された CMAF を作る
+///
+/// `tenc` と `schm` は sample entry の `sinf` から、`pssh` は
+/// `SegmentMuxerOptions::pssh_boxes` から init segment に書かれる
+/// (ISO/IEC 23001-7:2023 6 / 8.1)。sample は per-sample IV (8 バイト) を持つ。
+fn fairplay_protected_cmaf() -> Vec<u8> {
+    /// 入力のタイムスケール (90 kHz)
+    const TIMESCALE: u32 = 90_000;
+    /// 1 sample の尺 (30 fps)
+    const SAMPLE_DURATION: u32 = 3_000;
+    /// テストで使う KID
+    const KID: [u8; 16] = [0x11; 16];
+    /// FairPlay の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+    const FAIRPLAY_SYSTEM_ID: [u8; 16] = [
+        0x94, 0xce, 0x86, 0xfb, 0x07, 0xff, 0x4f, 0x43, 0xad, 0xb8, 0x93, 0xd2, 0xfa, 0x96, 0x8c,
+        0xa2,
+    ];
+
+    let entry = SampleEntry::Encv(EncvBox {
+        visual: VisualSampleEntryFields {
+            data_reference_index: VisualSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
+            width: 320,
+            height: 240,
+            horizresolution: VisualSampleEntryFields::DEFAULT_HORIZRESOLUTION,
+            vertresolution: VisualSampleEntryFields::DEFAULT_VERTRESOLUTION,
+            frame_count: VisualSampleEntryFields::DEFAULT_FRAME_COUNT,
+            compressorname: [0; 32],
+            depth: VisualSampleEntryFields::DEFAULT_DEPTH,
+        },
+        sinf_box: SinfBox {
+            frma_box: FrmaBox {
+                data_format: *b"avc1",
+            },
+            schm_box: Some(SchmBox {
+                scheme_type: *b"cenc",
+                scheme_version: 0x0001_0000,
+                scheme_uri: None,
+            }),
+            schi_box: Some(SchiBox {
+                tenc_box: Some(TencBox {
+                    default_is_protected: 1,
+                    default_per_sample_iv_size: 8,
+                    default_kid: KID,
+                    default_constant_iv: None,
+                    default_crypt_byte_block: None,
+                    default_skip_byte_block: None,
+                }),
+                unknown_boxes: Vec::new(),
+            }),
+            unknown_boxes: Vec::new(),
+        },
+        unknown_boxes: Vec::new(),
+    });
+    let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+        pssh_boxes: vec![PsshBox {
+            version: 0,
+            system_id: FAIRPLAY_SYSTEM_ID,
+            kids: Vec::new(),
+            data: b"fairplay".to_vec(),
+        }],
+        ..Default::default()
+    })
+    .expect("pssh 付きの fMP4 muxer を作成できること");
+    let data = b"data";
+    let sample = Sample {
+        track_kind: TrackKind::Video,
+        sample_entry: Some(entry),
+        keyframe: true,
+        timescale: NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること"),
+        duration: SAMPLE_DURATION,
+        composition_time_offset: None,
+        data_offset: 0,
+        data_size: data.len(),
+        encryption_info: Some(SampleEncryptionInfo {
+            iv: vec![0; 8],
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        }),
+    };
+    let metadata = muxer
+        .create_media_segment_metadata(&[sample])
+        .expect("保護されたメディアセグメントを組み立てられること");
+    let mut file = muxer
+        .init_segment_bytes()
+        .expect("保護された初期化セグメントを組み立てられること");
+    file.extend_from_slice(&metadata);
+    file.extend_from_slice(data);
+    file
+}
+
+/// `--input-cmaf` が FairPlay の pssh を持つ保護された CMAF を拒否すること
+///
+/// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): FairPlay の certURL は REQUIRED
+/// だが、入力の pssh からは得られない。入力の検証は接続前に行うため、接続先が無くても
+/// 終了コード 1 で理由が表示される。
+#[test]
+fn input_cmaf_rejects_a_fairplay_protected_input() {
+    let path = std::env::temp_dir().join(format!(
+        "moq-pub-cli-cenc-{}-fairplay.mp4",
+        std::process::id()
+    ));
+    std::fs::write(&path, fairplay_protected_cmaf()).expect("CMAF ファイルを書き込めること");
+    let path_text = path
+        .to_str()
+        .expect("一時ファイルのパスが UTF-8 であること");
+    let (code, stdout, stderr) = run_with_env(
+        &[
+            "--url",
+            "moqt://127.0.0.1:4443#msf:moq-example--video",
+            "--input-cmaf",
+            path_text,
+        ],
+        &[("RUST_LOG", "error")],
+    );
+    std::fs::remove_file(&path).ok();
+    assert_eq!(code, Some(1), "異常終了すること: {stdout}{stderr}");
+    assert!(
+        stdout.contains("FairPlay"),
+        "拒否理由に FairPlay が含まれること: {stdout}{stderr}"
     );
 }

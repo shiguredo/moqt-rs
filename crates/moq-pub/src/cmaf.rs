@@ -2,8 +2,9 @@
 //!
 //! `--input-cmaf` で受け取る 1 つの fMP4 ファイルを、CMAF Header (ftyp + moov) と
 //! CMAF segment / chunk に分解し、MOQT Object の payload になる [`LocmafChunk`] を組み立てる。
-//! draft-einarsson-moq-locmaf-02 §3 / §6 / §8 / §9 / §15 と、CMAF の構造
-//! (ISO/IEC 14496-12 の moof / mdat) に基づく。
+//! draft-einarsson-moq-locmaf-02 §3 / §6 / §8 / §9 / §13 / §15 と、CMAF の構造
+//! (ISO/IEC 14496-12 の moof / mdat) に基づく。CENC で保護された track は `tenc` の既定値を
+//! CMAF Header から、per-sample の IV と subsample map を media segment から取り出す。
 //!
 //! 走査は I/O を持たない関数で行い、単体テストから fMP4 のバイト列を直接渡せるようにする。
 //! ファイルの読み込みと実時間ペーシングは [`CmafVideoReader`] が担う。
@@ -14,15 +15,21 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use base64ct::{Base64, Encoding};
 use shiguredo_moqt::locmaf::{
-    LocmafChunk, LocmafGenBox, LocmafObject, LocmafTrackDefaults, LocmafTrexDefaults,
+    LocmafCenc, LocmafChunk, LocmafGenBox, LocmafObject, LocmafSubsampleMap, LocmafTencDefaults,
+    LocmafTrackDefaults, LocmafTrexDefaults,
+};
+use shiguredo_moqt::msf::{
+    CMSF_FAIRPLAY_SYSTEM_ID, CmsfContentProtection, CmsfDrmSystem, CmsfScheme,
 };
 use shiguredo_mp4::boxes::{
-    FtypBox, MdatBox, MoofBox, MoovBox, SampleEntry, StypBox, TfdtBox, TrafBox, TrunSamples,
+    FtypBox, MdatBox, MoofBox, MoovBox, PsshBox, SampleEncryptionInfo, SampleEntry, StypBox,
+    TfdtBox, TrafBox, TrakBox, TrunSamples, UnknownBox,
 };
 use shiguredo_mp4::codec_string;
 use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
-use shiguredo_mp4::{BoxHeader, BoxSize, BoxType, Decode, SampleFlags};
+use shiguredo_mp4::{BoxHeader, BoxSize, BoxType, Decode, Encode, SampleFlags};
 use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
@@ -102,6 +109,11 @@ struct CmafChunkPlan {
     sequence_number: u32,
     /// effective な sample_description_index
     sample_description_index: u32,
+    /// chunk の CENC per-sample 情報
+    ///
+    /// 保護された track で、再構成に必要な CENC 情報がある場合だけ `Some` になる。
+    /// 保護されていない track、および per-sample の補助情報が無い cbcs の chunk は `None`。
+    cenc: Option<LocmafCenc>,
     /// sample ごとの情報
     samples: Vec<CmafSamplePlan>,
 }
@@ -204,6 +216,10 @@ pub(crate) struct ScannedCmaf {
     track_defaults: LocmafTrackDefaults,
     /// カタログに載せる映像トラック情報
     info: CmafVideoInfo,
+    /// カタログ root に載せる Content Protection (平文の track では空)
+    content_protections: Vec<CmsfContentProtection>,
+    /// カタログの track に載せる `contentProtectionRefIDs` (平文の track では `None`)
+    content_protection_ref_ids: Option<Vec<String>>,
     /// 周回 1 周分のメディア尺 (トラックの timescale 単位)
     loop_duration: u64,
     /// 最初の sample の decode timestamp
@@ -225,6 +241,16 @@ impl ScannedCmaf {
     fn info(&self) -> &CmafVideoInfo {
         &self.info
     }
+
+    /// カタログ root に載せる Content Protection を返す
+    fn content_protections(&self) -> &[CmsfContentProtection] {
+        &self.content_protections
+    }
+
+    /// カタログの track に載せる `contentProtectionRefIDs` を返す
+    fn content_protection_ref_ids(&self) -> Option<&[String]> {
+        self.content_protection_ref_ids.as_deref()
+    }
 }
 
 /// fMP4 ファイルを走査して CMAF Header と segment / chunk を取り出す
@@ -242,7 +268,11 @@ impl ScannedCmaf {
 /// - 先頭が ftyp でない、moov が無い、CMAF Header の後に ftyp / moov が現れる
 /// - moov の前提 (trak が 1 つ、handler が `vide`、stsd の entry が 1 つ、trex が 1 つで
 ///   track_ID が一致する) を満たさない
-/// - 保護された sample entry (`encv` / `enca`) を持つ
+/// - 保護された sample entry の `schm` / `tenc` が無い、`tenc` の既定値が不正、
+///   保護スキームが `cenc` / `cbcs` 以外である
+/// - 保護された track に `pssh` が無い、または FairPlay の `pssh` を持つ
+/// - `sgpd` / `sbgp` / `subs` を持つ、media segment のトップレベル / moof / traf に
+///   `pssh` を持つ、chunk 内で KID か constant IV が変わる
 /// - segment の先頭 chunk の先頭 sample がキーフレームでない
 /// - moof に対応する mdat が無い、box のサイズがファイル末尾を超える
 fn scan(data: &[u8]) -> Result<ScannedCmaf> {
@@ -280,6 +310,10 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
     let (moov, _) = MoovBox::decode(&data[moov_start..init_end])
         .map_err(|e| Error::Other(format!("failed to decode the CMAF Header: {e}")))?;
     let (track_defaults, sample_entry) = build_track_defaults(&moov)?;
+    // 保護された track は pssh をカタログの Content Protection として通知する
+    // (draft-ietf-moq-cmsf-01 §4.1.1)。平文の track では空のままにする。
+    let (content_protections, content_protection_ref_ids) =
+        build_content_protections(&moov, track_defaults.tenc.as_ref())?;
     let init_segment = data[..init_end].to_vec();
     // 以降の走査は CMAF Header の直後から始める
     pos = init_end;
@@ -332,6 +366,15 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
                 top.start
             )));
         }
+        // draft-einarsson-moq-locmaf-02 §13.2: per-fragment の pssh は対象外であり、
+        // ライセンス取得の情報はカタログの contentProtections で通知する。media segment の
+        // トップレベルにある pssh は canonical な chunk の組み立てで失われるため拒否する。
+        if top.box_type == PsshBox::TYPE {
+            return Err(Error::Other(format!(
+                "CMAF media segment has a pssh box at the top level (byte offset {}); per-fragment pssh is not supported",
+                top.start
+            )));
+        }
         if top.box_type == STYP {
             // styp より前に集めた候補はどの segment にも属さない (§8.4)
             pending_gen_boxes.clear();
@@ -367,6 +410,12 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
                 };
                 match child.box_type {
                     t if t == MdatBox::TYPE => break child.end,
+                    t if t == PsshBox::TYPE => {
+                        return Err(Error::Other(format!(
+                            "CMAF media segment has a pssh box at the top level (byte offset {}); per-fragment pssh is not supported",
+                            child.start
+                        )));
+                    }
                     t if t == MoofBox::TYPE || t == STYP => {
                         return Err(Error::Other(format!(
                             "CMAF chunk at byte offset {} has no mdat box",
@@ -388,6 +437,21 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
             };
             let moof_slice_end = mdat_end;
             let moof_slice = &data[top.start..moof_slice_end];
+            let (moof, moof_size) = MoofBox::decode(moof_slice)
+                .map_err(|e| Error::Other(format!("failed to decode a CMAF moof box: {e}")))?;
+            // LOCMAF がモデル化しない moof / traf 内の box (sdtp / sgpd / sbgp / subs /
+            // per-fragment pssh / senc など) は、canonical な moof を組み立て直す過程で
+            // 失われる。draft-einarsson-moq-locmaf-02 §9 はこうした chunk を rawBoxes で
+            // 運ぶと定め、§13.2 は DRM の box を持つ source に素の CMAF packaging を
+            // 要求する。publisher は rawBoxes の組み立てと cmaf packaging を持たないため、
+            // 起動時に拒否する。
+            // 保護された track では `senc` / `saiz` / `saio` を CENC の per-sample 情報として
+            // 取り込むため、それらだけは許容する。
+            let protected_tenc = track_defaults
+                .tenc
+                .as_ref()
+                .filter(|tenc| tenc.default_is_protected);
+            reject_unsupported_moof_boxes(&moof, protected_tenc.is_some())?;
             // スライスの先頭がファイルの何バイト目かを渡し、tfhd.base_data_offset が
             // ファイル先頭からの絶対値である入力でもサンプル位置を正しく解決する
             let samples = demuxer
@@ -398,15 +462,6 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
                     })?,
                 )
                 .map_err(|e| Error::Other(format!("failed to demux a CMAF chunk: {e}")))?;
-            let (moof, moof_size) = MoofBox::decode(moof_slice)
-                .map_err(|e| Error::Other(format!("failed to decode a CMAF moof box: {e}")))?;
-            // LOCMAF がモデル化しない moof / traf 内の box (sdtp / sgpd / sbgp / subs /
-            // per-fragment pssh / senc など) は、canonical な moof を組み立て直す過程で
-            // 失われる。draft-einarsson-moq-locmaf-02 §9 はこうした chunk を rawBoxes で
-            // 運ぶと定め、§13.2 は DRM の box を持つ source に素の CMAF packaging を
-            // 要求する。publisher は rawBoxes の組み立てと cmaf packaging を持たないため、
-            // 起動時に拒否する。
-            reject_unsupported_moof_boxes(&moof)?;
             let (sequence_number, sample_description_index, sample_flags) =
                 resolve_moof_metadata(&moof, track_defaults.track_id, &track_defaults.trex)?;
             if samples.len() != sample_flags.len() {
@@ -420,18 +475,50 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
                 return Err(Error::Other("CMAF chunk has no samples".to_string()));
             }
             let first_sample_is_keyframe = samples[0].keyframe;
-            // 平文の track でも traf に CENC の signaling がある入力は、暗号化された
-            // payload を CENC signaling なしに配信することになる。CENC はこの publisher の
-            // 範囲外であるため起動時に拒否する (draft-einarsson-moq-locmaf-02 §13.2)。
-            if samples
-                .iter()
-                .any(|sample| sample.encryption_info.is_some())
-            {
-                return Err(Error::Other(
-                    "CMAF chunk has CENC signaling but this publisher only supports clear samples"
-                        .to_string(),
-                ));
-            }
+            let cenc = match protected_tenc {
+                // 保護された track では、demux した per-sample 情報を chunk 単位の CENC
+                // 情報へまとめる (draft-einarsson-moq-locmaf-02 §13.1 / §15.8)。
+                Some(tenc) => {
+                    let mut encryption_infos = Vec::new();
+                    for sample in &samples {
+                        let info = sample.encryption_info.as_ref().ok_or_else(|| {
+                            Error::Other(
+                                "CMAF chunk of a protected track has no CENC sample information"
+                                    .to_string(),
+                            )
+                        })?;
+                        encryption_infos.push(info.clone());
+                    }
+                    let cenc = build_chunk_cenc(&encryption_infos, tenc)?;
+                    // subsample map の clear + protected の合計は sample size と一致しなければ
+                    // ならない。配信を始めてから validate_chunk で落ちるより、起動時に拒否する。
+                    let sample_sizes: Vec<u32> = samples
+                        .iter()
+                        .map(|sample| {
+                            u32::try_from(sample.data_size).map_err(|_| {
+                                Error::Other("CMAF sample size exceeds 32 bits".to_string())
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    validate_subsample_totals(&cenc, &sample_sizes)?;
+                    cenc
+                }
+                // 平文の track で traf に CENC の signaling がある入力は、暗号化された
+                // payload を CENC signaling なしに配信することになるため起動時に拒否する
+                // (draft-einarsson-moq-locmaf-02 §13.2)。
+                None => {
+                    if samples
+                        .iter()
+                        .any(|sample| sample.encryption_info.is_some())
+                    {
+                        return Err(Error::Other(
+                            "CMAF chunk has CENC signaling but this publisher only supports clear samples"
+                                .to_string(),
+                        ));
+                    }
+                    None
+                }
+            };
             let mut sample_plans = Vec::new();
             for (sample, flags) in samples.iter().zip(sample_flags) {
                 let timestamp = sample.timestamp;
@@ -486,6 +573,15 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
                 });
             }
 
+            // 保護された chunk を rawBoxes で運ぶと、moof に残っている senc / saiz / saio も
+            // そのまま wire に載る。LOCMAF §13.2 は saiz / saio を運ばず受信側が再構成すると
+            // 定めているため、保護された chunk では rawBoxes に切り替えず拒否する。
+            if has_between_boxes && protected_tenc.is_some() {
+                return Err(Error::Other(format!(
+                    "CMAF chunk at byte offset {} cannot be carried as rawBoxes because a protected chunk must not carry its CENC auxiliary boxes",
+                    top.start
+                )));
+            }
             let byte_range = if has_between_boxes {
                 // rawBoxes は moof より前の box も含めた chunk 全体を運ぶ (§8.4)
                 raw_start..mdat_end
@@ -540,6 +636,7 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
                 tfdt_value,
                 sequence_number,
                 sample_description_index,
+                cenc,
                 samples: sample_plans,
             });
             pos = mdat_end;
@@ -599,6 +696,8 @@ fn scan(data: &[u8]) -> Result<ScannedCmaf> {
             height: u32::from(height),
             bitrate_kbps,
         },
+        content_protections,
+        content_protection_ref_ids,
         loop_duration,
         first_timestamp,
     })
@@ -729,24 +828,84 @@ fn box_header_len(data: &[u8], pos: usize) -> Result<usize> {
 /// LOCMAF がモデル化しない moof / traf 内の box を拒否する
 ///
 /// draft-einarsson-moq-locmaf-02 §9 (Verbatim chunk carriage) は、LOCMAF の field model に
-/// 無い構造を持つ chunk を rawBoxes で運ぶと定める。§13.2 は `sgpd` / `sbgp` / `subs` /
+/// 無い構造を持つ chunk を rawBoxes で運ぶと定める。§13.2 は `sgpd` / `sbgp` / `subs` と
 /// per-fragment `pssh` を持つ source に素の CMAF packaging を使う MUST を課す。この
 /// publisher はどちらも持たないため、canonical な moof を組み立て直して box を黙って
 /// 落とすより、起動時に英語のエラーで拒否する。
-fn reject_unsupported_moof_boxes(moof: &MoofBox) -> Result<()> {
-    if !moof.unknown_boxes.is_empty() {
-        return Err(Error::Other(format!(
-            "CMAF moof has {} box(es) that LOCMAF does not model",
-            moof.unknown_boxes.len()
-        )));
-    }
+///
+/// 保護された track の `senc` / `saiz` / `saio` だけは例外である。§13.2 は `senc` の
+/// per-sample IV と subsample map を locmafHeader の field で運び、`saiz` / `saio` は
+/// 受信側が再構成すると定めている。demux した [`SampleEncryptionInfo`] から
+/// [`LocmafCenc`] を作るため、canonical な moof から落としても情報は失われない。
+fn reject_unsupported_moof_boxes(moof: &MoofBox, protected: bool) -> Result<()> {
+    reject_unsupported_child_boxes(&moof.unknown_boxes, CmafBoxContainer::Moof, protected)?;
     for traf in &moof.traf_boxes {
-        if !traf.unknown_boxes.is_empty() {
+        reject_unsupported_child_boxes(&traf.unknown_boxes, CmafBoxContainer::Traf, protected)?;
+    }
+    Ok(())
+}
+
+/// 未知の box を検査するコンテナ
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmafBoxContainer {
+    /// moof 直下
+    Moof,
+    /// traf 直下
+    Traf,
+}
+
+impl CmafBoxContainer {
+    /// エラーメッセージに使う名前
+    fn name(self) -> &'static str {
+        match self {
+            Self::Moof => "moof",
+            Self::Traf => "traf",
+        }
+    }
+}
+
+/// コンテナ直下の未知の box を検査する
+///
+/// `sgpd` / `sbgp` / `subs` / `pssh` は draft-einarsson-moq-locmaf-02 §13.2 で明示的に
+/// 対象外であるため名指しで拒否する。それ以外の未知の box は、LOCMAF がモデル化しない
+/// ものとして従来どおり拒否する。保護された track の `senc` / `saiz` / `saio` だけは
+/// CENC の per-sample 情報として取り込むため許容する。
+fn reject_unsupported_child_boxes(
+    unknown_boxes: &[UnknownBox],
+    container: CmafBoxContainer,
+    protected: bool,
+) -> Result<()> {
+    for unknown_box in unknown_boxes {
+        let name = unknown_box.box_type.as_bytes();
+        let container_name = container.name();
+        if matches!(name, b"sgpd" | b"sbgp" | b"subs" | b"pssh") {
             return Err(Error::Other(format!(
-                "CMAF traf has {} box(es) that LOCMAF does not model",
-                traf.unknown_boxes.len()
+                "CMAF {container_name} has a '{}' box which LOCMAF does not support; plain CMAF packaging is required for this source",
+                String::from_utf8_lossy(name)
             )));
         }
+        if matches!(name, b"senc" | b"saiz" | b"saio") {
+            // senc / saiz / saio は traf の子としてだけ意味を持つ
+            if protected && container == CmafBoxContainer::Traf {
+                continue;
+            }
+            if container == CmafBoxContainer::Traf {
+                // 平文の track の SAI を落とすと、暗号化された payload を CENC の signaling
+                // なしに配信することになるため、従来どおり起動時に拒否する。
+                return Err(Error::Other(
+                    "CMAF chunk has CENC signaling but this publisher only supports clear samples"
+                        .to_string(),
+                ));
+            }
+            return Err(Error::Other(format!(
+                "CMAF {container_name} has a '{}' box that LOCMAF does not model",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        return Err(Error::Other(format!(
+            "CMAF {container_name} has a '{}' box that LOCMAF does not model",
+            String::from_utf8_lossy(name)
+        )));
     }
     Ok(())
 }
@@ -755,8 +914,8 @@ fn reject_unsupported_moof_boxes(moof: &MoofBox) -> Result<()> {
 ///
 /// draft-einarsson-moq-locmaf-02 §4.1 / §6: CMAF Header の moov は単一の trak を持ち、
 /// 再構成には track_ID / mdhd.timescale / trex の既定値 / hdlr の handler type /
-/// elst の有無を使う。保護された sample entry は CENC の signaling を伴わずに平文の
-/// track として配信することになるため拒否する。
+/// elst の有無を使う。保護された映像 track (`encv`) は `sinf` の `schm` と `schi.tenc`
+/// から CENC の既定値を組み立てる (§13.1)。音声 track は配信しないため `enca` は拒否する。
 fn build_track_defaults(moov: &MoovBox) -> Result<(LocmafTrackDefaults, SampleEntry)> {
     if moov.trak_boxes.len() != 1 {
         return Err(Error::Other(format!(
@@ -782,10 +941,18 @@ fn build_track_defaults(moov: &MoovBox) -> Result<(LocmafTrackDefaults, SampleEn
         )));
     }
     let sample_entry = sample_entries[0].clone();
-    if matches!(sample_entry, SampleEntry::Encv(_) | SampleEntry::Enca(_)) {
+    if matches!(sample_entry, SampleEntry::Enca(_)) {
         return Err(Error::Other(format!(
-            "CMAF Header trak {track_id} uses a protected sample entry; CENC is not supported by this publisher"
+            "CMAF Header trak {track_id} uses an 'enca' sample entry; only the 'encv' video sample entry is supported"
         )));
+    }
+    let tenc = build_tenc_defaults(track_id, &sample_entry)?;
+    // draft-einarsson-moq-locmaf-02 §13.2: sgpd / sbgp による chunk 内の KID 変更と subs は
+    // 対象外であり、素の CMAF packaging を使う MUST がある。平文の track では sgpd / sbgp
+    // が CENC と無関係な sample group (roll / rap など) にも使われ、CMAF Header は init
+    // segment としてそのまま運ばれるため、保護された track だけで拒否する。
+    if tenc.is_some() {
+        reject_unsupported_stbl_boxes(trak, track_id)?;
     }
     let mvex = moov
         .mvex_box
@@ -819,10 +986,192 @@ fn build_track_defaults(moov: &MoovBox) -> Result<(LocmafTrackDefaults, SampleEn
             default_sample_size: trex.default_sample_size,
             default_sample_flags: trex.default_sample_flags.get(),
         },
-        // 平文の track だけを扱う。CENC の既定値は CENC 対応の packaging で扱う
-        tenc: None,
+        tenc,
     };
     Ok((track_defaults, sample_entry))
+}
+
+/// stbl 内の LOCMAF が扱わない CENC の box を拒否する
+///
+/// draft-einarsson-moq-locmaf-02 §13.2 は `sgpd` / `sbgp` による KID の変更と `subs` を
+/// 対象外とし、素の CMAF packaging を使う MUST を課す。
+fn reject_unsupported_stbl_boxes(trak: &TrakBox, track_id: u32) -> Result<()> {
+    for unknown_box in &trak.mdia_box.minf_box.stbl_box.unknown_boxes {
+        let name = unknown_box.box_type.as_bytes();
+        if matches!(name, b"sgpd" | b"sbgp" | b"subs") {
+            return Err(Error::Other(format!(
+                "CMAF Header trak {track_id} has a '{}' box in stbl which LOCMAF does not support; plain CMAF packaging is required for this source",
+                String::from_utf8_lossy(name)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 保護された sample entry の `sinf` から CENC の既定値を組み立てる
+///
+/// draft-einarsson-moq-locmaf-02 §13.1 / §13.2: 保護スキームは `tenc.default_isProtected = 1`
+/// と `schm.scheme_type` で示し、どちらも CMAF Header に置く。`tenc` は CMAF Header に
+/// そのまま入り、per-sample の情報だけを locmafHeader で運ぶ。平文の sample entry は
+/// `None` を返し、平文の track の挙動を変えない。
+fn build_tenc_defaults(
+    track_id: u32,
+    sample_entry: &SampleEntry,
+) -> Result<Option<LocmafTencDefaults>> {
+    let SampleEntry::Encv(encv_box) = sample_entry else {
+        return Ok(None);
+    };
+    let sinf_box = &encv_box.sinf_box;
+    let schm_box = sinf_box.schm_box.as_ref().ok_or_else(|| {
+        Error::Other(format!(
+            "CMAF Header trak {track_id} uses an 'encv' sample entry without a schm box"
+        ))
+    })?;
+    let tenc_box = sinf_box
+        .schi_box
+        .as_ref()
+        .and_then(|schi_box| schi_box.tenc_box.as_ref())
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "CMAF Header trak {track_id} uses an 'encv' sample entry without a tenc box"
+            ))
+        })?;
+    // `TencBox` のデコードは 0 / 1 以外を拒否するが、手組みの値もここで弾く
+    if tenc_box.default_is_protected != 1 {
+        return Err(Error::Other(format!(
+            "CMAF Header trak {track_id} uses an 'encv' sample entry whose tenc default_is_protected is 0"
+        )));
+    }
+    // `TencBox` のデコードは 0 / 8 / 16 以外を拒否するが、手組みの値もここで弾く
+    if !matches!(tenc_box.default_per_sample_iv_size, 0 | 8 | 16) {
+        return Err(Error::Other(format!(
+            "CMAF Header trak {track_id} has an unsupported tenc default_per_sample_iv_size {}; expected 0, 8, or 16",
+            tenc_box.default_per_sample_iv_size
+        )));
+    }
+    // draft-ietf-moq-cmsf-01 §4.1.1.3 (Scheme) が許容するのは cenc / cbcs だけである。
+    // cbc1 / cens はカタログで通知できないため、配信する前に拒否する。
+    if schm_box.scheme_type != *b"cenc" && schm_box.scheme_type != *b"cbcs" {
+        return Err(Error::Other(format!(
+            "CMAF Header trak {track_id} uses an unsupported protection scheme '{}'; expected 'cenc' or 'cbcs'",
+            String::from_utf8_lossy(&schm_box.scheme_type)
+        )));
+    }
+    // draft-einarsson-moq-locmaf-02 §13.1: cbcs は constant IV と pattern を CMAF Header に
+    // 置き、senc に per-sample IV は現れない (per_sample_IV_size は 0)。cenc は per-sample
+    // IV を毎 chunk 運び、constant IV を使わない。この組み合わせが崩れた入力は、カタログの
+    // scheme と locmafHeader の field が食い違うため拒否する。
+    if schm_box.scheme_type == *b"cbcs" && tenc_box.default_per_sample_iv_size != 0 {
+        return Err(Error::Other(format!(
+            "CMAF Header trak {track_id} uses the cbcs scheme with per-sample IVs; cbcs requires a constant IV"
+        )));
+    }
+    if schm_box.scheme_type == *b"cenc" && tenc_box.default_per_sample_iv_size == 0 {
+        return Err(Error::Other(format!(
+            "CMAF Header trak {track_id} uses the cenc scheme without per-sample IVs; cenc requires a per-sample IV"
+        )));
+    }
+    Ok(Some(LocmafTencDefaults {
+        default_is_protected: true,
+        default_per_sample_iv_size: tenc_box.default_per_sample_iv_size,
+        // constant IV を使わない track では None であり、空のベクタに正規化する (§13.1)
+        default_constant_iv: tenc_box.default_constant_iv.clone().unwrap_or_default(),
+        default_kid: tenc_box.default_kid,
+        scheme_type: schm_box.scheme_type,
+        // tenc version 0 は pattern を持たないため 0 に正規化する
+        default_crypt_byte_block: tenc_box
+            .default_crypt_byte_block
+            .map(|value| value.get())
+            .unwrap_or(0),
+        default_skip_byte_block: tenc_box
+            .default_skip_byte_block
+            .map(|value| value.get())
+            .unwrap_or(0),
+    }))
+}
+
+/// CMAF Header の pssh と tenc からカタログの Content Protection を組み立てる
+///
+/// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root の配列の各要素は単一の DRM
+/// システムを表し、track は §4.1.2 の `contentProtectionRefIDs` で参照する。pssh ごとに
+/// 1 要素を作り、同じ system ID の pssh が複数ある場合は先頭を使う。
+/// `pssh` の値は §4.1.1.4.5 の Base64 の PSSH box である。
+fn build_content_protections(
+    moov: &MoovBox,
+    tenc: Option<&LocmafTencDefaults>,
+) -> Result<(Vec<CmsfContentProtection>, Option<Vec<String>>)> {
+    let Some(tenc) = tenc.filter(|tenc| tenc.default_is_protected) else {
+        // 平文の track は contentProtections を持たない
+        return Ok((Vec::new(), None));
+    };
+    let scheme = match &tenc.scheme_type {
+        b"cenc" => CmsfScheme::Cenc,
+        b"cbcs" => CmsfScheme::Cbcs,
+        other => {
+            return Err(Error::Other(format!(
+                "CMAF Header uses an unsupported protection scheme '{}'; the catalog can signal only 'cenc' or 'cbcs'",
+                String::from_utf8_lossy(other)
+            )));
+        }
+    };
+    if moov.pssh_boxes.is_empty() {
+        return Err(Error::Other(
+            "CMAF Header has a protected track but no pssh box; the catalog cannot signal the DRM system"
+                .to_string(),
+        ));
+    }
+    let default_kid = uuid_string(&tenc.default_kid);
+    let mut system_ids: Vec<[u8; 16]> = Vec::new();
+    let mut entries = Vec::new();
+    for pssh_box in &moov.pssh_boxes {
+        let system_id = uuid_string(&pssh_box.system_id);
+        // draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): FairPlay は certURL が
+        // REQUIRED だが、pssh からは得られないため通知できない。
+        if system_id.eq_ignore_ascii_case(CMSF_FAIRPLAY_SYSTEM_ID) {
+            return Err(Error::Other(format!(
+                "CMAF Header signals FairPlay (system ID {system_id}); its certURL is not available from the input"
+            )));
+        }
+        if system_ids.contains(&pssh_box.system_id) {
+            tracing::warn!(
+                "Ignoring a duplicate pssh box for DRM system {system_id}; the first box is used"
+            );
+            continue;
+        }
+        system_ids.push(pssh_box.system_id);
+        let pssh_bytes = pssh_box.encode_to_vec().map_err(|e| {
+            Error::Other(format!("failed to encode a pssh box for the catalog: {e}"))
+        })?;
+        entries.push(CmsfContentProtection {
+            ref_id: format!("cp-{}", entries.len()),
+            default_kids: vec![default_kid.clone()],
+            scheme,
+            drm_system: CmsfDrmSystem {
+                system_id,
+                // 入力の pssh からはライセンスサーバー / 証明書サーバーの URL を得られない
+                la_url: None,
+                cert_url: None,
+                pssh: Some(Base64::encode_string(&pssh_bytes)),
+            },
+        });
+    }
+    let ref_ids = entries.iter().map(|entry| entry.ref_id.clone()).collect();
+    Ok((entries, Some(ref_ids)))
+}
+
+/// 16 バイトの値を CMSF の UUID 表記 (`8-4-4-4-12`) にする
+///
+/// draft-ietf-moq-cmsf-01 §4.1.1.2 (Default KIDs) / §4.1.1.4.1 (System ID): KID と
+/// system ID は `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` 形式の UUID 文字列で通知する。
+fn uuid_string(bytes: &[u8; 16]) -> String {
+    let mut text = String::new();
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
 }
 
 /// moof から Object に載せる chunk メタデータを取り出す
@@ -892,6 +1241,122 @@ fn resolve_moof_metadata(
     ))
 }
 
+/// subsample map の合計が sample size と一致することを検証する
+///
+/// draft-einarsson-moq-locmaf-02 §15.8: subsample map の clear + protected の合計は
+/// その sample の size と一致する。`LocmafChunk` の検証 (validate_chunk) と同じ規則を
+/// 起動時にも適用し、配信を始めてから落ちないようにする。
+fn validate_subsample_totals(cenc: &Option<LocmafCenc>, sample_sizes: &[u32]) -> Result<()> {
+    let Some(cenc) = cenc else {
+        return Ok(());
+    };
+    let Some(map) = cenc.subsample_map.as_ref() else {
+        return Ok(());
+    };
+    let mut clear_index = 0;
+    let mut protected_index = 0;
+    for (index, sample_size) in sample_sizes.iter().enumerate() {
+        let count = usize::from(*map.counts.get(index).ok_or_else(|| {
+            Error::Other("CMAF subsample map has fewer entries than samples".to_string())
+        })?);
+        let mut total = 0u64;
+        for _ in 0..count {
+            let clear = *map.bytes_of_clear_data.get(clear_index).ok_or_else(|| {
+                Error::Other("CMAF subsample map is shorter than its counts".to_string())
+            })?;
+            let protected = *map
+                .bytes_of_protected_data
+                .get(protected_index)
+                .ok_or_else(|| {
+                    Error::Other("CMAF subsample map is shorter than its counts".to_string())
+                })?;
+            total = total
+                .checked_add(u64::from(clear))
+                .and_then(|value| value.checked_add(u64::from(protected)))
+                .ok_or_else(|| Error::Other("CMAF subsample sizes are out of range".to_string()))?;
+            clear_index += 1;
+            protected_index += 1;
+        }
+        // draft-einarsson-moq-locmaf-02 §15.8: saiz の aux_size は 255 を超えられない
+        let aux_size =
+            u32::from(cenc.per_sample_iv_size) + 2 + 6 * u32::try_from(count).unwrap_or(u32::MAX);
+        if aux_size > 255 {
+            return Err(Error::Other(format!(
+                "CMAF subsample count {count} of sample {index} makes an auxiliary sample information size of {aux_size}, which exceeds 255"
+            )));
+        }
+        if count > 0 && total != u64::from(*sample_size) {
+            return Err(Error::Other(format!(
+                "CMAF subsample sizes of sample {index} sum to {total} but the sample size is {sample_size}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// demux した per-sample の暗号化情報から chunk の CENC 情報を組み立てる
+///
+/// draft-einarsson-moq-locmaf-02 §13.1 / §15.8: LOCMAF はスキームに依存せず、
+/// per-sample IV と subsample map を locmafHeader の field で運ぶ。tenc には subsample
+/// 暗号化の有無を示すフィールドが無いため、`senc` の subsample の有無で決める。
+///
+/// `LocmafChunk::cenc` は次の 3 状態を取る。
+/// - per-sample IV あり: IV と (あれば) subsample map を持つ
+/// - per-sample IV なしで subsample あり: `per_sample_iv_size = 0` と subsample map を持つ
+/// - per-sample IV なしで subsample もなし: `None` (tenc の既定値と同じで冗長なため)
+///
+/// `kid` / `constant_iv` が `Some` の sample は、`seig` sample group で実効値が tenc の
+/// 既定値と異なることを表す。sample group は §13.2 の対象外であるため拒否する。
+fn build_chunk_cenc(
+    samples: &[SampleEncryptionInfo],
+    tenc: &LocmafTencDefaults,
+) -> Result<Option<LocmafCenc>> {
+    let per_sample_iv_size = tenc.default_per_sample_iv_size;
+    let mut initialization_vectors = Vec::new();
+    let mut counts = Vec::new();
+    let mut bytes_of_clear_data = Vec::new();
+    let mut bytes_of_protected_data = Vec::new();
+    let mut has_subsample = false;
+    for sample in samples {
+        if sample.kid.is_some() || sample.constant_iv.is_some() {
+            return Err(Error::Other(
+                "CMAF chunk changes the KID or constant IV within the fragment; plain CMAF packaging is required for this source"
+                    .to_string(),
+            ));
+        }
+        if sample.iv.len() != usize::from(per_sample_iv_size) {
+            return Err(Error::Other(format!(
+                "CMAF sample IV size {} does not match tenc default_per_sample_iv_size {per_sample_iv_size}",
+                sample.iv.len()
+            )));
+        }
+        initialization_vectors.extend_from_slice(&sample.iv);
+        let count = u16::try_from(sample.subsamples.len())
+            .map_err(|_| Error::Other("CMAF sample has too many subsamples".to_string()))?;
+        counts.push(count);
+        for subsample in &sample.subsamples {
+            bytes_of_clear_data.push(subsample.bytes_of_clear_data);
+            bytes_of_protected_data.push(subsample.bytes_of_protected_data);
+        }
+        has_subsample |= count > 0;
+    }
+    if per_sample_iv_size == 0 && !has_subsample {
+        // tenc の既定 IV サイズも 0 であり、明示的な上書きは情報を持たない。
+        // validate_chunk はこの状態を冗長な上書きとして拒否するため None に正規化する。
+        return Ok(None);
+    }
+    let subsample_map = has_subsample.then_some(LocmafSubsampleMap {
+        counts,
+        bytes_of_clear_data,
+        bytes_of_protected_data,
+    });
+    Ok(Some(LocmafCenc {
+        per_sample_iv_size,
+        initialization_vectors,
+        subsample_map,
+    }))
+}
+
 /// 走査した chunk から [`LocmafChunk`] を組み立てる
 ///
 /// draft-einarsson-moq-locmaf-02 §15.1: BMDT は先頭 sample の decode timestamp、
@@ -924,7 +1389,7 @@ fn build_locmaf_chunk(plan: &CmafChunkPlan, data: &[u8], loop_offset: u64) -> Re
             .iter()
             .map(|sample| sample.composition_time_offset)
             .collect(),
-        cenc: None,
+        cenc: plan.cenc.clone(),
         gen_boxes: plan.gen_boxes.clone(),
         mdat_payload,
     })
@@ -1100,6 +1565,16 @@ impl CmafVideoReader {
         self.scanned.track_defaults()
     }
 
+    /// カタログ root に載せる Content Protection を返す
+    pub(crate) fn content_protections(&self) -> &[CmsfContentProtection] {
+        self.scanned.content_protections()
+    }
+
+    /// カタログの track に載せる `contentProtectionRefIDs` を返す
+    pub(crate) fn content_protection_ref_ids(&self) -> Option<&[String]> {
+        self.scanned.content_protection_ref_ids()
+    }
+
     /// 実時間ペーシングで chunk を供給する専用スレッドを開始する
     ///
     /// 戻り値を drop すると停止要求を出してスレッドを join する。
@@ -1230,13 +1705,14 @@ mod tests {
     use shiguredo_mp4::Encode;
     use shiguredo_mp4::bitstream::h264::{H264SampleEntryConfig, LengthSize, build_avc1_box};
     use shiguredo_mp4::boxes::{
-        EdtsBox, ElstBox, ElstEntry, EncvBox, FrmaBox, MfhdBox, SchiBox, SchmBox, SinfBox, TencBox,
-        TfhdBox, TrafBox, TrunBox, TrunSample, TrunSamples, UnknownBox, VisualSampleEntryFields,
+        AudioSampleEntryFields, EdtsBox, ElstBox, ElstEntry, EncaBox, EncvBox, FrmaBox, MfhdBox,
+        PsshBox, SchiBox, SchmBox, SinfBox, Subsample, TencBox, TfhdBox, TrafBox, TrunBox,
+        TrunSample, TrunSamples, UnknownBox, VisualSampleEntryFields,
     };
     use shiguredo_mp4::mux::{
         EditList, Fmp4SegmentMuxer, Sample, SegmentMuxerOptions, TrackMetadata,
     };
-    use shiguredo_mp4::{FixedPointNumber, SampleFlags, TrackKind};
+    use shiguredo_mp4::{FixedPointNumber, SampleFlags, TrackKind, Uint};
 
     use super::*;
 
@@ -1254,6 +1730,29 @@ mod tests {
 
     /// shiguredo_mp4 のテストデータ (`tests/testdata/h264-sps-pps-annexb.bin`) の PPS
     const H264_PPS: &[u8] = &[0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+
+    /// テストで使う Widevine の system ID
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID) Table 4 の値である。
+    const WIDEVINE_SYSTEM_ID: [u8; 16] = [
+        0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21,
+        0xed,
+    ];
+
+    /// テストで使う PlayReady の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+    const PLAYREADY_SYSTEM_ID: [u8; 16] = [
+        0x9a, 0x04, 0xf0, 0x79, 0x98, 0x40, 0x42, 0x86, 0xab, 0x92, 0xe6, 0x5b, 0xe0, 0x88, 0x5f,
+        0x95,
+    ];
+
+    /// テストで使う FairPlay の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+    const FAIRPLAY_SYSTEM_ID: [u8; 16] = [
+        0x94, 0xce, 0x86, 0xfb, 0x07, 0xff, 0x4f, 0x43, 0xad, 0xb8, 0x93, 0xd2, 0xfa, 0x96, 0x8c,
+        0xa2,
+    ];
+
+    /// テストで使う既定の KID
+    const TEST_KID: [u8; 16] = [0x11; 16];
 
     /// テスト用の H.264 サンプルエントリーを構築する
     fn build_test_sample_entry() -> SampleEntry {
@@ -1437,6 +1936,44 @@ mod tests {
         file
     }
 
+    /// 初期化セグメントの moov をデコードする (エンコードはしない)
+    ///
+    /// `EncvBox` / `EncaBox` のエンコードは CENC の保護情報が揃っていることを要求するため、
+    /// 欠如した入力は `build_track_defaults` を直接呼んで検証する。
+    fn decoded_moov(data: &[u8]) -> MoovBox {
+        let ranges = top_level_ranges(data);
+        let (_, moov_range) = ranges
+            .iter()
+            .find(|(box_type, _)| *box_type == MoovBox::TYPE)
+            .expect("テスト入力に moov があること");
+        MoovBox::decode(&data[moov_range.clone()])
+            .expect("moov をデコードできること")
+            .0
+    }
+
+    /// 最初の moof を書き換えたファイルを作る
+    ///
+    /// moof のサイズが変わっても後続の mdat の位置は調整しない。moof / traf の未知の box は
+    /// demux より前に拒否するため、この helper はその検査だけに使う。
+    fn rewrite_moof(data: &[u8], edit: impl FnOnce(&mut MoofBox)) -> Vec<u8> {
+        let moof_range = first_moof_range(data);
+        let (mut moof, _) =
+            MoofBox::decode(&data[moof_range.clone()]).expect("moof をデコードできること");
+        edit(&mut moof);
+        let new_moof = moof.encode_to_vec().expect("moof をエンコードできること");
+        let mut file = data.to_vec();
+        file.splice(moof_range, new_moof);
+        file
+    }
+
+    /// `scan` が入力を受け付けないときのエラーを返す
+    fn scan_error_of(data: &[u8]) -> Error {
+        let Err(error) = scan(data) else {
+            panic!("不正な入力が拒否されること");
+        };
+        error
+    }
+
     /// 指定位置に bytes を挿入する
     fn insert_at(data: &mut Vec<u8>, pos: usize, bytes: &[u8]) {
         data.splice(pos..pos, bytes.iter().copied());
@@ -1481,8 +2018,52 @@ mod tests {
         .expect("編集リスト付きの muxer を作成できること")
     }
 
+    /// テスト用の tenc box を作る
+    fn tenc_box(
+        default_is_protected: u8,
+        default_per_sample_iv_size: u8,
+        default_kid: [u8; 16],
+        default_constant_iv: Option<Vec<u8>>,
+        pattern: Option<(u8, u8)>,
+    ) -> TencBox {
+        TencBox {
+            default_is_protected,
+            default_per_sample_iv_size,
+            default_kid,
+            default_constant_iv,
+            default_crypt_byte_block: pattern.map(|(crypt, _)| Uint::new(crypt)),
+            default_skip_byte_block: pattern.map(|(_, skip)| Uint::new(skip)),
+        }
+    }
+
+    /// テスト用の sinf box を作る
+    fn sinf_box(scheme_type: [u8; 4], tenc: TencBox) -> SinfBox {
+        SinfBox {
+            frma_box: FrmaBox {
+                data_format: *b"avc1",
+            },
+            schm_box: Some(SchmBox {
+                scheme_type,
+                scheme_version: 0x0001_0000,
+                scheme_uri: None,
+            }),
+            schi_box: Some(SchiBox {
+                tenc_box: Some(tenc),
+                unknown_boxes: Vec::new(),
+            }),
+            unknown_boxes: Vec::new(),
+        }
+    }
+
     /// テスト用の保護されたサンプルエントリー (encv) を作る
-    fn protected_sample_entry() -> SampleEntry {
+    ///
+    /// `Encv` の `frma` が指す codec の設定 box (`avcC`) を `unknown_boxes` に入れる。
+    /// codec 文字列の検出はこの box から行う (ISO/IEC 14496-12 8.12.1)。
+    fn protected_sample_entry(scheme_type: [u8; 4], tenc: TencBox) -> SampleEntry {
+        let avc1_box = match build_test_sample_entry() {
+            SampleEntry::Avc1(avc1_box) => avc1_box,
+            _ => panic!("テスト用のサンプルエントリーは avc1 であること"),
+        };
         SampleEntry::Encv(EncvBox {
             visual: VisualSampleEntryFields {
                 data_reference_index: VisualSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
@@ -1494,30 +2075,124 @@ mod tests {
                 compressorname: [0; 32],
                 depth: VisualSampleEntryFields::DEFAULT_DEPTH,
             },
-            sinf_box: SinfBox {
-                frma_box: FrmaBox {
-                    data_format: *b"avc1",
-                },
-                schm_box: Some(SchmBox {
-                    scheme_type: *b"cenc",
-                    scheme_version: 0x0001_0000,
-                    scheme_uri: None,
-                }),
-                schi_box: Some(SchiBox {
-                    tenc_box: Some(TencBox {
-                        default_is_protected: 1,
-                        default_per_sample_iv_size: 8,
-                        default_kid: [0; 16],
-                        default_constant_iv: None,
-                        default_crypt_byte_block: None,
-                        default_skip_byte_block: None,
-                    }),
-                    unknown_boxes: Vec::new(),
-                }),
-                unknown_boxes: Vec::new(),
+            sinf_box: sinf_box(scheme_type, tenc),
+            unknown_boxes: vec![unknown_box_of(&avc1_box.avcc_box)],
+        })
+    }
+
+    /// テスト用の保護された音声サンプルエントリー (enca) を作る
+    fn protected_audio_sample_entry() -> SampleEntry {
+        SampleEntry::Enca(EncaBox {
+            audio: AudioSampleEntryFields {
+                data_reference_index: AudioSampleEntryFields::DEFAULT_DATA_REFERENCE_INDEX,
+                channelcount: 2,
+                samplesize: AudioSampleEntryFields::DEFAULT_SAMPLESIZE,
+                samplerate: FixedPointNumber::new(48_000, 0),
             },
+            sinf_box: sinf_box(*b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
             unknown_boxes: Vec::new(),
         })
+    }
+
+    /// エンコード済みの box を [`UnknownBox`] にする
+    fn unknown_box_of<T: Encode>(value: &T) -> UnknownBox {
+        let bytes = value.encode_to_vec().expect("box をエンコードできること");
+        let (unknown_box, size) =
+            UnknownBox::decode(&bytes).expect("エンコードした box を読めること");
+        assert_eq!(size, bytes.len(), "box 全体を読むこと");
+        unknown_box
+    }
+
+    /// テスト用の pssh box を作る
+    fn pssh_box(system_id: [u8; 16], data: &[u8]) -> PsshBox {
+        PsshBox {
+            version: 0,
+            system_id,
+            kids: Vec::new(),
+            data: data.to_vec(),
+        }
+    }
+
+    /// テスト用の保護された 1 sample
+    struct TestProtectedSample {
+        keyframe: bool,
+        data: Vec<u8>,
+        encryption_info: SampleEncryptionInfo,
+    }
+
+    /// テスト用の保護された sample を作る
+    fn protected_sample(
+        keyframe: bool,
+        data: &[u8],
+        encryption_info: SampleEncryptionInfo,
+    ) -> TestProtectedSample {
+        TestProtectedSample {
+            keyframe,
+            data: data.to_vec(),
+            encryption_info,
+        }
+    }
+
+    /// テスト用の per-sample IV 付きの暗号化情報を作る
+    fn per_sample_encryption_info(iv: &[u8], subsamples: Vec<Subsample>) -> SampleEncryptionInfo {
+        SampleEncryptionInfo {
+            iv: iv.to_vec(),
+            subsamples,
+            kid: None,
+            constant_iv: None,
+        }
+    }
+
+    /// テスト用の保護された CMAF (CMAF Header + 1 segment) を組み立てる
+    ///
+    /// `Fmp4SegmentMuxer` は `tenc` を `encryption_info` ではなく sample entry の `sinf`
+    /// から init segment に書き、pssh を `SegmentMuxerOptions::pssh_boxes` から moov に書く。
+    fn build_protected_cmaf(
+        sample_entry: &SampleEntry,
+        pssh_boxes: Vec<PsshBox>,
+        chunks: &[Vec<TestProtectedSample>],
+    ) -> Vec<u8> {
+        let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+            pssh_boxes,
+            ..Default::default()
+        })
+        .expect("pssh 付きの fMP4 muxer を作成できること");
+        let mut media = styp_bytes();
+        let mut first_sample = true;
+        for chunk in chunks {
+            let mut payload = Vec::new();
+            let mut samples = Vec::new();
+            for sample in chunk {
+                samples.push(Sample {
+                    track_kind: TrackKind::Video,
+                    sample_entry: if first_sample {
+                        Some(sample_entry.clone())
+                    } else {
+                        None
+                    },
+                    keyframe: sample.keyframe,
+                    timescale: NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること"),
+                    duration: SAMPLE_DURATION,
+                    composition_time_offset: None,
+                    data_offset: payload.len() as u64,
+                    data_size: sample.data.len(),
+                    encryption_info: Some(sample.encryption_info.clone()),
+                });
+                payload.extend_from_slice(&sample.data);
+                first_sample = false;
+            }
+            let metadata = muxer
+                .create_media_segment_metadata(&samples)
+                .expect("保護されたメディアセグメントを組み立てられること");
+            media.extend_from_slice(&metadata);
+            media.extend_from_slice(&payload);
+        }
+        let init = muxer
+            .init_segment_bytes()
+            .expect("保護された初期化セグメントを組み立てられること");
+        let mut file = init;
+        file.extend_from_slice(&media);
+        file
     }
 
     /// ftyp と moov を取り出し、segment が styp で区切られること
@@ -1788,7 +2463,7 @@ mod tests {
     ///
     /// draft-einarsson-moq-locmaf-02 §4.1 / §6: moov は単一の trak (handler は `vide`) を持ち、
     /// stsd の entry と trex はそれぞれ 1 つで track_ID が一致しなければならない。
-    /// 保護された sample entry は CENC の signaling なしに平文の track として配信できない。
+    /// 音声 track は配信しないため、保護された音声 sample entry (`enca`) は対象外である。
     #[test]
     fn scan_rejects_invalid_track_layouts() {
         fn duplicate_trak(moov: &mut MoovBox) {
@@ -1828,13 +2503,13 @@ mod tests {
                 trex.track_id = trex.track_id.wrapping_add(1);
             }
         }
-        fn replace_with_protected_entry(moov: &mut MoovBox) {
+        fn replace_with_protected_audio_entry(moov: &mut MoovBox) {
             moov.trak_boxes[0]
                 .mdia_box
                 .minf_box
                 .stbl_box
                 .stsd_box
-                .entries[0] = protected_sample_entry();
+                .entries[0] = protected_audio_sample_entry();
         }
 
         /// moov を書き換える関数
@@ -1847,7 +2522,7 @@ mod tests {
             ("exactly one sample entry", duplicate_sample_entry),
             ("exactly one trex", remove_trex),
             ("trex track_id", mismatch_trex_track_id),
-            ("protected sample entry", replace_with_protected_entry),
+            ("enca", replace_with_protected_audio_entry),
         ];
         for (keyword, edit) in cases {
             let file = rewrite_moov(&base, *edit);
@@ -2194,6 +2869,1108 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// テストで期待する [`LocmafChunk::cenc`] の状態
+    enum ExpectedCenc {
+        /// per-sample IV を持つ
+        PerSample {
+            per_sample_iv_size: u8,
+            initialization_vectors: Vec<u8>,
+            subsample_map: Option<LocmafSubsampleMap>,
+        },
+        /// per-sample IV を持たず、subsample map だけを持つ
+        SubsampleOnly(LocmafSubsampleMap),
+        /// per-sample の補助情報を持たない
+        None,
+    }
+
+    /// [`LocmafChunk::cenc`] が期待する状態であることを確かめる
+    fn assert_cenc(expected: &ExpectedCenc, actual: Option<&LocmafCenc>) {
+        match expected {
+            ExpectedCenc::PerSample {
+                per_sample_iv_size,
+                initialization_vectors,
+                subsample_map,
+            } => {
+                let cenc = actual.expect("per-sample IV を持つこと");
+                assert_eq!(
+                    cenc.per_sample_iv_size, *per_sample_iv_size,
+                    "per_sample_iv_size が一致すること"
+                );
+                assert_eq!(
+                    cenc.initialization_vectors, *initialization_vectors,
+                    "initialization_vectors が一致すること"
+                );
+                assert_eq!(
+                    cenc.subsample_map.as_ref(),
+                    subsample_map.as_ref(),
+                    "subsample_map が一致すること"
+                );
+            }
+            ExpectedCenc::SubsampleOnly(subsample_map) => {
+                let cenc = actual.expect("subsample map を持つこと");
+                assert_eq!(cenc.per_sample_iv_size, 0, "per-sample IV を持たないこと");
+                assert!(
+                    cenc.initialization_vectors.is_empty(),
+                    "initialization_vectors が空であること"
+                );
+                assert_eq!(
+                    cenc.subsample_map.as_ref(),
+                    Some(subsample_map),
+                    "subsample_map が一致すること"
+                );
+            }
+            ExpectedCenc::None => assert!(actual.is_none(), "CENC 情報を持たないこと"),
+        }
+    }
+
+    /// 保護された cenc の入力を受け付け、tenc と CENC の情報を組み立てること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.1 / §13.2: per-sample IV を使う scheme は
+    /// sencInitializationVector を毎 chunk 運び、tenc の既定値と schm の scheme_type は
+    /// CMAF Header に残す。pssh はカタログの Content Protection として通知する
+    /// (draft-ietf-moq-cmsf-01 §4.1.1)。
+    #[test]
+    fn scan_accepts_a_cenc_protected_track() {
+        for iv_size in [8u8, 16u8] {
+            let ivs: Vec<Vec<u8>> = vec![
+                (0..iv_size).collect(),
+                (0..iv_size).map(|value| value + iv_size).collect(),
+            ];
+            let chunks = vec![vec![
+                protected_sample(
+                    true,
+                    b"abcdefgh",
+                    per_sample_encryption_info(&ivs[0], Vec::new()),
+                ),
+                protected_sample(
+                    false,
+                    b"ijklm",
+                    per_sample_encryption_info(&ivs[1], Vec::new()),
+                ),
+            ]];
+            let pssh = pssh_box(WIDEVINE_SYSTEM_ID, b"widevine");
+            let expected_pssh = Base64::encode_string(
+                &pssh
+                    .encode_to_vec()
+                    .expect("pssh box をエンコードできること"),
+            );
+            let file = build_protected_cmaf(
+                &protected_sample_entry(*b"cenc", tenc_box(1, iv_size, TEST_KID, None, None)),
+                vec![pssh],
+                &chunks,
+            );
+            let scanned = scan(&file).expect("保護された cenc の CMAF を走査できること");
+
+            let tenc = scanned
+                .track_defaults()
+                .tenc
+                .as_ref()
+                .expect("保護された track は tenc の既定値を持つこと");
+            assert!(tenc.default_is_protected, "保護された track であること");
+            assert_eq!(
+                tenc.default_per_sample_iv_size, iv_size,
+                "tenc の per-sample IV サイズを写すこと"
+            );
+            assert!(
+                tenc.default_constant_iv.is_empty(),
+                "per-sample IV の track は constant IV を持たないこと"
+            );
+            assert_eq!(tenc.default_kid, TEST_KID, "tenc の KID を写すこと");
+            assert_eq!(tenc.scheme_type, *b"cenc", "schm の scheme_type を写すこと");
+            assert_eq!(
+                (tenc.default_crypt_byte_block, tenc.default_skip_byte_block),
+                (0, 0),
+                "tenc version 0 の pattern を 0 に正規化すること"
+            );
+
+            let cenc = scanned.segments[0].chunks[0]
+                .cenc
+                .as_ref()
+                .expect("chunk が CENC 情報を持つこと");
+            let mut expected_ivs = Vec::new();
+            for iv in &ivs {
+                expected_ivs.extend_from_slice(iv);
+            }
+            assert_cenc(
+                &ExpectedCenc::PerSample {
+                    per_sample_iv_size: iv_size,
+                    initialization_vectors: expected_ivs,
+                    subsample_map: None,
+                },
+                Some(cenc),
+            );
+
+            let protections = scanned.content_protections();
+            assert_eq!(protections.len(), 1, "pssh ごとに 1 entry を作ること");
+            let entry = &protections[0];
+            assert_eq!(entry.ref_id, "cp-0", "refID が規則どおりであること");
+            assert_eq!(
+                entry.default_kids,
+                vec!["11111111-1111-1111-1111-111111111111".to_string()],
+                "defaultKID が tenc の KID の UUID 表記であること"
+            );
+            assert_eq!(entry.scheme, CmsfScheme::Cenc, "scheme が cenc であること");
+            assert_eq!(
+                entry.drm_system.system_id, "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+                "systemID が pssh の system_id の UUID 表記であること"
+            );
+            assert_eq!(
+                entry.drm_system.pssh.as_deref(),
+                Some(expected_pssh.as_str()),
+                "pssh が PSSH box の Base64 であること"
+            );
+            assert!(
+                entry.drm_system.la_url.is_none() && entry.drm_system.cert_url.is_none(),
+                "入力から得られない URL は載せないこと"
+            );
+            assert_eq!(
+                scanned.content_protection_ref_ids(),
+                Some(&["cp-0".to_string()][..]),
+                "track が全 entry の refID を参照すること"
+            );
+        }
+    }
+
+    /// 保護された cbcs の入力を受け付け、constant IV と subsample map を組み立てること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.1: cbcs は constant IV と pattern を CMAF Header に
+    /// 置き、senc には per-sample IV を現さない。subsample map は senc に現れる。
+    #[test]
+    fn scan_accepts_a_cbcs_protected_track_with_subsamples() {
+        let constant_iv: Vec<u8> = (0x80..0x90).collect();
+        let chunks = vec![
+            vec![
+                protected_sample(
+                    true,
+                    b"abcdefgh",
+                    SampleEncryptionInfo {
+                        iv: Vec::new(),
+                        subsamples: vec![Subsample {
+                            bytes_of_clear_data: 5,
+                            bytes_of_protected_data: 3,
+                        }],
+                        kid: None,
+                        constant_iv: None,
+                    },
+                ),
+                protected_sample(
+                    false,
+                    b"ijklm",
+                    SampleEncryptionInfo {
+                        iv: Vec::new(),
+                        subsamples: Vec::new(),
+                        kid: None,
+                        constant_iv: None,
+                    },
+                ),
+            ],
+            // 補助情報を持たない chunk は CENC 情報なしに正規化する
+            vec![protected_sample(
+                false,
+                b"nopqr",
+                SampleEncryptionInfo {
+                    iv: Vec::new(),
+                    subsamples: Vec::new(),
+                    kid: None,
+                    constant_iv: None,
+                },
+            )],
+        ];
+        let file = build_protected_cmaf(
+            &protected_sample_entry(
+                *b"cbcs",
+                tenc_box(1, 0, TEST_KID, Some(constant_iv.clone()), Some((1, 9))),
+            ),
+            vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+            &chunks,
+        );
+        let scanned = scan(&file).expect("保護された cbcs の CMAF を走査できること");
+
+        let tenc = scanned
+            .track_defaults()
+            .tenc
+            .as_ref()
+            .expect("保護された track は tenc の既定値を持つこと");
+        assert_eq!(
+            tenc.default_per_sample_iv_size, 0,
+            "cbcs の per-sample IV サイズは 0 であること"
+        );
+        assert_eq!(
+            tenc.default_constant_iv, constant_iv,
+            "tenc の constant IV を写すこと"
+        );
+        assert_eq!(
+            (tenc.default_crypt_byte_block, tenc.default_skip_byte_block),
+            (1, 9),
+            "tenc の pattern を写すこと"
+        );
+        assert_eq!(tenc.scheme_type, *b"cbcs", "scheme_type が cbcs であること");
+        assert_eq!(
+            scanned.content_protections()[0].scheme,
+            CmsfScheme::Cbcs,
+            "カタログの scheme が cbcs であること"
+        );
+
+        assert_cenc(
+            &ExpectedCenc::SubsampleOnly(LocmafSubsampleMap {
+                counts: vec![1, 0],
+                bytes_of_clear_data: vec![5],
+                bytes_of_protected_data: vec![3],
+            }),
+            scanned.segments[0].chunks[0].cenc.as_ref(),
+        );
+        assert!(
+            scanned.segments[0].chunks[1].cenc.is_none(),
+            "補助情報を持たない chunk は CENC 情報なしに正規化されること"
+        );
+    }
+
+    /// 平文の track では stbl の sgpd / sbgp を拒否しないこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.2 の sgpd / sbgp の拒否は、chunk 内で KID が
+    /// 変わる保護された track を対象にする。平文の track では roll / rap などの
+    /// CENC と無関係な sample group にも使われ、CMAF Header は init segment として
+    /// そのまま運ばれるため、平文の track では受理する。
+    #[test]
+    fn scan_accepts_plain_tracks_with_sample_groups() {
+        let file = build_test_cmaf(&[segment(
+            true,
+            vec![vec![sample(true, b"keyframe"), sample(false, b"delta")]],
+        )]);
+        let file = rewrite_moov(&file, |moov| {
+            moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .unknown_boxes
+                .push(UnknownBox {
+                    box_type: BoxType::Normal(*b"sgpd"),
+                    box_size: BoxSize::U32(20),
+                    payload: vec![0u8; 12],
+                });
+        });
+        let scanned = scan(&file).expect("平文の track の sgpd を受理すること");
+        assert!(
+            scanned.content_protections().is_empty(),
+            "平文の track は Content Protection を持たないこと"
+        );
+        assert_eq!(
+            scanned.content_protection_ref_ids(),
+            None,
+            "平文の track は contentProtectionRefIDs を持たないこと"
+        );
+    }
+
+    /// 保護された chunk を rawBoxes で運ぶ入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.2: senc の per-sample 情報は locmafHeader で運び、
+    /// saiz / saio は運ばない。moof と mdat の間に box がある chunk を rawBoxes で運ぶと、
+    /// moof に残る senc / saiz / saio もそのまま wire に載るため、起動時に拒否する。
+    #[test]
+    fn scan_rejects_raw_boxes_on_a_protected_track() {
+        let file = build_protected_cmaf(
+            &protected_sample_entry(*b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+            &[vec![protected_sample(
+                true,
+                b"abcdefgh",
+                per_sample_encryption_info(&[0; 8], Vec::new()),
+            )]],
+        );
+        let moof_range = first_moof_range(&file);
+        let mut broken = file.clone();
+        insert_at(&mut broken, moof_range.end, &free_box(b"between"));
+        let error = scan_error_of(&broken);
+        assert!(
+            format!("{error}").contains("cannot be carried as rawBoxes"),
+            "エラーが rawBoxes の拒否を示すこと: {error}"
+        );
+    }
+
+    /// subsample の合計が sample size と合わない入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §15.8: subsample map の clear + protected の合計は
+    /// その sample の size と一致する。配信を始めてから落ちないよう起動時に拒否する。
+    #[test]
+    fn validate_subsample_totals_rejects_a_mismatch() {
+        let tenc = LocmafTencDefaults {
+            default_is_protected: true,
+            default_per_sample_iv_size: 8,
+            default_constant_iv: Vec::new(),
+            default_kid: TEST_KID,
+            scheme_type: *b"cenc",
+            default_crypt_byte_block: 0,
+            default_skip_byte_block: 0,
+        };
+        let cenc = build_chunk_cenc(
+            &[per_sample_encryption_info(
+                &[0; 8],
+                vec![Subsample {
+                    bytes_of_clear_data: 4,
+                    bytes_of_protected_data: 100,
+                }],
+            )],
+            &tenc,
+        )
+        .expect("CENC を組み立てられること");
+        // sample の size を 8 とし、subsample の合計 104 と一致しない入力を作る
+        let error = validate_subsample_totals(&cenc, &[8]).expect_err("合計の不一致を拒否すること");
+        assert!(
+            format!("{error}").contains("sum to"),
+            "エラーが合計の不一致を示すこと: {error}"
+        );
+        // 合計が一致すれば受理する
+        validate_subsample_totals(&cenc, &[104]).expect("合計が一致する入力を受理すること");
+    }
+
+    /// subsample 数が saiz の aux_size の上限を超える入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §15.8: saiz の aux_size は 255 を超えられない。
+    #[test]
+    fn validate_subsample_totals_rejects_too_many_subsamples() {
+        let tenc = LocmafTencDefaults {
+            default_is_protected: true,
+            default_per_sample_iv_size: 8,
+            default_constant_iv: Vec::new(),
+            default_kid: TEST_KID,
+            scheme_type: *b"cenc",
+            default_crypt_byte_block: 0,
+            default_skip_byte_block: 0,
+        };
+        // per_sample_iv_size 8 + 2 + 6 * 42 = 262 となり 255 を超える
+        let subsamples: Vec<Subsample> = (0..42)
+            .map(|_| Subsample {
+                bytes_of_clear_data: 0,
+                bytes_of_protected_data: 1,
+            })
+            .collect();
+        let cenc = build_chunk_cenc(&[per_sample_encryption_info(&[0; 8], subsamples)], &tenc)
+            .expect("CENC を組み立てられること");
+        let error = validate_subsample_totals(&cenc, &[42])
+            .expect_err("aux_size の上限を超える入力を拒否すること");
+        assert!(
+            format!("{error}").contains("exceeds 255"),
+            "エラーが aux_size の上限を示すこと: {error}"
+        );
+    }
+
+    /// pssh ごとに 1 つの Content Protection を作り、同じ system ID は先頭だけを使うこと
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1: root の配列の各要素は単一の DRM システムを表す。
+    /// §4.1.2: track は全要素の refID を参照する。
+    #[test]
+    fn scan_builds_one_content_protection_per_pssh_box() {
+        let widevine = pssh_box(WIDEVINE_SYSTEM_ID, b"widevine");
+        let playready = pssh_box(PLAYREADY_SYSTEM_ID, b"playready");
+        let expected_pssh = Base64::encode_string(
+            &widevine
+                .encode_to_vec()
+                .expect("pssh box をエンコードできること"),
+        );
+        // 2 つ目の Widevine は data を変え、先頭の pssh が採用されることを区別できるようにする
+        let widevine_second = pssh_box(WIDEVINE_SYSTEM_ID, b"widevine-second");
+        let file = build_protected_cmaf(
+            &protected_sample_entry(*b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            vec![widevine.clone(), playready, widevine_second],
+            &[vec![protected_sample(
+                true,
+                b"abcdefgh",
+                per_sample_encryption_info(&[0; 8], Vec::new()),
+            )]],
+        );
+        let scanned = scan(&file).expect("複数の pssh を持つ CMAF を走査できること");
+
+        let protections = scanned.content_protections();
+        assert_eq!(
+            protections.len(),
+            2,
+            "同じ system ID の pssh は 1 つにまとめること"
+        );
+        assert_eq!(protections[0].ref_id, "cp-0", "先頭の refID であること");
+        assert_eq!(protections[1].ref_id, "cp-1", "2 番目の refID であること");
+        assert_eq!(
+            protections[0].drm_system.system_id, "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+            "Widevine の system ID が載ること"
+        );
+        assert_eq!(
+            protections[1].drm_system.system_id, "9a04f079-9840-4286-ab92-e65be0885f95",
+            "PlayReady の system ID が載ること"
+        );
+        assert_eq!(
+            protections[0].drm_system.pssh.as_deref(),
+            Some(expected_pssh.as_str()),
+            "同じ system ID では先頭の pssh を使うこと"
+        );
+        assert_eq!(
+            scanned.content_protection_ref_ids(),
+            Some(&["cp-0".to_string(), "cp-1".to_string()][..]),
+            "track が複数の entry を参照すること"
+        );
+    }
+
+    /// 保護された chunk を LOCMAF で配信して戻すと CENC の情報が一致すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13 / §15.8: per-sample IV と subsample map を field で
+    /// 運び、受信側が senc / saiz / saio を再構成する。per-sample IV あり / subsample のみ /
+    /// 補助情報なしの 3 状態を固定する。
+    #[test]
+    fn protected_chunks_round_trip_through_locmaf() {
+        struct Case {
+            name: &'static str,
+            sample_entry: SampleEntry,
+            chunks: Vec<Vec<TestProtectedSample>>,
+            expected_cenc: Vec<ExpectedCenc>,
+        }
+
+        let cenc_iv8 = protected_sample_entry(*b"cenc", tenc_box(1, 8, TEST_KID, None, None));
+        let cenc_iv16 = protected_sample_entry(*b"cenc", tenc_box(1, 16, TEST_KID, None, None));
+        let constant_iv_16: Vec<u8> = (0x80..0x90).collect();
+        let cbcs_subsample = protected_sample_entry(
+            *b"cbcs",
+            tenc_box(1, 0, TEST_KID, Some(constant_iv_16.clone()), Some((1, 9))),
+        );
+        let constant_iv_8: Vec<u8> = (0x40..0x48).collect();
+        let cbcs_full_sample = protected_sample_entry(
+            *b"cbcs",
+            tenc_box(1, 0, TEST_KID, Some(constant_iv_8), Some((1, 9))),
+        );
+
+        let cases = vec![
+            Case {
+                name: "cenc per-sample IV 8",
+                sample_entry: cenc_iv8,
+                chunks: vec![
+                    vec![
+                        protected_sample(
+                            true,
+                            b"abcdefgh",
+                            per_sample_encryption_info(&[1; 8], Vec::new()),
+                        ),
+                        protected_sample(
+                            false,
+                            b"ijklm",
+                            per_sample_encryption_info(&[2; 8], Vec::new()),
+                        ),
+                    ],
+                    vec![protected_sample(
+                        false,
+                        b"nopqr",
+                        per_sample_encryption_info(&[3; 8], Vec::new()),
+                    )],
+                ],
+                expected_cenc: vec![
+                    ExpectedCenc::PerSample {
+                        per_sample_iv_size: 8,
+                        initialization_vectors: [vec![1; 8], vec![2; 8]].concat(),
+                        subsample_map: None,
+                    },
+                    ExpectedCenc::PerSample {
+                        per_sample_iv_size: 8,
+                        initialization_vectors: vec![3; 8],
+                        subsample_map: None,
+                    },
+                ],
+            },
+            Case {
+                name: "cenc per-sample IV 16",
+                sample_entry: cenc_iv16,
+                chunks: vec![vec![
+                    protected_sample(
+                        true,
+                        b"abcdefgh",
+                        per_sample_encryption_info(&[0x11; 16], Vec::new()),
+                    ),
+                    protected_sample(
+                        false,
+                        b"ijklm",
+                        per_sample_encryption_info(&[0x22; 16], Vec::new()),
+                    ),
+                ]],
+                expected_cenc: vec![ExpectedCenc::PerSample {
+                    per_sample_iv_size: 16,
+                    initialization_vectors: [vec![0x11; 16], vec![0x22; 16]].concat(),
+                    subsample_map: None,
+                }],
+            },
+            Case {
+                name: "cenc per-sample IV 8 with subsamples",
+                sample_entry: protected_sample_entry(
+                    *b"cenc",
+                    tenc_box(1, 8, TEST_KID, None, None),
+                ),
+                chunks: vec![vec![
+                    protected_sample(
+                        true,
+                        b"abcdefgh",
+                        per_sample_encryption_info(
+                            &[4; 8],
+                            vec![Subsample {
+                                bytes_of_clear_data: 5,
+                                bytes_of_protected_data: 3,
+                            }],
+                        ),
+                    ),
+                    protected_sample(
+                        false,
+                        b"ijklm",
+                        per_sample_encryption_info(&[5; 8], Vec::new()),
+                    ),
+                ]],
+                expected_cenc: vec![ExpectedCenc::PerSample {
+                    per_sample_iv_size: 8,
+                    initialization_vectors: [vec![4; 8], vec![5; 8]].concat(),
+                    subsample_map: Some(LocmafSubsampleMap {
+                        counts: vec![1, 0],
+                        bytes_of_clear_data: vec![5],
+                        bytes_of_protected_data: vec![3],
+                    }),
+                }],
+            },
+            Case {
+                name: "cbcs constant IV with subsamples",
+                sample_entry: cbcs_subsample,
+                chunks: vec![vec![
+                    protected_sample(
+                        true,
+                        b"abcdefgh",
+                        SampleEncryptionInfo {
+                            iv: Vec::new(),
+                            subsamples: vec![Subsample {
+                                bytes_of_clear_data: 5,
+                                bytes_of_protected_data: 3,
+                            }],
+                            kid: None,
+                            constant_iv: None,
+                        },
+                    ),
+                    protected_sample(
+                        false,
+                        b"ijklm",
+                        SampleEncryptionInfo {
+                            iv: Vec::new(),
+                            subsamples: Vec::new(),
+                            kid: None,
+                            constant_iv: None,
+                        },
+                    ),
+                ]],
+                expected_cenc: vec![ExpectedCenc::SubsampleOnly(LocmafSubsampleMap {
+                    counts: vec![1, 0],
+                    bytes_of_clear_data: vec![5],
+                    bytes_of_protected_data: vec![3],
+                })],
+            },
+            Case {
+                name: "cbcs constant IV without subsamples",
+                sample_entry: cbcs_full_sample,
+                chunks: vec![vec![
+                    protected_sample(
+                        true,
+                        b"abcdefgh",
+                        SampleEncryptionInfo {
+                            iv: Vec::new(),
+                            subsamples: Vec::new(),
+                            kid: None,
+                            constant_iv: None,
+                        },
+                    ),
+                    protected_sample(
+                        false,
+                        b"ijklm",
+                        SampleEncryptionInfo {
+                            iv: Vec::new(),
+                            subsamples: Vec::new(),
+                            kid: None,
+                            constant_iv: None,
+                        },
+                    ),
+                ]],
+                expected_cenc: vec![ExpectedCenc::None],
+            },
+        ];
+
+        for case in cases {
+            let file = build_protected_cmaf(
+                &case.sample_entry,
+                vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+                &case.chunks,
+            );
+            let scanned = scan(&file).expect("保護された CMAF を走査できること");
+            let defaults = scanned.track_defaults().clone();
+            let mut demuxer = Fmp4SegmentDemuxer::new();
+            demuxer
+                .handle_init_segment(scanned.init_segment())
+                .expect("CMAF Header を demuxer に渡せること");
+
+            let mut encoder_state = LocmafGroupState::new(defaults.clone());
+            let mut decoder_state = LocmafGroupState::new(defaults.clone());
+            for (index, plan) in scanned.segments[0].chunks.iter().enumerate() {
+                let chunk =
+                    build_locmaf_chunk(plan, &file, 0).expect("LocmafChunk を組み立てられること");
+                let object = if index == 0 {
+                    encoder_state
+                        .encode_full(&chunk)
+                        .expect("full header を組み立てられること")
+                } else {
+                    encoder_state
+                        .encode_delta(&chunk)
+                        .expect("delta header を組み立てられること")
+                };
+                let payload = object
+                    .encode()
+                    .expect("Object payload をエンコードできること");
+                let decoded =
+                    LocmafObject::decode(&payload).expect("Object payload をデコードできること");
+                let reconstructed_chunk = decoder_state
+                    .apply(&decoded)
+                    .expect("Object を参照状態へ適用できること")
+                    .expect("moof を持つ Object であること");
+                assert_cenc(
+                    &case.expected_cenc[index],
+                    reconstructed_chunk.cenc.as_ref(),
+                );
+
+                let bytes = reconstructed_chunk
+                    .reconstruct(&defaults)
+                    .expect("CMAF chunk を再構成できること");
+                let samples = demuxer
+                    .handle_media_segment(&bytes)
+                    .expect("再構成した chunk を demux できること");
+                assert_eq!(
+                    samples.len(),
+                    case.chunks[index].len(),
+                    "再構成した chunk の sample 数が一致すること ({})",
+                    case.name
+                );
+                for (sample, expected) in samples.iter().zip(&case.chunks[index]) {
+                    assert_eq!(
+                        sample.encryption_info.as_ref(),
+                        Some(&expected.encryption_info),
+                        "CENC の情報が往復で保たれること ({}, chunk={index})",
+                        case.name
+                    );
+                    let offset = sample.data_offset as usize;
+                    assert_eq!(
+                        &bytes[offset..offset + sample.data_size],
+                        expected.data.as_slice(),
+                        "sample のデータが一致すること ({}, chunk={index})",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// 保護された track の tenc の既定値が不正な入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.1: `tenc.default_isProtected = 1` と 0 / 8 / 16 の
+    /// per-sample IV サイズ、`schm.scheme_type` が保護スキームを示す。カタログが通知できる
+    /// scheme は cenc / cbcs だけである (draft-ietf-moq-cmsf-01 §4.1.1.3)。
+    #[test]
+    fn scan_rejects_invalid_tenc_defaults() {
+        let base = build_protected_cmaf(
+            &protected_sample_entry(*b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+            &[vec![protected_sample(
+                true,
+                b"abcdefgh",
+                per_sample_encryption_info(&[0; 8], Vec::new()),
+            )]],
+        );
+
+        // ファイルから作れる入力: tenc の default_is_protected = 0
+        let file = rewrite_moov(&base, |moov| {
+            if let SampleEntry::Encv(encv_box) = &mut moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries[0]
+                && let Some(tenc_box) = encv_box
+                    .sinf_box
+                    .schi_box
+                    .as_mut()
+                    .and_then(|schi_box| schi_box.tenc_box.as_mut())
+            {
+                tenc_box.default_is_protected = 0;
+            }
+        });
+        let error = scan_error_of(&file);
+        assert!(
+            format!("{error}").contains("default_is_protected is 0"),
+            "エラーが tenc の既定値を示すこと: {error}"
+        );
+
+        // ファイルから作れる入力: schm の scheme_type が cbc1
+        let file = rewrite_moov(&base, |moov| {
+            if let SampleEntry::Encv(encv_box) = &mut moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries[0]
+                && let Some(schm_box) = encv_box.sinf_box.schm_box.as_mut()
+            {
+                schm_box.scheme_type = *b"cbc1";
+            }
+        });
+        let error = scan_error_of(&file);
+        assert!(
+            format!("{error}").contains("unsupported protection scheme"),
+            "エラーが保護スキームを示すこと: {error}"
+        );
+
+        // cbcs なのに per-sample IV を持つ入力は、encoder が cbcs の pattern を要求して
+        // 作れないため、moov をデコードしたまま書き換えて build_track_defaults に渡す
+        let mut moov = decoded_moov(&base);
+        if let SampleEntry::Encv(encv_box) = &mut moov.trak_boxes[0]
+            .mdia_box
+            .minf_box
+            .stbl_box
+            .stsd_box
+            .entries[0]
+            && let Some(schm_box) = encv_box.sinf_box.schm_box.as_mut()
+        {
+            schm_box.scheme_type = *b"cbcs";
+        }
+        let error =
+            build_track_defaults(&moov).expect_err("cbcs と per-sample IV の矛盾を拒否すること");
+        assert!(
+            format!("{error}").contains("cbcs scheme with per-sample IVs"),
+            "エラーが cbcs と per-sample IV の矛盾を示すこと: {error}"
+        );
+
+        // ファイルから作れる入力: cenc なのに per-sample IV を持たない
+        let file = rewrite_moov(&base, |moov| {
+            if let SampleEntry::Encv(encv_box) = &mut moov.trak_boxes[0]
+                .mdia_box
+                .minf_box
+                .stbl_box
+                .stsd_box
+                .entries[0]
+                && let Some(tenc_box) = encv_box
+                    .sinf_box
+                    .schi_box
+                    .as_mut()
+                    .and_then(|schi_box| schi_box.tenc_box.as_mut())
+            {
+                tenc_box.default_per_sample_iv_size = 0;
+                tenc_box.default_constant_iv = Some(vec![0; 16]);
+            }
+        });
+        let error = scan_error_of(&file);
+        assert!(
+            format!("{error}").contains("cenc scheme without per-sample IVs"),
+            "エラーが cenc と per-sample IV の矛盾を示すこと: {error}"
+        );
+
+        // ファイルから作れない入力 (encoder が CENC の保護情報の欠如を拒否する) は、
+        // moov をデコードしたまま書き換えて build_track_defaults に渡す
+        let mut moov = decoded_moov(&base);
+        if let SampleEntry::Encv(encv_box) = &mut moov.trak_boxes[0]
+            .mdia_box
+            .minf_box
+            .stbl_box
+            .stsd_box
+            .entries[0]
+        {
+            encv_box.sinf_box.schm_box = None;
+            encv_box.sinf_box.schi_box = None;
+        }
+        let error = build_track_defaults(&moov)
+            .map(|(defaults, _)| defaults)
+            .expect_err("schm の無い保護 sample entry を拒否すること");
+        assert!(
+            format!("{error}").contains("without a schm box"),
+            "エラーが schm の欠如を示すこと: {error}"
+        );
+
+        let mut moov = decoded_moov(&base);
+        if let SampleEntry::Encv(encv_box) = &mut moov.trak_boxes[0]
+            .mdia_box
+            .minf_box
+            .stbl_box
+            .stsd_box
+            .entries[0]
+            && let Some(schi_box) = encv_box.sinf_box.schi_box.as_mut()
+        {
+            schi_box.tenc_box = None;
+        }
+        let error = build_track_defaults(&moov)
+            .map(|(defaults, _)| defaults)
+            .expect_err("tenc の無い保護 sample entry を拒否すること");
+        assert!(
+            format!("{error}").contains("without a tenc box"),
+            "エラーが tenc の欠如を示すこと: {error}"
+        );
+
+        let mut moov = decoded_moov(&base);
+        if let SampleEntry::Encv(encv_box) = &mut moov.trak_boxes[0]
+            .mdia_box
+            .minf_box
+            .stbl_box
+            .stsd_box
+            .entries[0]
+            && let Some(tenc_box) = encv_box
+                .sinf_box
+                .schi_box
+                .as_mut()
+                .and_then(|schi_box| schi_box.tenc_box.as_mut())
+        {
+            tenc_box.default_per_sample_iv_size = 4;
+        }
+        let error = build_track_defaults(&moov)
+            .map(|(defaults, _)| defaults)
+            .expect_err("per-sample IV サイズが不正な入力を拒否すること");
+        assert!(
+            format!("{error}").contains("default_per_sample_iv_size"),
+            "エラーが IV サイズを示すこと: {error}"
+        );
+    }
+
+    /// 保護された track に pssh が無い入力、FairPlay の pssh を持つ入力を拒否すること
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID) / §4.1.1.4.3 (Certificate URL):
+    /// systemID と pssh が無いと DRM システムを通知できない。FairPlay は certURL が
+    /// REQUIRED だが、入力の pssh からは得られない。
+    #[test]
+    fn scan_rejects_protected_tracks_without_a_usable_pssh() {
+        let sample_entry = protected_sample_entry(*b"cenc", tenc_box(1, 8, TEST_KID, None, None));
+        let chunks = [vec![protected_sample(
+            true,
+            b"abcdefgh",
+            per_sample_encryption_info(&[0; 8], Vec::new()),
+        )]];
+
+        let file = build_protected_cmaf(&sample_entry, Vec::new(), &chunks);
+        let error = scan_error_of(&file);
+        assert!(
+            format!("{error}").contains("no pssh box"),
+            "エラーが pssh の欠如を示すこと: {error}"
+        );
+
+        let file = build_protected_cmaf(
+            &sample_entry,
+            vec![pssh_box(FAIRPLAY_SYSTEM_ID, b"fairplay")],
+            &chunks,
+        );
+        let error = scan_error_of(&file);
+        assert!(
+            format!("{error}").contains("FairPlay"),
+            "エラーが FairPlay を示すこと: {error}"
+        );
+    }
+
+    /// LOCMAF の対象外である CENC の box を持つ入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.2: `sgpd` / `sbgp` による KID の変更と `subs`、
+    /// per-fragment の `pssh` は対象外であり、素の CMAF packaging を使う MUST がある。
+    #[test]
+    fn scan_rejects_unsupported_cenc_boxes() {
+        let base = build_protected_cmaf(
+            &protected_sample_entry(*b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+            &[vec![protected_sample(
+                true,
+                b"abcdefgh",
+                per_sample_encryption_info(&[0; 8], Vec::new()),
+            )]],
+        );
+
+        // init segment の stbl に sgpd / sbgp / subs を持つ入力
+        for box_name in [b"sgpd", b"sbgp", b"subs"] {
+            let file = rewrite_moov(&base, |moov| {
+                moov.trak_boxes[0]
+                    .mdia_box
+                    .minf_box
+                    .stbl_box
+                    .unknown_boxes
+                    .push(make_test_unknown_box(*box_name, &[0u8; 4]));
+            });
+            let error = scan_error_of(&file);
+            let box_name_text = String::from_utf8_lossy(box_name);
+            assert!(
+                format!("{error}").contains("stbl"),
+                "{box_name_text} のエラーが stbl を示すこと: {error}"
+            );
+        }
+
+        // media segment のトップレベルに pssh を持つ入力
+        let mut file = base.clone();
+        let init_len = init_len(&file);
+        insert_at(
+            &mut file,
+            init_len,
+            &pssh_box(WIDEVINE_SYSTEM_ID, b"fragment")
+                .encode_to_vec()
+                .expect("pssh box をエンコードできること"),
+        );
+        let error = scan_error_of(&file);
+        assert!(
+            format!("{error}").contains("pssh box at the top level"),
+            "エラーがトップレベルの pssh を示すこと: {error}"
+        );
+
+        // moof 直下に pssh を持つ入力
+        let file = rewrite_moof(&base, |moof| {
+            moof.unknown_boxes
+                .push(make_test_unknown_box(*b"pssh", &[0u8; 4]));
+        });
+        let error = scan_error_of(&file);
+        assert!(
+            format!("{error}").contains("pssh"),
+            "エラーが moof の pssh を示すこと: {error}"
+        );
+
+        // traf 直下に pssh を持つ入力
+        let file = rewrite_moof(&base, |moof| {
+            moof.traf_boxes[0]
+                .unknown_boxes
+                .push(make_test_unknown_box(*b"pssh", &[0u8; 4]));
+        });
+        let error = scan_error_of(&file);
+        assert!(
+            format!("{error}").contains("pssh"),
+            "エラーが traf の pssh を示すこと: {error}"
+        );
+    }
+
+    /// chunk 内で KID か constant IV が変わる入力を拒否すること
+    ///
+    /// draft-einarsson-moq-locmaf-02 §13.2: `sgpd` / `sbgp` による KID の変更は対象外である。
+    /// 入力には seig sample group の box が現れるため、起動時に拒否する。
+    #[test]
+    fn scan_rejects_kid_or_constant_iv_changes() {
+        // per-sample IV の track で KID を切り替える入力
+        let mut rotated_kid = per_sample_encryption_info(&[0; 8], Vec::new());
+        rotated_kid.kid = Some([0x22; 16]);
+        let file = build_protected_cmaf(
+            &protected_sample_entry(*b"cenc", tenc_box(1, 8, TEST_KID, None, None)),
+            vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+            &[vec![
+                protected_sample(
+                    true,
+                    b"abcdefgh",
+                    per_sample_encryption_info(&[1; 8], Vec::new()),
+                ),
+                protected_sample(false, b"ijklm", rotated_kid),
+            ]],
+        );
+        let error = scan_error_of(&file);
+        assert!(
+            format!("{error}").contains("sgpd") || format!("{error}").contains("sbgp"),
+            "エラーが seig sample group を示すこと: {error}"
+        );
+
+        // cbcs の constant IV の track で constant IV を切り替える入力
+        let file = build_protected_cmaf(
+            &protected_sample_entry(
+                *b"cbcs",
+                tenc_box(1, 0, TEST_KID, Some(vec![0x80; 16]), Some((1, 9))),
+            ),
+            vec![pssh_box(WIDEVINE_SYSTEM_ID, b"widevine")],
+            &[vec![
+                protected_sample(
+                    true,
+                    b"abcdefgh",
+                    SampleEncryptionInfo {
+                        iv: Vec::new(),
+                        subsamples: Vec::new(),
+                        kid: None,
+                        constant_iv: None,
+                    },
+                ),
+                protected_sample(
+                    false,
+                    b"ijklm",
+                    SampleEncryptionInfo {
+                        iv: Vec::new(),
+                        subsamples: Vec::new(),
+                        kid: None,
+                        constant_iv: Some(vec![0x90; 16]),
+                    },
+                ),
+            ]],
+        );
+        let error = scan_error_of(&file);
+        assert!(
+            format!("{error}").contains("sgpd") || format!("{error}").contains("sbgp"),
+            "エラーが seig sample group を示すこと: {error}"
+        );
+    }
+
+    /// chunk の CENC 情報の組み立てが不正な per-sample 情報を拒否すること
+    ///
+    /// `senc` の構造からは IV の長さが sample ごとに異なる入力を作れないため、
+    /// [`SampleEncryptionInfo`] を手で組み立てて固定する。`kid` / `constant_iv` の `Some` は
+    /// `seig` sample group で実効値が tenc の既定値と異なることを表す
+    /// (draft-einarsson-moq-locmaf-02 §13.2)。
+    #[test]
+    fn build_chunk_cenc_rejects_invalid_sample_encryption_info() {
+        let tenc = LocmafTencDefaults {
+            default_is_protected: true,
+            default_per_sample_iv_size: 8,
+            default_constant_iv: Vec::new(),
+            default_kid: TEST_KID,
+            scheme_type: *b"cenc",
+            default_crypt_byte_block: 0,
+            default_skip_byte_block: 0,
+        };
+
+        // IV の長さが tenc の既定値と異なる
+        let samples = vec![
+            per_sample_encryption_info(&[1; 8], Vec::new()),
+            per_sample_encryption_info(&[2; 7], Vec::new()),
+        ];
+        let error =
+            build_chunk_cenc(&samples, &tenc).expect_err("IV の長さが違う入力を拒否すること");
+        assert!(
+            format!("{error}").contains("does not match tenc"),
+            "エラーが IV の長さを示すこと: {error}"
+        );
+
+        // KID の変更
+        let mut changed_kid = per_sample_encryption_info(&[1; 8], Vec::new());
+        changed_kid.kid = Some([0x33; 16]);
+        let error = build_chunk_cenc(&[changed_kid], &tenc)
+            .expect_err("chunk 内で KID が変わる入力を拒否すること");
+        assert!(
+            format!("{error}").contains("KID or constant IV"),
+            "エラーが KID の変更を示すこと: {error}"
+        );
+
+        // constant IV の変更
+        let constant_iv_tenc = LocmafTencDefaults {
+            default_per_sample_iv_size: 0,
+            default_constant_iv: vec![0x80; 16],
+            scheme_type: *b"cbcs",
+            ..tenc
+        };
+        let mut changed_constant_iv = SampleEncryptionInfo {
+            iv: Vec::new(),
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        };
+        changed_constant_iv.constant_iv = Some(vec![0x90; 16]);
+        let error = build_chunk_cenc(&[changed_constant_iv], &constant_iv_tenc)
+            .expect_err("chunk 内で constant IV が変わる入力を拒否すること");
+        assert!(
+            format!("{error}").contains("KID or constant IV"),
+            "エラーが constant IV の変更を示すこと: {error}"
+        );
+    }
+
+    /// テスト用の任意種別の [`UnknownBox`] を作る
+    fn make_test_unknown_box(box_name: [u8; 4], payload: &[u8]) -> UnknownBox {
+        let size = u32::try_from(8 + payload.len()).expect("box のサイズが u32 に収まること");
+        UnknownBox {
+            box_type: BoxType::Normal(box_name),
+            box_size: BoxSize::U32(size),
+            payload: payload.to_vec(),
         }
     }
 
