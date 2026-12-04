@@ -586,7 +586,7 @@ mod tests {
             );
             assert_eq!(
                 track.stream_mapping(),
-                Ok(mapping),
+                Ok(Some(mapping)),
                 "載せた値を購読側の accessor で読み戻せること"
             );
         }

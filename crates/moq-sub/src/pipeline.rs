@@ -10699,20 +10699,20 @@ fn extract_video_info(
         }
         None => false,
     };
-    // draft-einarsson-moq-locmaf-02 §5: LOCMAF は streamMapping を定義しない。1 group の
-    // Object を単一の subgroup に載せるため、常に group モードとして扱う
-    // (draft-einarsson-moq-locmaf-02 §3)。LOC の track は従来どおり streamMapping を解釈する
-    // (draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) / §5.2.5 (Packaging metadata))
-    let stream_mapping = if matches!(track.packaging, MsfPackaging::Locmaf) {
-        StreamMapping::Group
-    } else {
-        track.stream_mapping().map_err(|e| {
+    // streamMapping は loc packaging 向けのキーであり、他の packaging では値を解釈しない
+    // (draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) / §5.2.5 (Packaging metadata))。
+    // locmaf は LOCMAF-02 §5 が streamMapping を定義せず、1 group の Object を単一の
+    // subgroup に載せる (LOCMAF-02 §3) ため、packaging が定めない track は group モードとして
+    // 扱う (draft-ietf-moq-msf-02 §6 (Media transmission): 各 Object は Subgroup 0 に置く SHOULD)
+    let stream_mapping = track
+        .stream_mapping()
+        .map_err(|e| {
             Error::Other(format!(
                 "catalog video track {:?} has an invalid streamMapping: {e}",
                 track.name
             ))
         })?
-    };
+        .unwrap_or(StreamMapping::Group);
     Ok(Some(VideoTrackInfo {
         namespace: resolve_track_namespace(track, inherited_namespace)?,
         track_name: track.name.clone(),
@@ -23462,6 +23462,32 @@ mod tests {
             track
         }
 
+        /// loc 以外の packaging では streamMapping を解釈しないこと
+        ///
+        /// draft-ietf-moq-msf-02 §5.2.5 (Packaging metadata) は「未定義のキーを無視する」を
+        /// MUST とする。cmaf / moqlog の track に不正な streamMapping を載せても、
+        /// `extract_video_info` は失敗せず group mapping として扱う。
+        #[test]
+        fn non_loc_packaging_ignores_stream_mapping() {
+            for packaging in [MsfPackaging::Cmaf, MsfPackaging::MoqLog] {
+                let mut track = MsfTrack::new("video".to_string(), packaging, true);
+                track.codec = Some(TEST_CODEC.to_string());
+                track.role = Some("video".to_string());
+                track.width = Some(64);
+                track.height = Some(48);
+                track.packaging_metadata = Some("streamMapping=bogus".to_string());
+                let info =
+                    extract_video_info(&track, &test_namespace("moq-example"), &MsfCatalog::new())
+                        .expect("loc 以外では streamMapping を解釈しないこと")
+                        .expect("必須のフィールドが揃っていれば購読対象に残ること");
+                assert_eq!(
+                    info.stream_mapping,
+                    StreamMapping::Group,
+                    "loc 以外の packaging は group mapping として扱うこと: {packaging:?}"
+                );
+            }
+        }
+
         /// LOCMAF の track の情報が inline の initDataList から組み立てられること
         ///
         /// draft-einarsson-moq-locmaf-02 §5 / §6: `locmaf` の track は initRef の inline entry から
@@ -23472,16 +23498,16 @@ mod tests {
             let (init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
             let catalog = locmaf_catalog(&init);
             let mut track = locmaf_video_track();
-            // LOCMAF では streamMapping を解釈しない。packagingMetadata は `;` 区切り
-            // であるため、値が実際に解釈される場合は object モードになる文字列を入れる
+            // LOCMAF は streamMapping を定義しない (LOCMAF-02 §5)。packaging が loc ではない
+            // ため accessor は値を解釈せず None を返す (draft-ietf-moq-msf-02 §5.2.5)
             track.packaging_metadata =
                 Some(format!("version={LOCMAF_VERSION};streamMapping=object"));
-            assert!(
+            assert_eq!(
                 track
                     .stream_mapping()
-                    .expect("catalog としては解釈できること")
-                    == StreamMapping::Object,
-                "catalog としては streamMapping が解釈できること"
+                    .expect("カタログとしては受理されること"),
+                None,
+                "loc 以外の packaging では streamMapping を解釈しないこと"
             );
             let info = extract_video_info(&track, &test_namespace("moq-example"), &catalog)
                 .expect("LOCMAF の情報を取り出せること")

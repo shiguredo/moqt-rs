@@ -26,6 +26,7 @@
   - 共通：name / namespace / packaging / packagingMetadata / eventType / role / isLive / label / lang / targetLatency / buffers / trackDuration / renderGroup / altGroup / initRef / depends / parentName / template / maxGopDuration / maxGroupDuration
   - `packagingMetadata` は `;` 区切りの `key=value`。key / value の whitespace、`=`、`;`、空要素、空の key / value を拒否する (§5.2.5)。`packaging_metadata_value(key)` で最初の出現を取得する
   - `streamMapping` は `group` / `object` を表し、`MsfTrack::stream_mapping()` で解釈する (§4.1.1)。キーがない場合は `group`。moq-pub は `--stream-mapping` で選択し、カタログの `packagingMetadata` に明示する。
+    `streamMapping` は `loc` 向けのキーであり、§5.2.5 の「現在の packaging に定義されていないキーは無視する」に従い、`loc` 以外の packaging では解釈しない (`stream_mapping()` は `Ok(None)` を返す)。
     object モードは 1 Object を 1 Subgroup に載せ、subscriber は Group 内の複数 Subgroup の到着順の入れ替わりを `video_object_reorder` で回復して同じ復号器へ流す。
     キーフレームと連続する delta は待たず、欠けは最初に保留した Object の受信から 20 ms (32 個 / 4 MiB) までだけ待ち、間に合わなければ次のキーフレームから再開する。
     映像の FETCH 応答もライブと同じ復号器で復号し、FETCH で渡した位置からライブを続ける

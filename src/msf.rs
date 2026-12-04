@@ -1159,11 +1159,18 @@ impl MsfTrack {
     /// LOC packaging の stream mapping を返す
     ///
     /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping): `packagingMetadata` の
-    /// `streamMapping` を解釈する。キーがない場合は `Group`、`group` / `object` 以外は
-    /// `InvalidCatalog` にする。`streamMapping` は `loc` packaging 向けのキーであり、
-    /// 他の packaging では未知キーとして無視されるが、本メソッドは互換のため値を解釈する。
-    pub fn stream_mapping(&self) -> Result<StreamMapping, MessageError> {
-        StreamMapping::from_value(self.packaging_metadata_value("streamMapping"))
+    /// `streamMapping` を解釈する。キーがない場合は `Some(Group)`、`group` / `object` 以外は
+    /// `InvalidCatalog` にする。
+    ///
+    /// `streamMapping` は `loc` packaging 向けのキーである。draft-ietf-moq-msf-02 §5.2.5
+    /// (Packaging metadata) は「Subscribers MUST ignore any key that is not defined for the
+    /// current packaging value.」と定めるため、`loc` 以外の packaging では値を解釈せず
+    /// `Ok(None)` を返す。
+    pub fn stream_mapping(&self) -> Result<Option<StreamMapping>, MessageError> {
+        if !matches!(self.packaging, MsfPackaging::Loc) {
+            return Ok(None);
+        }
+        StreamMapping::from_value(self.packaging_metadata_value("streamMapping")).map(Some)
     }
 }
 

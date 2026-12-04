@@ -414,23 +414,46 @@ fn stream_mapping_defaults_to_group_and_rejects_unknown_value() {
     let mut track = MsfTrack::new("t".to_string(), MsfPackaging::Loc, true);
     assert_eq!(
         track.stream_mapping().expect("既定は group"),
-        StreamMapping::Group
+        Some(StreamMapping::Group)
     );
     track.packaging_metadata = Some("streamMapping=group".to_string());
     assert_eq!(
         track.stream_mapping().expect("group を解釈できること"),
-        StreamMapping::Group
+        Some(StreamMapping::Group)
     );
     track.packaging_metadata = Some("streamMapping=object;other=value".to_string());
     assert_eq!(
         track.stream_mapping().expect("object を解釈できること"),
-        StreamMapping::Object
+        Some(StreamMapping::Object)
     );
     track.packaging_metadata = Some("streamMapping=unknown".to_string());
     assert!(matches!(
         track.stream_mapping(),
         Err(MessageError::InvalidCatalog(_))
     ));
+}
+
+/// loc 以外の packaging では streamMapping を解釈しないこと
+///
+/// draft-ietf-moq-msf-02 §5.2.5 (Packaging metadata) は「現在の packaging に定義されて
+/// いないキーを購読者は無視しなければならない」と定める。streamMapping は §4.1.1 が
+/// loc 向けに定義したキーなので、loc 以外では不正な値でも `Ok(None)` になる。
+#[test]
+fn non_loc_packaging_ignores_stream_mapping() {
+    for packaging in [
+        MsfPackaging::Cmaf,
+        MsfPackaging::MoqLog,
+        MsfPackaging::MediaTimeline,
+        MsfPackaging::Locmaf,
+    ] {
+        let mut track = MsfTrack::new("t".to_string(), packaging, true);
+        track.packaging_metadata = Some("streamMapping=bogus".to_string());
+        assert_eq!(
+            track.stream_mapping().expect("loc 以外では値を解釈しない"),
+            None,
+            "loc 以外の packaging で streamMapping を解釈しないこと: {packaging:?}"
+        );
+    }
 }
 
 /// loc packaging の streamMapping は group / object だけを受理すること
