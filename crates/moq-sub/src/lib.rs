@@ -9,7 +9,8 @@
 //! 再生側の終了通知を用意して [`pipeline::run`] を起動する。音声は再生用の有界キュー
 //! ([`audio_playout_queue::channel`]) と、全フレームを読むためのチャネルを選べる。
 //!
-//! draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02 に準拠。
+//! draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02、
+//! draft-einarsson-moq-locmaf-02 の LOCMAF packaging に準拠。
 
 // 呼び出し側が設定を組み立て、デコード済みフレームを受け取るために公開する
 pub mod audio_playout_queue;

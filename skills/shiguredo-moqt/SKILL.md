@@ -1,6 +1,6 @@
 ---
 name: shiguredo-moqt
-description: "時雨堂の Sans I/O MOQT ライブラリ shiguredo_moqt の機能 / API リファレンス。draft-ietf-moq-transport-23 の制御メッセージ / セッション状態機械、data stream / datagram、LOC / MSF の codec、C4M (CAT / CWT) の認可トークン、音声の再生補助 (playout: 到着の揺らぎと実出力の先行量からの再生予算、鳴らす時刻、A/V 同期、共通の時間軸、時間圧縮/伸長、欠落の補間)、encode / decode やセッション駆動の実装に関する質問時に使用。"
+description: "時雨堂の Sans I/O MOQT ライブラリ shiguredo_moqt の機能 / API リファレンス。draft-ietf-moq-transport-23 の制御メッセージ / セッション状態機械、data stream / datagram、LOC / MSF / LOCMAF の codec、C4M (CAT / CWT) の認可トークン、音声の再生補助 (playout: 到着の揺らぎと実出力の先行量からの再生予算、鳴らす時刻、A/V 同期、共通の時間軸、時間圧縮/伸長、欠落の補間)、encode / decode やセッション駆動の実装に関する質問時に使用。"
 ---
 
 # shiguredo_moqt
@@ -15,7 +15,7 @@ draft-ietf-moq-transport-23 に基づく Sans I/O / no_std な Media over QUIC T
 - **Session 状態機械**: 1 本の Transport Session に閉じた endpoint-local な状態管理
 - **インクリメンタルデコード**: フレーム境界に依存せず受信バッファに蓄積しながらデコード
 - **音声の再生補助**: 到着の揺らぎと実出力の先行量からの再生予算、鳴らす時刻の決定、A/V 同期の遅延制御、時間圧縮 / 伸長と欠落の補間 (no_std / Sans I/O)
-- **対応仕様**: MOQT `draft-23` / LOC `draft-05` / MSF `draft-02` / C4M `draft-02`
+- **対応仕様**: MOQT `draft-23` / LOC `draft-05` / MSF `draft-02` / LOCMAF `draft-02` / C4M `draft-02`
 
 ## バージョン情報
 
@@ -51,6 +51,7 @@ use shiguredo_moqt::stream::SubgroupHeader;
 | `session` | `session::core::Session` 状態機械 |
 | `loc` | LOC Properties、表示時刻の換算、映像 / 音声 Object の組み立て |
 | `loc::audio_config` | OpusHead (RFC 7845 §5.1) |
+| `locmaf` | LOCMAF の Object codec と正規化再構成 |
 | `object_properties` | Object-scoped Properties |
 | `track_properties` | Track Properties |
 | `msf` | MSF Catalog / Timeline / URI |
@@ -1164,6 +1165,11 @@ fn example(bytes: &[u8]) -> Result<(), MessageError> {
 `MsfDeltaOperation` / `MsfDeltaUpdate` / `MsfTrack` / `MsfCloneTrack` / `MsfUpdateTrack` / `MsfRemoveTrack` /
 `MsfInitData` / `MsfBuffers` / `MsfPackaging`、定数は `MSF_CATALOG_TRACK_NAME` / `MSF_VERSION`。
 
+`MsfPackaging` の variant は `Loc` / `MediaTimeline` / `EventTimeline` / `MoqLog` / `MoqMetrics` /
+`Catalog` / `Cmaf` / `Locmaf` である (`loc` / `mediatimeline` / `eventtimeline` / `moqlog` / `moqmetrics` /
+`catalog` / `cmaf` / `locmaf`)。`MsfTrack::locmaf_version()` は packaging が `Locmaf` のときだけ
+`packagingMetadata` の `version` を返す (draft-einarsson-moq-locmaf-02 §5)。
+
 ```rust,ignore
 pub enum MsfCatalogDocument {
     Full(MsfCatalog),
@@ -1302,7 +1308,7 @@ fn catalog_target_latency_ms(tracks: &[MsfTrack],
     subscribed: &[SubscribedTrackLatency]) -> Option<i64>
 ```
 
-`select_track` は LOC packaging と予約 role を満たし、codec が種別に合い、`supported` が真を返す最初の track を返す。`supported` は利用側のデコーダが扱える codec かを表す述語である。
+`select_track` は loc 系列 (loc / locmaf) の packaging と予約 role を満たし、codec が種別に合い、`supported` が真を返す最初の track を返す。locmaf の track は `LOCMAF_VERSION` と一致する version を持ち、`initRef` が `inline` の `initDataList` entry を指す場合だけ候補になる。`supported` は利用側のデコーダが扱える codec かを表す述語である。
 
 ### Group の境界と Group ID (`msf::group`)
 
@@ -1342,6 +1348,111 @@ use shiguredo_moqt::msf::variant::{
 ```
 
 publisher 側は §4.3 の packaging を検証し、subscriber 側は §6.3 の switch point で購読先を切り替える。実際の SUBSCRIBE / UNSUBSCRIBE と decoder の再初期化は利用側が行う。
+
+## LOCMAF (`locmaf`)
+
+draft-einarsson-moq-locmaf-02 の LOCMAF packaging を扱う。CMAF chunk の moof ヘッダを小さな tagged field に変え、
+mdat payload をそのまま MOQT Object の payload として運ぶ低遅延向けの packaging である。カタログの `packaging` は
+`locmaf`、`packagingMetadata` の `version` は `0.4` である (§5)。CMAF Header の解析と ISO BMFF の構造検証は
+利用側の責務であり、本モジュールは Object の要素列 codec、in-group の full / delta 参照状態、正規形 CMAF chunk の
+再構成を提供する (§6, §18)。
+
+```rust
+use core::ops::Range;
+
+use shiguredo_moqt::locmaf::{
+    ELEMENT_TYPE_DELTA_HEADER, ELEMENT_TYPE_FULL_HEADER, ELEMENT_TYPE_GEN_BOX,
+    ELEMENT_TYPE_RAW_BOXES, LOCMAF_VERSION, LocmafCenc, LocmafChunk, LocmafError,
+    LocmafGenBox, LocmafGroupState, LocmafHeaderKind, LocmafObject, LocmafSubsampleMap,
+    LocmafTencDefaults, LocmafTrackDefaults, LocmafTrexDefaults,
+};
+
+// genBox と tenc 既定値の構築
+fn LocmafGenBox::new(box_name: [u8; 4], payload: Vec<u8>) -> LocmafGenBox
+fn LocmafTencDefaults::unprotected() -> LocmafTencDefaults
+
+// Object の要素列 codec (§7, §9)
+fn LocmafObject::decode(payload: &[u8]) -> Result<LocmafObject, LocmafError>
+fn LocmafObject::new_raw_boxes(boxes: Vec<u8>) -> Result<LocmafObject, LocmafError>
+fn LocmafObject::raw_boxes(&self) -> Option<&[u8]>
+fn LocmafObject::header_kind(&self) -> Option<LocmafHeaderKind>
+fn LocmafObject::gen_boxes(&self) -> &[LocmafGenBox]
+fn LocmafObject::mdat_payload(&self) -> &[u8]
+fn LocmafObject::encode(&self) -> Result<Vec<u8>, LocmafError>
+
+// in-group の full / delta 参照状態 (§3, §11, §12)
+fn LocmafGroupState::new(track_defaults: LocmafTrackDefaults) -> LocmafGroupState
+fn LocmafGroupState::reset(&mut self)
+fn LocmafGroupState::has_reference(&self) -> bool
+fn LocmafGroupState::apply(&mut self, object: &LocmafObject)
+    -> Result<Option<LocmafChunk>, LocmafError>
+fn LocmafGroupState::encode_full(&mut self, chunk: &LocmafChunk)
+    -> Result<LocmafObject, LocmafError>
+fn LocmafGroupState::encode_delta(&mut self, chunk: &LocmafChunk)
+    -> Result<LocmafObject, LocmafError>
+
+// 正規形 CMAF chunk の再構成と frame interface (§15, §16)
+fn LocmafChunk::reconstruct(&self, track_defaults: &LocmafTrackDefaults)
+    -> Result<Vec<u8>, LocmafError>
+fn LocmafChunk::sample_byte_range(&self, index: usize) -> Option<Range<usize>>
+fn LocmafChunk::sample_duration_at(&self, index: usize) -> Option<u32>
+fn LocmafChunk::sample_flags_at(&self, index: usize) -> Option<u32>
+fn LocmafChunk::sample_composition_time_offset(&self, index: usize) -> Option<i32>
+fn LocmafChunk::sample_initialization_vector(&self, index: usize) -> Option<&[u8]>
+fn LocmafChunk::sample_subsample_range(&self, index: usize) -> Option<Range<usize>>
+```
+
+| 定数 | 値 |
+| --- | --- |
+| `LOCMAF_VERSION` | `"0.4"` |
+| `ELEMENT_TYPE_GEN_BOX` | `1` |
+| `ELEMENT_TYPE_FULL_HEADER` | `2` |
+| `ELEMENT_TYPE_DELTA_HEADER` | `3` |
+| `ELEMENT_TYPE_RAW_BOXES` | `4` |
+
+| 型 | 内容 |
+| --- | --- |
+| `LocmafObject` | LOCMAF Object payload の要素列 (moof を持つ形と rawBoxes の形) |
+| `LocmafHeaderKind` | `Full` / `Delta` |
+| `LocmafGenBox` | moof より前の ISO BMFF box |
+| `LocmafChunk` | 1 chunk の effective 値。`reconstruct` の入力になる |
+| `LocmafGroupState` | group 内の full / delta 参照状態と encode |
+| `LocmafTrackDefaults` | CMAF Header から取り出した再構成の既定値 |
+| `LocmafTrexDefaults` | trex の既定値 |
+| `LocmafTencDefaults` | tenc の既定値。`LocmafTrackDefaults::tenc` は保護されていない track で `None` |
+| `LocmafCenc` / `LocmafSubsampleMap` | CENC の per-sample IV と subsample map |
+| `LocmafError` | codec のエラー。セッション終了コードへの写像は利用側の責務 |
+
+`LocmafChunk` は `sample_count` / `base_media_decode_time` / `sequence_number` / `sample_description_index` /
+`sample_durations` / `sample_sizes` / `sample_flags` / `composition_time_offsets` / `cenc` / `gen_boxes` /
+`mdat_payload` を持つ。`LocmafTrackDefaults` は `track_id` / `timescale` / `handler_type` / `has_edit_list` /
+`trex` / `tenc` を持ち、CMAF Header の単一 trak、mdhd、trex、tenc から組み立てる (§6)。`handler_type` と
+`has_edit_list` は hdlr と elst から取り、正規形の `trun` version の決定に使う (§15.1)。
+
+受信側は `LocmafGroupState::new` で track の既定値を渡し、`LocmafObject::decode` → `LocmafGroupState::apply` →
+`LocmafChunk::reconstruct` の順に呼ぶ。
+`apply` は rawBoxes Object で `Ok(None)` を返し、参照状態を reset する (§9.3)。group の開始時と Object 欠落時には
+`reset` を呼び、次の full chunk または rawBoxes Object から再開する (§3)。rawBoxes Object は `raw_boxes()` の
+bytes をそのまま CMAF chunk として使う (§9.4)。
+
+送信側は `LocmafChunk` を組み立てて `encode_full` / `encode_delta` に渡す。`encode_delta` は参照状態が無い場合と、
+BMDT が前の chunk の sample duration の合計から導出した値と一致しない場合に `LocmafError::DeltaWithoutReference` /
+`LocmafError::ChunkMismatch` を返すため、その場合は `encode_full` に切り替える (§12.2)。できた
+`LocmafObject` は `LocmafObject::encode` で Object のバイト列にする。rawBoxes は
+`LocmafObject::new_raw_boxes` で作る。
+
+`LocmafError` は Object の要素列、field、sample size、CENC、box と mdat のサイズ、参照状態の違反を表す。
+主な variant は `UnexpectedEof` / `UnknownElementType` / `InvalidElementOrder` / `DuplicateFieldId` /
+`InvalidHeaderKind` / `MissingRequiredField` / `InvalidListLength` / `InvalidSampleSize` / `InvalidCenc` /
+`CencOnUnprotectedTrack` / `DeltaWithoutReference` / `ChunkMismatch` である (全 variant は enum を参照する)。
+
+`LocmafChunk::reconstruct` は genBox* → moof → mdat の順に正規形を組み立てる (§15.2)。`tfhd` の flag、`trun` の
+version、`data_offset`、mdat のヘッダ、`saio` の offset は §15.4〜§15.8 のとおりに固定する。再構成した box の
+ISO BMFF 構造は検証しないため、media pipeline に渡す前に利用側が検証する (§18)。
+
+購読する track の選択には `msf::selection` の `is_locmaf_packaging` / `locmaf_init_ref_is_inline` を使える。
+`is_locmaf_packaging` は `LOCMAF_VERSION` と一致する version を持つ track だけを真にし、
+`locmaf_init_ref_is_inline` は `initRef` が `inline` の `initDataList` entry を指すかを返す (§5, §6)。
 
 ## FETCH 応答の計画 (`fetch_cache`)
 
@@ -2250,6 +2361,8 @@ moqt-js 0885 の `presentationLatencyTicks` (推定表示時刻) は移植して
   - <https://datatracker.ietf.org/doc/html/draft-ietf-moq-loc-05>
 - draft-ietf-moq-msf-01 - MOQT Streaming Format
   - <https://datatracker.ietf.org/doc/html/draft-ietf-moq-msf-01>
+- draft-einarsson-moq-locmaf-02 - Low Overhead CMAF for Media over QUIC (LOCMAF) (individual draft)
+  - <https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02>
 - draft-ietf-moq-c4m-02 - Authorization scheme for MOQT using Common Access Tokens
   - <https://datatracker.ietf.org/doc/html/draft-ietf-moq-c4m-02>
 - draft-nandakumar-moq-generic-dpop-proof-00 - Application-Agnostic Demonstration Proof of Possession (DPoP) Framework (旧 JWT 形式の互換 API)

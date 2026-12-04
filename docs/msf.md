@@ -183,6 +183,65 @@ publisher は保護された CMAF 映像 / 音声 track の `contentProtections`
 - §3.3 の Object Packaging：Object が moof と mdat を持ち、単一 track であること
 - §3.4 の Group Packaging：Group が SAP type 1 か 2 で始まり、Group 境界が CMAF Fragment 境界に揃うこと
 
+## LOCMAF
+
+[draft-einarsson-moq-locmaf-02](https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02) への対応状況である。
+LOCMAF は Informational な individual draft であり、CMAF chunk の moof ヘッダを小さな tagged field に変え、
+mdat payload を MOQT Object の payload として運ぶ低遅延向けの packaging である。
+CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
+
+### カタログ (§5)
+
+- `MsfPackaging::Locmaf` (`"locmaf"`) は CMSF カタログ専用の packaging 値であり、素の MSF カタログでは使わない (§5)
+- track は `"packaging": "locmaf"` と `"packagingMetadata": "version=0.4"` を持つ。ライブラリはカタログの version から CMSF かどうかを判定できないため、「素の MSF カタログでは使わない」ことは検証しない。`version` キーは全 role で必須であり、LOCMAF-02 が定める version は `0.4` である。ライブラリの `LOCMAF_VERSION` は `"0.4"` である
+- 受信側は、未対応の version、または `version` キーを持たない locmaf の track を購読してはならない (MUST NOT)。同じ source を別の packaging でも提供している場合は、そちらを選んでもよい (MAY)
+- `MsfTrack::locmaf_version()` は packaging が locmaf のときだけ `version` の値を返す。decode は version の有無や値でカタログを拒否しない。encode は完全カタログと delta の add で version キーを持たない locmaf の track を `InvalidCatalog` にし、clone / update の断片では `packaging` と `packagingMetadata` の両方を明示した場合だけ検査する。購読可否の判定は受信側のアプリケーションの責務である
+- `initRef` は全 role で必須であり、参照先の `initDataList` entry の type は問わず、`inline` が一般的である (§5, §6)。カタログの検証は type を問わないが、`select_track` とサンプルは CMAF Header を `inline` の Base64 からしか取り出せないため `inline` だけに対応する
+- ライブラリは locmaf の track に initRef を要求し、参照先を検証するが、CMAF Header の中身は検証しない。検証の詳細は CMSF 節の「cmaf / locmaf の track の initRef」を参照する
+- LOCMAF は `streamMapping` を定義しない (§5)。ライブラリは locmaf の track に `streamMapping` を要求せず、購読の可否にも使わない
+- DRM は CMSF の `contentProtections` / `contentProtectionRefIDs` で通知し、LOCMAF は catalog フィールドを追加しない (§5)
+- `msf::selection::is_locmaf_packaging` は `LOCMAF_VERSION` と一致する version を持つ locmaf の track だけを真にする。`locmaf_init_ref_is_inline` は `initRef` が `inline` の entry を指すかを返す。`select_track` は未対応の version を持つか `inline` 以外の `initRef` を持つ locmaf の track を候補から外し、カタログ順で最初に条件を満たす track を返す (`loc` の track が先にあればそちらが選ばれる)
+
+### Group / Object (§3, §7, §9)
+
+- 1 MOQT group = 1 CMAF segment、1 MOQT Object = 1 CMAF chunk である。group の境界は random access point に揃える
+- 1 group の全 Object を単一の subgroup に載せなければならない (MUST)。Datagram Delivery Mode を使ってはならない (MUST NOT)
+- group の最初の moof を持つ Object は full header でなければならない (MUST)。その Object より前に置けるのは rawBoxes Object だけである
+- Object の欠落 (Object ID の飛び、subgroup stream の reset) を検出したら、以降の delta を適用してはならない (MUST NOT)。次の full chunk、次の rawBoxes Object、または次の group から再開する。欠落の検出と state の reset は session / application の責務である
+- Object の形は 2 つある。moof を持つ形は `genBox* → locmafHeader → mdat raw payload`、もう 1 つは Object 全体が単一の rawBoxes 要素になる形である (§7)
+- element_type は 1 = genBox、2 = locmafFullHeader、3 = locmafDeltaHeader、4 = rawBoxes である (§7.1 Table 2)。full と delta の区別は element_type だけで行い、Object の位置から推測してはならない
+- 未知の先頭 element_type は malformed として拒否する。未知の要素は自己区切りではないため読み飛ばせない。rawBoxes が先頭以外に現れる Object と、header の後に genBox が続く Object も拒否する
+- rawBoxes Object は in-group の delta state を reset する (§9.3)。直後の moof を持つ Object は full header でなければならない
+- sample を持たない event-only track の full header は、`trunSampleCount = 0`、`tfdtBaseMediaDecodeTime`、対象 chunk の `emsg` genBox、空の mdat payload で表す (§14)
+- field ID は LOC-05 の Properties ではなく、LOCMAF-02 §10 が独自に定める (§7.3)。偶奇の framing だけを LOC と共有する。未知の field ID は偶奇の framing で読み飛ばし、同じ field ID の重複は拒否する
+
+### CMAF Header (§6)
+
+- CMAF Header (ftyp + moov) は initDataList の entry で運び、track の initRef から参照する。moov は単一の trak を持たなければならない (§4.1, §6)
+- コアの `shiguredo_moqt` は ISO BMFF に依存しないため、CMAF Header の解析は呼び出し側が行い、track_ID / timescale / trex / tenc / hdlr / elst から `LocmafTrackDefaults` を組み立てる
+
+### CENC (§10.4, §13, §15.8)
+
+- `senc` の per-sample IV と subsample map は locmafHeader の field 9 / 11 / 13 / 15 / 16 で運ぶ (§13.2)
+- `saiz` / `saio` は運ばず、受信側が再構成する (§13.2, §15.8)
+- `tenc` は CMAF Header にそのまま入る (§13.2)。保護スキームは `tenc` の default_isProtected と `schm.scheme_type` で示す (§13.1)
+- `sgpd` / `sbgp` による KID 変更、per-fragment の `pssh`、`subs` は対象外であり、これらを要する source は素の CMAF packaging を使わなければならない (MUST, §13.2)
+- 保護されていない track が CENC の field を持つ chunk は拒否し (§10.4)、`aux_size` が 255 を超える chunk も拒否する (§15.8)
+
+### 正規化再構成 (§15)
+
+- 同じ effective 値、genBox 列、mdat payload、CMAF Header からは、byte 単位で同一の CMAF chunk を再構成できなければならない (§15)。`LocmafChunk::reconstruct` がこの正規形を返す
+- 再構成順は genBox* → moof → mdat で、moof の中は mfhd → traf、traf の中は tfhd → tfdt → trun (CENC metadata がある場合は続けて saiz → saio → senc) である (§15.2)。`tfhd` の flag、`trun` の version、`data_offset`、`mdat` のヘッダ、`saio` の offset は §15.4〜§15.8 のとおりに固定する
+- rawBoxes Object の正規形は運ばれた box の bytes そのものである (§9.4, §15)。再構成した box の ISO BMFF 構造の検証は呼び出し側の責務である (§18)
+
+### API の使い方
+
+- 受信側は `LocmafGroupState::new(track_defaults)` → `LocmafObject::decode` → `LocmafGroupState::apply` → `LocmafChunk::reconstruct` の順に使う。`LocmafGroupState::reset` は group の開始時と Object 欠落時に呼ぶ。rawBoxes Object は `raw_boxes()` の bytes をそのまま CMAF chunk として使う
+- 送信側は `LocmafGroupState::encode_full` / `encode_delta` で `LocmafObject` を作り、`LocmafObject::encode` で Object のバイト列にする。`has_reference` が偽のとき `encode_delta` は `LocmafError::DeltaWithoutReference` を返す
+- BMDT の導出と合わない chunk では `encode_delta` が `LocmafError::ChunkMismatch` を返すため、full header に切り替える。rawBoxes は `LocmafObject::new_raw_boxes` で作る
+- frame interface 用に `LocmafChunk::sample_byte_range` / `sample_duration_at` / `sample_flags_at` / `sample_composition_time_offset` / `sample_initialization_vector` / `sample_subsample_range` がある (§16)
+- 型は `shiguredo_moqt::locmaf` から import する (`LOCMAF_VERSION` / `LocmafObject` / `LocmafGroupState` / `LocmafChunk` / `LocmafTrackDefaults` / `LocmafError` など)
+
 ## Log / Metrics payload
 
 - MOQLOG (`msf::log`)
@@ -226,7 +285,7 @@ publisher は保護された CMAF 映像 / 音声 track の `contentProtections`
 
 - `msf::catalog_builder` が publisher 側のカタログ組み立て (`build_catalog_json`) を持つ。サンプル側は送信だけを行う
 - `msf::receiver::MsfCatalogReceiver` が受信したカタログ Object の適用状態を持つ。Group / Object の配置規則と Location の重複・逆戻りの判定を 1 箇所に閉じる
-- `msf::selection` が LOC packaging / 予約 role / namespace 継承 / renderGroup と targetLatency の規則を持つ
+- `msf::selection` が loc / locmaf の packaging、予約 role、namespace 継承、renderGroup と targetLatency の規則を持つ
 - `msf::variant` が §4.3 の packaging 検証と §6.3 の switch point 判定を持つ
 - `msf::group` が GOP の境界 (`NEW_GROUP_REQUEST` を含む) と Group ID の採番規則を持つ
 

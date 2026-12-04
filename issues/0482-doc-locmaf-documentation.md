@@ -1,7 +1,7 @@
 # README / SKILL.md / docs に LOCMAF draft-02 の記載を追加する
 
 - Created: 2026-12-03
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -153,3 +153,14 @@ CMSF の文書は 0474 が担当する。本 issue は CMSF の記載を追加�
 - `docs/missing-features.md`、`docs/loc.md`、`crates/moq-pub/README.md` の `--input-cmaf` 以外、`crates/moq-sub/README.md` に、本 issue の変更で LOCMAF の記載を増やしていないこと。
 - 変更した Markdown に対して `prek` の markdownlint-cli2 / trailing-whitespace / end-of-file-fixer が通ること。
 - コードを変更しないため `cargo test --workspace` は必須としない。crate doc を変更するため `cargo doc --workspace` が通ること。
+
+## 解決方法
+
+LOCMAF-02 の利用者向け文書を追加した。
+
+- `README.md` の「対応仕様」に LOCMAF draft-02 の行を追加した
+- `docs/msf.md` に `## LOCMAF` の節を追加した。カタログ (§5)、Group / Object (§3, §7, §9)、CMAF Header (§6)、CENC (§10.4, §13, §15.8)、正規化再構成 (§15)、API の使い方 (§16, §18) を、一次資料の節番号と実装の API に対応させて書いた
+- `docs/msf.md` の `msf::selection` の記述を、locmaf の version と `initRef` の判定、`select_track` の規則に合わせた
+- `skills/shiguredo-moqt/SKILL.md` の description、対応仕様、モジュール構成、`MsfPackaging` の variant、`MsfTrack::locmaf_version()`、`## LOCMAF (locmaf)` の節、準拠仕様を更新した
+- `crates/README.md` と moq-sub の crate doc の準拠仕様に LOCMAF packaging を追加した
+- `docs/missing-features.md` と `docs/loc.md` は、調査基準が LOCMAF の実装より前であるため更新していない
