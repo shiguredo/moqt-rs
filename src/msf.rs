@@ -1,6 +1,6 @@
 //! MOQT Streaming Format (MSF) 実装
 //!
-//! draft-ietf-moq-msf-02 に基づく。
+//! draft-ietf-moq-msf-02 と draft-ietf-moq-cmsf-01 に基づく。
 //! カタログ、メディアタイムライン、イベントタイムラインの JSON エンコード/デコードを提供する。
 //!
 //! # カタログの種類

@@ -55,7 +55,7 @@ pub mod message;
 pub mod message_parameter;
 /// MOQT URI (`moqt://`) のパース (draft-ietf-moq-transport-23 §6.1 (MOQT URI Scheme))
 pub mod moqt_uri;
-/// MOQT Streaming Format のカタログとタイムラインのコーデック (draft-ietf-moq-msf-02)
+/// MOQT Streaming Format のカタログとタイムラインのコーデック (draft-ietf-moq-msf-02 / draft-ietf-moq-cmsf-01)
 pub mod msf;
 pub mod name;
 pub mod object_properties;

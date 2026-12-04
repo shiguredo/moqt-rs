@@ -1,6 +1,8 @@
 # MOQT Streaming Format (MSF)
 
-[draft-ietf-moq-msf-02](https://datatracker.ietf.org/doc/html/draft-ietf-moq-msf-02) の実装状況です。
+[draft-ietf-moq-msf-02](https://datatracker.ietf.org/doc/html/draft-ietf-moq-msf-02)、
+[draft-ietf-moq-cmsf-01](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-01) (CMSF の節)、
+[draft-einarsson-moq-locmaf-02](https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02) (LOCMAF の節) の実装状況です。
 
 ## Catalog
 
@@ -343,7 +345,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 
 - `msf::catalog_builder` が publisher 側のカタログ組み立て (`build_catalog_json`) を持つ。サンプル側は送信だけを行う
 - `msf::receiver::MsfCatalogReceiver` が受信したカタログ Object の適用状態を持つ。Group / Object の配置規則と Location の重複・逆戻りの判定を 1 箇所に閉じる
-- `msf::selection` が loc / locmaf の packaging、予約 role、namespace 継承、renderGroup と targetLatency の規則を持つ
+- `msf::selection` が loc / locmaf / cmaf の packaging、予約 role、namespace 継承、renderGroup と targetLatency の規則を持つ。保護された cmaf (`contentProtectionRefIDs` を持つ track) は選ばない
 - `msf::variant` が §4.3 の packaging 検証と §6.3 の switch point 判定を持つ
 - `msf::group` が GOP の境界 (`NEW_GROUP_REQUEST` を含む) と Group ID の採番規則を持つ
 

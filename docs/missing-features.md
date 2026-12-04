@@ -8,7 +8,7 @@
 常にコードを参照すること。
 
 対象仕様は `refs/moq/` の MOQT `draft-ietf-moq-transport-23`、LOC `draft-ietf-moq-loc-05`、
-MSF `draft-ietf-moq-msf-02`、C4M `draft-ietf-moq-c4m-02` である。
+MSF `draft-ietf-moq-msf-02`、CMSF `draft-ietf-moq-cmsf-01`、C4M `draft-ietf-moq-c4m-02` である。
 対象コードは `src/` (ライブラリ)、`crates/moq-pub`、`crates/moq-sub`、
 `crates/tokio-moq` (transport 層)。
 
@@ -90,7 +90,8 @@ C4M draft-02 の `moqt` クレームの map 化と未知キーの fail-closed、
 | `PRIOR_GROUP_ID_GAP` | `ObjectProperties::prior_group_id_gap` | §10.8 / MSF §6.1 | moq-pub は前回の Group ID を永続化しないため gap を宣言できない (SHOULD の前提を満たさない) |
 | `END_OF_GROUP` | Subgroup Header / Object Datagram のフラグ | §11.2.1 / §11.3.1 | moq-pub は常に false を送る。音声は 1 Group = 1 Object のため、終端を早期に通知できない |
 | `publishTracks` | `MsfCatalog::publish_tracks` | MSF §5.1.5 / §5.6.17 | 逆方向 track (Log / Metrics) を告知できず、QoE メトリクスの返送経路が無い |
-| `initDataList` の `inline` / `track-property` 型、`initRef` の読み取り | `MsfInitDataKind::Inline` / `TrackProperty`、`MsfTrack::init_ref` | MSF §5.1.7 / §5.2.14 / §12.2 | moq-pub は `object-property` 型の entry と initRef だけを載せる (5.14)。moq-sub は initRef を読まず、in-band の Video Config / Audio Config を使う |
+| `track-property` 型 entry と loc の `initRef` 読み取り | `MsfInitDataKind::TrackProperty`、`MsfTrack::init_ref` | MSF §5.1.7 / §5.2.14 / §12.2 | moq-pub は loc に `object-property` の initRef を載せ、moq-sub は loc では読まず in-band の Video / Audio Config を使う。cmaf / locmaf は inline entry を使い、`track-property` 未使用 |
+| SAP starting type と SAP Type timeline | `MsfTrack` / `MsfCloneTrack` の `max_grp_sap_starting_type` / `max_obj_sap_starting_type`、`CmsfSapTypeRecord` / `CMSF_SAP_TYPE_EVENT_TYPE` と `MsfEventTimeline` との相互変換 | CMSF-01 §3.5.2 / §3.6 | moq-pub は設定せず、moq-sub も参照しない。SAP Type timeline の発行と購読もしない |
 | `buffers` / `maxGopDuration` / `maxGroupDuration` | `MsfBuffers` / `MsfTrack` | MSF §5.2.10 / §5.2.25 / §5.2.26 | moq-pub は宣言するが moq-sub は読まない。バッファ下限 / 上限の指示が再生に反映されない |
 | `altGroup` | `MsfTrack::alt_group` | MSF §5.2.13 / §4.2 | 品質切替 (ABR) の告知も選択もできない |
 | Audio Level | `PROP_AUDIO_LEVEL` | LOC §2.3.3.2 | moq-pub が送らず moq-sub も読まない |
@@ -343,10 +344,11 @@ MSF §5.6.2 (simulcast) / §5.6.3 (SVC) や LOC §4.4〜§4.6 が想定する
 
 ### 5.12 catalog の任意フィールドを出していない
 
-`crates/moq-pub/src/catalog.rs` が設定するのは name / namespace /
-packaging / role / isLive / codec / width / height / framerate / bitrate /
-maxGopDuration / maxGroupDuration / targetLatency / renderGroup / samplerate /
-channelConfig / authInfo である。必須と条件付き必須は満たすが、
+`src/msf/catalog_builder.rs` の `build_catalog` が設定するのは name / namespace /
+packaging / role / isLive / codec / width / height / bitrate / targetLatency / renderGroup /
+samplerate / channelConfig / authInfo / packagingMetadata / initRef / contentProtectionRefIDs と、
+root の initDataList / contentProtections である (framerate / maxGopDuration / maxGroupDuration は
+loc と cmaf の映像 track にだけ設定する)。必須と条件付き必須は満たすが、
 `timescale` (§5.2.22) / `mimeType` (§5.2.20) / `avgBitrate` (§5.2.24) /
 `displayWidth` / `displayHeight` (§5.2.31 / .32) / `lang` (§5.2.33) /
 `label` (§5.2.11) / `altGroup` (§5.2.13) / `depends` (§5.2.15) /
@@ -363,9 +365,11 @@ publish する経路が無い (§5.6.17、§10)。
 
 MSF §12.2 は、初期化データを Object property で送る track について「Publishers SHOULD add
 this Object property to the first Object in each Group.」とし、initRef が type `object-property`
-の initDataList entry を指すことを MUST とする。moq-pub は映像の Video Config をキーフレーム
-(Group の先頭) ごとに載せ、Video Config / Audio Config を Object に載せる track (VP8 / VP9 の映像を
-除く) に `object-property` 型の entry を指す initRef を載せる (`crates/moq-pub/src/catalog.rs`)。一方、音声の Audio Config は最初の Object (と移行後の
+の initDataList entry を指すことを MUST とする。moq-pub は loc の track のうち、Video Config を
+キーフレーム (Group の先頭) ごとに載せ、Video Config / Audio Config を Object に載せる track
+(VP8 / VP9 の映像を除く) に `object-property` 型の entry を指す initRef を載せる
+(`src/msf/catalog_builder.rs`)。locmaf と cmaf の track は Object に LOC property を付けず、
+`object-property` の initRef も載せない。一方、音声の Audio Config は最初の Object (と移行後の
 最初の Object) にだけ載せる (`crates/moq-pub/src/pipeline.rs`)。音声は 1 Object = 1 Group のため、
 relay 経由で途中から購読した subscriber は Audio Config を受け取れない (moq-pub へ直接 SUBSCRIBE
 した購読者には、その購読の最初の Object に載せる)。moq-sub は音声デコーダを catalog の
@@ -415,12 +419,13 @@ moq-sub は `authInfo` を参照せず (grep で 0 件)、track ごとの認可�
 `msf::resolve_catalog_variables` (§5.4) を通さない。
 このため example 同士でも認可付き配信の受け渡しが成立しない。
 
-### 6.5 `packaging` と `isLive` を見ない
+### 6.5 `packaging` は見るが `isLive` を見ない
 
-トラックを選ぶ条件は codec の一致だけで、`packaging` (§5.2.4) と `isLive` (§5.2.8) を
-判定していない。`loc` 以外の packaging (`mediatimeline` / `eventtimeline` / `moqlog` /
-`moqmetrics`) の track を購読しても LOC として解釈するため、受信後にデコードで失敗する。
-`isLive=false` の track も live と同じ経路で購読する (4.2 も参照)。
+トラックを選ぶ条件は codec の一致、予約 role、`packaging` (§5.2.4) の種別である。`loc` / `locmaf` /
+`cmaf` 以外の packaging (`mediatimeline` / `eventtimeline` / `moqlog` / `moqmetrics`) の track は
+選ばない。cmaf の track は `contentProtectionRefIDs` を持つ場合に選ばない (CMSF-01 §4.1.2)。
+一方、`isLive` (§5.2.8) は判定せず、`isLive=false` の track も live と同じ経路で購読する
+(4.2 も参照)。
 
 ### 6.6 GOAWAY によるセッション移行
 
@@ -533,8 +538,8 @@ Media / Event Timeline (§7 / §8)、`msf::uri` の範囲パラメータ (§11.1
 音声出力は `default` / `none` のみ (`cli.rs`)、録画は MP4 のみである。loc packaging で
 録画できる codec は映像が VP8 / VP9 / AV1 / H.264 / H.265、音声が Opus / AAC-LC に限る
 (AAC-LC 以外の `mp4a.*` と、Audio Config を持たない `mp4a` 単独は音声を録画しない)。
-locmaf packaging は CMAF Header の sample entry をそのまま録画に使うため、この制限は
-当てはまらない。
+locmaf packaging と cmaf packaging は CMAF Header の sample entry をそのまま録画に使うため、
+この制限は当てはまらない。
 
 ### 6.14 datagram は音声しか扱わない
 

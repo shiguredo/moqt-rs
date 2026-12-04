@@ -7,7 +7,7 @@
 //! fMP4 (CMAF) ファイルの映像トラックを、`--input-cmaf-audio` を指定した場合は音声トラックを
 //! LOCMAF packaging で PUBLISH する (併用すると 2 track を 1 つのカタログで配信する)。
 //! draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02、
-//! draft-einarsson-moq-locmaf-02 の LOCMAF packaging に準拠。
+//! draft-ietf-moq-cmsf-01 に準拠し、draft-einarsson-moq-locmaf-02 の LOCMAF packaging にも準拠する。
 //!
 //! 使い方:
 //!   cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --fake-capture-device

@@ -4,7 +4,7 @@
 //! `--mp4` を指定すると受信した映像 / 音声を MP4 ファイルへ保存し、`--no-play` を併せて
 //! 指定すると再生せずに受信と保存だけを行う。
 //! draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02、
-//! draft-einarsson-moq-locmaf-02 の LOCMAF packaging に準拠。
+//! draft-ietf-moq-cmsf-01 に準拠し、draft-einarsson-moq-locmaf-02 の LOCMAF packaging にも準拠する。
 //!
 //! 使い方:
 //!   cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example

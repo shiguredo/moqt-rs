@@ -48,6 +48,7 @@ MOQT のクライアントやサーバーを実装する場合に利用できま
   - [Media over QUIC Transport](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-23) `draft-23`
   - [Low Overhead Container](https://datatracker.ietf.org/doc/html/draft-ietf-moq-loc-05) `draft-05`
   - [MOQT Streaming Format](https://datatracker.ietf.org/doc/html/draft-ietf-moq-msf-02) `draft-02`
+  - [CMAF compliant implementation of MOQT Streaming Format](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-01) `draft-01`
   - [Low Overhead CMAF for Media over QUIC (LOCMAF)](https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02) `draft-02`
   - [Authorization scheme for MOQT using Common Access Tokens](https://datatracker.ietf.org/doc/html/draft-ietf-moq-c4m-02) `draft-02`
 

@@ -1,6 +1,6 @@
 ---
 name: shiguredo-moqt
-description: "時雨堂の Sans I/O MOQT ライブラリ shiguredo_moqt の機能 / API リファレンス。draft-ietf-moq-transport-23 の制御メッセージ / セッション状態機械、data stream / datagram、LOC / MSF / LOCMAF の codec、C4M (CAT / CWT) の認可トークン、音声の再生補助 (playout: 到着の揺らぎと実出力の先行量からの再生予算、鳴らす時刻、A/V 同期、共通の時間軸、時間圧縮/伸長、欠落の補間)、encode / decode やセッション駆動の実装に関する質問時に使用。"
+description: "時雨堂の Sans I/O MOQT ライブラリ shiguredo_moqt の機能 / API リファレンス。draft-ietf-moq-transport-23 の制御メッセージ / セッション状態機械、data stream / datagram、LOC / MSF / CMSF / LOCMAF の codec、C4M (CAT / CWT) の認可トークン、音声の再生補助 (playout: 到着の揺らぎと実出力の先行量からの再生予算、鳴らす時刻、A/V 同期、共通の時間軸、時間圧縮/伸長、欠落の補間)、encode / decode やセッション駆動の実装に関する質問時に使用。"
 ---
 
 # shiguredo_moqt
@@ -15,7 +15,7 @@ draft-ietf-moq-transport-23 に基づく Sans I/O / no_std な Media over QUIC T
 - **Session 状態機械**: 1 本の Transport Session に閉じた endpoint-local な状態管理
 - **インクリメンタルデコード**: フレーム境界に依存せず受信バッファに蓄積しながらデコード
 - **音声の再生補助**: 到着の揺らぎと実出力の先行量からの再生予算、鳴らす時刻の決定、A/V 同期の遅延制御、時間圧縮 / 伸長と欠落の補間 (no_std / Sans I/O)
-- **対応仕様**: MOQT `draft-23` / LOC `draft-05` / MSF `draft-02` / LOCMAF `draft-02` / C4M `draft-02`
+- **対応仕様**: MOQT `draft-23` / LOC `draft-05` / MSF `draft-02` / CMSF `draft-01` / LOCMAF `draft-02` / C4M `draft-02`
 
 ## バージョン情報
 
@@ -54,7 +54,7 @@ use shiguredo_moqt::stream::SubgroupHeader;
 | `locmaf` | LOCMAF の Object codec と正規化再構成 |
 | `object_properties` | Object-scoped Properties |
 | `track_properties` | Track Properties |
-| `msf` | MSF Catalog / Timeline / URI |
+| `msf` | MSF / CMSF Catalog / Timeline / URI |
 | `msf::catalog_builder` | publisher 側のカタログ組み立て |
 | `msf::compression` | MSF_COMPRESSION の解決 |
 | `msf::group` | Group の境界と Group ID の採番 |
@@ -1163,7 +1163,9 @@ fn example(bytes: &[u8]) -> Result<(), MessageError> {
 
 型は `MsfCatalogDocument { Full(MsfCatalog), Delta(MsfDeltaUpdate) }`、要素は `MsfCatalog` /
 `MsfDeltaOperation` / `MsfDeltaUpdate` / `MsfTrack` / `MsfCloneTrack` / `MsfUpdateTrack` / `MsfRemoveTrack` /
-`MsfInitData` / `MsfBuffers` / `MsfPackaging`、定数は `MSF_CATALOG_TRACK_NAME` / `MSF_VERSION`。
+`MsfInitData` / `MsfBuffers` / `MsfPackaging` / `StreamMapping` / `CmsfContentProtection` / `CmsfDrmSystem` /
+`CmsfDrmUrl` / `CmsfScheme` / `CmsfSapTypeRecord`、定数は `MSF_CATALOG_TRACK_NAME` / `MSF_VERSION` /
+`CMSF_SAP_TYPE_EVENT_TYPE` / `CMSF_FAIRPLAY_SYSTEM_ID`。
 
 `MsfPackaging` の variant は `Loc` / `MediaTimeline` / `EventTimeline` / `MoqLog` / `MoqMetrics` /
 `Catalog` / `Cmaf` / `Locmaf` である (`loc` / `mediatimeline` / `eventtimeline` / `moqlog` / `moqmetrics` /
@@ -1200,7 +1202,48 @@ impl MsfCatalog {
 `(Option<TrackNamespace>, Track Name のバイト列)` である。URL 形式 (§8.8) は写像後の
 バイト列に `name::serialize_name` を適用して作る。
 
-`MsfTrack` は `name` / `namespace` / `packaging` / `packaging_metadata` / `depends` (`MsfDependency`) / `accessible_window_time` / `keyframe_spacing` / `codec` / `mime_type` / `width` / `height` / `framerate` / `bitrate` / `samplerate` / `channel_config` などを持つ単一構造体。Codec / Video / Audio は draft 上の論理的な分類。
+`MsfTrack` は `name` / `namespace` / `packaging` / `packaging_metadata` / `depends` (`MsfDependency`) /
+`accessible_window_time` / `keyframe_spacing` / `codec` / `mime_type` / `width` / `height` / `framerate` /
+`bitrate` / `samplerate` / `channel_config` / `max_grp_sap_starting_type` / `max_obj_sap_starting_type` /
+`content_protection_ref_ids` などを持つ単一構造体。Codec / Video / Audio は draft 上の論理的な分類。
+
+`MsfTrack::stream_mapping()` は `Result<Option<StreamMapping>, MessageError>` を返す。`loc` packaging では
+`packagingMetadata` の `streamMapping` を解釈し、キーがなければ `Some(Group)`、`group` / `object` 以外の値は
+`InvalidCatalog` にする。`loc` 以外の packaging では `Ok(None)` を返す (draft-ietf-moq-msf-02 §4.1.1 / §5.2.5)。
+`StreamMapping` の variant は `Group` / `Object` (`group` / `object`) で、`StreamMapping::as_str() -> &'static str`
+は JSON に書く値を返す。
+
+### CMSF
+
+CMSF は MSF を拡張し、CMAF でパッケージしたメディアを運ぶ。`MsfPackaging::Cmaf` (`cmaf`) は CMSF-01 が
+MSF の許容値に追加した packaging で、track は `initRef` を必須とし、参照先の `initDataList` entry を
+`inline` に限る (draft-ietf-moq-cmsf-01 §3.1 / §3.5.1)。カタログ root の `contentProtections` は
+`MsfCatalog::content_protections: Vec<CmsfContentProtection>` で扱い、`MsfTrack` と `MsfCloneTrack` の
+`content_protection_ref_ids: Option<Vec<String>>` (`contentProtectionRefIDs`) で entry の `ref_id` (`refID`) を
+参照する (§4.1.1 / §4.1.2)。
+
+```rust
+use shiguredo_moqt::msf::{
+    CMSF_FAIRPLAY_SYSTEM_ID, CMSF_SAP_TYPE_EVENT_TYPE, CmsfContentProtection, CmsfDrmSystem,
+    CmsfDrmUrl, CmsfSapTypeRecord, CmsfScheme, MsfEventTimeline,
+};
+```
+
+- `CmsfContentProtection { ref_id, default_kids, scheme, drm_system }` (`refID` / `defaultKID` / `scheme` / `drmSystem`、すべて必須)
+- `CmsfDrmSystem { system_id, la_url, cert_url, pssh }` (`systemID` は必須、`laURL` / `certURL` / `pssh` は任意)
+- `CmsfDrmUrl { url, kind }` (`url` は必須、JSON key `type` に対応する `kind` は任意)
+- `CmsfScheme` の variant は `Cenc` / `Cbcs` (`cenc` / `cbcs`)。`CmsfScheme::as_str() -> &'static str` は JSON に書く値を返す
+- `CMSF_FAIRPLAY_SYSTEM_ID` は FairPlay Streaming の `systemID`
+- SAP Type timeline の eventType は `CMSF_SAP_TYPE_EVENT_TYPE` (`org.ietf.moq.cmsf.sap`)
+
+`MsfTrack` と `MsfCloneTrack` は `max_grp_sap_starting_type` (`maxGrpSapStartingType`) /
+`max_obj_sap_starting_type` (`maxObjSapStartingType`) (`Option<u64>`) を持つ (draft-ietf-moq-cmsf-01 §3.5.2)。
+`MsfCloneTrack` の `max_grp_sap_starting_type` / `max_obj_sap_starting_type` /
+`content_protection_ref_ids` は `None` が親からの継承を表す。
+
+`CmsfSapTypeRecord { group_id, object_id, sap_type, ept_ms }` (すべて必須) は SAP Type timeline の 1 record である
+(draft-ietf-moq-cmsf-01 §3.6)。`Vec<CmsfSapTypeRecord>::try_from(&MsfEventTimeline)` と
+`MsfEventTimeline::try_from(&[CmsfSapTypeRecord])` で双方向に変換し、どちらも違反は `InvalidCatalog` にする。
 
 ### Timeline
 
@@ -1244,18 +1287,20 @@ fn parse_msf_fragment(fragment: &str) -> Result<MsfFragment, MessageError>
 
 ### カタログの組み立て (`msf::catalog_builder`)
 
-publisher が送るカタログを組み立てる。`VideoTrackParams` / `AudioTrackParams` / `CatalogSyncParams` を受け取り、role / codec / 解像度 / ビットレート / targetLatency / renderGroup / packagingMetadata / maxGopDuration / maxGroupDuration と initDataList を設定する。
+publisher が送るカタログを組み立てる。`VideoTrackParams` / `AudioTrackParams` / `CatalogSyncParams` を受け取り、role / codec / 解像度 / ビットレート / targetLatency / renderGroup / packagingMetadata / maxGopDuration / maxGroupDuration と initDataList、root の contentProtections を設定する。
 
 ```rust
 use shiguredo_moqt::msf::catalog_builder::{
     AudioTrackParams, CatalogSyncParams, VideoTrackParams, build_catalog_json,
 };
+use shiguredo_moqt::msf::CmsfContentProtection;
 
 fn build_catalog_json(
     video: Option<&VideoTrackParams<'_>>,
     audio: Option<&AudioTrackParams<'_>>,
     sync: CatalogSyncParams,
     cat_tokens: &[Vec<u8>],
+    content_protections: &[CmsfContentProtection],
 ) -> Result<Vec<u8>, MessageError>
 ```
 
@@ -1308,7 +1353,11 @@ fn catalog_target_latency_ms(tracks: &[MsfTrack],
     subscribed: &[SubscribedTrackLatency]) -> Option<i64>
 ```
 
-`select_track` は loc 系列 (loc / locmaf) の packaging と予約 role を満たし、codec が種別に合い、`supported` が真を返す最初の track を返す。locmaf の track は `LOCMAF_VERSION` と一致する version を持ち、`initRef` が `inline` の `initDataList` entry を指す場合だけ候補になる。`supported` は利用側のデコーダが扱える codec かを表す述語である。
+`select_track` は loc / locmaf / cmaf の packaging と予約 role を満たし、codec が種別に合い、`supported` が
+真を返す最初の track を返す。locmaf の track は `LOCMAF_VERSION` と一致する version を持ち、`initRef` が
+`inline` の `initDataList` entry を指す場合だけ候補になる。cmaf の track は `contentProtectionRefIDs` を
+持つ場合に候補から外す (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。`supported` は利用側のデコーダが扱える
+codec かを表す述語である。
 
 ### Group の境界と Group ID (`msf::group`)
 
@@ -2359,8 +2408,10 @@ moqt-js 0885 の `presentationLatencyTicks` (推定表示時刻) は移植して
   - <https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-23>
 - draft-ietf-moq-loc-05 - Media over QUIC - Low Overhead Container
   - <https://datatracker.ietf.org/doc/html/draft-ietf-moq-loc-05>
-- draft-ietf-moq-msf-01 - MOQT Streaming Format
-  - <https://datatracker.ietf.org/doc/html/draft-ietf-moq-msf-01>
+- draft-ietf-moq-msf-02 - MOQT Streaming Format
+  - <https://datatracker.ietf.org/doc/html/draft-ietf-moq-msf-02>
+- draft-ietf-moq-cmsf-01 - CMAF compliant implementation of MOQT Streaming Format
+  - <https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-01>
 - draft-einarsson-moq-locmaf-02 - Low Overhead CMAF for Media over QUIC (LOCMAF) (individual draft)
   - <https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02>
 - draft-ietf-moq-c4m-02 - Authorization scheme for MOQT using Common Access Tokens
