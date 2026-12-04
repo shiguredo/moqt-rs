@@ -8,7 +8,9 @@
 //! - LOCMAF Object を [`LocmafGroupReceiver`] で CMAF chunk に戻し、
 //!   `Fmp4SegmentDemuxer` で sample を取り出す (§7 / §9 / §15)
 //! - cmaf の Object payload を [`parse_cmaf_object`] で moof + mdat の組に分割し、
-//!   `Fmp4SegmentDemuxer` で sample を取り出す (CMSF-01 §3.3 / §3.4)
+//!   `Fmp4SegmentDemuxer` で sample を取り出す (CMSF-01 §3.3 / §3.4)。moof より前の
+//!   prft を解析し、media time と壁時計の対応を組ごとに返す (ISO/IEC 14496-12:2022 §8.16.5)
+//! - prft の対応で sample の時刻を壁時計へ換算する ([`CmafPrftState`])
 //! - decode time をマイクロ秒へ換算する (§16)
 //! - CENC の per-sample 情報 (`senc`) と track の既定値 (`tenc`) を保護された track から
 //!   取り出し、録画経路へ渡す (§13 / §15.8)
@@ -16,8 +18,10 @@
 //! 仕様は draft 由来であり、将来の改訂で変更される可能性がある。
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use moq_codec::prft::{self, ProducerReferenceTime};
 use shiguredo_moqt::loc::audio_config::OpusHead;
 use shiguredo_moqt::locmaf::{
     LocmafGroupState, LocmafObject, LocmafTencDefaults, LocmafTrackDefaults, LocmafTrexDefaults,
@@ -28,7 +32,7 @@ use shiguredo_mp4::boxes::{
     SampleEntry, SinfBox, TencBox, TrakBox,
 };
 use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
-use shiguredo_mp4::{BoxHeader, Decode, Encode, TrackKind};
+use shiguredo_mp4::{BoxHeader, BoxType, Decode, Encode, TrackKind};
 
 /// CMAF Header の解析、LOCMAF Object の再構成、または cmaf Object の分割で発生するエラー
 ///
@@ -139,6 +143,15 @@ impl CmafTrack {
     /// CMAF Header の media trak の track_ID を返す
     pub(crate) fn track_id(&self) -> u32 {
         self.track_defaults.track_id
+    }
+
+    /// mdhd の timescale を返す
+    ///
+    /// [`decode_cmaf_init_segment`] は `mdhd.timescale` が 0 でないことを確かめてから
+    /// [`LocmafTrackDefaults`] へ写すため、この値は 0 にならない。
+    pub(crate) fn timescale(&self) -> NonZeroU32 {
+        NonZeroU32::new(self.track_defaults.timescale)
+            .expect("the mdhd timescale of a decoded CMAF Header is non-zero")
     }
 }
 
@@ -711,11 +724,16 @@ pub(crate) struct LocmafSample {
     /// 暗号化 + constant IV のように per-sample の補助情報が無い場合は、全フィールドが空の
     /// `Some` になる。
     pub(crate) encryption_info: Option<SampleEncryptionInfo>,
+    /// prft で換算した壁時計の時刻 (Unix epoch マイクロ秒)
+    ///
+    /// cmaf の sample で、prft の対応をまだ読んでいない track では `None` になり、
+    /// メディア時刻として扱う。LOCMAF の sample は常に `None` である。
+    pub(crate) wall_clock_us: Option<i64>,
 }
 
 /// 1 つの Object を処理した結果
 ///
-/// LOCMAF の再構成と cmaf の分割・検証が同じ形の結果を返す。
+/// LOCMAF の再構成の結果を表す。cmaf の分割・検証は [`CmafObjectOutcome`] を返す。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LocmafObjectOutcome {
     /// demux した sample 列 (event-only の chunk では空)
@@ -727,6 +745,117 @@ pub(crate) enum LocmafObjectOutcome {
     /// composition time offset (B フレーム) は本実装の対応範囲外である。呼び出し側は track を
     /// 対応外にし、以後の Object をすべて破棄する。
     UnsupportedCompositionOffset,
+}
+
+/// cmaf の Object に含まれる 1 組の CMAF Chunk (moof + mdat) と、その前の prft の解析結果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CmafObjectSegment {
+    /// demux した sample 列
+    pub(crate) samples: Vec<LocmafSample>,
+    /// moof より前の prft の解析結果
+    pub(crate) prft: CmafSegmentPrft,
+}
+
+/// 1 組の moof より前にあった prft の解析結果
+///
+/// ISO/IEC 14496-12:2022 §8.16.5.1: prft は次の moof を参照し、styp / sidx などの後、
+/// その moof の前に置かれる。1 組の CMAF Chunk につき prft は高々 1 つである
+/// (draft-einarsson-moq-locmaf-02 §2)。防御的に複数あった場合は最後の受理できるものを使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CmafSegmentPrft {
+    /// prft が無い
+    None,
+    /// 受理できる prft
+    ///
+    /// flags が live capture の時刻を表し、reference_track_ID が media trak と一致する。
+    Correspondence(ProducerReferenceTime),
+    /// 不正な prft (理由を英語で保持する)
+    ///
+    /// 呼び出し側は英語の debug ログを出し、prft が無いものとして扱う。media の復号には
+    /// 影響しないため、Object の破棄や track の対応外にはしない。
+    Invalid(String),
+}
+
+/// cmaf の Object 1 つを分割し、demux した結果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CmafObjectOutcome {
+    /// moof + mdat の組ごとの sample 列 (event-only の chunk では sample が空)
+    Segments(Vec<CmafObjectSegment>),
+    /// Object を捨てた (理由はログに残している)
+    Dropped,
+    /// 0 でない composition time offset を検出した
+    UnsupportedCompositionOffset,
+}
+
+/// cmaf の prft が伝える media time と壁時計の対応を track ごとに共有する状態
+///
+/// ISO/IEC 14496-12:2022 §8.16.5.3: prft は media time と UTC の対応を伝える。cmaf の
+/// Object は moof の前の prft を持つことがあり、moq-sub はその対応で sample の時刻を
+/// 壁時計の時刻へ換算する。映像は Group ごとに別の stream task が並行に動き、音声も
+/// subgroup stream と datagram の両方から届くため、状態は track ごとに 1 つ作って
+/// `Arc` で共有する。
+///
+/// 状態を 1 つのタスクへ所有させてチャネルで操作を依頼する構成は採らない。組の読み出し・
+/// 更新・換算は sample 列を受け取った同じ同期区間の中で行う短い処理であり、チャネルに
+/// すると chunk 1 つごとに往復が増えて受信経路が応答待ちになる。ロックは組ごとの換算の
+/// 間だけ持ち、await をまたがない。
+#[derive(Debug)]
+pub(crate) struct CmafPrftState {
+    /// 保持している対応
+    ///
+    /// `media_time` が最も大きい prft を保持する。後から届く古い Object (FETCH の応答や
+    /// 重複した Object) の prft で、保持している対応が古いものに戻らないようにするためである。
+    correspondence: std::sync::Mutex<Option<ProducerReferenceTime>>,
+}
+
+impl CmafPrftState {
+    /// 対応をまだ持たない状態を作る
+    pub(crate) fn new() -> Self {
+        Self {
+            correspondence: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// 組ごとの prft を sample の時刻へ適用する
+    ///
+    /// `segments` を組の順に処理する。prft のある組はその対応で換算し、保持している対応より
+    /// `media_time` が大きいときだけ状態を更新する (古い prft でもその組の換算には使う)。
+    /// prft のない組と不正な prft の組は、その時点の状態で換算する。対応を持つ前の組は
+    /// メディア時刻のまま (`wall_clock_us` が `None`) になる。1 回でも対応を読んだ track は、
+    /// 以後の組がすべて壁時計になるため、壁時計からメディア時刻に戻ることはない。
+    pub(crate) fn apply(&self, segments: &mut [CmafObjectSegment], timescale: NonZeroU32) {
+        // 読んだ対応と換算に使う対応が入れ替わらないよう、組の処理が終わるまでロックを持つ
+        let mut correspondence = self
+            .correspondence
+            .lock()
+            .expect("the cmaf prft state lock is not poisoned");
+        for segment in segments {
+            let segment_correspondence = match &segment.prft {
+                CmafSegmentPrft::Correspondence(prft) => {
+                    // 新しい対応だけを保持する。古い prft はその組の換算にだけ使う
+                    if correspondence
+                        .as_ref()
+                        .is_none_or(|held| prft.media_time > held.media_time)
+                    {
+                        *correspondence = Some(*prft);
+                    }
+                    Some(*prft)
+                }
+                CmafSegmentPrft::Invalid(reason) => {
+                    // 不正な prft は media の復号に影響しないため、Object を破棄せず
+                    // prft が無いものとして扱う
+                    tracing::debug!("Ignoring an invalid cmaf prft: {reason}");
+                    *correspondence
+                }
+                CmafSegmentPrft::None => *correspondence,
+            };
+            if let Some(prft) = segment_correspondence {
+                for sample in &mut segment.samples {
+                    sample.wall_clock_us = Some(prft.wall_clock_us(sample.decode_time, timescale));
+                }
+            }
+        }
+    }
 }
 
 /// group 内の full / delta の参照状態と、再構成済み chunk の demux を担う
@@ -866,6 +995,8 @@ impl LocmafGroupReceiver {
                 keyframe: sample.keyframe,
                 composition_time_offset: sample.composition_time_offset,
                 encryption_info: sample.encryption_info.clone(),
+                // LOCMAF の時刻はメディア時刻であり、prft を持たない
+                wall_clock_us: None,
             });
         }
         // composition time offset (B フレーム) は本実装の対応範囲外である。0 でない sample を
@@ -957,10 +1088,10 @@ impl CmafObjectReceiver {
 
     /// cmaf の Object を受け取り、demux した sample を返す
     ///
-    /// 戻り値は [`LocmafObjectOutcome`] と同じ 3 通りである。`object_id` は Group 内の
+    /// 戻り値は [`CmafObjectOutcome`] の 3 通りである。`object_id` は Group 内の
     /// Object ID であり、Group の先頭 Object (Object ID 0) の keyframe 検査に使う
     /// (draft-ietf-moq-cmsf-01 §3.4)。
-    pub(crate) fn accept_object(&mut self, object_id: u64, payload: &[u8]) -> LocmafObjectOutcome {
+    pub(crate) fn accept_object(&mut self, object_id: u64, payload: &[u8]) -> CmafObjectOutcome {
         parse_cmaf_object(&self.track, &mut self.demuxer, object_id, payload)
     }
 }
@@ -984,54 +1115,68 @@ impl CmafObjectReceiver {
 ///
 /// demux した sample は入力の chunk を借用するため、呼び出し側へ渡す前に所有する値
 /// ([`LocmafSample`]) へ写す。
+///
+/// 戻り値の組ごとに、moof より前の prft の解析結果を [`CmafSegmentPrft`] として返す。
+/// 対応の参照も時刻の換算もしない (呼び出し側が [`CmafPrftState`] で行う)。
 pub(crate) fn parse_cmaf_object(
     track: &CmafTrack,
     demuxer: &mut Fmp4SegmentDemuxer,
     object_id: u64,
     payload: &[u8],
-) -> LocmafObjectOutcome {
+) -> CmafObjectOutcome {
     let segments = match split_media_segments(payload) {
         Ok(segments) => segments,
         Err(e) => {
             tracing::warn!("Failed to split a cmaf object into CMAF chunks: {e}");
-            return LocmafObjectOutcome::Dropped;
+            return CmafObjectOutcome::Dropped;
         }
     };
     if segments.is_empty() {
         tracing::warn!("Discarding a cmaf object that contains no moof + mdat pair");
-        return LocmafObjectOutcome::Dropped;
+        return CmafObjectOutcome::Dropped;
     }
 
-    let mut samples = Vec::new();
+    let mut segments_out = Vec::new();
     for segment_range in &segments {
         let segment = &payload[segment_range.clone()];
+        let moof_offset = match find_moof_offset(segment) {
+            Ok(offset) => offset,
+            Err(e) => {
+                tracing::warn!("Discarding a cmaf object: {e}");
+                return CmafObjectOutcome::Dropped;
+            }
+        };
         // demuxer は init segment で読み飛ばしたトラックの traf を、エラーにせず無視する。
         // そのため demux の結果だけでは「1 つの Object が単一の track だけを運ぶ」ことを
         // 確かめられない。moof の traf の track_ID を直接照合する (CMSF-01 §3.3)
-        if let Err(e) = check_segment_track_ids(segment, track.track_id()) {
+        if let Err(e) = check_segment_track_ids(segment, moof_offset, track.track_id()) {
             tracing::warn!("Discarding a cmaf object: {e}");
-            return LocmafObjectOutcome::Dropped;
+            return CmafObjectOutcome::Dropped;
         }
+        // prft は次の moof を参照する (ISO/IEC 14496-12:2022 §8.16.5.1)。moof より前の
+        // box を走査し、この組の sample に対応づける
+        let prft = parse_segment_prft(segment, moof_offset, track.track_id());
         let demuxed = match demuxer.handle_media_segment(segment) {
             Ok(samples) => samples,
             Err(e) => {
                 tracing::warn!("Failed to demux a cmaf chunk: {e}");
-                return LocmafObjectOutcome::Dropped;
+                return CmafObjectOutcome::Dropped;
             }
         };
+        let mut samples = Vec::new();
         for sample in &demuxed {
             let start = match usize::try_from(sample.data_offset) {
                 Ok(start) => start,
                 Err(_) => {
                     tracing::warn!("A demuxed cmaf sample offset exceeds usize::MAX");
-                    return LocmafObjectOutcome::Dropped;
+                    return CmafObjectOutcome::Dropped;
                 }
             };
             let end = match start.checked_add(sample.data_size) {
                 Some(end) if end <= segment.len() => end,
                 _ => {
                     tracing::warn!("A demuxed cmaf sample range exceeds the chunk length");
-                    return LocmafObjectOutcome::Dropped;
+                    return CmafObjectOutcome::Dropped;
                 }
             };
             samples.push(LocmafSample {
@@ -1041,28 +1186,123 @@ pub(crate) fn parse_cmaf_object(
                 keyframe: sample.keyframe,
                 composition_time_offset: sample.composition_time_offset,
                 encryption_info: sample.encryption_info.clone(),
+                // prft の対応による換算は呼び出し側が行う
+                wall_clock_us: None,
             });
         }
+        segments_out.push(CmafObjectSegment { samples, prft });
     }
 
     // composition time offset (B フレーム) は本実装の対応範囲外である。0 でない sample を
     // 検出したら track を対応外にする (Object 単位の破棄ではない)
-    if samples.iter().any(|sample| {
-        sample
-            .composition_time_offset
-            .is_some_and(|offset| offset != 0)
+    if segments_out.iter().any(|segment| {
+        segment.samples.iter().any(|sample| {
+            sample
+                .composition_time_offset
+                .is_some_and(|offset| offset != 0)
+        })
     }) {
-        return LocmafObjectOutcome::UnsupportedCompositionOffset;
+        return CmafObjectOutcome::UnsupportedCompositionOffset;
     }
     // Group の先頭 Object はキーフレームから始まらなければならない (CMSF-01 §3.4)。
     // 2 つ目以降の Object は sample の keyframe をそのまま使う
-    if object_id == 0 && !samples.first().is_some_and(|sample| sample.keyframe) {
+    if object_id == 0
+        && !segments_out
+            .first()
+            .and_then(|segment| segment.samples.first())
+            .is_some_and(|sample| sample.keyframe)
+    {
         tracing::warn!(
             "Discarding a cmaf object: the first sample of a group-leading object is not a keyframe"
         );
-        return LocmafObjectOutcome::Dropped;
+        return CmafObjectOutcome::Dropped;
     }
-    LocmafObjectOutcome::Samples(samples)
+    CmafObjectOutcome::Segments(segments_out)
+}
+
+/// 1 組の moof より前にある prft を解析する
+///
+/// 1 組の CMAF Chunk につき prft は高々 1 つである (draft-einarsson-moq-locmaf-02 §2)。
+/// 防御的に複数ある場合は、受理できるもののうち最後のものを使う。次の prft は不正として
+/// 返す (呼び出し側が英語の debug ログを出し、prft が無いものとして扱う)。
+///
+/// - 長さや version が ISO/IEC 14496-12:2022 §8.16.5 の構造に合わない
+/// - reference_track_ID が、init segment の media trak の track_ID と一致しない。cmaf の
+///   Object は単一の track だけを運ぶため (draft-ietf-moq-cmsf-01 §3.3)、他の track を指す
+///   prft はこの組の sample の対応を表さない
+/// - flags が live capture の時刻を表す値ではない (§8.16.5.1)。prft は「この track の tfdt は
+///   壁時計である」という印として使うため、UTC に揃わない時刻を運ぶ prft は印にならない
+fn parse_segment_prft(
+    segment: &[u8],
+    moof_offset: usize,
+    expected_track_id: u32,
+) -> CmafSegmentPrft {
+    let mut correspondence = None;
+    let mut invalid_reason = None;
+    let mut offset = 0usize;
+    while offset < moof_offset {
+        let (header, header_len) = match BoxHeader::decode(&segment[offset..moof_offset]) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                return CmafSegmentPrft::Invalid(format!(
+                    "failed to read a top-level box before a cmaf moof box: {e}"
+                ));
+            }
+        };
+        let size = match usize::try_from(header.box_size.get()) {
+            Ok(size) => size,
+            Err(_) => {
+                return CmafSegmentPrft::Invalid(
+                    "a box size before a cmaf moof box exceeds usize::MAX".to_string(),
+                );
+            }
+        };
+        if size < header_len {
+            return CmafSegmentPrft::Invalid(
+                "a box size before a cmaf moof box is smaller than its box header".to_string(),
+            );
+        }
+        let Some(end) = offset.checked_add(size) else {
+            return CmafSegmentPrft::Invalid(
+                "a box offset before a cmaf moof box overflows".to_string(),
+            );
+        };
+        if end > moof_offset {
+            return CmafSegmentPrft::Invalid(
+                "a box size before a cmaf moof box exceeds the moof offset".to_string(),
+            );
+        }
+        if header.box_type == BoxType::Normal(*b"prft") {
+            match ProducerReferenceTime::decode(&segment[offset..end]) {
+                Ok((prft, _)) => {
+                    if prft.reference_track_id != expected_track_id {
+                        invalid_reason = Some(format!(
+                            "the prft references track_ID {}, but the CMAF Header declares track_ID {expected_track_id}",
+                            prft.reference_track_id
+                        ));
+                    } else if !prft::is_live_capture_flags(prft.flags) {
+                        invalid_reason = Some(format!(
+                            "the prft flags {} do not mark a live-captured timestamp",
+                            prft.flags
+                        ));
+                    } else {
+                        correspondence = Some(prft);
+                    }
+                }
+                Err(e) => {
+                    invalid_reason = Some(format!("failed to decode a prft box: {e}"));
+                }
+            }
+        }
+        offset = end;
+    }
+    if let Some(prft) = correspondence {
+        return CmafSegmentPrft::Correspondence(prft);
+    }
+    match invalid_reason {
+        Some(reason) => CmafSegmentPrft::Invalid(reason),
+        None => CmafSegmentPrft::None,
+    }
 }
 
 /// cmaf の Object payload を moof + mdat の組ごとの範囲に分割する
@@ -1125,8 +1365,11 @@ fn split_media_segments(payload: &[u8]) -> Result<Vec<std::ops::Range<usize>>, C
 /// segment で読み飛ばしたトラックの traf を黙って捨てるため、track の一致は moof を直接
 /// 読んで確かめる。traf の数は問わない (1 つの moof に同じトラックの traf を複数置くことを
 /// ISO/IEC 14496-12 が認めているため)。
-fn check_segment_track_ids(segment: &[u8], expected_track_id: u32) -> Result<(), CmafTrackError> {
-    let moof_offset = find_moof_offset(segment)?;
+fn check_segment_track_ids(
+    segment: &[u8],
+    moof_offset: usize,
+    expected_track_id: u32,
+) -> Result<(), CmafTrackError> {
     let (moof, _) = MoofBox::decode(&segment[moof_offset..])
         .map_err(|e| CmafTrackError::new(format!("failed to decode a cmaf moof box: {e}")))?;
     for traf in &moof.traf_boxes {
@@ -1893,19 +2136,51 @@ pub(crate) mod test_support {
         bytes
     }
 
-    /// テストで使う `prft` box を作る
+    /// テストで使う live capture の `prft` box を作る
     ///
-    /// ISO/IEC 14496-12 8.16.5: size + 'prft' + version/flags + reference_track_ID +
-    /// ntp_timestamp の 24 バイトである。demuxer が moof の前の prft を読み飛ばすことを
+    /// ISO/IEC 14496-12:2022 §8.16.5: size + 'prft' + version/flags + reference_track_ID +
+    /// ntp_timestamp + media_time の 32 バイトである。media_time は track の timescale 単位で
+    /// あり、live capture では Unix epoch マイクロ秒である。moq-codec の組み立てを使い、
+    /// 送信側と受信側で同じ構造の box を確かめる。
+    pub(crate) fn capture_prft_box(track_id: u32, media_time_us: u64) -> Vec<u8> {
+        moq_codec::prft::ProducerReferenceTime::for_live_capture(track_id, media_time_us)
+            .expect("live capture の prft を組み立てられること")
+            .encode()
+            .to_vec()
+    }
+
+    /// テストで使う live capture の `prft` box を、NTP の時刻と media_time を別々に指定して作る
+    ///
+    /// live capture の track では media_time と ntp_timestamp が同じ時刻になるが、テストでは
+    /// 任意の track で media_time と NTP の時刻の対応を確かめるために別々に指定する。
+    pub(crate) fn capture_prft_box_with(track_id: u32, ntp_us: i64, media_time: u64) -> Vec<u8> {
+        ProducerReferenceTime {
+            flags: prft::LIVE_CAPTURE_FLAGS,
+            reference_track_id: track_id,
+            ntp_timestamp: prft::unix_us_to_ntp_timestamp(ntp_us),
+            media_time,
+        }
+        .encode()
+        .to_vec()
+    }
+
+    /// テストで使う `prft` box を作る (media_time は 0)
+    ///
+    /// demuxer が moof の前の prft を読み飛ばすことと、分割が prft を次の組に含めることを
     /// 確かめるために使う。
     pub(crate) fn prft_box(track_id: u32) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&24u32.to_be_bytes());
-        bytes.extend_from_slice(b"prft");
-        bytes.extend_from_slice(&[0, 0, 0, 0]);
-        bytes.extend_from_slice(&track_id.to_be_bytes());
-        bytes.extend_from_slice(&0u64.to_be_bytes());
-        bytes
+        capture_prft_box(track_id, 0)
+    }
+
+    /// テスト用: cmaf の Object の分割結果から sample 列を平らに取り出す
+    pub(crate) fn cmaf_samples(outcome: CmafObjectOutcome) -> Vec<LocmafSample> {
+        match outcome {
+            CmafObjectOutcome::Segments(segments) => segments
+                .into_iter()
+                .flat_map(|segment| segment.samples)
+                .collect(),
+            other => panic!("cmaf の Object から sample を取り出せること: {other:?}"),
+        }
     }
 
     /// テストで使う LOCMAF の track を作る
@@ -2576,10 +2851,7 @@ mod cmaf_object_tests {
         let mut payload = chunks[0].clone();
         payload.extend_from_slice(&chunks[1]);
         let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
-        let samples = match receiver.accept_object(0, &payload) {
-            LocmafObjectOutcome::Samples(samples) => samples,
-            other => panic!("複数 chunk の Object から sample を取り出せること: {other:?}"),
-        };
+        let samples = cmaf_samples(receiver.accept_object(0, &payload));
         assert_eq!(samples.len(), 2, "2 chunk から 2 sample を取り出すこと");
         assert_eq!(
             samples[0].data, KEYFRAME,
@@ -2605,10 +2877,11 @@ mod cmaf_object_tests {
         assert!(!samples[1].keyframe, "delta chunk はキーフレームでないこと");
     }
 
-    /// moof の前の prft を読み飛ばして分割できること
+    /// moof の前の prft を直後の組に対応づけて分割できること
     ///
-    /// ISO/IEC 14496-12 8.16.5: `prft` は `moof` の前に置かれる。`Fmp4SegmentDemuxer` は
-    /// `moof` の前の box を種別を問わず読み飛ばすため、直後の組に含めて渡す。
+    /// ISO/IEC 14496-12:2022 §8.16.5.1: `prft` は次の `moof` の前に置かれる。
+    /// `Fmp4SegmentDemuxer` は `moof` の前の box を種別を問わず読み飛ばすため、直後の組に
+    /// 含めて渡す。分割と検証の関数は組ごとの prft を返すだけで、時刻の換算はしない。
     #[test]
     fn prft_before_moof_is_included_in_the_segment() {
         let entry = vp8_sample_entry();
@@ -2630,17 +2903,31 @@ mod cmaf_object_tests {
             "prft は次の組に含めて 2 組に分割すること"
         );
         let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
-        let samples = match receiver.accept_object(0, &payload) {
-            LocmafObjectOutcome::Samples(samples) => samples,
+        let segments = match receiver.accept_object(0, &payload) {
+            CmafObjectOutcome::Segments(segments) => segments,
             other => panic!("prft を含む Object から sample を取り出せること: {other:?}"),
         };
+        assert_eq!(segments.len(), 2, "2 組に分割すること");
         assert_eq!(
-            samples.len(),
-            2,
-            "prft を読み飛ばして sample を取り出すこと"
+            segments[0].prft,
+            CmafSegmentPrft::None,
+            "1 つ目の組は prft を持たないこと"
         );
-        assert_eq!(samples[0].data, KEYFRAME);
-        assert_eq!(samples[1].data, DELTA);
+        assert!(
+            matches!(segments[1].prft, CmafSegmentPrft::Correspondence(_)),
+            "prft を直後の組に対応づけること"
+        );
+        assert_eq!(segments[0].samples.len(), 1, "1 組目は 1 sample であること");
+        assert_eq!(segments[1].samples.len(), 1, "2 組目は 1 sample であること");
+        assert_eq!(segments[0].samples[0].data, KEYFRAME);
+        assert_eq!(segments[1].samples[0].data, DELTA);
+        assert!(
+            segments
+                .iter()
+                .flat_map(|segment| &segment.samples)
+                .all(|sample| sample.wall_clock_us.is_none()),
+            "分割と検証の関数は時刻の換算をしないこと"
+        );
     }
 
     /// moof + mdat の組を持たない Object を破棄すること
@@ -2654,21 +2941,21 @@ mod cmaf_object_tests {
         let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
         assert_eq!(
             receiver.accept_object(0, &[]),
-            LocmafObjectOutcome::Dropped,
+            CmafObjectOutcome::Dropped,
             "空の Object を破棄すること"
         );
         let mut free_only = free_box();
         free_only.extend_from_slice(&free_box());
         assert_eq!(
             receiver.accept_object(0, &free_only),
-            LocmafObjectOutcome::Dropped,
+            CmafObjectOutcome::Dropped,
             "moof + mdat を持たない Object を破棄すること"
         );
         let (_, chunks) = build_init_and_chunks_with_entry(&entry, &[(true, KEYFRAME)]);
         let moof_without_mdat = chunks[0][..moof_range(&chunks[0]).end].to_vec();
         assert_eq!(
             receiver.accept_object(0, &moof_without_mdat),
-            LocmafObjectOutcome::Dropped,
+            CmafObjectOutcome::Dropped,
             "mdat を持たない Object を破棄すること"
         );
     }
@@ -2690,7 +2977,7 @@ mod cmaf_object_tests {
         });
         assert_eq!(
             receiver.accept_object(0, &other_track),
-            LocmafObjectOutcome::Dropped,
+            CmafObjectOutcome::Dropped,
             "track_ID が一致しない traf を含む Object を破棄すること"
         );
 
@@ -2702,7 +2989,7 @@ mod cmaf_object_tests {
         assert!(
             matches!(
                 receiver.accept_object(0, &duplicated),
-                LocmafObjectOutcome::Samples(_)
+                CmafObjectOutcome::Segments(_)
             ),
             "同じトラックの traf が複数あっても受理すること"
         );
@@ -2719,14 +3006,14 @@ mod cmaf_object_tests {
         let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
         assert_eq!(
             receiver.accept_object(0, &chunks[0]),
-            LocmafObjectOutcome::Dropped,
+            CmafObjectOutcome::Dropped,
             "Group 先頭の非キーフレームを破棄すること"
         );
         // 2 つ目以降の Object はキーフレームでなくても受け付ける
         assert!(
             matches!(
                 receiver.accept_object(1, &chunks[0]),
-                LocmafObjectOutcome::Samples(_)
+                CmafObjectOutcome::Segments(_)
             ),
             "2 つ目以降の Object はキーフレームでなくても受理すること"
         );
@@ -2752,7 +3039,7 @@ mod cmaf_object_tests {
         let mut receiver = CmafObjectReceiver::new(track);
         assert_eq!(
             receiver.accept_object(0, &chunk),
-            LocmafObjectOutcome::UnsupportedCompositionOffset,
+            CmafObjectOutcome::UnsupportedCompositionOffset,
             "0 でない composition time offset を検出すること"
         );
     }
@@ -2775,10 +3062,7 @@ mod cmaf_object_tests {
                 .expect("CMAF Header を解析できること"),
         );
         let mut receiver = CmafObjectReceiver::new(track);
-        let samples = match receiver.accept_object(0, &chunks[0]) {
-            LocmafObjectOutcome::Samples(samples) => samples,
-            other => panic!("複数 sample の Object から sample を取り出せること: {other:?}"),
-        };
+        let samples = cmaf_samples(receiver.accept_object(0, &chunks[0]));
         assert_eq!(samples.len(), 3, "1 Object から 3 sample を取り出すこと");
         let expected: Vec<u64> = (0..3)
             .map(|index| u64::from(SAMPLE_DURATION) * index)
@@ -2818,10 +3102,209 @@ mod cmaf_object_tests {
         assert!(
             matches!(
                 receiver.accept_object(0, &chunks[0]),
-                LocmafObjectOutcome::Samples(_)
+                CmafObjectOutcome::Segments(_)
             ),
             "書き換えた init segment の track でも Object を demux できること"
         );
+    }
+
+    /// 不正な prft を「不正」として返すこと
+    ///
+    /// ISO/IEC 14496-12:2022 §8.16.5: 長さと version が構造に合わない prft、
+    /// reference_track_ID が media trak と一致しない prft、flags が live capture の時刻を
+    /// 表さない prft は「不正」として返す。呼び出し側は prft が無いものとして扱う。
+    #[test]
+    fn invalid_prft_is_reported_as_invalid() {
+        let entry = vp8_sample_entry();
+        let (init, chunks) = build_init_and_chunks_with_entry(&entry, &[(true, KEYFRAME)]);
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を解析できること"),
+        );
+        let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+
+        // 正しい prft は受理できる
+        let mut valid = capture_prft_box(1, 0);
+        valid.extend_from_slice(&chunks[0]);
+        let outcome = receiver.accept_object(0, &valid);
+        match expect_first_segment_prft(&outcome) {
+            CmafSegmentPrft::Correspondence(prft) => {
+                assert_eq!(prft.reference_track_id, 1, "reference_track_ID を読むこと");
+            }
+            other => panic!("正しい prft を受理すること: {other:?}"),
+        }
+
+        // flags が live capture の値でない (24 の下位バイトを 0 にする)
+        let mut wrong_flags = capture_prft_box(1, 0);
+        wrong_flags[11] = 0;
+        let mut payload = wrong_flags;
+        payload.extend_from_slice(&chunks[0]);
+        let outcome = receiver.accept_object(0, &payload);
+        assert_invalid_prft(&outcome, "flags");
+
+        // reference_track_ID が media trak と一致しない
+        let mut payload = capture_prft_box(99, 0);
+        payload.extend_from_slice(&chunks[0]);
+        let outcome = receiver.accept_object(0, &payload);
+        assert_invalid_prft(&outcome, "track_ID");
+
+        // version が 0 と 1 以外である
+        let mut wrong_version = capture_prft_box(1, 0);
+        wrong_version[8] = 2;
+        let mut payload = wrong_version;
+        payload.extend_from_slice(&chunks[0]);
+        let outcome = receiver.accept_object(0, &payload);
+        assert_invalid_prft(&outcome, "version");
+
+        // version 1 なのに 28 バイトである (長さが構造に合わない)
+        let mut short = capture_prft_box(1, 0);
+        short[0..4].copy_from_slice(&28u32.to_be_bytes());
+        short.truncate(28);
+        let mut payload = short;
+        payload.extend_from_slice(&chunks[0]);
+        let outcome = receiver.accept_object(0, &payload);
+        assert_invalid_prft(&outcome, "32 bytes");
+    }
+
+    /// prft の対応を組の順に適用し、より新しい対応だけを保持すること
+    ///
+    /// prft のある組はその対応で換算し、prft のない組はその時点で保持している対応で換算する。
+    /// 保持している対応より media_time が小さい prft はその組の換算にだけ使い、状態を
+    /// 更新しない。不正な prft は prft が無いものとして、保持している対応で換算する。
+    /// 対応を持つ前の組はメディア時刻のままになる。
+    #[test]
+    fn cmaf_prft_state_converts_segments_in_order_and_keeps_the_newest() {
+        let entry = vp8_sample_entry();
+        let (init, chunks) = build_init_and_chunks_with_entry(
+            &entry,
+            &[
+                (true, KEYFRAME),
+                (false, DELTA),
+                (false, DELTA2),
+                (false, b"delta3"),
+                (false, b"delta4"),
+                (false, b"delta5"),
+                (false, b"delta6"),
+            ],
+        );
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を解析できること"),
+        );
+        let timescale = NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること");
+        let state = CmafPrftState::new();
+        let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+
+        // 1. prft のない組 → prft のある組。1 つ目は対応を持たないためメディア時刻のまま、
+        // 2 つ目は media_time = 3,000 (DTS と同じ) の対応で壁時計になる
+        let mut first = chunks[0].clone();
+        first.extend_from_slice(&capture_prft_box(1, u64::from(SAMPLE_DURATION)));
+        first.extend_from_slice(&chunks[1]);
+        let mut segments = expect_segments(receiver.accept_object(0, &first));
+        state.apply(&mut segments, timescale);
+        assert_eq!(segments.len(), 2, "2 組に分割すること");
+        assert_eq!(
+            segments[0].samples[0].wall_clock_us, None,
+            "対応を持つ前の組はメディア時刻のままであること"
+        );
+        assert_eq!(
+            segments[1].samples[0].wall_clock_us,
+            Some(i64::from(SAMPLE_DURATION)),
+            "prft の media_time と同じ DTS は ntp_timestamp の時刻になること"
+        );
+
+        // 2. prft のない組は保持している対応で換算する。DTS 6,000 は media_time 3,000 から
+        // 3,000 tick 進んでおり、90 kHz では 33,333 マイクロ秒になる
+        let wall_clock_us = apply_prft_to_chunk(&mut receiver, &state, 1, &chunks[2]);
+        assert_eq!(
+            wall_clock_us,
+            vec![Some(i64::from(SAMPLE_DURATION) + 33_333)],
+            "prft のない組を保持している対応で換算すること"
+        );
+
+        // 3. 保持している対応より media_time が小さい prft は、その組の換算にだけ使う
+        let mut stale = capture_prft_box(1, 0);
+        stale.extend_from_slice(&chunks[3]);
+        let wall_clock_us = apply_prft_to_chunk(&mut receiver, &state, 2, &stale);
+        assert_eq!(
+            wall_clock_us,
+            vec![Some(100_000)],
+            "古い prft でもその組の換算には使うこと (DTS 9,000 を media_time 0 から換算)"
+        );
+
+        // 4. 状態は media_time 3,000 の対応のままである。DTS 12,000 は 9,000 tick 進む
+        let wall_clock_us = apply_prft_to_chunk(&mut receiver, &state, 3, &chunks[4]);
+        assert_eq!(
+            wall_clock_us,
+            vec![Some(i64::from(SAMPLE_DURATION) + 100_000)],
+            "古い prft で保持している対応を戻さないこと"
+        );
+
+        // 5. 不正な prft は prft が無いものとして扱い、保持している対応で換算する
+        let mut invalid = capture_prft_box(1, 0);
+        invalid[11] = 0;
+        invalid.extend_from_slice(&chunks[5]);
+        let wall_clock_us = apply_prft_to_chunk(&mut receiver, &state, 4, &invalid);
+        assert_eq!(
+            wall_clock_us,
+            vec![Some(i64::from(SAMPLE_DURATION) + 133_333)],
+            "不正な prft は保持している対応で換算すること"
+        );
+
+        // 6. prft を一度も読んでいない track の組はメディア時刻のままである
+        let fresh_state = CmafPrftState::new();
+        let wall_clock_us = apply_prft_to_chunk(&mut receiver, &fresh_state, 5, &chunks[6]);
+        assert_eq!(
+            wall_clock_us,
+            vec![None],
+            "prft を一度も読んでいない track はメディア時刻のままであること"
+        );
+    }
+
+    /// テスト用: 分割結果の先頭の組の prft を返す
+    fn expect_first_segment_prft(outcome: &CmafObjectOutcome) -> &CmafSegmentPrft {
+        match outcome {
+            CmafObjectOutcome::Segments(segments) => &segments[0].prft,
+            other => panic!("cmaf の Object を分割できること: {other:?}"),
+        }
+    }
+
+    /// テスト用: 分割結果を返す
+    fn expect_segments(outcome: CmafObjectOutcome) -> Vec<CmafObjectSegment> {
+        match outcome {
+            CmafObjectOutcome::Segments(segments) => segments,
+            other => panic!("cmaf の Object を分割できること: {other:?}"),
+        }
+    }
+
+    /// テスト用: prft が不正として返ることを確かめる
+    fn assert_invalid_prft(outcome: &CmafObjectOutcome, expected_reason: &str) {
+        match expect_first_segment_prft(outcome) {
+            CmafSegmentPrft::Invalid(reason) => assert!(
+                reason.contains(expected_reason),
+                "不正の理由に {expected_reason} を含むこと: {reason}"
+            ),
+            other => panic!("不正な prft を Invalid として返すこと: {other:?}"),
+        }
+    }
+
+    /// テスト用: 1 chunk の Object に prft の状態を適用し、sample ごとの壁時計を返す
+    fn apply_prft_to_chunk(
+        receiver: &mut CmafObjectReceiver,
+        state: &CmafPrftState,
+        object_id: u64,
+        payload: &[u8],
+    ) -> Vec<Option<i64>> {
+        let mut segments = expect_segments(receiver.accept_object(object_id, payload));
+        state.apply(
+            &mut segments,
+            NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること"),
+        );
+        segments
+            .into_iter()
+            .flat_map(|segment| segment.samples)
+            .map(|sample| sample.wall_clock_us)
+            .collect()
     }
 }
 

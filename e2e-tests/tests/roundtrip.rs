@@ -350,9 +350,11 @@ fn start_publisher(url: &str, transport: &str, namespace: &str) -> Publisher {
 /// cmaf packaging で配信する publisher を起動する
 ///
 /// `--packaging cmaf` を指定すると、moq-pub は 1 sample = 1 Object の CMAF chunk
-/// (`moof` + `mdat`) を送り、CMAF Header (ftyp + moov) を catalog の inline な
-/// `initDataList` entry に載せる (draft-ietf-moq-cmsf-01 §3.1 / §3.3)。音声も
-/// subgroup 配送になる。namespace の解決は [`start_publisher`] と同じく MSF fragment から行う。
+/// (`prft` + `moof` + `mdat`) を送り、CMAF Header (ftyp + moov) を catalog の inline な
+/// `initDataList` entry に載せる (draft-ietf-moq-cmsf-01 §3.1 / §3.3)。live capture の
+/// chunk は tfdt を media_time とする prft を持ち、subscriber はそれを壁時計の時刻として
+/// 扱う (ISO/IEC 14496-12:2022 §8.16.5)。音声も subgroup 配送になる。namespace の解決は
+/// [`start_publisher`] と同じく MSF fragment から行う。
 fn start_cmaf_publisher(url: &str, transport: &str, namespace: &str) -> Publisher {
     let url = msf_url(url, namespace, MSF_TRACK_NAME);
     let mut args = vec![
@@ -2389,9 +2391,10 @@ async fn publish_and_subscribe_locmaf_av_roundtrip() {
 
 /// relay を介した cmaf packaging の映像 + 音声の往復を検証する
 ///
-/// publisher は `--packaging cmaf` で 1 sample = 1 Object の CMAF chunk (`moof` + `mdat`) を
-/// 配信し、subscriber は catalog の `cmaf` track を購読して Object を分割・検証し、
-/// デコードと `--mp4` 録画まで行う。音声は subgroup 配送で届く。
+/// publisher は `--packaging cmaf` で 1 sample = 1 Object の CMAF chunk
+/// (`prft` + `moof` + `mdat`) を配信し、subscriber は catalog の `cmaf` track を購読して
+/// Object を分割・検証し、prft の対応で sample の時刻を壁時計へ換算してデコードと
+/// `--mp4` 録画まで行う。音声は subgroup 配送で届く。
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
 async fn publish_and_subscribe_cmaf_roundtrip() {
@@ -2427,8 +2430,22 @@ async fn publish_and_subscribe_cmaf_roundtrip() {
     );
     assert_eq!(
         subscriber.first_audio_timestamp_kind,
-        Some(TimestampKind::MediaTime),
-        "cmaf の音声は sample の DTS 由来の時刻で届くこと"
+        Some(TimestampKind::WallClock),
+        "live capture の cmaf の音声は prft の対応で換算した壁時計の時刻で届くこと"
+    );
+    let video_latency_us = subscriber
+        .first_video_latency_us
+        .expect("live capture の cmaf の映像に prft の壁時計の時刻が載っていること");
+    assert!(
+        video_latency_us <= MAX_LATENCY_US,
+        "cmaf の映像の端末間遅延が上限以下であること: {video_latency_us}"
+    );
+    let audio_latency_us = subscriber
+        .first_audio_latency_us
+        .expect("live capture の cmaf の音声に prft の壁時計の時刻が載っていること");
+    assert!(
+        audio_latency_us <= MAX_LATENCY_US,
+        "cmaf の音声の端末間遅延が上限以下であること: {audio_latency_us}"
     );
 
     // 3. 映像と音声を受け取り続ける

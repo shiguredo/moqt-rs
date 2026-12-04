@@ -78,8 +78,8 @@ use crate::cli::Config;
 use crate::decoder::{self, AudioDecoder, DecodedAudioFrame, DecodedVideoFrame};
 use crate::error::{Error, Result};
 use crate::locmaf::{
-    self, CmafObjectReceiver, CmafTrack, LocmafGroupReceiver, LocmafGroupReceiverSet,
-    LocmafObjectOutcome, LocmafSample, decode_time_us,
+    self, CmafObjectOutcome, CmafObjectReceiver, CmafPrftState, CmafTrack, LocmafGroupReceiver,
+    LocmafGroupReceiverSet, LocmafObjectOutcome, LocmafSample, decode_time_us,
 };
 use crate::mp4::{
     AudioCodecKind, AudioConfigState, AudioSample, AudioSetup, FragmentedSample, Recorder,
@@ -729,7 +729,9 @@ impl AudioDelivery<'_> {
         if let Some(pts_us) = pts_us {
             let now_us = crate::wall_clock_us();
             let lag_us = now_us.saturating_sub(pts_us);
-            let input_lag_us = receive_input_lag_us(timestamp, timescale, arrival_us, pts_us);
+            // 壁時計の TIMESTAMP を持つ音だけ、受信の入口の入力の遅れを測る
+            let input_lag_us =
+                receive_input_lag_us(loc_wall_clock_us(timestamp, timescale, pts_us), arrival_us);
             // 端末間遅延 (publisher が載せた壁時計の TIMESTAMP から受信まで) を 5 秒に
             // 1 回 debug で出す。relay が peer 窓のぶんだけ送信バッファへデータを溜めて
             // いるとこの値が伸びるため、受信側が広告する窓の大きさの影響を見る診断である。
@@ -785,6 +787,9 @@ impl AudioDelivery<'_> {
     /// 行い、規則は LOC 経路 ([`Self::deliver`]) と同じである。
     ///
     /// cmaf の音声も、分割と検証を終えた sample 列をこの関数へ渡す (CMSF-01 §3.3)。
+    /// prft で壁時計の時刻が付いた sample は、換算した時刻を PTS とし、Object の到着から
+    /// 入力の遅れを測って catch-up の観測と端末間遅延のログへ渡す。壁時計の時刻を持たない
+    /// LOCMAF の sample は、従来どおり遅れを観測せずメディア時刻として扱う。
     ///
     /// 音声の OpusHead の catalog との整合は、CMAF Header の dOps から作った OpusHead を
     /// 使って起動時に検証済みである。ここでは Properties を持たない Object をそのまま
@@ -829,7 +834,8 @@ impl AudioDelivery<'_> {
         let Some(first) = samples.first() else {
             return true;
         };
-        let first_pts_us = decode_time_us(first.decode_time, timescale);
+        // prft で壁時計の時刻が付いた sample は、換算した時刻を PTS として使う
+        let first_pts_us = audio_sample_pts_us(first, timescale);
         let (admission, previous_location, previous_pts_us) = {
             let mut delivery_order = self
                 .delivery_order
@@ -850,9 +856,20 @@ impl AudioDelivery<'_> {
             return true;
         }
 
+        // 到着は Object 単位の時刻を使い、複数 sample の Object では同じ値を使う
+        let object_arrival_us = crate::wall_clock_us();
         for sample in samples {
-            let pts_us = decode_time_us(sample.decode_time, timescale);
-            let arrival_us = crate::wall_clock_us();
+            let pts_us = audio_sample_pts_us(sample, timescale);
+            let timestamp_kind = match sample.wall_clock_us {
+                Some(_) => TimestampKind::WallClock,
+                None => TimestampKind::MediaTime,
+            };
+            // 壁時計の時刻を持つ sample は Object の到着を、持たない sample (LOCMAF) は
+            // 従来どおり復号の直前の時刻を到着として使う
+            let arrival_us = match sample.wall_clock_us {
+                Some(_) => object_arrival_us,
+                None => crate::wall_clock_us(),
+            };
             let pcm = match decoder.decode(&sample.data).await {
                 Ok(pcm) => pcm,
                 Err(e) => {
@@ -864,13 +881,24 @@ impl AudioDelivery<'_> {
             let decoded_us = crate::wall_clock_us();
             let sample_rate = decoder.sample_rate();
             let channels = decoder.channels();
-            // LOCMAF の音声の時刻はメディア時刻であるため、壁時計との対応を持たない。
-            // 受信の入口の観測も無いため、遅れの観測値はどちらも「未観測」として渡す。
-            // ここで `now_us - pts_us` を遅れとして渡すと、epoch でないメディア時刻では
-            // 常に巨大な遅れになり、catch-up が毎回デコーダを作り直してしまう。
+            // 壁時計の時刻を持つ sample (prft 付きの cmaf) だけ、受信の入口の入力の遅れと
+            // 出力の遅れを観測する。LOCMAF の音声の時刻はメディア時刻であるため壁時計との
+            // 対応を持たず、従来どおり両方とも「未観測」として渡す。ここで `now_us - pts_us`
+            // を遅れとして渡すと、epoch でないメディア時刻では常に巨大な遅れになり、
+            // catch-up が毎回デコーダを作り直してしまう
             let now_us = crate::wall_clock_us();
-            // 遅れは「未観測」を表す 0 にする (0 は catch-up の開始条件を満たさない)
-            let lag_us = 0;
+            let (lag_us, input_lag_us) = match sample.wall_clock_us {
+                Some(wall_clock_us) => {
+                    let input_lag_us = receive_input_lag_us(Some(wall_clock_us), object_arrival_us);
+                    (now_us.saturating_sub(wall_clock_us), input_lag_us)
+                }
+                // 遅れは「未観測」を表す 0 にする (0 は catch-up の開始条件を満たさない)
+                None => (0, None),
+            };
+            // 端末間遅延 (prft の壁時計から Object の到着まで) を 5 秒に 1 回 debug で出す
+            if let Some(input_lag_us) = input_lag_us {
+                log_audio_end_to_end_lag(object_arrival_us, input_lag_us);
+            }
             let (decision, stats) = {
                 let mut catch_up = self
                     .catch_up
@@ -879,7 +907,7 @@ impl AudioDelivery<'_> {
                 let decision = catch_up.observe(AudioReceiveCatchUpObservation {
                     now_us,
                     lag_us,
-                    input_lag_us: None,
+                    input_lag_us,
                     duration_us: pcm_duration_us(pcm.len(), usize::from(channels), sample_rate),
                     timestamp_us: pts_us,
                 });
@@ -905,7 +933,7 @@ impl AudioDelivery<'_> {
                 pts_us,
                 arrival_us,
                 decoded_us,
-                timestamp_kind: TimestampKind::MediaTime,
+                timestamp_kind,
             };
             if !self.audio_tx.send(frame, decoded_at) {
                 return false;
@@ -913,6 +941,16 @@ impl AudioDelivery<'_> {
         }
         true
     }
+}
+
+/// sample の音声 PTS (マイクロ秒) を返す
+///
+/// prft で換算した壁時計の時刻を持つ sample はその時刻を、持たない sample は DTS を
+/// mdhd の timescale でマイクロ秒に換算したメディア時刻を返す。
+fn audio_sample_pts_us(sample: &LocmafSample, timescale: u32) -> i64 {
+    sample
+        .wall_clock_us
+        .unwrap_or_else(|| decode_time_us(sample.decode_time, timescale))
 }
 
 /// PCM (S16 interleaved) の長さをマイクロ秒で返す
@@ -1087,6 +1125,12 @@ struct MediaTrackSetup {
     /// locmaf / cmaf の track だけが持つ。0 でない composition time offset (B フレーム) を
     /// 検出した track を対応外にし、英語のエラーと録画器への通知を 1 回に絞る。
     unsupported: Option<Arc<crate::locmaf::LocmafUnsupportedTrack>>,
+    /// cmaf の prft が伝える media time と壁時計の対応を track ごとに共有する状態
+    ///
+    /// cmaf packaging の track だけが持つ。映像は Group ごとに別の stream task が並行に
+    /// 動き、音声は subgroup stream と datagram の両方から届くため、同じインスタンスを
+    /// すべての受信経路へ配る。
+    prft: Option<Arc<CmafPrftState>>,
 }
 
 impl MediaTrackSetup {
@@ -1097,10 +1141,14 @@ impl MediaTrackSetup {
     fn new(packaging: MsfPackaging, init: Option<Arc<CmafTrack>>) -> Self {
         let unsupported = matches!(packaging, MsfPackaging::Locmaf | MsfPackaging::Cmaf)
             .then(|| Arc::new(crate::locmaf::LocmafUnsupportedTrack::new()));
+        // prft を持つのは cmaf の Object だけである。LOCMAF の sample はメディア時刻であり、
+        // 入力由来の prft を壁時計として解釈しない
+        let prft = matches!(packaging, MsfPackaging::Cmaf).then(|| Arc::new(CmafPrftState::new()));
         Self {
             packaging,
             init,
             unsupported,
+            prft,
         }
     }
 
@@ -1117,6 +1165,11 @@ impl MediaTrackSetup {
     /// CMAF Header から作った track の情報を返す (locmaf / cmaf のときだけ `Some`)
     fn init(&self) -> Option<&Arc<CmafTrack>> {
         self.init.as_ref()
+    }
+
+    /// cmaf の prft の対応を共有する状態を返す (cmaf packaging のときだけ `Some`)
+    fn prft(&self) -> Option<&Arc<CmafPrftState>> {
+        self.prft.as_ref()
     }
 }
 
@@ -3841,11 +3894,18 @@ async fn run_side_session(
                                     .audio
                                     .as_ref()
                                     .and_then(|setup| setup.unsupported.as_deref());
+                                let prft = shared
+                                    .audio
+                                    .as_ref()
+                                    .and_then(|setup| setup.prft())
+                                    .map(|state| state.as_ref())
+                                    .expect("the cmaf audio track carries the prft state");
                                 if !deliver_cmaf_audio_object(
                                     location,
                                     payload,
                                     receiver,
                                     unsupported,
+                                    prft,
                                     &delivery,
                                     decoder.as_deref_mut(),
                                 )
@@ -3966,6 +4026,8 @@ struct DatagramTaskContext {
     cmaf_audio: Option<CmafObjectReceiver>,
     /// 音声 track が対応外になったことを共有する状態
     audio_unsupported: Option<Arc<crate::locmaf::LocmafUnsupportedTrack>>,
+    /// cmaf の音声 track の prft の対応を共有する状態
+    cmaf_audio_prft: Option<Arc<CmafPrftState>>,
 }
 
 /// datagram を受信し、音声 Object を subgroup stream と同じ配送経路へ流す
@@ -4152,6 +4214,10 @@ async fn deliver_datagram(
                 return true;
             };
             let unsupported = context.audio_unsupported.as_deref();
+            let prft = context
+                .cmaf_audio_prft
+                .as_deref()
+                .expect("the cmaf audio track carries the prft state");
             let mut decoder = match context.audio_decoder.as_ref() {
                 Some(decoder) => Some(decoder.lock().await),
                 None => None,
@@ -4181,6 +4247,7 @@ async fn deliver_datagram(
                 payload,
                 &mut receiver,
                 unsupported,
+                prft,
                 &delivery,
                 decoder.as_deref_mut(),
             )
@@ -5556,6 +5623,10 @@ fn spawn_datagram_receiver(
                     .audio
                     .as_ref()
                     .and_then(|setup| setup.unsupported.clone()),
+                cmaf_audio_prft: inputs
+                    .audio
+                    .as_ref()
+                    .and_then(|setup| setup.prft().cloned()),
             },
             datagram_session_rx,
         )),
@@ -11490,6 +11561,10 @@ async fn deliver_video_fetch_response(
                 receiver: Box::new(CmafObjectReceiver::new(std::sync::Arc::clone(track))),
                 decoder: video_decoder.as_mut(),
                 unsupported,
+                prft: setup
+                    .prft()
+                    .map(|state| state.as_ref())
+                    .expect("the cmaf track carries the prft state"),
             }
         };
         read_video_fetch_stream(
@@ -11585,6 +11660,8 @@ enum VideoFetchDecoding<'a> {
         decoder: Option<&'a mut decoder::VideoDecoder>,
         /// 対応外になったことを共有する状態
         unsupported: &'a crate::locmaf::LocmafUnsupportedTrack,
+        /// prft の対応を共有する状態
+        prft: &'a CmafPrftState,
     },
 }
 
@@ -11949,6 +12026,10 @@ async fn decode_subgroup_video_group_mode(
                 .unsupported
                 .as_deref()
                 .expect("the cmaf track carries the unsupported state"),
+            prft: setup
+                .prft()
+                .map(|state| state.as_ref())
+                .expect("the cmaf track carries the prft state"),
         }),
         _ => None,
     };
@@ -12700,6 +12781,8 @@ struct CmafStreamState<'a> {
     track: &'a Arc<CmafTrack>,
     /// 対応外になったことを共有する状態
     unsupported: &'a crate::locmaf::LocmafUnsupportedTrack,
+    /// prft の対応を共有する状態
+    prft: &'a CmafPrftState,
 }
 
 /// object モードの映像 Object の並べ替えと復号器の共有状態
@@ -13154,11 +13237,10 @@ async fn decode_video_stream(
             )
             .await
         } else if let Some(receiver) = cmaf_receiver.as_mut() {
-            let unsupported = context
+            let cmaf = context
                 .cmaf
                 .as_ref()
-                .expect("the receiver is created from the cmaf state")
-                .unsupported;
+                .expect("the receiver is created from the cmaf state");
             deliver_cmaf_video_object(
                 group_id,
                 object.object_id,
@@ -13167,7 +13249,8 @@ async fn decode_video_stream(
                 receiver,
                 video_decoder.as_deref_mut(),
                 delivery,
-                unsupported,
+                cmaf.unsupported,
+                cmaf.prft,
             )
             .await
         } else {
@@ -13436,15 +13519,16 @@ async fn deliver_cmaf_video_object(
     video_decoder: Option<&mut decoder::VideoDecoder>,
     delivery: &VideoObjectDelivery<'_>,
     unsupported: &crate::locmaf::LocmafUnsupportedTrack,
+    prft: &CmafPrftState,
 ) -> VideoDelivery {
     if unsupported.is_marked() {
         // 対応外になった track の Object は、読み捨てるだけで復号も録画もしない
         return VideoDelivery::Delivered(0);
     }
-    let samples = match receiver.accept_object(object_id, payload) {
-        LocmafObjectOutcome::Samples(samples) => samples,
-        LocmafObjectOutcome::Dropped => return VideoDelivery::Delivered(0),
-        LocmafObjectOutcome::UnsupportedCompositionOffset => {
+    let mut segments = match receiver.accept_object(object_id, payload) {
+        CmafObjectOutcome::Segments(segments) => segments,
+        CmafObjectOutcome::Dropped => return VideoDelivery::Delivered(0),
+        CmafObjectOutcome::UnsupportedCompositionOffset => {
             if unsupported.mark() {
                 tracing::error!(
                     "The cmaf video track uses non-zero composition time offsets, which this subscriber does not support; discarding the track (group={group_id}, object={object_id})"
@@ -13457,6 +13541,13 @@ async fn deliver_cmaf_video_object(
         }
     };
     let track = receiver.track();
+    // 組の順に prft の対応を適用する。同じ Object の中でも組ごとに壁時計の時刻とメディア
+    // 時刻が分かれ得るため、換算した時刻は sample ごとに持たせる
+    prft.apply(&mut segments, track.timescale());
+    let samples: Vec<LocmafSample> = segments
+        .into_iter()
+        .flat_map(|segment| segment.samples)
+        .collect();
     deliver_video_samples(
         group_id,
         object_id,
@@ -13476,7 +13567,8 @@ async fn deliver_cmaf_video_object(
 ///
 /// - 録画は復号の可否に関わらず行う
 /// - キーフレームの判定は demux した sample の `keyframe` を使う (§16)
-/// - 表示時刻は sample の DTS を CMAF Header の timescale でマイクロ秒に換算する (§16)
+/// - 表示時刻は、prft で換算した壁時計の時刻を持つ sample はその時刻を、持たない sample は
+///   DTS を CMAF Header の timescale でマイクロ秒に換算したメディア時刻を使う (§16)
 /// - 復号順の判定には既存の [`VideoDecodeOrder`] を使い、Prior Object ID Gap は Object
 ///   Properties から読む (§10.9 (Prior Object ID Gap)。無ければ 0)
 async fn deliver_video_samples(
@@ -13536,9 +13628,18 @@ async fn deliver_video_samples(
         let decoded = tokio::task::block_in_place(|| {
             decode_video_frames(&sample.data, video_config, video_decoder)
         });
+        // prft の対応で換算した時刻は sample ごとに壁時計かメディア時刻かが分かれ得る
+        let (timestamp_us, timestamp_kind) = match sample.wall_clock_us {
+            Some(wall_clock_us) => (wall_clock_us, TimestampKind::WallClock),
+            None => (
+                decode_time_us(sample.decode_time, timescale),
+                TimestampKind::MediaTime,
+            ),
+        };
         decoded_samples.push((
             decoded,
-            decode_time_us(sample.decode_time, timescale),
+            timestamp_us,
+            timestamp_kind,
             crate::wall_clock_us(),
         ));
     }
@@ -13563,11 +13664,11 @@ async fn deliver_video_samples(
         return VideoDelivery::Delivered(0);
     }
     let mut frames = 0;
-    for (decoded, timestamp_us, decoded_us) in decoded_samples {
+    for (decoded, timestamp_us, timestamp_kind, decoded_us) in decoded_samples {
         frames += send_decoded_frames(
             decoded,
             Some(timestamp_us),
-            TimestampKind::MediaTime,
+            timestamp_kind,
             decoded_us,
             delivery.sink,
         );
@@ -13588,6 +13689,7 @@ async fn deliver_cmaf_audio_object(
     payload: &[u8],
     receiver: &mut CmafObjectReceiver,
     unsupported: Option<&crate::locmaf::LocmafUnsupportedTrack>,
+    prft: &CmafPrftState,
     delivery: &AudioDelivery<'_>,
     decoder: Option<&mut AudioDecoder>,
 ) -> bool {
@@ -13597,10 +13699,10 @@ async fn deliver_cmaf_audio_object(
         // 対応外になった track の Object は読み捨てる
         return true;
     }
-    let samples = match receiver.accept_object(location.object_id, payload) {
-        LocmafObjectOutcome::Samples(samples) => samples,
-        LocmafObjectOutcome::Dropped => return true,
-        LocmafObjectOutcome::UnsupportedCompositionOffset => {
+    let mut segments = match receiver.accept_object(location.object_id, payload) {
+        CmafObjectOutcome::Segments(segments) => segments,
+        CmafObjectOutcome::Dropped => return true,
+        CmafObjectOutcome::UnsupportedCompositionOffset => {
             if let Some(unsupported) = unsupported
                 && unsupported.mark()
             {
@@ -13612,7 +13714,14 @@ async fn deliver_cmaf_audio_object(
             return true;
         }
     };
-    let timescale = receiver.track().track_defaults().timescale;
+    let track = receiver.track();
+    // 組の順に prft の対応を適用する。prft のない組は、その時点で保持している対応で換算する
+    prft.apply(&mut segments, track.timescale());
+    let timescale = track.track_defaults().timescale;
+    let samples: Vec<LocmafSample> = segments
+        .into_iter()
+        .flat_map(|segment| segment.samples)
+        .collect();
     delivery
         .deliver_locmaf_object(location, &samples, timescale, decoder)
         .await
@@ -13870,23 +13979,6 @@ fn record_audio_object(
     });
 }
 
-/// 受信の入口で測った入力の遅れ (マイクロ秒) を求める
-///
-/// Object の到着の壁時計 − LOC TIMESTAMP である。受信側の追いつき
-/// ([`shiguredo_moqt::playout::catch_up`]) が、復号の出力の遅れからこの値を引いた
-/// 「復号が足している遅れ」で復号器を作り直すかどうかを決める。経路が遅いだけの状態では
-/// この値も同じだけ上がるため作り直さず、受信側が溜めたまま戻らない状態 (この値は健全で
-/// 出力の遅れだけが大きい) で作り直す。
-///
-/// 壁時計の TIMESTAMP を持つ音でだけ測れる。判定は [`loc_timestamp_us`] と同じ規則
-/// (Timescale が無いか 0 なら Timestamp は Unix epoch からのマイクロ秒である) に従う。
-/// TIMESTAMP が無い音は表示の時刻を決められず、Timescale がある音はメディア時刻であり
-/// 壁時計と対応しないため、どちらも `None` を返す。`None` のときの判定は出力の遅れを
-/// そのまま使う (入力の遅れを導入する前と同じ挙動)。
-///
-/// `timestamp` と `timescale` は LOC の Timestamp / Timescale (無い場合は `None`)、
-/// `arrival_us` は Object の到着の壁時計 (マイクロ秒)、`pts_us` は TIMESTAMP から求めた
-/// 時刻 (マイクロ秒) である。
 /// 端末間遅延 (publisher の壁時計 TIMESTAMP から受信まで) の定期ログ
 ///
 /// ストリーム経路と datagram 経路の両方から呼ばれるため、最後に出力した時刻を
@@ -13929,19 +14021,36 @@ fn log_audio_end_to_end_lag(arrival_us: i64, lag_us: i64) {
     );
 }
 
-fn receive_input_lag_us(
-    timestamp: Option<u64>,
-    timescale: Option<u64>,
-    arrival_us: i64,
-    pts_us: i64,
-) -> Option<i64> {
+/// 受信の入口で測った入力の遅れ (マイクロ秒) を求める
+///
+/// Object の到着の壁時計 − sample の壁時計の時刻である。受信側の追いつき
+/// ([`shiguredo_moqt::playout::catch_up`]) が、復号の出力の遅れからこの値を引いた
+/// 「復号が足している遅れ」で復号器を作り直すかどうかを決める。経路が遅いだけの状態では
+/// この値も同じだけ上がるため作り直さず、受信側が溜めたまま戻らない状態 (この値は健全で
+/// 出力の遅れだけが大きい) で作り直す。
+///
+/// `wall_clock_us` は sample の壁時計の時刻 (Unix epoch マイクロ秒) であり、壁時計の時刻を
+/// 持たない sample では `None` になる。`None` のときは測れないため `None` を返し、判定は
+/// 出力の遅れをそのまま使う (入力の遅れを導入する前と同じ挙動)。LOC 経路の壁時計の判定は
+/// [`loc_wall_clock_us`] が行う。
+fn receive_input_lag_us(wall_clock_us: Option<i64>, arrival_us: i64) -> Option<i64> {
+    Some(arrival_us.saturating_sub(wall_clock_us?))
+}
+
+/// LOC の Timestamp / Timescale から壁時計の時刻 (マイクロ秒) を求める
+///
+/// Timescale が無いか 0 のときだけ、Timestamp が Unix epoch からのマイクロ秒であるとして
+/// `pts_us` を返す。TIMESTAMP が無い音は表示の時刻を決められず、Timescale がある音は
+/// メディア時刻であり壁時計と対応しないため、どちらも `None` を返す。判定の規則は
+/// [`shiguredo_moqt::loc::timestamp_us`] と同じである。
+fn loc_wall_clock_us(timestamp: Option<u64>, timescale: Option<u64>, pts_us: i64) -> Option<i64> {
     // TIMESTAMP が無い音では測れない
     timestamp?;
     if matches!(timescale, Some(timescale) if timescale > 0) {
         // Timescale がある音はメディア時刻であり、壁時計の到着と対応しない
         return None;
     }
-    Some(arrival_us.saturating_sub(pts_us))
+    Some(pts_us)
 }
 
 /// object の properties バイト列から PROP_AUDIO_CONFIG のバイト列を取り出す
@@ -14266,15 +14375,21 @@ async fn decode_audio_stream(
             continue;
         }
         if let Some(receiver) = cmaf_receiver.as_mut() {
-            let unsupported = context
+            let setup = context
                 .audio
                 .as_ref()
-                .and_then(|setup| setup.unsupported.as_deref());
+                .expect("the receiver is created from the cmaf audio track");
+            let unsupported = setup.unsupported.as_deref();
+            let prft = setup
+                .prft()
+                .map(|state| state.as_ref())
+                .expect("the cmaf audio track carries the prft state");
             if !deliver_cmaf_audio_object(
                 location,
                 &payload,
                 receiver,
                 unsupported,
+                prft,
                 delivery,
                 audio_decoder.as_deref_mut(),
             )
@@ -14573,6 +14688,7 @@ async fn read_video_fetch_stream(
                 receiver,
                 decoder,
                 unsupported,
+                prft,
             } => {
                 // cmaf の Object は moof + mdat そのものであり、初期化済みの demuxer を
                 // FETCH 応答の Group をまたいで使い回す
@@ -14585,6 +14701,7 @@ async fn read_video_fetch_stream(
                     decoder.as_deref_mut(),
                     delivery,
                     unsupported,
+                    prft,
                 )
                 .await
             }
@@ -16138,22 +16255,35 @@ mod tests {
     }
 
     // 壁時計の TIMESTAMP (Timescale が無い) では、到着と TIMESTAMP の差を入力の遅れとする
+    //
+    // LOC の Timestamp / Timescale から壁時計の時刻を求める `loc_wall_clock_us` と、
+    // 到着との差を求める `receive_input_lag_us` を合成して、Timescale 0 の遅れの値を固定する。
+    // 2 つの関数を別々に試すと、Timescale 0 の遅れの値が残らない。
     #[test]
     fn receive_input_lag_us_measures_the_wall_clock_timestamp() {
         assert_eq!(
-            receive_input_lag_us(Some(1_000_000), None, 1_250_000, 1_000_000),
+            receive_input_lag_us(
+                loc_wall_clock_us(Some(1_000_000), None, 1_000_000),
+                1_250_000
+            ),
             Some(250_000),
             "到着の壁時計から TIMESTAMP を引いた値をマイクロ秒で返す"
         );
         // Timescale が 0 のときも Timescale が無いものとして扱う (loc_timestamp_us と同じ規則)
         assert_eq!(
-            receive_input_lag_us(Some(1_000_000), Some(0), 1_250_000, 1_000_000),
+            receive_input_lag_us(
+                loc_wall_clock_us(Some(1_000_000), Some(0), 1_000_000),
+                1_250_000
+            ),
             Some(250_000),
             "Timescale が 0 なら壁時計として測る"
         );
         // 到着が TIMESTAMP より前の音 (配信側の時計が先へ進んでいる) は負になる
         assert_eq!(
-            receive_input_lag_us(Some(2_000_000), None, 1_000_000, 2_000_000),
+            receive_input_lag_us(
+                loc_wall_clock_us(Some(2_000_000), None, 2_000_000),
+                1_000_000
+            ),
             Some(-1_000_000),
             "到着のほうが早いときは負の遅れになる"
         );
@@ -16163,17 +16293,20 @@ mod tests {
     #[test]
     fn receive_input_lag_us_returns_none_when_the_timestamp_is_not_a_wall_clock() {
         assert_eq!(
-            receive_input_lag_us(None, None, 1_250_000, 0),
+            receive_input_lag_us(loc_wall_clock_us(None, None, 0), 1_250_000),
             None,
             "TIMESTAMP が無い音では測れない"
         );
         assert_eq!(
-            receive_input_lag_us(None, Some(48_000), 1_250_000, 0),
+            receive_input_lag_us(loc_wall_clock_us(None, Some(48_000), 0), 1_250_000),
             None,
             "TIMESTAMP が無い音では Timescale があっても測れない"
         );
         assert_eq!(
-            receive_input_lag_us(Some(48_000), Some(48_000), 1_250_000, 1_000_000),
+            receive_input_lag_us(
+                loc_wall_clock_us(Some(48_000), Some(48_000), 1_000_000),
+                1_250_000
+            ),
             None,
             "Timescale がある音はメディア時刻であり壁時計と対応しないため測れない"
         );
@@ -24491,6 +24624,25 @@ mod tests {
                 "LOCMAF の音声の時刻はメディア時刻であること"
             );
             assert!(!frame.pcm.is_empty(), "実デコーダの出力を持つこと");
+            // 壁時計の時刻を持たない LOCMAF の sample は、従来どおり遅れを観測しない
+            let stats = catch_up
+                .lock()
+                .expect("audio catch up の lock が poison されていないこと")
+                .snapshot();
+            assert_eq!(
+                stats.lag_ms,
+                Some(0),
+                "LOCMAF の sample は出力の遅れを 0 として観測すること"
+            );
+            assert_eq!(
+                stats.input_lag_ms, None,
+                "LOCMAF の sample は入力の遅れを観測しないこと"
+            );
+            assert_eq!(
+                stats.decode_lag_ms,
+                Some(0),
+                "LOCMAF の sample は復号が足している遅れを 0 として観測すること"
+            );
             assert!(
                 termination_rx.try_recv().is_err(),
                 "書式違反としてセッション終了を依頼しないこと"
@@ -24505,9 +24657,12 @@ mod tests {
         use super::*;
         use crate::locmaf::test_support::{
             SAMPLE_DURATION, TEST_CODEC, TIMESCALE, build_init_and_chunk_with_composition_offset,
-            build_init_and_multi_sample_chunks, opus_sample_entry, vp8_sample_entry,
+            build_init_and_multi_sample_chunks, capture_prft_box_with, opus_sample_entry,
+            vp8_sample_entry,
         };
-        use crate::locmaf::{CmafObjectReceiver, LocmafUnsupportedTrack, decode_cmaf_init_segment};
+        use crate::locmaf::{
+            CmafObjectReceiver, CmafPrftState, LocmafUnsupportedTrack, decode_cmaf_init_segment,
+        };
         use shiguredo_moqt::msf::{MsfInitData, MsfInitDataKind, MsfPackaging};
 
         /// テスト用の映像 sample データ (キーフレーム)
@@ -24702,6 +24857,7 @@ mod tests {
                 Some(&recorder_sender),
             );
             let unsupported = LocmafUnsupportedTrack::new();
+            let prft = CmafPrftState::new();
             let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
             let mut video_decoder =
                 decoder::build_video_decoder(TEST_CODEC).expect("VP8 デコーダを生成できること");
@@ -24714,6 +24870,7 @@ mod tests {
                 Some(&mut video_decoder),
                 &delivery,
                 &unsupported,
+                &prft,
             )
             .await;
             assert_eq!(
@@ -24821,6 +24978,7 @@ mod tests {
                 Some(&recorder_sender),
             );
             let unsupported = LocmafUnsupportedTrack::new();
+            let prft = CmafPrftState::new();
             let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
             let mut decoder =
                 AudioDecoder::build("opus", 48_000, 1).expect("Opus デコーダを生成できること");
@@ -24833,6 +24991,7 @@ mod tests {
                 &chunks[0],
                 &mut receiver,
                 Some(&unsupported),
+                &prft,
                 &delivery,
                 Some(&mut decoder),
             )
@@ -24880,6 +25039,199 @@ mod tests {
                 "init segment の Opus sample entry をそのまま使うこと"
             );
             std::fs::remove_file(&path).ok();
+        }
+
+        /// prft 付きの cmaf の音声が壁時計の時刻で配送され、入力の遅れが観測されること
+        ///
+        /// ISO/IEC 14496-12:2022 §8.16.5: prft は media time と UTC の対応を伝える。
+        /// moq-sub は対応を保持し、sample の時刻を壁時計へ換算して
+        /// `TimestampKind::WallClock` にする。受信の入口の入力の遅れを catch-up の観測へ
+        /// 渡し、復号が足している遅れで復号器を作り直す判定に使えるようにする。
+        #[tokio::test(flavor = "multi_thread")]
+        async fn cmaf_audio_object_with_prft_is_delivered_as_wall_clock() {
+            let opus_frame = super::encode_opus_silence(48_000, 1);
+            let (init, chunks) = build_init_and_multi_sample_chunks(
+                shiguredo_mp4::TrackKind::Audio,
+                &opus_sample_entry(),
+                &[&[(true, opus_frame.as_slice())]],
+            );
+            let track = Arc::new(
+                decode_cmaf_init_segment(&init, TrackRole::Audio, "opus")
+                    .expect("Opus の CMAF Header を解析できること"),
+            );
+            // prft の media_time は track の timescale 単位である。この track の先頭 sample の
+            // DTS は 0 であり、media_time を 0 にすると壁時計の時刻は ntp_timestamp になる
+            let ntp_us = crate::wall_clock_us() - 100_000;
+            let mut payload = capture_prft_box_with(1, ntp_us, 0);
+            payload.extend_from_slice(&chunks[0]);
+
+            let (audio_tx, audio_rx) = super::test_audio_channel();
+            let audio_config_validated_generation = std::sync::atomic::AtomicU64::new(0);
+            let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
+            let catch_up = std::sync::Mutex::new(
+                shiguredo_moqt::playout::catch_up::AudioReceiveCatchUp::new(),
+            );
+            let delivery_order = std::sync::Mutex::new(AudioDeliveryOrder::new(None));
+            let delivery = super::test_audio_delivery(
+                &audio_tx,
+                &audio_config_validated_generation,
+                1,
+                &termination_tx,
+                &catch_up,
+                &delivery_order,
+                None,
+            );
+            let unsupported = LocmafUnsupportedTrack::new();
+            let prft = CmafPrftState::new();
+            let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+            let mut decoder =
+                AudioDecoder::build("opus", 48_000, 1).expect("Opus デコーダを生成できること");
+            let location = Location {
+                group_id: 1,
+                object_id: 0,
+            };
+            let ok = deliver_cmaf_audio_object(
+                location,
+                &payload,
+                &mut receiver,
+                Some(&unsupported),
+                &prft,
+                &delivery,
+                Some(&mut decoder),
+            )
+            .await;
+            assert!(ok, "音声の配送を継続すること");
+            assert!(
+                !unsupported.is_marked(),
+                "composition time offset が 0 なので対応外にしないこと"
+            );
+
+            let first = audio_rx.try_recv().expect("音声フレームを送出すること");
+            assert_eq!(
+                first.pts_us, ntp_us,
+                "prft の対応で換算した壁時計の時刻を PTS にすること"
+            );
+            assert_eq!(
+                first.timestamp_kind,
+                TimestampKind::WallClock,
+                "prft 付きの cmaf の音声は壁時計の時刻であること"
+            );
+            assert!(!first.pcm.is_empty(), "実デコーダの出力を持つこと");
+
+            let stats = catch_up
+                .lock()
+                .expect("audio catch up の lock が poison されていないこと")
+                .snapshot();
+            let lag_ms = stats.lag_ms.expect("出力の遅れを観測すること");
+            let input_lag_ms = stats
+                .input_lag_ms
+                .expect("prft 付きの音では入力の遅れを測ること");
+            let decode_lag_ms = stats
+                .decode_lag_ms
+                .expect("「復号が足している遅れ」を残すこと");
+            assert_eq!(
+                decode_lag_ms,
+                (lag_ms - input_lag_ms).max(0),
+                "出力の遅れから入力の遅れを引いた値が「復号が足している遅れ」であること"
+            );
+            assert!(
+                (90..=1_000).contains(&input_lag_ms),
+                "prft の時刻より後に届いた音なので入力の遅れは 100ms 前後になること: {input_lag_ms}"
+            );
+            assert!(
+                termination_rx.try_recv().is_err(),
+                "書式違反としてセッション終了を依頼しないこと"
+            );
+        }
+
+        /// prft 付きの cmaf の映像が壁時計の時刻で配送されること
+        ///
+        /// 映像も音声と同じく prft の対応で sample の時刻を壁時計へ換算し、
+        /// `TimestampKind::WallClock` にする。1 Object に複数の sample がある場合は sample ごとに
+        /// 換算する。
+        #[tokio::test(flavor = "multi_thread")]
+        async fn cmaf_video_object_with_prft_is_delivered_as_wall_clock() {
+            let (keyframe, inter) = super::video_delivery_boundary_tests::encode_vp8_frames();
+            let (init, chunks) = build_init_and_multi_sample_chunks(
+                shiguredo_mp4::TrackKind::Video,
+                &vp8_sample_entry(),
+                &[&[(true, keyframe.as_slice()), (false, inter.as_slice())]],
+            );
+            let track = Arc::new(
+                decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                    .expect("VP8 の CMAF Header を解析できること"),
+            );
+            // 先頭 sample の DTS は 0 であるため、media_time を 0 にすると先頭 sample の
+            // 壁時計の時刻は ntp_timestamp になる
+            let ntp_us = crate::wall_clock_us() - 100_000;
+            let mut payload = capture_prft_box_with(1, ntp_us, 0);
+            payload.extend_from_slice(&chunks[0]);
+
+            let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+            let display_backlog = std::sync::atomic::AtomicI64::new(0);
+            let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
+            let decode_order =
+                std::sync::Arc::new(tokio::sync::Mutex::new(VideoDecodeOrder::new()));
+            let delivery_order =
+                std::sync::Arc::new(std::sync::Mutex::new(VideoDeliveryOrder::new(None)));
+            let last_received_locations =
+                std::sync::Arc::new(std::sync::Mutex::new(LastReceivedLocations::default()));
+            let sink = FrameSink {
+                frame_tx: &frame_tx,
+                display_backlog: &display_backlog,
+            };
+            let delivery = video_test_delivery(
+                &sink,
+                &termination_tx,
+                &decode_order,
+                &delivery_order,
+                &last_received_locations,
+                None,
+            );
+            let unsupported = LocmafUnsupportedTrack::new();
+            let prft = CmafPrftState::new();
+            let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+            let mut video_decoder =
+                decoder::build_video_decoder(TEST_CODEC).expect("VP8 デコーダを生成できること");
+            let result = deliver_cmaf_video_object(
+                1,
+                0,
+                None,
+                &payload,
+                &mut receiver,
+                Some(&mut video_decoder),
+                &delivery,
+                &unsupported,
+                &prft,
+            )
+            .await;
+            assert_eq!(
+                result,
+                VideoDelivery::Delivered(2),
+                "1 Object の 2 sample から 2 フレームを復号すること"
+            );
+            let frames: Vec<DecodedVideoFrame> = frame_rx.try_iter().collect();
+            assert_eq!(frames.len(), 2, "2 フレームを送出すること");
+            assert_eq!(
+                frames[0].timestamp_us,
+                Some(ntp_us),
+                "prft の対応で換算した壁時計の時刻を載せること"
+            );
+            assert_eq!(
+                frames[1].timestamp_us,
+                Some(ntp_us + i64::from(SAMPLE_DURATION) * 1_000_000 / i64::from(TIMESCALE)),
+                "2 つ目の sample も prft の対応で換算すること"
+            );
+            assert!(
+                frames
+                    .iter()
+                    .all(|frame| frame.timestamp_kind == TimestampKind::WallClock),
+                "prft 付きの cmaf の映像は壁時計の時刻であること"
+            );
+            assert!(
+                termination_rx.try_recv().is_err(),
+                "書式違反としてセッション終了を依頼しないこと"
+            );
         }
 
         /// 映像が対応外になっても音声を録画し、セッションを閉じないこと
@@ -24965,6 +25317,7 @@ mod tests {
                 Some(&recorder_sender),
             );
             let video_unsupported = LocmafUnsupportedTrack::new();
+            let video_prft = CmafPrftState::new();
             let mut video_receiver = CmafObjectReceiver::new(Arc::clone(&video_track));
             let result = deliver_cmaf_video_object(
                 1,
@@ -24975,6 +25328,7 @@ mod tests {
                 None,
                 &delivery,
                 &video_unsupported,
+                &video_prft,
             )
             .await;
             assert_eq!(
@@ -25008,6 +25362,7 @@ mod tests {
                 Some(&recorder_sender),
             );
             let audio_unsupported = LocmafUnsupportedTrack::new();
+            let audio_prft = CmafPrftState::new();
             let mut audio_receiver = CmafObjectReceiver::new(Arc::clone(&audio_track));
             let mut decoder =
                 AudioDecoder::build("opus", 48_000, 1).expect("Opus デコーダを生成できること");
@@ -25019,6 +25374,7 @@ mod tests {
                 &audio_chunks[0],
                 &mut audio_receiver,
                 Some(&audio_unsupported),
+                &audio_prft,
                 &audio_delivery,
                 Some(&mut decoder),
             )

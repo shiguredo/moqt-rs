@@ -986,7 +986,8 @@ fn new_cmaf_video_track(
             codec: config.video_codec,
             timescale,
             duration: cmaf_packaging::video_sample_duration(timescale, info.fps),
-            writer: ChunkWriter::new(CMAF_TRACK_ID),
+            // 入力 MP4 のメディア時刻は壁時計ではないため prft を付けない
+            writer: ChunkWriter::new(CMAF_TRACK_ID, false),
         });
     }
     if video.encoder.is_none() {
@@ -1010,7 +1011,9 @@ fn new_cmaf_video_track(
         codec: config.video_codec,
         timescale,
         duration: cmaf_packaging::video_sample_duration(timescale, video.encode_fps),
-        writer: ChunkWriter::new(CMAF_TRACK_ID),
+        // live capture の tfdt だけが Unix epoch マイクロ秒であり、prft で壁時計を伝える。
+        // 再エンコードの入力トラックの時刻は壁時計ではないため prft を付けない
+        writer: ChunkWriter::new(CMAF_TRACK_ID, video.timescale.is_none()),
     })
 }
 
@@ -1052,7 +1055,9 @@ fn new_cmaf_audio_track(config: &Config, audio: &PreparedAudioEncoder) -> Result
             AUDIO_SAMPLE_RATE,
             samples_per_frame,
         ),
-        writer: ChunkWriter::new(CMAF_TRACK_ID),
+        // live capture の tfdt だけが Unix epoch マイクロ秒であり、prft で壁時計を伝える。
+        // 再エンコードの入力トラックの時刻は壁時計ではないため prft を付けない
+        writer: ChunkWriter::new(CMAF_TRACK_ID, audio.timescale.is_none()),
     })
 }
 
@@ -10195,6 +10200,131 @@ mod tests {
         .expect("テスト用の namespace を作れること")
     }
 
+    /// cmaf の chunk に prft を付けるのは live capture だけであること
+    ///
+    /// live capture の cmaf の tfdt だけが Unix epoch マイクロ秒であり、prft で壁時計を
+    /// 伝える。再エンコードの cmaf は入力 track のメディア時刻を tfdt に使うため、
+    /// Object の payload は moof から始まる (prft を付けない)。
+    #[test]
+    fn cmaf_chunks_carry_prft_only_for_live_capture() {
+        let config = config_with(&["--packaging", "cmaf", "--no-video"]);
+        assert_eq!(config.packaging, Packaging::Cmaf, "cmaf で配信すること");
+        let inputs = PreparedInputs {
+            mp4_reader: None,
+            reencode_reader: None,
+            cmaf_reader: None,
+            cmaf_audio_reader: None,
+        };
+
+        let mut live = new_cmaf_audio_track(
+            &config,
+            &PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: Some(960),
+                // live capture の音声は PROP_TIMESCALE を載せず、tfdt が epoch マイクロ秒になる
+                timescale: None,
+                config_bytes: Some(Vec::new()),
+            },
+        )
+        .expect("live capture の音声 track を組み立てられること");
+        let (payload, tfdt) = live
+            .writer
+            .write(&[0x01], live.duration, true, 1_700_000_000_000_000)
+            .expect("live capture の chunk を組み立てられること");
+        assert_eq!(
+            payload.get(4..8),
+            Some(b"prft".as_slice()),
+            "live capture の Object は prft から始まること"
+        );
+        let (prft, _) = moq_codec::prft::ProducerReferenceTime::decode(&payload)
+            .expect("prft を解析できること");
+        assert_eq!(
+            prft.media_time, tfdt,
+            "prft の media_time が tfdt と一致すること"
+        );
+        assert!(
+            moq_codec::prft::is_live_capture_flags(prft.flags),
+            "prft の flags が live capture の値であること"
+        );
+
+        let mut reencode = new_cmaf_audio_track(
+            &config,
+            &PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: Some(960),
+                // 再エンコードの音声は入力 track の timescale を持ち、tfdt が壁時計ではない
+                timescale: Some(48_000),
+                config_bytes: Some(Vec::new()),
+            },
+        )
+        .expect("再エンコードの音声 track を組み立てられること");
+        let (payload, _) = reencode
+            .writer
+            .write(&[0x01], reencode.duration, true, 48_000)
+            .expect("再エンコードの chunk を組み立てられること");
+        assert_eq!(
+            payload.get(4..8),
+            Some(b"moof".as_slice()),
+            "再エンコードの Object は moof から始まること"
+        );
+
+        // 映像も同じ規則である。live capture は prft を付け、再エンコードは付けない
+        let video_config = config_with(&["--packaging", "cmaf", "--no-audio"]);
+        let mut live_video = new_cmaf_video_track(
+            &video_config,
+            &inputs,
+            &PreparedVideoEncoder {
+                encoder: Some(encoder::VideoEncoder::Vp8(
+                    encoder::vpx::VpxEncoder::new(encoder::vpx::VpxCodec::Vp8, 64, 64, 30, 200, 60)
+                        .expect("VP8 エンコーダを生成できること"),
+                )),
+                // live capture の映像は PROP_TIMESCALE を載せず、tfdt が epoch マイクロ秒になる
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 64,
+                encode_height: 64,
+                encode_fps: 30,
+            },
+        )
+        .expect("live capture の映像 track を組み立てられること");
+        let (payload, _) = live_video
+            .writer
+            .write(&[0x01], live_video.duration, true, 1_700_000_000_000_000)
+            .expect("live capture の映像 chunk を組み立てられること");
+        assert_eq!(
+            payload.get(4..8),
+            Some(b"prft".as_slice()),
+            "live capture の映像 Object は prft から始まること"
+        );
+
+        let mut reencode_video = new_cmaf_video_track(
+            &video_config,
+            &inputs,
+            &PreparedVideoEncoder {
+                encoder: Some(encoder::VideoEncoder::Vp8(
+                    encoder::vpx::VpxEncoder::new(encoder::vpx::VpxCodec::Vp8, 64, 64, 30, 200, 60)
+                        .expect("VP8 エンコーダを生成できること"),
+                )),
+                // 再エンコードの映像は入力 track の timescale を持ち、tfdt が壁時計ではない
+                timescale: Some(90_000),
+                reencode_timescale: Some(90_000),
+                encode_width: 64,
+                encode_height: 64,
+                encode_fps: 30,
+            },
+        )
+        .expect("再エンコードの映像 track を組み立てられること");
+        let (payload, _) = reencode_video
+            .writer
+            .write(&[0x01], reencode_video.duration, true, 90_000)
+            .expect("再エンコードの映像 chunk を組み立てられること");
+        assert_eq!(
+            payload.get(4..8),
+            Some(b"moof".as_slice()),
+            "再エンコードの映像 Object は moof から始まること"
+        );
+    }
+
     /// 受信した SUBSCRIBE / FETCH の Full Track Name の照合を固定する
     ///
     /// draft-ietf-moq-transport-23 §2.4.1 (Track Naming): Track は Track Namespace と Track Name
@@ -15687,6 +15817,49 @@ mod tests {
             );
         }
 
+        /// live capture の cmaf の Object payload から prft を取り出し、moof + mdat を返す
+        ///
+        /// ISO/IEC 14496-12:2022 §8.16.5.1: prft は次の moof の直前に置く。live capture の
+        /// Object だけが prft を持ち、`--input-mp4` / `--input-mp4-reencode` の Object は
+        /// moof から始まる。
+        fn split_live_capture_prft(
+            payload: &[u8],
+        ) -> (&[u8], moq_codec::prft::ProducerReferenceTime) {
+            assert_eq!(
+                payload.get(4..8),
+                Some(b"prft".as_slice()),
+                "live capture の Object の payload は prft から始まること"
+            );
+            let (prft, size) = moq_codec::prft::ProducerReferenceTime::decode(payload)
+                .expect("prft を解析できること");
+            (&payload[size..], prft)
+        }
+
+        /// live capture の prft が tfdt と一致することを確かめる
+        fn assert_prft_matches_tfdt(
+            prft: &moq_codec::prft::ProducerReferenceTime,
+            tfdt: u64,
+            track_id: u32,
+        ) {
+            assert_eq!(
+                prft.reference_track_id, track_id,
+                "prft の reference_track_ID が track_ID と一致すること"
+            );
+            assert!(
+                moq_codec::prft::is_live_capture_flags(prft.flags),
+                "prft の flags が live capture の値であること"
+            );
+            assert_eq!(
+                prft.media_time, tfdt,
+                "prft の media_time が tfdt と一致すること"
+            );
+            assert_eq!(
+                moq_codec::prft::ntp_timestamp_to_unix_us(prft.ntp_timestamp),
+                i64::try_from(tfdt).expect("tfdt は i64 に収まること"),
+                "prft の ntp_timestamp をマイクロ秒へ戻すと tfdt と一致すること"
+            );
+        }
+
         /// `--packaging cmaf` が、カタログに inline の init segment を載せ、1 sample の
         /// moof + mdat を Subgroup 0 で送り、tfdt と timescale を入力 MP4 の時間軸に
         /// 載せること
@@ -15993,6 +16166,7 @@ mod tests {
                 assert_eq!(config.packaging, Packaging::Cmaf, "cmaf で配信すること");
                 let expected_duration =
                     cmaf_packaging::video_sample_duration(1_000_000, config.fps);
+                let namespace = config.namespace.clone();
                 let publisher = RunningPublisher::start(config);
                 let mut peer = accept_publisher(&mut server).await;
                 accept_initial_publishes(&mut peer, &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME])
@@ -16047,6 +16221,13 @@ mod tests {
                 let now_us = epoch_us_now();
                 let mut previous_tfdt = None;
                 for (index, (object, payload)) in objects.iter().enumerate() {
+                    let (chunk_body, prft) = split_live_capture_prft(payload);
+                    assert_eq!(
+                        chunk_body.get(4..8),
+                        Some(b"moof".as_slice()),
+                        "prft の直後に moof が続くこと: object={}",
+                        object.object_id
+                    );
                     let samples = demuxer
                         .handle_media_segment(payload)
                         .expect("moof + mdat を demux できること");
@@ -16057,6 +16238,11 @@ mod tests {
                         object.object_id
                     );
                     let sample = &samples[0];
+                    assert_prft_matches_tfdt(
+                        &prft,
+                        sample.timestamp,
+                        cmaf_packaging::CMAF_TRACK_ID,
+                    );
                     assert_eq!(
                         sample.duration, expected_duration,
                         "trun の duration が fps から求めた名目値であること"
@@ -16087,6 +16273,129 @@ mod tests {
                         );
                     }
                     previous_tfdt = Some(sample.timestamp);
+                }
+
+                // FETCH (media_cache) でも prft を含む同じ bytes を返すこと
+                let first_group_payloads: Vec<Vec<u8>> = objects
+                    .iter()
+                    .map(|(_, payload)| payload.clone())
+                    .collect();
+                let fetch_request_id = peer
+                    .next_request_id()
+                    .expect("peer 側の Request ID を採番できること");
+                let end_object = u64::try_from(first_group_payloads.len() - 1)
+                    .expect("Group の Object 数が u64 に収まること");
+                wait_for(peer.send_request_start(ControlMessage::Fetch(Fetch {
+                    request_id: fetch_request_id,
+                    track_namespace: namespace.clone(),
+                    track_name: b"video".to_vec(),
+                    parameters: location_filter_parameters(LocationFilter::AbsoluteRangeWithEnd {
+                        start: Location {
+                            group_id,
+                            object_id: 0,
+                        },
+                        end_group_delta: 0,
+                        end_object,
+                    }),
+                })))
+                .await
+                .expect("FETCH を送信できること");
+                expect_request_ok(
+                    wait_for(peer.recv_response(fetch_request_id))
+                        .await
+                        .expect("FETCH_OK を読めること"),
+                );
+                let mut fetched = None;
+                for _ in 0..16 {
+                    let (bytes, end) = wait_for(peer.recv_uni_data_stream_end())
+                        .await
+                        .expect("FETCH 応答 stream を読めること");
+                    if end != RequestStreamEnd::Fin {
+                        continue;
+                    }
+                    if let Some(entries) = match_fetch_stream(&bytes, fetch_request_id) {
+                        fetched = Some(entries);
+                        break;
+                    }
+                }
+                let entries = fetched.expect("FETCH 応答を受け取れること");
+                let fetched_payloads: Vec<Vec<u8>> = entries
+                    .iter()
+                    .map(|(entry, payload)| match entry {
+                        DecodedFetchEntry::Object(object) => {
+                            assert!(
+                                object.properties_bytes.is_none(),
+                                "cmaf の Object は FETCH 応答でも Properties Length を載せないこと"
+                            );
+                            payload.clone()
+                        }
+                        other => panic!("FETCH 応答は Object だけであること: {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    fetched_payloads, first_group_payloads,
+                    "FETCH 応答が prft を含む PUBLISH と同じ bytes を返すこと: group={group_id}"
+                );
+
+                // 受信 SUBSCRIBE の購読者にも同じ Group を同じ bytes で送ること。prft を
+                // 含む payload が経路ごとに組み直されていないことを確かめる
+                let subscribe_request_id = peer
+                    .next_request_id()
+                    .expect("peer 側の Request ID を採番できること");
+                wait_for(peer.send_request_start(ControlMessage::Subscribe(Subscribe {
+                    request_id: subscribe_request_id,
+                    track_namespace: namespace.clone(),
+                    track_name: b"video".to_vec(),
+                    parameters: MessageParameters::new(),
+                })))
+                .await
+                .expect("SUBSCRIBE を送信できること");
+                expect_subscribe_ok(
+                    wait_for(peer.recv_response(subscribe_request_id))
+                        .await
+                        .expect("SUBSCRIBE_OK を読めること"),
+                );
+                let mut publish_groups: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                let mut peer_groups: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                let mut matched = None;
+                while matched.is_none() {
+                    let (track_alias, group_id, _, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    let payloads: Vec<Vec<u8>> = objects
+                        .iter()
+                        .map(|(_, payload)| payload.clone())
+                        .collect();
+                    match track_alias {
+                        CATALOG_TRACK_ALIAS => continue,
+                        VIDEO_TRACK_ALIAS => {
+                            publish_groups.insert(group_id, payloads);
+                        }
+                        _ => {
+                            peer_groups.insert(group_id, payloads);
+                        }
+                    }
+                    matched = publish_groups.iter().find_map(|(group_id, publish_payloads)| {
+                        peer_groups.get(group_id).map(|peer_payloads| {
+                            (
+                                *group_id,
+                                publish_payloads.clone(),
+                                peer_payloads.clone(),
+                            )
+                        })
+                    });
+                }
+                let (matched_group_id, publish_payloads, peer_payloads) =
+                    matched.expect("同じ Group ID の PUBLISH と購読の stream が揃うこと");
+                assert_eq!(
+                    publish_payloads, peer_payloads,
+                    "PUBLISH と受信 SUBSCRIBE の購読で prft を含む同じ bytes を送ること: group={matched_group_id}"
+                );
+                for payload in &publish_payloads {
+                    assert_eq!(
+                        payload.get(4..8),
+                        Some(b"prft".as_slice()),
+                        "購読へ送る Object も prft から始まること"
+                    );
                 }
 
                 let result = publisher.stop().await;
@@ -16182,17 +16491,23 @@ mod tests {
                 let now_us = epoch_us_now();
                 let mut previous_tfdt = None;
                 for (group_id, payload) in &audio_streams {
-                    // 1 sample の moof + mdat であること
+                    // live capture の音声 Object は prft + moof + mdat であること
+                    let (chunk_body, prft) = split_live_capture_prft(payload);
                     assert_eq!(
-                        payload.get(4..8),
+                        chunk_body.get(4..8),
                         Some(b"moof".as_slice()),
-                        "音声 Object の payload は moof から始まること: group={group_id}"
+                        "prft の直後に音声の moof が続くこと: group={group_id}"
                     );
                     let samples = demuxer
                         .handle_media_segment(payload)
                         .expect("音声の moof + mdat を demux できること");
                     assert_eq!(samples.len(), 1, "1 Object = 1 sample であること");
                     let sample = &samples[0];
+                    assert_prft_matches_tfdt(
+                        &prft,
+                        sample.timestamp,
+                        cmaf_packaging::CMAF_TRACK_ID,
+                    );
                     assert!(sample.keyframe, "音声の sample は sync sample であること");
                     assert_eq!(
                         sample.duration, SAMPLE_DURATION,

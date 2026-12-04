@@ -4,7 +4,7 @@ version = "2026.0.0"
 edition = "2024"
 # workspace の Rust に合わせる
 rust-version = "1.95"
-description = "Shared codec decoders for the MOQT examples"
+description = "Shared codec decoders and ISO BMFF box helpers (prft build/parse, flags judgment, NTP conversion, wall-clock conversion) for the MOQT examples"
 publish = false
 
 [dependencies]

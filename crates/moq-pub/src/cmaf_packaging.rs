@@ -13,6 +13,8 @@
 
 use std::num::NonZeroU32;
 
+// ISO/IEC 14496-12:2022 §8.16.5 の Producer Reference Time Box
+use moq_codec::prft::ProducerReferenceTime;
 use shiguredo_mp4::bitstream::aac::{
     Mp4aSampleEntryConfig, build_mp4a_box, parse_audio_specific_config,
 };
@@ -403,12 +405,17 @@ pub(crate) fn audio_sample_entry(
     }
 }
 
-/// 1 sample 分の CMAF chunk (moof + mdat) を組み立てる
+/// 1 sample 分の CMAF chunk (prft + moof + mdat) を組み立てる
 ///
 /// moof は mfhd + 1 traf (tfhd / tfdt / trun) で構成する。tfhd は track_ID と
 /// `default_base_is_moof` を立て、tfdt は毎 chunk に version 1 (64 bit) で書く
 /// (Unix epoch マイクロ秒は u32 に収まらないため)。trun は 1 sample 分の duration / size /
 /// flags と、moof 先頭から mdat payload までの `data_offset` を書く。
+///
+/// live capture の chunk では、moof の直前に prft を 1 つ置く
+/// (ISO/IEC 14496-12:2022 §8.16.5.1)。prft の media_time はこの chunk の tfdt であり、
+/// ntp_timestamp は tfdt を NTP 形式にした値である。tfdt から決めるため、同じ chunk を
+/// どの経路で送っても prft は同じ値になる。
 ///
 /// tfdt は track ごとに逆行させない。`timestamp` が直前の chunk の tfdt 以下になる場合だけ
 /// 直前の tfdt + 1 に揃える。`timestamp` は LOC 経路で送る Timestamp (live capture は Unix
@@ -420,15 +427,24 @@ pub(crate) struct ChunkWriter {
     sequence_number: u32,
     /// 直前に書いた chunk の tfdt
     last_tfdt: Option<u64>,
+    /// live capture の chunk か
+    ///
+    /// true なら moof の前に prft を置く。prft を付けるのは live capture の cmaf の
+    /// chunk だけであり、`--input-mp4` / `--input-mp4-reencode` の cmaf には付けない
+    /// (入力の時刻は壁時計ではないため)。
+    live_capture: bool,
 }
 
 impl ChunkWriter {
     /// sequence_number を 1 から始める writer を作る
-    pub(crate) fn new(track_id: u32) -> Self {
+    ///
+    /// `live_capture` が true なら、各 chunk の moof の前に prft を置く。
+    pub(crate) fn new(track_id: u32, live_capture: bool) -> Self {
         Self {
             track_id,
             sequence_number: 0,
             last_tfdt: None,
+            live_capture,
         }
     }
 
@@ -463,6 +479,18 @@ impl ChunkWriter {
             .sequence_number
             .checked_add(1)
             .ok_or_else(|| Error::Other("the CMAF sequence number is exhausted".to_string()))?;
+        // live capture の chunk は、moof の直前に prft を 1 つ置く。media_time はこの
+        // chunk の tfdt そのものであり、ntp_timestamp は tfdt を NTP 形式にした値である
+        // (ISO/IEC 14496-12:2022 §8.16.5.1 / §8.16.5.2)。tfdt から決めるため、同じ chunk を
+        // どの経路で送っても prft は同じ値になる
+        let prft = if self.live_capture {
+            Some(ProducerReferenceTime::for_live_capture(
+                self.track_id,
+                tfdt,
+            )?)
+        } else {
+            None
+        };
         let size = u32::try_from(payload.len())
             .map_err(|_| Error::Other("the CMAF sample payload is too large".to_string()))?;
         let flags = sample_flags(keyframe);
@@ -489,9 +517,14 @@ impl ChunkWriter {
             Error::Other("the CMAF data_offset does not fit in the trun field".to_string())
         })?;
         let moof = build_moof(self.track_id, sequence_number, tfdt, data_offset, sample)?;
-        let mut chunk = moof
+        let moof = moof
             .encode_to_vec()
             .map_err(|e| Error::Other(format!("failed to encode the CMAF moof: {e}")))?;
+        let mut chunk = Vec::new();
+        if let Some(prft) = prft {
+            chunk.extend_from_slice(&prft.encode());
+        }
+        chunk.extend_from_slice(&moof);
         // mdat は header と payload を連結する。header の直後に payload を置く
         chunk.extend_from_slice(&mdat_header(payload.len())?);
         chunk.extend_from_slice(payload);
@@ -580,6 +613,7 @@ fn mdat_header(payload_len: usize) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    use moq_codec::prft::{is_live_capture_flags, ntp_timestamp_to_unix_us};
     use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
 
     /// shiguredo_mp4 のテストデータの AV1 config OBUs (Sequence Header OBU)
@@ -705,11 +739,21 @@ mod tests {
         }
     }
 
+    /// chunk の先頭が prft なら解析し、prft を除いた残りの box 列とともに返す
+    fn split_leading_prft(chunk: &[u8]) -> (&[u8], Option<ProducerReferenceTime>) {
+        if chunk.get(4..8) != Some(b"prft".as_slice()) {
+            return (chunk, None);
+        }
+        let (prft, size) = ProducerReferenceTime::decode(chunk).expect("prft を解析できること");
+        (&chunk[size..], Some(prft))
+    }
+
     /// init segment と 1 sample の chunk を組み立て、demuxer で往復できること
     ///
     /// 送信側が決めた tfdt / duration / keyframe / payload が、demux した sample と一致する
     /// ことを固定する。demuxer は trun → tfhd → trex の順に size / flags を探し、
-    /// `!sample_is_non_sync_sample` を keyframe とする。
+    /// `!sample_is_non_sync_sample` を keyframe とする。live capture の chunk は moof の前に
+    /// prft を持ち、prft の media_time と ntp_timestamp が tfdt から決まることを確かめる。
     #[test]
     fn cmaf_init_segment_and_chunk_round_trip_for_every_codec() {
         for entry in [
@@ -736,10 +780,34 @@ mod tests {
             );
 
             let payload = [0xAA, 0xBB, 0xCC, 0xDD];
-            let mut writer = ChunkWriter::new(CMAF_TRACK_ID);
+            let mut writer = ChunkWriter::new(CMAF_TRACK_ID, true);
             let (chunk, tfdt) = writer
                 .write(&payload, 33_333, true, 1_700_000_000_000_000)
                 .expect("chunk を構築できること");
+            let (chunk_body, prft) = split_leading_prft(&chunk);
+            let prft = prft.expect("live capture の chunk は prft を持つこと");
+            assert_eq!(
+                prft.reference_track_id, CMAF_TRACK_ID,
+                "prft の reference_track_ID が track_ID と一致すること: {entry_name}"
+            );
+            assert!(
+                is_live_capture_flags(prft.flags),
+                "prft の flags が live capture の値であること: {entry_name}"
+            );
+            assert_eq!(
+                prft.media_time, tfdt,
+                "prft の media_time が tfdt と一致すること: {entry_name}"
+            );
+            assert_eq!(
+                ntp_timestamp_to_unix_us(prft.ntp_timestamp),
+                i64::try_from(tfdt).expect("tfdt は i64 に収まること"),
+                "prft の ntp_timestamp をマイクロ秒へ戻すと tfdt と一致すること: {entry_name}"
+            );
+            assert_eq!(
+                chunk_body.get(4..8),
+                Some(b"moof".as_slice()),
+                "prft の直後に moof が続くこと: {entry_name}"
+            );
             let samples = demuxer
                 .handle_media_segment(&chunk)
                 .expect("chunk を demux できること");
@@ -765,6 +833,32 @@ mod tests {
         }
     }
 
+    /// live capture でない chunk には prft を付けないこと
+    ///
+    /// `--input-mp4` / `--input-mp4-reencode` の cmaf の chunk は壁時計ではない入力の時刻を
+    /// tfdt に使うため、prft を付けない。Object の payload は moof から始まる。
+    #[test]
+    fn cmaf_chunk_without_live_capture_has_no_prft() {
+        let mut writer = ChunkWriter::new(CMAF_TRACK_ID, false);
+        let (chunk, tfdt) = writer
+            .write(&[0x01, 0x02], 3_000, true, 90_000)
+            .expect("chunk を構築できること");
+        let (chunk_body, prft) = split_leading_prft(&chunk);
+        assert!(prft.is_none(), "prft を付けないこと");
+        assert_eq!(
+            chunk_body.get(4..8),
+            Some(b"moof".as_slice()),
+            "Object の payload は moof から始まること"
+        );
+        let (moof, _) = MoofBox::decode(chunk_body).expect("moof を decode できること");
+        let traf = &moof.traf_boxes[0];
+        let tfdt_box = traf.tfdt_box.as_ref().expect("tfdt を持つこと");
+        assert_eq!(
+            tfdt_box.base_media_decode_time, tfdt,
+            "tfdt が timestamp であること"
+        );
+    }
+
     /// 非キーフレームの chunk が non-sync sample として demux されること
     #[test]
     fn cmaf_chunk_marks_non_keyframes_as_non_sync_samples() {
@@ -774,7 +868,7 @@ mod tests {
         demuxer
             .handle_init_segment(&init)
             .expect("init segment を demux できること");
-        let mut writer = ChunkWriter::new(CMAF_TRACK_ID);
+        let mut writer = ChunkWriter::new(CMAF_TRACK_ID, false);
         let (chunk, _) = writer
             .write(&[0x01, 0x02, 0x03], 3_000, false, 90_000)
             .expect("chunk を構築できること");
@@ -792,7 +886,7 @@ mod tests {
     #[test]
     fn cmaf_chunk_writes_every_trun_field() {
         let payload = [0x10, 0x20, 0x30];
-        let mut writer = ChunkWriter::new(CMAF_TRACK_ID);
+        let mut writer = ChunkWriter::new(CMAF_TRACK_ID, false);
         let (chunk, _) = writer
             .write(&payload, 512, true, 42)
             .expect("chunk を構築できること");
@@ -847,6 +941,8 @@ mod tests {
     /// tfdt が逆行する場合だけ直前の tfdt + 1 に揃えること
     ///
     /// 直前より大きい Timestamp (間隔が名目の duration より短い場合を含む) はそのまま使う。
+    /// prft は補正後の tfdt を使うため、逆行を防いだ chunk でも media_time と ntp_timestamp が
+    /// tfdt と一致する。
     #[test]
     fn cmaf_chunk_keeps_tfdt_monotonic() {
         let entry = video_entry(VideoCodec::Vp8);
@@ -855,7 +951,7 @@ mod tests {
         demuxer
             .handle_init_segment(&init)
             .expect("init segment を demux できること");
-        let mut writer = ChunkWriter::new(CMAF_TRACK_ID);
+        let mut writer = ChunkWriter::new(CMAF_TRACK_ID, true);
         let mut timestamps = Vec::new();
         for timestamp in [1_000u64, 2_000, 1_500, 1_900, 1_900] {
             let (chunk, tfdt) = writer
@@ -868,6 +964,17 @@ mod tests {
             assert_eq!(
                 samples[0].timestamp, tfdt,
                 "demux した時刻が tfdt と一致すること"
+            );
+            let (_, prft) = split_leading_prft(&chunk);
+            let prft = prft.expect("live capture の chunk は prft を持つこと");
+            assert_eq!(
+                prft.media_time, tfdt,
+                "逆行を防いだ chunk でも prft の media_time が tfdt と一致すること"
+            );
+            assert_eq!(
+                ntp_timestamp_to_unix_us(prft.ntp_timestamp),
+                i64::try_from(tfdt).expect("tfdt は i64 に収まること"),
+                "逆行を防いだ chunk でも prft の ntp_timestamp が tfdt と一致すること"
             );
             timestamps.push(tfdt);
         }
@@ -885,7 +992,7 @@ mod tests {
     /// sequence_number が戻らないことを固定する。
     #[test]
     fn cmaf_chunks_continue_the_sequence_number() {
-        let mut writer = ChunkWriter::new(CMAF_TRACK_ID);
+        let mut writer = ChunkWriter::new(CMAF_TRACK_ID, false);
         let mut sequence_numbers = Vec::new();
         let mut tfdt_values = Vec::new();
         for timestamp in [0u64, 20_000, 40_000] {

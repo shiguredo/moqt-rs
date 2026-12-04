@@ -190,13 +190,13 @@ SAP Type timeline は Event Timeline の特別な形で、各 Object の SAP typ
 
 moq-pub は `--packaging cmaf` で cmaf packaging の track を配信する。
 
-- 1 sample = 1 CMAF chunk = 1 Object とし、各 Object は `moof` + `mdat` にする (§3.3)。1 chunk に複数の sample を入れないため、§3.3 の「at least one Movie Fragment Box (moof)」と「MUST contain a single track」を満たす。
+- 1 sample = 1 CMAF chunk = 1 Object とし、各 Object は `moof` + `mdat` にする (§3.3)。live capture の Object は `moof` の前に `prft` を置く (「prft による壁時計の時刻」を参照)。1 chunk に複数の sample を入れないため、§3.3 の「at least one Movie Fragment Box (moof)」と「MUST contain a single track」を満たす。
 - 映像は 1 GOP = 1 Group とし、Group はキーフレーム (SAP type 1 か 2) で始める (§3.4)。音声は 1 sample = 1 Group とする。
 - 映像と音声は別の MOQT track にする (§3.2)。
 - Object はすべて Subgroup 0 に置き、Subgroup の PROPERTIES ビットを 0 にして Object に Properties Length を載せない (MoQT-23 §11.3.1)。cmaf の Object は LOC のコンテナ形式ではないため LOC property を付けない (LOC-05 §2.2)。
 - カタログには init segment (ftyp + moov) を `initDataList` の inline entry として載せ、`initRef` から参照する (§3.1)。`packagingMetadata` と object-property の initRef は載せない。
 - `streamMapping` は `loc` 専用のキーであるため指定できず、`--stream-mapping` を明示するとエラーになる (MSF-02 §5.2.5)。音声は datagram を使わず subgroup で送る。
-- tfdt は live capture では capture の Unix epoch マイクロ秒 (timescale 1,000,000)、`--input-mp4` / `--input-mp4-reencode` では入力 track のメディア時刻 (入力 track の timescale) とする。track ごとに tfdt を逆行させない。
+- tfdt は live capture では capture の Unix epoch マイクロ秒 (timescale 1,000,000)、`--input-mp4` / `--input-mp4-reencode` では入力 track のメディア時刻 (入力 track の timescale) とする。track ごとに tfdt を逆行させない。live capture の chunk は tfdt を `media_time` とした `prft` を `moof` の前に置く (「prft による壁時計の時刻」を参照)。
 - カタログは、配信する track の最初の sample が揃うまで送らない。初期化に必要な sample entry がその時点で決まるためである。それまでの sample は保持し、保持量が上限を超えたらメディアを公開せずにエラーにする。
 - カタログの確定前に届いた SUBSCRIBE は処理し、メディアの FETCH には INVALID_RANGE を返す (MoQT-23 §3.2)。確定後も、完全カタログの初回送出が完了するまではメディアの Object を採番・送出しない。
 
@@ -208,11 +208,23 @@ moq-sub は cmaf packaging の映像 / 音声 track を購読し、デコード�
 - `moof` の `traf` / `tfhd` の track_ID が init segment の media trak と一致することを、`MoofBox` を直接 decode して確かめる。`Fmp4SegmentDemuxer` は init segment で読み飛ばした track の `traf` をエラーにせず捨てるため、demux の結果だけでは「1 Object が単一の track だけを運ぶ」ことを確かめられない。traf の数は問わない (ISO/IEC 14496-12 は同じ track の `traf` を複数置くことを認めている)。
 - Group の先頭 Object の先頭 sample がキーフレームであることを確かめる (§3.4)。満たさない Object は破棄する。
 - Object は Subgroup 0 に置かれる前提で受信する (MSF-02 §6)。1 Group を複数の Subgroup に分ける publisher には対応しない。moq-sub の group 経路は stream ごとに復号器を作るため、Subgroup をまたぐ参照が切れる。
-- 表示時刻は sample の DTS を init segment の `mdhd` の timescale でマイクロ秒に換算したメディア時刻とする。catalog の `timescale` は使わない。
+- 表示時刻は、`prft` を読んでいない track では sample の DTS を init segment の `mdhd` の timescale でマイクロ秒に換算したメディア時刻とする。catalog の `timescale` は使わない。`prft` を読んだ track では `prft` の対応で壁時計へ換算する (「prft による壁時計の時刻」を参照)。
 - composition time offset (B フレーム) は対応範囲外である。0 でない sample を検出したら、その track を対応外にして以後の Object を破棄する。B フレームは CMSF の違反ではないため、session は閉じない。
 - `streamMapping` は cmaf が定義しないキーであるため解釈せず、group モードとして受信する (MSF-02 §5.2.5)。
 - `contentProtectionRefIDs` を持つ cmaf の track は購読しない。CENC の復号は範囲外であり、保護された cmaf は再生も録画もできないためである (§4.1.2 / §4.2)。同じ catalog に同じ source の `loc` の track があればそちらを選ぶ。
 - cmaf は datagram 配送を禁止していないため、音声は subgroup stream と datagram の両方を受信する。映像の datagram には対応しない。
+
+### prft による壁時計の時刻 (§3.3 / ISO/IEC 14496-12 §8.16.5)
+
+cmaf の `tfdt` は media time であり、それ自体には壁時計の情報が無い。moq-pub は live capture の cmaf の chunk に `prft` (Producer Reference Time Box) を 1 つ付け、media time と壁時計の対応を伝える。moq-sub はそれを読んで sample の時刻を壁時計へ換算し、LOC の壁時計の Timestamp と同じ時間軸へ載せる。
+
+- 付ける対象は live capture の cmaf の chunk だけである。`--input-mp4` / `--input-mp4-reencode` の cmaf には付けない (`tfdt` が入力 track の media time であり、壁時計ではないため)。`--input-cmaf` / `--input-cmaf-audio` は LOCMAF であり、入力由来の `prft` をそのまま運ぶ (LOCMAF の時刻は media time のまま扱う)。
+- `prft` は `moof` の直前に置く (ISO/IEC 14496-12:2022 §8.16.5.1)。`styp` / `sidx` がある場合はその後になる。
+- 値は `tfdt` から決める。`reference_track_ID` は track の ID、`media_time` はその chunk の `tfdt` (version 1 の 64 bit)、`ntp_timestamp` は `tfdt` の Unix epoch マイクロ秒を RFC 5905 §6 の NTP 形式にした値、`flags` は 24 (「UTC 時刻が撮影体験の実時間と一貫した小さなずれに収まる」) である。`tfdt` を track ごとに逆行させないため、`prft` の対応も track ごとに逆行しない。
+- 受信側は `flags` が 24 の `prft` だけを受理する。長さや version が構造に合わない `prft`、`reference_track_ID` が media trak と一致しない `prft` も不正として扱い、英語の debug ログを出して `prft` が無いものとして続ける (Object の破棄や track の対応外にはしない)。
+- 受信側は track ごとに `(media_time, ntp_timestamp)` の対応を保持し、`prft` のない組は保持している対応で換算する。状態は `media_time` がより大きい `prft` でだけ更新するため、FETCH の応答や重複した古い Object で対応が戻らず、壁時計から media time に戻ることもない。換算式は `wall_us = ntp_us + (pts - media_time) × 1,000,000 / timescale` であり、除算は床関数、中間計算は 128 bit、結果は i64 に飽和させる。
+- 録画は換算した壁時計ではなく、従来どおり sample の decode time と `mdhd` の timescale で media time として書く。
+- MSF-02 §7 の Media Timeline track は使わない。Media Timeline はすでに publish された Group を記述する別の track であり、ライブの先頭の Object より後に届き得る。`prft` は Object payload の中で chunk ごとに対応を運ぶため、最初の Object から使える。Media Timeline との併用は範囲外である。
 
 ### 実装しない CMSF のフィールド
 
