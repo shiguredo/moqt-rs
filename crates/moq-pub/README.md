@@ -199,7 +199,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 
 - `pssh` は `moov` 内に置かれたものだけを使う。media segment のトップレベルや `moof` / `traf` 内の `pssh` は対象外であり、入力に含まれる場合は起動時にエラーになる
 - `pssh` ごとに 1 つの entry を作り、同じ system ID の `pssh` が複数ある場合は先頭だけを使う
-- `--drm-cert-url` は FairPlay の entry を作る。FairPlay の `certURL` は REQUIRED であり (draft-ietf-moq-cmsf-01 §4.1.1.4.3)、入力の FairPlay の `pssh` は Base64 のまま `pssh` に残し、`pssh` が無ければ `pssh` を持たない entry にする (§4.1.1.4.5)
+- `--drm-cert-url` は FairPlay の entry を作る。FairPlay の `certURL` は REQUIRED であり (draft-ietf-moq-cmsf-01 §4.1.1.4.3)、入力の FairPlay の `pssh` は再エンコードして Base64 にした値を `pssh` に載せ、`pssh` が無ければ `pssh` を持たない entry にする (§4.1.1.4.5)
   - `systemID` は FairPlay の値 (`94ce86fb-07ff-4f43-adb8-93d2fa968ca2`)、`defaultKID` は `tenc.default_kid`、`scheme` は `schm.scheme_type` を写す
   - `--drm-cert-url` は `--input-cmaf` 専用であり、映像 track にだけ適用する。`--input-cmaf-audio` 単独と、`--input-mp4` / `--input-mp4-reencode` / カメラ入力との併用は英語のエラーになる
   - `--drm-cert-url` を指定せずに FairPlay の `pssh` を持つ入力は英語のエラーになる。`--drm-cert-url` の指定を案内するメッセージを出す
@@ -222,7 +222,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 `--input-mp4` / `--input-mp4-reencode` / `--input-cmaf` / `--input-cmaf-audio` には併用の制約がある。併用できないオプションを指定した場合はエラーになり、無視されるオプションを指定した場合は警告ログが出る。
 
 - `--drm-system` / `--drm-la-url` は `--input-cmaf` または `--input-cmaf-audio` との併用が必須である。他の入力 (入力の指定が無い場合を含む) と指定した場合はエラーになる
-- `--drm-cert-url` は `--input-cmaf` との併用が必須である。`--input-cmaf-audio` 単独、`--input-mp4`、`--input-mp4-reencode`、入力の指定が無い場合と指定した場合はエラーになる。`--input-cmaf` と `--input-cmaf-audio` を併用した場合は映像 track にだけ適用する
+- `--drm-cert-url` は `--input-cmaf` との併用が必須である。`--input-cmaf-audio` 単独、`--input-mp4`、`--input-mp4-reencode`、入力の指定が無い場合はエラーになる。`--input-cmaf` と `--input-cmaf-audio` を併用した場合は映像 track にだけ適用する
 - `--input-mp4` と併用できないオプション
   - `--video-codec`
   - `--width`

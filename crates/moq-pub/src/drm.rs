@@ -122,8 +122,8 @@ pub(crate) struct ContentProtectionOutcome {
 /// - `pssh` が無く、ClearKey として合成できない (`--drm-system` が `widevine`、または
 ///   `--drm-system` も `--drm-cert-url` も無い)
 /// - `--drm-system` で選んだシステムの `pssh` が無い
-/// - `--drm-la-url` を 1 つのシステムに決められない (ClearKey / Widevine が複数、または
-///   ClearKey / Widevine の entry が無い)
+/// - `--drm-la-url` を 1 つのシステムに決められない (track の中で ClearKey / Widevine が
+///   複数)。適用先が無い場合は、連結後の [`concatenate_content_protections`] が決める
 /// - PSSH box をエンコードできない
 pub(crate) fn build_content_protections(
     tenc: Option<&LocmafTencDefaults>,
@@ -341,8 +341,11 @@ fn assignable_la_url_systems<'a>(
 ///
 /// # Errors
 ///
-/// - `--drm-system` 未指定で `--drm-la-url` が指定され、連結後の entry に `laURL` を
-///   載せられる DRM システム (ClearKey / Widevine) が 2 つ以上並ぶ
+/// - `--drm-la-url` が指定され、連結後の entry に `laURL` を載せられる DRM システム
+///   (ClearKey / Widevine) が 1 つも無い
+/// - `--drm-la-url` が指定され、連結後の entry に `laURL` を載せられる DRM システムが
+///   2 つ以上並ぶ (`--drm-system` 未指定)
+/// - `--drm-system` で選んだシステムの entry が連結後の entry に無い
 pub(crate) fn concatenate_content_protections(
     video: &[CmsfContentProtection],
     audio: &[CmsfContentProtection],
@@ -1438,6 +1441,125 @@ mod tests {
                 && message.contains("ClearKey")
                 && message.contains("Widevine"),
             "エラーが laURL の適用先を示すこと: {message}"
+        );
+    }
+
+    /// FairPlay だけの映像 track と Widevine の音声 track でも laURL を割り当てられること
+    ///
+    /// track 1 本では適用先が決まらないため、`build_content_protections` は laURL を載せずに
+    /// entry を返し、連結後の `concatenate_content_protections` が音声側の Widevine を見て
+    /// 割り当てる。
+    #[test]
+    fn a_license_url_is_assigned_after_concatenation() {
+        let kid = test_kid();
+        let fairplay = pssh(FAIRPLAY_SYSTEM_ID, 0, Vec::new(), b"fairplay");
+        let widevine = pssh(WIDEVINE_SYSTEM_ID, 0, Vec::new(), b"widevine");
+        let options = DrmOptions {
+            system: None,
+            la_url: Some(TEST_LA_URL),
+            cert_url: Some(TEST_CERT_URL),
+        };
+        let video = build_content_protections(
+            Some(&tenc(kid, *b"cenc")),
+            std::slice::from_ref(&fairplay),
+            options,
+            "cp-",
+        )
+        .expect("映像 track の entry を組み立てられること");
+        assert!(
+            video.content_protections[0].drm_system.la_url.is_none(),
+            "track 1 本では laURL を載せないこと"
+        );
+        let audio = build_content_protections(
+            Some(&tenc(kid, *b"cbcs")),
+            std::slice::from_ref(&widevine),
+            DrmOptions {
+                system: None,
+                la_url: None,
+                cert_url: None,
+            },
+            "cp-audio-",
+        )
+        .expect("音声 track の entry を組み立てられること");
+
+        let merged = concatenate_content_protections(
+            &video.content_protections,
+            &audio.content_protections,
+            options,
+        )
+        .expect("連結後の entry に laURL を割り当てられること");
+        assert_eq!(
+            merged.len(),
+            2,
+            "FairPlay と Widevine の 2 entry になること"
+        );
+        let fairplay_entry = merged
+            .iter()
+            .find(|entry| entry.drm_system.system_id == uuid_string(&FAIRPLAY_SYSTEM_ID))
+            .expect("FairPlay の entry があること");
+        assert!(
+            fairplay_entry.drm_system.la_url.is_none(),
+            "FairPlay の entry に laURL を載せないこと"
+        );
+        let widevine_entry = merged
+            .iter()
+            .find(|entry| entry.drm_system.system_id == uuid_string(&WIDEVINE_SYSTEM_ID))
+            .expect("Widevine の entry があること");
+        assert_eq!(
+            widevine_entry
+                .drm_system
+                .la_url
+                .as_ref()
+                .map(|url| url.url.as_str()),
+            Some(TEST_LA_URL),
+            "音声側の Widevine に laURL を載せること"
+        );
+    }
+
+    /// laURL は適用先が 1 システムに決まれば、未対応システムが混在していても載せられること
+    ///
+    /// ClearKey / Widevine 以外のシステムは laURL の適用先にしないため、適用先の数には
+    /// 数えない。
+    #[test]
+    fn unrelated_systems_do_not_block_the_license_url() {
+        /// PlayReady の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+        const PLAYREADY_SYSTEM_ID: [u8; 16] = [
+            0x9a, 0x04, 0xf0, 0x79, 0x98, 0x40, 0x42, 0x86, 0xab, 0x92, 0xe6, 0x5b, 0xe0, 0x88,
+            0x5f, 0x95,
+        ];
+
+        let kid = test_kid();
+        let widevine = pssh(WIDEVINE_SYSTEM_ID, 0, Vec::new(), b"widevine");
+        let playready = pssh(PLAYREADY_SYSTEM_ID, 0, Vec::new(), b"playready");
+        let options = DrmOptions {
+            system: None,
+            la_url: Some(TEST_LA_URL),
+            cert_url: None,
+        };
+        let outcome = build_content_protections(
+            Some(&tenc(kid, *b"cenc")),
+            &[widevine, playready],
+            options,
+            "cp-",
+        )
+        .expect("2 つの pssh から entry を組み立てられること");
+        let merged = concatenate_content_protections(&outcome.content_protections, &[], options)
+            .expect("適用先が Widevine 1 つに決まること");
+        let widevine_entry = merged
+            .iter()
+            .find(|entry| entry.drm_system.system_id == uuid_string(&WIDEVINE_SYSTEM_ID))
+            .expect("Widevine の entry があること");
+        assert!(
+            widevine_entry.drm_system.la_url.is_some(),
+            "Widevine に laURL を載せること"
+        );
+        let playready_entry = merged
+            .iter()
+            .find(|entry| entry.drm_system.system_id == uuid_string(&PLAYREADY_SYSTEM_ID))
+            .expect("PlayReady の entry があること");
+        assert!(
+            playready_entry.drm_system.la_url.is_none(),
+            "適用先でない entry に laURL を載せないこと"
         );
     }
 

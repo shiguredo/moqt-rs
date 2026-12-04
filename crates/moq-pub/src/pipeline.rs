@@ -14074,7 +14074,7 @@ mod tests {
                 "laURL の指定が無ければ載せないこと"
             );
 
-            // CatalogContext に渡した値をカタログ JSON にし、0470 の decode / encode を往復する
+            // CatalogContext に渡した値をカタログ JSON にし、decode / encode を往復する
             let context = CatalogContext {
                 namespace_text: "moq-example".to_string(),
                 track_name: config.track_name.clone(),
@@ -14195,7 +14195,7 @@ mod tests {
                 "pssh を持たない entry であること"
             );
 
-            // 0470 の decode は FairPlay の certURL を必須とするため、往復できること
+            // カタログの decode は FairPlay の certURL を必須とするため、往復できること
             let context = CatalogContext {
                 namespace_text: "moq-example".to_string(),
                 track_name: config.track_name.clone(),
@@ -14305,7 +14305,7 @@ mod tests {
                 "track が両方の entry を参照すること"
             );
 
-            // 0470 の decode / encode を往復する
+            // カタログの decode / encode を往復する
             let context = CatalogContext {
                 namespace_text: "moq-example".to_string(),
                 track_name: config.track_name.clone(),
@@ -14466,7 +14466,7 @@ mod tests {
                 "音声 track に FairPlay の entry を作らないこと"
             );
 
-            // 0470 の decode / encode を往復する
+            // カタログの decode / encode を往復する
             let context = CatalogContext {
                 namespace_text: "moq-example".to_string(),
                 track_name: config.track_name.clone(),

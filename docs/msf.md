@@ -159,12 +159,12 @@ publisher は保護された CMAF 映像 / 音声 track の `contentProtections`
 - 入力の `pssh` は `moov` 内のものだけを扱う。media segment のトップレベル / `moof` / `traf` の `pssh` は per-fragment の `pssh` として拒否する (LOCMAF-02 §13.2)
 - `pssh` ごとに 1 entry を作り、同じ system ID は先頭だけを使う。`defaultKID` は `tenc.default_kid`、`scheme` は `schm.scheme_type` を写す
 - ClearKey は `systemID` を `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` に固定し、`pssh` を持たない入力では `tenc.default_kid` から version 1 の PSSH box を合成する。合成は `--drm-system clearkey` を指定したときだけで、`pssh` が無い保護 track を `widevine` で受けた場合と、`--drm-system` も `--drm-cert-url` も指定しない場合は英語のエラーにする。Widevine は入力の `pssh` を必須とする (§4.1.1.4.5)
-- `--drm-la-url` を指定したときだけ `laURL` を `{ "url": ... }` で載せる。値は全購読者に配信されるためログとエラーメッセージに出さない。適用先は ClearKey / Widevine の entry だけであり、`--drm-system` が無いときは適用先が 1 システムに決まる場合だけ載せる。ClearKey / Widevine の entry が無い場合と、複数並ぶ場合は英語のエラーにする。FairPlay は `laURL` の適用先にせず、適用先のシステム数にも数えない
+- `--drm-la-url` を指定したときだけ `laURL` を `{ "url": ... }` で載せる。値は全購読者に配信されるためログとエラーメッセージに出さない。適用先は ClearKey / Widevine の entry だけであり、`--drm-system` が無いときは、映像と音声の entry を連結したうえで適用先が 1 システムに決まる場合だけ載せる。適用先が無い場合と、複数並ぶ場合は英語のエラーにする。FairPlay は `laURL` の適用先にせず、適用先のシステム数にも数えない
 - FairPlay は `--drm-cert-url` を指定したときだけ entry を作る。§4.1.1.4.3 が `certURL` を REQUIRED とするため、入力の FairPlay の `pssh` を再エンコードして Base64 にした `pssh` を残し、`pssh` が無ければ `pssh` を持たない entry にする (§4.1.1.4.5)。`systemID` は Table 4 の値、`defaultKID` は `tenc.default_kid`、`scheme` は `schm.scheme_type` を写す
   - `certURL` は `{ "url": ... }` で、FairPlay の entry にだけ載せる。FairPlay 以外の entry には載せず、FairPlay の entry に `laURL` は載せない
-  - `--drm-cert-url` は `--input-cmaf` 専用であり、映像 track にだけ適用する。`--input-cmaf-audio` 単独や他の入力との併用は英語のエラーにする
+  - `--drm-cert-url` は `--input-cmaf` 専用であり、映像 track にだけ適用する。`--input-cmaf-audio` 単独、`--input-mp4`、`--input-mp4-reencode`、入力の指定が無い場合は英語のエラーにする。`--input-cmaf` と `--input-cmaf-audio` を併用した場合は映像 track にだけ適用する
   - FairPlay の `pssh` があり `--drm-cert-url` が無い入力は英語のエラーにし、`--drm-cert-url` の指定を案内する。FairPlay は `--drm-system` の値にせず、`--drm-la-url` のシステム数にも数えない
-- 映像と音声のどちらも保護されていない入力に DRM のオプション (`--drm-system` / `--drm-la-url` / `--drm-cert-url`) を指定した場合は、警告を 1 回出して無視する。§4.1.2 により暗号化されていない track に `contentProtectionRefIDs` を載せない
+- 映像と音声のどちらも保護されていない入力に DRM のオプション (`--drm-system` / `--drm-la-url` / `--drm-cert-url`) を指定した場合は、警告を 1 回出して無視する。§4.1.2 により暗号化されていない track に `contentProtectionRefIDs` を載せない。`--drm-cert-url` は映像 track にだけ適用するため、映像 track が保護されていなければ音声 track が保護されていても警告して無視する
 - 音声 (`--input-cmaf-audio`) の保護 track も同じ規則で扱う。`enca` は `sinf` の `schm` と `schi.tenc` を持ち、`tenc.default_is_protected` が 1 であることを要求する。内側のコーデックは `sinf.frma` が示す `Opus` / `mp4a` に限る
 - 映像と音声の両方が保護されている場合、root の `contentProtections` は両方の entry を連結したものになる。各 track は自分の entry だけを参照する。同じ DRM システムなら `--drm-la-url` を両方の entry に載せられるが、`--drm-system` を指定せずに 2 つ以上の ClearKey / Widevine のシステムが並ぶ場合は英語のエラーにする (FairPlay はシステム数に数えない)
 

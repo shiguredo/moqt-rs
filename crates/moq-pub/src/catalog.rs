@@ -71,6 +71,7 @@ pub async fn send_catalog(params: CatalogParams<'_>) -> Result<Vec<u8>> {
         params.cat_tokens,
         params.content_protections,
     )?;
+    // ログは URL と pssh を出さない helper に一本化する
     log_catalog_sent(&catalog_json);
 
     publish_catalog_object(
@@ -341,13 +342,14 @@ mod tests {
         );
     }
 
-    /// カタログの送信ログに `certURL` / `laURL` / `pssh` の実値が出ないこと
+    /// カタログの送信ログの helper が `certURL` / `laURL` / `pssh` の実値出さないこと
     ///
     /// draft-ietf-moq-cmsf-01 §4.1.1.4.2〜§4.1.1.4.5 の URL と PSSH は認証トークンを含み
-    /// 得るため、カタログ JSON 全体ではなくバイト長だけをログに残す。カタログ JSON 自体には
-    /// 実値が入ることも確かめ、ログ側だけが伏せていることを固定する。
+    /// 得るため、カタログ JSON 全体ではなくバイト長だけをログに残す。`send_catalog` は
+    /// この helper だけを使ってログを出す。カタログ JSON 自体には実値が入ることも確かめ、
+    /// ログ側だけが伏せていることを固定する。
     #[test]
-    fn the_catalog_log_does_not_contain_urls_or_pssh_values() {
+    fn the_catalog_log_helper_does_not_contain_urls_or_pssh_values() {
         use shiguredo_moqt::msf::{
             CMSF_FAIRPLAY_SYSTEM_ID, CmsfContentProtection, CmsfDrmSystem, CmsfDrmUrl, CmsfScheme,
             MSF_VERSION, MsfCatalog, MsfCatalogDocument, MsfCompression,

@@ -378,8 +378,9 @@ impl ScannedCmaf {
 /// - 保護された sample entry の `schm` / `tenc` が無い、`tenc` の既定値が不正、
 ///   保護スキームが `cenc` / `cbcs` 以外である
 /// - 保護された track の Content Protection を組み立てられない (DRM システムが入力と
-///   `--drm-system` で決まらない、FairPlay の `pssh` を持つ、`--drm-la-url` を 1 つの
-///   システムに決められない)
+///   `--drm-system` で決まらない、FairPlay の `pssh` を持つ入力に `--drm-cert-url` が無い、
+///   `--drm-la-url` を track の中で 1 つのシステムに決められない)。映像と音声をまたぐ
+///   `--drm-la-url` の適用先は連結後に決めるため、ここではエラーにしない
 /// - `sgpd` / `sbgp` / `subs` を持つ、media segment のトップレベル / moof / traf に
 ///   `pssh` を持つ、chunk 内で KID か constant IV が変わる
 /// - segment の先頭 chunk の先頭 sample がキーフレームでない
