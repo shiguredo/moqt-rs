@@ -1,7 +1,7 @@
 # cmaf の prft で音声と映像を壁時計の時間軸に載せる
 
 - Created: 2026-11-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-04
 - Refreshed: 2026-12-03
@@ -194,3 +194,21 @@ ISO/IEC 14496-12:2022 §8.16.5 (Producer reference time box) の本文で次を�
 - `docs/msf.md` の CMSF の節に、prft の使い方を追記すること。
 - moq-codec の crate doc と `Cargo.toml` の description に、prft の組み立てと解析、flags の判定、NTP 形式の変換、換算を置くことが書かれていること。
 - `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+CMAF chunk の moof の前に prft を置き、live capture の cmaf を壁時計の時間軸に載せた。
+
+- `crates/moq-codec/src/prft.rs` を追加した。ISO/IEC 14496-12:2022 §8.16.5 の prft を box header 込みで組み立て・解析する。
+  - 組み立ては version 1 (media_time が 64 bit) / flags 24 の 32 バイトである。live capture は §8.16.5.1 の「For live-captured media, flags may be set to 24」に従う。
+  - 解析は version 0 と 1 を受け付け、size / type / version / 長さ / flags / reference_track_ID を検証する。
+  - RFC 5905 §6 の NTP timestamp との変換を持つ。秒は 1900-01-01 原点で、組み立ては切り捨て、解析は四捨五入にして秒未満の往復を一致させる。era の境界 (2036-02-07T06:28:16Z) で 1968〜2104 年を表せる。
+  - `wall_us = ntp_us + (pts − media_time) × 1,000,000 / timescale` の換算を持つ (128 bit 中間計算、`div_euclid`、i64 飽和)。
+- moq-pub は live capture の cmaf の chunk だけ、moof の前に prft を 1 つ置く。media_time はその chunk の tfdt、ntp_timestamp は tfdt を NTP 形式にした値、reference_track_ID は track の ID である。tfdt から決めるため、PUBLISH / 受信 SUBSCRIBE / FETCH で同じバイト列になる。`--input-mp4` / `--input-mp4-reencode` の cmaf には付けない。
+- moq-sub は Object をトップレベル box で分割するときに prft を解析し、組ごとの対応を返す。不正な prft (構造不一致、reference_track_ID の不一致、flags が 24 でない) は debug ログを出して prft なしとして扱う。
+  - track ごとの対応は `Arc<Mutex<...>>` で共有し、組の順に読み出し・更新・換算する。対応をまだ持たない組は `TimestampKind::MediaTime`、対応を持つ組は `TimestampKind::WallClock` にする。対応は新しい media_time のときだけ更新し、WallClock から MediaTime に戻らない。
+  - 音声は、壁時計の時刻が付いた sample で `lag_us = now − 壁時計の PTS` と `input_lag_us = 到着 − 壁時計の PTS` を catch-up の観測に渡し、`log_audio_end_to_end_lag` を出す。LOCMAF の sample は従来どおり 0 / None / MediaTime のままである。
+  - 録画は従来どおり media time で書く。
+  - `receive_input_lag_us` の引数を壁時計の時刻 (`Option<i64>`) と到着時刻に変え、LOC の判定を `loc_wall_clock_us` に移した。LOC の既存テストは `receive_input_lag_us(loc_wall_clock_us(...), arrival)` の合成に書き直し、期待値は変えていない。
+- `docs/msf.md` の CMSF の節に prft の使い方 (live capture だけ、値の決め方、受信側の引き継ぎ、Media Timeline を使わない理由) を追記した。moq-codec の crate doc と description に box の補助を置くことを追記した。
+- テスト: moq-codec の固定バイト列・NTP 全数往復・era 境界・不正 box の拒否、moq-pub の live capture だけ prft を持つことと経路間の同一バイト列、moq-sub の組ごとの prft 解析・状態の単調更新・WallClock への遷移・入力遅れの観測・LOC / LOCMAF の回帰を追加した。E2E の cmaf 往復も WallClock と遅延観測に更新した。
