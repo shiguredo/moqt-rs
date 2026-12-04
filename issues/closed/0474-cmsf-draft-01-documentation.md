@@ -1,7 +1,7 @@
 # README や SKILL.md などの文書に CMSF draft-01 対応を記載する
 
 - Created: 2026-11-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-04
 - Refreshed: 2026-12-03
@@ -148,3 +148,20 @@ CMSF 対応 (0467〜0472) が揃ったら、利用者向けの入口になる文
 - `docs/msf.md` の「ライブラリが提供する構築と選択」の節で、`msf::selection` が `loc` / `locmaf` / `cmaf` を扱い、保護された `cmaf` の track を選ばないことを書いていること。
 - 変更した Markdown と Rust のファイルに `prek run --files <変更ファイル>` を実行し、markdownlint-cli2 / trailing-whitespace / end-of-file-fixer が通ること。
 - `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+CMSF draft-01 を、利用者向けの入口になる文書と、対応仕様を名乗る crate doc / モジュール doc に載せた。
+
+- `README.md` の対応仕様に CMSF draft-01 の行を、MSF と LOCMAF の間に追加した。
+- `skills/shiguredo-moqt/SKILL.md` の description、特徴の対応仕様、モジュール構成の `msf` 行、準拠仕様の 4 か所に CMSF を加えた。準拠仕様の MSF の行を draft-02 とその URL に直した。
+  - 0467〜0470 で `src/` に追加された pub 項目を、実際のコミットの差分から拾って記載した。
+
+    `MsfPackaging::Cmaf`、`max_grp_sap_starting_type` / `max_obj_sap_starting_type`、`MsfTrack::stream_mapping` (`Result<Option<StreamMapping>, MessageError>`) と `StreamMapping` である。
+
+    `CmsfSapTypeRecord` と `CMSF_SAP_TYPE_EVENT_TYPE`、`MsfEventTimeline` との相互変換、`CmsfContentProtection` / `CmsfDrmSystem` / `CmsfDrmUrl` / `CmsfScheme`、`MsfCatalog::content_protections`、`content_protection_ref_ids`、`MsfCloneTrack` のフィールドも含む。
+  - 0467〜0470 の範囲外で食い違っていた `build_catalog_json` の 5 引数と、0472 後の `select_track` の述語も現行に合わせた。
+- `crates/README.md`、crate doc 4 ファイル、`src/msf.rs` / `src/lib.rs` のモジュール doc の準拠の文に `draft-ietf-moq-cmsf-01` を加えた。crate doc は「draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02、draft-ietf-moq-cmsf-01 に準拠し、draft-einarsson-moq-locmaf-02 の LOCMAF packaging にも準拠する。」に揃えた。
+- `docs/msf.md` の冒頭の対応仕様の文に CMSF と LOCMAF を加え、「ライブラリが提供する構築と選択」の `msf::selection` を `loc` / `locmaf` / `cmaf` と保護された `cmaf` の除外に合わせた。
+- `docs/missing-features.md` の対象仕様に CMSF を加え (LOCMAF は 0482 の方針どおり加えない)、initDataList の行を `track-property` 型の entry と loc の track の initRef の読み取りに絞り、5.12 / 5.14 / 6.5 を完了後の挙動に直し、6.13 に cmaf の録画も制限の対象外であることを追記した。第 3 節に、`crates/` から呼ばれない CMSF の公開 API (SAP starting type のフィールド、SAP Type timeline) の行を加えた。
+- 変更したファイルに `prek run --files` を実行し、markdownlint-cli2 / trailing-whitespace / end-of-file-fixer と cargo clippy / fmt が通ることを確認した。
