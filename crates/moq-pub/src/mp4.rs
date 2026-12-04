@@ -122,6 +122,11 @@ pub struct Mp4VideoReader {
     info: VideoTrackInfo,
     /// `PROP_VIDEO_CONFIG` に載せる設定データ (avcC / hvcC のレコード本体、AV1 は Sequence Header OBU)
     video_config: Vec<u8>,
+    /// 映像トラックの sample entry
+    ///
+    /// cmaf packaging では、この entry から init segment を作る。パススルー配信では元の
+    /// MP4 の entry をそのまま使う。
+    sample_entry: SampleEntry,
     /// 1 周分のメディア尺 (最終サンプルの timestamp + duration)
     loop_duration: u64,
     /// 周回を重ねた分のタイムスタンプ加算値
@@ -145,6 +150,25 @@ impl Mp4VideoReader {
     /// - av1C の config OBUs にも最初のキーフレームにも AV1 の Sequence Header が無い
     /// - 設定データに必要なパラメータセット (SPS / PPS / VPS) が無い
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_with_options(path, false)
+    }
+
+    /// cmaf packaging 用に MP4 ファイルを開く
+    ///
+    /// cmaf の init segment には track の sample entry を 1 つだけ載せられるため、
+    /// sample entry が 2 種類以上ある MP4 は開いた時点で拒否する。
+    pub fn open_for_cmaf<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_with_options(path, true)
+    }
+
+    /// MP4 ファイルを開いて映像トラックを検証する
+    ///
+    /// `require_single_sample_entry` が真なら、sample entry が 2 種類以上ある MP4 を
+    /// エラーにする。
+    fn open_with_options<P: AsRef<Path>>(
+        path: P,
+        require_single_sample_entry: bool,
+    ) -> Result<Self> {
         let path = path.as_ref();
         let (data, mut demuxer) = read_mp4_file(path)?;
 
@@ -186,8 +210,24 @@ impl Mp4VideoReader {
                     path.display()
                 )));
             }
-            if sample_entry.is_none() {
-                sample_entry = sample.sample_entry.cloned();
+            if let Some(entry) = sample.sample_entry {
+                match sample_entry.as_ref() {
+                    None => sample_entry = Some(SampleEntry::clone(entry)),
+                    Some(first) => {
+                        if first != entry {
+                            if require_single_sample_entry {
+                                return Err(Error::Other(format!(
+                                    "MP4 file '{}' has more than one video sample entry; cmaf packaging requires a single sample entry per track",
+                                    path.display()
+                                )));
+                            }
+                            tracing::warn!(
+                                "MP4 file '{}' has more than one video sample entry; passthrough publishing uses the first one",
+                                path.display()
+                            );
+                        }
+                    }
+                }
             }
             if sample.keyframe && first_keyframe_index.is_none() {
                 first_keyframe_index = Some(metas.len());
@@ -327,6 +367,7 @@ impl Mp4VideoReader {
                 timescale,
             },
             video_config,
+            sample_entry: entry,
             loop_duration,
             loop_offset: 0,
             loop_start: Instant::now(),
@@ -337,6 +378,13 @@ impl Mp4VideoReader {
     /// catalog 用の映像トラック情報を返す
     pub fn info(&self) -> &VideoTrackInfo {
         &self.info
+    }
+
+    /// 映像トラックの sample entry を返す
+    ///
+    /// cmaf packaging の init segment を作るために使う。
+    pub fn sample_entry(&self) -> &SampleEntry {
+        &self.sample_entry
     }
 
     /// 実時間ペーシングでフレームを供給する専用スレッドを開始する
@@ -857,6 +905,58 @@ mod tests {
         file.flush().expect("MP4 ファイルを書き込めること");
     }
 
+    /// 途中で sample entry が変わる MP4 ファイルを書き出す
+    ///
+    /// cmaf packaging は track の sample entry を 1 つだけ init segment に載せられるため、
+    /// 2 種類以上ある MP4 を拒否する。パススルー配信は警告して最初の entry を使う。
+    fn write_test_mp4_with_changing_entry(
+        path: &Path,
+        first_entry: &SampleEntry,
+        second_entry: &SampleEntry,
+        samples: &[(bool, u32, &[u8])],
+    ) {
+        let mut muxer = Mp4FileMuxer::new().expect("MP4 muxer を作成できること");
+        let initial_bytes = muxer.initial_boxes_bytes().to_vec();
+        let mut file = File::create(path).expect("MP4 ファイルを作成できること");
+        file.write_all(&initial_bytes)
+            .expect("初期ボックスを書き込めること");
+
+        let mut position = initial_bytes.len() as u64;
+        for (i, (keyframe, duration, data)) in samples.iter().enumerate() {
+            file.write_all(data)
+                .expect("サンプルデータを書き込めること");
+            let sample_entry = match i {
+                0 => Some(first_entry.clone()),
+                1 => Some(second_entry.clone()),
+                _ => None,
+            };
+            let sample = Sample {
+                track_kind: TrackKind::Video,
+                sample_entry,
+                keyframe: *keyframe,
+                timescale: NonZeroU32::new(90_000).expect("timescale は非ゼロであること"),
+                duration: *duration,
+                composition_time_offset: None,
+                data_offset: position,
+                data_size: data.len(),
+                encryption_info: None,
+            };
+            muxer
+                .append_sample(&sample)
+                .expect("サンプルを追加できること");
+            position += data.len() as u64;
+        }
+
+        let finalized = muxer.finalize().expect("MP4 をファイナライズできること");
+        for (offset, bytes) in finalized.offset_and_bytes_pairs() {
+            file.seek(SeekFrom::Start(offset))
+                .expect("ファイナライズ後の位置へ移動できること");
+            file.write_all(bytes)
+                .expect("ファイナライズ後のボックスを書き込めること");
+        }
+        file.flush().expect("MP4 ファイルを書き込めること");
+    }
+
     /// H.264 の avcC から PROP_VIDEO_CONFIG (AVCDecoderConfigurationRecord 本体) を取り出せること
     #[test]
     fn video_config_from_avc1_sample_entry() {
@@ -943,6 +1043,50 @@ mod tests {
             .expect("対応コーデックであること");
         assert_eq!(codec, Mp4VideoCodec::Av1);
         assert_eq!(config, AV1_CONFIG_OBUS, "config OBUs がそのまま返ること");
+    }
+
+    /// cmaf では sample entry が 2 種類以上ある MP4 を拒否し、パススルーは最初の entry で
+    /// 開くこと
+    ///
+    /// cmaf の init segment には track の sample entry を 1 つだけ載せられる。配信の途中で
+    /// entry が変わると init segment の差し替えが必要になり、本実装の範囲を超える。loc の
+    /// パススルーは従来どおり最初の entry を使って配信を続ける。
+    #[test]
+    fn reader_for_cmaf_rejects_multiple_sample_entries() {
+        let path = temp_path("cmaf-multiple-entries");
+        let first_entry = build_test_av01_entry();
+        let mut second_config_obus = AV1_CONFIG_OBUS.to_vec();
+        second_config_obus.push(0x00);
+        let second_entry = build_test_av01_entry_with_config_obus(&second_config_obus);
+        assert_ne!(
+            first_entry, second_entry,
+            "テスト用の 2 つの sample entry が異なること"
+        );
+        let samples: &[(bool, u32, &[u8])] = &[
+            (true, 3_000, AV1_CONFIG_OBUS),
+            (false, 3_000, &[0x32, 0x00]),
+        ];
+        write_test_mp4_with_changing_entry(&path, &first_entry, &second_entry, samples);
+
+        let Err(error) = Mp4VideoReader::open_for_cmaf(&path) else {
+            panic!("cmaf では sample entry が 2 種類以上ある MP4 を拒否すること");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("more than one video sample entry"),
+            "sample entry が複数あることが理由として分かること: {error}"
+        );
+
+        // パススルー配信は最初の entry を使って開けること
+        let reader = Mp4VideoReader::open(&path).expect("パススルーは警告して開けること");
+        assert_eq!(
+            reader.sample_entry(),
+            &first_entry,
+            "パススルーは最初の sample entry を使うこと"
+        );
+
+        std::fs::remove_file(&path).ok();
     }
 
     /// SPS / PPS を持たない avcC を拒否すること

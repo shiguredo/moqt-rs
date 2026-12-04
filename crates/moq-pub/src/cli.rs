@@ -66,6 +66,32 @@ impl AudioCodec {
     }
 }
 
+/// メディアの packaging 種別 (`--packaging` の値)
+///
+/// draft-ietf-moq-msf-02 §5.2.4 (Packaging) と draft-ietf-moq-cmsf-01 §3.5.1
+/// (CMAF packaging type) のうち、この publisher が `--packaging` で選べる値である。
+/// LOCMAF は `--input-cmaf` / `--input-cmaf-audio` が固定するため、この値集合には含めない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packaging {
+    /// LOC packaging
+    Loc,
+    /// CMAF packaging (draft-ietf-moq-cmsf-01)
+    Cmaf,
+}
+
+impl Packaging {
+    /// オプションの値を解釈する
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "loc" => Ok(Self::Loc),
+            "cmaf" => Ok(Self::Cmaf),
+            other => Err(format!(
+                "unknown packaging '{other}' (expected loc or cmaf)"
+            )),
+        }
+    }
+}
+
 /// 入力の DRM システム種別 (`--drm-system` の値)
 ///
 /// FairPlay は証明書サーバーの URL (`certURL`) を必要とするため、値を追加せずに
@@ -224,6 +250,12 @@ pub struct Config {
     /// 1 Subgroup にまとめ、`object` は 1 Object ごとに 1 Subgroup を開く。映像トラックの
     /// カタログ `packagingMetadata` に `streamMapping` として載せる (§5.2.5)。
     pub stream_mapping: StreamMapping,
+    /// メディアの packaging 種別
+    ///
+    /// `--packaging` の指定、無ければ `loc` である。`cmaf` では Object に 1 sample 分の
+    /// CMAF chunk (moof + mdat) を載せ、カタログに init segment を inline の
+    /// initDataList entry として載せる (draft-ietf-moq-cmsf-01 §3.1 / §3.3)。
+    pub packaging: Packaging,
 }
 
 /// `--datagram-max-size` の既定値 (bytes)
@@ -824,6 +856,20 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         }
     })?;
 
+    // `locmaf` は `--input-cmaf` / `--input-cmaf-audio` が固定する packaging であり、
+    // `--packaging` の値集合には含めない (LOCMAF は入力から CMAF Header を取るため)
+    let packaging_opt = noargs::opt("packaging")
+        .ty("TYPE")
+        .doc(
+            "Media packaging (loc | cmaf; default loc). cmaf sends one sample per Object as a \
+             CMAF chunk (moof + mdat) and carries the CMAF Header in the catalog initDataList. \
+             Cannot be used with --input-cmaf / --input-cmaf-audio (LOCMAF)",
+        )
+        .default("loc")
+        .take(&mut args);
+    let packaging_explicit = is_explicit(&packaging_opt);
+    let packaging: Packaging = packaging_opt.then(|o| Packaging::parse(o.value()))?;
+
     // --input-cmaf-audio だけを指定したときは音声だけを配信するため、映像キャプチャと映像
     // エンコーダを開かない。--input-cmaf と併用したときは映像トラックも配信する
     let cmaf_audio = input_cmaf_audio.is_some();
@@ -831,8 +877,10 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
     // --input-mp4 / --input-cmaf は映像トラックだけを配信するため、音声トラックは常に配信
     // しない。--input-cmaf-audio を併用したときだけ音声トラックを配信する
     let audio_enabled = !no_audio && input_mp4.is_none() && (input_cmaf.is_none() || cmaf_audio);
-    // LOCMAF の音声は常に subgroup 配送であり、datagram を使わない
-    let audio_datagram = !audio_subgroup && !cmaf_audio;
+    // LOCMAF と cmaf の音声は常に subgroup 配送であり、datagram を使わない。
+    // cmaf では Subgroup 0 に置く MUST があるため (draft-ietf-moq-msf-02 §6)、
+    // `--audio-subgroup` の指定がなくても subgroup で送る
+    let audio_datagram = !audio_subgroup && !cmaf_audio && packaging != Packaging::Cmaf;
 
     // 音声の CMAF 入力と MP4 の入力は排他である。`--input-mp4` の検証は映像の有効を
     // 前提にするため、`--input-cmaf-audio` が映像を無効にした状態で先に評価されると
@@ -841,6 +889,24 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         return Err(noargs::Error::other(
             &args,
             "--input-cmaf-audio and --input-mp4 / --input-mp4-reencode cannot be used together",
+        ));
+    }
+
+    // LOCMAF は入力を packaging として固定するため、`--packaging` と併用できない
+    // (draft-einarsson-moq-locmaf-02 §5)
+    if packaging_explicit && (input_cmaf.is_some() || input_cmaf_audio.is_some()) {
+        return Err(noargs::Error::other(
+            &args,
+            "--packaging cannot be used with --input-cmaf or --input-cmaf-audio (LOCMAF fixes the packaging to locmaf)",
+        ));
+    }
+    // cmaf は streamMapping を定義しないため、明示的な --stream-mapping と併用できない
+    // (draft-ietf-moq-cmsf-01 §3.5.1 は MSF の §6 に従い、packaging が定めない限り
+    // Subgroup 0 に置く SHOULD を定める)
+    if packaging == Packaging::Cmaf && stream_mapping_explicit {
+        return Err(noargs::Error::other(
+            &args,
+            "--stream-mapping cannot be used with --packaging cmaf (cmaf sends every Object in Subgroup 0)",
         ));
     }
 
@@ -1226,6 +1292,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         drm_la_url,
         drm_cert_url,
         stream_mapping,
+        packaging,
     }))
 }
 
@@ -1327,6 +1394,102 @@ mod tests {
         assert!(
             format!("{error:?}").contains("invalid --stream-mapping"),
             "不正値であることが理由として分かること: {error:?}"
+        );
+    }
+
+    /// `--packaging` の既定は loc である
+    ///
+    /// 既存の配信経路を変えないため、指定が無ければ LOC packaging を使う。
+    #[test]
+    fn packaging_defaults_to_loc() {
+        let config = parse_args(BASE_ARGS)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(config.packaging, Packaging::Loc, "既定は loc であること");
+    }
+
+    /// `--packaging cmaf` を指定すると cmaf になり、音声は datagram を使わない
+    ///
+    /// draft-ietf-moq-msf-02 §6 は packaging が定めない限り Object を Subgroup 0 に置く
+    /// SHOULD を定める。cmaf は音声も subgroup 配送にする。
+    #[test]
+    fn packaging_accepts_cmaf_and_forces_audio_subgroups() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--packaging", "cmaf"]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(config.packaging, Packaging::Cmaf, "cmaf を指定できること");
+        assert!(
+            !config.audio_datagram,
+            "cmaf の音声は datagram を使わないこと"
+        );
+    }
+
+    /// `--packaging` の値集合に locmaf を含めないこと
+    ///
+    /// LOCMAF は `--input-cmaf` / `--input-cmaf-audio` が入力から固定する packaging であり、
+    /// `--packaging` で選ぶと入力の CMAF Header と食い違いうる。
+    #[test]
+    fn packaging_rejects_locmaf() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--packaging", "locmaf"]);
+        let Err(error) = parse_args(&args) else {
+            panic!("locmaf は --packaging の値としてエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("unknown packaging"),
+            "不正値であることが理由として分かること: {error:?}"
+        );
+    }
+
+    /// `--input-cmaf` と明示した `--packaging` は併用できないこと
+    ///
+    /// `--input-cmaf` は packaging を locmaf に固定するため、`--packaging` と併用すると
+    /// どちらを優先するかを決められない。
+    #[test]
+    fn packaging_rejects_explicit_use_with_input_cmaf() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--input-cmaf", "/tmp/input.mp4", "--packaging", "cmaf"]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--input-cmaf と --packaging はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("--packaging cannot be used with --input-cmaf"),
+            "--input-cmaf と併用できないことが理由として分かること: {error:?}"
+        );
+    }
+
+    /// `--input-cmaf-audio` と明示した `--packaging` は併用できないこと
+    ///
+    /// 0480 が追加した `--input-cmaf-audio` も packaging を locmaf に固定する。
+    #[test]
+    fn packaging_rejects_explicit_use_with_input_cmaf_audio() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--input-cmaf-audio", "/tmp/audio.mp4", "--packaging", "loc"]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--input-cmaf-audio と --packaging はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("--packaging cannot be used with --input-cmaf"),
+            "--input-cmaf-audio と併用できないことが理由として分かること: {error:?}"
+        );
+    }
+
+    /// `--stream-mapping` を明示して `--packaging cmaf` と併用するとエラーになること
+    ///
+    /// cmaf は packaging が Stream への割り当てを定めず、すべての Object を Subgroup 0 に
+    /// 置くため、`--stream-mapping` の指定と両立しない。
+    #[test]
+    fn packaging_cmaf_rejects_explicit_stream_mapping() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--packaging", "cmaf", "--stream-mapping", "group"]);
+        let Err(error) = parse_args(&args) else {
+            panic!("cmaf と明示した --stream-mapping はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("--stream-mapping cannot be used with --packaging cmaf"),
+            "streamMapping と併用できないことが理由として分かること: {error:?}"
         );
     }
 

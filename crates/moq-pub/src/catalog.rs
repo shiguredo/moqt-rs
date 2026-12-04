@@ -15,7 +15,7 @@ use shiguredo_moqt::msf::catalog_builder::{
 use shiguredo_moqt::stream::subgroup::SubgroupIdMode;
 
 use crate::error::{Error, Result};
-use crate::stream_writer::SubgroupWriter;
+use crate::stream_writer::{SubgroupWriter, WriteObjectResult};
 use tokio_moq::moqt_client::{DataPlaneHandle, ObjectFilterOutcome};
 use tokio_moq::transport;
 
@@ -74,7 +74,7 @@ pub async fn send_catalog(params: CatalogParams<'_>) -> Result<Vec<u8>> {
     // ログは URL と pssh を出さない helper に一本化する
     log_catalog_sent(&catalog_json);
 
-    publish_catalog_object(
+    let result = publish_catalog_object(
         params.handle,
         params.data_plane,
         params.catalog_request_id,
@@ -83,18 +83,17 @@ pub async fn send_catalog(params: CatalogParams<'_>) -> Result<Vec<u8>> {
         &catalog_json,
         params.start_location,
     )
-    .await
-    .and_then(|outcome| {
-        if outcome == ObjectFilterOutcome::Skip {
-            // カタログがフィルタ不通過で届かないと subscriber は起動できないため、
-            // 静かに飲み込まずエラーとして報告する
-            Err(Error::Other(
-                "catalog object skipped by subscription filter".to_string(),
-            ))
-        } else {
-            Ok(())
-        }
-    })?;
+    .await;
+    if let Some(error) = result.error {
+        return Err(error);
+    }
+    if result.filter == Some(ObjectFilterOutcome::Skip) {
+        // カタログがフィルタ不通過で届かないと subscriber は起動できないため、
+        // 静かに飲み込まずエラーとして報告する
+        return Err(Error::Other(
+            "catalog object skipped by subscription filter".to_string(),
+        ));
+    }
 
     Ok(catalog_json)
 }
@@ -116,10 +115,12 @@ fn log_catalog_sent(catalog_json: &[u8]) {
 /// draft-ietf-moq-msf-02 §5 (Catalog) は「配信網の cache から落ちうる時間が過ぎたら
 /// publish し直す」を SHOULD とするため、呼び出し側が間隔を決める。
 ///
-/// 戻り値は購読フィルタの評価結果である。`ObjectFilterOutcome::Skip` はどの購読にも
-/// 届かなかったことを示す (draft-ietf-moq-transport-23 §3.3.1 (Location Filters) /
-/// §3.3.3 (Combining Filters))。送り直しでは Skip を正常系として扱い、同じ Location を
-/// 再送しないために Group ID だけを進める。
+/// 戻り値は購読フィルタの評価結果とワイヤ送信のエラーを分けた [`CatalogObjectResult`] で
+/// ある。`ObjectFilterOutcome::Skip` はどの購読にも届かなかったことを示す
+/// (draft-ietf-moq-transport-23 §3.3.1 (Location Filters) / §3.3.3 (Combining Filters))。
+/// 送り直しでは Skip を正常系として扱い、同じ Location を再送しないために Group ID だけを
+/// 進める。フィルタが Pass でも書き込みに失敗した場合、フィルタを通過した事実は
+/// 購読者の Largest Object の記録条件に影響するため、`filter` と `error` を分けて返す。
 pub async fn publish_catalog_object(
     handle: &transport::StreamHandle,
     data_plane: &DataPlaneHandle,
@@ -128,10 +129,10 @@ pub async fn publish_catalog_object(
     group_id: u64,
     catalog_json: &[u8],
     start_location: Option<Location>,
-) -> Result<ObjectFilterOutcome> {
+) -> CatalogObjectResult {
     // カタログを Subgroup Stream として送信する。Subgroup ID は 0 でなければならない
     // (draft-ietf-moq-msf-02 §5: すべてのカタログ更新は MOQT sub-group 0 に置く MUST)
-    let mut writer = SubgroupWriter::new(
+    let writer = SubgroupWriter::new(
         handle,
         data_plane,
         catalog_request_id,
@@ -143,11 +144,41 @@ pub async fn publish_catalog_object(
         false,
         start_location,
     )
-    .await?;
+    .await;
+    let mut writer = match writer {
+        Ok(writer) => writer,
+        Err(error) => {
+            return CatalogObjectResult {
+                filter: None,
+                error: Some(error),
+            };
+        }
+    };
     let empty_props = LocProperties::new();
-    let outcome = writer.write_object(catalog_json, &empty_props).await?;
-    writer.finish(start_location).await?;
-    Ok(outcome)
+    let write_result: WriteObjectResult = writer
+        .write_object_with_result(catalog_json, &empty_props)
+        .await;
+    // 書き込みが成功した場合だけ `finish` する (従来の挙動と同じ)。書き込みに失敗した
+    // stream は Session へ終端を通知済みであり、ここで `finish` を呼ぶと別の失敗が重なる
+    let finish_error = match write_result.error {
+        Some(_) => None,
+        None => writer.finish(start_location).await.err(),
+    };
+    CatalogObjectResult {
+        filter: write_result.outcome,
+        error: write_result.error.or(finish_error),
+    }
+}
+
+/// カタログ Object 1 つを送った結果
+///
+/// `filter` は購読フィルタの評価結果 (判定まで進まなかった場合は `None`) であり、
+/// `error` はワイヤ送信 (`finish` を含む) のエラーである。
+pub struct CatalogObjectResult {
+    /// 購読フィルタの評価結果
+    pub filter: Option<ObjectFilterOutcome>,
+    /// ワイヤ送信のエラー
+    pub error: Option<Error>,
 }
 
 /// FETCH に応答するときの方針
@@ -179,8 +210,13 @@ pub enum CatalogFetchResponse {
 /// Largest Object でもある。
 pub fn catalog_fetch_response(
     filter: Option<&LocationFilter>,
-    catalog: Location,
+    catalog: Option<Location>,
 ) -> CatalogFetchResponse {
+    // draft-ietf-moq-transport-23 §3.2: Object が 1 つも publish されていない track への
+    // FETCH は INVALID_RANGE で拒否する。cmaf ではカタログ確定前がこの状態になる
+    let Some(catalog) = catalog else {
+        return CatalogFetchResponse::InvalidRange;
+    };
     // フィルタ省略時は既定の start `{0, 0}` と End = Largest Object を使う (§3.2)
     let default_start = Location {
         group_id: 0,
@@ -227,7 +263,7 @@ mod tests {
             object_id: 0,
         };
         assert_eq!(
-            catalog_fetch_response(None, catalog),
+            catalog_fetch_response(None, Some(catalog)),
             CatalogFetchResponse::Object {
                 end_location: catalog
             }
@@ -253,7 +289,7 @@ mod tests {
             end_object: 0,
         };
         assert_eq!(
-            catalog_fetch_response(Some(&filter), catalog),
+            catalog_fetch_response(Some(&filter), Some(catalog)),
             CatalogFetchResponse::Object {
                 end_location: catalog
             }
@@ -281,7 +317,7 @@ mod tests {
             end_object: 1,
         };
         assert_eq!(
-            catalog_fetch_response(Some(&filter), catalog),
+            catalog_fetch_response(Some(&filter), Some(catalog)),
             CatalogFetchResponse::Empty {
                 end_location: Location {
                     group_id: 0,
@@ -309,7 +345,30 @@ mod tests {
             },
         };
         assert_eq!(
-            catalog_fetch_response(Some(&filter), catalog),
+            catalog_fetch_response(Some(&filter), Some(catalog)),
+            CatalogFetchResponse::InvalidRange
+        );
+    }
+
+    /// カタログがまだ 1 つも publish されていない場合は INVALID_RANGE にすること
+    ///
+    /// draft-ietf-moq-transport-23 §3.2 (Fetch): "If no Objects have been published for the
+    /// track ... the publisher MUST return FETCH_ERROR with error code INVALID_RANGE."
+    /// cmaf ではカタログの確定前がこの状態になる。
+    #[test]
+    fn catalog_fetch_without_a_published_catalog_is_invalid_range() {
+        assert_eq!(
+            catalog_fetch_response(None, None),
+            CatalogFetchResponse::InvalidRange
+        );
+        let filter = LocationFilter::AbsoluteStart {
+            start: Location {
+                group_id: 0,
+                object_id: 0,
+            },
+        };
+        assert_eq!(
+            catalog_fetch_response(Some(&filter), None),
             CatalogFetchResponse::InvalidRange
         );
     }
@@ -332,7 +391,7 @@ mod tests {
             end_object: 0,
         };
         assert_eq!(
-            catalog_fetch_response(Some(&filter), catalog),
+            catalog_fetch_response(Some(&filter), Some(catalog)),
             CatalogFetchResponse::Empty {
                 end_location: Location {
                     group_id: 1_759_999_999_999,

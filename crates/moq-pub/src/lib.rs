@@ -21,6 +21,7 @@ mod audio_capture;
 mod capture;
 mod catalog;
 mod cmaf;
+mod cmaf_packaging;
 mod datagram_writer;
 mod decoder;
 mod drm;

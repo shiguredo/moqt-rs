@@ -262,6 +262,23 @@ fn build_catalog(
                 track.init_ref = Some(VIDEO_INIT_DATA_ID.to_string());
                 init_data_list.push(inline_init_data(VIDEO_INIT_DATA_ID, init_segment));
             }
+            MsfPackaging::Cmaf => {
+                // draft-ietf-moq-cmsf-01 §3.1 (Initialization headers): cmaf の track は
+                // initRef を必須とし、参照先の initDataList entry の type は inline でなければ
+                // ならない。CMAF Header (ftyp + moov) を inline の entry で運ぶ。
+                // §3.5.1 は packagingMetadata を定めないため載せない。
+                track.framerate = v.fps.map(f64::from);
+                track.max_gop_duration = v.max_group_duration_ms;
+                track.max_group_duration = v.max_group_duration_ms;
+                let init_segment = v.init_segment.ok_or_else(|| {
+                    MessageError::InvalidCatalog(format!(
+                        "track '{}' with packaging 'cmaf' MUST carry the CMAF Header",
+                        v.track_name
+                    ))
+                })?;
+                track.init_ref = Some(VIDEO_INIT_DATA_ID.to_string());
+                init_data_list.push(inline_init_data(VIDEO_INIT_DATA_ID, init_segment));
+            }
             other => {
                 return Err(MessageError::InvalidCatalog(format!(
                     "track '{}' uses packaging '{other:?}' which this catalog builder does not support",
@@ -305,6 +322,18 @@ fn build_catalog(
                 let init_segment = a.init_segment.ok_or_else(|| {
                     MessageError::InvalidCatalog(format!(
                         "track '{}' with packaging 'locmaf' MUST carry the CMAF Header",
+                        a.track_name
+                    ))
+                })?;
+                track.init_ref = Some(AUDIO_INIT_DATA_ID.to_string());
+                init_data_list.push(inline_init_data(AUDIO_INIT_DATA_ID, init_segment));
+            }
+            MsfPackaging::Cmaf => {
+                // draft-ietf-moq-cmsf-01 §3.1: 音声の cmaf の track も inline の initDataList
+                // entry を initRef から指す。packagingMetadata は載せない。
+                let init_segment = a.init_segment.ok_or_else(|| {
+                    MessageError::InvalidCatalog(format!(
+                        "track '{}' with packaging 'cmaf' MUST carry the CMAF Header",
                         a.track_name
                     ))
                 })?;
@@ -919,6 +948,138 @@ mod tests {
         assert!(
             catalog.init_data_list.is_empty(),
             "参照されない entry を載せないこと"
+        );
+    }
+
+    /// cmaf の track が inline の initDataList entry を initRef で指し、packagingMetadata を
+    /// 持たないこと
+    ///
+    /// draft-ietf-moq-cmsf-01 §3.1 (Initialization headers) は cmaf の track に initRef を
+    /// 必須とし、参照先の entry を inline に限る。cmaf の Object は LOC property を載せない
+    /// ため、Video Config / Audio Config を Object property で送る前提の entry も載せない。
+    /// §3.5.1 は packagingMetadata を定めないため、streamMapping も載せない。
+    #[test]
+    fn cmaf_tracks_reference_inline_init_data_without_packaging_metadata() {
+        let video_init_segment = b"ftypcmfcmoov-video";
+        let audio_init_segment = b"ftypcmfsmoov-audio";
+        let video = VideoTrackParams {
+            track_name: "video",
+            packaging: MsfPackaging::Cmaf,
+            init_segment: Some(video_init_segment),
+            namespace: "ns",
+            codec: TEST_AV1_CATALOG_CODEC_STRING,
+            width: 1920,
+            height: 1080,
+            fps: Some(30),
+            bitrate: 5_000,
+            max_group_duration_ms: Some(2_034),
+            stream_mapping: StreamMapping::Group,
+            // cmaf では Object に Video Config を載せないため、このフラグが真でも
+            // object-property の entry を載せない
+            video_config_in_objects: true,
+            content_protection_ref_ids: None,
+        };
+        let audio = AudioTrackParams {
+            track_name: "audio",
+            packaging: MsfPackaging::Cmaf,
+            init_segment: Some(audio_init_segment),
+            namespace: "ns",
+            codec: TEST_OPUS_CATALOG_CODEC_STRING,
+            samplerate: 48_000,
+            channel_config: "2",
+            bitrate: 128,
+            audio_config_in_objects: true,
+            content_protection_ref_ids: None,
+        };
+        let catalog = build_catalog(Some(&video), Some(&audio), TEST_SYNC, None, &[])
+            .expect("cmaf のカタログを構築できること");
+        let MsfCatalogDocument::Full(full) = catalog else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        for track in &full.tracks {
+            assert_eq!(
+                track.packaging,
+                MsfPackaging::Cmaf,
+                "track '{}' の packaging が cmaf であること",
+                track.name
+            );
+            assert!(
+                track.packaging_metadata.is_none(),
+                "cmaf は packagingMetadata を載せないこと: {}",
+                track.name
+            );
+        }
+        assert_eq!(
+            full.tracks[0].init_ref.as_deref(),
+            Some(VIDEO_INIT_DATA_ID),
+            "映像 track は inline の CMAF Header を指すこと"
+        );
+        assert_eq!(
+            full.tracks[1].init_ref.as_deref(),
+            Some(AUDIO_INIT_DATA_ID),
+            "音声 track は inline の CMAF Header を指すこと"
+        );
+        let entries: Vec<(&str, MsfInitDataKind, &[u8])> = full
+            .init_data_list
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.kind, entry.data.as_bytes()))
+            .collect();
+        assert_eq!(entries.len(), 2, "track ごとに 1 つの entry を持つこと");
+        assert_eq!(entries[0].0, VIDEO_INIT_DATA_ID);
+        assert_eq!(entries[0].1, MsfInitDataKind::Inline);
+        assert_eq!(entries[1].0, AUDIO_INIT_DATA_ID);
+        assert_eq!(entries[1].1, MsfInitDataKind::Inline);
+        assert!(
+            full.init_data_list
+                .iter()
+                .all(|entry| entry.kind != MsfInitDataKind::ObjectProperty),
+            "object-property の entry を載せないこと"
+        );
+        // ライブラリの検証 (cmaf の initRef が inline を指すこと、Base64 であること) を通る
+        let encoded = MsfCatalogDocument::Full(full)
+            .encode(MsfCompression::None)
+            .expect("encode できること");
+        let decoded = MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+            .expect("自分が出した cmaf のカタログを decode できること");
+        let MsfCatalogDocument::Full(full) = decoded else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        let video_entry = full
+            .init_data_list
+            .iter()
+            .find(|entry| entry.id == VIDEO_INIT_DATA_ID)
+            .expect("映像の inline entry があること");
+        assert_eq!(
+            Base64::decode_vec(&video_entry.data).expect("Base64 を decode できること"),
+            video_init_segment.to_vec(),
+            "映像の init segment が往復すること"
+        );
+    }
+
+    /// cmaf の track が CMAF Header を持たない場合はカタログを構築しないこと
+    ///
+    /// draft-ietf-moq-cmsf-01 §3.1 は cmaf の track に inline の initDataList entry を
+    /// MUST で要求するため、init segment が無いまま広告しない。
+    #[test]
+    fn cmaf_track_without_init_segment_is_rejected() {
+        let video = VideoTrackParams {
+            track_name: "video",
+            packaging: MsfPackaging::Cmaf,
+            init_segment: None,
+            namespace: "ns",
+            codec: TEST_AV1_CATALOG_CODEC_STRING,
+            width: 1920,
+            height: 1080,
+            fps: Some(30),
+            bitrate: 5_000,
+            max_group_duration_ms: None,
+            stream_mapping: StreamMapping::Group,
+            video_config_in_objects: false,
+            content_protection_ref_ids: None,
+        };
+        assert!(
+            build_catalog(Some(&video), None, TEST_SYNC, None, &[]).is_err(),
+            "init segment の無い cmaf の track はエラーになること"
         );
     }
 

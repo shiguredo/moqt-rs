@@ -93,6 +93,14 @@ cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --in
 # 音声は Opus のみ対応する
 cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-mp4-reencode input.mp4
 
+# カメラとマイクの live capture を cmaf packaging (CMSF) で配信する
+# 1 sample = 1 CMAF chunk = 1 Object として Subgroup 0 で送り、カタログの initDataList に
+# inline の init segment を載せる
+cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --packaging cmaf
+
+# MP4 ファイルの映像トラックを cmaf packaging で配信する (tfdt は入力のメディア時刻)
+cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-mp4 input.mp4 --packaging cmaf
+
 # fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で配信する
 # 1 segment = 1 Group、1 chunk = 1 Object として配信し、音声は配信しない。
 # trak が 1 つの映像専用ファイルを受け付ける (音声 track を持つファイルは起動時にエラーになる)。
@@ -165,6 +173,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--input-mp4-reencode` | | MP4 ファイルの音声 / 映像をデコードして再エンコード配信する (音声は Opus のみ、映像は AV1 / H.264 / H.265。解像度 / フレームレートは MP4 から自動検出する) |
 | `--input-cmaf` | | fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object。音声は配信せず、CMAF Header をカタログの inline の initDataList entry で運ぶ) |
 | `--input-cmaf-audio` | | fMP4 (CMAF) ファイルの音声トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object、常に subgroup 配送。単独で指定すると音声だけを配信し、`--input-cmaf` と併用すると映像と音声を 1 つのカタログで配信する)。保護された音声 track (`enca`) は復号せず、カタログに `contentProtections` と `contentProtectionRefIDs` を載せる |
+| `--packaging` | `loc` | 配信する packaging (`loc` / `cmaf`)。`cmaf` は CMSF の cmaf packaging であり、1 sample = 1 CMAF chunk = 1 Object として Subgroup 0 で送り、カタログの initDataList に inline の init segment を載せる。`locmaf` は指定できない (`--input-cmaf` / `--input-cmaf-audio` が選ぶ)。両入力との併用と `--stream-mapping` の明示指定はエラー |
 | `--drm-system` | | 入力 CMAF の DRM システム (`clearkey` / `widevine`)。`--input-cmaf` または `--input-cmaf-audio` が必須である。`pssh` を持たない保護 track は `--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から version 1 の PSSH box を合成する。Widevine は入力の `pssh` を必須とする |
 | `--drm-la-url` | | カタログの `drmSystem.laURL` に載せるライセンスサーバーの URL。`--input-cmaf` または `--input-cmaf-audio` が必須である。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーメッセージには値を出さない。ClearKey と Widevine の entry にだけ載せ、適用先のシステムが 1 つに決まらない入力では `--drm-system` で 1 つを選ぶ (FairPlay は適用先にせず、システム数にも数えない) |
 | `--drm-cert-url` | | カタログの FairPlay の `drmSystem.certURL` に載せる証明書サーバーの URL。`--input-cmaf` が必須である (`--input-cmaf-audio` 単独では指定できない)。入力の FairPlay の `pssh` があればその Base64 を残し、無ければ `pssh` を持たない entry を作る。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーメッセージには値を出さない |
@@ -223,6 +232,12 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 
 - `--drm-system` / `--drm-la-url` は `--input-cmaf` または `--input-cmaf-audio` との併用が必須である。他の入力 (入力の指定が無い場合を含む) と指定した場合はエラーになる
 - `--drm-cert-url` は `--input-cmaf` との併用が必須である。`--input-cmaf-audio` 単独、`--input-mp4`、`--input-mp4-reencode`、入力の指定が無い場合はエラーになる。`--input-cmaf` と `--input-cmaf-audio` を併用した場合は映像 track にだけ適用する
+- `--packaging cmaf` の制約
+  - `--input-cmaf` / `--input-cmaf-audio` との併用はエラーになる。両方の入力は LOCMAF packaging に固定される
+  - `--stream-mapping` を明示するとエラーになる。cmaf の Object はすべて Subgroup 0 に置く
+  - 音声は `--audio-subgroup` の指定がなくても subgroup で送る。`--datagram-max-size` と `--audio-redundancy` は警告ログを出して無視する
+  - 映像は 1 GOP = 1 Group、1 sample = 1 Object であり、Group はキーフレームで始まる。音声は 1 sample = 1 Object = 1 Group である
+  - カタログは、配信する track の最初の sample が揃うまで送らない。それまでの sample は保持し、保持量が上限を超えると英語のエラーで終了する
 - `--input-mp4` と併用できないオプション
   - `--video-codec`
   - `--width`

@@ -4,6 +4,7 @@
 //! sans-I/O な `shiguredo_moqt::session::core::Session` を駆動する
 //! [`tokio_moq::moqt_client::MoqtClient`] と結線する。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,14 +50,16 @@ use shiguredo_moqt::msf::catalog_builder::{
 use shiguredo_moqt::msf::group::{
     GopTracker, accepts_new_group_request, catalog_max_duration_ms, keyframe_interval_frames,
 };
+use shiguredo_mp4::boxes::SampleEntry;
 use shiguredo_video_device::VideoFrameOwned;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::audio_capture;
 use crate::capture;
 use crate::catalog;
-use crate::cli::{Config, VideoCodec};
+use crate::cli::{Config, Packaging, VideoCodec};
 use crate::cmaf::{CmafAudioReader, CmafVideoReader, LocmafInput};
+use crate::cmaf_packaging::{self, CMAF_TRACK_ID, ChunkWriter};
 use crate::datagram_writer::DatagramWriter;
 use crate::drm::{self, DrmOptions};
 use shiguredo_moqt::playout::publish_catch_up::{
@@ -553,6 +556,504 @@ impl CatalogContext {
         )
         .map_err(Error::from)
     }
+}
+
+/// 送信できる状態のカタログ
+struct PublishedCatalog {
+    /// 最後に送ったカタログ Object の Group ID
+    group_id: u64,
+    /// 送ったカタログ JSON
+    json: Vec<u8>,
+}
+
+/// カタログ Object を送出した結果
+///
+/// 購読フィルタの結果とワイヤ送信のエラーを分けて持つ。filter が Pass でも送信に失敗した
+/// 場合、購読者の Largest Object の記録条件には影響するため、結果を捨てられない。
+struct CatalogPublishResult {
+    /// PUBLISH 購読のフィルタ結果 (判定まで進まなかった場合は `None`)
+    publish_filter: Option<ObjectFilterOutcome>,
+    /// PUBLISH 側のワイヤ送信エラー
+    publish_error: Option<Error>,
+    /// 受信 SUBSCRIBE の購読のどれかでフィルタを通過したか
+    peer_filter_passed: bool,
+    /// 受信 SUBSCRIBE の購読のどれかに正常に送出したか
+    peer_delivered: bool,
+}
+
+impl CatalogPublishResult {
+    /// 何も送出しなかった結果
+    fn empty() -> Self {
+        Self {
+            publish_filter: None,
+            publish_error: None,
+            peer_filter_passed: false,
+            peer_delivered: false,
+        }
+    }
+
+    /// PUBLISH 側に正常に送出したか
+    ///
+    /// 正常な送出とは、フィルタが Pass で、Object の書き込みと `finish` が成功したことを
+    /// 指す。
+    fn publish_delivered(&self) -> bool {
+        self.publish_filter == Some(ObjectFilterOutcome::Pass) && self.publish_error.is_none()
+    }
+
+    /// 完全カタログを PUBLISH または受信 SUBSCRIBE の購読に正常に送出したか
+    fn delivered(&self) -> bool {
+        self.publish_delivered() || self.peer_delivered
+    }
+
+    /// PUBLISH または受信 SUBSCRIBE の購読のどれかでフィルタを通過したか
+    fn filter_passed(&self) -> bool {
+        self.publish_filter == Some(ObjectFilterOutcome::Pass) || self.peer_filter_passed
+    }
+}
+
+/// カタログの公開状態 (I/O を持たない)
+///
+/// cmaf ではカタログを配信開始時に確定せず、最初の sample が揃ってから確定する。
+/// そのため「送信できるカタログ (`published`)」「最後に公開した Location」「完全カタログの
+/// 初回送出が完了したか」を分けて持つ。loc も同じ型を使い、起動時の送信結果から
+/// 公開済みの状態で始める。
+struct CatalogPublication {
+    /// 送信できるカタログ (未確定の場合は `None`)
+    published: Option<PublishedCatalog>,
+    /// 最後に公開したカタログ Object の Location (未公開の場合は `None`)
+    location: Option<Location>,
+    /// 完全カタログの初回送出が完了したか
+    initially_delivered: bool,
+}
+
+impl CatalogPublication {
+    /// カタログ未確定の状態を作る (cmaf)
+    fn deferred() -> Self {
+        Self {
+            published: None,
+            location: None,
+            initially_delivered: false,
+        }
+    }
+
+    /// 起動時にカタログを送信済みの状態を作る (loc)
+    fn initial(group_id: u64, json: Vec<u8>, location: Location) -> Self {
+        Self {
+            published: Some(PublishedCatalog { group_id, json }),
+            location: Some(location),
+            initially_delivered: true,
+        }
+    }
+
+    /// カタログを確定する (Group ID の払い出しまでは済んでいる前提)
+    fn confirm(&mut self, group_id: u64, json: Vec<u8>) {
+        self.published = Some(PublishedCatalog { group_id, json });
+        self.location = None;
+        self.initially_delivered = false;
+    }
+
+    /// カタログを送信してよいか (送り直しと `cat_tokens_changed` の作り直しの判定)
+    fn can_republish(&self) -> bool {
+        self.published.is_some()
+    }
+
+    /// メディアの Object を公開できるか
+    ///
+    /// 完全カタログの初回送出が完了するまでは公開しない。`location` は filter 通過後に
+    /// 送信が失敗しても更新され得るため、location の有無ではなく初回送出の完了で判定する。
+    fn can_publish_media(&self) -> bool {
+        self.published.is_some() && self.initially_delivered
+    }
+
+    /// 送信できるカタログ JSON
+    fn json(&self) -> Option<&[u8]> {
+        self.published
+            .as_ref()
+            .map(|catalog| catalog.json.as_slice())
+    }
+
+    /// 次に送るカタログの Group ID の元になる、最後に送った Group ID
+    fn group_id(&self) -> Option<u64> {
+        self.published.as_ref().map(|catalog| catalog.group_id)
+    }
+
+    /// カタログ Object の送出結果を状態へ反映する
+    ///
+    /// `group_id` は今回の送出に使った Group ID である。
+    /// - `location` の更新規則は packaging で分ける
+    ///   - cmaf: PUBLISH または受信 SUBSCRIBE の購読フィルタが 1 つでも Pass なら更新する
+    ///     (session 層が Largest Object を記録する条件と揃える)
+    ///   - loc: PUBLISH 購読のフィルタが Pass で、かつ PUBLISH 側の送出エラーが無い場合だけ
+    ///     更新する (従来どおり)
+    /// - 完全カタログを正常に送出したら初回送出完了にする。再送で初めて成功した場合も同じ
+    fn record_publish_result(
+        &mut self,
+        packaging: Packaging,
+        group_id: u64,
+        result: &CatalogPublishResult,
+    ) {
+        let update_location = match packaging {
+            Packaging::Loc => result.publish_delivered(),
+            Packaging::Cmaf => result.filter_passed(),
+        };
+        if update_location {
+            self.location = Some(Location {
+                group_id,
+                object_id: 0,
+            });
+        }
+        if result.delivered() {
+            self.initially_delivered = true;
+        }
+    }
+}
+
+/// カタログの公開状態と、その組み立てに使う入力
+struct CatalogState {
+    /// カタログの組み立てに使う入力
+    context: CatalogContext,
+    /// 公開状態
+    publication: CatalogPublication,
+}
+
+impl CatalogState {
+    /// cmaf のカタログ状態を作る
+    fn deferred(context: CatalogContext) -> Self {
+        Self {
+            context,
+            publication: CatalogPublication::deferred(),
+        }
+    }
+
+    /// 送信できるカタログ JSON
+    fn json(&self) -> Option<&[u8]> {
+        self.publication.json()
+    }
+}
+
+/// カタログの track が使う packaging を返す
+///
+/// moq-pub は 1 つの配信で映像 / 音声に同じ packaging を使うため、先頭の track から決める。
+/// track が 1 つも無い場合はカタログを組み立てられないため、loc として扱う (呼び出し前に
+/// カタログの構築が成功していることが前提である)。
+fn catalog_packaging(context: &CatalogContext) -> Packaging {
+    let packaging = context
+        .video
+        .as_ref()
+        .map(|video| video.packaging)
+        .or_else(|| context.audio.as_ref().map(|audio| audio.packaging));
+    match packaging {
+        Some(MsfPackaging::Cmaf) => Packaging::Cmaf,
+        _ => Packaging::Loc,
+    }
+}
+
+/// cmaf のカタログ確定までの保持量の上限 (sample 数)
+///
+/// 映像の最初のキーフレームと音声の最初の sample が揃わないまま入力を読み続けないための
+/// 期限である。設定値から一意に導けないため定数にする。目安は 30 fps で 20 秒分である。
+const CMAF_MAX_BUFFERED_SAMPLES: usize = 600;
+
+/// cmaf のカタログ確定までの保持量の上限 (エンコード済み payload の合計バイト数)
+///
+/// metadata (Timestamp / sample entry / 組み立て後の moof + mdat) は含めない。
+const CMAF_MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
+
+/// cmaf のカタログ確定の契機と保持量の上限を判定する状態 (I/O を持たない)
+///
+/// 疑似キャプチャの入力とイベントの到着順は `run_publisher_loop` の `select!` で決まらず、
+/// モックも使えないため、判断だけを型に切り出して単体テストで固定する。
+struct CmafCatalogGate {
+    /// 映像 track を配信するか (最初のキーフレームを待つ)
+    video_required: bool,
+    /// 音声 track を配信するか (最初の sample を待つ)
+    audio_required: bool,
+    /// 映像の最初のキーフレームを保持したか
+    video_sample_recorded: bool,
+    /// 音声の最初の sample を保持したか
+    audio_sample_recorded: bool,
+    /// 保持している sample 数 (全 track の合計)
+    buffered_samples: usize,
+    /// 保持しているエンコード済み payload の合計バイト数
+    buffered_bytes: usize,
+}
+
+impl CmafCatalogGate {
+    /// 配信する track からゲートを作る
+    fn new(video_required: bool, audio_required: bool) -> Self {
+        Self {
+            video_required,
+            audio_required,
+            video_sample_recorded: false,
+            audio_sample_recorded: false,
+            buffered_samples: 0,
+            buffered_bytes: 0,
+        }
+    }
+
+    /// 映像 sample を保持するかを決め、保持する場合は保持量へ加算する
+    ///
+    /// 最初のキーフレームより前の sample は捨て、契機にも保持量にも数えない。戻り値が
+    /// `false` の sample は buffer へ積まない。
+    fn record_video_sample(&mut self, keyframe: bool, size: usize) -> Result<bool> {
+        if !self.video_sample_recorded {
+            if !keyframe {
+                // 先頭の映像 sample がキーフレームでない場合は捨てる。キーフレームが届かない
+                // まま入力が尽きた場合は確定できないため、呼び出し側がエラーにする
+                return Ok(false);
+            }
+            self.video_sample_recorded = true;
+        }
+        self.add_sample(size)?;
+        Ok(true)
+    }
+
+    /// 音声 sample を保持量へ加算する
+    fn record_audio_sample(&mut self, size: usize) -> Result<()> {
+        self.audio_sample_recorded = true;
+        self.add_sample(size)
+    }
+
+    /// 保持量を加算し、上限を超えていれば英語のエラーを返す
+    fn add_sample(&mut self, size: usize) -> Result<()> {
+        self.buffered_samples = self
+            .buffered_samples
+            .checked_add(1)
+            .ok_or_else(|| Error::Other("the CMAF sample buffer count overflowed".to_string()))?;
+        self.buffered_bytes = self
+            .buffered_bytes
+            .checked_add(size)
+            .ok_or_else(|| Error::Other("the CMAF sample buffer size overflowed".to_string()))?;
+        if self.buffered_samples > CMAF_MAX_BUFFERED_SAMPLES {
+            return Err(Error::Other(format!(
+                "cannot finalize the CMAF catalog: more than {CMAF_MAX_BUFFERED_SAMPLES} samples were buffered before the required initialization samples arrived"
+            )));
+        }
+        if self.buffered_bytes > CMAF_MAX_BUFFERED_BYTES {
+            return Err(Error::Other(format!(
+                "cannot finalize the CMAF catalog: more than {CMAF_MAX_BUFFERED_BYTES} bytes of samples were buffered before the required initialization samples arrived"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 有効な track の最初の保持 sample が揃ったか
+    fn is_ready(&self) -> bool {
+        (!self.video_required || self.video_sample_recorded)
+            && (!self.audio_required || self.audio_sample_recorded)
+    }
+
+    /// 保持量を 0 に戻す (カタログ公開後に buffer を送り終えたとき)
+    fn clear_buffered(&mut self) {
+        self.buffered_samples = 0;
+        self.buffered_bytes = 0;
+    }
+}
+
+/// cmaf のカタログ確定まで保持する 1 sample
+struct BufferedCmafSample {
+    /// エンコード済み payload
+    data: Vec<u8>,
+    /// キーフレームの Video Config (音声と非キーフレームでは `None`)
+    ///
+    /// カタログ公開後に保持 sample を送るとき、映像のキーフレームごとに sample entry を
+    /// 組み直して配信中の変化を検出する。保持した時点の Video Config を捨てると、
+    /// 組み直しが「Video Config が無い」エラーになり、AV1 / H.264 / H.265 の保持 sample を
+    /// 送出できなくなるため、値をそのまま保持する。
+    video_config: Option<Vec<u8>>,
+    /// LOC 経路で Timestamp として送る値 (tfdt の元になる)
+    timestamp: u64,
+    /// キーフレームかどうか
+    keyframe: bool,
+    /// 音声の 1 sample 分の尺 (マイクロ秒)。映像では 0
+    ///
+    /// カタログ公開後に音声の送出統計 (`AudioPublishCatchUp`) を記録するために使う。
+    duration_us: u64,
+}
+
+/// cmaf でカタログ確定まで保持する sample
+#[derive(Default)]
+struct CmafMediaBuffer {
+    /// 映像の保持 sample (元の順序)
+    video: VecDeque<BufferedCmafSample>,
+    /// 音声の保持 sample (元の順序)
+    audio: VecDeque<BufferedCmafSample>,
+}
+
+impl CmafMediaBuffer {
+    /// 保持している sample が 1 つも無いか
+    fn is_empty(&self) -> bool {
+        self.video.is_empty() && self.audio.is_empty()
+    }
+}
+
+/// cmaf の映像 track の組み立て状態
+struct CmafVideoTrack {
+    /// エンコーダの出力から sample entry を組み立てるか
+    ///
+    /// `--input-mp4` のパススルーは元の MP4 の sample entry を使うため `false` になる。
+    from_encoder: bool,
+    /// 使用する sample entry
+    ///
+    /// エンコーダ経路では最初のキーフレームが届くまで `None` である。
+    sample_entry: Option<SampleEntry>,
+    /// エンコーダ経路の codec
+    codec: VideoCodec,
+    /// tfdt / duration の timescale
+    timescale: u32,
+    /// trun に書く 1 sample 分の名目 duration
+    duration: u32,
+    /// chunk の組み立てと sequence_number / tfdt の追跡
+    writer: ChunkWriter,
+}
+
+/// cmaf の音声 track の組み立て状態
+struct CmafAudioTrack {
+    /// 使用する sample entry (エンコーダの設定から起動時に決まる)
+    sample_entry: SampleEntry,
+    /// tfdt / duration の timescale
+    timescale: u32,
+    /// trun に書く 1 sample 分の名目 duration
+    duration: u32,
+    /// chunk の組み立てと sequence_number / tfdt の追跡
+    writer: ChunkWriter,
+}
+
+/// cmaf の配信状態 (LOC / LOCMAF では `None`)
+struct CmafPublishState {
+    /// カタログ確定の契機と保持量の上限
+    gate: CmafCatalogGate,
+    /// カタログ確定まで保持する sample
+    buffer: CmafMediaBuffer,
+    /// 映像 track (映像を配信しない場合は `None`)
+    video: Option<CmafVideoTrack>,
+    /// 音声 track (音声を配信しない場合は `None`)
+    audio: Option<CmafAudioTrack>,
+}
+
+impl CmafPublishState {
+    /// cmaf の配信状態を組み立てる (packaging が loc / locmaf の場合は `None`)
+    ///
+    /// sample entry と timescale は、入力 MP4 のパススルーでは元の MP4 から、それ以外は
+    /// エンコーダの設定から決める。映像のエンコーダ経路の sample entry は最初のキーフレームが
+    /// 届くまで決まらないため、`None` のまま保持する。
+    fn new(
+        config: &Config,
+        inputs: &PreparedInputs,
+        video: &PreparedVideoEncoder,
+        audio: &PreparedAudioEncoder,
+    ) -> Result<Option<Self>> {
+        if config.packaging != Packaging::Cmaf {
+            return Ok(None);
+        }
+        let video_track = if config.video_enabled {
+            Some(new_cmaf_video_track(config, inputs, video)?)
+        } else {
+            None
+        };
+        let audio_track = if config.audio_enabled {
+            Some(new_cmaf_audio_track(config, audio)?)
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            gate: CmafCatalogGate::new(config.video_enabled, config.audio_enabled),
+            buffer: CmafMediaBuffer::default(),
+            video: video_track,
+            audio: audio_track,
+        }))
+    }
+}
+
+/// cmaf の映像 track の組み立て状態を作る
+fn new_cmaf_video_track(
+    config: &Config,
+    inputs: &PreparedInputs,
+    video: &PreparedVideoEncoder,
+) -> Result<CmafVideoTrack> {
+    if let Some(reader) = inputs.mp4_reader.as_ref() {
+        // `--input-mp4` のパススルーは元の MP4 の sample entry をそのまま使う
+        let info = reader.info();
+        let timescale = u32::try_from(info.timescale).map_err(|_| {
+            Error::Other(format!(
+                "the MP4 video timescale does not fit in the CMAF mdhd: {}",
+                info.timescale
+            ))
+        })?;
+        return Ok(CmafVideoTrack {
+            from_encoder: false,
+            sample_entry: Some(reader.sample_entry().clone()),
+            codec: config.video_codec,
+            timescale,
+            duration: cmaf_packaging::video_sample_duration(timescale, info.fps),
+            writer: ChunkWriter::new(CMAF_TRACK_ID),
+        });
+    }
+    if video.encoder.is_none() {
+        return Err(Error::Other(
+            "CMAF packaging requires a video encoder or an MP4 passthrough input".to_string(),
+        ));
+    }
+    // live capture は Unix epoch マイクロ秒を送るため timescale を 1,000,000 にする。
+    // 再エンコードは入力映像トラックの timescale を使う
+    let timescale = match video.reencode_timescale {
+        Some(timescale) => u32::try_from(timescale).map_err(|_| {
+            Error::Other(format!(
+                "the re-encode video timescale does not fit in the CMAF mdhd: {timescale}"
+            ))
+        })?,
+        None => 1_000_000,
+    };
+    Ok(CmafVideoTrack {
+        from_encoder: true,
+        sample_entry: None,
+        codec: config.video_codec,
+        timescale,
+        duration: cmaf_packaging::video_sample_duration(timescale, video.encode_fps),
+        writer: ChunkWriter::new(CMAF_TRACK_ID),
+    })
+}
+
+/// cmaf の音声 track の組み立て状態を作る
+fn new_cmaf_audio_track(config: &Config, audio: &PreparedAudioEncoder) -> Result<CmafAudioTrack> {
+    let samples_per_frame = audio.samples_per_frame.ok_or_else(|| {
+        Error::Other(
+            "CMAF packaging requires an audio encoder with a known samples-per-frame value"
+                .to_string(),
+        )
+    })?;
+    let audio_config = audio.config_bytes.as_deref().ok_or_else(|| {
+        Error::Other(
+            "the audio encoder did not provide its configuration for the CMAF sample entry"
+                .to_string(),
+        )
+    })?;
+    let sample_entry = cmaf_packaging::audio_sample_entry(
+        config.audio_codec,
+        audio_config,
+        AUDIO_SAMPLE_RATE,
+        AUDIO_CHANNELS,
+        config.audio_bitrate,
+    )?;
+    // live capture は 1,000,000、再エンコードは入力音声トラックの timescale を使う
+    let timescale = match audio.timescale {
+        Some(timescale) => u32::try_from(timescale).map_err(|_| {
+            Error::Other(format!(
+                "the audio timescale does not fit in the CMAF mdhd: {timescale}"
+            ))
+        })?,
+        None => 1_000_000,
+    };
+    Ok(CmafAudioTrack {
+        sample_entry,
+        timescale,
+        duration: cmaf_packaging::audio_sample_duration(
+            timescale,
+            AUDIO_SAMPLE_RATE,
+            samples_per_frame,
+        ),
+        writer: ChunkWriter::new(CMAF_TRACK_ID),
+    })
 }
 
 /// エンコーダ経路の映像トラックをカタログ用に組み立てる
@@ -1237,6 +1738,11 @@ struct PreparedInputs {
 /// 読み込みと検証はここで完了させ、後段はリーダーからサンプルを取り出すだけにする。
 fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
     let mp4_reader: Option<mp4::Mp4VideoReader> = match config.input_mp4.as_deref() {
+        // cmaf では sample entry を 1 つだけ載せられるため、2 種類以上ある MP4 は開いた
+        // 時点で拒否する
+        Some(path) if config.packaging == Packaging::Cmaf => {
+            Some(mp4::Mp4VideoReader::open_for_cmaf(path)?)
+        }
         Some(path) => Some(mp4::Mp4VideoReader::open(path)?),
         None => None,
     };
@@ -1420,10 +1926,10 @@ struct PublisherPipelineState<'a> {
     audio_timescale: &'a mut Option<u64>,
     audio_config: &'a mut Option<Vec<u8>>,
     handle: &'a mut StreamHandle,
-    catalog_group_id: &'a mut u64,
-    catalog_location: &'a mut Location,
-    catalog_context: &'a mut CatalogContext,
-    catalog_json: &'a mut Vec<u8>,
+    /// カタログの公開状態と組み立て入力
+    catalog: &'a mut CatalogState,
+    /// cmaf の配信状態 (LOC / LOCMAF では `None`)
+    cmaf: &'a mut Option<CmafPublishState>,
     video_input_rx: &'a mut tokio::sync::mpsc::Receiver<VideoInput>,
     audio_input_rx: &'a mut tokio::sync::mpsc::Receiver<AudioInput>,
     start: &'a mut Instant,
@@ -1637,9 +2143,7 @@ struct CatalogRepublishContext<'a> {
     handle: &'a mut StreamHandle,
     data_plane: &'a mut DataPlaneHandle,
     catalog_request_id: &'a mut u64,
-    catalog_json: &'a mut Vec<u8>,
-    catalog_group_id: &'a mut u64,
-    catalog_location: &'a mut Location,
+    catalog: &'a mut CatalogState,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     session_ended: &'a mut bool,
 }
@@ -1651,9 +2155,7 @@ async fn handle_catalog_republish(state: &mut PublisherPipelineState<'_>) -> Res
         handle: &mut *state.handle,
         data_plane: &mut *state.data_plane,
         catalog_request_id: &mut *state.catalog_request_id,
-        catalog_json: &mut *state.catalog_json,
-        catalog_group_id: &mut *state.catalog_group_id,
-        catalog_location: &mut *state.catalog_location,
+        catalog: &mut *state.catalog,
         peer_subscriptions: &mut *state.peer_subscriptions,
         session_ended: &mut *state.session_ended,
     };
@@ -1663,17 +2165,19 @@ async fn handle_catalog_republish(state: &mut PublisherPipelineState<'_>) -> Res
         handle,
         data_plane,
         catalog_request_id,
-        catalog_json,
-        catalog_group_id,
-        catalog_location,
+        catalog,
         peer_subscriptions,
         session_ended,
     } = context;
+    // cmaf ではカタログが確定するまで送り直さない
+    if !catalog.publication.can_republish() {
+        return Ok(LoopFlow::Continue);
+    }
     // 独立したカタログを新しい Group の先頭に置き直す
     // (draft-ietf-moq-msf-02 §5 (Catalog) / §6.1 (Group numbering))。
     // relay の cache から落ちる前に送り直すことで、配信開始後に購読を始めた相手も
     // cache のカタログを FETCH で取得できる。
-    let outcome = republish_catalog_at_next_group(
+    let mut result = republish_catalog_at_next_group(
         client,
         catalog_sink(
             client,
@@ -1685,39 +2189,89 @@ async fn handle_catalog_republish(state: &mut PublisherPipelineState<'_>) -> Res
         handle,
         data_plane,
         *catalog_request_id,
-        catalog_json,
-        catalog_group_id,
-        catalog_location,
+        catalog,
         peer_subscriptions,
     )
     .await;
-    match outcome {
-        Ok(_) => {}
-        Err(e) if is_transport_session_end(&e) => {
+    handle_catalog_publish_error(client, session_ended, result.publish_error.take()).await
+}
+
+/// カタログ送出のエラーの扱い
+///
+/// カタログの送出は、カタログの初回送出の確定 ([`finalize_cmaf_catalog`]) と、次の Group への
+/// 送り直し ([`handle_catalog_republish`]) の 2 か所から呼ばれる。どちらも同じ分類で扱う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogSendErrorKind {
+    /// エラーではない
+    None,
+    /// transport によるセッション終了。ループを抜ける
+    SessionEnded,
+    /// peer によるカタログの stream の終端。続ける
+    PeerStreamReset,
+    /// MOQT メッセージの encode / decode 失敗。終了コード付きで閉じる
+    MessageError,
+}
+
+/// カタログ送出のエラーを 3 分類へ写す (I/O を持たない)
+///
+/// draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection) の STOP_SENDING は
+/// 該当ストリームだけの終端であり、セッションは継続する。セッションの終了と、MOQT メッセージの
+/// 不正は区別して扱う。
+fn classify_catalog_send_error(publish_error: Option<&Error>) -> CatalogSendErrorKind {
+    let Some(e) = publish_error else {
+        return CatalogSendErrorKind::None;
+    };
+    if is_transport_session_end(e) {
+        return CatalogSendErrorKind::SessionEnded;
+    }
+    if is_peer_stream_reset(e) {
+        return CatalogSendErrorKind::PeerStreamReset;
+    }
+    CatalogSendErrorKind::MessageError
+}
+
+/// カタログ送出の PUBLISH 側エラーを [`classify_catalog_send_error`] の分類で扱う
+///
+/// - セッション終了: ループを抜ける (`session_ended` を立てる)
+/// - peer によるストリーム終端: ログを出して続ける
+/// - MOQT メッセージの encode / decode 失敗: 終了コード付きで閉じ、エラーを返す
+/// - エラーが無い: そのまま続ける
+async fn handle_catalog_publish_error(
+    client: &mut MoqtClient,
+    session_ended: &mut bool,
+    publish_error: Option<Error>,
+) -> Result<LoopFlow> {
+    let kind = classify_catalog_send_error(publish_error.as_ref());
+    let Some(e) = publish_error else {
+        return Ok(LoopFlow::Continue);
+    };
+    match kind {
+        CatalogSendErrorKind::SessionEnded => {
             tracing::info!("Session closed by transport");
             *session_ended = true;
-            return Ok(LoopFlow::Break);
+            Ok(LoopFlow::Break)
         }
-        Err(e) if is_peer_stream_reset(&e) => {
-            // peer がカタログの Subgroup stream を cancel した。送信前に採番は
-            // 進めてあるため、同じ Location を再送せず次の間隔で送り直す。
-            // `catalog::publish_catalog_object` 内の writer の `write_object` /
-            // `finish` は、失敗を返す前に Session へ終端を通知済みであり、
-            // writer を捨てても Session の追跡は終端される
+        CatalogSendErrorKind::PeerStreamReset => {
+            // peer がカタログの Subgroup stream を cancel した。送信前に採番は進めてあるため、
+            // 同じ Location を再送せず次の間隔で送り直す
             tracing::info!("Catalog subgroup stream was reset by peer; continuing");
+            Ok(LoopFlow::Continue)
         }
-        Err(e) => {
-            // MOQT メッセージの encode / decode 失敗は終了コード付きで閉じる
+        CatalogSendErrorKind::MessageError => {
             close_on_message_error(client, &e).await;
-            return Err(e);
+            Err(e)
         }
+        CatalogSendErrorKind::None => Ok(LoopFlow::Continue),
     }
-    Ok(LoopFlow::Continue)
 }
 
 struct VideoInputContext<'a> {
     config: &'a mut Config,
     namespace: &'a mut TrackNamespace,
+    /// カタログの公開状態 (cmaf のカタログ確定前はメディアを保持する)
+    catalog: &'a mut CatalogState,
+    /// cmaf の配信状態 (LOC / LOCMAF では `None`)
+    cmaf: &'a mut Option<CmafPublishState>,
     video_encoder: &'a mut Option<encoder::VideoEncoder>,
     video_timescale: &'a mut Option<u64>,
     reencode_video_timescale: &'a mut Option<u64>,
@@ -1868,6 +2422,9 @@ async fn begin_video_group(
         context.handle,
         context.data_plane,
     );
+    // cmaf の Object は Properties を載せないため、SUBGROUP_HEADER の PROPERTIES ビットを
+    // 立てない (draft-ietf-moq-cmsf-01 §3.3 / draft-ietf-moq-transport-23 §11.3.1)
+    let has_properties = context.config.packaging != Packaging::Cmaf;
     // 映像は 1 group = 1 unidirectional stream で送る
     // (draft-ietf-moq-loc-05 §4.2)。datagram 配送は音声トラックだけに
     // 指定でき、キーフレーム (IDR) が 1 QUIC datagram に収まらない
@@ -1910,7 +2467,7 @@ async fn begin_video_group(
                 SubgroupIdMode::Zero,
                 0,
                 DEFAULT_PUBLISHER_PRIORITY,
-                true,
+                has_properties,
                 context.client.subscription_filter_start(peer.request_id),
             )
             .await?;
@@ -1924,7 +2481,8 @@ async fn begin_video_group(
     }
     // has_properties は SUBGROUP_HEADER の PROPERTIES ビットに対応し、
     // ヘッダと全オブジェクトで一致が必須 (draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header))
-    // 映像ストリームには毎フレーム LOC プロパティを付与するため true を渡す
+    // LOC の映像ストリームには毎フレーム LOC プロパティを付与するため true を渡す。
+    // cmaf は Properties を載せないため false になる
     if context.config.stream_mapping == StreamMapping::Group {
         *context.current_video_writer = Some(
             SubgroupWriter::new(
@@ -1936,7 +2494,7 @@ async fn begin_video_group(
                 SubgroupIdMode::Zero,
                 0,
                 DEFAULT_PUBLISHER_PRIORITY,
-                true,
+                has_properties,
                 publish_start_location(
                     context.client,
                     context.video_publish_target.as_ref(),
@@ -2035,6 +2593,12 @@ async fn send_encoded_video_frames(
     encoded_frames: Vec<EncodedFrame>,
     mut observed_group_durations_us: std::vec::IntoIter<Option<u64>>,
 ) -> Result<()> {
+    if context.config.packaging == Packaging::Cmaf {
+        for ef in encoded_frames {
+            send_cmaf_video_frame(context, ef).await?;
+        }
+        return Ok(());
+    }
     for ef in encoded_frames {
         if ef.is_keyframe {
             begin_video_group(context, &mut observed_group_durations_us).await?;
@@ -2122,6 +2686,90 @@ async fn send_encoded_video_frames(
     Ok(())
 }
 
+/// cmaf の 1 sample 分の chunk を組み立て、PUBLISH / 購読者 / FETCH 用の保持へ配る
+///
+/// chunk のバイト列は 1 sample につき 1 回だけ組み立て、同じ Object を送るすべての経路で
+/// 同じものを使う。経路は PUBLISH の writer、受信 SUBSCRIBE の購読者、`media_cache` である。
+/// cmaf の Object は Properties を載せないため、`SubgroupWriter` には
+/// `has_properties: false` を渡して作られた writer を使う。
+async fn send_cmaf_video_frame(
+    context: &mut VideoInputContext<'_>,
+    ef: EncodedFrame,
+) -> Result<()> {
+    if context.config.stream_mapping != StreamMapping::Group {
+        return Err(Error::Other(
+            "cmaf packaging requires the group stream mapping".to_string(),
+        ));
+    }
+    {
+        let cmaf = context
+            .cmaf
+            .as_mut()
+            .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
+        record_cmaf_video_sample_entry(cmaf, &ef)?;
+    }
+    if ef.is_keyframe {
+        // Group の境界は CMAF Fragment の境界と一致させる。キーフレームで新しい Group を
+        // 開始し、先行ピクチャを持たない SAP type 1 の Object で始める
+        // (draft-ietf-moq-cmsf-01 §3.4)
+        let mut no_group_durations = Vec::<Option<u64>>::new().into_iter();
+        begin_video_group(context, &mut no_group_durations).await?;
+    }
+    let cmaf = context
+        .cmaf
+        .as_mut()
+        .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
+    let track = cmaf
+        .video
+        .as_mut()
+        .ok_or_else(|| Error::Other("CMAF video track is not configured".to_string()))?;
+    let duration = track.duration;
+    let (payload, _) = track
+        .writer
+        .write(&ef.data, duration, ef.is_keyframe, ef.timestamp)?;
+    let properties = LocProperties::new();
+    // PUBLISH の writer へ書き、フィルタを通過した Object だけを FETCH 用に保持する
+    if let Some(writer) = context.current_video_writer.as_mut() {
+        let location = writer.next_object_location();
+        let outcome = writer.write_object(&payload, &properties).await?;
+        if outcome == ObjectFilterOutcome::Pass {
+            context.media_cache.insert_without_properties(
+                context.namespace,
+                context.config.track_name.as_bytes(),
+                location,
+                &payload,
+            );
+        }
+    } else {
+        // peer の reset や session 移行で writer を閉じた後、同じ Group の残りを
+        // 中途半端に送らない。次のキーフレーム (Group の先頭) から再開する
+        tracing::debug!("Skipping a CMAF video sample without an open subgroup stream");
+        return Ok(());
+    }
+    // 受信 SUBSCRIBE の購読者にも同じ bytes を送る
+    for peer in context.peer_subscriptions.iter_mut() {
+        if peer.track != PublishedTrack::Video || peer.ended {
+            continue;
+        }
+        let Some(writer) = peer.writer.as_mut() else {
+            continue;
+        };
+        if let Err(e) = writer.write_object(&payload, &properties).await {
+            if is_peer_stream_reset(&e) {
+                tracing::info!(
+                    "Peer video stream was reset by peer; dropping the subscription: request_id={}",
+                    peer.request_id
+                );
+                peer.writer = None;
+                peer.ended = true;
+            } else {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_video_input_body(
     context: &mut VideoInputContext<'_>,
     video_input: VideoInput,
@@ -2139,7 +2787,86 @@ async fn run_video_input_body(
     // ことを示す。入力より出力が多いときに、その値を入力の単位へ戻すために使う
     let (encoded_frames, observed_group_durations_us) =
         encode_video_input_frames(context, video_input).await?;
+    // cmaf のカタログが確定して完全カタログの初回送出が完了するまでは、エンコードだけを
+    // 行って sample を保持する。映像は最初のキーフレームから保持し、Group の先頭を
+    // キーフレームにする
+    if context.config.packaging == Packaging::Cmaf
+        && !context.catalog.publication.can_publish_media()
+    {
+        return buffer_cmaf_video_frames(context, encoded_frames);
+    }
     send_encoded_video_frames(context, encoded_frames, observed_group_durations_us).await
+}
+
+/// cmaf の映像 sample をカタログ確定まで保持する
+///
+/// 最初のキーフレームより前の sample は捨てる。エンコーダ経路ではキーフレームごとに
+/// sample entry を組み直し、最初の sample entry から変わっていたらエラーにする。
+fn buffer_cmaf_video_frames(
+    context: &mut VideoInputContext<'_>,
+    encoded_frames: Vec<EncodedFrame>,
+) -> Result<()> {
+    let cmaf = context
+        .cmaf
+        .as_mut()
+        .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
+    for ef in encoded_frames {
+        record_cmaf_video_sample_entry(cmaf, &ef)?;
+        // キーフレームでない先頭 sample は `record_video_sample` が捨てる
+        if !cmaf
+            .gate
+            .record_video_sample(ef.is_keyframe, ef.data.len())?
+        {
+            continue;
+        }
+        cmaf.buffer.video.push_back(BufferedCmafSample {
+            data: ef.data,
+            video_config: ef.video_config,
+            timestamp: ef.timestamp,
+            keyframe: ef.is_keyframe,
+            duration_us: 0,
+        });
+    }
+    Ok(())
+}
+
+/// cmaf の映像 sample entry をキーフレームから組み直し、変化を検出する
+///
+/// `--input-mp4` のパススルーは元の MP4 の sample entry をそのまま使うため、組み直さない
+/// (組み直した entry は元の entry と一致しない)。配信中に entry が変わると init segment の
+/// 差し替えと購読側の再初期化が必要になり、本実装の範囲を超えるためエラーにする。
+fn record_cmaf_video_sample_entry(cmaf: &mut CmafPublishState, ef: &EncodedFrame) -> Result<()> {
+    let Some(track) = cmaf.video.as_mut() else {
+        return Ok(());
+    };
+    if !track.from_encoder || !ef.is_keyframe {
+        return Ok(());
+    }
+    let entry =
+        cmaf_packaging::video_sample_entry(track.codec, ef.video_config.as_deref(), &ef.data)?;
+    match track.sample_entry.as_ref() {
+        Some(initial) => ensure_cmaf_sample_entry_unchanged(initial, &entry),
+        None => {
+            track.sample_entry = Some(entry);
+            Ok(())
+        }
+    }
+}
+
+/// 配信中の sample entry が最初のものから変わっていないことを確かめる
+///
+/// `SampleEntry` は `PartialEq` を実装しているため、組み直した entry をそのまま比べられる。
+/// 変化を検出したら英語のエラーログを出してエラーを返す。
+fn ensure_cmaf_sample_entry_unchanged(initial: &SampleEntry, current: &SampleEntry) -> Result<()> {
+    if initial == current {
+        return Ok(());
+    }
+    tracing::error!(
+        "The CMAF sample entry changed while publishing; replacing the init segment is out of scope"
+    );
+    Err(Error::Other(
+        "the CMAF sample entry changed while publishing".to_string(),
+    ))
 }
 
 /// CMAF segment の先頭で LOCMAF の group を開始する
@@ -2393,6 +3120,8 @@ async fn handle_video_input(
     let mut context = VideoInputContext {
         config: &mut *state.config,
         namespace: &mut *state.namespace,
+        catalog: &mut *state.catalog,
+        cmaf: &mut *state.cmaf,
         video_encoder: &mut *state.video_encoder,
         video_timescale: &mut *state.video_timescale,
         reencode_video_timescale: &mut *state.reencode_video_timescale,
@@ -2416,6 +3145,13 @@ async fn handle_video_input(
     };
     let Some(video_input) = video_input else {
         tracing::info!("Video input channel closed");
+        // cmaf でカタログを確定できていないまま入力が尽きた場合、初期化に必要な sample を
+        // 揃えられないためメディアを公開せずに英語のエラーを返す
+        if state.config.packaging == Packaging::Cmaf && !state.catalog.publication.can_republish() {
+            return Err(Error::Other(
+                "video input ended before the CMAF catalog could be finalized".to_string(),
+            ));
+        }
         return Ok(LoopFlow::Break);
     };
     let outcome = run_video_input_body(&mut context, video_input).await;
@@ -2425,6 +3161,10 @@ async fn handle_video_input(
 struct AudioInputContext<'a> {
     config: &'a mut Config,
     namespace: &'a mut TrackNamespace,
+    /// カタログの公開状態 (cmaf のカタログ確定前はメディアを保持する)
+    catalog: &'a mut CatalogState,
+    /// cmaf の配信状態 (LOC / LOCMAF では `None`)
+    cmaf: &'a mut Option<CmafPublishState>,
     audio_encoder: &'a mut Option<AudioEncoder>,
     audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     audio_catch_up_logged_dropped_frames: &'a mut u64,
@@ -2458,6 +3198,10 @@ struct AudioInputContext<'a> {
 /// 音声入力が閉じたときの残余フレームの処理
 struct AudioFadeContext<'a> {
     config: &'a mut Config,
+    /// カタログの公開状態 (未公開のメディアを送出しないために使う)
+    catalog: &'a mut CatalogState,
+    /// cmaf の配信状態
+    cmaf: &'a mut Option<CmafPublishState>,
     audio_fade_pending: &'a mut Option<(Vec<i16>, u64)>,
     audio_encoder: &'a mut Option<AudioEncoder>,
     audio_config_sent: &'a mut bool,
@@ -2477,6 +3221,8 @@ struct AudioFadeContext<'a> {
 async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()> {
     let AudioFadeContext {
         config,
+        catalog,
+        cmaf,
         audio_fade_pending,
         audio_encoder,
         audio_config_sent,
@@ -2491,22 +3237,45 @@ async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()> {
         audio_config,
         client,
     } = context;
+    // カタログの初回送出が完了していない cmaf では、未公開のメディアを送出しない
+    if config.packaging == Packaging::Cmaf && !catalog.publication.can_publish_media() {
+        return Ok(());
+    }
     let Some((chunk, timestamp)) = audio_fade_pending.take() else {
         return Ok(());
     };
     let encoder = audio_encoder.as_mut().expect("audio encoder enabled");
     let encoded = encoder.encode(&chunk).await?;
-    let audio_config = if *audio_config_sent {
-        None
+    // cmaf は 1 sample を 1 chunk として組み立て、Properties を載せない。フェードの chunk も
+    // 同じ音声 track の組み立て状態 (sequence_number と直前の tfdt) の続きから組む
+    let (payload, properties) = if config.packaging == Packaging::Cmaf {
+        let cmaf = cmaf
+            .as_mut()
+            .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
+        let track = cmaf
+            .audio
+            .as_mut()
+            .ok_or_else(|| Error::Other("CMAF audio track is not configured".to_string()))?;
+        let duration = track.duration;
+        let (payload, _) = track.writer.write(&encoded, duration, true, timestamp)?;
+        (payload, LocProperties::new())
     } else {
-        audio_config.as_deref()
+        let audio_config = if *audio_config_sent {
+            None
+        } else {
+            audio_config.as_deref()
+        };
+        (
+            encoded,
+            build_audio_loc_properties(timestamp, *audio_timescale, audio_config),
+        )
     };
-    let properties = build_audio_loc_properties(timestamp, *audio_timescale, audio_config);
+    let has_properties = config.packaging != Packaging::Cmaf;
     // request 単位移行で side session へ移した track は、その session の
     // handle / data plane で Object を送る ([`publish_sink`])
     let (audio_handle, audio_data_plane) =
         publish_sink(audio_publish_target.as_ref(), handle, data_plane);
-    if config.audio_datagram {
+    if config.audio_datagram && has_properties {
         let mut writer = DatagramWriter::new(
             audio_handle,
             audio_data_plane,
@@ -2518,7 +3287,7 @@ async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()> {
             config.audio_redundancy,
         );
         let object_location = writer.next_object_location();
-        let outcome = writer.write_object(&encoded, &properties).await?;
+        let outcome = writer.write_object(&payload, &properties).await?;
         if outcome == ObjectFilterOutcome::Pass {
             *audio_config_sent = true;
             media_cache.insert(
@@ -2526,7 +3295,7 @@ async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()> {
                 AUDIO_TRACK_NAME.as_bytes(),
                 object_location,
                 &properties,
-                &encoded,
+                &payload,
             )?;
         }
     } else {
@@ -2540,21 +3309,30 @@ async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()> {
             SubgroupIdMode::Zero,
             0,
             DEFAULT_PUBLISHER_PRIORITY,
-            true,
+            has_properties,
             publish_start_location(client, audio_publish_target.as_ref(), audio_request_id),
         )
         .await?;
         let object_location = writer.next_object_location();
-        let outcome = writer.write_object(&encoded, &properties).await?;
+        let outcome = writer.write_object(&payload, &properties).await?;
         if outcome == ObjectFilterOutcome::Pass {
             *audio_config_sent = true;
-            media_cache.insert(
-                namespace,
-                AUDIO_TRACK_NAME.as_bytes(),
-                object_location,
-                &properties,
-                &encoded,
-            )?;
+            if has_properties {
+                media_cache.insert(
+                    namespace,
+                    AUDIO_TRACK_NAME.as_bytes(),
+                    object_location,
+                    &properties,
+                    &payload,
+                )?;
+            } else {
+                media_cache.insert_without_properties(
+                    namespace,
+                    AUDIO_TRACK_NAME.as_bytes(),
+                    object_location,
+                    &payload,
+                );
+            }
         }
         writer
             .finish(publish_start_location(
@@ -2571,6 +3349,8 @@ async fn finish_audio_input(context: &mut AudioInputContext<'_>) -> Result<()> {
     let AudioInputContext {
         config,
         namespace,
+        catalog,
+        cmaf,
         audio_encoder,
         audio_publish_catch_up: _,
         audio_catch_up_logged_dropped_frames: _,
@@ -2607,6 +3387,8 @@ async fn finish_audio_input(context: &mut AudioInputContext<'_>) -> Result<()> {
     // 最後の 1 フレームが失われるため、符号化してから閉じる
     let outcome = flush_audio_fade(AudioFadeContext {
         config,
+        catalog,
+        cmaf,
         audio_fade_pending,
         audio_encoder,
         audio_config_sent,
@@ -2632,6 +3414,10 @@ async fn finish_audio_input(context: &mut AudioInputContext<'_>) -> Result<()> {
 struct AudioProcessContext<'a> {
     config: &'a mut Config,
     namespace: &'a mut TrackNamespace,
+    /// カタログの公開状態 (cmaf のカタログ確定前はメディアを保持する)
+    catalog: &'a mut CatalogState,
+    /// cmaf の配信状態
+    cmaf: &'a mut Option<CmafPublishState>,
     audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     audio_catch_up_logged_dropped_frames: &'a mut u64,
     audio_timescale: &'a mut Option<u64>,
@@ -2711,15 +3497,36 @@ async fn send_audio_to_peer_datagram(
 }
 
 /// peer へ音声 Object を stream で送る
+struct AudioPeerStreamContext<'a> {
+    /// session の stream handle
+    handle: &'a mut StreamHandle,
+    /// data plane の handle
+    data_plane: &'a mut DataPlaneHandle,
+    /// 音声の Group ID
+    audio_group_id: &'a mut u64,
+    /// 購読フィルタの開始位置を引くための client
+    client: &'a mut MoqtClient,
+    /// 送信先の購読
+    peer: &'a mut PeerSubscription,
+    /// 送る Object の Properties (cmaf では空)
+    properties: &'a LocProperties,
+    /// Subgroup に Properties を載せるか (cmaf では偽)
+    has_properties: bool,
+}
+
 async fn send_audio_to_peer_stream(
-    handle: &mut StreamHandle,
-    data_plane: &mut DataPlaneHandle,
-    audio_group_id: &mut u64,
-    client: &mut MoqtClient,
-    peer: &mut PeerSubscription,
+    context: AudioPeerStreamContext<'_>,
     encoded: &[u8],
-    properties: &LocProperties,
 ) -> Result<()> {
+    let AudioPeerStreamContext {
+        handle,
+        data_plane,
+        audio_group_id,
+        client,
+        peer,
+        properties,
+        has_properties,
+    } = context;
     let writer_result = SubgroupWriter::new(
         handle,
         data_plane,
@@ -2729,7 +3536,7 @@ async fn send_audio_to_peer_stream(
         SubgroupIdMode::Zero,
         0,
         DEFAULT_PUBLISHER_PRIORITY,
-        true,
+        has_properties,
         client.subscription_filter_start(peer.request_id),
     )
     .await;
@@ -2789,6 +3596,9 @@ async fn send_audio_to_peer_subscriptions(
         data_plane,
         client,
     } = context;
+    // cmaf の Object は Properties を載せない。audio_config は LOC の Audio Config
+    // プロパティのための値であり、cmaf では使わない
+    let has_properties = config.packaging != Packaging::Cmaf;
     for peer in peer_subscriptions.iter_mut() {
         if peer.track != PublishedTrack::Audio || peer.ended {
             continue;
@@ -2798,9 +3608,12 @@ async fn send_audio_to_peer_subscriptions(
         } else {
             audio_config
         };
-        let peer_properties =
-            build_audio_loc_properties(timestamp, *audio_timescale, audio_config_for_peer);
-        if config.audio_datagram {
+        let peer_properties = if has_properties {
+            build_audio_loc_properties(timestamp, *audio_timescale, audio_config_for_peer)
+        } else {
+            LocProperties::new()
+        };
+        if config.audio_datagram && has_properties {
             send_audio_to_peer_datagram(
                 config,
                 handle,
@@ -2813,13 +3626,16 @@ async fn send_audio_to_peer_subscriptions(
             .await?;
         } else {
             send_audio_to_peer_stream(
-                handle,
-                data_plane,
-                audio_group_id,
-                client,
-                peer,
+                AudioPeerStreamContext {
+                    handle,
+                    data_plane,
+                    audio_group_id,
+                    client,
+                    peer,
+                    properties: &peer_properties,
+                    has_properties,
+                },
                 encoded,
-                &peer_properties,
             )
             .await?;
         }
@@ -2912,6 +3728,7 @@ async fn send_audio_stream(
     context: AudioStreamContext<'_>,
     encoded: &[u8],
     properties: &LocProperties,
+    has_properties: bool,
     send_timestamp_us: i64,
     send_duration_us: i64,
     is_reencode: bool,
@@ -2935,7 +3752,8 @@ async fn send_audio_stream(
         publish_start_location(client, audio_publish_target.as_ref(), audio_request_id);
     // has_properties は SUBGROUP_HEADER の PROPERTIES ビットに対応し、
     // ヘッダと全オブジェクトで一致が必須 (draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header))
-    // 音声ストリームには毎フレーム LOC プロパティを付与するため true を渡す
+    // LOC の音声ストリームは毎フレーム LOC プロパティを付与し、cmaf は Properties を
+    // 載せない
     // ストリームの生成と書き込みの待ち (backpressure) を含めて測る
     let queued_wall_clock_ms = wall_clock_now_us()? / 1_000;
     let mut writer = SubgroupWriter::new(
@@ -2947,7 +3765,7 @@ async fn send_audio_stream(
         SubgroupIdMode::Zero,
         0,
         DEFAULT_PUBLISHER_PRIORITY,
-        true,
+        has_properties,
         start_location,
     )
     .await?;
@@ -2955,13 +3773,22 @@ async fn send_audio_stream(
     let outcome = writer.write_object(encoded, properties).await?;
     if outcome == ObjectFilterOutcome::Pass {
         *audio_config_sent = true;
-        media_cache.insert(
-            namespace,
-            AUDIO_TRACK_NAME.as_bytes(),
-            object_location,
-            properties,
-            encoded,
-        )?;
+        if has_properties {
+            media_cache.insert(
+                namespace,
+                AUDIO_TRACK_NAME.as_bytes(),
+                object_location,
+                properties,
+                encoded,
+            )?;
+        } else {
+            media_cache.insert_without_properties(
+                namespace,
+                AUDIO_TRACK_NAME.as_bytes(),
+                object_location,
+                encoded,
+            );
+        }
     }
     writer
         .finish(publish_start_location(
@@ -3034,7 +3861,10 @@ async fn send_audio_object(
     } = context;
     let (_audio_handle, _audio_data_plane) =
         publish_sink(audio_publish_target.as_ref(), handle, data_plane);
-    if config.audio_datagram {
+    // cmaf の Object は Subgroup 0 に置く (draft-ietf-moq-msf-02 §6)。音声も datagram を
+    // 使わず subgroup で送り、Properties を載せない (draft-ietf-moq-cmsf-01 §3.3)
+    let has_properties = config.packaging != Packaging::Cmaf;
+    if config.audio_datagram && has_properties {
         send_audio_datagram(
             AudioDatagramContext {
                 config: &mut *config,
@@ -3071,6 +3901,7 @@ async fn send_audio_object(
             },
             encoded,
             properties,
+            has_properties,
             send_timestamp_us,
             send_duration_us,
             is_reencode,
@@ -3170,6 +4001,8 @@ async fn encode_audio_chunk(
 struct AudioDeliverContext<'a> {
     config: &'a mut Config,
     namespace: &'a mut TrackNamespace,
+    /// cmaf の配信状態 (chunk の組み立てに使う)
+    cmaf: &'a mut Option<CmafPublishState>,
     audio_config_sent: &'a mut bool,
     media_cache: &'a mut MediaCache,
     audio_publish_catch_up: &'a mut AudioPublishCatchUp,
@@ -3197,6 +4030,7 @@ async fn deliver_audio_chunk(
     let AudioDeliverContext {
         config,
         namespace,
+        cmaf,
         audio_config_sent,
         media_cache,
         audio_publish_catch_up,
@@ -3211,12 +4045,30 @@ async fn deliver_audio_chunk(
         audio_timescale,
         audio_config,
     } = context;
-    let audio_config = if *audio_config_sent {
-        None
+    // cmaf は 1 sample を 1 chunk として組み立て、Properties を載せない。chunk のバイト列は
+    // ここで 1 回だけ組み立て、PUBLISH / 受信 SUBSCRIBE / media_cache で同じものを使う
+    let (payload, properties) = if config.packaging == Packaging::Cmaf {
+        let cmaf = cmaf
+            .as_mut()
+            .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
+        let track = cmaf
+            .audio
+            .as_mut()
+            .ok_or_else(|| Error::Other("CMAF audio track is not configured".to_string()))?;
+        let duration = track.duration;
+        let (payload, _) = track.writer.write(encoded, duration, true, timestamp)?;
+        (Cow::Owned(payload), LocProperties::new())
     } else {
-        audio_config.as_deref()
+        let audio_config = if *audio_config_sent {
+            None
+        } else {
+            audio_config.as_deref()
+        };
+        (
+            Cow::Borrowed(encoded),
+            build_audio_loc_properties(timestamp, *audio_timescale, audio_config),
+        )
     };
-    let properties = build_audio_loc_properties(timestamp, *audio_timescale, audio_config);
     // LOC draft-ietf-moq-loc-05 §4.1 (Application with one audio track): 1 音声フレーム = 1 Object = 1 Group
     send_audio_object(
         AudioSendContext {
@@ -3232,7 +4084,7 @@ async fn deliver_audio_chunk(
             data_plane: &mut *data_plane,
             client: &mut *client,
         },
-        encoded,
+        &payload,
         &properties,
         send_timestamp_us,
         send_duration_us,
@@ -3247,6 +4099,7 @@ async fn deliver_audio_chunk(
     // モードの購読は 1 object = 1 stream で PUBLISH 側と同じ形で送る。
     // 送信統計 (`record_audio_send`) は PUBLISH 購読の Pass を基準に
     // するためここでは行わない
+    let is_cmaf = config.packaging == Packaging::Cmaf;
     let peer_context = AudioPeerContext {
         config: &mut *config,
         audio_timescale: &mut *audio_timescale,
@@ -3256,8 +4109,20 @@ async fn deliver_audio_chunk(
         data_plane: &mut *data_plane,
         client: &mut *client,
     };
-    send_audio_to_peer_subscriptions(peer_context, timestamp, audio_config, &properties, encoded)
-        .await?;
+    // cmaf の購読者には Audio Config を載せない (Properties 自体を載せない)
+    let peer_audio_config = if is_cmaf || *audio_config_sent {
+        None
+    } else {
+        audio_config.as_deref()
+    };
+    send_audio_to_peer_subscriptions(
+        peer_context,
+        timestamp,
+        peer_audio_config,
+        &properties,
+        &payload,
+    )
+    .await?;
     *audio_group_id = group_id::next_group_id(*audio_group_id)?;
     *audio_frame_count += 1;
     Ok(())
@@ -3327,6 +4192,8 @@ async fn process_audio_chunks(
     let AudioProcessContext {
         config,
         namespace,
+        catalog,
+        cmaf,
         audio_publish_catch_up,
         audio_catch_up_logged_dropped_frames,
         audio_timescale,
@@ -3388,10 +4255,27 @@ async fn process_audio_chunks(
         else {
             continue;
         };
+        // cmaf のカタログが確定して完全カタログの初回送出が完了するまでは、エンコード
+        // だけを行って sample を保持する。音声は 1 フレームを 1 sample とする
+        if config.packaging == Packaging::Cmaf && !catalog.publication.can_publish_media() {
+            let cmaf = cmaf.as_mut().ok_or_else(|| {
+                Error::Other("CMAF publishing state is not initialized".to_string())
+            })?;
+            cmaf.gate.record_audio_sample(encoded.len())?;
+            cmaf.buffer.audio.push_back(BufferedCmafSample {
+                data: encoded,
+                video_config: None,
+                timestamp,
+                keyframe: true,
+                duration_us,
+            });
+            continue;
+        }
         deliver_audio_chunk(
             AudioDeliverContext {
                 config: &mut *config,
                 namespace: &mut *namespace,
+                cmaf: &mut *cmaf,
                 audio_config_sent: &mut *audio_config_sent,
                 media_cache: &mut *media_cache,
                 audio_publish_catch_up: &mut *audio_publish_catch_up,
@@ -3611,6 +4495,8 @@ async fn run_audio_input_body(
     let AudioInputContext {
         config,
         namespace,
+        catalog,
+        cmaf,
         audio_encoder,
         audio_publish_catch_up,
         audio_catch_up_logged_dropped_frames,
@@ -3673,6 +4559,8 @@ async fn run_audio_input_body(
     let process_context = AudioProcessContext {
         config,
         namespace,
+        catalog,
+        cmaf,
         audio_publish_catch_up,
         audio_catch_up_logged_dropped_frames,
         audio_timescale,
@@ -3706,9 +4594,14 @@ async fn handle_audio_input(
     state: &mut PublisherPipelineState<'_>,
     audio_input: Option<AudioInput>,
 ) -> Result<LoopFlow> {
+    // 借用が重ならないよう、判定に使う値を context の構築より先に読む
+    let catalog_pending =
+        state.config.packaging == Packaging::Cmaf && !state.catalog.publication.can_republish();
     let mut context = AudioInputContext {
         config: &mut *state.config,
         namespace: &mut *state.namespace,
+        catalog: &mut *state.catalog,
+        cmaf: &mut *state.cmaf,
         audio_encoder: &mut *state.audio_encoder,
         audio_publish_catch_up: &mut *state.audio_publish_catch_up,
         audio_catch_up_logged_dropped_frames: &mut *state.audio_catch_up_logged_dropped_frames,
@@ -3737,6 +4630,13 @@ async fn handle_audio_input(
     };
     let Some(audio_input) = audio_input else {
         tracing::info!("Audio input channel closed");
+        // cmaf でカタログを確定できていないまま入力が尽きた場合、初期化に必要な sample を
+        // 揃えられないためメディアを公開せずに英語のエラーを返す
+        if catalog_pending {
+            return Err(Error::Other(
+                "audio input ended before the CMAF catalog could be finalized".to_string(),
+            ));
+        }
         finish_audio_input(&mut context).await?;
         return Ok(LoopFlow::Break);
     };
@@ -3782,9 +4682,7 @@ struct NextEventContext<'a> {
     config: &'a mut Config,
     namespace: &'a mut TrackNamespace,
     handle: &'a mut StreamHandle,
-    catalog_group_id: &'a mut u64,
-    catalog_location: &'a mut Location,
-    catalog_json: &'a mut Vec<u8>,
+    catalog: &'a mut CatalogState,
     started_video_group_id: &'a mut Option<u64>,
     current_video_writer: &'a mut Option<SubgroupWriter>,
     current_audio_writer: &'a mut Option<SubgroupWriter>,
@@ -3889,27 +4787,30 @@ async fn apply_republished_request(
             // 次の Group で送り直す
             // (draft-ietf-moq-msf-02 §5 (Catalog) /
             // §6.1 (Group numbering))
-            let sink = catalog_sink(
-                context.client,
-                context.catalog_publish_target.as_ref(),
-                context.handle,
-                context.data_plane,
-                *context.catalog_request_id,
-            );
-            if let Err(e) = republish_catalog_at_next_group(
-                context.client,
-                sink,
-                context.handle,
-                context.data_plane,
-                *context.catalog_request_id,
-                context.catalog_json,
-                context.catalog_group_id,
-                context.catalog_location,
-                context.peer_subscriptions,
-            )
-            .await
-            {
-                tracing::warn!("Failed to republish the catalog after re-issuing its PUBLISH: {e}");
+            // カタログ未確定 (cmaf の確定前) は送出を飛ばし、PUBLISH の張り直しだけを行う
+            if context.catalog.publication.can_republish() {
+                let sink = catalog_sink(
+                    context.client,
+                    context.catalog_publish_target.as_ref(),
+                    context.handle,
+                    context.data_plane,
+                    *context.catalog_request_id,
+                );
+                let result = republish_catalog_at_next_group(
+                    context.client,
+                    sink,
+                    context.handle,
+                    context.data_plane,
+                    *context.catalog_request_id,
+                    context.catalog,
+                    context.peer_subscriptions,
+                )
+                .await;
+                if let Some(e) = result.publish_error {
+                    tracing::warn!(
+                        "Failed to republish the catalog after re-issuing its PUBLISH: {e}"
+                    );
+                }
             }
         }
         Ok(PublishTrack::Audio) => {
@@ -4206,10 +5107,7 @@ async fn handle_publisher_request_event(
         context.client,
         request,
         context.config,
-        CatalogState {
-            json: context.catalog_json,
-            location: *context.catalog_location,
-        },
+        context.catalog,
         context.gop_tracker,
         *context.started_video_group_id,
         context.media_cache,
@@ -4229,8 +5127,9 @@ async fn handle_publisher_request_event(
         // 新しい Group で送り直す (draft-ietf-moq-msf-02 §5: 独立した
         // カタログは新しい Group の先頭に置く MUST)。次の定周期の
         // republish を待つと購読直後の相手にカタログが届かない
-        if accepted.track == PublishedTrack::Catalog
-            && let Err(e) = republish_catalog_at_next_group(
+        if accepted.track == PublishedTrack::Catalog && context.catalog.publication.can_republish()
+        {
+            let result = republish_catalog_at_next_group(
                 context.client,
                 catalog_sink(
                     context.client,
@@ -4242,14 +5141,15 @@ async fn handle_publisher_request_event(
                 context.handle,
                 context.data_plane,
                 *context.catalog_request_id,
-                context.catalog_json,
-                context.catalog_group_id,
-                context.catalog_location,
+                context.catalog,
                 context.peer_subscriptions,
             )
-            .await
-        {
-            tracing::warn!("Failed to send the catalog to a newly accepted peer subscription: {e}");
+            .await;
+            if let Some(e) = result.publish_error {
+                tracing::warn!(
+                    "Failed to send the catalog to a newly accepted peer subscription: {e}"
+                );
+            }
         }
     }
     Ok(false)
@@ -4351,7 +5251,21 @@ async fn handle_publisher_session_event(
                     // 送るのは現在のカタログ Object 1 つだけである。これが fill range に
                     // 入らない場合 (過去 Group だけを指す range など) は応答できないため
                     // reset で失敗を伝える
-                    let location = *context.catalog_location;
+                    let Some(location) = context.catalog.publication.location else {
+                        // カタログ未確定 (cmaf の確定前) は Largest Object が無い
+                        tracing::info!(
+                            "Rejecting catalog fill fetch before the catalog is published: request_id={request_id}"
+                        );
+                        reject_fill_fetch(context.client, request_id).await;
+                        return Ok(false);
+                    };
+                    let Some(catalog_json) = context.catalog.json() else {
+                        tracing::info!(
+                            "Rejecting catalog fill fetch without a catalog JSON: request_id={request_id}"
+                        );
+                        reject_fill_fetch(context.client, request_id).await;
+                        return Ok(false);
+                    };
                     if location < start || location > end {
                         tracing::info!(
                             "Rejecting catalog fill fetch outside the requested range: request_id={request_id}, location={:?}",
@@ -4364,7 +5278,7 @@ async fn handle_publisher_session_event(
                             request_id,
                             location.group_id,
                             location.object_id,
-                            context.catalog_json,
+                            catalog_json,
                             CATALOG_PUBLISHER_PRIORITY,
                         )
                         .await
@@ -4414,9 +5328,7 @@ async fn handle_notable_event(
         config: &mut *state.config,
         namespace: &mut *state.namespace,
         handle: &mut *state.handle,
-        catalog_group_id: &mut *state.catalog_group_id,
-        catalog_location: &mut *state.catalog_location,
-        catalog_json: &mut *state.catalog_json,
+        catalog: &mut *state.catalog,
         started_video_group_id: &mut *state.started_video_group_id,
         current_video_writer: &mut *state.current_video_writer,
         current_audio_writer: &mut *state.current_audio_writer,
@@ -4511,10 +5423,7 @@ struct MigrationResultContext<'a> {
     task_monitor: &'a mut tokio_metrics::TaskMonitor,
     config: &'a mut Config,
     handle: &'a mut StreamHandle,
-    catalog_group_id: &'a mut u64,
-    catalog_location: &'a mut Location,
-    catalog_context: &'a mut CatalogContext,
-    catalog_json: &'a mut Vec<u8>,
+    catalog: &'a mut CatalogState,
     current_video_writer: &'a mut Option<SubgroupWriter>,
     current_audio_writer: &'a mut Option<SubgroupWriter>,
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
@@ -4551,10 +5460,7 @@ async fn handle_migration_outcome(
         task_monitor: &mut *state.task_monitor,
         config: &mut *state.config,
         handle: &mut *state.handle,
-        catalog_group_id: &mut *state.catalog_group_id,
-        catalog_location: &mut *state.catalog_location,
-        catalog_context: &mut *state.catalog_context,
-        catalog_json: &mut *state.catalog_json,
+        catalog: &mut *state.catalog,
         current_video_writer: &mut *state.current_video_writer,
         current_audio_writer: &mut *state.current_audio_writer,
         locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
@@ -4733,10 +5639,16 @@ fn replace_with_migrated_session(
     // 移行先の cat が変わると catalog の track の authInfo を載せ替える必要がある
     // (draft-ietf-moq-msf-02 §5.2.42 (Authorization Info))。`config.url` を新しい URL に
     // 更新する前に比較する
-    if cat_tokens_changed(&context.config.url.cat_tokens, &url.cat_tokens) {
-        match context.catalog_context.json(&url.cat_tokens) {
+    // カタログ未確定 (cmaf の確定前) は作り直さない。確定時の手順が、その時点の
+    // `cat_tokens` で組み立てる
+    if context.catalog.publication.can_republish()
+        && cat_tokens_changed(&context.config.url.cat_tokens, &url.cat_tokens)
+    {
+        match context.catalog.context.json(&url.cat_tokens) {
             Ok(rebuilt) => {
-                *context.catalog_json = rebuilt;
+                if let Some(published) = context.catalog.publication.published.as_mut() {
+                    published.json = rebuilt;
+                }
                 tracing::info!(
                     "Rebuilt the MSF catalog for the migrated session's C4M authorization tokens"
                 );
@@ -4834,7 +5746,12 @@ async fn finish_old_session_after_replacement(
 ///
 /// draft-ietf-moq-msf-02 §5 (Catalog) / §6.1 (Group numbering)
 async fn republish_catalog_on_migrated_session(context: &mut MigrationResultContext<'_>) {
-    if let Err(e) = republish_catalog_at_next_group(
+    // カタログ未確定 (cmaf の確定前) はセッション移行後も未確定のまま続け、確定した時点で
+    // カタログを送る
+    if !context.catalog.publication.can_republish() {
+        return;
+    }
+    let result = republish_catalog_at_next_group(
         context.client,
         catalog_sink(
             context.client,
@@ -4846,22 +5763,18 @@ async fn republish_catalog_on_migrated_session(context: &mut MigrationResultCont
         context.handle,
         context.data_plane,
         *context.catalog_request_id,
-        context.catalog_json,
-        context.catalog_group_id,
-        context.catalog_location,
+        context.catalog,
         context.peer_subscriptions,
     )
-    .await
-    {
+    .await;
+    if let Some(e) = result.publish_error {
         tracing::warn!("Failed to republish the catalog on the new session: {e}");
     }
 }
 
 struct RequestMigrationContext<'a> {
     handle: &'a mut StreamHandle,
-    catalog_group_id: &'a mut u64,
-    catalog_location: &'a mut Location,
-    catalog_json: &'a mut Vec<u8>,
+    catalog: &'a mut CatalogState,
     current_video_writer: &'a mut Option<SubgroupWriter>,
     current_audio_writer: &'a mut Option<SubgroupWriter>,
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
@@ -4888,9 +5801,7 @@ async fn handle_request_migration_event(
 ) -> Result<LoopFlow> {
     let mut context = RequestMigrationContext {
         handle: &mut *state.handle,
-        catalog_group_id: &mut *state.catalog_group_id,
-        catalog_location: &mut *state.catalog_location,
-        catalog_json: &mut *state.catalog_json,
+        catalog: &mut *state.catalog,
         current_video_writer: &mut *state.current_video_writer,
         current_audio_writer: &mut *state.current_audio_writer,
         locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
@@ -5107,22 +6018,24 @@ async fn handle_migrated_catalog(
         context.data_plane,
         *context.catalog_request_id,
     );
-    if let Err(e) = republish_catalog_at_next_group(
-        context.client,
-        sink,
-        context.handle,
-        context.data_plane,
-        *context.catalog_request_id,
-        context.catalog_json,
-        context.catalog_group_id,
-        context.catalog_location,
-        context.peer_subscriptions,
-    )
-    .await
-    {
-        tracing::warn!(
-            "Failed to republish the catalog on the request migration side session: {e}"
-        );
+    // カタログ未確定 (cmaf の確定前) は side session でも未確定のまま続け、確定した時点で
+    // その時点の送り先へ送る
+    if context.catalog.publication.can_republish() {
+        let result = republish_catalog_at_next_group(
+            context.client,
+            sink,
+            context.handle,
+            context.data_plane,
+            *context.catalog_request_id,
+            context.catalog,
+            context.peer_subscriptions,
+        )
+        .await;
+        if let Some(e) = result.publish_error {
+            tracing::warn!(
+                "Failed to republish the catalog on the request migration side session: {e}"
+            );
+        }
     }
 }
 
@@ -5238,17 +6151,286 @@ fn log_side_session_event(url: &ServerUrl, event: SessionEvent) {
     }
 }
 
+/// cmaf で新しいメディア入力を読み出してよいか
+///
+/// カタログの確定前は、確定に必要な最初の sample を揃えるために読み出す。確定後は完全
+/// カタログの初回送出が完了するまで読み出さず、完了したら保持した sample を送ってから
+/// 再開する。`--input-mp4-reencode` は 1 つのリーダーが映像と音声を供給するため、両方の
+/// 分岐が同じ条件で止まる。
+fn cmaf_accepts_media_input(state: &PublisherPipelineState<'_>) -> bool {
+    state.cmaf.is_none()
+        || !state.catalog.publication.can_republish()
+        || state.catalog.publication.can_publish_media()
+}
+
+/// cmaf のカタログ確定と、保持した sample の送出を進める
+///
+/// ループの先頭で呼ぶ。カタログを確定できる sample が揃っていれば確定して送信し、初回送出が
+/// 完了していれば保持した sample を track ごとに元の順序で送る。
+async fn process_cmaf_pipeline(state: &mut PublisherPipelineState<'_>) -> Result<LoopFlow> {
+    if state.cmaf.is_none() {
+        return Ok(LoopFlow::Continue);
+    }
+    if !state.catalog.publication.can_republish()
+        && state.cmaf.as_ref().is_some_and(|cmaf| cmaf.gate.is_ready())
+        && let LoopFlow::Break = finalize_cmaf_catalog(state).await?
+    {
+        return Ok(LoopFlow::Break);
+    }
+    if state.catalog.publication.can_publish_media()
+        && state
+            .cmaf
+            .as_ref()
+            .is_some_and(|cmaf| !cmaf.buffer.is_empty())
+    {
+        return flush_cmaf_samples(state).await;
+    }
+    Ok(LoopFlow::Continue)
+}
+
+/// cmaf のカタログを確定して送信する
+///
+/// 手順は次のとおりである。
+/// 1. 最初の sample entry と timescale から track ごとの init segment を作り、
+///    [`CatalogContext`] の track へ設定する
+/// 2. [`CatalogContext::json`] でカタログ JSON を組み立てる
+/// 3. 起動時と同じく Group ID を払い出す
+/// 4. 現在の送り先 (`catalog_publish_target` / `catalog_request_id`) へカタログを送る
+///
+/// 1〜3 の失敗はカタログを組めないまま続けても購読者が起動できないため、英語のエラーで
+/// 終了する。4 の送出エラーは [`handle_catalog_publish_error`] と同じ 3 分類で扱う。
+async fn finalize_cmaf_catalog(state: &mut PublisherPipelineState<'_>) -> Result<LoopFlow> {
+    // 1. init segment を作り、カタログの track へ設定する
+    {
+        let cmaf = state
+            .cmaf
+            .as_ref()
+            .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
+        if let Some(track) = cmaf.video.as_ref() {
+            // 映像は最初のキーフレームを保持した時点で sample entry が決まっている
+            let entry = track.sample_entry.as_ref().ok_or_else(|| {
+                Error::Other(
+                    "the CMAF video sample entry is not available; the first keyframe is missing"
+                        .to_string(),
+                )
+            })?;
+            let init_segment = cmaf_packaging::init_segment(entry, track.timescale)?;
+            let video = state
+                .catalog
+                .context
+                .video
+                .as_mut()
+                .ok_or_else(|| Error::Other("the catalog has no video track".to_string()))?;
+            video.init_segment = Some(init_segment);
+        }
+        if let Some(track) = cmaf.audio.as_ref() {
+            let init_segment = cmaf_packaging::init_segment(&track.sample_entry, track.timescale)?;
+            let audio = state
+                .catalog
+                .context
+                .audio
+                .as_mut()
+                .ok_or_else(|| Error::Other("the catalog has no audio track".to_string()))?;
+            audio.init_segment = Some(init_segment);
+        }
+    }
+    // 2. その時点の cat_tokens でカタログ JSON を組み立てる
+    let catalog_json = state.catalog.context.json(&state.config.url.cat_tokens)?;
+    // 3. 起動時と同じ規則で最初の Group ID を払い出す
+    let catalog_group_id = group_id::allocate_initial_group_id()?;
+    state
+        .catalog
+        .publication
+        .confirm(catalog_group_id, catalog_json);
+    tracing::info!(
+        "Finalized the CMAF catalog at group {catalog_group_id} (video_init={}, audio_init={})",
+        state
+            .catalog
+            .context
+            .video
+            .as_ref()
+            .is_some_and(|video| video.init_segment.is_some()),
+        state
+            .catalog
+            .context
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.init_segment.is_some()),
+    );
+    // 4. その時点の送り先へ送る。確定前に request 単位移行で side session へ移っていても、
+    // `catalog_sink` が現在の送り先を選ぶ
+    let catalog_json = state
+        .catalog
+        .json()
+        .ok_or_else(|| Error::Other("the CMAF catalog is not confirmed".to_string()))?;
+    let result = republish_catalog_at_group(
+        state.client,
+        catalog_sink(
+            state.client,
+            state.catalog_publish_target.as_ref(),
+            state.handle,
+            state.data_plane,
+            *state.catalog_request_id,
+        ),
+        state.handle,
+        state.data_plane,
+        *state.catalog_request_id,
+        catalog_group_id,
+        catalog_json,
+        state.peer_subscriptions,
+    )
+    .await;
+    state
+        .catalog
+        .publication
+        .record_publish_result(Packaging::Cmaf, catalog_group_id, &result);
+    if result.delivered() {
+        tracing::info!("The initial CMAF catalog was delivered");
+    } else {
+        // 全購読で Skip した場合は location を更新しない。Skip はエラーにせず、定期再送や
+        // catalog の SUBSCRIBE 受理時の送り直しで初回送出の完了を待つ
+        tracing::debug!(
+            "The initial CMAF catalog was not delivered; waiting for a republish or a catalog subscription"
+        );
+    }
+    handle_catalog_publish_error(state.client, state.session_ended, result.publish_error).await
+}
+
+/// カタログ公開後に、保持した cmaf の sample を track ごとに元の順序で送る
+///
+/// 映像は最初の sample がキーフレームなので、最初に公開する Group もキーフレームから始まる。
+async fn flush_cmaf_samples(state: &mut PublisherPipelineState<'_>) -> Result<LoopFlow> {
+    let (video_samples, audio_samples) = {
+        let cmaf = state
+            .cmaf
+            .as_mut()
+            .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
+        (
+            std::mem::take(&mut cmaf.buffer.video),
+            std::mem::take(&mut cmaf.buffer.audio),
+        )
+    };
+
+    if !video_samples.is_empty() {
+        let frames: Vec<EncodedFrame> = video_samples
+            .into_iter()
+            .map(|sample| EncodedFrame {
+                data: sample.data,
+                is_keyframe: sample.keyframe,
+                timestamp: sample.timestamp,
+                video_config: sample.video_config,
+            })
+            .collect();
+        let mut context = VideoInputContext {
+            config: &mut *state.config,
+            namespace: &mut *state.namespace,
+            catalog: &mut *state.catalog,
+            cmaf: &mut *state.cmaf,
+            video_encoder: &mut *state.video_encoder,
+            video_timescale: &mut *state.video_timescale,
+            reencode_video_timescale: &mut *state.reencode_video_timescale,
+            handle: &mut *state.handle,
+            video_group_id: &mut *state.video_group_id,
+            started_video_group_id: &mut *state.started_video_group_id,
+            current_video_writer: &mut *state.current_video_writer,
+            locmaf_group_state: &mut *state.locmaf_group_state,
+            video_object_id: &mut *state.video_object_id,
+            peer_subscriptions: &mut *state.peer_subscriptions,
+            gop_tracker: &mut *state.gop_tracker,
+            session_ended: &mut *state.session_ended,
+            video_clock: &mut *state.video_clock,
+            capture_residuals: &mut *state.capture_residuals,
+            pending_video_timestamps: &mut *state.pending_video_timestamps,
+            media_cache: &mut *state.media_cache,
+            video_publish_target: &mut *state.video_publish_target,
+            video_request_id: &mut *state.video_request_id,
+            data_plane: &mut *state.data_plane,
+            client: &mut *state.client,
+        };
+        let outcome = send_encoded_video_frames(&mut context, frames, Vec::new().into_iter()).await;
+        if let LoopFlow::Break = handle_video_input_outcome(&mut context, outcome).await? {
+            return Ok(LoopFlow::Break);
+        }
+    }
+
+    for sample in audio_samples {
+        let context = AudioDeliverContext {
+            config: &mut *state.config,
+            namespace: &mut *state.namespace,
+            cmaf: &mut *state.cmaf,
+            audio_config_sent: &mut *state.audio_config_sent,
+            media_cache: &mut *state.media_cache,
+            audio_publish_catch_up: &mut *state.audio_publish_catch_up,
+            audio_publish_target: &mut *state.audio_publish_target,
+            audio_request_id: &mut *state.audio_request_id,
+            audio_group_id: &mut *state.audio_group_id,
+            audio_frame_count: &mut *state.audio_frame_count,
+            handle: &mut *state.handle,
+            data_plane: &mut *state.data_plane,
+            client: &mut *state.client,
+            peer_subscriptions: &mut *state.peer_subscriptions,
+            audio_timescale: &mut *state.audio_timescale,
+            audio_config: &mut *state.audio_config,
+        };
+        let send_timestamp_us = i64::try_from(sample.timestamp).unwrap_or(i64::MAX);
+        let send_duration_us = i64::try_from(sample.duration_us).unwrap_or(i64::MAX);
+        let outcome = deliver_audio_chunk(
+            context,
+            &sample.data,
+            sample.timestamp,
+            send_timestamp_us,
+            send_duration_us,
+            false,
+        )
+        .await;
+        match outcome {
+            Ok(()) => {}
+            Err(e) if is_transport_session_end(&e) => {
+                tracing::info!("Session closed by transport");
+                *state.session_ended = true;
+                return Ok(LoopFlow::Break);
+            }
+            Err(e) if is_peer_stream_reset(&e) => {
+                // 該当の音声 stream だけを捨て、次の Group から再開する。保持していた残りの
+                // sample は同じ Group の途中になるため送らない
+                *state.audio_group_id = group_id::next_group_id(*state.audio_group_id)?;
+                *state.current_audio_writer = None;
+                tracing::info!(
+                    "Audio subgroup stream was reset by peer while flushing buffered CMAF samples; dropping the rest of the buffer"
+                );
+                break;
+            }
+            Err(e) => {
+                close_on_message_error(state.client, &e).await;
+                return Err(e);
+            }
+        }
+    }
+
+    if let Some(cmaf) = state.cmaf.as_mut() {
+        cmaf.gate.clear_buffered();
+    }
+    tracing::info!("Flushed the buffered CMAF samples");
+    Ok(LoopFlow::Continue)
+}
+
 async fn run_publisher_loop(mut state: PublisherPipelineState<'_>) -> Result<()> {
     'main: loop {
+        // cmaf のカタログ確定と、公開後に保持 sample を送る処理を先に進める。初回送出が
+        // 完了していない間はメディア入力の分岐を止めているため、ここで送り終えてから
+        // 新しい入力を読む
+        if let LoopFlow::Break = process_cmaf_pipeline(&mut state).await? {
+            break 'main;
+        }
         tokio::select! {
-            video_input = state.video_input_rx.recv(), if state.config.video_enabled => {
+            video_input = state.video_input_rx.recv(), if state.config.video_enabled && cmaf_accepts_media_input(&state) => {
                 match handle_video_input(&mut state, video_input).await {
                     Ok(LoopFlow::Continue) => {}
                     Ok(LoopFlow::Break) => break 'main,
                     Err(e) => return Err(e),
                 }
             }
-            audio_input = state.audio_input_rx.recv(), if state.config.audio_enabled => {
+            audio_input = state.audio_input_rx.recv(), if state.config.audio_enabled && cmaf_accepts_media_input(&state) => {
                 match handle_audio_input(&mut state, audio_input).await {
                     Ok(LoopFlow::Continue) => {}
                     Ok(LoopFlow::Break) => break 'main,
@@ -5546,20 +6728,6 @@ async fn connect_and_publish(
     })
 }
 
-/// 送信済みのカタログ
-struct PreparedCatalog {
-    /// カタログ track の Subgroup / Object 送信に使う session の handle
-    handle: StreamHandle,
-    /// カタログの最初の Group ID
-    group_id: u64,
-    /// カタログの Location
-    location: Location,
-    /// カタログの組み立てに使う入力
-    context: CatalogContext,
-    /// 送信したカタログ JSON
-    json: Vec<u8>,
-}
-
 /// カタログに載せる映像 / 音声トラック
 struct CatalogTracks {
     /// カタログに載せる映像トラック (映像を配信しない場合は `None`)
@@ -5612,7 +6780,7 @@ fn prepare_catalog_tracks(
             cert_url: config.drm_cert_url.as_deref(),
         },
     )?;
-    Ok(CatalogTracks {
+    let mut tracks = CatalogTracks {
         video: if let Some(reader) = inputs.cmaf_reader.as_ref() {
             // CMAF 入力は LOCMAF packaging で配信する。カタログには CMAF Header を
             // inline の initDataList entry として載せるため、init segment を保持する
@@ -5715,31 +6883,37 @@ fn prepare_catalog_tracks(
             })
         },
         content_protections,
-    })
+    };
+    // cmaf では init segment をカタログ確定時に設定するため、ここでは空にしておく。
+    // Object には Video Config / Audio Config を載せないため、object-property の initRef も
+    // 載せない (draft-ietf-moq-cmsf-01 §3.1 / §3.3)
+    if config.packaging == Packaging::Cmaf {
+        if let Some(video) = tracks.video.as_mut() {
+            video.packaging = MsfPackaging::Cmaf;
+            video.init_segment = None;
+            video.video_config_in_objects = false;
+        }
+        if let Some(audio) = tracks.audio.as_mut() {
+            audio.packaging = MsfPackaging::Cmaf;
+            audio.init_segment = None;
+            audio.audio_config_in_objects = false;
+        }
+    }
+    Ok(tracks)
 }
 
-/// MSF カタログを組み立てて送信する
-async fn prepare_catalog(
+/// カタログの組み立てに使う入力を、接続済みの publisher から組み立てる
+///
+/// `prepare_catalog_tracks` の結果を所有し、ループまで持ち越す。cmaf では init segment を
+/// カタログ確定時に設定するため、この時点では cmaf の track の init segment は空である。
+fn prepare_catalog_context(
     config: &Config,
     connected: &mut ConnectedPublisher,
     tracks: CatalogTracks,
-) -> Result<PreparedCatalog> {
-    // カタログの Group ID は 0 に固定しない。draft-ietf-moq-msf-02 §6.1 (Group numbering) は
-    // Track の Group ID を一意で単調増加とする MUST を課し、publisher の再起動時には
-    // 以前 publish したどの Group ID よりも大きい値から始める MUST を課す。同じ Track 名で
-    // 配信し直しても Group ID が衝突しないよう、Unix epoch ミリ秒から払い出す。
-    // 移行 (GOAWAY) では差し替えるため、handle は [`PublisherSetup`] が可変として保持する
-    let handle = connected.session.client.handle();
-    let catalog_group_id = group_id::allocate_initial_group_id()?;
-    // カタログの Location。FETCH 応答と fill fetch stream の範囲判定、FETCH_OK の
-    // LARGEST_OBJECT に使う。受信 SUBSCRIBE への SUBSCRIBE_OK には、この値を渡さない
-    let catalog_location = Location {
-        group_id: catalog_group_id,
-        object_id: 0,
-    };
+) -> CatalogContext {
     // カタログの組み立てに使う入力を保持する。GOAWAY 移行で移行先の cat が変わったときに
     // 同じ入力から authInfo を載せ替えるため、エンコーダ / MP4 リーダーではなく値を所有する
-    let catalog_context = CatalogContext {
+    CatalogContext {
         namespace_text: std::mem::take(&mut connected.namespace_text),
         track_name: config.track_name.clone(),
         // 音声と映像を同じ時間軸で再生するため、両トラックへ同じ値を載せる
@@ -5750,7 +6924,30 @@ async fn prepare_catalog(
         video: tracks.video,
         audio: tracks.audio,
         content_protections: tracks.content_protections,
+    }
+}
+
+/// loc の MSF カタログを組み立て、起動時に送信する
+///
+/// cmaf ではカタログを確定できないため、この関数を使わず [`CatalogState::deferred`] で
+/// 未確定の状態から始める。
+async fn prepare_catalog(
+    config: &Config,
+    connected: &mut ConnectedPublisher,
+    catalog_context: CatalogContext,
+) -> Result<CatalogState> {
+    // カタログの Group ID は 0 に固定しない。draft-ietf-moq-msf-02 §6.1 (Group numbering) は
+    // Track の Group ID を一意で単調増加とする MUST を課し、publisher の再起動時には
+    // 以前 publish したどの Group ID よりも大きい値から始める MUST を課す。同じ Track 名で
+    // 配信し直しても Group ID が衝突しないよう、Unix epoch ミリ秒から払い出す
+    let catalog_group_id = group_id::allocate_initial_group_id()?;
+    // カタログの Location。FETCH 応答と fill fetch stream の範囲判定、FETCH_OK の
+    // LARGEST_OBJECT に使う。受信 SUBSCRIBE への SUBSCRIBE_OK には、この値を渡さない
+    let catalog_location = Location {
+        group_id: catalog_group_id,
+        object_id: 0,
     };
+    let handle = connected.session.client.handle();
     // `cat` が指定された配信は、映像 / 音声の track に authInfo を載せる (§5.2.42)
     let catalog_json = catalog::send_catalog(catalog_params(
         &catalog_context,
@@ -5766,12 +6963,9 @@ async fn prepare_catalog(
     ))
     .await?;
 
-    Ok(PreparedCatalog {
-        handle,
-        group_id: catalog_group_id,
-        location: catalog_location,
+    Ok(CatalogState {
         context: catalog_context,
-        json: catalog_json,
+        publication: CatalogPublication::initial(catalog_group_id, catalog_json, catalog_location),
     })
 }
 
@@ -5934,6 +7128,11 @@ struct PreparedEncoders {
 ///
 /// `run` はこの値を [`PublisherSetup`] に保持し、ループと終了処理へ引き回す。
 struct PublisherLoopState {
+    /// 現在の session のストリーム開設用ハンドル
+    ///
+    /// cmaf ではカタログの確定前からメディアの送信に使うため、カタログではなくループが
+    /// 保持する。session を移行したときに差し替える
+    handle: StreamHandle,
     /// データループを開始した時刻
     start: Instant,
     /// 映像トラックの Group ID
@@ -6115,6 +7314,7 @@ impl PublisherLoopState {
             mpsc::channel::<RequestMigrationEvent>(REQUEST_MIGRATION_EVENT_CHANNEL_SIZE);
 
         Ok(Self {
+            handle: client.handle(),
             start: Instant::now(),
             video_group_id: group_id::allocate_initial_group_id()?,
             started_video_group_id: None,
@@ -6173,8 +7373,10 @@ struct PublisherSetup {
     loop_state: PublisherLoopState,
     /// 起動済みの入力タスク
     input_tasks: StartedInputTasks,
-    /// 送信済みのカタログ
-    catalog: PreparedCatalog,
+    /// カタログの公開状態と組み立て入力
+    catalog: CatalogState,
+    /// cmaf の配信状態 (LOC / LOCMAF では `None`)
+    cmaf: Option<CmafPublishState>,
     /// 準備済みのエンコーダ
     encoders: PreparedEncoders,
     /// 接続済みの session と namespace
@@ -6199,7 +7401,8 @@ impl PublisherSetup {
         shutdown_monitor: tokio_utils::ShutdownMonitor,
         connected: ConnectedPublisher,
         encoders: PreparedEncoders,
-        catalog: PreparedCatalog,
+        catalog: CatalogState,
+        cmaf: Option<CmafPublishState>,
         input_tasks: StartedInputTasks,
         locmaf_track_defaults: Option<LocmafTrackDefaults>,
         locmaf_audio_track_defaults: Option<LocmafTrackDefaults>,
@@ -6217,6 +7420,7 @@ impl PublisherSetup {
             loop_state,
             input_tasks,
             catalog,
+            cmaf,
             encoders,
             connected,
             config,
@@ -6255,11 +7459,9 @@ impl PublisherSetup {
             audio_samples_per_frame: &mut self.encoders.audio.samples_per_frame,
             audio_timescale: &mut self.encoders.audio.timescale,
             audio_config: &mut self.encoders.audio.config_bytes,
-            handle: &mut self.catalog.handle,
-            catalog_group_id: &mut self.catalog.group_id,
-            catalog_location: &mut self.catalog.location,
-            catalog_context: &mut self.catalog.context,
-            catalog_json: &mut self.catalog.json,
+            handle: &mut self.loop_state.handle,
+            catalog: &mut self.catalog,
+            cmaf: &mut self.cmaf,
             video_input_rx: &mut self.input_tasks.video_input_rx,
             audio_input_rx: &mut self.input_tasks.audio_input_rx,
             start: &mut self.loop_state.start,
@@ -6362,13 +7564,16 @@ pub async fn run(
 
     let audio = prepare_audio_encoder(&config, &inputs)?;
 
-    // 5. MSF カタログを送信する
-    let catalog = prepare_catalog(
-        &config,
-        &mut connected,
-        prepare_catalog_tracks(&config, &inputs, &video, &audio)?,
-    )
-    .await?;
+    // 5. MSF カタログを準備する。cmaf は最初の sample が届くまで確定できないため、
+    // 組み立て入力だけを用意してループへ渡し、確定はループの中で行う
+    let catalog_tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)?;
+    let catalog_context = prepare_catalog_context(&config, &mut connected, catalog_tracks);
+    let catalog = if config.packaging == Packaging::Cmaf {
+        CatalogState::deferred(catalog_context)
+    } else {
+        prepare_catalog(&config, &mut connected, catalog_context).await?
+    };
+    let cmaf = CmafPublishState::new(&config, &inputs, &video, &audio)?;
 
     // 6. 映像 / 音声入力を起動する
     //
@@ -6387,6 +7592,7 @@ pub async fn run(
         connected,
         PreparedEncoders { video, audio },
         catalog,
+        cmaf,
         input_tasks,
         locmaf_track_defaults,
         locmaf_audio_track_defaults,
@@ -6902,8 +8108,8 @@ async fn republish_catalog_at_group(
     catalog_group: u64,
     catalog_json: &[u8],
     peer_subscriptions: &[PeerSubscription],
-) -> Result<ObjectFilterOutcome> {
-    let outcome = catalog::publish_catalog_object(
+) -> CatalogPublishResult {
+    let publish = catalog::publish_catalog_object(
         sink.handle,
         sink.data_plane,
         catalog_request_id,
@@ -6912,7 +8118,18 @@ async fn republish_catalog_at_group(
         catalog_json,
         sink.start_location,
     )
-    .await?;
+    .await;
+    let mut result = CatalogPublishResult {
+        publish_filter: publish.filter,
+        publish_error: publish.error,
+        peer_filter_passed: false,
+        peer_delivered: false,
+    };
+    // PUBLISH 側の送出エラーがあれば、受信 SUBSCRIBE の購読者への送出を行わずに返す
+    // (従来の `.await?` と同じ順序)
+    if result.publish_error.is_some() {
+        return result;
+    }
     // 受信 SUBSCRIBE で確立した catalog 購読にも同じ Object を送る
     // (draft-ietf-moq-transport-23 §3.1 の "the publisher MUST send the Object once for each
     // matching subscription")。各購読は独立した stream で受けるため、同じ Group の先頭に
@@ -6921,7 +8138,7 @@ async fn republish_catalog_at_group(
         .iter()
         .filter(|peer| peer.track == PublishedTrack::Catalog && !peer.ended)
     {
-        if let Err(e) = catalog::publish_catalog_object(
+        let peer_result = catalog::publish_catalog_object(
             peer_handle,
             peer_data_plane,
             peer.request_id,
@@ -6930,40 +8147,54 @@ async fn republish_catalog_at_group(
             catalog_json,
             client.subscription_filter_start(peer.request_id),
         )
-        .await
-        {
+        .await;
+        if peer_result.filter == Some(ObjectFilterOutcome::Pass) {
+            result.peer_filter_passed = true;
+        }
+        if peer_result.filter == Some(ObjectFilterOutcome::Pass) && peer_result.error.is_none() {
+            result.peer_delivered = true;
+        }
+        if let Some(e) = peer_result.error {
             tracing::debug!(
                 "Failed to send the catalog to a peer subscription: request_id={}, {e}",
                 peer.request_id
             );
         }
     }
-    Ok(outcome)
+    result
 }
 
-/// カタログを次の Group で送り直し、送信できた場合は現在の Location を更新する
+/// カタログを次の Group で送り直し、送出結果を状態へ反映する
 ///
 /// Group ID は送信の成否によらず先に進める。同じ Location を 2 度送ると購読側で重複として
 /// 扱われ、失敗した Group を再送すると同じ Group の Object が二重に登録されうるためである
 /// (draft-ietf-moq-msf-02 §6.1 (Group numbering))。
-#[expect(
-    clippy::too_many_arguments,
-    reason = "main ループが持つ catalog 送出の状態と受信 SUBSCRIBE の一覧を渡すため"
-)]
 async fn republish_catalog_at_next_group(
     client: &MoqtClient,
     sink: CatalogSink<'_>,
     peer_handle: &StreamHandle,
     peer_data_plane: &DataPlaneHandle,
     catalog_request_id: u64,
-    catalog_json: &[u8],
-    catalog_group_id: &mut u64,
-    catalog_location: &mut Location,
+    catalog: &mut CatalogState,
     peer_subscriptions: &[PeerSubscription],
-) -> Result<ObjectFilterOutcome> {
-    let next_group_id = group_id::next_group_id(*catalog_group_id)?;
-    *catalog_group_id = next_group_id;
-    let published = republish_catalog_at_group(
+) -> CatalogPublishResult {
+    let Some(current_group_id) = catalog.publication.group_id() else {
+        // カタログが未確定のため送るものがない。呼び出し側が `can_republish` を確かめる
+        return CatalogPublishResult::empty();
+    };
+    let Some(catalog_json) = catalog.json() else {
+        return CatalogPublishResult::empty();
+    };
+    let next_group_id = match group_id::next_group_id(current_group_id) {
+        Ok(next_group_id) => next_group_id,
+        Err(e) => {
+            return CatalogPublishResult {
+                publish_error: Some(e),
+                ..CatalogPublishResult::empty()
+            };
+        }
+    };
+    let result = republish_catalog_at_group(
         client,
         sink,
         peer_handle,
@@ -6973,19 +8204,26 @@ async fn republish_catalog_at_next_group(
         catalog_json,
         peer_subscriptions,
     )
-    .await?;
-    if published == ObjectFilterOutcome::Pass {
-        *catalog_location = Location {
-            group_id: next_group_id,
-            object_id: 0,
-        };
+    .await;
+    // Group ID は送信の成否によらず進める。同じ Location を 2 度送ると購読側で重複として
+    // 扱われ、失敗した Group を再送すると同じ Group の Object が二重に登録されうるためである
+    // (draft-ietf-moq-msf-02 §6.1 (Group numbering))
+    if let Some(published) = catalog.publication.published.as_mut() {
+        published.group_id = next_group_id;
+    }
+    catalog.publication.record_publish_result(
+        catalog_packaging(&catalog.context),
+        next_group_id,
+        &result,
+    );
+    if result.filter_passed() {
         tracing::debug!("Republished the MSF catalog at group {next_group_id}");
     } else {
         // どの購読にも届かなかった (PAUSED=1 など)。Object は送られていないため、
-        // FETCH 応答と LARGEST_OBJECT が指す Location は前回のままにする
+        // FETCH 応答と LARGEST_OBJECT が指す Location は前回のままになる
         tracing::debug!("Catalog republish at group {next_group_id} was filtered out");
     }
-    Ok(published)
+    result
 }
 
 /// 旧 request を PUBLISH_DONE で終端する (失敗はログのみ)
@@ -7727,18 +8965,6 @@ async fn reject_fill_fetch(client: &mut MoqtClient, request_id: u64) {
     }
 }
 
-/// 現在 publish しているカタログの状態
-///
-/// カタログの JSON と、それが publish されている Location は常に組で扱う (FETCH 応答には
-/// 「どの Location の Object を返すか」と「その中身」の両方が要る)。
-#[derive(Debug, Clone, Copy)]
-struct CatalogState<'a> {
-    /// 最後に publish した MSF カタログの JSON
-    json: &'a [u8],
-    /// そのカタログ Object の Location
-    location: Location,
-}
-
 /// この example が配信している track の種別
 ///
 /// 受信した SUBSCRIBE / FETCH の Full Track Name を [`published_track`] で照合した結果である。
@@ -7836,7 +9062,7 @@ async fn serve_peer_request(
     client: &mut MoqtClient,
     request: IncomingRequest,
     config: &Config,
-    catalog: CatalogState<'_>,
+    catalog: &CatalogState,
     gop_tracker: &mut GopTracker,
     started_video_group_id: Option<u64>,
     media_cache: &mut MediaCache,
@@ -7955,7 +9181,25 @@ async fn serve_peer_request(
                         return Ok(None);
                     }
                 };
-                match catalog::catalog_fetch_response(filter.as_ref(), catalog.location) {
+                // カタログが未確定 (cmaf の確定前) または未公開の場合は、Object が無い
+                // track への FETCH として INVALID_RANGE を返す
+                // (draft-ietf-moq-transport-23 §3.2 (Fetch))
+                let (Some(catalog_location), Some(catalog_json)) =
+                    (catalog.publication.location, catalog.json())
+                else {
+                    tracing::warn!(
+                        "Rejecting catalog FETCH before the catalog is published (request_id={request_id})"
+                    );
+                    client
+                        .send_request_error(
+                            request_id,
+                            REQUEST_INVALID_RANGE,
+                            "no objects have been published for the track",
+                        )
+                        .await?;
+                    return Ok(None);
+                };
+                match catalog::catalog_fetch_response(filter.as_ref(), Some(catalog_location)) {
                     catalog::CatalogFetchResponse::Object { end_location } => {
                         // 要求範囲にカタログ自身の Location (この track の Largest Object) が
                         // 含まれるため、LARGEST_OBJECT として渡して応答範囲をそこへ切り詰める
@@ -7970,16 +9214,16 @@ async fn serve_peer_request(
                         client
                             .send_fetch_response(
                                 request_id,
-                                catalog.location.group_id,
-                                catalog.location.object_id,
-                                catalog.json,
+                                catalog_location.group_id,
+                                catalog_location.object_id,
+                                catalog_json,
                                 None,
                                 CATALOG_PUBLISHER_PRIORITY,
                             )
                             .await?;
                         tracing::info!(
                             "Served catalog FETCH (request_id={request_id}, group={})",
-                            catalog.location.group_id,
+                            catalog_location.group_id,
                         );
                     }
                     catalog::CatalogFetchResponse::Empty { end_location } => {
@@ -9841,6 +11085,580 @@ mod tests {
                 "トークンの値が変わったら再構築すること"
             );
         }
+
+        /// cmaf のカタログが track ごとの inline の initDataList entry と 1 対 1 の initRef を
+        /// 持ち、packagingMetadata と object-property の entry を載せないこと
+        ///
+        /// draft-ietf-moq-cmsf-01 §3.1 (Initialization headers): cmaf の track は initRef を
+        /// 必須とし、参照先の entry の type は inline でなければならない。§3.5.1 は
+        /// packagingMetadata を定めない。cmaf の Object は LOC property を載せず、Video Config /
+        /// Audio Config を Object property で送らないため、draft-ietf-moq-msf-02 §12.2 の
+        /// object-property の entry も持たない。
+        ///
+        /// `cat_tokens` が変わったときのカタログ再構築でも init segment を載せ直せるよう、
+        /// `CatalogContext` から `build_catalog_json` へ値が渡ることを固定する。
+        #[test]
+        fn cmaf_catalog_carries_one_inline_init_data_per_track() {
+            use base64ct::{Base64, Encoding};
+            use shiguredo_moqt::msf::MsfInitDataKind;
+
+            let video_init_segment = b"ftypcmfcmoov-video".to_vec();
+            let audio_init_segment = b"ftypcmfsmoov-audio".to_vec();
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: "video".to_string(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: 200,
+                },
+                video: Some(CatalogVideoTrack {
+                    packaging: MsfPackaging::Cmaf,
+                    init_segment: Some(video_init_segment.clone()),
+                    codec: "av01.0.08M.08".to_string(),
+                    width: 64,
+                    height: 64,
+                    fps: Some(30),
+                    bitrate: 200,
+                    max_group_duration_ms: Some(2_000),
+                    stream_mapping: StreamMapping::Group,
+                    // cmaf は Object に Video Config を載せないため、真でも entry を作らない
+                    video_config_in_objects: true,
+                    content_protection_ref_ids: None,
+                }),
+                audio: Some(CatalogAudioTrack {
+                    packaging: MsfPackaging::Cmaf,
+                    init_segment: Some(audio_init_segment.clone()),
+                    codec: "opus".to_string(),
+                    samplerate: AUDIO_SAMPLE_RATE,
+                    channel_config: AUDIO_CHANNEL_CONFIG.to_string(),
+                    bitrate: 64,
+                    // cmaf は Object に Audio Config を載せないため、真でも entry を作らない
+                    audio_config_in_objects: true,
+                    content_protection_ref_ids: None,
+                }),
+                content_protections: Vec::new(),
+            };
+
+            // cat トークンの有無で再構築しても、init segment の inline entry が消えないこと
+            for cat_tokens in [Vec::new(), vec![b"publisher-token".to_vec()]] {
+                let json = context
+                    .json(&cat_tokens)
+                    .expect("cmaf のカタログを組み立てられること");
+                let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                    .expect("生成した cmaf のカタログを decode できること");
+                let MsfCatalogDocument::Full(catalog) = &document else {
+                    panic!("完全カタログであること");
+                };
+                assert_eq!(catalog.tracks.len(), 2, "映像と音声の 2 track を持つこと");
+                for track in &catalog.tracks {
+                    assert_eq!(
+                        track.packaging,
+                        MsfPackaging::Cmaf,
+                        "track '{}' の packaging が cmaf であること",
+                        track.name
+                    );
+                    assert!(
+                        track.packaging_metadata.is_none(),
+                        "cmaf は packagingMetadata を載せないこと: {}",
+                        track.name
+                    );
+                    assert!(
+                        track.content_protection_ref_ids.is_none(),
+                        "保護されていない cmaf の track は contentProtectionRefIDs を持たないこと: {}",
+                        track.name
+                    );
+                }
+                // track の initRef と entry が 1 対 1 に対応すること
+                let track_init_refs: Vec<&str> = catalog
+                    .tracks
+                    .iter()
+                    .map(|track| {
+                        track
+                            .init_ref
+                            .as_deref()
+                            .expect("cmaf の track は initRef を必須とすること")
+                    })
+                    .collect();
+                assert_eq!(
+                    track_init_refs,
+                    vec!["video-init", "audio-init"],
+                    "映像と音声がそれぞれ自分の entry を指すこと"
+                );
+                assert_eq!(
+                    catalog.init_data_list.len(),
+                    2,
+                    "track ごとに 1 つの inline entry を持つこと"
+                );
+                for entry in &catalog.init_data_list {
+                    assert_eq!(
+                        entry.kind,
+                        MsfInitDataKind::Inline,
+                        "cmaf の initDataList entry は inline であること"
+                    );
+                }
+                for (entry_id, expected) in [
+                    ("video-init", &video_init_segment),
+                    ("audio-init", &audio_init_segment),
+                ] {
+                    let entry = catalog
+                        .init_data_list
+                        .iter()
+                        .find(|entry| entry.id == entry_id)
+                        .expect("track の initRef が指す entry があること");
+                    assert_eq!(
+                        &Base64::decode_vec(&entry.data)
+                            .expect("inline の data を Base64 で戻せること"),
+                        expected,
+                        "inline の data が track の init segment そのものであること"
+                    );
+                }
+                // cmaf は object-property の entry を持たないこと
+                let text = String::from_utf8(json).expect("カタログは UTF-8 の JSON であること");
+                assert!(
+                    !text.contains("object-property"),
+                    "cmaf は object-property の entry を載せないこと: {text}"
+                );
+                assert!(
+                    !text.contains("packagingMetadata"),
+                    "cmaf は packagingMetadata を載せないこと: {text}"
+                );
+            }
+        }
+    }
+
+    /// cmaf のカタログ公開状態の遷移を固定する
+    ///
+    /// `location` の更新規則、完全カタログの初回送出の完了、メディアを公開できるかの判断は
+    /// `run_publisher_loop` の中でだけ動く。入力と制御イベントの到着順は `select!` で決まらず、
+    /// モックも使えないため、I/O を持たない型の単体テストで状態遷移を固定する。
+    mod cmaf_publication_tests {
+        use super::*;
+
+        /// カタログ Object の送出結果を組み立てる
+        fn publish_result(
+            publish_filter: Option<ObjectFilterOutcome>,
+            publish_error: Option<Error>,
+            peer_filter_passed: bool,
+            peer_delivered: bool,
+        ) -> CatalogPublishResult {
+            CatalogPublishResult {
+                publish_filter,
+                publish_error,
+                peer_filter_passed,
+                peer_delivered,
+            }
+        }
+
+        /// カタログ Object の Location を組み立てる
+        fn catalog_location(group_id: u64) -> Location {
+            Location {
+                group_id,
+                object_id: 0,
+            }
+        }
+
+        /// 確定前はカタログを送れず、確定だけではメディアを公開できないこと
+        ///
+        /// cmaf は最初の sample が揃うまでカタログを確定できず、確定しただけでは購読者へ
+        /// 届いていない。`json` と `location` と初回送出の完了を別々に扱うことを固定する。
+        #[test]
+        fn a_confirmed_catalog_cannot_publish_media_until_it_is_delivered() {
+            let mut publication = CatalogPublication::deferred();
+            assert!(!publication.can_republish(), "確定前は再送できないこと");
+            assert!(
+                !publication.can_publish_media(),
+                "確定前はメディアを公開できないこと"
+            );
+            assert!(publication.json().is_none(), "確定前は JSON が無いこと");
+            assert!(
+                publication.group_id().is_none(),
+                "確定前は Group ID が無いこと"
+            );
+            assert!(
+                publication.location.is_none(),
+                "確定前は Location が無いこと"
+            );
+
+            publication.confirm(10, b"catalog".to_vec());
+            assert!(publication.can_republish(), "確定後は再送できること");
+            assert_eq!(publication.json(), Some(b"catalog".as_slice()));
+            assert_eq!(publication.group_id(), Some(10));
+            assert!(
+                !publication.can_publish_media(),
+                "確定だけではメディアを公開できないこと"
+            );
+            assert!(
+                publication.location.is_none(),
+                "送出するまでは Location を持たないこと"
+            );
+        }
+
+        /// cmaf は購読フィルタが 1 つでも Pass すれば、書き込みに失敗しても Location を
+        /// 更新すること
+        ///
+        /// session 層は Object が購読の filter を通った時点で Largest Object を記録するため、
+        /// moq-pub 側の Location も filter の Pass だけで進める。書き込みの失敗は Location の
+        /// 更新条件にしない。
+        #[test]
+        fn cmaf_updates_the_location_when_any_filter_passes() {
+            let mut publication = CatalogPublication::deferred();
+            publication.confirm(10, b"catalog".to_vec());
+
+            // 全購読で Skip した場合は Location を更新しない
+            publication.record_publish_result(
+                Packaging::Cmaf,
+                10,
+                &publish_result(Some(ObjectFilterOutcome::Skip), None, false, false),
+            );
+            assert!(
+                publication.location.is_none(),
+                "全購読で Skip したら Location を更新しないこと"
+            );
+
+            // PUBLISH の filter が Pass で、書き込みに失敗しても Location は更新する
+            publication.record_publish_result(
+                Packaging::Cmaf,
+                11,
+                &publish_result(
+                    Some(ObjectFilterOutcome::Pass),
+                    Some(Error::ConnectionClosed),
+                    false,
+                    false,
+                ),
+            );
+            assert_eq!(
+                publication.location,
+                Some(catalog_location(11)),
+                "filter の Pass だけで Location を進めること"
+            );
+            assert!(
+                !publication.can_publish_media(),
+                "filter の Pass だけではメディアを公開しないこと"
+            );
+        }
+
+        /// cmaf は完全カタログを正常に送出するまでメディアを公開せず、一度公開したら
+        /// 再送の失敗で未公開に戻らないこと
+        ///
+        /// 受信 SUBSCRIBE の購読で filter を通っても書き込みに失敗した場合は、購読者は
+        /// カタログを受け取っていないためメディアを公開しない。初回の送出または再送で
+        /// 一度でも正常に送出したら公開を維持する。
+        #[test]
+        fn cmaf_publishes_media_after_the_first_successful_delivery() {
+            let mut publication = CatalogPublication::deferred();
+            publication.confirm(10, b"catalog".to_vec());
+
+            // 受信 SUBSCRIBE の購読で filter は通ったが、送出に失敗した
+            publication.record_publish_result(
+                Packaging::Cmaf,
+                11,
+                &publish_result(None, None, true, false),
+            );
+            assert_eq!(
+                publication.location,
+                Some(catalog_location(11)),
+                "購読の filter が Pass したら Location を進めること"
+            );
+            assert!(
+                !publication.can_publish_media(),
+                "正常な送出が無ければメディアを公開しないこと"
+            );
+
+            // 再送で受信 SUBSCRIBE の購読に正常に送出した
+            publication.record_publish_result(
+                Packaging::Cmaf,
+                12,
+                &publish_result(None, None, true, true),
+            );
+            assert!(
+                publication.can_publish_media(),
+                "再送で初めて正常に送出してもメディアを公開できること"
+            );
+
+            // 公開後の再送が全購読で Skip しても公開を維持し、Location も戻さない
+            publication.record_publish_result(
+                Packaging::Cmaf,
+                13,
+                &publish_result(Some(ObjectFilterOutcome::Skip), None, false, false),
+            );
+            assert!(
+                publication.can_publish_media(),
+                "再送の失敗で未公開に戻らないこと"
+            );
+            assert_eq!(
+                publication.location,
+                Some(catalog_location(12)),
+                "Skip した再送の Group ID で Location を進めないこと"
+            );
+        }
+
+        /// loc は PUBLISH の filter が Pass で送出エラーが無いときだけ Location を
+        /// 更新すること (従来どおり)
+        #[test]
+        fn loc_updates_the_location_only_after_a_successful_publish() {
+            let mut publication =
+                CatalogPublication::initial(5, b"catalog".to_vec(), catalog_location(5));
+            assert!(
+                publication.can_publish_media(),
+                "起動時に送出済みの loc はメディアを公開できること"
+            );
+
+            publication.record_publish_result(
+                Packaging::Loc,
+                6,
+                &publish_result(
+                    Some(ObjectFilterOutcome::Pass),
+                    Some(Error::ConnectionClosed),
+                    false,
+                    false,
+                ),
+            );
+            assert_eq!(
+                publication.location,
+                Some(catalog_location(5)),
+                "filter が Pass でも送出エラーがあれば Location を更新しないこと"
+            );
+
+            publication.record_publish_result(
+                Packaging::Loc,
+                7,
+                &publish_result(Some(ObjectFilterOutcome::Skip), None, false, false),
+            );
+            assert_eq!(
+                publication.location,
+                Some(catalog_location(5)),
+                "Skip では Location を更新しないこと"
+            );
+
+            publication.record_publish_result(
+                Packaging::Loc,
+                8,
+                &publish_result(Some(ObjectFilterOutcome::Pass), None, false, false),
+            );
+            assert_eq!(
+                publication.location,
+                Some(catalog_location(8)),
+                "正常に送出したら Location を更新すること"
+            );
+        }
+
+        /// カタログの track から packaging を決めること
+        ///
+        /// 1 つの配信では映像 / 音声に同じ packaging を使う。`location` の更新規則を選ぶのに
+        /// 使うため、track の値から cmaf / loc を決められることを固定する。
+        #[test]
+        fn catalog_packaging_follows_the_track_packaging() {
+            let sync = CatalogSyncParams {
+                render_group: CATALOG_RENDER_GROUP,
+                target_latency_ms: 200,
+            };
+            let video = |packaging| CatalogVideoTrack {
+                packaging,
+                init_segment: None,
+                codec: "av01.0.08M.08".to_string(),
+                width: 64,
+                height: 64,
+                fps: Some(30),
+                bitrate: 200,
+                max_group_duration_ms: None,
+                stream_mapping: StreamMapping::Group,
+                video_config_in_objects: false,
+                content_protection_ref_ids: None,
+            };
+            for (packaging, expected) in [
+                (MsfPackaging::Loc, Packaging::Loc),
+                (MsfPackaging::Cmaf, Packaging::Cmaf),
+                // locmaf の location 更新規則は loc と同じ扱いになる
+                (MsfPackaging::Locmaf, Packaging::Loc),
+            ] {
+                let context = CatalogContext {
+                    namespace_text: "moq-example".to_string(),
+                    track_name: "video".to_string(),
+                    sync,
+                    video: Some(video(packaging)),
+                    audio: None,
+                    content_protections: Vec::new(),
+                };
+                assert_eq!(
+                    catalog_packaging(&context),
+                    expected,
+                    "packaging {packaging:?} の扱いが一致すること"
+                );
+            }
+        }
+    }
+
+    /// cmaf のカタログ確定の契機と保持量の上限を固定する
+    ///
+    /// 擬似キャプチャの入力と制御イベントの到着順は `run_publisher_loop` の `select!` で
+    /// 決まらず、モックも使えないため、判断だけを持つ型の単体テストで固定する。
+    mod cmaf_catalog_gate_tests {
+        use super::*;
+
+        /// 最初のキーフレームより前の映像 sample は捨て、契機にも保持量にも数えないこと
+        ///
+        /// 映像の先頭がキーフレームでない場合、その sample で確定してしまうと init segment を
+        /// 作れない。キーフレームが届くまで待つことを固定する。
+        #[test]
+        fn a_non_keyframe_before_the_first_keyframe_is_discarded() {
+            let mut gate = CmafCatalogGate::new(true, false);
+            assert!(
+                !gate
+                    .record_video_sample(false, 10)
+                    .expect("破棄する sample の判定は失敗しないこと"),
+                "先頭の非キーフレームは保持しないこと"
+            );
+            assert!(!gate.is_ready(), "破棄した sample では確定しないこと");
+            assert_eq!(
+                gate.buffered_samples, 0,
+                "破棄した sample を保持量に数えないこと"
+            );
+            assert_eq!(
+                gate.buffered_bytes, 0,
+                "破棄した sample をバイト数に数えないこと"
+            );
+
+            assert!(
+                gate.record_video_sample(true, 4)
+                    .expect("最初のキーフレームの判定は失敗しないこと"),
+                "最初のキーフレームは保持すること"
+            );
+            assert!(gate.is_ready(), "キーフレームが届いたら確定できること");
+            assert_eq!(gate.buffered_samples, 1);
+            assert_eq!(gate.buffered_bytes, 4);
+        }
+
+        /// 配信する全 track の最初の保持 sample が揃うまで確定しないこと
+        #[test]
+        fn every_required_track_must_arrive_before_the_catalog_is_ready() {
+            let mut gate = CmafCatalogGate::new(true, true);
+            gate.record_video_sample(true, 4)
+                .expect("映像のキーフレームを保持できること");
+            assert!(
+                !gate.is_ready(),
+                "音声の最初の sample が届くまで確定しないこと"
+            );
+            gate.record_audio_sample(3)
+                .expect("音声の sample を保持できること");
+            assert!(gate.is_ready(), "映像と音声が揃ったら確定できること");
+            assert_eq!(gate.buffered_samples, 2);
+            assert_eq!(gate.buffered_bytes, 7);
+        }
+
+        /// 配信しない track は確定の契機に数えないこと
+        ///
+        /// `--no-audio` や `--input-mp4` のように音声を配信しない配信では、音声の sample を
+        /// 待たずに映像だけで確定する。
+        #[test]
+        fn tracks_that_are_not_published_are_not_awaited() {
+            let mut video_only = CmafCatalogGate::new(true, false);
+            video_only
+                .record_video_sample(true, 4)
+                .expect("映像だけの配信で確定できること");
+            assert!(video_only.is_ready(), "映像だけで確定できること");
+
+            let mut audio_only = CmafCatalogGate::new(false, true);
+            audio_only
+                .record_audio_sample(3)
+                .expect("音声だけの配信で確定できること");
+            assert!(audio_only.is_ready(), "音声だけで確定できること");
+        }
+
+        /// 保持する sample 数とバイト数がそれぞれの上限を超えたらエラーになること
+        ///
+        /// 上限は必要な sample (映像はキーフレーム) が揃わないまま入力を読み続けないための
+        /// 期限である。上限ちょうどまでは保持でき、1 件でも超えたらメディアを公開せずに
+        /// エラーにすることを固定する。
+        #[test]
+        fn buffered_samples_and_bytes_are_limited_independently() {
+            // sample 数の上限ちょうどまでは保持できる
+            let mut sample_limit = CmafCatalogGate::new(true, false);
+            for index in 0..CMAF_MAX_BUFFERED_SAMPLES {
+                sample_limit
+                    .record_video_sample(index == 0, 0)
+                    .expect("上限内の sample を保持できること");
+            }
+            assert_eq!(sample_limit.buffered_samples, CMAF_MAX_BUFFERED_SAMPLES);
+            let error = sample_limit
+                .record_video_sample(false, 0)
+                .expect_err("上限を超えた sample 数はエラーになること");
+            assert!(
+                format!("{error}").contains("samples were buffered"),
+                "sample 数の上限超過であることが分かること: {error}"
+            );
+
+            // バイト数の上限ちょうどまでは保持できる
+            let mut byte_limit = CmafCatalogGate::new(true, false);
+            byte_limit
+                .record_video_sample(true, CMAF_MAX_BUFFERED_BYTES)
+                .expect("上限内のバイト数を保持できること");
+            assert_eq!(byte_limit.buffered_bytes, CMAF_MAX_BUFFERED_BYTES);
+            let error = byte_limit
+                .record_video_sample(false, 1)
+                .expect_err("上限を超えたバイト数はエラーになること");
+            assert!(
+                format!("{error}").contains("bytes of samples were buffered"),
+                "バイト数の上限超過であることが分かること: {error}"
+            );
+
+            // 保持量を 0 に戻したら、再び上限まで保持できる
+            sample_limit.clear_buffered();
+            assert_eq!(sample_limit.buffered_samples, 0);
+            assert_eq!(sample_limit.buffered_bytes, 0);
+            for _ in 0..CMAF_MAX_BUFFERED_SAMPLES {
+                sample_limit
+                    .record_video_sample(false, 0)
+                    .expect("保持量を戻したら再び上限まで保持できること");
+            }
+        }
+    }
+
+    /// 配信中の sample entry の変化の検出を固定する
+    ///
+    /// cmaf は init segment を配信の途中で差し替えない。エンコーダ経路ではキーフレームごとに
+    /// sample entry を組み直し、最初の entry と比べる。I/O を持たない比較関数の単体テストで、
+    /// 同じ設定では変化なし、解像度が変わった keyframe では変化ありになることを固定する。
+    mod cmaf_sample_entry_tests {
+        use super::*;
+
+        use shiguredo_mp4::bitstream::vp8::{Vp8SampleEntryConfig, build_vp08_box};
+
+        /// 幅と高さだけを変えた VP8 の sample entry を組み立てる
+        fn vp8_sample_entry(width: u16, height: u16) -> SampleEntry {
+            SampleEntry::Vp08(build_vp08_box(&Vp8SampleEntryConfig {
+                video_full_range_flag: false,
+                colour_primaries: Vp8SampleEntryConfig::COLOUR_PRIMARIES_UNSPECIFIED,
+                transfer_characteristics:
+                    Vp8SampleEntryConfig::TRANSFER_CHARACTERISTICS_UNSPECIFIED,
+                matrix_coefficients: Vp8SampleEntryConfig::MATRIX_COEFFICIENTS_UNSPECIFIED,
+                width,
+                height,
+            }))
+        }
+
+        /// 同じ設定の sample entry は変化として扱わないこと
+        #[test]
+        fn an_unchanged_sample_entry_is_accepted() {
+            let initial = vp8_sample_entry(320, 240);
+            let current = vp8_sample_entry(320, 240);
+            assert!(
+                ensure_cmaf_sample_entry_unchanged(&initial, &current).is_ok(),
+                "同じ設定の sample entry はエラーにしないこと"
+            );
+        }
+
+        /// 解像度が変わった keyframe の sample entry を検出すること
+        #[test]
+        fn a_changed_resolution_is_detected() {
+            let initial = vp8_sample_entry(320, 240);
+            let changed = vp8_sample_entry(640, 480);
+            let error = ensure_cmaf_sample_entry_unchanged(&initial, &changed)
+                .expect_err("解像度が変わった sample entry はエラーになること");
+            assert!(
+                format!("{error}").contains("sample entry changed"),
+                "変化を検出したことが分かること: {error}"
+            );
+        }
     }
 
     /// 映像 Group の結線 (キーフレーム要求、Group 開始の観測、カタログ宣言) を固定する
@@ -11183,6 +13001,34 @@ mod tests {
         }
     }
 
+    /// カタログ送出のエラーを 3 分類へ写すこと
+    ///
+    /// draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection): peer の
+    /// STOP_SENDING は該当ストリームだけの終端であり、セッションは継続する。
+    #[test]
+    fn classify_catalog_send_error_maps_each_kind() {
+        assert_eq!(
+            classify_catalog_send_error(None),
+            CatalogSendErrorKind::None,
+            "エラーが無ければ None を返すこと"
+        );
+        assert_eq!(
+            classify_catalog_send_error(Some(&Error::from(TransportError::ConnectionClosed))),
+            CatalogSendErrorKind::SessionEnded,
+            "接続クローズはセッション終了として扱うこと"
+        );
+        assert_eq!(
+            classify_catalog_send_error(Some(&Error::StreamReset { error_code: 0 })),
+            CatalogSendErrorKind::PeerStreamReset,
+            "STOP_SENDING は peer のストリーム終端として扱うこと"
+        );
+        assert_eq!(
+            classify_catalog_send_error(Some(&Error::Other("encode failed".to_string()))),
+            CatalogSendErrorKind::MessageError,
+            "それ以外は MOQT メッセージのエラーとして扱うこと"
+        );
+    }
+
     /// peer のストリーム終端だけを `is_peer_stream_reset` が真とする
     ///
     /// 該当ストリームだけの終端でありセッションは継続するため、pipeline は致命エラーに
@@ -11773,6 +13619,37 @@ mod tests {
             })
         }
 
+        /// テスト用のカタログ組み立て入力を作る
+        ///
+        /// `ServeState` は `serve_peer_request` にカタログの公開状態を渡すだけであり、
+        /// `CatalogContext` の中身は使わない。`test_catalog_json` と同じ track を持つ
+        /// 最小の context を作る。
+        fn test_catalog_context() -> CatalogContext {
+            CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: "video".to_string(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: u64::from(crate::cli::DEFAULT_TARGET_LATENCY_MS),
+                },
+                video: Some(CatalogVideoTrack {
+                    packaging: MsfPackaging::Loc,
+                    init_segment: None,
+                    codec: "av01.0.08M.08".to_string(),
+                    width: 64,
+                    height: 64,
+                    fps: Some(30),
+                    bitrate: 200,
+                    max_group_duration_ms: Some(u64::from(DEFAULT_GOP_DURATION_MS)),
+                    stream_mapping: StreamMapping::Group,
+                    video_config_in_objects: true,
+                    content_protection_ref_ids: None,
+                }),
+                audio: None,
+                content_protections: Vec::new(),
+            }
+        }
+
         /// テスト用のカタログ JSON を組み立てる
         ///
         /// catalog の FETCH 応答は中身を解釈せずバイト列のまま返すため、実装が組み立てる
@@ -11851,9 +13728,13 @@ mod tests {
                     client,
                     request,
                     config,
-                    CatalogState {
-                        json: &self.catalog_json,
-                        location: self.catalog_location,
+                    &CatalogState {
+                        context: test_catalog_context(),
+                        publication: CatalogPublication::initial(
+                            5,
+                            self.catalog_json.clone(),
+                            self.catalog_location,
+                        ),
                     },
                     &mut self.gop_tracker,
                     self.started_video_group_id,
@@ -13701,6 +15582,646 @@ mod tests {
                     (0..SAMPLE_COUNT as u64).collect::<Vec<_>>(),
                     "Object ID が Group 内で 0 から 1 ずつ増えること"
                 );
+
+                let result = publisher.stop().await;
+                assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+            })
+            .await;
+        }
+
+        /// cmaf のカタログから inline の init segment を取り出す
+        ///
+        /// cmaf の track は initRef で inline の initDataList entry を指す
+        /// (draft-ietf-moq-cmsf-01 §3.1)。カタログの JSON を decode して entry の Base64 を
+        /// 戻し、demuxer に渡せる生の CMAF Header (ftyp + moov) にする。
+        fn cmaf_init_segment_from_catalog(catalog_json: &[u8]) -> Vec<u8> {
+            use base64ct::{Base64, Encoding};
+            use shiguredo_moqt::msf::MsfInitDataKind;
+
+            let document = MsfCatalogDocument::decode(catalog_json, MsfCompression::None)
+                .expect("cmaf のカタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = document else {
+                panic!("publisher は完全カタログを送ること");
+            };
+            assert_eq!(catalog.tracks.len(), 1, "track を 1 本だけ持つこと");
+            let entry_id = catalog.tracks[0]
+                .init_ref
+                .as_deref()
+                .expect("cmaf の track は initRef を必須とすること");
+            let entry = catalog
+                .init_data_list
+                .iter()
+                .find(|entry| entry.id == entry_id)
+                .expect("initRef が指す entry があること");
+            assert_eq!(
+                entry.kind,
+                MsfInitDataKind::Inline,
+                "cmaf の initDataList entry は inline であること"
+            );
+            Base64::decode_vec(&entry.data).expect("inline の data を Base64 で戻せること")
+        }
+
+        /// cmaf の Object 1 つを demux し、送信側が決めた値と一致することを確かめる
+        ///
+        /// trun に duration / size / flags / data_offset が書かれていることを、
+        /// `Fmp4SegmentDemuxer` が返す sample の値で固定する。tfdt は送信側が決めた値
+        /// (`expected_timestamp`) と一致しなければならない。
+        fn assert_cmaf_chunk_matches(
+            demuxer: &mut shiguredo_mp4::demux::Fmp4SegmentDemuxer,
+            object: &DecodedSubgroupObject,
+            payload: &[u8],
+            expected_timestamp: u64,
+            expected_duration: u32,
+            expected_keyframe: bool,
+            expected_data: &[u8],
+        ) {
+            assert!(
+                object.properties_bytes.is_none(),
+                "cmaf の Object は Properties Length を載せないこと: object={}",
+                object.object_id
+            );
+            assert_eq!(
+                payload.get(4..8),
+                Some(b"moof".as_slice()),
+                "Object の payload は moof から始まること: object={}",
+                object.object_id
+            );
+            let samples = demuxer
+                .handle_media_segment(payload)
+                .expect("moof + mdat を demux できること");
+            assert_eq!(
+                samples.len(),
+                1,
+                "1 sample 分の chunk であること: object={}",
+                object.object_id
+            );
+            let sample = &samples[0];
+            assert_eq!(
+                sample.timestamp, expected_timestamp,
+                "demux した時刻が送信側の tfdt と一致すること: object={}",
+                object.object_id
+            );
+            assert_eq!(
+                sample.duration, expected_duration,
+                "trun の duration が名目値であること: object={}",
+                object.object_id
+            );
+            assert_eq!(
+                sample.keyframe, expected_keyframe,
+                "trun の flags から keyframe を判定できること: object={}",
+                object.object_id
+            );
+            assert_eq!(
+                sample.data_size,
+                expected_data.len(),
+                "trun の size が sample のサイズと一致すること: object={}",
+                object.object_id
+            );
+            let start =
+                usize::try_from(sample.data_offset).expect("data_offset が usize に収まること");
+            assert_eq!(
+                &payload[start..start + sample.data_size],
+                expected_data,
+                "mdat の payload が送信した sample と一致すること: object={}",
+                object.object_id
+            );
+        }
+
+        /// `--packaging cmaf` が、カタログに inline の init segment を載せ、1 sample の
+        /// moof + mdat を Subgroup 0 で送り、tfdt と timescale を入力 MP4 の時間軸に
+        /// 載せること
+        ///
+        /// draft-ietf-moq-cmsf-01 §3.1 (Initialization headers) / §3.3 (Media objects):
+        /// cmaf の Object は 1 sample 分の CMAF chunk (moof + mdat) であり、CMAF Header は
+        /// カタログの inline entry で運ぶ。tfdt は LOC 経路の Timestamp そのものを使う。
+        /// `--input-mp4` のパススルーでは入力トラックの timescale とサンプルの PTS を
+        /// そのまま使うため、送信側の期待値が固定できる。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_cmaf_packaging_publishes_single_sample_chunks_in_input_timescale() {
+            run_with_timeout(async {
+                /// 入力 MP4 の映像トラックのタイムスケール
+                const MP4_TIMESCALE: u32 = 90_000;
+                /// 入力 MP4 の 1 サンプル分の尺 (MP4_TIMESCALE 単位)
+                const SAMPLE_DURATION: u32 = 3_000;
+
+                // キーフレームで Group を区切るため、5 sample で 2 Group になる。
+                // 最初の sample は AV1 の Sequence Header OBU を含むキーフレームにする
+                let samples: Vec<(bool, u32, &[u8])> = vec![
+                    (true, SAMPLE_DURATION, AV1_CONFIG_OBUS),
+                    (false, SAMPLE_DURATION, &[0x32, 0x00]),
+                    (false, SAMPLE_DURATION, &[0x32, 0x01]),
+                    (true, SAMPLE_DURATION, &[0x32, 0x02]),
+                    (false, SAMPLE_DURATION, &[0x32, 0x03]),
+                ];
+                let fixture = TempMp4::new("cmaf-packaging");
+                write_mp4_fixture(fixture.path(), MP4_TIMESCALE, &samples);
+
+                let mut server = start_peer_server().await;
+                let url = format!("moqt://{}", server.local_addr());
+                let fixture_path = fixture
+                    .path()
+                    .to_str()
+                    .expect("一時 MP4 のパスが UTF-8 であること");
+                let config = peer_config_for_url(
+                    &url,
+                    &["--input-mp4", fixture_path, "--packaging", "cmaf"],
+                );
+                assert_eq!(config.packaging, Packaging::Cmaf, "cmaf で配信すること");
+                let namespace = config.namespace.clone();
+                let publisher = RunningPublisher::start(config);
+                let mut peer = accept_publisher(&mut server).await;
+                accept_initial_publishes(
+                    &mut peer,
+                    &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+                )
+                .await;
+
+                // カタログと最初の映像 Group を読む。カタログは最初の映像 Object より先に
+                // 送られる (draft-ietf-moq-msf-02 §11.3) が、stream の到着順は保証しないため
+                // 両方が揃うまで読む
+                let mut catalog_json = None;
+                let mut first_group = None;
+                while catalog_json.is_none() || first_group.is_none() {
+                    let (track_alias, group_id, subgroup_id, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    match track_alias {
+                        CATALOG_TRACK_ALIAS => {
+                            assert_eq!(
+                                subgroup_id,
+                                Some(0),
+                                "カタログは Subgroup 0 に置かれること"
+                            );
+                            assert_eq!(objects.len(), 1, "カタログは 1 Object であること");
+                            catalog_json = Some(objects[0].1.clone());
+                        }
+                        VIDEO_TRACK_ALIAS => {
+                            assert!(
+                                first_group.is_none(),
+                                "最初の映像 Group を 2 度読まないこと"
+                            );
+                            first_group = Some((group_id, subgroup_id, objects));
+                        }
+                        other => panic!("配信していない track alias の stream が届いた: {other}"),
+                    }
+                }
+                let catalog_json = catalog_json.expect("カタログの Object を受信できること");
+                let (first_group_id, subgroup_id, objects) =
+                    first_group.expect("最初の映像 Group を受信できること");
+
+                // カタログの内容: packaging が cmaf で、inline の init segment を持ち、
+                // packagingMetadata と object-property の entry を持たない
+                let document = MsfCatalogDocument::decode(&catalog_json, MsfCompression::None)
+                    .expect("cmaf のカタログを decode できること");
+                let MsfCatalogDocument::Full(catalog) = &document else {
+                    panic!("publisher は完全カタログを送ること");
+                };
+                let track = &catalog.tracks[0];
+                assert_eq!(track.packaging, MsfPackaging::Cmaf);
+                assert!(
+                    track.packaging_metadata.is_none(),
+                    "cmaf は packagingMetadata を載せないこと"
+                );
+                assert!(
+                    track.content_protection_ref_ids.is_none(),
+                    "保護されていない cmaf の track は contentProtectionRefIDs を持たないこと"
+                );
+                assert!(
+                    catalog
+                        .init_data_list
+                        .iter()
+                        .all(|entry| entry.kind == shiguredo_moqt::msf::MsfInitDataKind::Inline),
+                    "initDataList は inline の entry だけを持つこと"
+                );
+                let init_segment = cmaf_init_segment_from_catalog(&catalog_json);
+
+                // 最初の Group はキーフレームから次のキーフレームまでであり、
+                // 1 Object = 1 sample の moof + mdat が Subgroup 0 に載る
+                assert_eq!(
+                    subgroup_id,
+                    Some(0),
+                    "cmaf の Object は Subgroup 0 に置かれること"
+                );
+                assert_eq!(
+                    objects.len(),
+                    3,
+                    "最初の Group はキーフレームから次のキーフレームまでであること: group={first_group_id}"
+                );
+
+                let mut demuxer = shiguredo_mp4::demux::Fmp4SegmentDemuxer::new();
+                demuxer
+                    .handle_init_segment(&init_segment)
+                    .expect("カタログの init segment を demux できること");
+                let tracks = demuxer.tracks().expect("初期化した track 情報を取れること");
+                assert_eq!(tracks.len(), 1, "init segment は 1 track を持つこと");
+                assert_eq!(
+                    tracks[0].timescale.get(),
+                    MP4_TIMESCALE,
+                    "timescale が入力トラックの timescale であること"
+                );
+
+                // 最初の Group の tfdt は入力サンプルの PTS そのものであり、
+                // keyframe は Group の先頭だけになる
+                let first_group_payloads: Vec<Vec<u8>> = objects
+                    .iter()
+                    .map(|(_, payload)| payload.clone())
+                    .collect();
+                for (index, ((object, payload), (timestamp, keyframe, data))) in objects
+                    .iter()
+                    .zip([
+                        (0u64, true, AV1_CONFIG_OBUS.to_vec()),
+                        (u64::from(SAMPLE_DURATION), false, vec![0x32, 0x00]),
+                        (u64::from(SAMPLE_DURATION) * 2, false, vec![0x32, 0x01]),
+                    ])
+                    .enumerate()
+                {
+                    assert_eq!(
+                        object.object_id, index as u64,
+                        "Object ID が Group 内で 0 から 1 ずつ増えること"
+                    );
+                    assert_cmaf_chunk_matches(
+                        &mut demuxer,
+                        object,
+                        payload,
+                        timestamp,
+                        SAMPLE_DURATION,
+                        keyframe,
+                        &data,
+                    );
+                }
+
+                // 受信 SUBSCRIBE の購読者にも同じ Group を送ること。購読は次の Group から
+                // 届くため、PUBLISH と購読の両方で同じ Group ID の payload を集める
+                let subscribe_request_id = peer
+                    .next_request_id()
+                    .expect("peer 側の Request ID を採番できること");
+                wait_for(peer.send_request_start(ControlMessage::Subscribe(Subscribe {
+                    request_id: subscribe_request_id,
+                    track_namespace: namespace.clone(),
+                    track_name: b"video".to_vec(),
+                    parameters: MessageParameters::new(),
+                })))
+                .await
+                .expect("SUBSCRIBE を送信できること");
+                expect_subscribe_ok(
+                    wait_for(peer.recv_response(subscribe_request_id))
+                        .await
+                        .expect("SUBSCRIBE_OK を読めること"),
+                );
+
+                let mut publish_groups: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                let mut peer_groups: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+                let mut matched = None;
+                while matched.is_none() {
+                    let (track_alias, group_id, _, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    let payloads: Vec<Vec<u8>> = objects
+                        .iter()
+                        .map(|(_, payload)| payload.clone())
+                        .collect();
+                    match track_alias {
+                        CATALOG_TRACK_ALIAS => continue,
+                        VIDEO_TRACK_ALIAS => {
+                            publish_groups.insert(group_id, payloads);
+                        }
+                        _ => {
+                            peer_groups.insert(group_id, payloads);
+                        }
+                    }
+                    matched = publish_groups.iter().find_map(|(group_id, publish_payloads)| {
+                        peer_groups.get(group_id).map(|peer_payloads| {
+                            (
+                                *group_id,
+                                publish_payloads.clone(),
+                                peer_payloads.clone(),
+                            )
+                        })
+                    });
+                }
+                let (matched_group_id, publish_payloads, peer_payloads) =
+                    matched.expect("同じ Group ID の PUBLISH と購読の stream が揃うこと");
+                assert_eq!(
+                    publish_payloads, peer_payloads,
+                    "PUBLISH と受信 SUBSCRIBE の購読で同じ bytes を送ること: group={matched_group_id}"
+                );
+
+                // FETCH (`media_cache`) でも同じ bytes を返すこと
+                //
+                // media_cache は PUBLISH の filter を通過した Object だけを保持し、
+                // `serve_fetch_entries` は保持した Object の has_properties をそのまま使う。
+                // cmaf の Object は Properties を載せないため、FETCH の entry にも
+                // Properties Length が載らない。
+                let fetch_request_id = peer
+                    .next_request_id()
+                    .expect("peer 側の Request ID を採番できること");
+                let end_object = u64::try_from(first_group_payloads.len() - 1)
+                    .expect("Group の Object 数が u64 に収まること");
+                wait_for(peer.send_request_start(ControlMessage::Fetch(Fetch {
+                    request_id: fetch_request_id,
+                    track_namespace: namespace.clone(),
+                    track_name: b"video".to_vec(),
+                    parameters: location_filter_parameters(LocationFilter::AbsoluteRangeWithEnd {
+                        start: Location {
+                            group_id: first_group_id,
+                            object_id: 0,
+                        },
+                        end_group_delta: 0,
+                        end_object,
+                    }),
+                })))
+                .await
+                .expect("FETCH を送信できること");
+                expect_request_ok(
+                    wait_for(peer.recv_response(fetch_request_id))
+                        .await
+                        .expect("FETCH_OK を読めること"),
+                );
+                // 配信中の映像 stream が混ざり得るため、FETCH 応答の Request ID が一致する
+                // stream を見つけるまで読み進める
+                let mut fetched = None;
+                for _ in 0..16 {
+                    let (bytes, end) = wait_for(peer.recv_uni_data_stream_end())
+                        .await
+                        .expect("FETCH 応答 stream を読めること");
+                    if end != RequestStreamEnd::Fin {
+                        continue;
+                    }
+                    if let Some(entries) = match_fetch_stream(&bytes, fetch_request_id) {
+                        fetched = Some(entries);
+                        break;
+                    }
+                }
+                let entries = fetched.expect("FETCH 応答を受け取れること");
+                let fetched_payloads: Vec<Vec<u8>> = entries
+                    .iter()
+                    .map(|(entry, payload)| match entry {
+                        DecodedFetchEntry::Object(object) => {
+                            assert!(
+                                object.properties_bytes.is_none(),
+                                "cmaf の Object は FETCH 応答でも Properties Length を載せないこと"
+                            );
+                            payload.clone()
+                        }
+                        other => panic!("FETCH 応答は Object だけであること: {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    fetched_payloads, first_group_payloads,
+                    "FETCH 応答が PUBLISH と同じ bytes を返すこと: group={first_group_id}"
+                );
+
+                let result = publisher.stop().await;
+                assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+            })
+            .await;
+        }
+
+        /// `--packaging cmaf` の live capture の映像が、カタログ公開後に保持した最初の
+        /// キーフレームから送出され、timescale が 1,000,000 で tfdt が Unix epoch マイクロ秒に
+        /// なること
+        ///
+        /// エンコーダ経路の映像は、カタログ確定まで保持した sample を送出するときに
+        /// キーフレームの sample entry を組み直す。保持した時点の Video Config を捨てると
+        /// AV1 の sample entry を組み立てられず、最初の Group を送出できない。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_cmaf_packaging_flushes_buffered_video_frames_from_live_capture() {
+            run_with_timeout(async {
+                let mut server = start_peer_server().await;
+                let url = format!("moqt://{}", server.local_addr());
+                let mut args = TEST_VIDEO_ARGS.to_vec();
+                args.extend_from_slice(&["--no-audio", "--packaging", "cmaf"]);
+                let config = peer_config_for_url(&url, &args);
+                assert_eq!(config.packaging, Packaging::Cmaf, "cmaf で配信すること");
+                let expected_duration =
+                    cmaf_packaging::video_sample_duration(1_000_000, config.fps);
+                let publisher = RunningPublisher::start(config);
+                let mut peer = accept_publisher(&mut server).await;
+                accept_initial_publishes(&mut peer, &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME])
+                    .await;
+
+                // カタログと最初の映像 Group を読む
+                let mut catalog_json = None;
+                let mut first_group = None;
+                while catalog_json.is_none() || first_group.is_none() {
+                    let (track_alias, group_id, subgroup_id, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    match track_alias {
+                        CATALOG_TRACK_ALIAS => {
+                            assert_eq!(objects.len(), 1, "カタログは 1 Object であること");
+                            catalog_json = Some(objects[0].1.clone());
+                        }
+                        VIDEO_TRACK_ALIAS => {
+                            assert!(
+                                first_group.is_none(),
+                                "最初の映像 Group を 2 度読まないこと"
+                            );
+                            first_group = Some((group_id, subgroup_id, objects));
+                        }
+                        other => panic!("配信していない track alias の stream が届いた: {other}"),
+                    }
+                }
+                let catalog_json = catalog_json.expect("カタログの Object を受信できること");
+                let (group_id, subgroup_id, objects) =
+                    first_group.expect("最初の映像 Group を受信できること");
+                assert_eq!(
+                    subgroup_id,
+                    Some(0),
+                    "cmaf の Object は Subgroup 0 に置かれること"
+                );
+                assert!(
+                    !objects.is_empty(),
+                    "カタログ公開後に保持したキーフレームから Group が始まること: group={group_id}"
+                );
+
+                let init_segment = cmaf_init_segment_from_catalog(&catalog_json);
+                let mut demuxer = shiguredo_mp4::demux::Fmp4SegmentDemuxer::new();
+                demuxer
+                    .handle_init_segment(&init_segment)
+                    .expect("カタログの init segment を demux できること");
+                let tracks = demuxer.tracks().expect("初期化した track 情報を取れること");
+                assert_eq!(
+                    tracks[0].timescale.get(),
+                    1_000_000,
+                    "live capture の timescale は 1,000,000 であること"
+                );
+
+                let now_us = epoch_us_now();
+                let mut previous_tfdt = None;
+                for (index, (object, payload)) in objects.iter().enumerate() {
+                    let samples = demuxer
+                        .handle_media_segment(payload)
+                        .expect("moof + mdat を demux できること");
+                    assert_eq!(
+                        samples.len(),
+                        1,
+                        "1 Object = 1 sample であること: object={}",
+                        object.object_id
+                    );
+                    let sample = &samples[0];
+                    assert_eq!(
+                        sample.duration, expected_duration,
+                        "trun の duration が fps から求めた名目値であること"
+                    );
+                    if index == 0 {
+                        assert!(
+                            sample.keyframe,
+                            "Group の先頭の Object はキーフレームであること"
+                        );
+                        // live capture の tfdt は capture の Unix epoch マイクロ秒である
+                        assert!(
+                            sample.timestamp.abs_diff(now_us) < 10_000_000,
+                            "tfdt が Unix epoch マイクロ秒であること: tfdt={}, now={now_us}",
+                            sample.timestamp
+                        );
+                    } else {
+                        assert!(
+                            !sample.keyframe,
+                            "Group の途中の Object はキーフレームでないこと: object={}",
+                            object.object_id
+                        );
+                    }
+                    if let Some(previous) = previous_tfdt {
+                        assert!(
+                            sample.timestamp > previous,
+                            "tfdt が Group の並びで逆行しないこと: previous={previous}, tfdt={}",
+                            sample.timestamp
+                        );
+                    }
+                    previous_tfdt = Some(sample.timestamp);
+                }
+
+                let result = publisher.stop().await;
+                assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+            })
+            .await;
+        }
+
+        /// `--packaging cmaf` の音声が datagram ではなく Subgroup 0 で送られ、1 sample の
+        /// moof + mdat と Unix epoch マイクロ秒の tfdt を持つこと
+        ///
+        /// draft-ietf-moq-msf-02 §6: packaging が定めない限り Object は Subgroup 0 に置く。
+        /// cmaf の音声は `--audio-subgroup` を指定しなくても subgroup 配送になる。
+        /// live capture の timescale は 1,000,000 であり、tfdt は capture の Unix epoch
+        /// マイクロ秒になる。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_cmaf_packaging_sends_audio_in_subgroups() {
+            run_with_timeout(async {
+                /// live capture の音声の timescale (Unix epoch マイクロ秒)
+                const AUDIO_TIMESCALE: u32 = 1_000_000;
+                /// Opus の 20 ms を timescale 単位にした値
+                const SAMPLE_DURATION: u32 = 20_000;
+
+                let mut server = start_peer_server().await;
+                let url = format!("moqt://{}", server.local_addr());
+                let config = peer_config_for_url(
+                    &url,
+                    &["--no-video", "--fake-capture-device", "--packaging", "cmaf"],
+                );
+                assert_eq!(config.packaging, Packaging::Cmaf, "cmaf で配信すること");
+                assert!(
+                    !config.audio_datagram,
+                    "cmaf の音声は datagram を使わないこと"
+                );
+                let publisher = RunningPublisher::start(config);
+                let mut peer = accept_publisher(&mut server).await;
+                accept_initial_publishes(
+                    &mut peer,
+                    &[AUDIO_TRACK_NAME.as_bytes(), MSF_CATALOG_TRACK_NAME],
+                )
+                .await;
+
+                // カタログと音声の Subgroup を読む。音声は 1 フレーム = 1 Object = 1 Group
+                let mut catalog_json = None;
+                let mut audio_streams = Vec::new();
+                while catalog_json.is_none() || audio_streams.len() < 3 {
+                    let (track_alias, group_id, subgroup_id, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    match track_alias {
+                        CATALOG_TRACK_ALIAS => {
+                            assert_eq!(objects.len(), 1, "カタログは 1 Object であること");
+                            catalog_json = Some(objects[0].1.clone());
+                        }
+                        AUDIO_TRACK_ALIAS => {
+                            assert_eq!(
+                                subgroup_id,
+                                Some(0),
+                                "cmaf の音声 Object は Subgroup 0 に置かれること"
+                            );
+                            assert_eq!(
+                                objects.len(),
+                                1,
+                                "1 フレーム = 1 Object = 1 Group であること: group={group_id}"
+                            );
+                            assert_eq!(
+                                objects[0].0.object_id, 0,
+                                "音声の Group は Object ID 0 を持つこと"
+                            );
+                            assert!(
+                                objects[0].0.properties_bytes.is_none(),
+                                "cmaf の音声 Object は Properties Length を載せないこと"
+                            );
+                            audio_streams.push((group_id, objects[0].1.clone()));
+                        }
+                        other => panic!("配信していない track alias の stream が届いた: {other}"),
+                    }
+                }
+                let catalog_json = catalog_json.expect("カタログの Object を受信できること");
+                let init_segment = cmaf_init_segment_from_catalog(&catalog_json);
+
+                let mut demuxer = shiguredo_mp4::demux::Fmp4SegmentDemuxer::new();
+                demuxer
+                    .handle_init_segment(&init_segment)
+                    .expect("カタログの init segment を demux できること");
+                let tracks = demuxer.tracks().expect("初期化した track 情報を取れること");
+                assert_eq!(tracks.len(), 1, "音声の track を 1 本だけ持つこと");
+                assert_eq!(
+                    tracks[0].timescale.get(),
+                    AUDIO_TIMESCALE,
+                    "live capture の音声の timescale は 1,000,000 であること"
+                );
+
+                let now_us = epoch_us_now();
+                let mut previous_tfdt = None;
+                for (group_id, payload) in &audio_streams {
+                    // 1 sample の moof + mdat であること
+                    assert_eq!(
+                        payload.get(4..8),
+                        Some(b"moof".as_slice()),
+                        "音声 Object の payload は moof から始まること: group={group_id}"
+                    );
+                    let samples = demuxer
+                        .handle_media_segment(payload)
+                        .expect("音声の moof + mdat を demux できること");
+                    assert_eq!(samples.len(), 1, "1 Object = 1 sample であること");
+                    let sample = &samples[0];
+                    assert!(sample.keyframe, "音声の sample は sync sample であること");
+                    assert_eq!(
+                        sample.duration, SAMPLE_DURATION,
+                        "trun の duration が Opus の 20 ms であること"
+                    );
+                    // live capture の tfdt は capture の Unix epoch マイクロ秒である。
+                    // テスト実行時刻から大きく離れていないことを確かめる
+                    assert!(
+                        sample.timestamp.abs_diff(now_us) < 10_000_000,
+                        "tfdt が Unix epoch マイクロ秒であること: tfdt={}, now={now_us}",
+                        sample.timestamp
+                    );
+                    if let Some(previous) = previous_tfdt {
+                        assert!(
+                            sample.timestamp > previous,
+                            "tfdt が Group の並びで逆行しないこと: previous={previous}, tfdt={}",
+                            sample.timestamp
+                        );
+                    }
+                    previous_tfdt = Some(sample.timestamp);
+                    // trun の size と data_offset が mdat の payload を指すこと
+                    let start = usize::try_from(sample.data_offset)
+                        .expect("data_offset が usize に収まること");
+                    assert_eq!(
+                        sample.data_size,
+                        payload.len() - start,
+                        "trun の size が mdat の payload のサイズと一致すること"
+                    );
+                }
 
                 let result = publisher.stop().await;
                 assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
@@ -15774,6 +18295,42 @@ mod tests {
                 "--width / --height / --fps are ignored when only --input-cmaf-audio is set",
                 "--bitrate is ignored when only --input-cmaf-audio is set",
                 "--gop-duration is ignored when only --input-cmaf-audio is set",
+            ] {
+                wait_for_log(&mut run_logs, needle).await;
+            }
+        }
+
+        /// `--packaging cmaf` で datagram 専用のオプションが警告されて無視されること
+        ///
+        /// cmaf の音声は `--audio-subgroup` の指定が無くても Subgroup 0 で送る
+        /// (draft-ietf-moq-msf-02 §6)。datagram の上限と冗長化は意味を持たないため、
+        /// 黙って捨てずに英語の警告ログで知らせる。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn cmaf_ignored_datagram_options_are_warned() {
+            let mut run_logs = subscribe_run_logs();
+            let config = crate::cli::parse_args(&[
+                "--url",
+                "moqt://127.0.0.1:4443",
+                "--namespace",
+                "moq-example",
+                "--packaging",
+                "cmaf",
+                "--datagram-max-size",
+                "1200",
+                "--audio-redundancy",
+                "2",
+            ])
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+            assert_eq!(config.packaging, Packaging::Cmaf, "cmaf で配信すること");
+            assert!(
+                !config.audio_datagram,
+                "cmaf の音声は datagram 配送にしないこと"
+            );
+
+            for needle in [
+                "--datagram-max-size is ignored because the audio track is not sent as datagrams",
+                "--audio-redundancy is ignored because the audio track is not sent as datagrams",
             ] {
                 wait_for_log(&mut run_logs, needle).await;
             }

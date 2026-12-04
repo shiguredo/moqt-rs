@@ -186,6 +186,20 @@ SAP Type timeline は Event Timeline の特別な形で、各 Object の SAP typ
 - 圧縮された payload は `decode_event_timeline` で展開してから `MsfEventTimeline` に渡す。変換は timeline 単位で行い、バイト列からの decode は既存の関数に任せる
 - moq-pub / moq-sub による SAP Type timeline track の発行と購読は範囲外である
 
+### cmaf packaging の配信 (§3.2 / §3.3 / §3.4 / §3.1)
+
+moq-pub は `--packaging cmaf` で cmaf packaging の track を配信する。
+
+- 1 sample = 1 CMAF chunk = 1 Object とし、各 Object は `moof` + `mdat` にする (§3.3)。1 chunk に複数の sample を入れないため、§3.3 の「at least one Movie Fragment Box (moof)」と「MUST contain a single track」を満たす。
+- 映像は 1 GOP = 1 Group とし、Group はキーフレーム (SAP type 1 か 2) で始める (§3.4)。音声は 1 sample = 1 Group とする。
+- 映像と音声は別の MOQT track にする (§3.2)。
+- Object はすべて Subgroup 0 に置き、Subgroup の PROPERTIES ビットを 0 にして Object に Properties Length を載せない (MoQT-23 §11.3.1)。cmaf の Object は LOC のコンテナ形式ではないため LOC property を付けない (LOC-05 §2.2)。
+- カタログには init segment (ftyp + moov) を `initDataList` の inline entry として載せ、`initRef` から参照する (§3.1)。`packagingMetadata` と object-property の initRef は載せない。
+- `streamMapping` は `loc` 専用のキーであるため指定できず、`--stream-mapping` を明示するとエラーになる (MSF-02 §5.2.5)。音声は datagram を使わず subgroup で送る。
+- tfdt は live capture では capture の Unix epoch マイクロ秒 (timescale 1,000,000)、`--input-mp4` / `--input-mp4-reencode` では入力 track のメディア時刻 (入力 track の timescale) とする。track ごとに tfdt を逆行させない。
+- カタログは、配信する track の最初の sample が揃うまで送らない。初期化に必要な sample entry がその時点で決まるためである。それまでの sample は保持し、保持量が上限を超えたらメディアを公開せずにエラーにする。
+- カタログの確定前に届いた SUBSCRIBE は処理し、メディアの FETCH には INVALID_RANGE を返す (MoQT-23 §3.2)。確定後も、完全カタログの初回送出が完了するまではメディアの Object を採番・送出しない。
+
 ### 実装しない CMSF のフィールド
 
 - §4.1.1.4.4 (Authorization URL) と §4.1.1.4.6 (Robustness) は JSON key 名を定めていないため実装しない。未知 key として無視する

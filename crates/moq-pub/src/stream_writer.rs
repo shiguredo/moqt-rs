@@ -18,6 +18,19 @@ use tokio_moq::error::TransportError;
 use tokio_moq::moqt_client::{DataPlaneHandle, ObjectFilterOutcome};
 use tokio_moq::transport;
 
+/// [`SubgroupWriter::write_object_with_result`] の結果
+///
+/// 購読フィルタの評価結果と、ワイヤ送信のエラーを分けて返す。カタログの送信では
+/// 「フィルタを通過したか」と「実際に送れたか」を別々に扱う必要がある。フィルタが Pass でも
+/// 書き込みに失敗した場合、フィルタを通過した事実は購読者の Largest Object の記録条件に
+/// 影響するため、エラーだけを返して捨ててはならない。
+pub struct WriteObjectResult {
+    /// 購読フィルタの評価結果 (判定まで進まなかった場合は `None`)
+    pub outcome: Option<ObjectFilterOutcome>,
+    /// ワイヤ送信のエラー (成功した場合は `None`)
+    pub error: Option<Error>,
+}
+
 /// Subgroup Stream ライター
 ///
 /// 1 つの Group (= GOP) に対応する一方向ストリームにオブジェクトを書き込む。
@@ -210,6 +223,27 @@ impl SubgroupWriter {
         payload: &[u8],
         properties: &LocProperties,
     ) -> Result<ObjectFilterOutcome> {
+        let result = self.write_object_with_result(payload, properties).await;
+        match (result.outcome, result.error) {
+            (Some(outcome), None) => Ok(outcome),
+            // フィルタ判定に失敗した場合 (`outcome` が `None`) も、ワイヤ送信に失敗した
+            // 場合も、従来の `write_object` はエラーを返していた
+            (_, Some(error)) => Err(error),
+            (None, None) => Err(Error::Other(
+                "subgroup object was neither delivered nor rejected".to_string(),
+            )),
+        }
+    }
+
+    /// 購読フィルタの評価結果とワイヤ送信のエラーを分けて返す
+    ///
+    /// フィルタの評価結果を捨てずに呼び出し元へ渡す。カタログの送信では、フィルタを通過した
+    /// 事実と実際に送れた事実の両方が要るためである。
+    pub async fn write_object_with_result(
+        &mut self,
+        payload: &[u8],
+        properties: &LocProperties,
+    ) -> WriteObjectResult {
         let object_id = self.object_state.current_object_id();
         let object_id_delta = self.object_state.current_object_id_delta();
 
@@ -217,31 +251,67 @@ impl SubgroupWriter {
         let properties_data = if properties.is_empty() {
             None
         } else {
-            Some(properties.encode()?)
+            match properties.encode() {
+                Ok(data) => Some(data),
+                Err(e) => {
+                    return WriteObjectResult {
+                        outcome: None,
+                        error: Some(e.into()),
+                    };
+                }
+            }
         };
 
         // フィルタ評価は doc のとおりワイヤ送信より先に行う
-        let outcome = self.data_plane.send_subgroup_object(
+        let outcome = match self.data_plane.send_subgroup_object(
             self.stream_id,
             object_id,
             properties_data.as_deref(),
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                return WriteObjectResult {
+                    outcome: None,
+                    error: Some(e.into()),
+                };
+            }
+        };
         if outcome == ObjectFilterOutcome::Skip {
             tracing::debug!(
                 "skip subgroup object (filter mismatch): stream_id={}, object_id={}",
                 self.stream_id.0,
                 object_id,
             );
-            self.object_state.on_skip()?;
-            return Ok(ObjectFilterOutcome::Skip);
+            if let Err(e) = self.object_state.on_skip() {
+                return WriteObjectResult {
+                    outcome: Some(ObjectFilterOutcome::Skip),
+                    error: Some(e.into()),
+                };
+            }
+            return WriteObjectResult {
+                outcome: Some(ObjectFilterOutcome::Skip),
+                error: None,
+            };
         }
 
         // 最初の Pass まで SUBGROUP_HEADER を遅延し、FIRST_OBJECT bit を確定させる
-        if let Some(first_object) = self.object_state.on_pass()? {
-            let header = self.build_header(first_object);
-            let encoded = header.encode();
-            if let Err(e) = self.stream.send(Bytes::from(encoded)).await {
-                return Err(self.stream_operation_error(e));
+        match self.object_state.on_pass() {
+            Ok(Some(first_object)) => {
+                let header = self.build_header(first_object);
+                let encoded = header.encode();
+                if let Err(e) = self.stream.send(Bytes::from(encoded)).await {
+                    return WriteObjectResult {
+                        outcome: Some(ObjectFilterOutcome::Pass),
+                        error: Some(self.stream_operation_error(e)),
+                    };
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return WriteObjectResult {
+                    outcome: Some(ObjectFilterOutcome::Pass),
+                    error: Some(e.into()),
+                };
             }
         }
 
@@ -252,14 +322,25 @@ impl SubgroupWriter {
         };
 
         let mut buf = Vec::new();
-        obj.encode(self.has_properties, properties_data.as_deref(), &mut buf)?;
+        if let Err(e) = obj.encode(self.has_properties, properties_data.as_deref(), &mut buf) {
+            return WriteObjectResult {
+                outcome: Some(ObjectFilterOutcome::Pass),
+                error: Some(e.into()),
+            };
+        }
         buf.extend_from_slice(payload);
 
         if let Err(e) = self.stream.send(Bytes::from(buf)).await {
-            return Err(self.stream_operation_error(e));
+            return WriteObjectResult {
+                outcome: Some(ObjectFilterOutcome::Pass),
+                error: Some(self.stream_operation_error(e)),
+            };
         }
 
-        Ok(ObjectFilterOutcome::Pass)
+        WriteObjectResult {
+            outcome: Some(ObjectFilterOutcome::Pass),
+            error: None,
+        }
     }
 
     /// このストリームの ID を返す
