@@ -3,7 +3,7 @@
 - Created: 2026-11-23
 - Completed: {YYYY-MM-DD}
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
-- Polished: 2026-11-26
+- Polished: 2026-12-04
 - Refreshed: 2026-12-03
 
 ## 目的
@@ -20,9 +20,12 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
 
 ### moq-pub
 
-- `src/msf/catalog_builder.rs` の `build_catalog` は、映像 / 音声とも `MsfPackaging::Loc` の track を作る。`alt_group` は設定しない。moq-pub は `build_catalog_json` 経由で組み立てる。
+- `src/msf/catalog_builder.rs` の `build_catalog` は、track ごとに `packaging` で分岐する。`alt_group` は設定しない。moq-pub は `build_catalog_json` 経由で組み立てる。本 issue はこの分岐に `MsfPackaging::Cmaf` を足す。
+  - `MsfPackaging::Loc` は映像に `streamMapping` と `framerate` を載せ、フラグに応じた object-property の initRef を載せる。
+  - `MsfPackaging::Locmaf` は `version` の `packagingMetadata` と init segment の inline entry を載せる。それ以外の packaging はエラーにする。
   - `VideoTrackParams::video_config_in_objects` / `AudioTrackParams::audio_config_in_objects` が真の track には、type `object-property` の initDataList entry (`video-config` / `audio-config`、data は `0x0D` / `0x0F`) を指す initRef を載せる (MSF-02 §12.2)。
-  - 2 つのフラグは、`pipeline.rs` の `prepare_catalog_tracks` が packaging によらずに決める。音声は常に真、`--input-mp4` の映像は常に真、エンコーダの映像は `VideoEncoder::carries_video_config` の値 (AV1 / H.264 / H.265 は真、VP8 / VP9 は偽) である。値は `CatalogVideoTrack` / `CatalogAudioTrack` を通って `build_catalog` に渡る。
+  - 2 つのフラグは、`pipeline.rs` の `prepare_catalog_tracks` が入力経路と packaging で決める。locmaf は映像・音声とも偽である (init segment を inline entry で送る)。
+  - loc では、`--input-mp4` の映像が真、エンコーダの映像が `VideoEncoder::carries_video_config` の値 (AV1 / H.264 / H.265 は真、VP8 / VP9 は偽)、音声エンコーダが真である。値は `CatalogVideoTrack` / `CatalogAudioTrack` を通って `build_catalog` に渡る。
   - `MsfTrack::init_ref` は track ごとに 1 つである。
 - `crates/moq-pub/src/pipeline.rs` の `run` は次の順で進む。
   1. 接続し、映像 / 音声 / catalog の PUBLISH を張る
@@ -30,10 +33,14 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
   3. `prepare_catalog` でカタログを送る
   4. 映像 / 音声の入力を起動する
   5. `run_publisher_loop` に入る
-- 入力タスクが渡す映像の値は次の 3 種類である。音声は `AudioInput::Raw` / `AudioInput::Reencode` である。
+- 入力タスクが渡す映像の値は次の 4 種類、音声の値は次の 3 種類である。
   - `VideoInput::Raw`: キャプチャしたエンコード前のフレーム (live capture)
   - `VideoInput::Encoded`: エンコード済みのサンプル (`--input-mp4` のパススルー)
   - `VideoInput::Reencode`: 入力ファイルを復号したフレームと、そのタイムスタンプ (`--input-mp4-reencode`)
+  - `VideoInput::Locmaf`: `--input-cmaf` の fMP4 の chunk を `LocmafInput` として渡す
+  - `AudioInput::Raw`: キャプチャした音声フレーム (live capture)
+  - `AudioInput::Reencode`: 入力ファイルを復号した PCM フレームと、そのタイムスタンプ (`--input-mp4-reencode`)
+  - `AudioInput::Locmaf`: `--input-cmaf-audio` の fMP4 の chunk を `LocmafInput` として渡す
 - エンコードと送信は、`run_publisher_loop` の中の `handle_video_input` / `handle_audio_input` で行う。そのための状態 (`gop_tracker` / `video_clock` / `capture_residuals` / writer など) は `PublisherLoopState` が持つ。`PublisherSetup::new` がループに入る直前に、`PreparedCatalog` と一緒に組み立てる。
 - `PreparedCatalog` は `handle` / `group_id` / `location` / `context` (`CatalogContext`) / `json` を持つ。
   - `handle` はカタログ専用ではなく、session の stream handle である。
@@ -43,7 +50,7 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
   - `group_id::allocate_initial_group_id` で Group ID を払い出し、`CatalogContext` を組み立てる。
   - `catalog::send_catalog` で main session の handle に直接送る。`send_catalog` は Skip をエラーにし、`prepare_catalog` は `?` でエラーを返すので、初回の送出が Pass しないと `run` が終わる。
   - `prepare_catalog_tracks` が借りる入力は、その後 `start_input_tasks` に渡されて消費される。
-- `CatalogContext` は、namespace / track 名 / 同期用メタデータ / 映像・音声の値を持つ。現状は init data を持たない。0476 が packaging と init segment の欄を足す。
+- `CatalogContext` は、namespace / track 名 / 同期用メタデータ / `CatalogVideoTrack` / `CatalogAudioTrack` / root の `content_protections` を持つ。`CatalogVideoTrack` / `CatalogAudioTrack` はどちらも `packaging` と `init_segment` を持ち、locmaf では既に init segment が設定されている。本 issue は cmaf の track のために、確定時に init segment を設定する。
 - FETCH / SUBSCRIBE への応答は、`run_publisher_loop` の中で行う。
   - 経路は `handle_notable_event` → `handle_publisher_request_event` → `serve_peer_request` である。
   - Object のない track への FETCH は、session 層 (`src/session/fetch.rs`) が INVALID_RANGE (`track has no published objects`) で拒否する。これは publisher 役の購読があり、Largest Object をまだ観測していない場合に限る。購読がないときは受理する。
@@ -60,10 +67,10 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
   - location は Pass のときだけ更新する。
 - `republish_catalog_at_group` は、指定した Group に送り、`Result<ObjectFilterOutcome>` を返すだけである。location は更新しない。
 - session 単位の移行では、`replace_with_migrated_session` が旧 client を手放す。`cat_tokens_changed` が真のときだけ、`CatalogContext::json` でカタログを作り直す。
-- Object payload は LOC である。`build_video_loc_properties` などが LOC property を組み立てる。
+- loc 経路の Object payload は LOC である。`build_video_loc_properties` などが LOC property を組み立てる。
   - live capture では、LOC の Timestamp を Timescale なしで送る。値は Unix epoch からのマイクロ秒である。
   - `--input-mp4` (映像のみ) と `--input-mp4-reencode` (映像と音声) では、入力ファイル由来のメディア時刻を送る。Timescale には入力 track の timescale を使う (`video_timescale` / `audio_timescale` など)。
-- 映像は 1 GOP を 1 Group にする。音声は 1 フレームを 1 Object・1 Group にする (`deliver_audio_chunk` が Object ごとに `group_id::next_group_id` で進める)。
+- loc と cmaf では、映像は 1 GOP を 1 Group にし、音声は 1 フレームを 1 Object・1 Group にする (`deliver_audio_chunk` が Object ごとに `group_id::next_group_id` で進める)。LOCMAF は 1 CMAF segment を 1 Group にする。
 - `republish_catalog_at_group` は、PUBLISH 購読への送出結果 (`ObjectFilterOutcome`) だけを返す。受信 SUBSCRIBE の購読者への送出結果は、失敗をログにするだけで返さない。
   - 既存の送り直し (`republish_catalog_at_next_group`) は、この戻り値が Skip のとき location を前回のままにする。
   - 購読が PAUSED のときは、session 層 (`src/session/subscription/validation.rs` の `object_passes_filters`) が Object を落とし、tokio-moq がそれを `ObjectFilterOutcome::Skip` にする。
@@ -71,6 +78,7 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
 - media の Object は、経路ごとに組み立てて送る。
   - 映像: `send_encoded_video_frames` が PUBLISH の writer に送り、Pass のとき `media_cache` (FETCH 用) に入れる。受信 SUBSCRIBE の購読者には、`send_video_to_peer_subscriptions` が LOC property を組み立て直して送る (`media_cache` には入れない)。
   - 音声: `deliver_audio_chunk` が `send_audio_datagram` / `send_audio_stream` で PUBLISH に送り、`media_cache` に入れる。受信 SUBSCRIBE の購読者には、`send_audio_to_peer_subscriptions` が購読ごとに組み立て直して送る (`media_cache` には入れない)。終了時のフェードは、`flush_audio_fade` が PUBLISH と `media_cache` にだけ送る。
+  - LOCMAF の映像・音声: 既存の経路があり、映像は `VideoInput::Locmaf` から `send_locmaf_input`、音声は `AudioInput::Locmaf` から `send_locmaf_audio_input` が `LocmafObject` を組み立てて送出する。`media_cache` へは `insert_without_properties` で入れる。本 issue はこの経路の挙動を変えない。
 - live capture の音声の Timestamp は単調に増えるとは限らない。`src/audio_clock.rs` の `AudioTimestampClock` は、補正を「下がる方向は待たずに合わせる」ので、補正が 1 フレーム分を超えて下がると、次の chunk の Timestamp が直前より小さくなる。
   - 映像も、送出する Timestamp は単調に増えるとは限らない。`src/media_clock.rs` の `WallClockMapper` が単調増加を保証するのは、入力の時刻の換算までである。エンコーダが 1 つの入力から複数の出力を返すと、`crates/moq-pub/src/encoder.rs` の `output_timestamp_us` が `入力の時刻 + 出力の番号 × フレーム間隔` を付ける。この時刻が、次の入力の時刻を超えることがある。再エンコードの `assign_input_timestamps` も同様である。
 - 定期再送の `handle_catalog_republish` は、送出エラーを次のように分類する。
@@ -79,7 +87,7 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
   - それ以外: エラーにする
 - 音声は OBJECT_DATAGRAM 配送が既定で、`--audio-subgroup` で subgroup 配送に切り替える (`crates/moq-pub/src/cli.rs`)。
   - subgroup 配送では、明示された `--datagram-max-size` / `--audio-redundancy` を警告して無視する。
-  - `--stream-mapping` には既定値 (`group`) がある。現状は明示されたかどうかを判定していないが、判定には他のオプションで使っている `is_explicit` が使える。
+  - `--stream-mapping` には既定値 (`group`) がある。明示されたかどうかは `stream_mapping_explicit` (`is_explicit` の結果) で既に判定しており、locmaf の入力 (`--input-cmaf` / `--input-cmaf-audio`) との併用はエラーにしている。
 - `crates/moq-pub/src/mp4.rs` の `Mp4VideoReader::open` は、最初の sample entry から codec 文字列と Video Config を取り出した後、sample entry 自体は保持しない。B フレームを含む MP4 は拒否する。
 - H.264 / H.265 のエンコーダは `allow_frame_reordering: Some(false)` で動かす。LOC 経路は、1 frame に 1 つの Timestamp だけを送る。
 
@@ -103,24 +111,28 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
 
 ## 設計方針
 
+本 issue の変更対象は loc と cmaf の packaging である。locmaf の media 経路 (映像・音声) とカタログの挙動は変えない。
+
 ### CLI と Object の形
 
 - CLI に `--packaging <loc|cmaf>` を追加する。既定は `loc` である。cmaf は、moq-pub が扱う全 codec (AV1 / H.264 / H.265 / VP8 / VP9 / Opus / AAC) を対象にする。
-  - 0476 が追加する `--input-cmaf` は packaging を `locmaf` に固定する。`--input-cmaf` と `--packaging` の併用は英語のエラーにする。`--packaging` の値集合に `locmaf` を含めない (`--input-cmaf` と、0480 が追加する `--input-cmaf-audio` が locmaf を選ぶ)。
+  - 0476 が追加した `--input-cmaf` は packaging を `locmaf` に固定する。0480 が追加した `--input-cmaf-audio` も、その音声 track を `locmaf` に固定する。`--input-cmaf` / `--input-cmaf-audio` と `--packaging` の併用は英語のエラーにする。`--packaging` の値集合に `locmaf` を含めない。
 - cmaf の Object は 1 sample 分の CMAF chunk とし、LOC と同じく 1 sample を 1 Object にする。
   - 映像は 1 GOP を 1 Group とし、Group 先頭の Object を keyframe にする。Group の境界と CMAF Fragment の境界は一致する。
-    - CMSF §3.4 が求めるのは「Group が SAP type 1 か 2 の Object で始まること」であり、SAP type 2 は先行ピクチャを許すため keyframe より広い。
-    - 本実装は B フレームを扱わない (エンコーダは `allow_frame_reordering: Some(false)`、`--input-mp4` のパススルーは B フレームを含む MP4 を拒否する) ので先行ピクチャが現れず、keyframe は SAP type 1 か 2 のいずれかになる。どちらでも §3.4 の条件を満たす。
+    - CMSF-01 §3.4 が求めるのは「Group が SAP type 1 か 2 の Object で始まること」であり、SAP type 2 は先行ピクチャを許すため keyframe より広い。
+    - 本実装は B フレームを扱わない (エンコーダは `allow_frame_reordering: Some(false)`、`--input-mp4` のパススルーは B フレームを含む MP4 を拒否する) ので先行ピクチャが現れず、keyframe は SAP type 1 か 2 のいずれかになる。どちらでも CMSF-01 §3.4 の条件を満たす。
   - 音声は現状どおり 1 フレームを 1 Object・1 Group にし、すべての sample を sync sample にする。
-  - 映像と音声は別の CMAF track にする (CMSF §3.2 の CMAF Track と MOQT track の直接対応)。
-  - cmaf の Object には LOC property を付けない。Subgroup の PROPERTIES ビットを立てず、Object に Properties Length も載せない (MoQT-23 §11.3.1)。既存の `SubgroupWriter::new` の `has_properties` には `false` を渡し、`media_cache` と FETCH 応答も同じ形に揃える (`serve_fetch_entries` は現在 `has_properties: true` を固定しているので、packaging で分ける)。
+  - 映像と音声は別の CMAF track にする (CMSF-01 §3.2 の CMAF Track と MOQT track の直接対応)。
+  - cmaf の Object には LOC property を付けない。Subgroup の PROPERTIES ビットを立てず、Object に Properties Length も載せない (MoQT-23 §11.3.1)。cmaf でも `SubgroupWriter::new` の `has_properties` には `false` を渡す。
+    - LOC property を付けない根拠は、LOC-05 §2.2 が LOC のコンテナ形式で符号化した media object だけを LOC Public Properties の対象とし、CMSF-01 §3.3 が cmaf の Object payload を moof + mdat と定めていることである。
+  - `media_cache` には `MediaCache::insert_without_properties` で入れ、FETCH 応答の `serve_fetch_entries` は保持した Object の `has_properties` をそのまま使う。既存の per-object の `has_properties` 経路をそのまま使うので、packaging で分ける処理は足さない。
 - Object はすべて Subgroup 0 に置く (MSF-02 §6)。
   - cmaf では、既存の警告判定より前に音声の datagram 配送を無効にする。`--audio-subgroup` の指定がなくても、音声は subgroup で送る。明示された `--datagram-max-size` / `--audio-redundancy` は、subgroup 配送のときと同じく警告して無視する。
-  - `--stream-mapping` が明示されていれば (`is_explicit` で判定する)、エラーにする。
+  - `--stream-mapping` が明示されていれば (`stream_mapping_explicit` で判定する)、エラーにする。
 
 ### tfdt と chunk の組み立て
 
-- tfdt と timescale には、LOC 経路で Timestamp / Timescale として送っている値をそのまま使う。
+- tfdt には、LOC 経路で Timestamp として送る値をそのまま使う。timescale は次のとおりとする。
   - live capture では、timescale を 1,000,000 とし、tfdt を capture の timestamp (Unix epoch からのマイクロ秒) とする。映像と音声が同じ時計に載るので、先頭 sample の capture 時刻の差がそのまま tfdt の差になる。
   - `--input-mp4` / `--input-mp4-reencode` では、timescale を LOC 経路の Timescale と同じ入力 track の timescale とし、tfdt を入力ファイル由来のメディア時刻とする。映像と音声は同じファイルの時間軸に載る。
   - track ごとに tfdt を逆行させない。tfdt は sample の decode time であり、chunk の並びで減ってはならない。
@@ -178,25 +190,30 @@ MSF-02 §11.3 の規範は「メディアの Object より先にカタログ tra
 
 ### カタログの確定
 
-init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 などは、エンコーダの出力を見るまで sample entry を作れない。そのため cmaf では、配信する track の最初の sample がループに届くのを一律に待つ。現状ではエンコードが `run_publisher_loop` の中にあるため、cmaf ではカタログ未確定のままループに入る。loc では現状の順序 (ループに入る前に `prepare_catalog`) を変えない。
+init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 などは、エンコーダの出力を見るまで sample entry を作れない。そのため cmaf では、配信する track の最初の保持 sample (映像は最初のキーフレーム) がループに届くのを一律に待つ。現状ではエンコードが `run_publisher_loop` の中にあるため、cmaf ではカタログ未確定のままループに入る。loc では現状の順序 (ループに入る前に `prepare_catalog`) を変えない。
 
 - 状態の持ち方:
   - `PreparedCatalog` から `handle` を外に出す。`handle` は media の送信にも使う session の handle なので、カタログの確定前からループが持つ。
   - `json` と `group_id` を 1 つの `Option` にまとめる。`None` がカタログ未確定を表す。Group ID は、既存の `republish_catalog_at_next_group` と同じく送信の成否によらず進める。
   - `location` は別の `Option` とする。cmaf では、カタログ Object が PUBLISH または受信 SUBSCRIBE の購読 filter を通った時点で `Some` にする。session 層が Largest Object を記録する条件と揃えるためである。loc は既存の更新規則を維持する (下の「location の更新規則」)。
   - cmaf のメディア送出を開始できるのは、完全カタログ Object をいずれかの購読に正常に送出した後とする。`json` の確定や filter の Pass だけでは開始しない。`location` は filter 通過後に送信が失敗しても更新され得るため、初回送出の完了は別に記録する。再送の失敗で未公開には戻さない。
-  - 送り直しの可否は `json` の有無、カタログの FETCH / fill fetch への応答可否は `location` の有無で判断する。
+  - 送り直しの可否は `json` の有無で判断する。カタログの FETCH への応答可否は `location` と `json` の有無、fill fetch への応答可否は `location` の有無で判断する。
   - loc でも同じ状態の型を使う。loc は、ループに入る前の `prepare_catalog` の結果から、カタログが公開済みで `location` がある状態で始める。
-  - `CatalogContext` の組み立てを `prepare_catalog` から切り出す。現状の `prepare_catalog` と同じく、`start_input_tasks` より前に `prepare_catalog_tracks` の結果から作り、ループまで持ち越す。init segment の欄は空にしておく。
+  - `CatalogContext` の組み立てを `prepare_catalog` から切り出す。現状の `prepare_catalog` と同じく、`start_input_tasks` より前に `prepare_catalog_tracks` の結果から作り、ループまで持ち越す。init segment の欄は cmaf の track だけ空にする。
+  - locmaf の track は既存の値を保持する。空にすると locmaf のカタログから CMAF Header が消えるためである。loc の track は元から `None` である。確定時に cmaf の track の値を埋める。
 - 初回カタログ公開までのメディアの扱い:
-  - 初期化に必要な sample entry を得るための取得・エンコードは行う。最初の sample から順に保持し、カタログの初回送出が完了するまでメディア Object の採番、送出、`media_cache` への登録は行わない。`flush_audio_fade` からも未公開のメディアを送出しない。
-  - カタログ確定までは、保持する sample 数と合計バイト数に上限を設ける。上限は設定値から一意に導けないため、実装時に定数として決める (目安は sample 数 600 件、合計 64 MiB)。この上限は、relay が catalog の購読を PAUSED にしたまま戻らない場合に publisher が待ち続けないための期限でもある。`--input-mp4-reencode` は 1 つのリーダーが映像・音声を供給するため、片方の最初の sample が来たことだけを理由にその入力を止めない。上限を超えるか、必要な sample を揃えられないまま入力が尽きた場合は、メディアを公開せず英語のエラーを返す。
+  - 初期化に必要な sample entry を得るための取得・エンコードは行う。最初の保持 sample (映像は最初のキーフレーム) から順に保持し、カタログの初回送出が完了するまでメディア Object の採番、送出、`media_cache` への登録は行わない。`flush_audio_fade` からも未公開のメディアを送出しない。
+  - cmaf では、上限を掛ける phase はカタログ確定までとする。保持する sample 数と合計バイト数に上限を設け、上限は設定値から一意に導けないため実装時に定数として決め、単体テストで固定する (目安は sample 数 600 件、合計 64 MiB)。保持そのものは初回送出の完了まで続くが、確定後は新規のメディア入力を読み出さないため、保持量は確定時点で固定される。
+    - 数え方は、保持する全 track の sample 数の合計と、保持する sample のエンコード済み payload のバイト数の合計とする。track ごとには数えない。metadata (Timestamp / sample entry / 組み立て後の moof + mdat) のバイト数は含めない。
+    - この上限は、必要な sample (映像はキーフレーム) が揃わないまま入力を読み続けないための期限である。relay が catalog の購読を PAUSED にしたまま戻らない場合は、確定後に新規入力を読まないため保持量の増加を伴わず、この上限の理由にしない。
+    - `--input-mp4-reencode` は 1 つのリーダーが映像・音声を供給するため、片方の最初の sample が来たことだけを理由にその入力を止めない。
+    - 上限を超えるか、必要な sample を揃えられないまま入力が尽きた場合は、メディアを公開せず英語のエラーを返す。
   - カタログ確定後に初回送出を待つ間は、制御イベントとカタログの再送を引き続き処理し、新たなメディア入力は読み出さない。`run_publisher_loop` は、初回送出が完了したら新規入力の到着を待たず、保持した sample を track ごとに元の順序で通常の送出経路に渡してから新規入力の処理を再開する。最初に公開する映像 Group はキーフレームから始める。
     - 「新たなメディア入力を読み出さない」は、`run_publisher_loop` の `select!` の映像 / 音声の入力分岐に、初回送出完了を条件とするガードを付けて実現する。`--input-mp4-reencode` は 1 つのリーダーが両 track を供給するため、映像だけを止めずに両方の分岐を同時に止める。
   - この順序は publisher の送出処理の順序である。別々のストリームを流れる Object の受信順序は保証しない。
-- 確定の契機: 配信する全 track の最初の sample がループに届いた時点とする。
+- 確定の契機: 有効な track の最初の保持 sample が揃った時点とする。映像は最初のキーフレームを保持 sample とし、キーフレームでない sample は捨てて数えない。
   - 配信する track は、映像と音声のうち有効なもの (`config` の映像・音声の有効フラグ) である。`--no-video` / `--no-audio` で外した track、`--input-mp4` の音声 (映像のみを配信する)、再エンコードで対応する音声がない場合の音声は待たない。
-  - `handle_video_input` / `handle_audio_input` は、初回公開前の sample を保持し、各 track の最初の sample の sample entry と timescale をループの状態に記録する。カタログの確定と送出は行わない。
+  - `handle_video_input` / `handle_audio_input` は、初回公開前の sample を保持し、各 track の最初の保持 sample の sample entry と timescale をループの状態に記録する。カタログの確定と送出は行わない。映像の最初の sample がキーフレームでない場合は、その sample を捨てて保持しない。
 - 確定を実行する場所: `run_publisher_loop` の中で、`handle_video_input` / `handle_audio_input` から戻った直後に、確定の契機を満たしたかを確かめて、専用の関数で確定する。
   - media の送信の結果処理 (`handle_video_input_outcome` など) の中では確定しない。
   - 理由は、media の結果処理が `is_peer_stream_reset` に media 固有の後始末 (現在の Group の writer を捨てて Group ID を進める) を結び付けているからである。カタログの送出エラーがそこへ流れると、カタログの stream の reset が映像の reset として扱われる。
@@ -242,6 +259,8 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
     - 購読がある場合は、session 層 (`src/session/fetch.rs`) が先に拒否する。
     - 購読がなく session 層が受理した FETCH は、moq-pub が拒否する。
     - そのために、`catalog_fetch_response` の Location 引数と `CatalogState` の `location` を `Option<Location>` にし、`None` を `InvalidRange` とする。
+    - カタログの状態の `json` を `Option` にしたことに合わせ、`CatalogState.json` も `Option<&[u8]>` にする。catalog の FETCH では、`serve_peer_request` は `location` と `json` のどちらかが `None` なら INVALID_RANGE を返し、両方 `Some` のときだけ Object を送出する。
+    - 確定の手順で `json` を `location` より先に設定するため、`location` が `Some` なら `json` も `Some` になる。fill fetch が `location` だけを見るのはこのためである。
   - catalog の fill fetch (`OpenFillFetchStream`) は、Largest Object がない間は session 層が開かない (`src/session/subscription/fill.rs`)。防御として、`location` が `None` なら `reject_fill_fetch` にする。
 - 確定前の送り直しは飛ばす。
   - 送り直しの 5 経路 (`handle_catalog_republish` / `apply_republished_request` / `handle_publisher_request_event` / `republish_catalog_on_migrated_session` / `handle_migrated_catalog`) は、確定前はカタログの送出だけを飛ばす。
@@ -249,10 +268,11 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
   - `cat_tokens_changed` のときの作り直しも、確定前は飛ばす。確定時の手順 2 が、その時点の `cat_tokens` で組み立てる。`replace_with_migrated_session` は確定前も `config.url` を更新する。
   - session 単位の移行では、移行先の session も未確定の状態のまま続け、確定した時点でカタログを送る。
 - カタログの状態の判断は、I/O を持たない型に切り出す。既存の `shiguredo_moqt::msf::group::GopTracker` と同じく、その型の単体テストで状態遷移を固定する。疑似キャプチャの入力とイベントの到着順は `run_publisher_loop` の `select!` で決まらず、モックも使えない (AGENTS.md) ためである。型が持つ判断は次のとおりである。
-  - 確定の契機: 有効な track ごとに最初の sample を記録し、未確定 (`json` がない) のときだけ、全部揃ったかを返す
+  - 確定の契機: 有効な track ごとに最初の保持 sample を記録し、未確定 (`json` がない) のときだけ、全部揃ったかを返す。映像はキーフレームだけを保持 sample として記録し、破棄した非キーフレームは数えない
+  - 保持量の上限: 保持する sample 数と payload のバイト数が、それぞれの上限内かを返す。上限は sample 数とバイト数で別の実装時の定数とし、単体テストから参照できるようにする
   - カタログを送ってよいか・作り直してよいか: `json` があるか。送り直しの 5 経路と、`cat_tokens_changed` のときの作り直しが参照する
   - `location` と初回送出完了の更新: 送出の結果型を受けて、それぞれの規則で更新する
-  - カタログの FETCH / fill fetch に応答できるか: `location` があるか
+  - カタログの FETCH に応答できるか: `location` と `json` があるか。fill fetch に応答できるか: `location` があるか
   - メディアを公開できるか: 完全カタログの初回送出が完了したか
 - PUBLISH の張り直し・PUBLISH_DONE・送り先の更新・catalog の SUBSCRIBE の受理という I/O は、既存の経路を変えずに使う。
   - 送り直しの 5 経路は、カタログを送る直前に型の「送ってよいか」を参照し、送出結果で状態を更新してから、PUBLISH 側の送出エラーを経路ごとの現状の扱い (上記) で処理する。
@@ -267,7 +287,7 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
     - `loc`: 現状どおり `MsfPackaging::Loc`、`packagingMetadata` に `streamMapping`、`video_config_in_objects` / `audio_config_in_objects` が真の track に object-property の initRef を載せる。
     - `cmaf`: `MsfPackaging::Cmaf`、`packagingMetadata` を載せない、`video_config_in_objects` / `audio_config_in_objects` を常に偽にして object-property の entry と initRef を載せない、track ごとに inline entry を 1 つ `initDataList` に載せてその track の `initRef` から指す。
     - 映像と音声で inline entry は分ける (track ごとに init segment が異なる)。
-    - `CatalogContext` は packaging と init segment の有無を持ち、`json` の組み立て時に `build_catalog` へ渡す。
+    - `CatalogContext` の `CatalogVideoTrack` / `CatalogAudioTrack` が packaging と init segment を持ち、`json` の組み立て時に `build_catalog` へ渡す。
 
 ### 範囲外
 
@@ -278,6 +298,7 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
   - brand の扱いは、CMAF 本体を確認したうえで別 issue にする。
 - 配信中の sample entry の変更 (init segment の差し替え)
 - SAP Type timeline track と Content Protection の発行
+  - cmaf packaging の Content Protection は本 issue では扱わず、別 issue にする。0485 は LOCMAF の入力 (CMAF Header の pssh から `contentProtections` を組み立てる経路) だけを対象にしており、moq-pub が cmaf packaging の track に対して Content Protection を発行する経路は本 issue の範囲外である。
 - altGroup (switching set) の配信。`build_catalog` は `alt_group` を設定しない
 
 ## 完了条件
@@ -285,18 +306,22 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
 - `--packaging cmaf` で、init segment を `initDataList` に載せたカタログを送ること。`cat_tokens` が変わる session 移行で作り直したカタログにも、init segment の inline entry とそれを指す initRef が載ること。cmaf のカタログの initDataList に object-property の entry がないこと。
   - loc のカタログが現状どおり `MsfPackaging::Loc` と `streamMapping` の `packagingMetadata` と object-property の initRef を持ち、挙動が変わらないこと。
 - 1 sample ごとの Object (moof + mdat) を Subgroup 0 で送ること。音声も subgroup で送り、Object に LOC property を付けないこと。cmaf の Object を送る Subgroup は PROPERTIES ビットが 0 で、Object に Properties Length を載せないこと。PUBLISH と FETCH 応答のどちらも同じ形であること。
-- tfdt と timescale が、LOC 経路で送る Timestamp / Timescale と一致すること。live capture では、tfdt が capture の Unix epoch マイクロ秒になること。例外は、Timestamp が直前の chunk の tfdt 以下になる場合だけである。その場合 tfdt は「直前の tfdt + 1」になり、track ごとに逆行しないこと。直前の tfdt より大きい Timestamp (間隔が名目の duration より短い場合を含む) は、そのまま使われること。
+- tfdt は LOC の Timestamp と一致し、timescale は live capture では 1,000,000、`--input-mp4` / `--input-mp4-reencode` では入力 track の timescale であること。live capture では、tfdt が capture の Unix epoch マイクロ秒になること。
+  - 例外は、Timestamp が直前の chunk の tfdt 以下になる場合だけである。その場合 tfdt は「直前の tfdt + 1」になり、track ごとに逆行しないこと。直前の tfdt より大きい Timestamp (間隔が名目の duration より短い場合を含む) は、そのまま使われること。
 - trun の duration / size / flags が sample ごとに、data_offset が trun ごとに書かれていること。`Fmp4SegmentDemuxer` で demux した sample の size と keyframe 判定が送信側と一致し、時刻は送信側が決めた tfdt と一致すること。tfdt の揃えが発動した chunk では、demux した時刻が「直前の tfdt + 1」になること。
 - 同じ Location の media の Object の payload (moof + mdat) のバイト列が、すべての経路で一致すること。経路は、PUBLISH、受信 SUBSCRIBE の購読者、FETCH (`media_cache`) である。
   - cmaf の Object は Properties を載せないので、Properties を含めた形でも経路ごとに一致すること (すべての経路で PROPERTIES ビットが 0)。
   - 音声の終了時のフェードの chunk が、同じ track の sequence_number と tfdt の続きで組まれ、PUBLISH と `media_cache` で同じバイト列になること。
 - 完全カタログを正常に送出するまで、映像・音声の Object を採番・送出せず、`media_cache` にも記録しないこと。公開前の SUBSCRIBE は処理し、未公開のメディアの FETCH には INVALID_RANGE を返すこと。終了時の `flush_audio_fade` も公開前には送出しないこと。
-- 初回カタログ公開後は、保持した sample を track ごとに元の順序で送り、映像はキーフレームから始まること。保持量の上限超過や、初期化に必要な sample が揃う前の入力枯渇では、メディアを公開せずにエラーを返すこと。先頭の映像 sample がキーフレームでなく、キーフレームが届かないまま入力が尽きた場合も同じくエラーを返すこと。
+- 初回カタログ公開後は、保持した sample を track ごとに元の順序で送り、映像はキーフレームから始まること。
+  - カタログ確定までの保持量の上限は実装時の定数として定め、保持量がその定数を超えるとメディアを公開せずに英語のエラーを返すこと。単体テストで、定数内の保持は成功し、定数を超える保持は失敗することを固定すること。
+  - 初期化に必要な sample が揃う前の入力枯渇では、メディアを公開せずにエラーを返すこと。先頭の映像 sample がキーフレームでなく、キーフレームが届かないまま入力が尽きた場合も同じくエラーを返すこと。
 - 切り出した型の単体テストで、次の判断を固定すること。
-  - 確定の契機: 有効な track の最初の sample が揃った時点で揃ったと返すこと (`--no-audio` と `--input-mp4` では音声を待たないこと)
+  - 確定の契機: 有効な track の最初の保持 sample (映像は最初のキーフレーム) が揃った時点で揃ったと返すこと。映像の先頭がキーフレームでない場合に破棄した非キーフレームを契機に数えないこと (`--no-audio` と `--input-mp4` では音声を待たないこと)
+  - 保持量の上限: 定数内の sample 数と payload のバイト数なら上限内と返し、sample 数とバイト数のどちらかが対応する定数を超えると上限超過と返すこと
   - カタログを送ってよいか・作り直してよいか: 確定前 (`json` がない) は否、確定後は可を返すこと
   - `location` の更新: cmaf では PUBLISH または受信 SUBSCRIBE の filter が 1 つでも Pass なら、書き込みに失敗しても `Some` になること。すべて Skip なら更新しないこと。loc では PUBLISH の filter が Pass で送出エラーがないときだけ更新すること (従来どおり)
-  - カタログの FETCH / fill fetch: `location` が `None` の間は応答できない (INVALID_RANGE / `reject_fill_fetch`) と返すこと
+  - カタログの FETCH / fill fetch: `location` が `None` の間は応答できない (INVALID_RANGE / `reject_fill_fetch`) と返すこと。`json` が `None` の場合も FETCH は INVALID_RANGE にすること
   - メディア公開の可否: カタログ確定だけ、すべての購読での Skip、filter 通過後の送出エラーのいずれでも不可であること。初回の試行または再送で PUBLISH / 受信 SUBSCRIBE のいずれかに完全カタログを正常に送出したら可になり、その後のカタログ再送が失敗しても可のままであること
 - 確定を実行する関数について、次のとおりになること。
   - 送出エラーを `handle_catalog_republish` と同じ 3 分類で扱うこと。3 分類は `handle_catalog_republish` と共有する I/O を持たない分類関数に切り出し、その単体テストで固定する
@@ -308,6 +333,7 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
 - 確定後の結果 (カタログの内容と FETCH への応答) を `peer_integration_tests` で確認すること。
 - `--stream-mapping` を明示して `--packaging cmaf` と併用すると、エラーになること。
 - `--input-cmaf` と `--packaging` を併用すると英語のエラーになること。0476 の `--input-cmaf` (locmaf) の挙動が変わらないこと。
+- `--input-cmaf-audio` と `--packaging` を併用すると英語のエラーになること。0480 の `--input-cmaf-audio` (locmaf) の挙動が変わらないこと (回帰)。
 - sample entry について、次のとおりになること。
   - `--input-mp4` で、sample entry が 2 種類以上ある MP4 を cmaf では拒否すること
   - 配信中に sample entry が変わったら、英語のエラーで終了すること
