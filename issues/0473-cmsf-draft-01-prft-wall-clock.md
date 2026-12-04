@@ -6,6 +6,12 @@
 - Polished: 2026-11-23
 - Refreshed: 2026-12-03
 
+## pending にした理由
+
+prft の構造を定める ISO/IEC 14496-12 §8.16.5 の本文を入手できず、`refs/` にも無いため、実装に着手できない。version ごとの `media_time` の幅、`media_time` の単位、`reference_track_ID`、`ntp_timestamp` の形式、flags の値と意味が確定しないと、送信側の box 組み立てと受信側の受理判定を決められない。
+
+規格本文を入手して「着手前の確認」を終えたら、`issues/` へ戻して対応する。CMSF-01 は prft を要求しないため、0471 / 0472 / 0474 は本 issue を待たずに進められる。
+
 ## 目的
 
 moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に載せる。それ以外の映像フレームは届いた順に表示し、音声は位置 (Location) を優先し、位置がないときだけ PTS を使って stale を判定する。時間軸には観測しない。0471 / 0472 の cmaf では、時刻が tfdt (メディア時刻) で伝わるので `TimestampKind::MediaTime` になる。その結果、live capture でも音声と映像の同期と遅延の追従が働かない。
