@@ -27,7 +27,7 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
 - `shiguredo_mp4` (2026.6.0-canary.3) には prft の型がない。`Fmp4SegmentDemuxer` は moof の前の prft を解釈せずに読み飛ばす。
   - 同 crate のコメントは、prft を ISO/IEC 14496-12 §8.16.5 (2022 年版) としている。
   - 上流の shiguredo/mp4-rs の `issues/0071-other-position-timing-boxes-inventory.md` は、prft を「要求が出るまで見送り」としている。
-- ISO/IEC 14496-12 と CMAF 本体 (ISO/IEC 23000-19) の本文は `refs/` にない。CMAF Chunk の moof の前の prft は、LOCMAF-02 §2 の CMAF chunk の定義と CMSF-01 §3.3 の Object の要件から確認できる。
+- ISO/IEC 14496-12:2022 の本文で prft の構造 (§8.16.5) を確認済みである。CMAF 本体 (ISO/IEC 23000-19) の本文は `refs/` にないが、CMAF Chunk の moof の前の prft は、LOCMAF-02 §2 の CMAF chunk の定義と CMSF-01 §3.3 の Object の要件から確認できる。
 - MSF-02 §7 の Media Timeline について:
   - ライブラリには `MsfMediaTimeline` / `decode_media_timeline` がある。
   - moq-pub / moq-sub は、Media Timeline track の発行も購読もしていない。
@@ -41,20 +41,26 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
   - prft は Object payload の中で chunk ごとに対応を運ぶので、最初の Object から使える。
 - Media Timeline との併用は範囲外とする。
 
-### 着手前の確認
+### 確認した prft の構造
 
-- 実装に着手する前に、ISO/IEC 14496-12 §8.16.5 (prft) の構造を本文で確認する。確認するのは、version ごとの media_time の幅、media_time の単位 (reference track の mdhd の timescale であること)、reference_track_ID、ntp_timestamp の形式、flags の値と意味である。
-  - `shiguredo_mp4` のコメントは ISO/IEC 14496-12 §8.16.5 (2022 年版) を指し、LOCMAF-02 の規範参照は同規格の 2026 年版を指す。どちらの版を根拠にするかを決め、差があれば設計に反映する。
+ISO/IEC 14496-12:2022 §8.16.5 (Producer reference time box) の本文で次を確認した。確認には規格の PDF を使い、版と節番号を本文に書く。
+
+- box type は `prft`、Container は File、Quantity は Zero or more である (§8.16.5.1)。
+- 「This box is related to the next MovieFragmentBox that follows it in bitstream order. It shall follow any SegmentTypeBox or SegmentIndexBox (if any) in the segment, and occur before the following MovieFragmentBox (to which it refers).」— styp / sidx の後、次の moof の前に置く (§8.16.5.1)。
+- 構文は次のとおり (§8.16.5.2)。`reference_track_ID` は 32 bit、`ntp_timestamp` は 64 bit、`media_time` は version 0 なら 32 bit、それ以外は 64 bit である。live capture の tfdt (epoch µs、約 1.8e15) は 32 bit に収まらないので version 1 を使う。
+- `ntp_timestamp` は「a UTC time in NTP format」で、RFC 5905 の UTC 同期 NTP 時計と同じ速さで進む時計で測る (§8.16.5.1)。32 bit の秒と 32 bit の小数部という形式は RFC 5905 の NTP timestamp である。
+- `media_time` は「expressed in the time units used for the reference track」である (§8.16.5.3)。reference track の mdhd の timescale の単位で書く。
+- flags の意味は次のとおり (§8.16.5.3)。
+  - 0: 参照 track の frame がエンコーダへ入力された時刻
+  - 1: その frame がエンコーダから出力された時刻
+  - 2: 次の moof が確定した時刻 (media_time は moof 内の最も早い frame の表示時刻)
+  - 4: 次の moof がファイルへ書かれた時刻 (media_time は上と同じ)
+  - 8: media_time と UTC の対応は任意だが、同じ track の複数の box で一貫する
+  - 24 (8 と 16 のビット): UTC 時刻が、media_time の位置の撮影体験の実時間と、一貫した小さな (理想的には 0 の) ずれに収まる
+- 「For live-captured media, flags may be set to 24」— live capture では flags を 24 にするのが仕様の想定である (§8.16.5.1)。
+- 受信側が受理するのは flags が 24 の prft だけとする。他の値は本文が意味を定めていても、本実装の「capture の時刻が UTC に揃っている」という前提を満たすとは限らないためである。flags 24 の prft だけを受け入れ、それ以外の prft を持つ Object は不正として扱う。
 - CMAF Chunk の moof の前に prft を置けることは、LOCMAF-02 §2 が CMAF chunk を「moof + mdat の前に高々 1 つの styp、高々 1 つの prft、0 個以上の emsg」と定義し、CMSF-01 §3.3 も Object が 1 つ以上の CMAF Chunk を「contain」するとしているため、確認済みとして扱う。
   - 1 Object に複数の CMAF Chunk が入り得るが、1 chunk (1 組の moof + mdat) につき prft は高々 1 つである (LOCMAF-02 §2)。
-- ISO/IEC 14496-12 §8.16.5 を確認できない場合、または版のずれで設計の前提と合わない場合は着手しない。shiguredo-issues の規約に従い、理由を追記して pending にする。0474 は開始条件に 0473 を含めていないので、0473 が pending になっても 0474 は進められる。
-- 確認した構造が、この issue の設計の前提と合わない場合も、着手せずに、確認した内容を issue に追記して設計を見直す (見直した issue を `/polish-issue` にかけてから着手する)。前提は次のとおりである。
-  - ntp_timestamp が capture の時刻であることを表す flags の値があること
-  - media_time を 64 bit で書ける版があること
-  - media_time の単位が reference track の mdhd の timescale であること
-  - ntp_timestamp が 32 bit の秒と 32 bit の小数部の NTP 形式であること
-  - ntp_timestamp が UTC に揃った時刻であることを表す flags の値が、本文から決まること。受信側は、そう確かめた値の prft だけを受け入れ、それ以外 (UTC に揃わない値と、本文が意味を定めない値) の prft を「不正」として扱う (下の moq-sub の節)
-  - capture の時刻を表す flags の値が、UTC に揃った時刻を表す値に含まれること。含まれないと、moq-sub が moq-pub 自身の prft を「不正」として捨てる
 - 確認した構造は、moq-codec のテストの固定バイト列の根拠として、版と節番号とともにテストのコメントに書く。
 
 ### 時刻の変換
@@ -86,7 +92,7 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
   - ntp_timestamp: tfdt (epoch µs) を上の規則で NTP 形式にした値。
     - tfdt は 0471 のとおり LOC 経路の Timestamp で、逆行を防いだ chunk だけ「直前の tfdt + 1」になる。
     - 補正前の Timestamp ではなく tfdt を使うのは、moq-sub で換算した時刻を、tfdt と同じく track ごとに逆行させないためである。補正前の値を書くと、換算後の PTS が直前の chunk より小さくなり、時刻が track ごとに逆行する。
-  - flags: ntp_timestamp が capture の時刻であることを表す値を、着手前の確認で決めて使う。
+  - flags: 24 (「UTC 時刻が撮影体験の実時間と一貫した小さなずれに収まる」を表す値)。ISO/IEC 14496-12 §8.16.5.1 の「For live-captured media, flags may be set to 24」に従う。
   - 結果として、prft の対応は media_time と壁時計の恒等な対応になる。prft が運ぶのは「この track の tfdt は壁時計である」という印である。
 - prft は chunk のバイト列の一部なので、0471 の「chunk のバイト列は、1 sample につき 1 回だけ組み立てる」に含める。
   - track ごとの chunk の組み立てで prft + moof + mdat を作る。そのバイト列を、PUBLISH の writer、受信 SUBSCRIBE の購読者 (`send_video_to_peer_subscriptions` / `send_audio_to_peer_subscriptions`)、`media_cache` (FETCH) で同じものとして使う。
@@ -103,7 +109,7 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
   - 次の prft は「不正」として返す。呼び出し側は英語の debug ログを出し、prft がないものとして扱う。media の復号には影響しないので、0472 の「Object を破棄する」「track を対応外にする」には当てない。
     - 長さや version が ISO/IEC 14496-12 §8.16.5 の構造に合わない
     - reference_track_ID が、init segment の media trak の track_ID と一致しない。CMSF-01 §3.3 は「MUST contain a single track」としているので、他の track を指す prft は意味を持たない
-    - flags の値が、着手前の確認で「ntp_timestamp が UTC に揃った時刻である」と確かめた値でない。本文が意味を定めない値もここに含める。prft は「この track の tfdt は壁時計である」という印として使うので、UTC に揃わない時刻を運ぶ prft は印にならない
+    - flags の値が 24 でない (ISO/IEC 14496-12 §8.16.5.1 の「For live-captured media, flags may be set to 24」を満たさない)。他の値は本文が意味を定めていても、ntp_timestamp が撮影体験の実時間に揃っているとは限らない。prft は「この track の tfdt は壁時計である」という印として使うので、UTC に揃わない時刻を運ぶ prft は印にならない
 - 対応の引き継ぎ:
   - track ごとに、読んだ prft のうち media_time が最も大きいものの対応 (media_time と壁時計) を保持する。prft のある組はその組の prft で、prft のない組は保持している対応で換算し、`TimestampKind::WallClock` にする。対応をまだ持たない track の組だけを、0472 のとおり `TimestampKind::MediaTime` にする。
   - 状態を更新するのは、対応をまだ持っていないときと、読んだ prft の media_time が保持している対応の media_time より大きいときだけである。FETCH の応答や重複した Object のように後から届く古い Object の prft で、保持している対応が古いものに戻らないようにするためである。対応が chunk ごとに変わる publisher (時計の drift の補正など) でも、保持している対応は新しい方向にしか動かない。
