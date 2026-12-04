@@ -1,7 +1,7 @@
 # moq-sub で cmaf packaging の購読に対応する
 
 - Created: 2026-11-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-04
 - Refreshed: 2026-12-03
@@ -215,3 +215,27 @@ moq-sub は `loc` と `locmaf` の track しか購読対象にしない。その
   composition offset を対応範囲外とすること、cmaf で `streamMapping` を解釈しないこと、`contentProtectionRefIDs` を持つ cmaf を購読しないこと、cmaf の音声が datagram で届くことである。
 - `crates/moq-sub/README.md` に、cmaf の track を購読・録画できることを追記すること。`--mp4` の行には cmaf の録画と fragmented 録画の制約を足すこと。
 - `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+moq-sub で cmaf packaging の track を購読・デコード・録画できるようにした。
+
+- `src/msf/selection.rs` に `is_cmaf_packaging` / `is_supported_media_packaging` を追加し、`select_track` を新しい述語に切り替えた。
+
+  既存の `is_loc_packaging` / `is_locmaf_packaging` / `is_loc_family_packaging` の意味は変えていない。`contentProtectionRefIDs` を持つ cmaf の track は選択の述語で除外し、同じ catalog の loc へフォールバックする。
+- `crates/moq-sub/src/locmaf.rs` の `LocmafTrack` を `CmafTrack` に一般化し、`parse_cmaf_object` を追加した。
+
+  cmaf の Object payload をトップレベル box で分割し、`moof + mdat` ごとに `Fmp4SegmentDemuxer` で demux する。
+
+  moof の traf の track_ID 照合、`moof + mdat` の欠如、Group の先頭 Object の先頭 sample の keyframe、composition offset の検証を行い、結果を `LocmafObjectOutcome` と同じ 3 通り (`Samples` / `Dropped` / `UnsupportedCompositionOffset`) にする。demux した sample は所有値に写す。
+- `crates/moq-sub/src/pipeline.rs` で、`VideoTrackInfo` / `AudioTrackInfo` を `packaging` + `init` (`Option<Arc<CmafTrack>>`) に一般化した。
+
+  ロール単位の `MediaTrackSetup` として `ChannelSetupInputs` / `StreamTaskContext` / `RequestMigrationShared` / `AudioSubgroupContext` / `DatagramTaskContext` に配る。
+
+  映像は `deliver_locmaf_video_object` の後段を `deliver_video_samples` に切り出し、cmaf の前段から呼ぶ。音声は既存の `deliver_locmaf_object` を使う。5 つの呼び出し元 (`decode_video_stream` / `read_video_fetch_stream` / `decode_audio_stream` / `deliver_datagram` / `run_side_session`) を cmaf に対応させた。
+- cmaf の sample は `TimestampKind::MediaTime` とし、`sample.decode_time` を mdhd の timescale でマイクロ秒へ換算する。
+- `--mp4` 録画は cmaf でも init segment の sample entry を使って sample を書く。保護された locmaf と cmaf が混在する録画では cmaf を録画対象から外して警告する。
+- `docs/msf.md` の CMSF の節に受信側の判断を、`crates/moq-sub/README.md` と `crates/README.md` に cmaf 対応を追記した。
+- テストを追加した。
+
+  box 分割・traf 照合・keyframe・composition offset・複数 sample の DTS・mdhd timescale の単体テスト、catalog の選択と保護 cmaf のフォールバック、実 VP8 / Opus を使ったデコードと録画の統合テスト、E2E (`#[ignore]`) の cmaf 往復である。
