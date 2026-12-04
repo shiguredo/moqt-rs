@@ -1,13 +1,13 @@
 use pbt::common::test_runner;
 use shiguredo_moqt::locmaf::LOCMAF_VERSION;
 use shiguredo_moqt::msf::{
-    CmsfContentProtection, CmsfDrmSystem, CmsfDrmUrl, CmsfScheme, MSF_VERSION, MsfAccessibility,
-    MsfAuthInfo, MsfBuffers, MsfCatalog, MsfCatalogDocument, MsfCloneTrack, MsfCompression,
-    MsfDeltaOperation, MsfDeltaUpdate, MsfDependency, MsfEventIndex, MsfEventTimeline,
-    MsfEventTimelineEntry, MsfInitData, MsfInitDataKind, MsfMediaTimeline, MsfMediaTimelineEntry,
-    MsfPackaging, MsfRemoveTrack, MsfTemplate, MsfTrack, decode_event_timeline,
-    decode_media_timeline, encode_event_timeline, encode_media_timeline, parse_catalog_namespace,
-    serialize_catalog_namespace,
+    CmsfContentProtection, CmsfDrmSystem, CmsfDrmUrl, CmsfSapTypeRecord, CmsfScheme, MSF_VERSION,
+    MsfAccessibility, MsfAuthInfo, MsfBuffers, MsfCatalog, MsfCatalogDocument, MsfCloneTrack,
+    MsfCompression, MsfDeltaOperation, MsfDeltaUpdate, MsfDependency, MsfEventIndex,
+    MsfEventTimeline, MsfEventTimelineEntry, MsfInitData, MsfInitDataKind, MsfMediaTimeline,
+    MsfMediaTimelineEntry, MsfPackaging, MsfRemoveTrack, MsfTemplate, MsfTrack,
+    decode_event_timeline, decode_media_timeline, encode_event_timeline, encode_media_timeline,
+    parse_catalog_namespace, serialize_catalog_namespace,
 };
 
 // ─── 生成ヘルパー ─────────────────────────────────────────────────────────────
@@ -1266,6 +1266,52 @@ fn media_timeline_roundtrip() -> noprop::TestResult {
         let decoded =
             MsfMediaTimeline::decode(&encoded).expect("テストフィクスチャの前提条件を満たす");
         assert_eq!(decoded, tl);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// CmsfSapTypeRecord を生成する
+///
+/// draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline): SAP type は 0〜3、Group の最初の
+/// Object (Object ID 0) では 1 か 2 である。生成器もこの値域を守る。
+fn sample_cmsf_sap_type_record(ctx: &mut noprop::TestCaseContext) -> CmsfSapTypeRecord {
+    let object_id = u64::from(noprop::sample_u32(ctx));
+    let sap_type = if object_id == 0 {
+        // Object ID 0 では 1 か 2 だけを許す
+        if noprop::sample_weighted_index(ctx, &[1, 1]) == 0 {
+            1
+        } else {
+            2
+        }
+    } else {
+        u8::try_from(noprop::sample_usize_in(ctx, 0..=3)).expect("0..=3 は u8 に収まる")
+    };
+    CmsfSapTypeRecord {
+        group_id: u64::from(noprop::sample_u32(ctx)),
+        object_id,
+        sap_type,
+        ept_ms: i64::from(noprop::sample_u32(ctx)),
+    }
+}
+
+/// CmsfSapTypeRecord の列 → MsfEventTimeline → バイト列 → MsfEventTimeline → record の往復
+#[test]
+fn cmsf_sap_type_timeline_roundtrip() -> noprop::TestResult {
+    let mut runner = test_runner()?;
+    runner.run(256, |ctx| {
+        let record_count = noprop::sample_usize_in(ctx, 0..=20);
+        let records: Vec<CmsfSapTypeRecord> = (0..record_count)
+            .map(|_| sample_cmsf_sap_type_record(ctx))
+            .collect();
+        let timeline = MsfEventTimeline::try_from(records.as_slice())
+            .expect("record を timeline にできること");
+        let encoded = timeline.encode().expect("timeline を encode できること");
+        let decoded = MsfEventTimeline::decode(&encoded).expect("timeline を decode できること");
+        assert_eq!(decoded, timeline, "encode / decode が一致すること");
+        let roundtripped =
+            Vec::<CmsfSapTypeRecord>::try_from(&decoded).expect("record に戻せること");
+        assert_eq!(roundtripped, records, "record の往復が一致すること");
         Ok(())
     })?;
     Ok(())

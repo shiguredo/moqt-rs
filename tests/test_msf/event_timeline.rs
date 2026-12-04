@@ -439,3 +439,187 @@ fn wallclock_index_accepts_integer_valued_json_numbers() {
         Err(MessageError::InvalidCatalog(_))
     ));
 }
+
+/// CMSF-01 §3.6.2 の例 (index を `L` に置き換えたもの) を record に変換できること
+///
+/// draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline): index は `L`、data は 2 要素の整数
+/// 配列で、1 要素目が SAP type (0〜3)、2 要素目が最も早い表示時刻 (ms) である。
+#[test]
+fn cmsf_sap_type_timeline_example_roundtrip() {
+    let json = br#"[{"L":[0,0],"data":[2,0]},{"L":[0,60],"data":[3,2100]},{"L":[1,0],"data":[2,4000]},{"L":[1,60],"data":[3,6100]}]"#;
+    let timeline = MsfEventTimeline::decode(json).expect("例を decode できること");
+    let records =
+        Vec::<CmsfSapTypeRecord>::try_from(&timeline).expect("例を record に変換できること");
+    assert_eq!(
+        records,
+        vec![
+            CmsfSapTypeRecord {
+                group_id: 0,
+                object_id: 0,
+                sap_type: 2,
+                ept_ms: 0,
+            },
+            CmsfSapTypeRecord {
+                group_id: 0,
+                object_id: 60,
+                sap_type: 3,
+                ept_ms: 2100,
+            },
+            CmsfSapTypeRecord {
+                group_id: 1,
+                object_id: 0,
+                sap_type: 2,
+                ept_ms: 4000,
+            },
+            CmsfSapTypeRecord {
+                group_id: 1,
+                object_id: 60,
+                sap_type: 3,
+                ept_ms: 6100,
+            },
+        ],
+        "例の 4 record を読み出せること"
+    );
+    let rebuilt =
+        MsfEventTimeline::try_from(records.as_slice()).expect("record を timeline に戻せること");
+    assert_eq!(
+        rebuilt, timeline,
+        "record と timeline の相互変換が一致すること"
+    );
+}
+
+/// SAP Type timeline として不正な entry を拒否すること
+#[test]
+fn cmsf_sap_type_timeline_rejects_invalid_entries() {
+    // index が T / M の entry は拒否すること
+    for json in [
+        br#"[{"T":1000,"data":[2,0]}]"#.as_slice(),
+        br#"[{"M":1000,"data":[2,0]}]"#.as_slice(),
+    ] {
+        let timeline = MsfEventTimeline::decode(json).expect("decode 自体は成功すること");
+        assert!(
+            matches!(
+                Vec::<CmsfSapTypeRecord>::try_from(&timeline),
+                Err(MessageError::InvalidCatalog(_))
+            ),
+            "index が L 以外の entry を拒否すること: {}",
+            String::from_utf8_lossy(json)
+        );
+    }
+
+    // data が 2 要素の整数配列でない entry は拒否すること
+    for data in [
+        "[]",
+        "[2]",
+        "[2,0,0]",
+        r#"["2",0]"#,
+        "[null,0]",
+        "[true,0]",
+        "[2.5,0]",
+        "{}",
+    ] {
+        let json = format!(r#"[{{"L":[0,0],"data":{data}}}]"#);
+        let timeline =
+            MsfEventTimeline::decode(json.as_bytes()).expect("decode 自体は成功すること");
+        assert!(
+            matches!(
+                Vec::<CmsfSapTypeRecord>::try_from(&timeline),
+                Err(MessageError::InvalidCatalog(_))
+            ),
+            "data={data} を拒否すること"
+        );
+    }
+
+    // SAP type が 0〜3 の範囲外の entry は拒否すること
+    for json in [
+        br#"[{"L":[0,0],"data":[4,0]}]"#.as_slice(),
+        br#"[{"L":[0,1],"data":[255,0]}]"#.as_slice(),
+    ] {
+        let timeline = MsfEventTimeline::decode(json).expect("decode 自体は成功すること");
+        assert!(
+            matches!(
+                Vec::<CmsfSapTypeRecord>::try_from(&timeline),
+                Err(MessageError::InvalidCatalog(_))
+            ),
+            "範囲外の SAP type を拒否すること"
+        );
+    }
+
+    // Object ID 0 (Group の先頭 Object) で SAP type が 3 の entry は拒否すること
+    let timeline = MsfEventTimeline::decode(br#"[{"L":[0,0],"data":[3,0]}]"#)
+        .expect("decode 自体は成功すること");
+    assert!(
+        matches!(
+            Vec::<CmsfSapTypeRecord>::try_from(&timeline),
+            Err(MessageError::InvalidCatalog(_))
+        ),
+        "Group の先頭 Object で SAP type 3 を拒否すること"
+    );
+}
+
+/// 整数値の JSON number を整数として受理すること
+#[test]
+fn cmsf_sap_type_timeline_accepts_integer_valued_json_numbers() {
+    let timeline = MsfEventTimeline::decode(br#"[{"L":[0,1],"data":[2.0,1000.0]}]"#)
+        .expect("decode 自体は成功すること");
+    let records = Vec::<CmsfSapTypeRecord>::try_from(&timeline)
+        .expect("2.0 / 1000.0 を整数として受理すること");
+    assert_eq!(
+        records,
+        vec![CmsfSapTypeRecord {
+            group_id: 0,
+            object_id: 1,
+            sap_type: 2,
+            ept_ms: 1000,
+        }],
+        "整数値の JSON number を整数として読むこと"
+    );
+}
+
+/// 不正な record を timeline に変換しないこと
+#[test]
+fn cmsf_sap_type_records_reject_invalid_values() {
+    // SAP type が範囲外の record は拒否すること
+    for sap_type in [4, 255] {
+        let records = [CmsfSapTypeRecord {
+            group_id: 0,
+            object_id: 1,
+            sap_type,
+            ept_ms: 0,
+        }];
+        assert!(
+            matches!(
+                MsfEventTimeline::try_from(records.as_slice()),
+                Err(MessageError::InvalidCatalog(_))
+            ),
+            "範囲外の SAP type {sap_type} を拒否すること"
+        );
+    }
+
+    // Group の先頭 Object で SAP type が 3 の record は拒否すること
+    let records = [CmsfSapTypeRecord {
+        group_id: 0,
+        object_id: 0,
+        sap_type: 3,
+        ept_ms: 0,
+    }];
+    assert!(
+        matches!(
+            MsfEventTimeline::try_from(records.as_slice()),
+            Err(MessageError::InvalidCatalog(_))
+        ),
+        "Group の先頭 Object の SAP type 3 を拒否すること"
+    );
+}
+
+/// SAP Type timeline の eventType が CMSF-01 §3.6.1 の値であること
+///
+/// draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline): track の `eventType` は
+/// `org.ietf.moq.cmsf.sap` でなければならない。
+#[test]
+fn cmsf_sap_type_event_type_matches_the_specification() {
+    assert_eq!(
+        CMSF_SAP_TYPE_EVENT_TYPE, "org.ietf.moq.cmsf.sap",
+        "eventType の定数が仕様の値と一致すること"
+    );
+}

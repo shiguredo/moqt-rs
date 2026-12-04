@@ -169,6 +169,23 @@ publisher は保護された CMAF 映像 / 音声 track の `contentProtections`
 - 音声 (`--input-cmaf-audio`) の保護 track も同じ規則で扱う。`enca` は `sinf` の `schm` と `schi.tenc` を持ち、`tenc.default_is_protected` が 1 であることを要求する。内側のコーデックは `sinf.frma` が示す `Opus` / `mp4a` に限る
 - 映像と音声の両方が保護されている場合、root の `contentProtections` は両方の entry を連結したものになる。各 track は自分の entry だけを参照する。同じ DRM システムなら `--drm-la-url` を両方の entry に載せられるが、`--drm-system` を指定せずに 2 つ以上の ClearKey / Widevine のシステムが並ぶ場合は英語のエラーにする (FairPlay はシステム数に数えない)
 
+### SAP Type timeline (§3.6)
+
+SAP Type timeline は Event Timeline の特別な形で、各 Object の SAP type と最も早い表示時刻 (EPT) を通知する。
+
+- eventType の定数 `CMSF_SAP_TYPE_EVENT_TYPE` (`"org.ietf.moq.cmsf.sap"`)。track の `packaging` は `eventtimeline` にする (§3.6.1)
+- record 型 `CmsfSapTypeRecord { group_id, object_id, sap_type, ept_ms }` と、次の双方向変換を持つ。どちらも違反は `InvalidCatalog` にする
+  - `Vec<CmsfSapTypeRecord>::try_from(&MsfEventTimeline)`
+  - `MsfEventTimeline::try_from(&[CmsfSapTypeRecord])`
+- record の規則 (§3.6.1)
+  - index は `L` (Location) だけを許す
+  - `data` は 2 要素の整数配列とし、1 要素目を SAP type、2 要素目を EPT (ms) とする。整数値の JSON number (`2.0` など) は整数として受理する
+  - SAP type は 0〜3。Group の先頭 Object (Object ID 0、MSF-02 §6.2) では 1 か 2 を要求する
+- index key は MSF-02 §8.2 の大文字 `L` を使う。CMSF-01 §3.6.1 は小文字 `l` を MUST とするが、MSF-02 が小文字から大文字へ変更しており (MSF-02 A.1.5)、本実装は MSF-02 を優先する。小文字 `l` は受理しない
+- SAP Type timeline がどの media track を記述するかは CMSF が定めない。ライブラリは対応付けを要求しない。publisher は `depends` に対象 track 名を載せる運用にする
+- 圧縮された payload は `decode_event_timeline` で展開してから `MsfEventTimeline` に渡す。変換は timeline 単位で行い、バイト列からの decode は既存の関数に任せる
+- moq-pub / moq-sub による SAP Type timeline track の発行と購読は範囲外である
+
 ### 実装しない CMSF のフィールド
 
 - §4.1.1.4.4 (Authorization URL) と §4.1.1.4.6 (Robustness) は JSON key 名を定めていないため実装しない。未知 key として無視する

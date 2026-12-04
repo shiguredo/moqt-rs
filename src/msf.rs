@@ -3667,6 +3667,154 @@ impl MsfEventTimeline {
     }
 }
 
+/// CMSF の SAP Type timeline の eventType (draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline))
+///
+/// SAP Type timeline の track は `packaging` を `eventtimeline` にし、`eventType` にこの値を
+/// 持たなければならない (MUST)。値域は CMSF が定めるため、MSF-02 §14.2 の registry の初期値
+/// とは独立に定数として持つ。
+pub const CMSF_SAP_TYPE_EVENT_TYPE: &str = "org.ietf.moq.cmsf.sap";
+
+/// CMSF の SAP Type timeline の 1 record
+///
+/// draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline): 各 record は Object の Location
+/// (`l` index) と、`data` の 2 要素 (SAP type と最も早い表示時刻) を持つ。
+/// `MsfEventTimeline` の `data_raw` は任意の JSON を保持するため、SAP Type timeline として
+/// 解釈するときだけ、この型で値域を検証する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CmsfSapTypeRecord {
+    /// Object の Group ID
+    pub group_id: u64,
+    /// Object の Object ID
+    pub object_id: u64,
+    /// Object が始まる SAP type (0〜3)
+    pub sap_type: u8,
+    /// Object の最も早い表示時刻 (ms)
+    pub ept_ms: i64,
+}
+
+impl CmsfSapTypeRecord {
+    /// record の値域を検証する
+    ///
+    /// draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline):
+    /// - SAP type は 0, 1, 2, 3 のいずれか
+    /// - Group の最初の Object (Object ID 0、draft-ietf-moq-msf-02 §6.2 (Object Numbering))
+    ///   では SAP type は 1 か 2
+    fn validate(&self) -> Result<(), MessageError> {
+        if self.sap_type > 3 {
+            return Err(MessageError::InvalidCatalog(format!(
+                "SAP type timeline record has an invalid SAP type: {}",
+                self.sap_type
+            )));
+        }
+        if self.object_id == 0 && !matches!(self.sap_type, 1 | 2) {
+            return Err(MessageError::InvalidCatalog(format!(
+                "SAP type timeline record starts a Group with SAP type {} but CMSF requires 1 or 2",
+                self.sap_type
+            )));
+        }
+        Ok(())
+    }
+
+    /// record を `data` の 2 要素の JSON バイト列にする
+    fn data_json(&self) -> Vec<u8> {
+        nojson::Json(nojson::array(|f| {
+            f.element(self.sap_type)?;
+            f.element(self.ept_ms)
+        }))
+        .to_string()
+        .into_bytes()
+    }
+}
+
+impl TryFrom<&MsfEventTimeline> for Vec<CmsfSapTypeRecord> {
+    type Error = MessageError;
+
+    /// SAP Type timeline を record の列に変換する
+    ///
+    /// # Errors
+    ///
+    /// - index が `L` でない entry がある: `InvalidCatalog`
+    /// - `data` が 2 要素の整数配列でない: `InvalidCatalog`
+    /// - SAP type が 0〜3 でない、または Object ID 0 で SAP type が 1 / 2 でない: `InvalidCatalog`
+    fn try_from(timeline: &MsfEventTimeline) -> Result<Self, Self::Error> {
+        timeline
+            .0
+            .iter()
+            .map(|entry| {
+                let MsfEventIndex::Location(group_id, object_id) = entry.index else {
+                    // draft-ietf-moq-cmsf-01 §3.6.1: SAP Type timeline の index は
+                    // `L` (Location) だけを許す
+                    return Err(MessageError::InvalidCatalog(
+                        "SAP type timeline entry does not use the Location index".to_string(),
+                    ));
+                };
+                let text = core::str::from_utf8(&entry.data_raw).map_err(|_| {
+                    MessageError::InvalidCatalog(
+                        "SAP type timeline data is not valid UTF-8".to_string(),
+                    )
+                })?;
+                let raw = nojson::RawJson::parse(text)?;
+                let mut elements = raw.value().to_array()?;
+                let Some(sap_type_value) = elements.next() else {
+                    return Err(MessageError::InvalidCatalog(
+                        "SAP type timeline data must be a two-element array".to_string(),
+                    ));
+                };
+                let Some(ept_value) = elements.next() else {
+                    return Err(MessageError::InvalidCatalog(
+                        "SAP type timeline data must be a two-element array".to_string(),
+                    ));
+                };
+                if elements.next().is_some() {
+                    return Err(MessageError::InvalidCatalog(
+                        "SAP type timeline data must be a two-element array".to_string(),
+                    ));
+                }
+                let sap_type =
+                    u8::try_from(parse_integer_value(sap_type_value)?).map_err(|_| {
+                        MessageError::InvalidCatalog(
+                            "SAP type timeline SAP type is out of range".to_string(),
+                        )
+                    })?;
+                let ept_ms = i64::try_from(parse_integer_value(ept_value)?).map_err(|_| {
+                    MessageError::InvalidCatalog(
+                        "SAP type timeline EPT is out of range".to_string(),
+                    )
+                })?;
+                let record = CmsfSapTypeRecord {
+                    group_id,
+                    object_id,
+                    sap_type,
+                    ept_ms,
+                };
+                record.validate()?;
+                Ok(record)
+            })
+            .collect()
+    }
+}
+
+impl TryFrom<&[CmsfSapTypeRecord]> for MsfEventTimeline {
+    type Error = MessageError;
+
+    /// record の列を SAP Type timeline に変換する
+    ///
+    /// # Errors
+    ///
+    /// - SAP type が 0〜3 でない、または Object ID 0 で SAP type が 1 / 2 でない: `InvalidCatalog`
+    fn try_from(records: &[CmsfSapTypeRecord]) -> Result<Self, Self::Error> {
+        let mut entries = Vec::with_capacity(records.len());
+        for record in records {
+            record.validate()?;
+            entries.push(MsfEventTimelineEntry {
+                index: MsfEventIndex::Location(record.group_id, record.object_id),
+                data_raw: record.data_json(),
+            });
+        }
+        Ok(Self(entries))
+    }
+}
+
 // ─── 内部デコード・検証ヘルパー ────────────────────────────────────────────────────
 
 /// 同一グループ内で宣言された targetLatency が一致することを検証する
