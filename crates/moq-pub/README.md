@@ -122,6 +122,13 @@ cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --in
 # Widevine の pssh を持つ fMP4 を配信する (systemID と pssh は入力から取る)
 cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-cmaf input-cmaf.mp4 --drm-la-url https://example.com/license
 
+# FairPlay の pssh を持つ fMP4 を配信し、証明書サーバーの URL をカタログの certURL に載せる
+# --drm-cert-url は --input-cmaf 専用であり、映像 track にだけ適用する
+cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-cmaf input-cmaf.mp4 --drm-cert-url https://example.com/fairplay/cert
+
+# FairPlay の pssh を持たない fMP4 でも、certURL だけで FairPlay を宣言できる
+cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-cmaf input-cmaf-no-pssh.mp4 --drm-cert-url https://example.com/fairplay/cert
+
 # MSF fragment から Track Namespace を取る (`--namespace` を省略)
 cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --fake-capture-device
 ```
@@ -159,7 +166,8 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--input-cmaf` | | fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object。音声は配信せず、CMAF Header をカタログの inline の initDataList entry で運ぶ) |
 | `--input-cmaf-audio` | | fMP4 (CMAF) ファイルの音声トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object、常に subgroup 配送。単独で指定すると音声だけを配信し、`--input-cmaf` と併用すると映像と音声を 1 つのカタログで配信する)。保護された音声 track (`enca`) は復号せず、カタログに `contentProtections` と `contentProtectionRefIDs` を載せる |
 | `--drm-system` | | 入力 CMAF の DRM システム (`clearkey` / `widevine`)。`--input-cmaf` または `--input-cmaf-audio` が必須である。`pssh` を持たない保護 track は `--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から version 1 の PSSH box を合成する。Widevine は入力の `pssh` を必須とする |
-| `--drm-la-url` | | カタログの `drmSystem.laURL` に載せるライセンスサーバーの URL。`--input-cmaf` または `--input-cmaf-audio` が必須である。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーメッセージには値を出さない。ClearKey と Widevine の entry にだけ載せ、複数の DRM システムを持つ入力では `--drm-system` で 1 つを選ぶ |
+| `--drm-la-url` | | カタログの `drmSystem.laURL` に載せるライセンスサーバーの URL。`--input-cmaf` または `--input-cmaf-audio` が必須である。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーメッセージには値を出さない。ClearKey と Widevine の entry にだけ載せ、適用先のシステムが 1 つに決まらない入力では `--drm-system` で 1 つを選ぶ (FairPlay は適用先にせず、システム数にも数えない) |
+| `--drm-cert-url` | | カタログの FairPlay の `drmSystem.certURL` に載せる証明書サーバーの URL。`--input-cmaf` が必須である (`--input-cmaf-audio` 単独では指定できない)。入力の FairPlay の `pssh` があればその Base64 を残し、無ければ `pssh` を持たない entry を作る。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーメッセージには値を出さない |
 | `--video-codec` | `av1` | 映像コーデック (vp8 / vp9 / av1 / h264 / h265。h264 / h265 は macOS 限定) |
 | `--no-video` | | 映像トラックの送信を無効化する |
 | `--no-audio` | | 音声トラックの送信を無効化する |
@@ -191,24 +199,30 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 
 - `pssh` は `moov` 内に置かれたものだけを使う。media segment のトップレベルや `moof` / `traf` 内の `pssh` は対象外であり、入力に含まれる場合は起動時にエラーになる
 - `pssh` ごとに 1 つの entry を作り、同じ system ID の `pssh` が複数ある場合は先頭だけを使う
-- `systemID` が FairPlay の `pssh` は範囲外である。FairPlay は `certURL` を必要とするが、入力の `pssh` から証明書サーバーの URL を得られないため、英語のエラーで起動に失敗する
+- `--drm-cert-url` は FairPlay の entry を作る。FairPlay の `certURL` は REQUIRED であり (draft-ietf-moq-cmsf-01 §4.1.1.4.3)、入力の FairPlay の `pssh` は Base64 のまま `pssh` に残し、`pssh` が無ければ `pssh` を持たない entry にする (§4.1.1.4.5)
+  - `systemID` は FairPlay の値 (`94ce86fb-07ff-4f43-adb8-93d2fa968ca2`)、`defaultKID` は `tenc.default_kid`、`scheme` は `schm.scheme_type` を写す
+  - `--drm-cert-url` は `--input-cmaf` 専用であり、映像 track にだけ適用する。`--input-cmaf-audio` 単独と、`--input-mp4` / `--input-mp4-reencode` / カメラ入力との併用は英語のエラーになる
+  - `--drm-cert-url` を指定せずに FairPlay の `pssh` を持つ入力は英語のエラーになる。`--drm-cert-url` の指定を案内するメッセージを出す
+- FairPlay は `--drm-system` の値にしない (`--drm-cert-url` で宣言する)。`certURL` は FairPlay の entry にだけ載せ、FairPlay 以外の entry には載せない
 - `--drm-system` は入力の DRM システムを明示する (`clearkey` / `widevine`)。入力に `pssh` がある場合は、指定したシステムの `pssh` が無ければエラーになる
-- `pssh` を持たない保護 track は `--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から version 1 の PSSH box を合成する。`--drm-system widevine` または未指定ではエラーになる
+- `pssh` を持たない保護 track は `--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から version 1 の PSSH box を合成する。`--drm-system widevine` のとき、または `--drm-system` も `--drm-cert-url` も指定しないときはエラーになる (未指定でも `--drm-cert-url` があれば FairPlay の entry を作る)
 - `--drm-la-url` はカタログの `drmSystem.laURL` に載せる URL である。JSON は `url` だけを持ち、`type` は載せない
   - 値は全購読者に配信される。認証トークンなどを含む URL は指定しないこと
   - 値はログとエラーメッセージに出さない
-  - ClearKey と Widevine の entry にだけ載せる。複数の DRM システムを持つ入力では `--drm-system` で 1 つを選ぶ。指定しなかった場合と、ClearKey / Widevine 以外のシステムしかない場合はエラーになる
+  - ClearKey と Widevine の entry にだけ載せる。`--drm-system` を指定しない場合は、映像と音声を通して ClearKey / Widevine のシステムが 1 つに決まるときだけ載せ、決まらないときはエラーになる。FairPlay は `--drm-la-url` の適用先にせず、適用先のシステム数にも数えない
 - 音声 track も映像と同じ規則で Content Protection を組み立てる。1 つの音声 track が複数の `pssh` を持つ場合はシステムごとに要素を作り、`contentProtectionRefIDs` は全要素の `refID` を並べる
 - `--input-cmaf` と `--input-cmaf-audio` を併用して映像と音声の両方が保護されている場合、root の `contentProtections` は両方の entry を連結したものになる。各 track は自分の entry だけを参照する
   - 同じ DRM システムなら、entry が複数並んでも `--drm-la-url` を両方に載せられる
-  - `--drm-system` を指定せず `--drm-la-url` を指定した場合、映像と音声の DRM システムが異なるとエラーになる。1 つの URL を 2 つのシステムに割り当てないためである
-- 映像と音声のどちらも保護されていない入力に `--drm-system` / `--drm-la-url` を指定した場合は、警告を 1 回出して無視する。暗号化されていない track に `contentProtectionRefIDs` を載せてはならないためである (draft-ietf-moq-cmsf-01 §4.1.2)。片方でも保護されていれば、オプションはその track に使われる
+  - `--drm-system` を指定せず `--drm-la-url` を指定した場合、映像と音声の ClearKey / Widevine のシステムが異なるとエラーになる。1 つの URL を 2 つのシステムに割り当てないためである
+- 映像と音声のどちらも保護されていない入力に DRM のオプション (`--drm-system` / `--drm-la-url` / `--drm-cert-url`) を指定した場合は、警告を 1 回出して無視する。暗号化されていない track に `contentProtectionRefIDs` を載せてはならないためである (draft-ietf-moq-cmsf-01 §4.1.2)
+- `--drm-cert-url` は映像 track にだけ適用する。映像 track が保護されていない場合は、音声 track が保護されていても証明書 URL を使う先が無いため、警告を出して無視する
 
 ## 注意事項
 
 `--input-mp4` / `--input-mp4-reencode` / `--input-cmaf` / `--input-cmaf-audio` には併用の制約がある。併用できないオプションを指定した場合はエラーになり、無視されるオプションを指定した場合は警告ログが出る。
 
 - `--drm-system` / `--drm-la-url` は `--input-cmaf` または `--input-cmaf-audio` との併用が必須である。他の入力 (入力の指定が無い場合を含む) と指定した場合はエラーになる
+- `--drm-cert-url` は `--input-cmaf` との併用が必須である。`--input-cmaf-audio` 単独、`--input-mp4`、`--input-mp4-reencode`、入力の指定が無い場合と指定した場合はエラーになる。`--input-cmaf` と `--input-cmaf-audio` を併用した場合は映像 track にだけ適用する
 - `--input-mp4` と併用できないオプション
   - `--video-codec`
   - `--width`

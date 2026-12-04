@@ -68,9 +68,9 @@ impl AudioCodec {
 
 /// 入力の DRM システム種別 (`--drm-system` の値)
 ///
-/// FairPlay は扱わない。FairPlay は draft-ietf-moq-cmsf-01 §4.1.1.4.3 で `certURL` を
-/// REQUIRED とするが、入力の `pssh` から証明書サーバーの URL を得られないため、pssh を
-/// 持つ入力も英語のエラーにする。
+/// FairPlay は証明書サーバーの URL (`certURL`) を必要とするため、値を追加せずに
+/// `--drm-cert-url` で宣言する (draft-ietf-moq-cmsf-01 §4.1.1.4.3)。この値は入力の
+/// `pssh` が示すシステムとの一致確認に使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrmSystem {
     /// ClearKey
@@ -210,6 +210,14 @@ pub struct Config {
     /// 値はカタログとして全購読者に配信される。認証トークンなどを含む URL を指定しないこと。
     /// ログとエラーメッセージには値を出さない。
     pub drm_la_url: Option<String>,
+    /// カタログの `drmSystem.certURL` に載せる FairPlay の証明書サーバーの URL
+    /// (`--drm-cert-url`)
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1.4.3 は、サーバー証明書を要求する DRM システムの
+    /// `certURL` を REQUIRED とする。moq-pub はこの値を FairPlay の entry にだけ載せ、
+    /// 映像 track に適用する。値はカタログとして全購読者に配信されるため、認証トークン
+    /// などを含む URL を指定しないこと。ログとエラーメッセージには値を出さない。
+    pub drm_cert_url: Option<String>,
     /// LOC packaging の Object を MOQT Stream へ割り当てるモード
     ///
     /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping): `group` は 1 Group を
@@ -786,6 +794,17 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         .take(&mut args)
         .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
 
+    let drm_cert_url: Option<String> = noargs::opt("drm-cert-url")
+        .ty("URL")
+        .doc(
+            "Certificate server URL published as drmSystem.certURL of the FairPlay entry. \
+             The input does not have to carry a FairPlay pssh box. The value is delivered to \
+             every subscriber, so do not include credentials. Requires --input-cmaf (the \
+             certificate URL applies to the video CMAF track)",
+        )
+        .take(&mut args)
+        .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
+
     let stream_mapping_opt = noargs::opt("stream-mapping")
         .ty("MODE")
         .doc(
@@ -887,6 +906,21 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
             return Err(noargs::Error::other(
                 &args,
                 "--drm-la-url must not be empty",
+            ));
+        }
+        // FairPlay の certURL は映像 track の Content Protection に使う。DRM の signaling を
+        // 作らない経路で受け付けると、指定したのに保護されていないカタログが出る。
+        // エラーメッセージには --drm-cert-url の値を出さない
+        if drm_cert_url.is_some() && input_cmaf.is_none() {
+            return Err(noargs::Error::other(
+                &args,
+                "--drm-cert-url requires --input-cmaf (the FairPlay certificate URL applies to the video CMAF track)",
+            ));
+        }
+        if drm_cert_url.as_deref() == Some("") {
+            return Err(noargs::Error::other(
+                &args,
+                "--drm-cert-url must not be empty",
             ));
         }
         if let Some(path) = input_mp4.as_deref() {
@@ -1190,6 +1224,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         input_cmaf_audio,
         drm_system,
         drm_la_url,
+        drm_cert_url,
         stream_mapping,
     }))
 }
@@ -2327,6 +2362,124 @@ mod tests {
         args.extend_from_slice(&["--input-mp4", "input.mp4", "--drm-la-url", value]);
         let Err(error) = parse_args(&args) else {
             panic!("CMAF の入力が無いときの --drm-la-url はエラーになること");
+        };
+        assert!(
+            !format!("{error:?}").contains("SECRET"),
+            "URL の値をエラーメッセージに出さないこと: {error:?}"
+        );
+    }
+
+    /// `--drm-cert-url` が `--input-cmaf` と併用されたときだけ設定に載ること
+    ///
+    /// FairPlay の `certURL` は映像 track の Content Protection に使う。音声との併用時も
+    /// 映像 track にだけ適用するため、設定には載せる。
+    #[test]
+    fn drm_cert_url_is_configurable_with_input_cmaf() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--input-cmaf",
+            "input.mp4",
+            "--drm-cert-url",
+            "https://example.com/fairplay/cert",
+        ]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(
+            config.drm_cert_url.as_deref(),
+            Some("https://example.com/fairplay/cert"),
+            "指定した証明書 URL が設定に載ること"
+        );
+        assert!(
+            config.drm_system.is_none() && config.drm_la_url.is_none(),
+            "他の DRM オプションの指定は必須ではないこと"
+        );
+
+        // 音声との併用でも映像 track に適用するため受理する
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--input-cmaf",
+            "video.mp4",
+            "--input-cmaf-audio",
+            "audio.mp4",
+            "--drm-cert-url",
+            "https://example.com/fairplay/cert",
+        ]);
+        let config = parse_args(&args)
+            .expect("映像と音声の入力と --drm-cert-url を解析できること")
+            .expect("設定が返ること");
+        assert_eq!(
+            config.drm_cert_url.as_deref(),
+            Some("https://example.com/fairplay/cert"),
+            "映像と音声の入力でも設定に載ること"
+        );
+    }
+
+    /// `--drm-cert-url` は `--input-cmaf` が無いときは英語のエラーになること
+    ///
+    /// FairPlay の `certURL` は映像 track の Content Protection に使う。`--input-cmaf-audio`
+    /// だけの入力と、映像 track を配信しない入力では signaling を作らないため受理しない。
+    #[test]
+    fn drm_cert_url_requires_input_cmaf() {
+        for extra in [
+            &["--drm-cert-url", "https://example.com/fairplay/cert"][..],
+            &[
+                "--input-mp4",
+                "input.mp4",
+                "--drm-cert-url",
+                "https://example.com/fairplay/cert",
+            ][..],
+            &[
+                "--input-mp4-reencode",
+                "input.mp4",
+                "--drm-cert-url",
+                "https://example.com/fairplay/cert",
+            ][..],
+            &[
+                "--input-cmaf-audio",
+                "audio.mp4",
+                "--drm-cert-url",
+                "https://example.com/fairplay/cert",
+            ][..],
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(extra);
+            let Err(error) = parse_args(&args) else {
+                panic!("--input-cmaf の無い --drm-cert-url はエラーになること: {args:?}");
+            };
+            assert!(
+                format!("{error:?}").contains("--drm-cert-url requires --input-cmaf"),
+                "映像の CMAF 入力が必要であることが分かること: {error:?}"
+            );
+        }
+    }
+
+    /// 空の `--drm-cert-url` は英語のエラーになること
+    ///
+    /// 空の URL は証明書サーバーを指さず、カタログの `certURL` の検証でも拒否される。
+    #[test]
+    fn drm_cert_url_must_not_be_empty() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--input-cmaf", "input.mp4", "--drm-cert-url", ""]);
+        let Err(error) = parse_args(&args) else {
+            panic!("空の --drm-cert-url はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("--drm-cert-url must not be empty"),
+            "空文字であることが分かること: {error:?}"
+        );
+    }
+
+    /// `--drm-cert-url` のエラーメッセージに値を出さないこと
+    ///
+    /// この値は認証トークンを含み得るため、ログとエラーメッセージへ反射させない。
+    #[test]
+    fn drm_cert_url_value_is_not_echoed_in_errors() {
+        let value = "https://example.com/fairplay/cert?token=SECRET";
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--input-mp4", "input.mp4", "--drm-cert-url", value]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--input-cmaf の無い --drm-cert-url はエラーになること");
         };
         assert!(
             !format!("{error:?}").contains("SECRET"),

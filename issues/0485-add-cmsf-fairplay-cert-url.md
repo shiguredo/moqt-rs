@@ -1,7 +1,7 @@
 # moq-pub の LOCMAF で FairPlay の certURL を扱う
 
 - Created: 2026-12-03
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-03
 
@@ -139,3 +139,15 @@ CMSF-01 §4.1.1.4.3 は、サーバー証明書を必要とする DRM システ�
 - 音声 (`Enca`) の FairPlay の signaling。0481 は音声経路で `cert_url` を `None` のままにする。`--input-cmaf-audio` 単独での `--drm-cert-url` はエラーにする。
 - `certURL` の `type` (MIME type) の指定。CLI は URL だけを受け付ける。
 - 複数の証明書ベース DRM システムに対する複数の `certURL`。本 issue は FairPlay の 1 つだけを扱う。
+
+## 解決方法
+
+moq-pub が FairPlay の Content Protection をカタログに載せられるようにした。
+
+- `--drm-cert-url <URL>` を追加した。`--input-cmaf` が必須で、`--input-cmaf-audio` 単独や他の入力との併用、空文字列は英語のエラーにする。値はログとエラーメッセージに出さない
+- 保護された映像 track で `--drm-cert-url` が指定されたとき、FairPlay の entry を 1 つ作る。入力の FairPlay の `pssh` があればその Base64 を残し、無ければ `pssh` を持たない entry にする。`certURL` は `{ "url": ... }` だけを持ち、FairPlay 以外の entry には載せない
+- `refID` は既存の entry の次の index を払い出し、track の `contentProtectionRefIDs` が FairPlay の entry も参照する
+- `--drm-la-url` の適用先の判定から FairPlay を除外し、適用先が無い場合は英語のエラーにする。`--drm-la-url` の割り当ては映像と音声の entry を連結した後に行い、FairPlay だけの映像 track と Widevine の音声 track の組でも適用先を決められるようにした
+- `--drm-cert-url` は映像 track にだけ適用する。映像 track が保護されていなければ、音声 track が保護されていても警告して無視する
+- `send_catalog` のログが URL と `pssh` の実値を出さないことをテストで固定した
+- 実 fMP4 を使う単体テストと、`#[ignore]` 付きの E2E テスト (FairPlay の `pssh` あり / なし) を追加し、README と `docs/msf.md` を更新した

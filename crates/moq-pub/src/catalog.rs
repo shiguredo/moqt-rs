@@ -71,9 +71,7 @@ pub async fn send_catalog(params: CatalogParams<'_>) -> Result<Vec<u8>> {
         params.cat_tokens,
         params.content_protections,
     )?;
-    // カタログは Content Protection の laURL や authInfo を含み得る。認証トークンなどを
-    // ログへ反射させないため、本文は出さずに長さだけを残す
-    tracing::info!("Sending MSF catalog ({} bytes)", catalog_json.len());
+    log_catalog_sent(&catalog_json);
 
     publish_catalog_object(
         params.handle,
@@ -98,6 +96,15 @@ pub async fn send_catalog(params: CatalogParams<'_>) -> Result<Vec<u8>> {
     })?;
 
     Ok(catalog_json)
+}
+
+/// 送信するカタログのログを出す
+///
+/// draft-ietf-moq-cmsf-01 §4.1.1.4.2〜§4.1.1.4.5 の `laURL` / `certURL` / `pssh` と、
+/// draft-ietf-moq-msf-02 §5.2.42 の authInfo は認証トークンを含み得る。値をログへ反射
+/// させず、カタログ JSON のバイト長だけを残す。
+fn log_catalog_sent(catalog_json: &[u8]) {
+    tracing::info!("Sending MSF catalog ({} bytes)", catalog_json.len());
 }
 
 /// MSF カタログの JSON を 1 Object (Object ID 0) として Group に送信する
@@ -332,5 +339,117 @@ mod tests {
                 }
             }
         );
+    }
+
+    /// カタログの送信ログに `certURL` / `laURL` / `pssh` の実値が出ないこと
+    ///
+    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2〜§4.1.1.4.5 の URL と PSSH は認証トークンを含み
+    /// 得るため、カタログ JSON 全体ではなくバイト長だけをログに残す。カタログ JSON 自体には
+    /// 実値が入ることも確かめ、ログ側だけが伏せていることを固定する。
+    #[test]
+    fn the_catalog_log_does_not_contain_urls_or_pssh_values() {
+        use shiguredo_moqt::msf::{
+            CMSF_FAIRPLAY_SYSTEM_ID, CmsfContentProtection, CmsfDrmSystem, CmsfDrmUrl, CmsfScheme,
+            MSF_VERSION, MsfCatalog, MsfCatalogDocument, MsfCompression,
+        };
+
+        // 実在の KID をリテラルで書かないため、テストコード内で生成する
+        let mut kid = [0u8; 16];
+        for (index, byte) in kid.iter_mut().enumerate() {
+            *byte = 0x30 + u8::try_from(index).expect("index が 16 未満であること");
+        }
+        let kid_text = {
+            let mut text = String::new();
+            for (index, byte) in kid.iter().enumerate() {
+                if matches!(index, 4 | 6 | 8 | 10) {
+                    text.push('-');
+                }
+                text.push_str(&format!("{byte:02x}"));
+            }
+            text
+        };
+        let cert_url = "https://example.com/fairplay/cert";
+        let la_url = "https://example.com/license";
+        let pssh = "ZmFpcnBsYXktcHNzaC1kYXRh";
+        let catalog = MsfCatalog {
+            version: MSF_VERSION.to_string(),
+            generated_at: None,
+            is_complete: false,
+            tracks: Vec::new(),
+            publish_tracks: Vec::new(),
+            init_data_list: Vec::new(),
+            content_protections: vec![CmsfContentProtection {
+                ref_id: "cp-0".to_string(),
+                default_kids: vec![kid_text],
+                scheme: CmsfScheme::Cenc,
+                drm_system: CmsfDrmSystem {
+                    system_id: CMSF_FAIRPLAY_SYSTEM_ID.to_string(),
+                    la_url: Some(CmsfDrmUrl {
+                        url: la_url.to_string(),
+                        kind: None,
+                    }),
+                    cert_url: Some(CmsfDrmUrl {
+                        url: cert_url.to_string(),
+                        kind: None,
+                    }),
+                    pssh: Some(pssh.to_string()),
+                },
+            }],
+            removed_tracks: Default::default(),
+        };
+        let json = MsfCatalogDocument::Full(catalog)
+            .encode(MsfCompression::None)
+            .expect("カタログを JSON にできること");
+        let text = String::from_utf8(json.clone()).expect("カタログ JSON が UTF-8 であること");
+        // 前提: カタログ JSON 自体には実値が載る
+        assert!(
+            text.contains(cert_url) && text.contains(la_url) && text.contains(pssh),
+            "カタログ JSON が URL と pssh を持つこと: {text}"
+        );
+
+        let logs = capture_logs(|| log_catalog_sent(&json));
+        assert!(
+            logs.contains("Sending MSF catalog") && logs.contains(&format!("{} bytes", json.len())),
+            "ログがカタログの送信とバイト長を示すこと: {logs}"
+        );
+        for value in [cert_url, la_url, pssh, text.as_str()] {
+            assert!(!logs.contains(value), "ログに実値を出さないこと: {value}");
+        }
+    }
+
+    /// テスト中に出力されたログを集める
+    ///
+    /// スレッドローカルの subscriber を設定するため、同期関数のログだけを集められる。
+    fn capture_logs(f: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+
+        /// ログの出力先 (メモリ上のバッファ)
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("ログの出力先を壊さないこと")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buffer.0.lock().expect("ログの出力先を壊さないこと").clone();
+        String::from_utf8(bytes).expect("ログが UTF-8 であること")
     }
 }

@@ -757,6 +757,8 @@ enum ProtectedCmafPssh {
     ClearKey,
     /// Widevine の pssh を置く
     Widevine,
+    /// FairPlay の pssh を置く (`--drm-cert-url` で certURL を補うケース)
+    FairPlay,
 }
 
 /// テスト用の KID を生成する
@@ -778,6 +780,11 @@ const CMSF_CLEARKEY_SYSTEM_ID: [u8; 16] = [
 /// CMSF の Widevine の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
 const CMSF_WIDEVINE_SYSTEM_ID: [u8; 16] = [
     0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed,
+];
+
+/// CMSF の FairPlay の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+const CMSF_FAIRPLAY_SYSTEM_ID: [u8; 16] = [
+    0x94, 0xce, 0x86, 0xfb, 0x07, 0xff, 0x4f, 0x43, 0xad, 0xb8, 0x93, 0xd2, 0xfa, 0x96, 0x8c, 0xa2,
 ];
 
 /// テスト用の保護された LOCMAF の入力になる fMP4 (CMAF) ファイルを組み立てる
@@ -860,6 +867,12 @@ fn write_protected_locmaf_cmaf(
             system_id: CMSF_WIDEVINE_SYSTEM_ID,
             kids: Vec::new(),
             data: b"widevine".to_vec(),
+        }),
+        ProtectedCmafPssh::FairPlay => Some(PsshBox {
+            version: 0,
+            system_id: CMSF_FAIRPLAY_SYSTEM_ID,
+            kids: Vec::new(),
+            data: b"fairplay".to_vec(),
         }),
     };
     let pssh_boxes = pssh.iter().cloned().collect::<Vec<_>>();
@@ -1420,6 +1433,12 @@ async fn start_protected_subscriber(
 /// 実在の URL をテストに書かないため、`example.com` だけを使う。
 const CMSF_TEST_LA_URL: &str = "https://example.com/license";
 
+/// CMSF の E2E ケースで使う FairPlay の証明書サーバーの URL
+///
+/// 実在の証明書 URL をテストに書かないため、`example.com` だけを使う。E2E は certURL の
+/// signaling だけを対象にし、証明書の取得と復号は行わない。
+const CMSF_TEST_CERT_URL: &str = "https://example.com/fairplay/cert";
+
 /// catalog の購読で catalog が届くまで待つ上限
 ///
 /// publisher は 30 秒ごとにカタログを新しい Group で送り直す。relay が cache から fill も
@@ -1473,7 +1492,7 @@ fn start_locmaf_drm_publisher(
         .expect("publisher のオプションを解釈できること")
         .expect("publisher の設定が返ること");
     assert!(
-        config.drm_system.is_some() || config.drm_la_url.is_some(),
+        config.drm_system.is_some() || config.drm_la_url.is_some() || config.drm_cert_url.is_some(),
         "DRM オプションが設定に載ること: {drm_args:?}"
     );
     spawn_publisher(config)
@@ -2780,6 +2799,9 @@ async fn run_cmsf_drm_roundtrip(case: CmsfDrmCase) {
                 "入力の pssh を再エンコードした値であること"
             );
         }
+        ProtectedCmafPssh::FairPlay => {
+            panic!("FairPlay は --drm-cert-url の往復で検証すること");
+        }
     }
     assert_eq!(catalog.tracks.len(), 1, "映像 track だけを持つこと");
     assert_eq!(
@@ -2848,6 +2870,171 @@ async fn publish_and_subscribe_widevine_roundtrip() {
         pssh: ProtectedCmafPssh::Widevine,
         drm_args: &["--drm-la-url", CMSF_TEST_LA_URL],
         system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+    })
+    .await;
+}
+
+/// FairPlay の certURL の E2E ケース
+struct CmsfFairPlayCase {
+    /// テスト名と一時ディレクトリに使う名前
+    name: &'static str,
+    /// 入力の CMAF Header に置く pssh
+    pssh: ProtectedCmafPssh,
+}
+
+/// CMSF の FairPlay の往復を検証する
+///
+/// publisher は `--input-cmaf` の保護された映像 track を LOCMAF packaging で配信し、
+/// `--drm-cert-url` を FairPlay の entry の `certURL` に載せる。catalog track を購読して
+/// FairPlay の `systemID` と `certURL` を確かめ、moq-sub で購読・録画できることも確かめる。
+/// 入力に FairPlay の pssh が無い場合は `pssh` を持たない entry になる。証明書の取得と復号は
+/// 行わない。
+async fn run_cmsf_fairplay_roundtrip(case: CmsfFairPlayCase) {
+    use base64ct::{Base64, Encoding};
+    use shiguredo_moqt::msf::{CmsfDrmUrl, CmsfScheme};
+    use shiguredo_mp4::Decode;
+    use shiguredo_mp4::boxes::PsshBox;
+
+    init_tracing();
+    let base_url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace(case.name);
+    let dir = WorkDir::new(case.name);
+    let cmaf_path = dir.path().join("input.mp4");
+    let mp4_path = dir.path().join("subscriber.mp4");
+    let fixture = write_protected_locmaf_cmaf(&cmaf_path, case.pssh);
+
+    // 1. publisher を起動して保護された LOCMAF packaging の PUBLISH を完了させる
+    let mut publisher = start_locmaf_drm_publisher(
+        &base_url,
+        &transport,
+        &namespace,
+        &cmaf_path,
+        &["--drm-cert-url", CMSF_TEST_CERT_URL],
+    );
+
+    // 2. subscriber を起動し、保護された track の購読と録画の開始を待つ
+    let subscriber = start_protected_subscriber(
+        &base_url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Video,
+    )
+    .await;
+    assert!(
+        subscriber.frames.try_iter().next().is_none(),
+        "保護された track のフレームは送出されないこと"
+    );
+
+    // 3. catalog track を購読して FairPlay の entry を確かめる
+    let catalog = fetch_catalog(&base_url, &transport, &namespace).await;
+    assert_eq!(
+        catalog.content_protections.len(),
+        1,
+        "FairPlay の entry を 1 つだけ持つこと"
+    );
+    let entry = &catalog.content_protections[0];
+    assert_eq!(entry.ref_id, "cp-0", "refID が規則どおりであること");
+    assert_eq!(
+        entry.drm_system.system_id,
+        cmsf_uuid_string(&CMSF_FAIRPLAY_SYSTEM_ID),
+        "systemID が FairPlay の値であること"
+    );
+    assert_eq!(
+        entry.drm_system.cert_url,
+        Some(CmsfDrmUrl {
+            url: CMSF_TEST_CERT_URL.to_string(),
+            kind: None,
+        }),
+        "certURL が url だけを持つこと"
+    );
+    assert!(
+        entry.drm_system.la_url.is_none(),
+        "FairPlay の entry に laURL を載せないこと"
+    );
+    assert_eq!(
+        entry.default_kids,
+        vec![cmsf_uuid_string(&fixture.kid)],
+        "defaultKID が tenc の KID であること"
+    );
+    assert_eq!(entry.scheme, CmsfScheme::Cenc, "scheme が cenc であること");
+    match case.pssh {
+        ProtectedCmafPssh::FairPlay => {
+            let pssh_base64 = entry
+                .drm_system
+                .pssh
+                .as_deref()
+                .expect("カタログの entry が pssh を持つこと");
+            let pssh_bytes =
+                Base64::decode_vec(pssh_base64).expect("カタログの pssh が Base64 であること");
+            let (catalog_pssh, _) =
+                PsshBox::decode(&pssh_bytes).expect("カタログの pssh を PSSH box に戻せること");
+            assert_eq!(
+                Some(catalog_pssh),
+                fixture.pssh,
+                "入力の FairPlay の pssh を再エンコードした値であること"
+            );
+        }
+        ProtectedCmafPssh::None => {
+            assert!(
+                entry.drm_system.pssh.is_none(),
+                "pssh を持たない FairPlay の entry であること"
+            );
+        }
+        ProtectedCmafPssh::ClearKey | ProtectedCmafPssh::Widevine => {
+            panic!("FairPlay のケースだけを検証すること");
+        }
+    }
+    assert_eq!(catalog.tracks.len(), 1, "映像 track だけを持つこと");
+    assert_eq!(
+        catalog.tracks[0].content_protection_ref_ids.as_deref(),
+        Some(&["cp-0".to_string()][..]),
+        "track が FairPlay の entry の refID を参照すること"
+    );
+
+    // 4. どちらも graceful shutdown で正常終了する
+    subscriber.stop().await;
+    publisher.stop().await;
+
+    // 5. 録画した MP4 の CENC の既定値を入力と比べる
+    let recorded = read_recorded_fmp4(&mp4_path);
+    assert_eq!(
+        recorded.tracks,
+        vec![shiguredo_mp4::TrackKind::Video],
+        "保護された映像だけを fragmented MP4 に録画すること"
+    );
+    assert_eq!(
+        recorded.pssh_boxes,
+        fixture.pssh.iter().cloned().collect::<Vec<_>>(),
+        "CMAF Header の pssh を init segment に引き継ぐこと"
+    );
+    assert!(
+        !recorded.samples.is_empty(),
+        "保護された sample を録画すること"
+    );
+    assert_recorded_cenc_defaults(&fixture, &recorded);
+}
+
+/// FairPlay の pssh と `--drm-cert-url` の往復を検証する
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_fairplay_with_pssh_roundtrip() {
+    run_cmsf_fairplay_roundtrip(CmsfFairPlayCase {
+        name: "cmsf-fairplay-pssh",
+        pssh: ProtectedCmafPssh::FairPlay,
+    })
+    .await;
+}
+
+/// FairPlay の pssh を持たない入力と `--drm-cert-url` の往復を検証する
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_fairplay_without_pssh_roundtrip() {
+    run_cmsf_fairplay_roundtrip(CmsfFairPlayCase {
+        name: "cmsf-fairplay-no-pssh",
+        pssh: ProtectedCmafPssh::None,
     })
     .await;
 }

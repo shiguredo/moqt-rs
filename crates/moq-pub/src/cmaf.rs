@@ -4525,11 +4525,11 @@ mod tests {
         );
     }
 
-    /// 保護された track に pssh が無い入力、FairPlay の pssh を持つ入力を拒否すること
+    /// 保護された track に pssh が無い入力と、FairPlay の pssh を持つ入力を拒否すること
     ///
     /// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID) / §4.1.1.4.3 (Certificate URL):
     /// systemID と pssh が無いと DRM システムを通知できない。FairPlay は certURL が
-    /// REQUIRED だが、入力の pssh からは得られない。
+    /// REQUIRED であり、`--drm-cert-url` が無ければ入力の pssh からは補えない。
     #[test]
     fn scan_rejects_protected_tracks_without_a_usable_pssh() {
         let sample_entry = protected_sample_entry(*b"cenc", tenc_box(1, 8, TEST_KID, None, None));
@@ -4552,9 +4552,10 @@ mod tests {
             &chunks,
         );
         let error = scan_error_of(&file);
+        let message = format!("{error}");
         assert!(
-            format!("{error}").contains("FairPlay"),
-            "エラーが FairPlay を示すこと: {error}"
+            message.contains("FairPlay") && message.contains("--drm-cert-url"),
+            "エラーが FairPlay と --drm-cert-url の指定を示すこと: {message}"
         );
     }
 
@@ -6463,6 +6464,7 @@ mod tests {
             DrmOptions {
                 system: Some(DrmSystem::ClearKey),
                 la_url: None,
+                cert_url: None,
             },
         )
         .expect("ClearKey として合成した音声の Content Protection を組み立てられること");

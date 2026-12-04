@@ -18,7 +18,7 @@
 # - docs/ や issues/ などだけを変更した push / pull_request では workflow を起動しない。
 #   実 relay を必要とする E2E テストを実行する意味がないため
 # - e2e-tests の fmt / clippy / relay を必要としないテストは secret の有無にかかわらず実行する。
-#   relay を必要とする 11 テストだけを TEST_MOQT_URI がある場合に --ignored で実行する。
+#   relay を必要とする 13 テストだけを TEST_MOQT_URI がある場合に --ignored で実行する。
 #   e2e-tests は crates 配下の clippy の対象外なので、ここで lint する
 
 name: E2E Test

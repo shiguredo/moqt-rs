@@ -1242,18 +1242,25 @@ fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
     };
     // CMAF 入力も接続前にファイルを読み込んで走査する。DRM のオプションは保護された
     // 映像 / 音声 track の Content Protection entry に使い、GOAWAY 移行後のカタログ再構築
-    // でも同じ値を使えるよう CatalogContext へ渡す
-    let drm = DrmOptions {
+    // でも同じ値を使えるよう CatalogContext へ渡す。
+    // --drm-cert-url は FairPlay の entry を作る。FairPlay の signaling は映像 track にだけ
+    // 載せるため、音声の走査には渡さない (音声の certURL は扱わない)
+    let video_drm = DrmOptions {
         system: config.drm_system,
         la_url: config.drm_la_url.as_deref(),
+        cert_url: config.drm_cert_url.as_deref(),
+    };
+    let audio_drm = DrmOptions {
+        cert_url: None,
+        ..video_drm
     };
     let cmaf_reader: Option<CmafVideoReader> = match config.input_cmaf.as_deref() {
-        Some(path) => Some(CmafVideoReader::open(path, drm)?),
+        Some(path) => Some(CmafVideoReader::open(path, video_drm)?),
         None => None,
     };
     // CMAF 音声入力も接続前にファイルを読み込んで走査する
     let cmaf_audio_reader: Option<CmafAudioReader> = match config.input_cmaf_audio.as_deref() {
-        Some(path) => Some(CmafAudioReader::open(path, drm)?),
+        Some(path) => Some(CmafAudioReader::open(path, audio_drm)?),
         None => None,
     };
     // MP4 再エンコードも接続前にファイルを読み込んで検証する
@@ -1317,7 +1324,17 @@ fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
             .is_some_and(|reader| !reader.content_protections().is_empty());
     if drm_ignored && !any_protected {
         tracing::warn!(
-            "Ignoring --drm-system and --drm-la-url because the input tracks are not protected"
+            "Ignoring the DRM options (--drm-system, --drm-la-url, --drm-cert-url) because the input tracks are not protected"
+        );
+    } else if config.drm_cert_url.is_some()
+        && cmaf_reader
+            .as_ref()
+            .is_some_and(|reader| reader.drm_options_were_ignored())
+    {
+        // --drm-cert-url は映像 track にだけ適用する。映像が保護されていない場合は、
+        // 音声 track が保護されていても証明書 URL を使う先が無い
+        tracing::warn!(
+            "Ignoring --drm-cert-url because the video track is not protected; the certificate URL applies only to a protected video track"
         );
     }
     // 映像と音声で DRM システムが異なる入力に `--drm-la-url` を指定した場合は、接続前に
@@ -1332,7 +1349,7 @@ fn prepare_inputs(config: &mut Config) -> Result<PreparedInputs> {
             .as_ref()
             .map(|reader| reader.content_protections())
             .unwrap_or_default(),
-        drm,
+        video_drm,
     )?;
 
     // 再エンコードで映像を配信しない場合、配信できるトラックが無ければエラーにする
@@ -5592,6 +5609,7 @@ fn prepare_catalog_tracks(
         DrmOptions {
             system: config.drm_system,
             la_url: config.drm_la_url.as_deref(),
+            cert_url: config.drm_cert_url.as_deref(),
         },
     )?;
     Ok(CatalogTracks {
@@ -11488,14 +11506,17 @@ mod tests {
             }
         }
 
+        /// DRM の警告を見るテストを直列化するためのロック
+        ///
+        /// ログはテストバイナリ全体で共有されるため、DRM の警告を見るテスト同士が並ぶと
+        /// 他のテストの警告を拾う。ロックで 1 つずつ実行する。
+        static DRM_LOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
         /// run / CLI の警告ログ購読を作る
         ///
         /// テストプロセスで 1 度だけ購読を設定する。全テストのログが流れるため、待つ側は
         /// 目的のメッセージだけを選ぶ。run を起動する前に呼ぶこと (購読開始より前のログは
         /// 届かない)。
-        /// DRM の警告を見るテストを直列化するためのロック
-        static DRM_LOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
         fn subscribe_run_logs() -> tokio::sync::broadcast::Receiver<String> {
             use std::sync::OnceLock;
 
@@ -11538,6 +11559,61 @@ mod tests {
             })
             .await;
             assert!(wait.is_ok(), "上限時間内にログ {needle:?} が届くこと");
+        }
+
+        /// 同期処理が現在のスレッドへ出すログを集める
+        ///
+        /// `prepare_inputs` は非同期タスクを起こさずに警告を出すため、スレッドローカルの
+        /// subscriber で決定的に集められる。プロセス全体で共有する subscriber を使うと、
+        /// 並列に走る他のテストの警告が混ざって警告の回数を数えられない。
+        fn capture_sync_logs(f: impl FnOnce()) -> Vec<String> {
+            use std::sync::{Arc, Mutex};
+
+            use tracing_subscriber::layer::SubscriberExt;
+
+            #[derive(Clone, Default)]
+            struct SharedLogs(Arc<Mutex<Vec<String>>>);
+
+            impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SharedLogs {
+                fn on_event(
+                    &self,
+                    event: &tracing::Event<'_>,
+                    _context: tracing_subscriber::layer::Context<'_, S>,
+                ) {
+                    #[derive(Default)]
+                    struct MessageVisitor(String);
+
+                    impl tracing::field::Visit for MessageVisitor {
+                        fn record_debug(
+                            &mut self,
+                            field: &tracing::field::Field,
+                            value: &dyn std::fmt::Debug,
+                        ) {
+                            if field.name() == "message" {
+                                self.0 = format!("{value:?}");
+                            }
+                        }
+
+                        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                            if field.name() == "message" {
+                                self.0 = value.to_string();
+                            }
+                        }
+                    }
+
+                    let mut visitor = MessageVisitor::default();
+                    event.record(&mut visitor);
+                    self.0
+                        .lock()
+                        .expect("ログの記録を壊さないこと")
+                        .push(visitor.0);
+                }
+            }
+
+            let logs = SharedLogs::default();
+            let subscriber = tracing_subscriber::registry().with(logs.clone());
+            tracing::subscriber::with_default(subscriber, f);
+            logs.0.lock().expect("ログの記録を壊さないこと").clone()
         }
 
         /// テスト用の QUIC peer サーバーを起動する
@@ -12361,21 +12437,55 @@ mod tests {
         /// (ISO/IEC 23001-7:2023 6 / 8.1)。sample は per-sample IV (8 バイト) を持つ
         /// cenc の chunk 1 つである。
         fn write_protected_cmaf_fixture(path: &Path) -> Vec<u8> {
-            /// テストで使う Widevine の system ID
-            ///
-            /// draft-ietf-moq-cmsf-01 (Content Protection) §4.1.1.4.1 Table 4 の値である。
-            const WIDEVINE_SYSTEM_ID: [u8; 16] = [
-                0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d,
-                0x21, 0xed,
-            ];
             write_protected_cmaf_fixture_with_system(path, WIDEVINE_SYSTEM_ID)
         }
+
+        /// テストで使う Widevine の system ID
+        ///
+        /// draft-ietf-moq-cmsf-01 (Content Protection) §4.1.1.4.1 Table 4 の値である。
+        const WIDEVINE_SYSTEM_ID: [u8; 16] = [
+            0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d,
+            0x21, 0xed,
+        ];
+
+        /// テストで使う FairPlay の system ID
+        ///
+        /// draft-ietf-moq-cmsf-01 (Content Protection) §4.1.1.4.1 Table 4 の値である。
+        const FAIRPLAY_SYSTEM_ID: [u8; 16] = [
+            0x94, 0xce, 0x86, 0xfb, 0x07, 0xff, 0x4f, 0x43, 0xad, 0xb8, 0x93, 0xd2, 0xfa, 0x96,
+            0x8c, 0xa2,
+        ];
 
         /// テスト用の保護された fMP4 (CMAF) fixture を、pssh の system ID を指定して
         /// 書き出す
         fn write_protected_cmaf_fixture_with_system(
             path: &Path,
             pssh_system_id: [u8; 16],
+        ) -> Vec<u8> {
+            write_protected_cmaf_fixture_with_pssh_boxes(
+                path,
+                vec![PsshBox {
+                    version: 0,
+                    system_id: pssh_system_id,
+                    kids: Vec::new(),
+                    // テストは再エンコード結果だけを見るため、data は system に依存しない
+                    data: b"drm-init-data".to_vec(),
+                }],
+            )
+        }
+
+        /// テスト用の保護された fMP4 (CMAF) fixture を、pssh を持たずに書き出す
+        ///
+        /// FairPlay は pssh を Optional とするため、certURL だけで Content Protection を
+        /// 宣言できることの入力になる (draft-ietf-moq-cmsf-01 §4.1.1.4.5)。
+        fn write_protected_cmaf_fixture_without_pssh(path: &Path) -> Vec<u8> {
+            write_protected_cmaf_fixture_with_pssh_boxes(path, Vec::new())
+        }
+
+        /// テスト用の保護された fMP4 (CMAF) fixture を、pssh の並びを指定して書き出す
+        fn write_protected_cmaf_fixture_with_pssh_boxes(
+            path: &Path,
+            pssh_boxes: Vec<PsshBox>,
         ) -> Vec<u8> {
             /// 入力のタイムスケール (90 kHz)
             const TIMESCALE: u32 = 90_000;
@@ -12434,12 +12544,7 @@ mod tests {
                 unknown_boxes: vec![av1c_box],
             });
             let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
-                pssh_boxes: vec![PsshBox {
-                    version: 0,
-                    system_id: pssh_system_id,
-                    kids: Vec::new(),
-                    data: b"widevine".to_vec(),
-                }],
+                pssh_boxes,
                 ..Default::default()
             })
             .expect("pssh 付きの fMP4 muxer を作成できること");
@@ -13904,6 +14009,545 @@ mod tests {
             );
         }
 
+        /// `--drm-cert-url` が FairPlay の Content Protection をカタログへ配線されること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL) / §4.1.1.4.5 (PSSH): 入力の
+        /// FairPlay の pssh は Base64 のまま残し、`--drm-cert-url` を `certURL` に載せる。
+        /// track はその entry の refID を参照し、catalog の decode / encode を往復する。
+        #[test]
+        fn prepare_inputs_wires_the_fairplay_certificate_url_to_the_catalog() {
+            let fixture = TempMp4::new("cmaf-fairplay-cert");
+            write_protected_cmaf_fixture_with_system(fixture.path(), FAIRPLAY_SYSTEM_ID);
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                fixture_path,
+                "--drm-cert-url",
+                "https://example.com/fairplay/cert",
+            ]);
+            let inputs =
+                prepare_inputs(&mut config).expect("FairPlay の pssh と証明書 URL を扱えること");
+            // CMAF 入力はエンコーダを使わないため、カタログに使う値だけを埋める
+            let video = PreparedVideoEncoder {
+                encoder: None,
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 64,
+                encode_height: 64,
+                encode_fps: 0,
+            };
+            let audio = PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: None,
+                timescale: None,
+                config_bytes: None,
+            };
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+                .expect("カタログのトラックを組み立てられること");
+            assert_eq!(
+                tracks.content_protections.len(),
+                1,
+                "FairPlay の entry を 1 つだけ作ること"
+            );
+            let entry = &tracks.content_protections[0];
+            assert_eq!(
+                entry.drm_system.system_id, "94ce86fb-07ff-4f43-adb8-93d2fa968ca2",
+                "systemID が FairPlay の値であること"
+            );
+            assert_eq!(
+                entry.drm_system.cert_url,
+                Some(CmsfDrmUrl {
+                    url: "https://example.com/fairplay/cert".to_string(),
+                    kind: None,
+                }),
+                "certURL が url だけを持つこと"
+            );
+            assert!(
+                entry.drm_system.pssh.is_some(),
+                "入力の FairPlay の pssh を残すこと"
+            );
+            assert!(
+                entry.drm_system.la_url.is_none(),
+                "laURL の指定が無ければ載せないこと"
+            );
+
+            // CatalogContext に渡した値をカタログ JSON にし、0470 の decode / encode を往復する
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: config.track_name.clone(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: u64::from(config.target_latency_ms),
+                },
+                video: tracks.video.take(),
+                audio: None,
+                content_protections: tracks.content_protections.clone(),
+            };
+            let json = context
+                .json(&[])
+                .expect("カタログ JSON を組み立てられること");
+            let text = String::from_utf8(json).expect("カタログ JSON が UTF-8 であること");
+            assert!(
+                text.contains(r#""certURL":{"url":"https://example.com/fairplay/cert"}"#),
+                "certURL の JSON が url だけを持つこと: {text}"
+            );
+            assert!(
+                !text.contains(r#""certURL":{"url":"https://example.com/fairplay/cert","type""#),
+                "certURL に type が入らないこと: {text}"
+            );
+            let document = MsfCatalogDocument::decode(text.as_bytes(), MsfCompression::None)
+                .expect("生成したカタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("完全カタログであること");
+            };
+            assert_eq!(
+                catalog.content_protections[0].drm_system.system_id,
+                "94ce86fb-07ff-4f43-adb8-93d2fa968ca2",
+                "systemID が decode を往復すること"
+            );
+            assert_eq!(
+                catalog.content_protections[0].drm_system.cert_url,
+                Some(CmsfDrmUrl {
+                    url: "https://example.com/fairplay/cert".to_string(),
+                    kind: None,
+                }),
+                "certURL が decode を往復すること"
+            );
+            assert!(
+                catalog.content_protections[0].drm_system.pssh.is_some(),
+                "pssh が decode を往復すること"
+            );
+            assert_eq!(
+                catalog.tracks[0].content_protection_ref_ids.as_deref(),
+                Some(&["cp-0".to_string()][..]),
+                "track の contentProtectionRefIDs が decode を往復すること"
+            );
+            let encoded = document
+                .encode(MsfCompression::None)
+                .expect("生成したカタログを encode できること");
+            assert_eq!(
+                MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+                    .expect("encode 結果を decode できること"),
+                document,
+                "生成したカタログが往復すること"
+            );
+        }
+
+        /// FairPlay の pssh が無く `--drm-cert-url` だけの入力でも catalog を publish できること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1.4.5 (PSSH): FairPlay の pssh は Optional であるため、
+        /// `certURL` だけで宣言できる。pssh を持たない保護 track の従来のエラーにならない。
+        #[test]
+        fn prepare_inputs_declares_fairplay_without_pssh() {
+            let fixture = TempMp4::new("cmaf-fairplay-no-pssh");
+            write_protected_cmaf_fixture_without_pssh(fixture.path());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                fixture_path,
+                "--drm-cert-url",
+                "https://example.com/fairplay/cert",
+            ]);
+            let inputs = prepare_inputs(&mut config)
+                .expect("pssh の無い保護 track を FairPlay として扱えること");
+            let video = PreparedVideoEncoder {
+                encoder: None,
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 64,
+                encode_height: 64,
+                encode_fps: 0,
+            };
+            let audio = PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: None,
+                timescale: None,
+                config_bytes: None,
+            };
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+                .expect("カタログのトラックを組み立てられること");
+            assert_eq!(
+                tracks.content_protections.len(),
+                1,
+                "FairPlay の entry を 1 つだけ作ること"
+            );
+            let entry = &tracks.content_protections[0];
+            assert_eq!(
+                entry.drm_system.system_id, "94ce86fb-07ff-4f43-adb8-93d2fa968ca2",
+                "systemID が FairPlay の値であること"
+            );
+            assert_eq!(
+                entry.drm_system.cert_url,
+                Some(CmsfDrmUrl {
+                    url: "https://example.com/fairplay/cert".to_string(),
+                    kind: None,
+                }),
+                "certURL を載せること"
+            );
+            assert!(
+                entry.drm_system.pssh.is_none(),
+                "pssh を持たない entry であること"
+            );
+
+            // 0470 の decode は FairPlay の certURL を必須とするため、往復できること
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: config.track_name.clone(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: u64::from(config.target_latency_ms),
+                },
+                video: tracks.video.take(),
+                audio: None,
+                content_protections: tracks.content_protections.clone(),
+            };
+            let json = context
+                .json(&[])
+                .expect("カタログ JSON を組み立てられること");
+            let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("生成したカタログを decode できること");
+            let encoded = document
+                .encode(MsfCompression::None)
+                .expect("生成したカタログを encode できること");
+            assert_eq!(
+                MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+                    .expect("encode 結果を decode できること"),
+                document,
+                "生成したカタログが往復すること"
+            );
+        }
+
+        /// FairPlay 以外の pssh だけの入力に `--drm-cert-url` を指定すると、FairPlay の
+        /// entry を別に足すこと
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL) / §4.1.1.4.5 (PSSH): pssh が
+        /// Widevine だけでも、certURL だけで FairPlay を宣言できる。Widevine の entry には
+        /// certURL を載せず、track は両方の entry を参照する。
+        #[test]
+        fn prepare_inputs_adds_fairplay_alongside_widevine() {
+            let fixture = TempMp4::new("cmaf-fairplay-widevine");
+            write_protected_cmaf_fixture(fixture.path());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                fixture_path,
+                "--drm-system",
+                "widevine",
+                "--drm-cert-url",
+                "https://example.com/fairplay/cert",
+            ]);
+            let inputs = prepare_inputs(&mut config)
+                .expect("Widevine と FairPlay の Content Protection を扱えること");
+            let video = PreparedVideoEncoder {
+                encoder: None,
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 64,
+                encode_height: 64,
+                encode_fps: 0,
+            };
+            let audio = PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: None,
+                timescale: None,
+                config_bytes: None,
+            };
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+                .expect("カタログのトラックを組み立てられること");
+            assert_eq!(
+                tracks.content_protections.len(),
+                2,
+                "Widevine と FairPlay の 2 entry を作ること"
+            );
+            let widevine_entry = tracks
+                .content_protections
+                .iter()
+                .find(|entry| entry.drm_system.system_id == "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
+                .expect("Widevine の entry を持つこと");
+            assert!(
+                widevine_entry.drm_system.cert_url.is_none(),
+                "Widevine に certURL を載せないこと"
+            );
+            assert!(
+                widevine_entry.drm_system.pssh.is_some(),
+                "Widevine の pssh を残すこと"
+            );
+            let fairplay_entry = tracks
+                .content_protections
+                .iter()
+                .find(|entry| entry.drm_system.system_id == "94ce86fb-07ff-4f43-adb8-93d2fa968ca2")
+                .expect("FairPlay の entry を持つこと");
+            assert_eq!(
+                fairplay_entry.drm_system.cert_url,
+                Some(CmsfDrmUrl {
+                    url: "https://example.com/fairplay/cert".to_string(),
+                    kind: None,
+                }),
+                "FairPlay に certURL を載せること"
+            );
+            assert_eq!(
+                tracks
+                    .video
+                    .as_ref()
+                    .expect("映像トラックを持つこと")
+                    .content_protection_ref_ids
+                    .as_deref(),
+                Some(&["cp-0".to_string(), "cp-1".to_string()][..]),
+                "track が両方の entry を参照すること"
+            );
+
+            // 0470 の decode / encode を往復する
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: config.track_name.clone(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: u64::from(config.target_latency_ms),
+                },
+                video: tracks.video.take(),
+                audio: None,
+                content_protections: tracks.content_protections.clone(),
+            };
+            let json = context
+                .json(&[])
+                .expect("カタログ JSON を組み立てられること");
+            let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("生成したカタログを decode できること");
+            let encoded = document
+                .encode(MsfCompression::None)
+                .expect("生成したカタログを encode できること");
+            assert_eq!(
+                MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+                    .expect("encode 結果を decode できること"),
+                document,
+                "生成したカタログが往復すること"
+            );
+        }
+
+        /// 映像と音声の両方に `--drm-cert-url` と `--drm-la-url` を指定したとき、FairPlay を
+        /// システム数に数えずに Widevine の entry へ laURL を載せること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL) / §4.1.1.4.3 (Certificate URL):
+        /// FairPlay は laURL の適用先にしない。映像が FairPlay と Widevine、音声が Widevine でも
+        /// 適用先の Widevine は 1 つであるため、`--drm-system` を省略して成功する。
+        /// `--drm-cert-url` は映像 track にだけ適用する。
+        #[test]
+        fn prepare_inputs_assigns_the_urls_across_the_video_and_audio_tracks() {
+            let video_fixture = TempMp4::new("cmaf-fairplay-widevine-av-video");
+            write_protected_cmaf_fixture_with_pssh_boxes(
+                video_fixture.path(),
+                vec![
+                    PsshBox {
+                        version: 0,
+                        system_id: FAIRPLAY_SYSTEM_ID,
+                        kids: Vec::new(),
+                        data: b"fairplay".to_vec(),
+                    },
+                    PsshBox {
+                        version: 0,
+                        system_id: WIDEVINE_SYSTEM_ID,
+                        kids: Vec::new(),
+                        data: b"widevine".to_vec(),
+                    },
+                ],
+            );
+            let audio_fixture = TempMp4::new("cmaf-fairplay-widevine-av-audio");
+            write_protected_cmaf_audio_fixture(audio_fixture.path());
+            let video_path = video_fixture
+                .path()
+                .to_str()
+                .expect("一時映像 CMAF のパスが UTF-8 であること");
+            let audio_path = audio_fixture
+                .path()
+                .to_str()
+                .expect("一時音声 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                video_path,
+                "--input-cmaf-audio",
+                audio_path,
+                "--drm-cert-url",
+                "https://example.com/fairplay/cert",
+                "--drm-la-url",
+                "https://example.com/license",
+            ]);
+            let inputs = prepare_inputs(&mut config)
+                .expect("FairPlay を数えなければ映像と音声の URL を割り当てられること");
+            let video = PreparedVideoEncoder {
+                encoder: None,
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 64,
+                encode_height: 64,
+                encode_fps: 0,
+            };
+            let audio = PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: None,
+                timescale: None,
+                config_bytes: None,
+            };
+            let mut tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+                .expect("カタログのトラックを組み立てられること");
+
+            assert_eq!(
+                tracks.content_protections.len(),
+                3,
+                "映像 2 entry と音声 1 entry を連結すること"
+            );
+            let fairplay_entry = tracks
+                .content_protections
+                .iter()
+                .find(|entry| entry.drm_system.system_id == "94ce86fb-07ff-4f43-adb8-93d2fa968ca2")
+                .expect("FairPlay の entry を持つこと");
+            assert_eq!(
+                fairplay_entry.drm_system.cert_url,
+                Some(CmsfDrmUrl {
+                    url: "https://example.com/fairplay/cert".to_string(),
+                    kind: None,
+                }),
+                "FairPlay に certURL を載せること"
+            );
+            assert!(
+                fairplay_entry.drm_system.la_url.is_none(),
+                "FairPlay に laURL を載せないこと"
+            );
+            for widevine_entry in tracks.content_protections.iter().filter(|entry| {
+                entry.drm_system.system_id == "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
+            }) {
+                assert_eq!(
+                    widevine_entry.drm_system.la_url,
+                    Some(CmsfDrmUrl {
+                        url: "https://example.com/license".to_string(),
+                        kind: None,
+                    }),
+                    "Widevine の entry に laURL を載せること"
+                );
+                assert!(
+                    widevine_entry.drm_system.cert_url.is_none(),
+                    "Widevine に certURL を載せないこと"
+                );
+            }
+            assert_eq!(
+                tracks
+                    .video
+                    .as_ref()
+                    .expect("映像トラックを持つこと")
+                    .content_protection_ref_ids
+                    .as_deref(),
+                Some(&["cp-0".to_string(), "cp-1".to_string()][..]),
+                "映像 track が映像の 2 entry を参照すること"
+            );
+            assert_eq!(
+                tracks
+                    .audio
+                    .as_ref()
+                    .expect("音声トラックを持つこと")
+                    .content_protection_ref_ids
+                    .as_deref(),
+                Some(&["cp-audio-0".to_string()][..]),
+                "音声 track が音声の entry を参照すること"
+            );
+            assert!(
+                tracks
+                    .content_protections
+                    .iter()
+                    .filter(|entry| entry.ref_id.starts_with("cp-audio-"))
+                    .all(|entry| entry.drm_system.cert_url.is_none()),
+                "音声 track に FairPlay の entry を作らないこと"
+            );
+
+            // 0470 の decode / encode を往復する
+            let context = CatalogContext {
+                namespace_text: "moq-example".to_string(),
+                track_name: config.track_name.clone(),
+                sync: CatalogSyncParams {
+                    render_group: CATALOG_RENDER_GROUP,
+                    target_latency_ms: u64::from(config.target_latency_ms),
+                },
+                video: tracks.video.take(),
+                audio: tracks.audio.take(),
+                content_protections: tracks.content_protections.clone(),
+            };
+            let json = context
+                .json(&[])
+                .expect("映像と音声のカタログ JSON を組み立てられること");
+            let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+                .expect("生成したカタログを decode できること");
+            let encoded = document
+                .encode(MsfCompression::None)
+                .expect("生成したカタログを encode できること");
+            assert_eq!(
+                MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+                    .expect("encode 結果を decode できること"),
+                document,
+                "生成したカタログが往復すること"
+            );
+        }
+
+        /// 保護されていない入力に `--drm-cert-url` だけを指定すると、Content Protection を
+        /// 作らずに無視すること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 暗号化されて
+        /// いない track に `contentProtectionRefIDs` を載せてはならない。警告は
+        /// [`drm_options_on_a_plain_cmaf_input_warn_once`] とは別に、映像と音声を見た後で
+        /// 1 回だけ出す。
+        #[test]
+        fn prepare_inputs_ignores_the_certificate_url_on_a_plain_track() {
+            let fixture = TempMp4::new("cmaf-cert-plain");
+            write_cmaf_fixture(fixture.path());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                fixture_path,
+                "--drm-cert-url",
+                "https://example.com/fairplay/cert",
+            ]);
+            let inputs = prepare_inputs(&mut config)
+                .expect("保護されていない CMAF と証明書 URL を扱えること");
+            let video = PreparedVideoEncoder {
+                encoder: None,
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 64,
+                encode_height: 64,
+                encode_fps: 0,
+            };
+            let audio = PreparedAudioEncoder {
+                encoder: None,
+                samples_per_frame: None,
+                timescale: None,
+                config_bytes: None,
+            };
+            let tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+                .expect("平文のカタログのトラックを組み立てられること");
+            assert!(
+                tracks.content_protections.is_empty(),
+                "contentProtections を作らないこと"
+            );
+            assert!(
+                tracks
+                    .video
+                    .as_ref()
+                    .expect("映像トラックを持つこと")
+                    .content_protection_ref_ids
+                    .is_none(),
+                "contentProtectionRefIDs を作らないこと"
+            );
+        }
+
         /// `--input-cmaf-audio` の入力をカタログの音声トラックへ渡すこと
         ///
         /// draft-einarsson-moq-locmaf-02 §5 / §6: locmaf の track は packagingMetadata に
@@ -14912,15 +15556,45 @@ mod tests {
             file[start..end].copy_from_slice(&bytes);
         }
 
+        /// 映像が平文で音声だけ保護されている場合、`--drm-cert-url` を無視した警告を出すこと
+        ///
+        /// `--drm-cert-url` は映像 track にだけ適用する。映像が保護されていない以上、
+        /// 証明書 URL を使う先が無いため、音声が保護されていても警告する。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn cert_url_on_a_plain_video_track_warns_once() {
+            let _guard = DRM_LOG_LOCK.lock().await;
+            let mut logs = subscribe_run_logs();
+            let video_fixture = TempMp4::new("cmaf-cert-plain-video");
+            write_cmaf_fixture(video_fixture.path());
+            let audio_fixture = TempMp4::new("cmaf-cert-protected-audio");
+            write_protected_cmaf_audio_fixture(audio_fixture.path());
+            let video_path = video_fixture
+                .path()
+                .to_str()
+                .expect("一時映像 CMAF のパスが UTF-8 であること");
+            let audio_path = audio_fixture
+                .path()
+                .to_str()
+                .expect("一時音声 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                video_path,
+                "--input-cmaf-audio",
+                audio_path,
+                "--drm-cert-url",
+                "https://example.com/fairplay/cert",
+            ]);
+            prepare_inputs(&mut config).expect("入力を準備できること");
+            wait_for_log(&mut logs, "Ignoring --drm-cert-url").await;
+        }
+
         /// 保護された映像と平文の音声を併用したときは DRM の警告を出さないこと
         ///
         /// DRM のオプションは保護された track に使われる。片方でも保護されていれば
         /// 「保護されていないので無視した」と伝えるのは誤りである
         /// (draft-ietf-moq-cmsf-01 §4.1.2 は保護されていない track に refID を載せない)。
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn drm_options_with_a_protected_track_do_not_warn() {
-            let _guard = DRM_LOG_LOCK.lock().await;
-            let mut logs = subscribe_run_logs();
+        #[test]
+        fn drm_options_with_a_protected_track_do_not_warn() {
             let video_fixture = TempMp4::new("cmaf-drm-protected-video");
             write_protected_cmaf_fixture(video_fixture.path());
             let audio_fixture = TempMp4::new("cmaf-drm-plain-audio");
@@ -14941,17 +15615,13 @@ mod tests {
                 "--drm-system",
                 "widevine",
             ]);
-            prepare_inputs(&mut config).expect("入力を準備できること");
+            let logs = capture_sync_logs(|| {
+                prepare_inputs(&mut config).expect("入力を準備できること");
+            });
             // 保護された映像があるため、オプションを無視したという警告は出ない
-            let mut warned = false;
-            while let Ok(message) = logs.try_recv() {
-                if message.contains("not protected") {
-                    warned = true;
-                }
-            }
             assert!(
-                !warned,
-                "保護された track があるときは無視した警告を出さないこと"
+                !logs.iter().any(|message| message.contains("not protected")),
+                "保護された track があるときは無視した警告を出さないこと: {logs:?}"
             );
         }
 
@@ -14960,12 +15630,8 @@ mod tests {
         /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 暗号化されて
         /// いない track に `contentProtectionRefIDs` を載せてはならない。オプションは無視し、
         /// そのことを 1 回だけ英語で知らせる (映像と音声で二重に警告しない)。
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn drm_options_on_a_plain_cmaf_input_warn_once() {
-            // ログはテストバイナリ全体で共有されるため、DRM の警告を見るテスト同士を
-            // 直列化する (他のテストの警告を拾わないようにする)
-            let _guard = DRM_LOG_LOCK.lock().await;
-            let mut logs = subscribe_run_logs();
+        #[test]
+        fn drm_options_on_a_plain_cmaf_input_warn_once() {
             let fixture = TempMp4::new("cmaf-drm-plain");
             write_cmaf_fixture(fixture.path());
             let fixture_path = fixture
@@ -14980,14 +15646,43 @@ mod tests {
                 "--drm-la-url",
                 "https://example.com/license",
             ]);
-            prepare_inputs(&mut config).expect("入力を準備できること");
-            wait_for_log(&mut logs, "not protected").await;
-            // 追加の警告が無いことを確かめる (次のログを待たずに確認する)
-            let extra = logs.try_recv();
-            assert!(
-                extra.is_err() || !extra.expect("ログを読めること").contains("not protected"),
-                "警告は 1 回だけ出ること"
-            );
+            let logs = capture_sync_logs(|| {
+                prepare_inputs(&mut config).expect("入力を準備できること");
+            });
+            let warnings = logs
+                .iter()
+                .filter(|message| message.contains("not protected"))
+                .count();
+            assert_eq!(warnings, 1, "警告は 1 回だけ出ること: {logs:?}");
+        }
+
+        /// 保護されていない入力に `--drm-cert-url` だけを指定しても警告が 1 回だけ出ること
+        ///
+        /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 暗号化されて
+        /// いない track に `contentProtectionRefIDs` を載せてはならない。FairPlay の
+        /// 証明書 URL だけを指定した場合も entry を作らず、1 回だけ英語で知らせる。
+        #[test]
+        fn cert_url_on_a_plain_cmaf_input_warns_once() {
+            let fixture = TempMp4::new("cmaf-cert-plain-log");
+            write_cmaf_fixture(fixture.path());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 CMAF のパスが UTF-8 であること");
+            let mut config = peer_config(&[
+                "--input-cmaf",
+                fixture_path,
+                "--drm-cert-url",
+                "https://example.com/fairplay/cert",
+            ]);
+            let logs = capture_sync_logs(|| {
+                prepare_inputs(&mut config).expect("入力を準備できること");
+            });
+            let warnings = logs
+                .iter()
+                .filter(|message| message.contains("not protected"))
+                .count();
+            assert_eq!(warnings, 1, "警告は 1 回だけ出ること: {logs:?}");
         }
 
         /// CMAF 音声の入力では音声エンコーダを作らないこと
