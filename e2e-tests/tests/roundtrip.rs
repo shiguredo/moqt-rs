@@ -70,6 +70,13 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 /// 1 秒は CI の relay とネットワークの揺らぎを見込んだ上限であり、再生時の
 /// `targetLatency` は含まない。
 const MAX_LATENCY_US: i64 = 1_000_000;
+
+/// cmaf の E2E テストで端末間遅延の判定を始めるまでの時間
+///
+/// cmaf の publisher は、カタログの確定に必要な sample が揃うまでメディアを保持する。
+/// 購読の開始直後は、この保持の解放と購読境界の確立が遅延に含まれるため、定常状態の
+/// 分布だけを判定する。
+const CMAF_LATENCY_SETTLE: Duration = Duration::from_millis(1_500);
 /// publisher が生成する映像のサイズ (moq-pub の既定値)
 const VIDEO_SIZE: (i32, i32) = (1280, 720);
 /// MSF fragment の track-identifier に使う track name
@@ -2433,44 +2440,87 @@ async fn publish_and_subscribe_cmaf_roundtrip() {
         Some(TimestampKind::WallClock),
         "live capture の cmaf の音声は prft の対応で換算した壁時計の時刻で届くこと"
     );
-    let video_latency_us = subscriber
+    // 最初のフレームに prft の壁時計の時刻が載っていることだけを確かめる。端末間遅延の上限は
+    // 定常状態の分布で判定する (下の 3. のコメントを参照)
+    let first_video_latency_us = subscriber
         .first_video_latency_us
         .expect("live capture の cmaf の映像に prft の壁時計の時刻が載っていること");
     assert!(
-        video_latency_us <= MAX_LATENCY_US,
-        "cmaf の映像の端末間遅延が上限以下であること: {video_latency_us}"
+        first_video_latency_us >= 0,
+        "cmaf の映像に prft の壁時計の時刻が載っていること: {first_video_latency_us}"
     );
-    let audio_latency_us = subscriber
+    let first_audio_latency_us = subscriber
         .first_audio_latency_us
         .expect("live capture の cmaf の音声に prft の壁時計の時刻が載っていること");
     assert!(
-        audio_latency_us <= MAX_LATENCY_US,
-        "cmaf の音声の端末間遅延が上限以下であること: {audio_latency_us}"
+        first_audio_latency_us >= 0,
+        "cmaf の音声に prft の壁時計の時刻が載っていること: {first_audio_latency_us}"
     );
 
     // 3. 映像と音声を受け取り続ける
+    //
+    // 受信の開始から一定時間は、カタログの確定待ちと購読境界の確立が遅延に含まれる。
+    // cmaf の publisher は初期化に必要な sample が揃うまでメディアを保持するため
+    // (issue の設計)、最初のフレームの遅延は定常状態より大きくなる。端末間遅延の上限は
+    // 定常状態の分布 (p95) で判定し、受信数は溜まったフレームを取りこぼさず数える。
+    let receive_start = Instant::now();
     let mut video_frames: u64 = 1;
     let mut audio_frames: u64 = 1;
+    let mut video_latencies_us: Vec<(Duration, i64)> = Vec::new();
+    let mut audio_latencies_us: Vec<(Duration, i64)> = Vec::new();
     let mut last_received = Instant::now();
     let deadline = Instant::now() + STREAM_DURATION;
     while Instant::now() < deadline {
         // フレームの受信はブロッキングなので、他のタスクを止めないようにする
-        if let Ok(_frame) = tokio::task::block_in_place(|| {
+        if let Ok(frame) = tokio::task::block_in_place(|| {
             subscriber.frames.recv_timeout(Duration::from_millis(200))
         }) {
             video_frames += 1;
             last_received = Instant::now();
+            if let Some(latency_us) = video_latency_us(&frame) {
+                video_latencies_us.push((receive_start.elapsed(), latency_us));
+            }
             subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+            // 1 回のループで 1 フレームだけ取り出すと、映像 (30 fps) より速い音声
+            // (20 ms 間隔) がチャネルに溜まり、受信数が実際より少なくなる
+            for frame in subscriber.frames.try_iter() {
+                video_frames += 1;
+                last_received = Instant::now();
+                if let Some(latency_us) = video_latency_us(&frame) {
+                    video_latencies_us.push((receive_start.elapsed(), latency_us));
+                }
+                subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+            }
         }
-        if let Ok(_frame) = tokio::task::block_in_place(|| {
+        if let Ok(frame) = tokio::task::block_in_place(|| {
             subscriber
                 .audio_frames
                 .recv_timeout(Duration::from_millis(200))
         }) {
             audio_frames += 1;
             last_received = Instant::now();
+            if let Some(latency_us) = audio_latency_us(&frame) {
+                audio_latencies_us.push((receive_start.elapsed(), latency_us));
+            }
+            for frame in subscriber.audio_frames.try_iter() {
+                audio_frames += 1;
+                last_received = Instant::now();
+                if let Some(latency_us) = audio_latency_us(&frame) {
+                    audio_latencies_us.push((receive_start.elapsed(), latency_us));
+                }
+            }
         }
     }
+    // カタログの確定待ちと購読境界の確立を除いた定常状態の遅延で判定する
+    let steady_state = |latencies: &[(Duration, i64)]| -> Vec<i64> {
+        latencies
+            .iter()
+            .filter(|(elapsed, _)| *elapsed >= CMAF_LATENCY_SETTLE)
+            .map(|(_, latency_us)| *latency_us)
+            .collect()
+    };
+    assert_latency_within_limit("cmaf の映像 (定常状態)", &steady_state(&video_latencies_us));
+    assert_latency_within_limit("cmaf の音声 (定常状態)", &steady_state(&audio_latencies_us));
     assert!(
         video_frames >= MIN_FRAMES,
         "cmaf の映像フレームを継続して受信できること: received={video_frames}"
