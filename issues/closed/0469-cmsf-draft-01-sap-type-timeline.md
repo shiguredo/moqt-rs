@@ -1,7 +1,7 @@
 # CMSF の SAP Type timeline の型付き API を追加する
 
 - Created: 2026-11-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-04
 - Refreshed: 2026-12-03
@@ -58,3 +58,17 @@ CMSF 対応全体の方針は 0467 を参照すること。コードの前提は
 - 規則を満たす任意の record 列で、record → `MsfEventTimeline` → バイト列 → `MsfEventTimeline` → record の往復が一致することを、`pbt/tests/prop_msf.rs` で固定すること。
 - `docs/msf.md` の CMSF の節に、SAP Type timeline、`depends` の運用、上記「ずれ」の判断 (index key を `L` にすること) を追記すること。
 - `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+CMSF の SAP Type timeline を型付き API として扱えるようにした。
+
+- `CMSF_SAP_TYPE_EVENT_TYPE` (`"org.ietf.moq.cmsf.sap"`) と `CmsfSapTypeRecord { group_id, object_id, sap_type, ept_ms }` を追加した。
+- `Vec<CmsfSapTypeRecord>::try_from(&MsfEventTimeline)` と `MsfEventTimeline::try_from(&[CmsfSapTypeRecord])` を追加した。どちらも違反は `InvalidCatalog` にし、次を検証する。
+  - index は `L` (Location) だけを許す
+  - `data` は 2 要素の整数配列とし、整数値の JSON number (`2.0` など) は整数として受理する
+  - SAP type は 0〜3、Group の先頭 Object (Object ID 0) では 1 か 2 を要求する
+- 圧縮された payload は既存の `decode_event_timeline` で展開してから `MsfEventTimeline` に渡す。変換は timeline 単位で行う。
+- `tests/test_msf/event_timeline.rs` に、CMSF-01 §3.6.2 の例を `L` に置き換えた 4 record の相互変換、拒否ケース (T / M index、2 要素でない data、文字列・null・bool・2.5、範囲外の SAP type、Object ID 0 の SAP type 3)、整数値の JSON number の受理、eventType の定数の値を固定した。
+- `pbt/tests/prop_msf.rs` に、record の列 → timeline → バイト列 → timeline → record の往復を固定したプロパティを追加した。
+- `docs/msf.md` の CMSF の節に、SAP Type timeline の節を追加した。index key を `L` にする判断 (MSF-02 A.1.5 の大文字化を優先する) と、`depends` に対象 track を載せる運用も書いた。
