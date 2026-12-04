@@ -3,6 +3,8 @@
 Media over QUIC の publisher / subscriber クライアントのサンプルです。
 draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02、draft-ietf-moq-c4m-02 に準拠しています。
 moq-pub と moq-sub は draft-einarsson-moq-locmaf-02 の LOCMAF packaging にも準拠しています。
+moq-pub は draft-ietf-moq-cmsf-01 の cmaf packaging を配信でき、moq-sub は cmaf packaging の
+track を購読・再生・録画できます。
 
 - [moq-pub](moq-pub/README.md)：catalog / audio / video track を PUBLISH する publisher
 - [moq-sub](moq-sub/README.md)：catalog と audio / video を SUBSCRIBE して再生する subscriber

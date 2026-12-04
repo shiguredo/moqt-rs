@@ -200,6 +200,20 @@ moq-pub は `--packaging cmaf` で cmaf packaging の track を配信する。
 - カタログは、配信する track の最初の sample が揃うまで送らない。初期化に必要な sample entry がその時点で決まるためである。それまでの sample は保持し、保持量が上限を超えたらメディアを公開せずにエラーにする。
 - カタログの確定前に届いた SUBSCRIBE は処理し、メディアの FETCH には INVALID_RANGE を返す (MoQT-23 §3.2)。確定後も、完全カタログの初回送出が完了するまではメディアの Object を採番・送出しない。
 
+### cmaf packaging の受信
+
+moq-sub は cmaf packaging の映像 / 音声 track を購読し、デコードと `--mp4` 録画に載せる。受信側の判断は次のとおりである。
+
+- Object の payload をトップレベルの box の境界で分割し、`moof` + `mdat` の組ごとに `Fmp4SegmentDemuxer` で sample を取り出す。1 Object に複数の CMAF Chunk を載せる publisher も受理する (§3.3)。
+- `moof` の `traf` / `tfhd` の track_ID が init segment の media trak と一致することを、`MoofBox` を直接 decode して確かめる。`Fmp4SegmentDemuxer` は init segment で読み飛ばした track の `traf` をエラーにせず捨てるため、demux の結果だけでは「1 Object が単一の track だけを運ぶ」ことを確かめられない。traf の数は問わない (ISO/IEC 14496-12 は同じ track の `traf` を複数置くことを認めている)。
+- Group の先頭 Object の先頭 sample がキーフレームであることを確かめる (§3.4)。満たさない Object は破棄する。
+- Object は Subgroup 0 に置かれる前提で受信する (MSF-02 §6)。1 Group を複数の Subgroup に分ける publisher には対応しない。moq-sub の group 経路は stream ごとに復号器を作るため、Subgroup をまたぐ参照が切れる。
+- 表示時刻は sample の DTS を init segment の `mdhd` の timescale でマイクロ秒に換算したメディア時刻とする。catalog の `timescale` は使わない。
+- composition time offset (B フレーム) は対応範囲外である。0 でない sample を検出したら、その track を対応外にして以後の Object を破棄する。B フレームは CMSF の違反ではないため、session は閉じない。
+- `streamMapping` は cmaf が定義しないキーであるため解釈せず、group モードとして受信する (MSF-02 §5.2.5)。
+- `contentProtectionRefIDs` を持つ cmaf の track は購読しない。CENC の復号は範囲外であり、保護された cmaf は再生も録画もできないためである (§4.1.2 / §4.2)。同じ catalog に同じ source の `loc` の track があればそちらを選ぶ。
+- cmaf は datagram 配送を禁止していないため、音声は subgroup stream と datagram の両方を受信する。映像の datagram には対応しない。
+
 ### 実装しない CMSF のフィールド
 
 - §4.1.1.4.4 (Authorization URL) と §4.1.1.4.6 (Robustness) は JSON key 名を定めていないため実装しない。未知 key として無視する

@@ -11,6 +11,11 @@
 //! カタログと CMAF Header の両方で判定する必要があるため、選択の述語ではなく呼び出し側が
 //! track ごとに検査する。
 //!
+//! draft-ietf-moq-cmsf-01 §3 (CMAF packaging) は packaging 値 `cmaf` を追加する。`cmaf` の
+//! track は CMAF Header を initRef の initDataList entry で運ぶため、`initRef` の解決と
+//! ヘッダの検査は呼び出し側が行う。CENC で保護された `cmaf` の track は、この実装が復号を
+//! 行わないため選択の述語で除外する (`locmaf` は録画だけを目的に購読するため除外しない)。
+//!
 //! Sans I/O である。コーデックの対応可否は呼び出し側の述語で受け取り、I/O も時刻も持たない。
 
 use crate::error::MessageError;
@@ -119,6 +124,29 @@ pub fn is_loc_family_packaging(track: &MsfTrack) -> bool {
     is_loc_packaging(track) || is_locmaf_packaging(track)
 }
 
+/// cmaf packaging の track か
+///
+/// draft-ietf-moq-cmsf-01 §3.5.1 (CMAF packaging type): `cmaf` は CMAF でパッケージした
+/// メディアを MSF の枠組みで運ぶ packaging である。`locmaf` と異なり、media Object の
+/// payload は CMAF chunk (moof + mdat) そのものである。
+///
+/// この仕様は draft 由来であり、将来の改訂で変更される可能性がある。
+pub fn is_cmaf_packaging(track: &MsfTrack) -> bool {
+    matches!(track.packaging, MsfPackaging::Cmaf)
+}
+
+/// media として購読してよい packaging (loc / locmaf / cmaf) の track か
+///
+/// [`is_loc_family_packaging`] と [`is_cmaf_packaging`] の論理和である。個々の述語の意味は
+/// 変えず、[`select_track`] が使う「購読候補の packaging」をここに集約する。
+///
+/// cmaf は `initRef` の解決を要するが、参照先が `inline` であることはカタログの decode が
+/// 検査する (draft-ietf-moq-cmsf-01 §3.1)。そのため locmaf と違い、`initRef` の種類を
+/// この述語では条件にしない。
+pub fn is_supported_media_packaging(track: &MsfTrack) -> bool {
+    is_loc_family_packaging(track) || is_cmaf_packaging(track)
+}
+
 /// `locmaf` の track の `initRef` が `inline` の initDataList entry を指すか
 ///
 /// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling): `initRef` は全 role で必須であり、
@@ -161,27 +189,36 @@ pub fn role_allows_audio(track: &MsfTrack) -> bool {
 
 /// 指定の種別として購読する最初の track を選ぶ
 ///
-/// loc 系列の packaging ([`is_loc_family_packaging`]) と予約 role を満たし、codec が種別に
-/// 合い、かつ `supported` が真を返す最初の track を返す。`supported` は呼び出し側の
-/// デコーダが扱える codec かを表す述語である (ライブラリは特定のコーデック実装に依存しない)。
+/// media として購読できる packaging ([`is_supported_media_packaging`]) と予約 role を満たし、
+/// codec が種別に合い、かつ `supported` が真を返す最初の track を返す。`supported` は
+/// 呼び出し側のデコーダが扱える codec かを表す述語である (ライブラリは特定のコーデック実装に
+/// 依存しない)。
 ///
 /// `locmaf` の track は購読できる版のときだけ候補になる。保護された `locmaf` の track も
 /// 候補になるため、保護の判定と録画の可否は呼び出し側が決める。同じ source を `loc` でも
 /// 提供しているカタログでは、`locmaf` の track が版または `initRef` の理由で除外されても
 /// `loc` の track が選ばれる。保護の判定は選択後に行うため、その理由で除外された場合は
 /// 次の候補に戻らない。
+///
+/// `cmaf` の track は CENC で保護されていれば候補にしない。この実装は CENC の復号を行わず、
+/// 保護された `cmaf` は再生も録画もできないためである (draft-ietf-moq-cmsf-01 §4.2)。
+/// 除外した場合は同じ catalog の `loc` の track が次の候補になる。
 pub fn select_track(
     catalog: &MsfCatalog,
     role: TrackRole,
     supported: impl Fn(&str) -> bool,
 ) -> Option<&MsfTrack> {
     catalog.tracks.iter().find(|track| {
-        is_loc_family_packaging(track)
+        is_supported_media_packaging(track)
             // `locmaf` の CMAF Header は `initRef` でしか得られない。参照先が `inline` の
             // entry でない track は購読できないため候補から外し、同じ source の `loc` が
             // あればそちらを選べるようにする (draft-einarsson-moq-locmaf-02 §5 / §6)。
             && (!matches!(track.packaging, MsfPackaging::Locmaf)
                 || locmaf_init_ref_is_inline(catalog, track))
+            // cmaf の CENC は復号の範囲外である。保護された cmaf を選ぶと再生も録画も
+            // できないため、選択の段階で除外して同じ catalog の `loc` へ戻す
+            // (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)
+            && !(is_cmaf_packaging(track) && track.content_protection_ref_ids.is_some())
             && match role {
                 TrackRole::Video => role_allows_video(track),
                 TrackRole::Audio => role_allows_audio(track),
@@ -496,6 +533,97 @@ mod tests {
         let selected = select_track(&catalog, TrackRole::Video, |_| true)
             .expect("保護された locmaf を選ぶこと");
         assert!(selected.content_protection_ref_ids.is_some());
+    }
+
+    /// テスト用の cmaf track を catalog に追加する
+    ///
+    /// cmaf の track も CMAF Header を `inline` の initDataList entry から参照する
+    /// (draft-ietf-moq-cmsf-01 §3.1)。参照先が `inline` であることはカタログの decode が
+    /// 検査するため、ここでは選択の述語だけを対象にする。
+    fn push_cmaf_track(catalog: &mut MsfCatalog, name: &str, role: &str, codec: &str) -> usize {
+        let init_id = format!("init-{name}");
+        catalog.init_data_list.push(crate::msf::MsfInitData {
+            id: init_id.clone(),
+            kind: MsfInitDataKind::Inline,
+            data: "AAAAHGZ0eXBjbWYy".to_string(),
+        });
+        let mut track = track(name, MsfPackaging::Cmaf, Some(role), Some(codec));
+        track.init_ref = Some(init_id);
+        catalog.tracks.push(track);
+        catalog.tracks.len() - 1
+    }
+
+    /// media として購読できる packaging に loc / locmaf / cmaf を含めること
+    ///
+    /// `is_loc_family_packaging` の意味は変えず、cmaf を含む述語を別に用意する。
+    /// cmaf packaging は draft-ietf-moq-cmsf-01 §3.5.1 (CMAF packaging type) が追加した。
+    #[test]
+    fn supported_media_packaging_includes_cmaf_without_changing_the_loc_family() {
+        let loc = track("loc", MsfPackaging::Loc, Some("video"), Some("vp8"));
+        let mut locmaf = track("locmaf", MsfPackaging::Locmaf, Some("video"), Some("vp8"));
+        locmaf.packaging_metadata = Some("version=0.4".to_string());
+        let cmaf = track("cmaf", MsfPackaging::Cmaf, Some("video"), Some("vp8"));
+        let timeline = track(
+            "timeline",
+            MsfPackaging::MediaTimeline,
+            Some("video"),
+            Some("vp8"),
+        );
+
+        assert!(
+            is_supported_media_packaging(&loc),
+            "loc は購読候補であること"
+        );
+        assert!(
+            is_supported_media_packaging(&locmaf),
+            "対応版の locmaf は購読候補であること"
+        );
+        assert!(
+            is_supported_media_packaging(&cmaf),
+            "cmaf は購読候補であること"
+        );
+        assert!(
+            !is_supported_media_packaging(&timeline),
+            "media でない packaging は購読候補にしないこと"
+        );
+        assert!(
+            !is_loc_family_packaging(&cmaf),
+            "is_loc_family_packaging の意味は変えないこと"
+        );
+    }
+
+    /// cmaf packaging の track を選ぶこと
+    ///
+    /// draft-ietf-moq-cmsf-01 §3.5.1: cmaf の track は loc / locmaf と同じく media の購読候補
+    /// である。
+    #[test]
+    fn selection_accepts_a_cmaf_track() {
+        let mut catalog = MsfCatalog::new();
+        push_cmaf_track(&mut catalog, "video", "video", "av01.0.08M.08");
+        let selected = select_track(&catalog, TrackRole::Video, |_| true).expect("cmaf を選ぶこと");
+        assert_eq!(selected.name, "video");
+        assert!(is_cmaf_packaging(selected), "cmaf packaging として選ぶこと");
+    }
+
+    /// 保護された cmaf を除外し、同じ source の loc を選ぶこと
+    ///
+    /// CENC の復号はこの実装の範囲外である。`cmaf` の track に `contentProtectionRefIDs` が
+    /// ある場合は選択の段階で除外し、同じ catalog の `loc` の track を選ぶ
+    /// (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。
+    #[test]
+    fn selection_falls_back_to_loc_when_the_cmaf_track_is_protected() {
+        let mut catalog = MsfCatalog::new();
+        let index = push_cmaf_track(&mut catalog, "video", "video", "av01.0.08M.08");
+        catalog.tracks[index].content_protection_ref_ids = Some(vec!["drm".to_string()]);
+        catalog.tracks.push(track(
+            "video-loc",
+            MsfPackaging::Loc,
+            Some("video"),
+            Some("av01.0.08M.08"),
+        ));
+        let selected = select_track(&catalog, TrackRole::Video, |_| true).expect("loc を選ぶこと");
+        assert_eq!(selected.name, "video-loc");
+        assert!(is_loc_packaging(selected));
     }
 
     /// render group が同じ track の targetLatency を使うこと

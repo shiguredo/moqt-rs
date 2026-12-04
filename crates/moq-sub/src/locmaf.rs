@@ -1,12 +1,14 @@
-//! moq-sub の LOCMAF 受信
+//! moq-sub の CMAF Header 解析と LOCMAF / cmaf の受信
 //!
-//! draft-einarsson-moq-locmaf-02 の CMAF Header の解析と、LOCMAF Object から CMAF chunk を
-//! 再構成して sample を取り出す処理を担う。MOQT の受信やデコードは呼び出し側 (pipeline) が
+//! draft-einarsson-moq-locmaf-02 と draft-ietf-moq-cmsf-01 の CMAF Header の解析と、
+//! Object から sample を取り出す処理を担う。MOQT の受信やデコードは呼び出し側 (pipeline) が
 //! 行い、本モジュールは Sans I/O の純粋な処理と、初期化済み demuxer の保持だけを行う。
 //!
-//! - CMAF Header (ftyp + moov) から [`LocmafTrack`] を組み立てる (§4.1 / §6)
+//! - CMAF Header (ftyp + moov) から [`CmafTrack`] を組み立てる (§4.1 / §6)
 //! - LOCMAF Object を [`LocmafGroupReceiver`] で CMAF chunk に戻し、
 //!   `Fmp4SegmentDemuxer` で sample を取り出す (§7 / §9 / §15)
+//! - cmaf の Object payload を [`parse_cmaf_object`] で moof + mdat の組に分割し、
+//!   `Fmp4SegmentDemuxer` で sample を取り出す (CMSF-01 §3.3 / §3.4)
 //! - decode time をマイクロ秒へ換算する (§16)
 //! - CENC の per-sample 情報 (`senc`) と track の既定値 (`tenc`) を保護された track から
 //!   取り出し、録画経路へ渡す (§13 / §15.8)
@@ -22,22 +24,22 @@ use shiguredo_moqt::locmaf::{
 };
 use shiguredo_moqt::msf::selection::TrackRole;
 use shiguredo_mp4::boxes::{
-    EdtsBox, HvccBox, MoovBox, MvexBox, PsshBox, SampleEncryptionInfo, SampleEntry, SinfBox,
-    TencBox, TrakBox,
+    EdtsBox, HvccBox, MdatBox, MoofBox, MoovBox, MvexBox, PsshBox, SampleEncryptionInfo,
+    SampleEntry, SinfBox, TencBox, TrakBox,
 };
 use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
 use shiguredo_mp4::{BoxHeader, Decode, Encode, TrackKind};
 
-/// CMAF Header の解析、または LOCMAF Object の再構成で発生するエラー
+/// CMAF Header の解析、LOCMAF Object の再構成、または cmaf Object の分割で発生するエラー
 ///
 /// メッセージは英語で保持し、呼び出し側がそのままログや起動の失敗に使えるようにする。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LocmafTrackError {
+pub(crate) struct CmafTrackError {
     /// エラーの内容
     message: String,
 }
 
-impl LocmafTrackError {
+impl CmafTrackError {
     /// メッセージからエラーを作る
     fn new(message: impl Into<String>) -> Self {
         Self {
@@ -46,21 +48,22 @@ impl LocmafTrackError {
     }
 }
 
-impl fmt::Display for LocmafTrackError {
+impl fmt::Display for CmafTrackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for LocmafTrackError {}
+impl std::error::Error for CmafTrackError {}
 
-/// LOCMAF の track 1 本を再構成するための情報
+/// CMAF の track 1 本 (locmaf / cmaf) を再構成するための情報
 ///
-/// draft-einarsson-moq-locmaf-02 §6: CMAF Header から取り出した再構成の既定値、初期化済みの
-/// demuxer、sample entry、デコーダに渡す codec 設定を保持する。stream ごとの task は
-/// [`Fmp4SegmentDemuxer`] を clone して使い、デコード順に sample を取り出す。
+/// draft-einarsson-moq-locmaf-02 §6 / draft-ietf-moq-cmsf-01 §3.1: CMAF Header から取り出した
+/// 再構成の既定値、初期化済みの demuxer、sample entry、デコーダに渡す codec 設定を保持する。
+/// stream ごとの task は [`Fmp4SegmentDemuxer`] を clone して使い、デコード順に sample を
+/// 取り出す。
 #[derive(Debug, Clone)]
-pub(crate) struct LocmafTrack {
+pub(crate) struct CmafTrack {
     /// CMAF Header から作った再構成の既定値
     track_defaults: LocmafTrackDefaults,
     /// 初期化済みの demuxer (clone して group ごとに使う)
@@ -81,7 +84,7 @@ pub(crate) struct LocmafTrack {
     pssh_boxes: Vec<PsshBox>,
 }
 
-impl LocmafTrack {
+impl CmafTrack {
     /// 再構成の既定値を返す
     pub(crate) fn track_defaults(&self) -> &LocmafTrackDefaults {
         &self.track_defaults
@@ -124,13 +127,26 @@ impl LocmafTrack {
             last_object_id: None,
         }
     }
+
+    /// 初期化済み demuxer の複製を返す
+    ///
+    /// `Fmp4SegmentDemuxer` は `handle_init_segment` を 2 回呼べないため、stream や datagram の
+    /// 受信ごとに clone して使う。
+    pub(crate) fn new_demuxer(&self) -> Fmp4SegmentDemuxer {
+        self.demuxer.clone()
+    }
+
+    /// CMAF Header の media trak の track_ID を返す
+    pub(crate) fn track_id(&self) -> u32 {
+        self.track_defaults.track_id
+    }
 }
 
-/// LOCMAF の track が対応外になったことを共有する状態
+/// locmaf / cmaf の track が対応外になったことを共有する状態
 ///
 /// composition time offset (B フレーム) は本実装の対応範囲外である。1 つの track を複数の
-/// stream task (live の subgroup stream と FETCH 応答) が読むため、「対応外になった」ことを
-/// track ごとに 1 つだけ共有し、英語のエラーと録画器への通知を 1 回に絞る。
+/// 受信経路 (live の subgroup stream、FETCH 応答、datagram) が読むため、「対応外になった」
+/// ことを track ごとに 1 つだけ共有し、英語のエラーと録画器への通知を 1 回に絞る。
 #[derive(Debug)]
 pub(crate) struct LocmafUnsupportedTrack {
     /// 対応外として記録済みかどうか
@@ -175,21 +191,21 @@ impl LocmafUnsupportedTrack {
 /// 保護された track (`Encv` / `Enca`) は `sinf` の `schm` と `schi.tenc` から
 /// [`LocmafTrackDefaults::tenc`] を組み立てる。`frma` が指す元の sample entry の 4CC で
 /// catalog の codec と照合する (draft-ietf-moq-cmsf-01 §4.2)。
-pub(crate) fn decode_init_segment(
+pub(crate) fn decode_cmaf_init_segment(
     bytes: &[u8],
     role: TrackRole,
     codec: &str,
-) -> Result<LocmafTrack, LocmafTrackError> {
+) -> Result<CmafTrack, CmafTrackError> {
     // `MoovBox::decode` は入力の先頭が moov であることを要求するため、トップレベルの box を
     // 走査して ftyp などを読み飛ばし、moov のスライスだけを渡す (draft-einarsson-moq-locmaf-02 §6)
     let moov_range = find_moov_range(bytes)?;
     let (moov, _) = MoovBox::decode(&bytes[moov_range]).map_err(|e| {
-        LocmafTrackError::new(format!("failed to decode the CMAF Header's moov box: {e}"))
+        CmafTrackError::new(format!("failed to decode the CMAF Header's moov box: {e}"))
     })?;
 
     // draft-einarsson-moq-locmaf-02 §4.1: moov は単一の trak を持たなければならない
     if moov.trak_boxes.len() != 1 {
-        return Err(LocmafTrackError::new(format!(
+        return Err(CmafTrackError::new(format!(
             "CMAF Header must contain exactly one trak box, found {}",
             moov.trak_boxes.len()
         )));
@@ -202,7 +218,7 @@ pub(crate) fn decode_init_segment(
         TrackRole::Audio => *b"soun",
     };
     if handler_type != expected_handler {
-        return Err(LocmafTrackError::new(format!(
+        return Err(CmafTrackError::new(format!(
             "CMAF Header trak {track_id} has handler type '{}', but the catalog role requires '{}'",
             String::from_utf8_lossy(&handler_type),
             String::from_utf8_lossy(&expected_handler),
@@ -211,7 +227,7 @@ pub(crate) fn decode_init_segment(
 
     let sample_entries = &trak.mdia_box.minf_box.stbl_box.stsd_box.entries;
     if sample_entries.len() != 1 {
-        return Err(LocmafTrackError::new(format!(
+        return Err(CmafTrackError::new(format!(
             "CMAF Header stsd box must contain exactly one sample entry for trak {track_id}, found {}",
             sample_entries.len()
         )));
@@ -225,7 +241,7 @@ pub(crate) fn decode_init_segment(
     let pssh_boxes = moov.pssh_boxes.clone();
 
     let mvex = moov.mvex_box.as_ref().ok_or_else(|| {
-        LocmafTrackError::new("CMAF Header does not contain a mvex box".to_string())
+        CmafTrackError::new("CMAF Header does not contain a mvex box".to_string())
     })?;
     let trex = single_trex(mvex, track_id)?;
     // mdhd.timescale は NonZeroU32 のため 0 にはならない
@@ -248,25 +264,25 @@ pub(crate) fn decode_init_segment(
 
     // demuxer は CMAF Header 全体 (ftyp + moov) で 1 度だけ初期化し、clone して group ごとに使う
     let mut demuxer = Fmp4SegmentDemuxer::new();
-    demuxer.handle_init_segment(bytes).map_err(|e| {
-        LocmafTrackError::new(format!("failed to initialize the fMP4 demuxer: {e}"))
-    })?;
+    demuxer
+        .handle_init_segment(bytes)
+        .map_err(|e| CmafTrackError::new(format!("failed to initialize the fMP4 demuxer: {e}")))?;
     {
         let tracks = demuxer
             .tracks()
-            .map_err(|e| LocmafTrackError::new(format!("failed to read the fMP4 tracks: {e}")))?;
+            .map_err(|e| CmafTrackError::new(format!("failed to read the fMP4 tracks: {e}")))?;
         let expected_kind = match role {
             TrackRole::Video => TrackKind::Video,
             TrackRole::Audio => TrackKind::Audio,
         };
         if tracks.len() != 1 || tracks[0].track_id != track_id || tracks[0].kind != expected_kind {
-            return Err(LocmafTrackError::new(format!(
+            return Err(CmafTrackError::new(format!(
                 "the fMP4 demuxer did not accept the CMAF Header as a single track with track_id {track_id}"
             )));
         }
     }
 
-    Ok(LocmafTrack {
+    Ok(CmafTrack {
         track_defaults,
         demuxer,
         sample_entry,
@@ -280,28 +296,28 @@ pub(crate) fn decode_init_segment(
 ///
 /// トップレベルの box を `BoxHeader` で走査し、最初に見つかった `moov` を返す。box の
 /// サイズが入力を超える場合や、`moov` が無い場合はエラーにする。
-fn find_moov_range(bytes: &[u8]) -> Result<std::ops::Range<usize>, LocmafTrackError> {
+fn find_moov_range(bytes: &[u8]) -> Result<std::ops::Range<usize>, CmafTrackError> {
     let mut offset = 0usize;
     while offset < bytes.len() {
         let rest = &bytes[offset..];
         let (header, header_len) = BoxHeader::decode(rest).map_err(|e| {
-            LocmafTrackError::new(format!(
+            CmafTrackError::new(format!(
                 "failed to read a top-level box in the CMAF Header: {e}"
             ))
         })?;
         let size = usize::try_from(header.box_size.get()).map_err(|_| {
-            LocmafTrackError::new("a box size in the CMAF Header exceeds usize::MAX".to_string())
+            CmafTrackError::new("a box size in the CMAF Header exceeds usize::MAX".to_string())
         })?;
         if size < header_len {
-            return Err(LocmafTrackError::new(
+            return Err(CmafTrackError::new(
                 "a box size in the CMAF Header is smaller than its box header".to_string(),
             ));
         }
         let end = offset.checked_add(size).ok_or_else(|| {
-            LocmafTrackError::new("a box offset in the CMAF Header overflows".to_string())
+            CmafTrackError::new("a box offset in the CMAF Header overflows".to_string())
         })?;
         if end > bytes.len() {
-            return Err(LocmafTrackError::new(
+            return Err(CmafTrackError::new(
                 "a box size in the CMAF Header exceeds the input length".to_string(),
             ));
         }
@@ -310,7 +326,7 @@ fn find_moov_range(bytes: &[u8]) -> Result<std::ops::Range<usize>, LocmafTrackEr
         }
         offset = end;
     }
-    Err(LocmafTrackError::new(
+    Err(CmafTrackError::new(
         "CMAF Header does not contain a moov box".to_string(),
     ))
 }
@@ -329,16 +345,16 @@ fn has_edit_list(trak: &TrakBox) -> bool {
 fn single_trex(
     mvex: &MvexBox,
     track_id: u32,
-) -> Result<&shiguredo_mp4::boxes::TrexBox, LocmafTrackError> {
+) -> Result<&shiguredo_mp4::boxes::TrexBox, CmafTrackError> {
     if mvex.trex_boxes.len() != 1 {
-        return Err(LocmafTrackError::new(format!(
+        return Err(CmafTrackError::new(format!(
             "CMAF Header mvex box must contain exactly one trex box, found {}",
             mvex.trex_boxes.len()
         )));
     }
     let trex = &mvex.trex_boxes[0];
     if trex.track_id != track_id {
-        return Err(LocmafTrackError::new(format!(
+        return Err(CmafTrackError::new(format!(
             "CMAF Header trex track_id {} does not match trak track_id {track_id}",
             trex.track_id
         )));
@@ -354,7 +370,7 @@ fn extract_codec_configuration(
     role: TrackRole,
     codec: &str,
     track_id: u32,
-) -> Result<(Option<Vec<u8>>, Option<OpusHead>), LocmafTrackError> {
+) -> Result<(Option<Vec<u8>>, Option<OpusHead>), CmafTrackError> {
     match role {
         TrackRole::Video => match sample_entry {
             SampleEntry::Avc1(entry) => {
@@ -362,7 +378,7 @@ fn extract_codec_configuration(
                     return Err(codec_mismatch(track_id, "avc1", codec));
                 }
                 if entry.avcc_box.sps_list.is_empty() || entry.avcc_box.pps_list.is_empty() {
-                    return Err(LocmafTrackError::new(format!(
+                    return Err(CmafTrackError::new(format!(
                         "the avcC box for trak {track_id} does not contain SPS and PPS"
                     )));
                 }
@@ -416,7 +432,7 @@ fn extract_codec_configuration(
                 }
                 Ok((None, None))
             }
-            other => Err(LocmafTrackError::new(format!(
+            other => Err(CmafTrackError::new(format!(
                 "unsupported video sample entry '{}' for trak {track_id}",
                 sample_entry_name(other)
             ))),
@@ -454,7 +470,7 @@ fn extract_codec_configuration(
                 }
                 Ok((None, None))
             }
-            other => Err(LocmafTrackError::new(format!(
+            other => Err(CmafTrackError::new(format!(
                 "unsupported audio sample entry '{}' for trak {track_id}",
                 sample_entry_name(other)
             ))),
@@ -471,7 +487,7 @@ fn protected_inner_codec(
     role: TrackRole,
     sinf_box: &SinfBox,
     track_id: u32,
-) -> Result<[u8; 4], LocmafTrackError> {
+) -> Result<[u8; 4], CmafTrackError> {
     let data_format = sinf_box.frma_box.data_format;
     let supported = match role {
         TrackRole::Video => matches!(
@@ -481,7 +497,7 @@ fn protected_inner_codec(
         TrackRole::Audio => matches!(&data_format, b"Opus" | b"mp4a"),
     };
     if !supported {
-        return Err(LocmafTrackError::new(format!(
+        return Err(CmafTrackError::new(format!(
             "protected sample entry of trak {track_id} has an unsupported inner codec '{}'",
             String::from_utf8_lossy(&data_format)
         )));
@@ -529,14 +545,14 @@ fn catalog_codec_matches(inner: &[u8; 4], codec: &str) -> bool {
 fn build_tenc_defaults(
     track_id: u32,
     sample_entry: &SampleEntry,
-) -> Result<Option<LocmafTencDefaults>, LocmafTrackError> {
+) -> Result<Option<LocmafTencDefaults>, CmafTrackError> {
     let sinf_box = match sample_entry {
         SampleEntry::Encv(entry) => &entry.sinf_box,
         SampleEntry::Enca(entry) => &entry.sinf_box,
         _ => return Ok(None),
     };
     let schm_box = sinf_box.schm_box.as_ref().ok_or_else(|| {
-        LocmafTrackError::new(format!(
+        CmafTrackError::new(format!(
             "CMAF Header trak {track_id} uses a protected sample entry without a schm box"
         ))
     })?;
@@ -545,7 +561,7 @@ fn build_tenc_defaults(
         .as_ref()
         .and_then(|schi_box| schi_box.tenc_box.as_ref())
         .ok_or_else(|| {
-            LocmafTrackError::new(format!(
+            CmafTrackError::new(format!(
                 "CMAF Header trak {track_id} uses a protected sample entry without a tenc box"
             ))
         })?;
@@ -567,21 +583,21 @@ fn check_tenc_scheme(
     track_id: u32,
     scheme_type: [u8; 4],
     tenc_box: &TencBox,
-) -> Result<(), LocmafTrackError> {
+) -> Result<(), CmafTrackError> {
     let iv_size = tenc_box.default_per_sample_iv_size;
     // `TencBox` のデコードは 0 / 8 / 16 以外を拒否するが、手組みの値もここで弾く
     if !matches!(iv_size, 0 | 8 | 16) {
-        return Err(LocmafTrackError::new(format!(
+        return Err(CmafTrackError::new(format!(
             "CMAF Header trak {track_id} has an unsupported tenc default_per_sample_iv_size {iv_size}; expected 0, 8, or 16"
         )));
     }
     if scheme_type == *b"cbcs" && iv_size != 0 {
-        return Err(LocmafTrackError::new(format!(
+        return Err(CmafTrackError::new(format!(
             "CMAF Header trak {track_id} uses the cbcs scheme with per-sample IVs; cbcs requires a constant IV"
         )));
     }
     if scheme_type == *b"cenc" && iv_size == 0 {
-        return Err(LocmafTrackError::new(format!(
+        return Err(CmafTrackError::new(format!(
             "CMAF Header trak {track_id} uses the cenc scheme without per-sample IVs; cenc requires a per-sample IV"
         )));
     }
@@ -610,14 +626,14 @@ fn tenc_defaults(tenc_box: &TencBox, scheme_type: [u8; 4]) -> LocmafTencDefaults
 }
 
 /// catalog の codec と sample entry の種類が一致しないときのエラーを作る
-fn codec_mismatch(track_id: u32, sample_entry: &str, catalog_codec: &str) -> LocmafTrackError {
-    LocmafTrackError::new(format!(
+fn codec_mismatch(track_id: u32, sample_entry: &str, catalog_codec: &str) -> CmafTrackError {
+    CmafTrackError::new(format!(
         "CMAF Header sample entry '{sample_entry}' for trak {track_id} does not match the catalog codec '{catalog_codec}'"
     ))
 }
 
 /// hvcC が VPS / SPS / PPS を持つことを確かめる
-fn check_hevc_parameter_sets(hvcc: &HvccBox, track_id: u32) -> Result<(), LocmafTrackError> {
+fn check_hevc_parameter_sets(hvcc: &HvccBox, track_id: u32) -> Result<(), CmafTrackError> {
     let has = |nal_unit_type: u8| {
         hvcc.nalu_arrays
             .iter()
@@ -625,7 +641,7 @@ fn check_hevc_parameter_sets(hvcc: &HvccBox, track_id: u32) -> Result<(), Locmaf
     };
     // ITU-T H.265 §7.4.2.2 の Table 7-1: 32 = VPS, 33 = SPS, 34 = PPS
     if !has(32) || !has(33) || !has(34) {
-        return Err(LocmafTrackError::new(format!(
+        return Err(CmafTrackError::new(format!(
             "the hvcC box for trak {track_id} does not contain VPS, SPS and PPS"
         )));
     }
@@ -636,15 +652,15 @@ fn check_hevc_parameter_sets(hvcc: &HvccBox, track_id: u32) -> Result<(), Locmaf
 ///
 /// avcC / hvcC は 8 バイトの box header とレコード本体からなる。デコーダが要求するのは
 /// レコード本体だけである。
-fn encoded_box_body<T: Encode>(value: &T) -> Result<Vec<u8>, LocmafTrackError> {
+fn encoded_box_body<T: Encode>(value: &T) -> Result<Vec<u8>, CmafTrackError> {
     let bytes = value.encode_to_vec().map_err(|e| {
-        LocmafTrackError::new(format!("failed to encode a codec configuration box: {e}"))
+        CmafTrackError::new(format!("failed to encode a codec configuration box: {e}"))
     })?;
     bytes
         .get(BoxHeader::MIN_SIZE..)
         .map(<[u8]>::to_vec)
         .ok_or_else(|| {
-            LocmafTrackError::new(
+            CmafTrackError::new(
                 "a codec configuration box is shorter than its box header".to_string(),
             )
         })
@@ -671,7 +687,7 @@ fn sample_entry_name(entry: &SampleEntry) -> String {
     }
 }
 
-/// 再構成した CMAF chunk から demux した sample
+/// CMAF chunk (LOCMAF の再構成結果、または cmaf の Object) から demux した sample
 ///
 /// `Fmp4SegmentDemuxer` の sample は入力の chunk を借用するため、呼び出し側へ渡す前に
 /// 所有する値へ写す。時刻はトラックの timescale 単位の decode time である。
@@ -697,7 +713,9 @@ pub(crate) struct LocmafSample {
     pub(crate) encryption_info: Option<SampleEncryptionInfo>,
 }
 
-/// 1 つの LOCMAF Object を再構成した結果
+/// 1 つの Object を処理した結果
+///
+/// LOCMAF の再構成と cmaf の分割・検証が同じ形の結果を返す。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LocmafObjectOutcome {
     /// demux した sample 列 (event-only の chunk では空)
@@ -718,7 +736,7 @@ pub(crate) enum LocmafObjectOutcome {
 /// 作り、Object ID の飛びを検出したら [`LocmafGroupState::reset`] する。
 pub(crate) struct LocmafGroupReceiver {
     /// track の情報
-    track: std::sync::Arc<LocmafTrack>,
+    track: std::sync::Arc<CmafTrack>,
     /// 初期化済みの demuxer (group ごとに clone する)
     demuxer: Fmp4SegmentDemuxer,
     /// in-group の delta 参照状態
@@ -729,12 +747,12 @@ pub(crate) struct LocmafGroupReceiver {
 
 impl LocmafGroupReceiver {
     /// group の受信状態を作る
-    pub(crate) fn new(track: std::sync::Arc<LocmafTrack>) -> Self {
+    pub(crate) fn new(track: std::sync::Arc<CmafTrack>) -> Self {
         track.new_group_receiver()
     }
 
     /// この group が使う track の情報を返す
-    pub(crate) fn track(&self) -> &LocmafTrack {
+    pub(crate) fn track(&self) -> &CmafTrack {
         &self.track
     }
 
@@ -871,14 +889,14 @@ impl LocmafGroupReceiver {
 /// 前の group の参照状態を捨て、新しい group の状態で最初から始める (§3)。
 pub(crate) struct LocmafGroupReceiverSet {
     /// track の情報
-    track: std::sync::Arc<LocmafTrack>,
+    track: std::sync::Arc<CmafTrack>,
     /// 現在の Group ID とその受信状態
     current: Option<(u64, LocmafGroupReceiver)>,
 }
 
 impl LocmafGroupReceiverSet {
     /// 空の状態を作る
-    pub(crate) fn new(track: std::sync::Arc<LocmafTrack>) -> Self {
+    pub(crate) fn new(track: std::sync::Arc<CmafTrack>) -> Self {
         Self {
             track,
             current: None,
@@ -911,6 +929,250 @@ impl LocmafGroupReceiverSet {
     pub(crate) fn reset(&mut self) {
         self.current = None;
     }
+}
+
+/// cmaf の track で 1 本の受信経路が使う Object の解析状態
+///
+/// draft-ietf-moq-cmsf-01 §3.3: cmaf の Object payload は CMAF chunk (moof + mdat) の列である。
+/// LOCMAF と違い Object 間の参照状態を持たないため、初期化済みの demuxer だけを保持する。
+/// stream や datagram の受信ごとに 1 つ作り、[`Self::accept_object`] へ Object を順に渡す。
+pub(crate) struct CmafObjectReceiver {
+    /// track の情報
+    track: std::sync::Arc<CmafTrack>,
+    /// 初期化済みの demuxer
+    demuxer: Fmp4SegmentDemuxer,
+}
+
+impl CmafObjectReceiver {
+    /// track の情報から受信状態を作る
+    pub(crate) fn new(track: std::sync::Arc<CmafTrack>) -> Self {
+        let demuxer = track.new_demuxer();
+        Self { track, demuxer }
+    }
+
+    /// この受信経路が使う track の情報を返す
+    pub(crate) fn track(&self) -> &CmafTrack {
+        &self.track
+    }
+
+    /// cmaf の Object を受け取り、demux した sample を返す
+    ///
+    /// 戻り値は [`LocmafObjectOutcome`] と同じ 3 通りである。`object_id` は Group 内の
+    /// Object ID であり、Group の先頭 Object (Object ID 0) の keyframe 検査に使う
+    /// (draft-ietf-moq-cmsf-01 §3.4)。
+    pub(crate) fn accept_object(&mut self, object_id: u64, payload: &[u8]) -> LocmafObjectOutcome {
+        parse_cmaf_object(&self.track, &mut self.demuxer, object_id, payload)
+    }
+}
+
+/// cmaf の Object payload を moof + mdat の組へ分割し、demux した sample を返す
+///
+/// draft-ietf-moq-cmsf-01 §3.3 は 1 Object に複数の CMAF Chunk を許すが、
+/// [`Fmp4SegmentDemuxer::handle_media_segment`] は 1 回の呼び出しで 1 組しか処理できない。
+/// そのためトップレベルの box の境界で分割し、組ごとに demux する。`moof` の前にある box
+/// (`prft` など) は、直後の組に含めて渡す。
+///
+/// 次の検査に反した Object は破棄し、英語の警告を残す (`Dropped`)。
+///
+/// - moof + mdat の組を 1 つ以上含む
+/// - すべての traf の track_ID が、CMAF Header の media trak と一致する
+/// - Group の先頭 Object (Object ID 0) の先頭 sample が keyframe である (§3.4)
+///
+/// 0 でない composition time offset を検出した場合は、その track を対応外にするため
+/// `UnsupportedCompositionOffset` を返す。B フレームは CMSF の違反ではないため、Object を
+/// 破棄するだけの `Dropped` とは分ける。
+///
+/// demux した sample は入力の chunk を借用するため、呼び出し側へ渡す前に所有する値
+/// ([`LocmafSample`]) へ写す。
+pub(crate) fn parse_cmaf_object(
+    track: &CmafTrack,
+    demuxer: &mut Fmp4SegmentDemuxer,
+    object_id: u64,
+    payload: &[u8],
+) -> LocmafObjectOutcome {
+    let segments = match split_media_segments(payload) {
+        Ok(segments) => segments,
+        Err(e) => {
+            tracing::warn!("Failed to split a cmaf object into CMAF chunks: {e}");
+            return LocmafObjectOutcome::Dropped;
+        }
+    };
+    if segments.is_empty() {
+        tracing::warn!("Discarding a cmaf object that contains no moof + mdat pair");
+        return LocmafObjectOutcome::Dropped;
+    }
+
+    let mut samples = Vec::new();
+    for segment_range in &segments {
+        let segment = &payload[segment_range.clone()];
+        // demuxer は init segment で読み飛ばしたトラックの traf を、エラーにせず無視する。
+        // そのため demux の結果だけでは「1 つの Object が単一の track だけを運ぶ」ことを
+        // 確かめられない。moof の traf の track_ID を直接照合する (CMSF-01 §3.3)
+        if let Err(e) = check_segment_track_ids(segment, track.track_id()) {
+            tracing::warn!("Discarding a cmaf object: {e}");
+            return LocmafObjectOutcome::Dropped;
+        }
+        let demuxed = match demuxer.handle_media_segment(segment) {
+            Ok(samples) => samples,
+            Err(e) => {
+                tracing::warn!("Failed to demux a cmaf chunk: {e}");
+                return LocmafObjectOutcome::Dropped;
+            }
+        };
+        for sample in &demuxed {
+            let start = match usize::try_from(sample.data_offset) {
+                Ok(start) => start,
+                Err(_) => {
+                    tracing::warn!("A demuxed cmaf sample offset exceeds usize::MAX");
+                    return LocmafObjectOutcome::Dropped;
+                }
+            };
+            let end = match start.checked_add(sample.data_size) {
+                Some(end) if end <= segment.len() => end,
+                _ => {
+                    tracing::warn!("A demuxed cmaf sample range exceeds the chunk length");
+                    return LocmafObjectOutcome::Dropped;
+                }
+            };
+            samples.push(LocmafSample {
+                data: segment[start..end].to_vec(),
+                decode_time: sample.timestamp,
+                duration: sample.duration,
+                keyframe: sample.keyframe,
+                composition_time_offset: sample.composition_time_offset,
+                encryption_info: sample.encryption_info.clone(),
+            });
+        }
+    }
+
+    // composition time offset (B フレーム) は本実装の対応範囲外である。0 でない sample を
+    // 検出したら track を対応外にする (Object 単位の破棄ではない)
+    if samples.iter().any(|sample| {
+        sample
+            .composition_time_offset
+            .is_some_and(|offset| offset != 0)
+    }) {
+        return LocmafObjectOutcome::UnsupportedCompositionOffset;
+    }
+    // Group の先頭 Object はキーフレームから始まらなければならない (CMSF-01 §3.4)。
+    // 2 つ目以降の Object は sample の keyframe をそのまま使う
+    if object_id == 0 && !samples.first().is_some_and(|sample| sample.keyframe) {
+        tracing::warn!(
+            "Discarding a cmaf object: the first sample of a group-leading object is not a keyframe"
+        );
+        return LocmafObjectOutcome::Dropped;
+    }
+    LocmafObjectOutcome::Samples(samples)
+}
+
+/// cmaf の Object payload を moof + mdat の組ごとの範囲に分割する
+///
+/// 戻り値の各範囲は、直前の組の `mdat` の直後から次の `mdat` の末尾までである。組の先頭に
+/// ある `prft` / `styp` / `sidx` / `free` などの box は、demuxer が読み飛ばすため範囲に含める
+/// (ISO/IEC 14496-12 4.2.2)。`moof` の後ろに `mdat` が無い入力はエラーにする。
+fn split_media_segments(payload: &[u8]) -> Result<Vec<std::ops::Range<usize>>, CmafTrackError> {
+    let mut segments = Vec::new();
+    let mut offset = 0usize;
+    let mut segment_start = 0usize;
+    let mut moof_seen = false;
+    while offset < payload.len() {
+        let (header, header_len) = BoxHeader::decode(&payload[offset..]).map_err(|e| {
+            CmafTrackError::new(format!(
+                "failed to read a top-level box in a cmaf object: {e}"
+            ))
+        })?;
+        let size = usize::try_from(header.box_size.get()).map_err(|_| {
+            CmafTrackError::new("a box size in a cmaf object exceeds usize::MAX".to_string())
+        })?;
+        if size < header_len {
+            return Err(CmafTrackError::new(
+                "a box size in a cmaf object is smaller than its box header".to_string(),
+            ));
+        }
+        let end = offset.checked_add(size).ok_or_else(|| {
+            CmafTrackError::new("a box offset in a cmaf object overflows".to_string())
+        })?;
+        if end > payload.len() {
+            return Err(CmafTrackError::new(
+                "a box size in a cmaf object exceeds the input length".to_string(),
+            ));
+        }
+        if header.box_type == MoofBox::TYPE {
+            if moof_seen {
+                return Err(CmafTrackError::new(
+                    "a cmaf object has a moof box without a following mdat box".to_string(),
+                ));
+            }
+            moof_seen = true;
+        } else if header.box_type == MdatBox::TYPE && moof_seen {
+            segments.push(segment_start..end);
+            segment_start = end;
+            moof_seen = false;
+        }
+        offset = end;
+    }
+    if moof_seen {
+        return Err(CmafTrackError::new(
+            "a cmaf object ends with a moof box without an mdat box".to_string(),
+        ));
+    }
+    Ok(segments)
+}
+
+/// 1 組の CMAF chunk の traf がすべて同じ track_ID を指すことを確かめる
+///
+/// CMSF-01 §3.3: cmaf の Object は単一の track だけを運ぶ。`Fmp4SegmentDemuxer` は init
+/// segment で読み飛ばしたトラックの traf を黙って捨てるため、track の一致は moof を直接
+/// 読んで確かめる。traf の数は問わない (1 つの moof に同じトラックの traf を複数置くことを
+/// ISO/IEC 14496-12 が認めているため)。
+fn check_segment_track_ids(segment: &[u8], expected_track_id: u32) -> Result<(), CmafTrackError> {
+    let moof_offset = find_moof_offset(segment)?;
+    let (moof, _) = MoofBox::decode(&segment[moof_offset..])
+        .map_err(|e| CmafTrackError::new(format!("failed to decode a cmaf moof box: {e}")))?;
+    for traf in &moof.traf_boxes {
+        if traf.tfhd_box.track_id != expected_track_id {
+            return Err(CmafTrackError::new(format!(
+                "a cmaf object has a traf for track_ID {}, but the CMAF Header declares track_ID {expected_track_id}",
+                traf.tfhd_box.track_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// CMAF chunk の中から最初の moof の位置を返す
+fn find_moof_offset(segment: &[u8]) -> Result<usize, CmafTrackError> {
+    let mut offset = 0usize;
+    while offset < segment.len() {
+        let (header, header_len) = BoxHeader::decode(&segment[offset..]).map_err(|e| {
+            CmafTrackError::new(format!(
+                "failed to read a top-level box in a cmaf chunk: {e}"
+            ))
+        })?;
+        if header.box_type == MoofBox::TYPE {
+            return Ok(offset);
+        }
+        let size = usize::try_from(header.box_size.get()).map_err(|_| {
+            CmafTrackError::new("a box size in a cmaf chunk exceeds usize::MAX".to_string())
+        })?;
+        if size < header_len {
+            return Err(CmafTrackError::new(
+                "a box size in a cmaf chunk is smaller than its box header".to_string(),
+            ));
+        }
+        let end = offset.checked_add(size).ok_or_else(|| {
+            CmafTrackError::new("a box offset in a cmaf chunk overflows".to_string())
+        })?;
+        if end > segment.len() {
+            return Err(CmafTrackError::new(
+                "a box size in a cmaf chunk exceeds the chunk length".to_string(),
+            ));
+        }
+        offset = end;
+    }
+    Err(CmafTrackError::new(
+        "a cmaf chunk does not contain a moof box".to_string(),
+    ))
 }
 
 /// decode time をマイクロ秒へ換算する
@@ -1241,7 +1503,7 @@ pub(crate) mod test_support {
         pssh_boxes: Vec<PsshBox>,
         chunks: &[(bool, &[u8])],
         encryption_infos: &[SampleEncryptionInfo],
-    ) -> (LocmafTrack, Vec<Vec<u8>>, Vec<SampleEncryptionInfo>) {
+    ) -> (CmafTrack, Vec<Vec<u8>>, Vec<SampleEncryptionInfo>) {
         let (init, chunk_bytes) = build_init_and_chunks_with_encryption(
             kind,
             entry,
@@ -1249,7 +1511,7 @@ pub(crate) mod test_support {
             chunks,
             encryption_infos,
         );
-        let track = decode_init_segment(&init, role, codec)
+        let track = decode_cmaf_init_segment(&init, role, codec)
             .expect("保護された CMAF Header を解析できること");
         (track, chunk_bytes, encryption_infos.to_vec())
     }
@@ -1312,7 +1574,7 @@ pub(crate) mod test_support {
     /// `locmaf_payloads` と同じく先頭を full header、以降を delta header にする。`cencs`
     /// は chunk ごとの CENC 情報であり、長さは `chunks` と一致していなければならない。
     pub(crate) fn protected_locmaf_payloads(
-        track: &LocmafTrack,
+        track: &CmafTrack,
         chunks: &[(bool, &[u8])],
         cencs: &[Option<LocmafCenc>],
     ) -> Vec<Vec<u8>> {
@@ -1511,10 +1773,145 @@ pub(crate) mod test_support {
         (init, chunk_bytes)
     }
 
+    /// 1 chunk に複数 sample を持つ fMP4 を組み立てる
+    ///
+    /// 戻り値は (init segment, chunk ごとの bytes) である。`chunks` の 1 要素が 1 chunk
+    /// (moof + mdat) であり、その中の (キーフレームか, sample のデータ) が 1 つの moof の
+    /// trun に並ぶ。cmaf の 1 Object に複数の sample が載る場合を再現するために使う。
+    pub(crate) fn build_init_and_multi_sample_chunks(
+        kind: TrackKind,
+        entry: &SampleEntry,
+        chunks: &[&[(bool, &[u8])]],
+    ) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let timescale = NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること");
+        let mut muxer = Fmp4SegmentMuxer::new().expect("fMP4 muxer を作成できること");
+        let mut media = Vec::new();
+        let mut chunk_bytes = Vec::new();
+        let mut first_sample = true;
+        for chunk in chunks {
+            let mut samples = Vec::new();
+            // `Fmp4SegmentMuxer` は同じ呼び出しの sample が mdat payload の中で連続することを
+            // 要求するため、data_offset を累積で渡す
+            let mut data_offset = 0u64;
+            for (keyframe, data) in *chunk {
+                samples.push(Sample {
+                    track_kind: kind,
+                    sample_entry: first_sample.then(|| entry.clone()),
+                    keyframe: *keyframe,
+                    timescale,
+                    duration: SAMPLE_DURATION,
+                    composition_time_offset: None,
+                    data_offset,
+                    data_size: data.len(),
+                    encryption_info: None,
+                });
+                data_offset += data.len() as u64;
+                first_sample = false;
+            }
+            let moof = muxer
+                .create_media_segment_metadata(&samples)
+                .expect("複数 sample のメディアセグメントを組み立てられること");
+            let start = media.len();
+            media.extend_from_slice(&moof);
+            for (_, data) in *chunk {
+                media.extend_from_slice(data);
+            }
+            chunk_bytes.push(media[start..].to_vec());
+        }
+        let init = muxer
+            .init_segment_bytes()
+            .expect("初期化セグメントを組み立てられること");
+        (init, chunk_bytes)
+    }
+
+    /// 指定の composition time offset を持つ sample で 1 chunk を組み立てる
+    ///
+    /// 戻り値は (init segment, chunk の bytes) である。B フレーム (0 でない composition
+    /// time offset) を cmaf の Object に載せる場合を再現するために使う。
+    pub(crate) fn build_init_and_chunk_with_composition_offset(
+        kind: TrackKind,
+        entry: &SampleEntry,
+        keyframe: bool,
+        data: &[u8],
+        composition_time_offset: Option<i64>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let timescale = NonZeroU32::new(TIMESCALE).expect("timescale は非ゼロであること");
+        let mut muxer = Fmp4SegmentMuxer::new().expect("fMP4 muxer を作成できること");
+        let moof = muxer
+            .create_media_segment_metadata(&[Sample {
+                track_kind: kind,
+                sample_entry: Some(entry.clone()),
+                keyframe,
+                timescale,
+                duration: SAMPLE_DURATION,
+                composition_time_offset,
+                data_offset: 0,
+                data_size: data.len(),
+                encryption_info: None,
+            }])
+            .expect("composition time offset 付きのメディアセグメントを組み立てられること");
+        let init = muxer
+            .init_segment_bytes()
+            .expect("初期化セグメントを組み立てられること");
+        let mut chunk = moof;
+        chunk.extend_from_slice(data);
+        (init, chunk)
+    }
+
+    /// トップレベルの box を走査し、先頭の moof の範囲を返す
+    pub(crate) fn moof_range(chunk: &[u8]) -> std::ops::Range<usize> {
+        let offset = find_moof_offset(chunk).expect("chunk に moof があること");
+        let (header, _) =
+            BoxHeader::decode(&chunk[offset..]).expect("moof の box header を読めること");
+        let size =
+            usize::try_from(header.box_size.get()).expect("moof のサイズが usize に収まること");
+        offset..offset + size
+    }
+
+    /// chunk の moof を書き換える
+    ///
+    /// `edit` は decode した moof を変更する。cmaf の検証 (traf の track_ID) に反する入力を
+    /// 組み立てるために使う。
+    pub(crate) fn rewrite_chunk_moof(chunk: &[u8], edit: impl FnOnce(&mut MoofBox)) -> Vec<u8> {
+        let range = moof_range(chunk);
+        let (mut moof, _) =
+            MoofBox::decode(&chunk[range.clone()]).expect("moof をデコードできること");
+        edit(&mut moof);
+        let mut rewritten = chunk[..range.start].to_vec();
+        rewritten.extend(moof.encode_to_vec().expect("moof をエンコードできること"));
+        rewritten.extend_from_slice(&chunk[range.end..]);
+        rewritten
+    }
+
+    /// テストで使う `free` box を作る
+    ///
+    /// demuxer が moof の前に読み飛ばす box の代表として使う。
+    pub(crate) fn free_box() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&8u32.to_be_bytes());
+        bytes.extend_from_slice(b"free");
+        bytes
+    }
+
+    /// テストで使う `prft` box を作る
+    ///
+    /// ISO/IEC 14496-12 8.16.5: size + 'prft' + version/flags + reference_track_ID +
+    /// ntp_timestamp の 24 バイトである。demuxer が moof の前の prft を読み飛ばすことを
+    /// 確かめるために使う。
+    pub(crate) fn prft_box(track_id: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&24u32.to_be_bytes());
+        bytes.extend_from_slice(b"prft");
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        bytes.extend_from_slice(&track_id.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes
+    }
+
     /// テストで使う LOCMAF の track を作る
-    pub(crate) fn build_track(chunks: &[(bool, &[u8])]) -> (LocmafTrack, Vec<Vec<u8>>) {
+    pub(crate) fn build_track(chunks: &[(bool, &[u8])]) -> (CmafTrack, Vec<Vec<u8>>) {
         let (init, chunk_bytes) = build_init_and_chunks(chunks);
-        let track = decode_init_segment(&init, TrackRole::Video, TEST_CODEC)
+        let track = decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
             .expect("テスト用の LOCMAF track を組み立てられること");
         (track, chunk_bytes)
     }
@@ -1573,7 +1970,7 @@ pub(crate) mod test_support {
     /// 先頭を full header、以降を delta header にする。`composition_time_offsets` を渡すと
     /// 各 chunk の composition time offset を指定できる (長さが足りない分は 0)。
     pub(crate) fn locmaf_payloads(
-        track: &LocmafTrack,
+        track: &CmafTrack,
         chunks: &[(bool, &[u8])],
         composition_time_offsets: &[i32],
     ) -> Vec<Vec<u8>> {
@@ -1628,7 +2025,7 @@ pub(crate) mod test_support {
 
     /// 任意の DTS を持つ full header の LOCMAF Object を作る
     pub(crate) fn full_object_payload(
-        track: &LocmafTrack,
+        track: &CmafTrack,
         data: &[u8],
         base_media_decode_time: u64,
         composition_time_offset: i32,
@@ -1903,7 +2300,7 @@ mod receive_tests {
     #[test]
     fn init_segment_yields_track_defaults_and_sample_entry() {
         let (init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
-        let track = decode_init_segment(&init, TrackRole::Video, TEST_CODEC)
+        let track = decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
             .expect("CMAF Header を解析できること");
         assert_eq!(track.track_defaults.track_id, 1, "単一 trak の track_ID");
         assert_eq!(
@@ -1930,7 +2327,7 @@ mod receive_tests {
     #[test]
     fn avc1_sample_entry_yields_the_avcc_record() {
         let (init, _) = build_init_and_chunks_with_entry(&avc1_sample_entry(), &[(true, KEYFRAME)]);
-        let track = decode_init_segment(&init, TrackRole::Video, "avc1.640028")
+        let track = decode_cmaf_init_segment(&init, TrackRole::Video, "avc1.640028")
             .expect("avc1 の CMAF Header を解析できること");
         let config = track.video_config().expect("avcC のレコード本体を持つこと");
         assert_eq!(config[0], 1, "configurationVersion から始まること");
@@ -1944,7 +2341,7 @@ mod receive_tests {
     #[test]
     fn hvc1_sample_entry_yields_the_hvcc_record() {
         let (init, _) = build_init_and_chunks_with_entry(&hvc1_sample_entry(), &[(true, KEYFRAME)]);
-        let track = decode_init_segment(&init, TrackRole::Video, "hvc1.1.6.L120")
+        let track = decode_cmaf_init_segment(&init, TrackRole::Video, "hvc1.1.6.L120")
             .expect("hvc1 の CMAF Header を解析できること");
         let config = track.video_config().expect("hvcC のレコード本体を持つこと");
         assert_eq!(config[0], 1, "configurationVersion から始まること");
@@ -1958,7 +2355,7 @@ mod receive_tests {
             &opus_sample_entry(),
             &[(true, KEYFRAME)],
         );
-        let track = decode_init_segment(&init, TrackRole::Audio, "opus")
+        let track = decode_cmaf_init_segment(&init, TrackRole::Audio, "opus")
             .expect("Opus の CMAF Header を解析できること");
         let head = track.opus_head().expect("dOps から OpusHead を作ること");
         assert_eq!(head.channel_count, 1);
@@ -1976,7 +2373,7 @@ mod receive_tests {
             &vp8_sample_entry(),
             &[(true, KEYFRAME)],
         );
-        let track = decode_init_segment(&with_edit_list, TrackRole::Video, TEST_CODEC)
+        let track = decode_cmaf_init_segment(&with_edit_list, TrackRole::Video, TEST_CODEC)
             .expect("elst 付きの CMAF Header を解析できること");
         assert!(track.track_defaults.has_edit_list, "elst があれば true");
 
@@ -1988,7 +2385,7 @@ mod receive_tests {
                 unknown_boxes: Vec::new(),
             });
         });
-        let track = decode_init_segment(&without_elst, TrackRole::Video, TEST_CODEC)
+        let track = decode_cmaf_init_segment(&without_elst, TrackRole::Video, TEST_CODEC)
             .expect("edts のみの CMAF Header を解析できること");
         assert!(
             !track.track_defaults.has_edit_list,
@@ -1996,7 +2393,7 @@ mod receive_tests {
         );
 
         // どちらもなし
-        let track = decode_init_segment(&plain, TrackRole::Video, TEST_CODEC)
+        let track = decode_cmaf_init_segment(&plain, TrackRole::Video, TEST_CODEC)
             .expect("elst を持たない CMAF Header を解析できること");
         assert!(!track.track_defaults.has_edit_list);
     }
@@ -2007,7 +2404,7 @@ mod receive_tests {
         let (init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
         let range = find_moov_range(&init).expect("moov の範囲を求めること");
         let ftyp_only = &init[..range.start];
-        let error = decode_init_segment(ftyp_only, TrackRole::Video, TEST_CODEC)
+        let error = decode_cmaf_init_segment(ftyp_only, TrackRole::Video, TEST_CODEC)
             .expect_err("moov の無い入力を拒否すること");
         assert!(error.to_string().contains("moov"), "{error}");
     }
@@ -2020,7 +2417,7 @@ mod receive_tests {
             let trak = moov.trak_boxes[0].clone();
             moov.trak_boxes.push(trak);
         });
-        let error = decode_init_segment(&duplicated, TrackRole::Video, TEST_CODEC)
+        let error = decode_cmaf_init_segment(&duplicated, TrackRole::Video, TEST_CODEC)
             .expect_err("trak が複数の入力を拒否すること");
         assert!(error.to_string().contains("exactly one trak"), "{error}");
     }
@@ -2033,14 +2430,14 @@ mod receive_tests {
             let trex = moov.mvex_box.as_ref().expect("mvex").trex_boxes[0].clone();
             moov.mvex_box.as_mut().expect("mvex").trex_boxes.push(trex);
         });
-        let error = decode_init_segment(&duplicated, TrackRole::Video, TEST_CODEC)
+        let error = decode_cmaf_init_segment(&duplicated, TrackRole::Video, TEST_CODEC)
             .expect_err("trex が複数の入力を拒否すること");
         assert!(error.to_string().contains("exactly one trex"), "{error}");
 
         let mismatched = rewrite_moov(&init, |moov| {
             moov.mvex_box.as_mut().expect("mvex").trex_boxes[0].track_id = 99;
         });
-        let error = decode_init_segment(&mismatched, TrackRole::Video, TEST_CODEC)
+        let error = decode_cmaf_init_segment(&mismatched, TrackRole::Video, TEST_CODEC)
             .expect_err("track_ID が一致しない入力を拒否すること");
         assert!(error.to_string().contains("does not match"), "{error}");
     }
@@ -2065,7 +2462,7 @@ mod receive_tests {
                 .entries
                 .push(entry);
         });
-        let error = decode_init_segment(&duplicated, TrackRole::Video, TEST_CODEC)
+        let error = decode_cmaf_init_segment(&duplicated, TrackRole::Video, TEST_CODEC)
             .expect_err("stsd の entry が複数の入力を拒否すること");
         assert!(
             error.to_string().contains("exactly one sample entry"),
@@ -2080,7 +2477,7 @@ mod receive_tests {
         let audio_handler = rewrite_moov(&init, |moov| {
             moov.trak_boxes[0].mdia_box.hdlr_box.handler_type = *b"soun";
         });
-        let error = decode_init_segment(&audio_handler, TrackRole::Video, TEST_CODEC)
+        let error = decode_cmaf_init_segment(&audio_handler, TrackRole::Video, TEST_CODEC)
             .expect_err("role と handler が一致しない入力を拒否すること");
         assert!(error.to_string().contains("handler type"), "{error}");
     }
@@ -2089,7 +2486,7 @@ mod receive_tests {
     #[test]
     fn init_segment_requires_the_catalog_codec_to_match_the_sample_entry() {
         let (init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
-        let error = decode_init_segment(&init, TrackRole::Video, "vp09.00.10.08")
+        let error = decode_cmaf_init_segment(&init, TrackRole::Video, "vp09.00.10.08")
             .expect_err("codec と sample entry が一致しない入力を拒否すること");
         assert!(error.to_string().contains("does not match"), "{error}");
     }
@@ -2109,7 +2506,7 @@ mod receive_tests {
                 entry.avcc_box.sps_list.clear();
             }
         });
-        let error = decode_init_segment(&without_sps, TrackRole::Video, "avc1.640028")
+        let error = decode_cmaf_init_segment(&without_sps, TrackRole::Video, "avc1.640028")
             .expect_err("SPS の無い avcC を拒否すること");
         assert!(error.to_string().contains("SPS"), "{error}");
     }
@@ -2129,9 +2526,302 @@ mod receive_tests {
                 entry.hvcc_box.nalu_arrays.clear();
             }
         });
-        let error = decode_init_segment(&without_arrays, TrackRole::Video, "hvc1.1.6.L120")
+        let error = decode_cmaf_init_segment(&without_arrays, TrackRole::Video, "hvc1.1.6.L120")
             .expect_err("パラメータセットの無い hvcC を拒否すること");
         assert!(error.to_string().contains("VPS"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod cmaf_object_tests {
+    use std::sync::Arc;
+
+    use super::test_support::*;
+    use super::*;
+    use shiguredo_mp4::TrackKind;
+    use shiguredo_mp4::boxes::MoovBox;
+
+    /// テスト用のキーフレームのデータ
+    const KEYFRAME: &[u8] = b"keyframe";
+    /// テスト用の delta sample のデータ
+    const DELTA: &[u8] = b"delta";
+    /// テスト用のもう 1 つの delta sample のデータ
+    const DELTA2: &[u8] = b"delta2";
+
+    /// テスト用の cmaf の track を作る
+    fn build_cmaf_track(entry: &SampleEntry, kind: TrackKind) -> Arc<CmafTrack> {
+        let (init, _) = build_init_and_chunks_with_kind(kind, entry, &[(true, KEYFRAME)]);
+        Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("テスト用の cmaf の track を組み立てられること"),
+        )
+    }
+
+    /// 複数の CMAF Chunk を持つ Object を分割して demux できること
+    ///
+    /// draft-ietf-moq-cmsf-01 §3.3 は 1 Object に複数の CMAF Chunk を許す。`Fmp4SegmentDemuxer`
+    /// は 1 回に 1 組しか処理できないため、呼び出し側が box の境界で分割する。
+    #[test]
+    fn multiple_chunks_are_split_and_demuxed() {
+        let entry = vp8_sample_entry();
+        let (init, chunks) = build_init_and_chunks_with_entry(
+            &entry,
+            &[(true, KEYFRAME), (false, DELTA), (false, DELTA2)],
+        );
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を解析できること"),
+        );
+        // 2 chunk を 1 Object にまとめる
+        let mut payload = chunks[0].clone();
+        payload.extend_from_slice(&chunks[1]);
+        let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+        let samples = match receiver.accept_object(0, &payload) {
+            LocmafObjectOutcome::Samples(samples) => samples,
+            other => panic!("複数 chunk の Object から sample を取り出せること: {other:?}"),
+        };
+        assert_eq!(samples.len(), 2, "2 chunk から 2 sample を取り出すこと");
+        assert_eq!(
+            samples[0].data, KEYFRAME,
+            "1 つ目の chunk の sample を写すこと"
+        );
+        assert_eq!(
+            samples[1].data, DELTA,
+            "2 つ目の chunk の sample を写すこと"
+        );
+        assert_eq!(
+            samples[0].decode_time, 0,
+            "先頭 sample の DTS は 0 であること"
+        );
+        assert_eq!(
+            samples[1].decode_time,
+            u64::from(SAMPLE_DURATION),
+            "2 つ目の DTS は直前の sample の尺だけ進むこと"
+        );
+        assert!(
+            samples[0].keyframe,
+            "先頭の sample はキーフレームであること"
+        );
+        assert!(!samples[1].keyframe, "delta chunk はキーフレームでないこと");
+    }
+
+    /// moof の前の prft を読み飛ばして分割できること
+    ///
+    /// ISO/IEC 14496-12 8.16.5: `prft` は `moof` の前に置かれる。`Fmp4SegmentDemuxer` は
+    /// `moof` の前の box を種別を問わず読み飛ばすため、直後の組に含めて渡す。
+    #[test]
+    fn prft_before_moof_is_included_in_the_segment() {
+        let entry = vp8_sample_entry();
+        let (init, chunks) =
+            build_init_and_chunks_with_entry(&entry, &[(true, KEYFRAME), (false, DELTA)]);
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を解析できること"),
+        );
+        // 1 つ目の chunk の末尾に prft を置き、2 つ目の組に含める
+        let mut payload = chunks[0].clone();
+        payload.extend_from_slice(&prft_box(1));
+        payload.extend_from_slice(&chunks[1]);
+        assert_eq!(
+            split_media_segments(&payload)
+                .expect("prft を含む Object を分割できること")
+                .len(),
+            2,
+            "prft は次の組に含めて 2 組に分割すること"
+        );
+        let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+        let samples = match receiver.accept_object(0, &payload) {
+            LocmafObjectOutcome::Samples(samples) => samples,
+            other => panic!("prft を含む Object から sample を取り出せること: {other:?}"),
+        };
+        assert_eq!(
+            samples.len(),
+            2,
+            "prft を読み飛ばして sample を取り出すこと"
+        );
+        assert_eq!(samples[0].data, KEYFRAME);
+        assert_eq!(samples[1].data, DELTA);
+    }
+
+    /// moof + mdat の組を持たない Object を破棄すること
+    ///
+    /// CMSF-01 §3.3: cmaf の Object は 1 つ以上の CMAF Chunk を含む。空の Object と、
+    /// moof だけを持つ (mdat が無い) Object はどちらも破棄する。
+    #[test]
+    fn object_without_a_moof_mdat_pair_is_dropped() {
+        let entry = vp8_sample_entry();
+        let track = build_cmaf_track(&entry, TrackKind::Video);
+        let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+        assert_eq!(
+            receiver.accept_object(0, &[]),
+            LocmafObjectOutcome::Dropped,
+            "空の Object を破棄すること"
+        );
+        let mut free_only = free_box();
+        free_only.extend_from_slice(&free_box());
+        assert_eq!(
+            receiver.accept_object(0, &free_only),
+            LocmafObjectOutcome::Dropped,
+            "moof + mdat を持たない Object を破棄すること"
+        );
+        let (_, chunks) = build_init_and_chunks_with_entry(&entry, &[(true, KEYFRAME)]);
+        let moof_without_mdat = chunks[0][..moof_range(&chunks[0]).end].to_vec();
+        assert_eq!(
+            receiver.accept_object(0, &moof_without_mdat),
+            LocmafObjectOutcome::Dropped,
+            "mdat を持たない Object を破棄すること"
+        );
+    }
+
+    /// media trak 以外の track_ID の traf を含む Object を破棄すること
+    ///
+    /// CMSF-01 §3.3: cmaf の Object は単一の track だけを運ぶ。`Fmp4SegmentDemuxer` は init
+    /// segment で読み飛ばしたトラックの traf を黙って捨てるため、moof の traf を直接照合する。
+    /// traf の数は問わない (同じトラックの traf を複数置ける)。
+    #[test]
+    fn object_with_a_traf_for_another_track_is_dropped() {
+        let entry = vp8_sample_entry();
+        let track = build_cmaf_track(&entry, TrackKind::Video);
+        let (_, chunks) = build_init_and_chunks_with_entry(&entry, &[(true, KEYFRAME)]);
+        let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+
+        let other_track = rewrite_chunk_moof(&chunks[0], |moof| {
+            moof.traf_boxes[0].tfhd_box.track_id = 99;
+        });
+        assert_eq!(
+            receiver.accept_object(0, &other_track),
+            LocmafObjectOutcome::Dropped,
+            "track_ID が一致しない traf を含む Object を破棄すること"
+        );
+
+        // 同じトラックの traf が複数あっても受け付ける
+        let duplicated = rewrite_chunk_moof(&chunks[0], |moof| {
+            let traf = moof.traf_boxes[0].clone();
+            moof.traf_boxes.push(traf);
+        });
+        assert!(
+            matches!(
+                receiver.accept_object(0, &duplicated),
+                LocmafObjectOutcome::Samples(_)
+            ),
+            "同じトラックの traf が複数あっても受理すること"
+        );
+    }
+
+    /// Group の先頭 Object の先頭 sample がキーフレームでなければ破棄すること
+    ///
+    /// CMSF-01 §3.4: Group の先頭 Object はキーフレーム (SAP type 1 / 2) から始まる。
+    #[test]
+    fn group_leading_object_without_a_keyframe_is_dropped() {
+        let entry = vp8_sample_entry();
+        let track = build_cmaf_track(&entry, TrackKind::Video);
+        let (_, chunks) = build_init_and_chunks_with_entry(&entry, &[(false, DELTA)]);
+        let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+        assert_eq!(
+            receiver.accept_object(0, &chunks[0]),
+            LocmafObjectOutcome::Dropped,
+            "Group 先頭の非キーフレームを破棄すること"
+        );
+        // 2 つ目以降の Object はキーフレームでなくても受け付ける
+        assert!(
+            matches!(
+                receiver.accept_object(1, &chunks[0]),
+                LocmafObjectOutcome::Samples(_)
+            ),
+            "2 つ目以降の Object はキーフレームでなくても受理すること"
+        );
+    }
+
+    /// 0 でない composition time offset を対応外として返すこと
+    ///
+    /// B フレームは CMSF の違反ではないため、Object の破棄ではなく track の対応外として扱う。
+    #[test]
+    fn non_zero_composition_offset_is_unsupported() {
+        let entry = vp8_sample_entry();
+        let (init, chunk) = build_init_and_chunk_with_composition_offset(
+            TrackKind::Video,
+            &entry,
+            true,
+            KEYFRAME,
+            Some(-3_000),
+        );
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を解析できること"),
+        );
+        let mut receiver = CmafObjectReceiver::new(track);
+        assert_eq!(
+            receiver.accept_object(0, &chunk),
+            LocmafObjectOutcome::UnsupportedCompositionOffset,
+            "0 でない composition time offset を検出すること"
+        );
+    }
+
+    /// 1 Object に複数の sample があるとき、sample ごとの DTS を返すこと
+    ///
+    /// CMSF-01 §3.3 は 1 Object に複数の sample を許す。`Fmp4SegmentMuxer` に複数の `Sample` を
+    /// 渡して 1 つの moof に複数 sample を持つ Object を組み、sample ごとの decode time を
+    /// 確かめる。
+    #[test]
+    fn an_object_with_multiple_samples_reports_each_dts() {
+        let entry = vp8_sample_entry();
+        let (init, chunks) = build_init_and_multi_sample_chunks(
+            TrackKind::Video,
+            &entry,
+            &[&[(true, KEYFRAME), (false, DELTA), (false, DELTA2)]],
+        );
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を解析できること"),
+        );
+        let mut receiver = CmafObjectReceiver::new(track);
+        let samples = match receiver.accept_object(0, &chunks[0]) {
+            LocmafObjectOutcome::Samples(samples) => samples,
+            other => panic!("複数 sample の Object から sample を取り出せること: {other:?}"),
+        };
+        assert_eq!(samples.len(), 3, "1 Object から 3 sample を取り出すこと");
+        let expected: Vec<u64> = (0..3)
+            .map(|index| u64::from(SAMPLE_DURATION) * index)
+            .collect();
+        assert_eq!(
+            samples
+                .iter()
+                .map(|sample| sample.decode_time)
+                .collect::<Vec<_>>(),
+            expected,
+            "sample ごとの DTS が尺の累積になること"
+        );
+        assert_eq!(samples[0].data, KEYFRAME);
+        assert_eq!(samples[1].data, DELTA);
+        assert_eq!(samples[2].data, DELTA2);
+    }
+
+    /// track の情報 (mdhd の timescale) を init segment から取ること
+    #[test]
+    fn track_information_comes_from_the_init_segment() {
+        let entry = vp8_sample_entry();
+        let (init, chunks) = build_init_and_chunks_with_entry(&entry, &[(true, KEYFRAME)]);
+        let rewritten = rewrite_moov(&init, |moov: &mut MoovBox| {
+            moov.trak_boxes[0].mdia_box.mdhd_box.timescale =
+                std::num::NonZeroU32::new(48_000).expect("timescale は非ゼロであること");
+        });
+        let track = Arc::new(
+            decode_cmaf_init_segment(&rewritten, TrackRole::Video, TEST_CODEC)
+                .expect("書き換えた CMAF Header を解析できること"),
+        );
+        assert_eq!(
+            track.track_defaults().timescale,
+            48_000,
+            "mdhd の timescale を init segment から取ること"
+        );
+        let mut receiver = CmafObjectReceiver::new(track);
+        assert!(
+            matches!(
+                receiver.accept_object(0, &chunks[0]),
+                LocmafObjectOutcome::Samples(_)
+            ),
+            "書き換えた init segment の track でも Object を demux できること"
+        );
     }
 }
 
@@ -2177,7 +2867,7 @@ mod protected_tests {
                 constant_iv: None,
             }],
         );
-        let track = decode_init_segment(&init, TrackRole::Video, "vp8")
+        let track = decode_cmaf_init_segment(&init, TrackRole::Video, "vp8")
             .expect("保護された VP8 の CMAF Header を解析できること");
         assert!(track.is_protected(), "保護された track であること");
         assert!(
@@ -2244,7 +2934,7 @@ mod protected_tests {
                 constant_iv: None,
             }],
         );
-        let track = decode_init_segment(&init, TrackRole::Video, "vp8")
+        let track = decode_cmaf_init_segment(&init, TrackRole::Video, "vp8")
             .expect("cbcs の CMAF Header を解析できること");
         let tenc = track
             .track_defaults()
@@ -2290,7 +2980,7 @@ mod protected_tests {
                 constant_iv: None,
             }],
         );
-        let track = decode_init_segment(&init, TrackRole::Audio, "opus")
+        let track = decode_cmaf_init_segment(&init, TrackRole::Audio, "opus")
             .expect("保護された Opus の CMAF Header を解析できること");
         assert!(track.is_protected(), "保護された track であること");
         assert!(
@@ -2332,7 +3022,7 @@ mod protected_tests {
                 constant_iv: None,
             }],
         );
-        let error = decode_init_segment(&init, TrackRole::Video, "vp09.00.10.08")
+        let error = decode_cmaf_init_segment(&init, TrackRole::Video, "vp09.00.10.08")
             .expect_err("frma の codec と catalog の codec が一致しない入力を拒否すること");
         assert!(error.to_string().contains("does not match"), "{error}");
     }
@@ -2356,7 +3046,7 @@ mod protected_tests {
                 constant_iv: None,
             }],
         );
-        let error = decode_init_segment(&init, TrackRole::Video, "vp8")
+        let error = decode_cmaf_init_segment(&init, TrackRole::Video, "vp8")
             .expect_err("cbcs の per-sample IV を拒否すること");
         assert!(error.to_string().contains("cbcs"), "{error}");
         assert!(error.to_string().contains("per-sample IV"), "{error}");

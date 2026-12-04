@@ -347,6 +347,34 @@ fn start_publisher(url: &str, transport: &str, namespace: &str) -> Publisher {
     spawn_publisher(config)
 }
 
+/// cmaf packaging で配信する publisher を起動する
+///
+/// `--packaging cmaf` を指定すると、moq-pub は 1 sample = 1 Object の CMAF chunk
+/// (`moof` + `mdat`) を送り、CMAF Header (ftyp + moov) を catalog の inline な
+/// `initDataList` entry に載せる (draft-ietf-moq-cmsf-01 §3.1 / §3.3)。音声も
+/// subgroup 配送になる。namespace の解決は [`start_publisher`] と同じく MSF fragment から行う。
+fn start_cmaf_publisher(url: &str, transport: &str, namespace: &str) -> Publisher {
+    let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    let mut args = vec![
+        "--url",
+        url.as_str(),
+        "--transport",
+        transport,
+        "--fake-capture-device",
+        "--packaging",
+        "cmaf",
+    ];
+    // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
+    if e2e_insecure() {
+        args.push("--insecure");
+    }
+    let config = moq_pub::cli::parse_args(&args)
+        .expect("publisher のオプションを解釈できること")
+        .expect("publisher の設定が返ること");
+
+    spawn_publisher(config)
+}
+
 /// 音声だけを datagram で配信する publisher を起動する
 ///
 /// 音声は既定で OBJECT_DATAGRAM 配送になる
@@ -2356,6 +2384,106 @@ async fn publish_and_subscribe_locmaf_av_roundtrip() {
     assert!(
         mp4_size > 0,
         "LOCMAF の映像と音声が MP4 に保存されていること: {mp4_size} バイト"
+    );
+}
+
+/// relay を介した cmaf packaging の映像 + 音声の往復を検証する
+///
+/// publisher は `--packaging cmaf` で 1 sample = 1 Object の CMAF chunk (`moof` + `mdat`) を
+/// 配信し、subscriber は catalog の `cmaf` track を購読して Object を分割・検証し、
+/// デコードと `--mp4` 録画まで行う。音声は subgroup 配送で届く。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_cmaf_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("cmaf");
+    let dir = WorkDir::new("cmaf");
+    let mp4_path = dir.path().join("subscriber-cmaf.mp4");
+
+    // 1. publisher を起動して cmaf packaging の PUBLISH を完了させる
+    let mut publisher = start_cmaf_publisher(&url, &transport, &namespace);
+
+    // 2. subscriber を起動し、catalog から cmaf の映像と音声の track を選んで購読させる
+    let subscriber = start_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Both,
+    )
+    .await;
+    assert_eq!(
+        subscriber.first_frame_size,
+        Some(VIDEO_SIZE),
+        "cmaf の映像の sample entry の解像度でデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_params,
+        Some((AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)),
+        "cmaf の音声をデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_timestamp_kind,
+        Some(TimestampKind::MediaTime),
+        "cmaf の音声は sample の DTS 由来の時刻で届くこと"
+    );
+
+    // 3. 映像と音声を受け取り続ける
+    let mut video_frames: u64 = 1;
+    let mut audio_frames: u64 = 1;
+    let mut last_received = Instant::now();
+    let deadline = Instant::now() + STREAM_DURATION;
+    while Instant::now() < deadline {
+        // フレームの受信はブロッキングなので、他のタスクを止めないようにする
+        if let Ok(_frame) = tokio::task::block_in_place(|| {
+            subscriber.frames.recv_timeout(Duration::from_millis(200))
+        }) {
+            video_frames += 1;
+            last_received = Instant::now();
+            subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Ok(_frame) = tokio::task::block_in_place(|| {
+            subscriber
+                .audio_frames
+                .recv_timeout(Duration::from_millis(200))
+        }) {
+            audio_frames += 1;
+            last_received = Instant::now();
+        }
+    }
+    assert!(
+        video_frames >= MIN_FRAMES,
+        "cmaf の映像フレームを継続して受信できること: received={video_frames}"
+    );
+    assert!(
+        audio_frames >= MIN_AUDIO_FRAMES,
+        "cmaf の音声フレームを継続して受信できること: received={audio_frames}"
+    );
+    assert!(
+        last_received.elapsed() < LAST_FRAME_TIMEOUT,
+        "配信の終了間際まで映像と音声が届くこと: 最後の受信から {:?} (video={video_frames}, audio={audio_frames}, publisher_finished={})",
+        last_received.elapsed(),
+        publisher.is_finished()
+    );
+
+    // 4. どちらも graceful shutdown で正常終了させてから録画を読む
+    // (録画は書き込み中のため、停止するまでファイルの末尾は確定しない)
+    subscriber.stop().await;
+    publisher.stop().await;
+
+    // 5. 映像と音声が MP4 に保存されている
+    //
+    // 平文の cmaf は非 fragmented MP4 に書くため、ファイルが作られて sample が書かれた
+    // ことを確かめる
+    let mp4_size = std::fs::metadata(&mp4_path)
+        .expect("MP4 ファイルが作成されていること")
+        .len();
+    assert!(
+        mp4_size > 0,
+        "cmaf の映像と音声が MP4 に保存されていること: {mp4_size} バイト"
     );
 }
 

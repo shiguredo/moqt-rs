@@ -9,7 +9,7 @@
 //! から変換したサンプル時刻を duration の累積で表現する。LOCMAF の track は DTS を CMAF
 //! Header の timescale でマイクロ秒に換算した値をサンプル時刻として渡す。
 //!
-//! LOCMAF の track は CMAF Header の stsd の sample entry をそのまま使う。LOC の track は
+//! locmaf / cmaf の track は CMAF Header の stsd の sample entry をそのまま使う。LOC の track は
 //! CMAF Header を持たないため、映像は Video Config (AV1 / H.264 / H.265) または最初の
 //! キーフレームの payload (VP8 / VP9)、音声は Audio Config (OpusHead / AudioSpecificConfig)
 //! または catalog の値から sample entry を組み立てる。
@@ -100,9 +100,9 @@ pub(crate) struct VideoSetup {
     pub width: u32,
     /// catalog の最大エンコード高さ (draft-ietf-moq-msf-02 §5.2.28 (Height))
     pub height: u32,
-    /// CMAF Header の sample entry (LOCMAF の track のみ)
+    /// CMAF Header の sample entry (locmaf / cmaf の track のみ)
     ///
-    /// LOCMAF の track は CMAF Header の stsd に sample entry を持つため、sample ごとに
+    /// locmaf / cmaf の track は CMAF Header の stsd に sample entry を持つため、sample ごとに
     /// 届く Video Config からではなくこの entry を使って MP4 を書く。LOC の track は
     /// `None` であり、codec に応じて Video Config または最初のキーフレームの payload から
     /// sample entry を構築する。
@@ -125,9 +125,9 @@ pub(crate) struct AudioSetup {
     /// locmaf packaging の track は CMAF Header の sample entry を使うため、`mp4a.*` の
     /// どの値でも入り得る。
     pub codec: String,
-    /// CMAF Header の sample entry (LOCMAF の track のみ)
+    /// CMAF Header の sample entry (locmaf / cmaf の track のみ)
     ///
-    /// LOCMAF の track は stsd の sample entry (Opus / mp4a) をそのまま使う。LOC の track は
+    /// locmaf / cmaf の track は stsd の sample entry (Opus / mp4a) をそのまま使う。LOC の track は
     /// `None` であり、codec に応じて OpusHead / AudioSpecificConfig / catalog の値から
     /// sample entry を構築する。
     pub sample_entry: Option<SampleEntry>,
@@ -156,9 +156,9 @@ pub(crate) struct Setup {
 /// 録画する video サンプル
 #[derive(Debug)]
 pub(crate) struct VideoSample {
-    /// サンプルの時刻 (LOC の Timestamp。LOCMAF は DTS をマイクロ秒に換算した値)
+    /// サンプルの時刻 (LOC の Timestamp。locmaf / cmaf は DTS をマイクロ秒に換算した値)
     pub timestamp: Option<u64>,
-    /// サンプルの時刻のタイムスケール (LOCMAF はマイクロ秒の 1,000,000)
+    /// サンプルの時刻のタイムスケール (locmaf / cmaf はマイクロ秒の 1,000,000)
     pub timescale: Option<u64>,
     /// キーフレームかどうか
     pub keyframe: bool,
@@ -171,9 +171,9 @@ pub(crate) struct VideoSample {
 /// 録画する audio サンプル
 #[derive(Debug)]
 pub(crate) struct AudioSample {
-    /// サンプルの時刻 (LOC の Timestamp。LOCMAF は DTS をマイクロ秒に換算した値)
+    /// サンプルの時刻 (LOC の Timestamp。locmaf / cmaf は DTS をマイクロ秒に換算した値)
     pub timestamp: Option<u64>,
-    /// サンプルの時刻のタイムスケール (LOCMAF はマイクロ秒の 1,000,000)
+    /// サンプルの時刻のタイムスケール (locmaf / cmaf はマイクロ秒の 1,000,000)
     pub timescale: Option<u64>,
     /// 先頭サンプルに付与される Audio Config の解釈結果
     pub config: AudioConfigState,
@@ -325,7 +325,7 @@ enum Message {
     },
     /// video トラックの放棄
     ///
-    /// LOCMAF の composition time offset が 0 でないなど、受信した sample を MP4 の video
+    /// locmaf / cmaf の composition time offset が 0 でないなど、受信した sample を MP4 の video
     /// トラックとして書き続けられない場合に送る。保留中の video サンプルを捨て、audio の
     /// 録画開始待ちを解く。
     AbandonVideo,
@@ -723,7 +723,7 @@ impl FragmentedWriter {
 
     /// video トラックの放棄を処理する
     ///
-    /// LOCMAF の composition time offset が 0 でない場合に呼ぶ。init segment を書く前なら
+    /// locmaf / cmaf の composition time offset が 0 でない場合に呼ぶ。init segment を書く前なら
     /// 映像を録画対象から外し、書いた後なら以後の映像 chunk を捨てる (fragmented MP4 の
     /// init segment から track を後付けで外すことはできない)。
     fn handle_abandon_video(&mut self) {
@@ -1215,7 +1215,7 @@ impl Writer {
 
     /// video トラックの放棄を処理する
     ///
-    /// LOCMAF の track が対応外になったときに呼ぶ。保留中の video サンプルを捨て、audio の
+    /// locmaf / cmaf の track が対応外になったときに呼ぶ。保留中の video サンプルを捨て、audio の
     /// 録画開始待ちを解く。以後の video サンプルは [`Self::accept_video`] が破棄する。
     fn handle_abandon_video(&mut self) {
         if self.failed.is_some() || self.setup.video.is_none() {
@@ -1262,7 +1262,7 @@ impl Writer {
             // LOC の track は codec に応じて sample entry の材料が異なる。AV1 / H.264 /
             // H.265 は PROP_VIDEO_CONFIG を待つ。VP8 / VP9 は codec 固有の設定を持たず、
             // VP9 はキーフレームの payload から sample entry を作れるため、キーフレームだけで
-            // 始められる。CMAF Header の sample entry を持つ LOCMAF の track も同じである
+            // 始められる。CMAF Header の sample entry を持つ locmaf / cmaf の track も同じである
             let has_sample_entry = self
                 .setup
                 .video
@@ -1284,7 +1284,7 @@ impl Writer {
                 self.base_pts_us = Some(pts_us);
             }
             // LOC の track は最初に受け入れたキーフレームを sample entry の構築に使う。
-            // LOCMAF の track は CMAF Header の sample entry を使うため保持しない
+            // locmaf / cmaf の track は CMAF Header の sample entry を使うため保持しない
             if !has_sample_entry {
                 self.video_keyframe = Some(VideoKeyframe {
                     config: sample.config.clone(),
@@ -1555,7 +1555,7 @@ impl Writer {
                         "video track is not configured for MP4 recording".to_string(),
                     ));
                 };
-                // LOCMAF の track は CMAF Header の sample entry をそのまま使う
+                // locmaf / cmaf の track は CMAF Header の sample entry をそのまま使う
                 if let Some(entry) = video.sample_entry.as_ref() {
                     return Ok(entry.clone());
                 }
@@ -1572,7 +1572,7 @@ impl Writer {
                         "audio track is not configured for MP4 recording".to_string(),
                     ));
                 };
-                // LOCMAF の track は CMAF Header の sample entry をそのまま使う
+                // locmaf / cmaf の track は CMAF Header の sample entry をそのまま使う
                 if let Some(entry) = audio.sample_entry.as_ref() {
                     return Ok(entry.clone());
                 }

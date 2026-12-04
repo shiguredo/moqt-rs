@@ -12,8 +12,15 @@ catalog の packaging が `locmaf` の映像 / 音声トラックも購読でき
 `initRef` の inline な `initDataList` entry から CMAF Header を受け取り、Object を CMAF
 chunk に戻して sample 単位で再生と `--mp4` 録画に載せる。
 
+catalog の packaging が `cmaf` の映像 / 音声トラックも購読できる。cmaf の track は
+`initRef` の inline な `initDataList` entry から CMAF Header を受け取り、Object を
+`moof` + `mdat` の組に分割して sample 単位で再生と `--mp4` 録画に載せる。
+
 CENC で保護された LOCMAF の track も購読できる。保護された track は復号しないため再生せず、
 `--mp4` では暗号化された sample のまま fragmented MP4 に録画する。
+
+CENC で保護された cmaf の track は購読しない (同じ catalog に同じ source の `loc` の
+track があればそちらを選ぶ)。
 
 AAC-LC は macOS の Audio Toolbox、H.264 / H.265 は macOS の Video Toolbox を使うため macOS 限定である。
 VP8 / VP9 は libvpx を使う (Windows は x86_64-pc-windows-msvc のみ対応する)。
@@ -106,7 +113,7 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --re
 | `--no-audio` | | 音声トラックの購読を無効化する |
 | `--audio-output-device` | `default` | 音声の出力先。`none` はスピーカーへ出力せず受信とデコードだけを続ける (`default` と `none` のみ対応) |
 | `--audio-min-delay-ms` | `50` | 音声の待ち時間の下限 (0〜100 ms)。到着の揺らぎと実出力の先行量から決まる自動予算の下限になる |
-| `--mp4` | | 受信した音声 / 映像を MP4 ファイルへ保存する (再エンコードせずに mux する。loc の映像は VP8 / VP9 / AV1 / H.264 / H.265、音声は Opus / AAC-LC を録画できる。locmaf のトラックは CMAF Header の sample entry をそのまま使う。保護 track を含む録画は fragmented MP4 になる。既存ファイルは上書きし、音声は subgroup stream と datagram のどちらで届いても保存する) |
+| `--mp4` | | 受信した音声 / 映像を MP4 へ保存する (再エンコードせずに mux する。loc の映像は VP8 / VP9 / AV1 / H.264 / H.265、音声は Opus / AAC-LC。locmaf / cmaf は CMAF Header の sample entry を使う。保護 track を含む録画は fragmented MP4 になり、保護された locmaf と cmaf の混在では cmaf を録画対象から外す。既存ファイルは上書きする) |
 | `--no-play` | | 再生を行わない (SDL を初期化せず、デコードもしない) |
 | `--subscribe-tracks` | | namespace prefix の SUBSCRIBE_TRACKS を送り、publisher からの PUBLISH を受理する。受信した Object は再生に使わず読み捨てる (catalog からの購読は変わらない) |
 | `--rendezvous-timeout-ms` | `10000` | SUBSCRIBE に載せる `RENDEZVOUS_TIMEOUT` (0〜25000 ms)。publisher がまだ居ない track への購読を relay が保持する時間 (draft-ietf-moq-transport-23 §9.19.6)。0 は待たずに `DOES_NOT_EXIST` を返させる指定であり、既定の 10 秒は publisher の起動が購読より遅れる場合に備える |
@@ -290,6 +297,42 @@ loc packaging の音声は Opus と AAC-LC (`mp4a.40.2`) を録画する。bare 
 録画のファイルは、録画する全 track の最初の chunk が届いてから作られる (届かないまま保持した chunk が上限に達した場合は、欠落した track を持つ録画を作らずに失敗する)。A/V の開始時刻は
 既存の非 fragmented MP4 の経路と同じ規則で、基準時刻より遅れて始まる track の最初の sample の
 尺に開始の差を加えて揃える。
+
+## cmaf packaging
+
+`cmaf` packaging の track は、CMAF でパッケージしたメディアを MSF のカタログ・タイムライン・
+ABR の枠組みで運ぶ (draft-ietf-moq-cmsf-01)。moq-sub は次の規則で購読・再生・録画する。
+
+- `initRef` が inline の `initDataList` entry を指す track だけを購読する。inline 以外を指す
+  track と、init segment の前提 (moov の trak が 1 つ、trex が 1 つで track_ID が一致、stsd の
+  entry が 1 つで扱える種類、catalog の codec と一致、avcC / hvcC にパラメータセットがある)
+  を満たさない track は英語のエラーで起動を失敗させる
+- `contentProtectionRefIDs` を持つ cmaf の track は購読しない。CENC の復号は範囲外であり、
+  保護された cmaf は再生も録画もできないためである (§4.1.2 / §4.2)。同じ catalog に同じ
+  source の `loc` の track があればそちらを選ぶ
+- cmaf は `streamMapping` を定義しないため解釈せず、group モードとして受信する
+- Object の payload をトップレベルの box の境界で分割し、`moof` + `mdat` の組ごとに
+  `Fmp4SegmentDemuxer` で sample を取り出す。1 Object に複数の CMAF Chunk を載せる publisher
+  も受理する (§3.3)
+- `moof` の `traf` / `tfhd` の track_ID が init segment の media trak と一致することを確かめる
+  (§3.3)。一致しない Object は破棄する。traf の数は問わない
+- Group の先頭 Object の先頭 sample がキーフレームでなければ、その Object を破棄する (§3.4)
+- 1 Group を複数の Subgroup に分ける publisher には対応しない。moq-sub の group 経路は
+  stream ごとに復号器を作るため、Subgroup をまたぐ参照が切れる
+- 表示時刻は sample の DTS を init segment の `mdhd` の timescale でマイクロ秒に換算し、
+  メディア時刻として扱う。キーフレームは demux した sample の値を使う
+- composition time offset (B フレーム) は対応範囲外であり、0 でない sample を検出したらその
+  track を対応外にして以後の Object を破棄する。session は閉じない
+- 音声は subgroup stream と datagram の両方を受信し、同じ再生・録画経路へ流す。cmaf は
+  datagram 配送を禁止していないため、どちらで届いても扱う。映像の datagram には対応しない
+
+`--mp4` 録画では、demux した sample を書き、init segment の stsd の sample entry をそのまま
+使う。そのため cmaf の track は init segment が持つ sample entry の codec (AV1 / H.264 / H.265 /
+VP8 / VP9 / Opus / AAC-LC) をそのまま録画できる。
+
+- 保護 track を含まない cmaf の録画は非 fragmented MP4 になる
+- 保護された locmaf と cmaf が混在する録画では、cmaf を fragmented MP4 の経路に載せないため
+  録画対象から外し、英語の警告を 1 回出す
 
 ## ログ
 
