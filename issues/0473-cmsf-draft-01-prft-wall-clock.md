@@ -25,9 +25,9 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
   - 呼び出し元は `AudioDelivery::deliver` の 1 か所である。端末間遅延の debug ログ (`log_audio_end_to_end_lag`) は、`receive_input_lag_us` の返り値が `Some` のときだけ出る。
   - `receive_input_lag_us` の doc コメントは `log_audio_end_to_end_lag` の doc の前に置かれている。そのため rustdoc 上は `log_audio_end_to_end_lag` に付いている。
 - `shiguredo_mp4` (2026.6.0-canary.3) には prft の型がない。`Fmp4SegmentDemuxer` は moof の前の prft を解釈せずに読み飛ばす。
-  - 同 crate のコメントは、prft を ISO/IEC 14496-12:2022 の 8.16.5 としている。
+  - 同 crate のコメントは、prft を ISO/IEC 14496-12 §8.16.5 (2022 年版) としている。
   - 上流の shiguredo/mp4-rs の `issues/0071-other-position-timing-boxes-inventory.md` は、prft を「要求が出るまで見送り」としている。
-- ISO/IEC 14496-12 と CMAF 本体 (ISO/IEC 23000-19) の本文は `refs/` にない。
+- ISO/IEC 14496-12 と CMAF 本体 (ISO/IEC 23000-19) の本文は `refs/` にない。CMAF Chunk の moof の前の prft は、LOCMAF-02 §2 の CMAF chunk の定義と CMSF-01 §3.3 の Object の要件から確認できる。
 - MSF-02 §7 の Media Timeline について:
   - ライブラリには `MsfMediaTimeline` / `decode_media_timeline` がある。
   - moq-pub / moq-sub は、Media Timeline track の発行も購読もしていない。
@@ -37,18 +37,18 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
 ### prft を使う理由
 
 - MSF-02 §7 の Media Timeline track も、media time と壁時計の対応を伝える (「The media timeline track provides data about the previously published Groups and their relationship to wallclock time and media time」)。本 issue では、これを使わずに prft を使う。理由は次のとおりである。
-  - Media Timeline は、すでに publish された Group を記述する別の track なので、ライブの先頭の Object より後に届き得る。media PTS は参照した Object の先頭 sample の表示時刻を整数ミリ秒にした値 (§7.1.1) である。
+  - Media Timeline は、すでに publish された Group を記述する別の track なので、ライブの先頭の Object より後に届き得る。media PTS は参照した Object の先頭 sample の表示時刻を整数ミリ秒にした値 (MSF-02 §7.1.1) である。
   - prft は Object payload の中で chunk ごとに対応を運ぶので、最初の Object から使える。
 - Media Timeline との併用は範囲外とする。
 
 ### 着手前の確認
 
-- 規格本文が `refs/` にないため、実装に着手する前に次の 2 つを本文で確認する。
-  - ISO/IEC 14496-12 (`shiguredo_mp4` のコメントが参照する 2022 年版) §8.16.5: prft の構造。具体的には、version ごとの media_time の幅、media_time の単位 (reference track の mdhd の timescale であること)、reference_track_ID、ntp_timestamp の形式、flags の値と意味である。
-  - ISO/IEC 23000-19 (CMAF): CMAF Chunk の moof の前に prft を置けること。CMSF §3.3 は Object が 1 つ以上の CMAF Chunk を含む (複数も可) とするので、CMSF の本文だけでは決まらない。
-- どちらかを確認できない場合は着手しない。shiguredo-issues の規約に従い、理由を追記して pending にする。0474 は開始条件に 0473 を含めていないので、0473 が pending になっても 0474 は進められる。
-- 本文で確認できても、この issue の設計の前提と合わない場合は、着手せずに、確認した内容を issue に追記して設計を見直す (見直した issue を `/polish-issue` にかけてから着手する)。前提は次のとおりである。
-  - CMAF Chunk ごとに、moof の前に prft を置けること
+- 実装に着手する前に、ISO/IEC 14496-12 §8.16.5 (prft) の構造を本文で確認する。確認するのは、version ごとの media_time の幅、media_time の単位 (reference track の mdhd の timescale であること)、reference_track_ID、ntp_timestamp の形式、flags の値と意味である。
+  - `shiguredo_mp4` のコメントは ISO/IEC 14496-12 §8.16.5 (2022 年版) を指し、LOCMAF-02 の規範参照は同規格の 2026 年版を指す。どちらの版を根拠にするかを決め、差があれば設計に反映する。
+- CMAF Chunk の moof の前に prft を置けることは、LOCMAF-02 §2 が CMAF chunk を「moof + mdat の前に高々 1 つの styp、高々 1 つの prft、0 個以上の emsg」と定義し、CMSF-01 §3.3 も Object が 1 つ以上の CMAF Chunk を「contain」するとしているため、確認済みとして扱う。
+  - 1 Object に複数の CMAF Chunk が入り得るが、1 chunk (1 組の moof + mdat) につき prft は高々 1 つである (LOCMAF-02 §2)。
+- ISO/IEC 14496-12 §8.16.5 を確認できない場合、または版のずれで設計の前提と合わない場合は着手しない。shiguredo-issues の規約に従い、理由を追記して pending にする。0474 は開始条件に 0473 を含めていないので、0473 が pending になっても 0474 は進められる。
+- 確認した構造が、この issue の設計の前提と合わない場合も、着手せずに、確認した内容を issue に追記して設計を見直す (見直した issue を `/polish-issue` にかけてから着手する)。前提は次のとおりである。
   - ntp_timestamp が capture の時刻であることを表す flags の値があること
   - media_time を 64 bit で書ける版があること
   - media_time の単位が reference track の mdhd の timescale であること
@@ -60,6 +60,7 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
 ### 時刻の変換
 
 - 壁時計は、moq-sub の時間軸に合わせて Unix epoch マイクロ秒で扱う。MSF-02 §11.6 の Wallclock time はミリ秒、LOC の Timestamp はマイクロ秒、prft の ntp_timestamp は NTP 形式 (32 bit の秒と 32 bit の小数部) である。
+- MSF-02 §11.6 は Wallclock time を「Unix epoch からのミリ秒で、閏秒を除く」と定めている。NTP の秒も閏秒を数えないため、prft の ntp_timestamp の秒は Unix epoch の秒として読み、閏秒の補正はしない (実装判断)。
 - マイクロ秒から NTP 形式への変換 (moq-pub):
   - 秒 = (epoch_us / 1,000,000 + 2,208,988,800) mod 2^32。2,208,988,800 は 1900-01-01 から 1970-01-01 までの秒数 ((70 × 365 + 17) × 86,400) である。
   - 小数部 = floor((epoch_us mod 1,000,000) × 2^32 / 1,000,000)。中間値は最大で約 4.29e15 なので u64 に収まる。
@@ -77,7 +78,8 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
 
 ### moq-pub (live capture の cmaf だけ)
 
-- 各 chunk の moof の前に prft を 1 つ置く。`--input-mp4` / `--input-mp4-reencode` / `--input-cmaf` には壁時計の capture 時刻がないので、prft を付けない。
+- 各 chunk の moof の前に prft を 1 つ置く。prft を付ける対象は live capture の cmaf の chunk だけである。`--input-mp4` / `--input-mp4-reencode` の cmaf の Object には、0473 は prft を付加しない。
+- `--input-cmaf` / `--input-cmaf-audio` は LOCMAF publisher であり、入力 fMP4 の moof より前の box を genBox または rawBoxes としてそのまま運ぶ。そのため、入力に prft があれば Object に prft が入るが、0473 が付加したものではない。
 - prft の値:
   - reference_track_ID: chunk の track_ID (0471 では 1)。
   - media_time: その chunk の tfdt。live capture の tfdt (epoch µs、約 1.8e15) は u32 に収まらないので、media_time を 64 bit で書く版を使う。
@@ -91,16 +93,16 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
   - ntp_timestamp は、送出時の現在時刻ではなく tfdt から決める。そのため、どの経路でも同じ値になる。
   - 終了時のフェード (`flush_audio_fade`) の chunk にも、同じ組み立てで prft を付ける。
   - 経路ごとに組み立て直すと payload が変わり、MoQT-23 §7.1 の「An endpoint that receives a duplicate Object with a different Delivery Mode, Subgroup ID, Priority or Payload MUST treat the track as Malformed」に反する。
-  - LOC 経路で受信 SUBSCRIBE の購読者向けに組み立て直せるのは、時刻が Object Properties にあり、§7.1 が「Only Object Properties can be added, removed or updated」としているためである。
+  - LOC 経路で受信 SUBSCRIBE の購読者向けに組み立て直せるのは、時刻が Object Properties にあり、MoQT-23 §7.1 が「Only Object Properties can be added, removed or updated」としているためである。
 
 ### moq-sub
 
 - prft の読み取りは、0472 の分割と検証の関数で行う。
-  - 0472 は、moof の前にある box を直後の組に含めて渡す。組の中で moof より前にある prft を、その組の moof の sample に対応づける。prft と moof の間に styp などの他の box があってもよい。1 つの組に「不正」でない prft が複数ある場合は、最後のものを使う (実装判断)。
+  - 0472 は、moof の前にある box を直後の組に含めて渡す。組の中で moof より前にある prft を、その組の moof の sample に対応づける。prft と moof の間に styp などの他の box があってもよい。規格上は 1 つの CMAF Chunk につき prft は高々 1 つ (LOCMAF-02 §2) だが、防御的に、1 つの組に「不正」でない prft が複数ある場合は最後のものを使う (実装判断)。
   - 分割と検証の関数は、組ごとの prft の解析結果 (「prft なし」「対応」「不正」のいずれか) を sample の列と一緒に返すだけで、状態の参照も時刻の換算もしない。I/O を持たない関数のまま、Object 単位で呼べるようにするためである。
   - 次の prft は「不正」として返す。呼び出し側は英語の debug ログを出し、prft がないものとして扱う。media の復号には影響しないので、0472 の「Object を破棄する」「track を対応外にする」には当てない。
-    - 長さや version が §8.16.5 の構造に合わない
-    - reference_track_ID が、init segment の media trak の track_ID と一致しない。CMSF §3.3 は「MUST contain a single track」としているので、他の track を指す prft は意味を持たない
+    - 長さや version が ISO/IEC 14496-12 §8.16.5 の構造に合わない
+    - reference_track_ID が、init segment の media trak の track_ID と一致しない。CMSF-01 §3.3 は「MUST contain a single track」としているので、他の track を指す prft は意味を持たない
     - flags の値が、着手前の確認で「ntp_timestamp が UTC に揃った時刻である」と確かめた値でない。本文が意味を定めない値もここに含める。prft は「この track の tfdt は壁時計である」という印として使うので、UTC に揃わない時刻を運ぶ prft は印にならない
 - 対応の引き継ぎ:
   - track ごとに、読んだ prft のうち media_time が最も大きいものの対応 (media_time と壁時計) を保持する。prft のある組はその組の prft で、prft のない組は保持している対応で換算し、`TimestampKind::WallClock` にする。対応をまだ持たない track の組だけを、0472 のとおり `TimestampKind::MediaTime` にする。
@@ -108,28 +110,34 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
   - 状態の更新と換算は、cmaf の入口の前段 (0478 が導入し 0472 が再利用する対応外の状態を確かめる呼び出し側) で行う。
     - 分割と検証の関数が sample の列を返した Object だけを対象にする。「Object を破棄する」「track を対応外にする」の結果になった Object の prft は使わない。
     - 対象の Object では、組の順に処理する。prft のある組はその prft で換算し、上の規則に当たれば状態を更新する。prft のない組は、その時点の状態で換算する。1 つの Object の中で「prft のない組 → prft のある組」と並ぶ場合も、組の順に処理する。
-    - 換算した時刻と `TimestampKind` は sample ごとに持たせ、後段 (重複・購読境界・復号順の判定、復号、送出、録画) にはそれを渡す。同じ Object の中でも、組ごとに WallClock と MediaTime が分かれ得るためである。
+    - 換算した時刻と `TimestampKind` は sample ごとに持たせ、後段 (重複・購読境界・復号順の判定、復号、送出) にはそれを渡す。同じ Object の中でも、組ごとに WallClock と MediaTime が分かれ得るためである。録画は、従来どおり `sample.decode_time` と mdhd の timescale で media time として書き、換算した壁時計の時刻は使わない。
     - 重複や購読境界で後段が落とす Object の prft も、この規則で状態の更新に使ってよい。重複した Object は payload が同じ (MoQT-23 §7.1) なので、同じ prft をすでに読んでいる。購読境界より前の Object は Location が前なので、track ごとに逆行しない tfdt と同じく media_time も小さい。そのため、より新しい対応を保持した後では状態を更新しない。
     - 最初に読む prft がどの Object のものになるかは到着順で決まる。それでも、対応をまだ持たない track では最初に読んだ prft で状態が作られ、以後は media_time の大きい prft でだけ置き換わるので、MediaTime から WallClock への切り替えは到着順によらず 1 回だけである。最初の prft より前に読んだ prft のない組は MediaTime になる。prft のない組の換算に使う対応は、その組を処理した時点の状態で決まる。
   - 引き継ぐ理由: Object や組ごとに判定すると、Group の先頭にだけ prft を置く publisher で、同じ track の中に WallClock と MediaTime が混ざる。
     - 映像では、時間軸に載るフレームと届いた順に出るフレームが混ざる。closed 0332 が直したのと同じ状態である。
     - 音声では、`AudioDeliveryOrder::admit` が位置を優先し、位置がないときだけ PTS を使う。WallClock と MediaTime が混ざると、位置を比較できない経路で PTS の段差が順序に影響する。
   - 引き継ぐので、WallClock から MediaTime に戻ることはない。MediaTime から WallClock への切り替えは、その track で最初の prft を読んだときの 1 回だけである。
-  - 対応の状態は、0478 が導入し 0472 が再利用する対応外の状態と同じく I/O を持たない専用の型にする。同じ置き方と配り方で track 単位で共有し、音声は 4 か所、映像は `DatagramTaskContext` を除く 3 か所に配る。映像は Group ごとに別の stream task になり、音声は datagram と subgroup の両方から届くためである。
-- 他の publisher の prft も、「不正」でなければ壁時計として受け入れる。つまり、flags が UTC に揃った時刻を表すと確かめた値の prft を、それ以上の条件なしに受け入れる (実装判断)。publisher の時計が UTC からずれている可能性は、LOC の Timescale がない Timestamp と同じく受信側では判定しない。
+  - 対応の状態は、0478 が導入し 0472 が再利用する対応外の状態 (`LocmafUnsupportedTrack`) と同じく I/O を持たない専用の型にし、`Arc` で track 単位に共有する。
+  - ただし、`LocmafUnsupportedTrack` の `AtomicBool` は単一のフラグにだけ足りる。prft の対応は `(media_time, ntp_timestamp)` の対であり、映像は Group ごとに別の stream task が並行に動くため、`Arc<Mutex<...>>` のような同期付きの型にする。組の読み出し・更新・換算は同じロックの中で行い、読んだ対と換算に使う対が入れ替わらないようにする。
+  - 配り先は 0472 が列挙する context と同じである (`ChannelSetupInputs` / `StreamTaskContext` / `VideoStreamContext` / `VideoFetchDecoding` / `AudioSubgroupContext` / `DatagramTaskContext` / `RequestMigrationShared`)。映像は Group ごとに別の stream task になり、音声は datagram と subgroup の両方から届くためである。
+- 他の publisher の prft も、「不正」でなければ壁時計として受け入れる。つまり、flags が UTC に揃った時刻を表すと確かめた値の prft を、それ以上の条件なしに受け入れる (実装判断)。この受け入れは、NTP の秒を Unix epoch の秒として読む (閏秒を補正しない) 尺度を前提にする (MSF-02 §11.6)。publisher の時計が UTC からずれている可能性は、LOC の Timescale がない Timestamp と同じく受信側では判定しない。
 - 換算した時刻を `DecodedVideoFrame::timestamp_us` と音声の PTS に載せ、`TimestampKind::WallClock` にする。これで `wall_clock_timestamp` / `wall_clock_pts` が時刻を返し、既存の時間軸に載る。
 - 入力遅れの計測:
   - `receive_input_lag_us` の引数を、壁時計の時刻 (`Option<i64>`、壁時計でなければ `None`) と到着時刻にする。`TimestampKind` は渡さない。`TimestampKind` で判定すると、LOC の Timescale 0 の音が `MediaTime` になり、0292 で決めた計測が止まるためである。
   - LOC 経路の規則 (Timestamp があり、Timescale が無いか 0 なら、PTS が壁時計の時刻) は、I/O を持たない補助関数 `loc_wall_clock_us` (Timestamp、Timescale、PTS を取り、壁時計の時刻を `Option<i64>` で返す) に移す。LOC 経路はこの関数の返り値を `receive_input_lag_us` に渡す。LOC の挙動は変えない。
-  - 既存のテスト `receive_input_lag_us_measures_the_wall_clock_timestamp` / `receive_input_lag_us_returns_none_when_the_timestamp_is_not_a_wall_clock` の各ケース (Timescale なし、Timescale 0、負の遅れ、Timestamp なし、Timescale あり) は、`receive_input_lag_us(loc_wall_clock_us(timestamp, timescale, pts), arrival)` の合成で書き直し、期待値を変えない。
+  - 既存のテスト `receive_input_lag_us_measures_the_wall_clock_timestamp` / `receive_input_lag_us_returns_none_when_the_timestamp_is_not_a_wall_clock` の各ケース
+    (Timescale なし、Timescale 0、負の遅れ、Timestamp なし、Timescale あり) は、`receive_input_lag_us(loc_wall_clock_us(timestamp, timescale, pts), arrival)` の合成で書き直し、期待値を変えない。
     - 2 つの関数を別々に試すと、`loc_wall_clock_us` の期待値は遅れではなく壁時計の時刻になり、0292 で決めた Timescale 0 の遅れの値を固定するテストが残らないためである。
-  - cmaf 経路は、prft の対応で換算した時刻を渡す。対応がなければ `None` を渡す。呼び出しは 0478 が導入する sample 単位の音声配送の中に 1 か所置く。複数 sample の Object では、その Object の先頭 sample の換算時刻を渡す (到着は Object 単位である)。
-  - これで、prft のある cmaf の音でも入力遅れが計測され、`log_audio_end_to_end_lag` も出る。
+  - cmaf の音声は 0472 が 0478 の `deliver_locmaf_object` を再利用する。同関数は現在、`lag_us = 0` / `input_lag_us = None` / `TimestampKind::MediaTime` を固定しており、catch-up の `decode_lag_us = max(0, lag_us - input_lag_us)` が常に 0 になる。そのため、cmaf の前段から sample ごとの換算時刻と `TimestampKind` を受け取る形に変える。
+    - prft で壁時計の時刻が付いた sample では、`lag_us = now_us - 壁時計の PTS` とし、`input_lag_us = 到着 - 壁時計の PTS` を同関数の中で `receive_input_lag_us(Some(壁時計の PTS), 到着)` で求めて catch-up の観測に渡す。
+    - 到着は Object 単位の時刻を使い、複数 sample の Object では同じ値を使う。`log_audio_end_to_end_lag` にはこの到着時刻と `input_lag_us` を渡す。これで prft のある cmaf の音でも入力遅れが計測される。
+    - LOCMAF の sample (壁時計の時刻がない sample) は、従来どおり `lag_us = 0` / `input_lag_us = None` / `TimestampKind::MediaTime` のままにする (回帰条件)。
   - 引数を変えるときに、`receive_input_lag_us` の doc コメントを本体の直前に移す。
 
 ### コードの置き場所
 
 - prft の組み立てと解析、NTP 形式との変換、prft の対応による sample の時刻の換算は `crates/moq-codec` に置く。換算は、解析した prft の対応の型のメソッドにする。
+  - moq-codec は `shiguredo_mp4` に依存していない。そのため prft の API は、box header (size と type) を含む完全なバイト列を組み立てて返し、解析でも完全なバイト列を受け取る形にする。box header の組み立てと解析は moq-codec が自前で行い、`shiguredo_mp4` を依存に足さない。moq-pub は組み立てた完全なバイト列をそのまま chunk の前に置き、moq-sub は分割した prft の box のバイト列をそのまま解析に渡す。固定バイト列テストの期待値も box header 込みにする。
   - flags を受け入れるかの判定 (UTC に揃った時刻を表すと確かめた値の集合) と、moq-pub が書く capture の時刻を表す flags の値も、moq-codec に置く。moq-sub の分割と検証の関数は、この判定を使って「不正」を決める。送信側の値と受信側の判定を同じ crate に置くことで、moq-pub の prft が moq-sub で捨てられないことを moq-codec と moq-pub のテストで確かめられる。
   - moq-pub と moq-sub は互いに依存していないので、組み立てと解析を同じ固定のバイト列で確かめ、NTP 形式の変換の往復を全数で確かめるには、両方が依存する crate に置く必要がある。
   - 換算は moq-sub だけが使うが、prft の media_time と ntp_timestamp の意味 (単位と起点) に依存する。prft の意味を扱うコードを 1 か所にまとめるため、解析と同じ crate に置く。
@@ -151,17 +159,18 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
 - MSF-02 §7 の Media Timeline との併用
 - `shiguredo_mp4` への prft の型の追加
 - LOC の Timescale 0 の扱いを `shiguredo_moqt::loc::timestamp_kind` と `receive_input_lag_us` で揃えること (0292 から続く既存の挙動)
-- `--input-mp4` / `--input-mp4-reencode` / `--input-cmaf` への prft の付与
+- `--input-mp4` / `--input-mp4-reencode` への prft の付与
+- `--input-cmaf` / `--input-cmaf-audio` が入力から運ぶ prft を壁時計として解釈すること (LOCMAF の時刻は `TimestampKind::MediaTime` のまま)
 
 ## 完了条件
 
 - moq-codec の単体テスト:
-  - 着手前に確認した §8.16.5 の構造から手で書いた固定のバイト列と、組み立ての結果および解析の結果が一致すること。テストのコメントに版と節番号を書く。組み立てと解析の両方向をこの固定のバイト列で確かめるので、別の往復テストは置かない。
+  - 着手前に確認した ISO/IEC 14496-12 §8.16.5 の構造から手で書いた固定のバイト列 (box header 込み) と、組み立ての結果および解析の結果が一致すること。テストのコメントに版と節番号を書く。組み立てと解析の両方向をこの固定のバイト列で確かめるので、別の往復テストは置かない。
   - flags の判定が、capture の値を受け入れ、UTC に揃った時刻を表すと確かめた値でない値を「不正」とすること。
   - マイクロ秒と NTP 形式の変換が、秒未満のすべての値 (0〜999,999 µs) で往復一致すること。2036-02-07T06:28:16Z の前後の時刻を、正しい起点で読むこと。
   - prft の対応による換算が、差が負の場合 (床関数で丸めること) と飽和する場合を含めて、上の式のとおりになること。
 - moq-pub:
-  - live capture の cmaf の Object が prft + moof + mdat の形になり、`--input-mp4` / `--input-mp4-reencode` / `--input-cmaf` の Object には prft がないこと。
+  - live capture の cmaf の Object だけが、0473 が追加する prft を持ち、`--input-mp4` / `--input-mp4-reencode` の cmaf の Object には 0473 が prft を付加しないこと。`--input-cmaf` / `--input-cmaf-audio` は LOCMAF であり、入力由来の prft をそのまま運ぶこと。
   - moq-pub が書いた prft の flags が moq-codec の capture の値で、その prft を moq-codec の解析と flags の判定に通すと「不正」にならないこと。moq-pub は moq-sub に依存しないので、moq-sub と共有する moq-codec の判定で確かめる。
   - prft の media_time が tfdt と一致すること。ntp_timestamp をマイクロ秒に戻した値が tfdt と一致すること。reference_track_ID が track_ID と一致すること。逆行を防いだ chunk でも同じであること。
   - 0471 の「同じ Location の media の Object のバイト列が、すべての経路で一致すること」が、prft を含むバイト列で成り立つこと。終了時のフェードの chunk も prft を持つこと。
@@ -169,12 +178,13 @@ moq-sub は、壁時計の Timestamp を持つフレームだけを時間軸に�
   - 分割と検証の関数が、組ごとに解析した prft の対応を返すこと。不正な prft (長さ、version、reference_track_ID の不一致、UTC に揃った時刻を表すと確かめた値でない flags) は「不正」として返すこと。
   - 対応の状態の型に組の順で適用すると、prft のある組はその prft で、prft のない組は保持している対応で換算され、WallClock になること。対応を持つ前の組は MediaTime になること。1 つの Object に「prft のない組 → prft のある組」が並ぶ場合も、組の順に換算されること。保持している対応より media_time が小さい prft では、その組の換算には使うが、状態を更新しないこと。
   - prft のある cmaf の Object が `TimestampKind::WallClock` の時刻で配送されること。prft を一度も読んでいない track の Object は `TimestampKind::MediaTime` のままであること。分割と検証の関数、対応の状態の型、cmaf の入口を順に通すテストで確かめる。入力は、0472 の cmaf の入口のテストと同じく `shiguredo_mp4::boxes` で組み立てた実際のバイト列に、moq-codec で組み立てた prft を前に置いたものとする。
-  - 0472 の 5 つの呼び出し元 (`decode_video_stream` / `read_video_fetch_stream` / `decode_audio_stream` / `deliver_datagram` / `run_side_session`) がすべて、0478 の sample 単位経路の前段で状態の更新と換算を行うこと。対応の状態が、配布先の context として音声は 4 か所、映像は `DatagramTaskContext` を除く 3 か所に、同じインスタンスとして配られていること。
+  - 0472 の 5 つの呼び出し元 (`decode_video_stream` / `read_video_fetch_stream` / `decode_audio_stream` / `deliver_datagram` / `run_side_session`) がすべて、0478 の sample 単位経路の前段で状態の更新と換算を行うこと。対応の状態が、0472 の 5 つの呼び出し元が使う context と同じ配り先に、同じインスタンスとして配られていること。
     - 0472 と同じく配線の要件で、テストで経路ごとに観測しにくいので、コードレビューで確認する。`read_video_fetch_stream` で前段を漏らしても、起動時の FETCH の Object は購読境界以下で表示されないので (closed 0280)、E2E では気づけない。
-  - prft のある cmaf の音で、入力遅れが catch-up に渡ること。既存の `audio_delivery_passes_the_input_lag_to_the_catch_up` と同じ形で、0472 の cmaf の入口を使って確かめる。
+  - prft のある cmaf の音で、`input_lag_ms` と `decode_lag_ms` が観測され、`decode_lag_ms = max(0, lag_ms - input_lag_ms)` が成り立つこと。既存の `audio_delivery_passes_the_input_lag_to_the_catch_up` と同じ形で、0472 の cmaf の入口を使って確かめる。prft のない LOCMAF の音では、`lag_us = 0` / `input_lag_us = None` のままであり、既存の LOCMAF の挙動が変わらないこと。
   - `receive_input_lag_us` の既存テストの各ケースが、`receive_input_lag_us(loc_wall_clock_us(timestamp, timescale, pts), arrival)` の合成で、期待値を変えずに通ること。
   - テストではモックを使わない。
 - 0472 で追加した cmaf の E2E テストが、prft 付きの live capture で通ること。
+- 0471 / 0472 が追加した「cmaf の Object は moof + mdat」と「時刻は `TimestampKind::MediaTime`」を固定するテストがある場合、0473 の完了後に prft 付き / `TimestampKind::WallClock` へ更新すること。
 - `docs/msf.md` の CMSF の節に、prft の使い方を追記すること。
 - moq-codec の crate doc と `Cargo.toml` の description に、prft の組み立てと解析、flags の判定、NTP 形式の変換、換算を置くことが書かれていること。
 - `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。

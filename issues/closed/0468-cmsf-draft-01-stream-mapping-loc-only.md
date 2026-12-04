@@ -1,7 +1,7 @@
 # MsfTrack::stream_mapping を loc の track に限る
 
 - Created: 2026-11-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-04
 - Refreshed: 2026-12-03
@@ -53,3 +53,15 @@ cmaf は `select_track` がまだ候補にしないため現状は到達せず�
 - `src/msf.rs` の `MsfTrack::stream_mapping` の rustdoc が新しい挙動と一致していること。
 - `docs/msf.md` の `streamMapping` の記述が新しい挙動に一致していること。
 - 上記を `tests/test_msf/track_fields.rs`、moq-sub のテスト、`src/msf/catalog_builder.rs` の unit test で固定し、`cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+`MsfTrack::stream_mapping` の戻り値を `Result<Option<StreamMapping>, MessageError>` に変え、`loc` の track だけ `streamMapping` を解釈するようにした。
+
+- `loc` の track では、キーがない場合は `Some(Group)`、`group` / `object` はその値、それ以外は `InvalidCatalog` を返す。
+- `loc` 以外の track では、`packagingMetadata` の内容によらず `Ok(None)` を返す。キーが未定義であることは MSF-02 §5.2.5 の MUST ignore に従う。
+- `MsfTrack::stream_mapping` の rustdoc を新しい挙動に合わせた。
+- `extract_video_info` の `MsfPackaging::Locmaf` 限定分岐を削除し、`stream_mapping()` の `None` を `StreamMapping::Group` に落とす 1 本の経路にした。locmaf のカタログ挙動は変わらない。
+- `tests/test_msf/track_fields.rs` に loc 以外の packaging (cmaf / moqlog / mediatimeline / locmaf) で不正な `streamMapping` を持っても `Ok(None)` になるテストを追加した。
+- moq-sub の `pipeline.rs` に、cmaf / moqlog の track で `extract_video_info` が失敗せず `StreamMapping::Group` を使うテストを追加し、`locmaf_video_info_reads_the_inline_init_segment` の期待値を `Ok(None)` に更新した。
+- `docs/msf.md` の Catalog の節に、`streamMapping` を `loc` 以外の packaging では解釈しないことを追記した。
