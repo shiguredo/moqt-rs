@@ -48,7 +48,7 @@ ISO/IEC 14496-12:2022 §8.16.5 (Producer reference time box) の本文で次を�
 - box type は `prft`、Container は File、Quantity は Zero or more である (§8.16.5.1)。
 - 「This box is related to the next MovieFragmentBox that follows it in bitstream order. It shall follow any SegmentTypeBox or SegmentIndexBox (if any) in the segment, and occur before the following MovieFragmentBox (to which it refers).」— styp / sidx の後、次の moof の前に置く (§8.16.5.1)。
 - 構文は次のとおり (§8.16.5.2)。`reference_track_ID` は 32 bit、`ntp_timestamp` は 64 bit、`media_time` は version 0 なら 32 bit、それ以外は 64 bit である。live capture の tfdt (epoch µs、約 1.8e15) は 32 bit に収まらないので version 1 を使う。
-- `ntp_timestamp` は「a UTC time in NTP format」で、RFC 5905 の UTC 同期 NTP 時計と同じ速さで進む時計で測る (§8.16.5.1)。32 bit の秒と 32 bit の小数部という形式は RFC 5905 の NTP timestamp である。
+- `ntp_timestamp` は「a UTC time in NTP format」で、RFC 5905 の UTC 同期 NTP 時計と同じ速さで進む時計で測る (§8.16.5.1)。この形式は RFC 5905 §6 (Data Types) の NTP Timestamp Format であり、32 bit の符号なし秒 (1900-01-01 を原点として 136 年を表す) と 32 bit の小数部で構成される。
 - `media_time` は「expressed in the time units used for the reference track」である (§8.16.5.3)。reference track の mdhd の timescale の単位で書く。
 - flags の意味は次のとおり (§8.16.5.3)。
   - 0: 参照 track の frame がエンコーダへ入力された時刻
