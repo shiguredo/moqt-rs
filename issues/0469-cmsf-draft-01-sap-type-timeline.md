@@ -3,7 +3,7 @@
 - Created: 2026-11-23
 - Completed: {YYYY-MM-DD}
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
-- Polished: 2026-11-23
+- Polished: 2026-12-04
 - Refreshed: 2026-12-03
 
 ## 目的
@@ -24,7 +24,7 @@ CMSF 対応全体の方針は 0467 を参照すること。コードの前提は
 
 | 項目 | CMSF-01 | MSF-02 | 本実装の扱い |
 | --- | --- | --- | --- |
-| Event Timeline の index key | §3.6.1: SAP Type timeline の index は `'l'` が MUST | §8.2: `T` / `L` / `M` (大文字) | `L` を使う。小文字の `l` は受理しない。この拒否は既存の `MsfEventTimeline::decode` が行っており、MSF-02 の大文字化に合わせた現行実装の方針を維持する |
+| Event Timeline の index key | §3.6.1: SAP Type timeline の index は `'l'` が MUST | §8.2: `T` / `L` / `M` (大文字)。A.1.5: 小文字から大文字へ変更したと記録されている | `L` を使う。小文字の `l` は受理しない。この拒否は既存の `MsfEventTimeline::decode` が行っており、MSF-02 の大文字化 (A.1.5) に合わせた現行実装の方針を維持する |
 | eventType の登録 | §3.6.1: eventType は `org.ietf.moq.cmsf.sap` (MUST)。§8: IANA アクションなし | §14.2: MSF Event Timeline Types registry を新設 (初期値なし) | eventType は文字列として扱っており、registry の有無で挙動は変わらない |
 
 ## 設計方針
