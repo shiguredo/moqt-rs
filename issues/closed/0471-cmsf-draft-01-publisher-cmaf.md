@@ -1,7 +1,7 @@
 # moq-pub で cmaf packaging の配信に対応する
 
 - Created: 2026-11-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-04
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-04
 - Refreshed: 2026-12-03
@@ -342,3 +342,19 @@ init segment を作るには sample entry が要る。H.264 / H.265 / AV1 / VP9 
   - 実行例とオプション表に `--packaging` を追加する。
   - 注意事項に、cmaf での制約を書く。制約は、`--stream-mapping` の明示がエラーになること、音声を subgroup で送ること、`--datagram-max-size` / `--audio-redundancy` を警告して無視することである。
 - `cargo test --workspace` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+moq-pub に `--packaging <loc|cmaf>` を追加し、cmaf packaging の track を配信できるようにした。
+
+- `--packaging` は既定 `loc` で、`loc` / `cmaf` だけを受理する。`--input-cmaf` / `--input-cmaf-audio` との併用、`--stream-mapping` の明示指定との併用は英語のエラーにした。cmaf では音声を常に subgroup で送り、`--datagram-max-size` / `--audio-redundancy` は警告して無視する。
+- `crates/moq-pub/src/cmaf_packaging.rs` を追加した。
+  - `init_segment` が cmaf ブランド (`cmfc` / `cmfs`) の init segment を `Fmp4SegmentMuxer` で組み立てる。
+  - `ChunkWriter` が 1 sample 分の `moof` (mfhd + 1 traf (tfhd / tfdt / trun)) + `mdat` を組み立てる。tfdt は version 1 で、直前の tfdt 以下になる Timestamp だけ「直前の tfdt + 1」に揃える。trun には duration / size / flags / data_offset を書く。
+  - codec ごとの sample entry 構築 (AV1 / H.264 / H.265 / VP8 / VP9 / Opus / AAC) を追加した。
+- カタログの確定をループ内へ移した。`CatalogContext` を `prepare_catalog` から切り出し、cmaf では配信する全 track の最初の保持 sample (映像は最初のキーフレーム) が揃った時点で init segment とカタログを組み立てて送る。それまでの sample は保持し、保持量 (600 sample / 64 MiB) を超えたら英語のエラーで終了する。
+- カタログの公開状態を `CatalogPublication` にまとめた。`location` は cmaf では filter が 1 つでも Pass すれば更新し、メディアの送出は完全カタログの初回送出が完了するまで行わない。カタログの FETCH と fill fetch は未公開の間は拒否する。
+- メディアの経路を cmaf に対応させた。1 sample = 1 Object を Subgroup 0 で送り、PROPERTIES ビットを 0 にして Properties Length を載せない。chunk のバイト列は PUBLISH / 受信 SUBSCRIBE / `media_cache` で同じものを使い、FETCH も同じ形で返す。音声の終了時のフェードも同じ track の組み立て状態の続きから組む。
+- 配信中の sample entry の変化 (キーフレームごとの組み直しの比較) と、`--input-mp4` の cmaf で sample entry が 2 種類以上ある入力の拒否を追加した。
+- `docs/msf.md` の CMSF の節に moq-pub の配信形式を、`crates/moq-pub/README.md` に `--packaging` の実行例・オプション表・制約を追記した。
+- テスト: `cmaf_packaging.rs` の単体テスト (全 codec の往復、tfdt の単調性、trun の全フィールド、sequence_number の継続)、カタログ / 公開状態 / 保持量の単体テスト、peer harness による統合テスト (MP4 入力・live capture・音声の subgroup 配送・経路ごとのバイト列一致・FETCH の Properties なし) を追加した。
