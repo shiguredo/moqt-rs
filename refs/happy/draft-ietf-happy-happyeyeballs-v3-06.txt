@@ -5,14 +5,14 @@
 HAPPY Working Group                                             T. Pauly
 Internet-Draft                                                 Apple Inc
 Intended status: Standards Track                             D. Schinazi
-Expires: 6 May 2027                                              N. Jaju
+Expires: 31 May 2027                                             N. Jaju
                                                             K. Ishibashi
                                                               Google LLC
-                                                         2 November 2026
+                                                        27 November 2026
 
 
     Happy Eyeballs Version 3: Better Connectivity Using Concurrency
-                  draft-ietf-happy-happyeyeballs-v3-05
+                  draft-ietf-happy-happyeyeballs-v3-06
 
 Abstract
 
@@ -53,7 +53,7 @@ Status of This Memo
 
 
 
-Pauly, et al.              Expires 6 May 2027                   [Page 1]
+Pauly, et al.              Expires 31 May 2027                  [Page 1]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -68,7 +68,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
    time.  It is inappropriate to use Internet-Drafts as reference
    material or to cite them other than as "work in progress."
 
-   This Internet-Draft will expire on 6 May 2027.
+   This Internet-Draft will expire on 31 May 2027.
 
 Copyright Notice
 
@@ -109,7 +109,7 @@ Table of Contents
 
 
 
-Pauly, et al.              Expires 6 May 2027                   [Page 2]
+Pauly, et al.              Expires 31 May 2027                  [Page 2]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -165,7 +165,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                   [Page 3]
+Pauly, et al.              Expires 31 May 2027                  [Page 3]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -221,7 +221,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                   [Page 4]
+Pauly, et al.              Expires 31 May 2027                  [Page 4]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -277,7 +277,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                   [Page 5]
+Pauly, et al.              Expires 31 May 2027                  [Page 5]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -333,7 +333,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                   [Page 6]
+Pauly, et al.              Expires 31 May 2027                  [Page 6]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -389,7 +389,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                   [Page 7]
+Pauly, et al.              Expires 31 May 2027                  [Page 7]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -445,7 +445,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                   [Page 8]
+Pauly, et al.              Expires 31 May 2027                  [Page 8]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -501,7 +501,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                   [Page 9]
+Pauly, et al.              Expires 31 May 2027                  [Page 9]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -557,7 +557,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 10]
+Pauly, et al.              Expires 31 May 2027                 [Page 10]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -613,7 +613,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 11]
+Pauly, et al.              Expires 31 May 2027                 [Page 11]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -669,7 +669,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 12]
+Pauly, et al.              Expires 31 May 2027                 [Page 12]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -725,7 +725,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 13]
+Pauly, et al.              Expires 31 May 2027                 [Page 13]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -781,7 +781,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 14]
+Pauly, et al.              Expires 31 May 2027                 [Page 14]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -837,7 +837,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 15]
+Pauly, et al.              Expires 31 May 2027                 [Page 15]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -893,7 +893,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 16]
+Pauly, et al.              Expires 31 May 2027                 [Page 16]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -949,7 +949,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 17]
+Pauly, et al.              Expires 31 May 2027                 [Page 17]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1005,7 +1005,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 18]
+Pauly, et al.              Expires 31 May 2027                 [Page 18]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1021,15 +1021,15 @@ Internet-Draft              Happy Eyeballs v3              November 2026
    connections.
 
    The Connection Attempt Delay MUST have a lower bound, especially if
-   it is computed using historical data.  More specifically, a
-   subsequent connection MUST NOT be started within 10 milliseconds of
-   the previous attempt.  The recommended minimum value is 100
-   milliseconds, which is referred to as the "Minimum Connection Attempt
-   Delay".  This minimum value is required to avoid congestion collapse
-   in the presence of high packet-loss rates.  The Connection Attempt
-   Delay SHOULD have an upper bound, referred to as the "Maximum
-   Connection Attempt Delay".  The current recommended value is 2
-   seconds.
+   it is computed using historical data.  More specifically, while a
+   previous attempt is still in progress, a subsequent connection MUST
+   NOT be started within 10 milliseconds of that attempt.  The
+   recommended minimum value is 100 milliseconds, which is referred to
+   as the "Minimum Connection Attempt Delay".  This minimum value is
+   required to avoid congestion collapse in the presence of high packet-
+   loss rates.  The Connection Attempt Delay SHOULD have an upper bound,
+   referred to as the "Maximum Connection Attempt Delay".  The current
+   recommended value is 2 seconds.
 
    An implementation MAY increase the Connection Attempt Delay for each
    additional connection attempt that is started while earlier attempts
@@ -1055,17 +1055,27 @@ Internet-Draft              Happy Eyeballs v3              November 2026
    Note that the delay value can be different for each connection
    attempt (depending on the protocol being used and the estimated RTT).
 
-   The algorithm in this document describes establishing a single
-   connection, and the Connection Attempt Delay bounds the attempt rate
-   of a single Happy Eyeballs procedure.  However, an application might
+   If the most recently started connection attempt fails with an
+   explicit error before the Next Connection Attempt Timer fires (for
+   example, a local routing error such as an unreachable network, an
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 19]
+Pauly, et al.              Expires 31 May 2027                 [Page 19]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
 
+   ICMP error, or a TCP RST), the client SHOULD start the next
+   connection attempt immediately without waiting for the timer or the
+   10-millisecond lower bound, and reset (or cancel, if the end of the
+   list is reached) the Next Connection Attempt Timer.  When an earlier
+   attempt fails while a more recent attempt is still in progress, the
+   timer continues running normally.
+
+   The algorithm in this document describes establishing a single
+   connection, and the Connection Attempt Delay bounds the attempt rate
+   of a single Happy Eyeballs procedure.  However, an application might
    initiate multiple concurrent connection requests to the same host or
    service within a short period (for example, for parallel HTTP/1.1
    requests, or when a speculative preconnect is followed closely by an
@@ -1102,25 +1112,21 @@ Internet-Draft              Happy Eyeballs v3              November 2026
    handshakes, and thus usually only need to wait for a single handshake
    to complete.
 
+
+
+
+
+
+Pauly, et al.              Expires 31 May 2027                 [Page 20]
+
+Internet-Draft              Happy Eyeballs v3              November 2026
+
+
    Beyond TCP, TLS, and/or QUIC handshakes, clients may also wait for
    other requirements to be met before determining that the connection
    establishment was successful.  For example, clients generally
    validate that the server's certificate provided via TLS is trusted,
    and that operation can be asynchronous.
-
-
-
-
-
-
-
-
-
-
-Pauly, et al.              Expires 6 May 2027                  [Page 20]
-
-Internet-Draft              Happy Eyeballs v3              November 2026
-
 
    In cases where the connection establishment determination goes beyond
    the initial transport handshake, the Next Connection Attempt Timer
@@ -1163,20 +1169,19 @@ Internet-Draft              Happy Eyeballs v3              November 2026
     example.com. 60 IN HTTPS 1 svc1.example.com. (
         alpn="h3" no-default-alpn ipv6hint=2001:db8::2 )
 
+
+
+
+
+Pauly, et al.              Expires 31 May 2027                 [Page 21]
+
+Internet-Draft              Happy Eyeballs v3              November 2026
+
+
    In this case, attempting a connection to 2001:db8::2 or any other
    address resolved for svc1.example.com would be incorrect because the
    record indicates that svc1.example.com only supports HTTP/3, based on
    the ALPN value of "h3".
-
-
-
-
-
-
-Pauly, et al.              Expires 6 May 2027                  [Page 21]
-
-Internet-Draft              Happy Eyeballs v3              November 2026
-
 
    If the client is an HTTP client that supports both Alt-Svc [AltSvc]
    and SVCB (HTTPS) records, the client SHOULD ensure that connection
@@ -1220,19 +1225,19 @@ Internet-Draft              Happy Eyeballs v3              November 2026
    Section 4 has been reached.  Specifically, clients MUST pend starting
    handshakes if _all_ of the following are true:
 
+
+
+
+
+Pauly, et al.              Expires 31 May 2027                 [Page 22]
+
+Internet-Draft              Happy Eyeballs v3              November 2026
+
+
    1.  DNS responses are cryptographically protected with DNSSEC or
        encrypted DNS.  Note that, if unencrypted and unsigned DNS is
        used, SVCB information is opportunistic; clients MAY wait for
        SVCB responses but do not need to.
-
-
-
-
-
-Pauly, et al.              Expires 6 May 2027                  [Page 22]
-
-Internet-Draft              Happy Eyeballs v3              November 2026
-
 
    2.  The client implementation supports parsing and using a particular
        security-related SVCB parameter, such as the "ech" SvcParamKey
@@ -1280,12 +1285,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-
-
-
-
-
-Pauly, et al.              Expires 6 May 2027                  [Page 23]
+Pauly, et al.              Expires 31 May 2027                 [Page 23]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1341,7 +1341,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 24]
+Pauly, et al.              Expires 31 May 2027                 [Page 24]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1397,7 +1397,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 25]
+Pauly, et al.              Expires 31 May 2027                 [Page 25]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1453,7 +1453,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 26]
+Pauly, et al.              Expires 31 May 2027                 [Page 26]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1502,14 +1502,14 @@ Internet-Draft              Happy Eyeballs v3              November 2026
       250 milliseconds.
 
    *  Minimum Connection Attempt Delay (Section 6): The minimum time to
-      wait between connection attempts.  Recommended to be 100
-      milliseconds.  MUST NOT be less than 10 milliseconds.
+      wait between concurrent connection attempts.  Recommended to be
+      100 milliseconds.  MUST NOT be less than 10 milliseconds when a
+      previous attempt is still in progress.
 
 
 
 
-
-Pauly, et al.              Expires 6 May 2027                  [Page 27]
+Pauly, et al.              Expires 31 May 2027                 [Page 27]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1565,7 +1565,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 28]
+Pauly, et al.              Expires 31 May 2027                 [Page 28]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1621,7 +1621,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 29]
+Pauly, et al.              Expires 31 May 2027                 [Page 29]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1677,7 +1677,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 30]
+Pauly, et al.              Expires 31 May 2027                 [Page 30]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1733,7 +1733,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 31]
+Pauly, et al.              Expires 31 May 2027                 [Page 31]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1789,7 +1789,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 32]
+Pauly, et al.              Expires 31 May 2027                 [Page 32]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1845,7 +1845,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 33]
+Pauly, et al.              Expires 31 May 2027                 [Page 33]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1888,9 +1888,9 @@ Internet-Draft              Happy Eyeballs v3              November 2026
    [V6-MOSTLY]
               Buraglio, N., Caletka, O., and J. Linkova, "IPv6-mostly
               Networks: Deployment and Operations Considerations", Work
-              in Progress, Internet-Draft, draft-ietf-v6ops-6mops-12, 29
-              October 2026, <https://datatracker.ietf.org/doc/html/
-              draft-ietf-v6ops-6mops-12>.
+              in Progress, Internet-Draft, draft-ietf-v6ops-6mops-13, 25
+              November 2026, <https://datatracker.ietf.org/doc/html/
+              draft-ietf-v6ops-6mops-13>.
 
 
 
@@ -1901,7 +1901,7 @@ Internet-Draft              Happy Eyeballs v3              November 2026
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 34]
+Pauly, et al.              Expires 31 May 2027                 [Page 34]
 
 Internet-Draft              Happy Eyeballs v3              November 2026
 
@@ -1957,4 +1957,4 @@ Authors' Addresses
 
 
 
-Pauly, et al.              Expires 6 May 2027                  [Page 35]
+Pauly, et al.              Expires 31 May 2027                 [Page 35]
