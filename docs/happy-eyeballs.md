@@ -22,13 +22,13 @@ HTTP/2 のどちらが使えるかを事前に知る手段が無かった。複�
   依存しない
 
 一次資料は
-[`refs/happy/draft-ietf-happy-happyeyeballs-v3-05.txt`](../refs/happy/draft-ietf-happy-happyeyeballs-v3-05.txt)
-に置く。本実装は draft-ietf-happy-happyeyeballs-v3-05 (2026-11-02) の
+[`refs/happy/draft-ietf-happy-happyeyeballs-v3-06.txt`](../refs/happy/draft-ietf-happy-happyeyeballs-v3-06.txt)
+に置く。本実装は draft-ietf-happy-happyeyeballs-v3-06 (2026-11-27) の
 Overview (§3)、Sorting Destination Endpoints Within Groups (§5.3)、Connection Attempts (§6)、
 Determining successful connection establishment (§6.1)、Summary of Configurable Values (§10) に
 従う。
 
-## draft-05 との対応
+## draft-06 との対応
 
 | 節 | 内容 | 本実装 |
 | --- | --- | --- |
@@ -37,7 +37,7 @@ Determining successful connection establishment (§6.1)、Summary of Configurabl
 | §5.1 | アプリケーションプロトコル / セキュリティ要件によるグループ化 | トランスポート単位の優先順として実装。SVCB の `alpn` / `ech` は扱わない |
 | §5.2 | SVCB のサービス優先度によるグループ化 | 対象外。SVCB を取得しないため、トランスポートの優先順をアプリケーションが決める |
 | §5.3 | 宛先アドレスのソートとファミリの交互配置 | 交互配置と重複除去を実装。RFC 6724 のソート、RTT / 利用履歴は解決器と将来の課題に委ねる |
-| §6 | 接続試行と Connection Attempt Delay | 実装。失敗時の前倒しは本実装の拡張 |
+| §6 | 接続試行と Connection Attempt Delay | 実装。直前に開始した試行の失敗では次を即座に開始し、それ以前の失敗ではタイマーを維持する |
 | §6.1 | 成功判定とタイマーの調整 | 成功判定は実装。接続途中の進捗に応じたタイマー延長は未実装 |
 | §6.2 | SVCB の ALPN に基づく試行の制限 | 対象外 |
 | §6.3 | SVCB 応答待ちの試行の保留 | 対象外 |
@@ -46,9 +46,19 @@ Determining successful connection establishment (§6.1)、Summary of Configurabl
 | §9 | 複数ネットワークとネットワーク変更 | 対象外 |
 | §10 | 設定可能な値 | 実装 (`happy_eyeballs::Config`。Sans I/O コアが保持する) |
 
-§6 は `Next Connection Attempt Timer` で次の試行を開始すると定める。本実装は、試行の失敗を
-観測したときに推奨最小値 (既定 100 ms) まで前倒しする。これは本実装の拡張であり、仕様の
-MUST である 10 ms の下限は守る。
+§6 は `Next Connection Attempt Timer` で次の試行を開始すると定め、あわせて 2 つの例外を
+置く。本実装はその両方を実装する。
+
+- 直前に開始した試行が明示的なエラー (到達不能なネットワーク、ICMP エラー、TCP RST など)
+  で失敗したときは、タイマーと 10 ms の下限を待たずに次の候補を開始し、タイマーを新しい
+  遅延で設定し直す (SHOULD)。候補の末尾に達していた場合はタイマーを止める
+- それより前に開始した試行が、より新しい試行の進行中に失敗したときは、タイマーをそのまま
+  走らせる
+
+10 ms の下限は「前の試行が進行中のとき」の MUST である。状態機械が失敗を受け取る時点で
+その試行はすでに終了しているため、本実装は失敗の要因 (経路エラー、TCP RST、タイムアウト)
+を区別せず、直前に開始した試行の失敗では次の候補を即座に開始する。要因ごとの区別が
+必要になった場合は、I/O アダプタが失敗の種別を判定して別のイベントとして渡す設計にする。
 
 ## 公開 API
 
@@ -97,8 +107,8 @@ MAY で示している一方、MSF は `q` を Native QUIC に限定している
 トランスポートごとに全アドレスを並べるため、先頭のトランスポートの全アドレスを試してから
 次のトランスポートへ進む。§6 はサービス優先度のグループについて「先頭グループのすべての
 候補を開始してから次のグループへ進む」と定め、アプリケーションの優先順についても同じ
-扱いを許している。失敗した試行の次は前倒しで開始するため、先頭トランスポートの全滅を
-待つ時間は短い。
+扱いを許している。直前に開始した試行が失敗すると次の候補を即座に開始するため、先頭
+トランスポートの全滅を待つ時間は短い。
 
 ## 試行のスケジュール
 
@@ -106,21 +116,24 @@ MAY で示している一方、MSF は `q` を Native QUIC に限定している
 - 以降の候補は `Next Connection Attempt Timer` で開始する。`Connection Attempt Delay` は
   既定 250 ms、推奨最小値 100 ms、推奨最大値 2 s、倍率 1 (§6 / §10)。値は
   `ConnectParams::happy_eyeballs` で変更できる
-- 試行が失敗したときは、次の候補の開始を前倒しする。ただし、直前の試行の開始から
-  `minimum_connection_attempt_delay` (既定 100 ms) 未満では開始しない。仕様の MUST である
-  10 ms も下限として守る。失敗が分かった時点で次の候補へ進み、250 ms を待たないためで
-  ある。前倒しの間隔には倍率を適用しない (倍率は通常のタイマーにだけ適用する)
+- 直前に開始した試行が明示的なエラーで失敗したときは、タイマーを待たずに次の候補を開始し、
+  タイマーをその時点から設定し直す。待つのは進行中の試行の結果だけである (§6)。この
+  経路には 10 ms の下限を課さない (同節が下限の適用を「前の試行が進行中のとき」に限って
+  いるため)
+- それより前に開始した試行が失敗したときは、より新しい試行が進行中であるため、タイマーを
+  変更しない (§6)。その失敗は勝敗の判定だけに使う
 - 既定の倍率 1 では、進行中の試行数が増えても遅延は一定である。
   `Connection Attempt Delay Multiplier` を 1 より大きくすると、進行中の試行が増えるたびに
   遅延が指数的に伸びる (§6)。ただし、基準値は `minimum_connection_attempt_delay` で
   切り上げられるため、仕様の例にある 50 ms の基準値を使うには最小値も 50 ms 以下に
   設定する必要がある
 
-Sans I/O コアの `Scheduler` は、最初の候補の `Start`、以降の `WaitUntil`、失敗時の
-前倒し、勝者の `Winner` を同期関数として返す。`tokio-moq` のアダプタが `Start` を
-`JoinSet` の独立タスクへ、`WaitUntil` を `tokio::time::sleep_until` へ変換する。各試行は
-独立した TLS / QUIC ハンドシェイクを持ち、鍵共有や QUIC の Initial パケットを候補間で
-再利用しない (§6)。0-RTT とセッション再開は使わない。
+Sans I/O コアの `Scheduler` は、最初の候補の `Start`、以降の `WaitUntil`、直前に開始した
+試行の失敗による即時の `Start`、勝者の `Winner` を同期関数として返す。`tokio-moq` の
+アダプタが `Start` を `JoinSet` の独立タスクへ、`WaitUntil` を
+`tokio::time::sleep_until` へ変換する。各試行は独立した TLS / QUIC ハンドシェイクを持ち、
+鍵共有や QUIC の Initial パケットを候補間で再利用しない (§6)。0-RTT とセッション再開は
+使わない。
 
 ## 成功判定と MOQT SETUP
 
@@ -190,8 +203,9 @@ WebTransport over HTTP/3 は CONNECT の途中で受信タスクを起動する�
 
 - `crates/happy-eyeballs` の単体テストで、アドレスファミリの交互配置、重複除去、
   トランスポート優先順、遅延の範囲、倍率の適用、設定値の丸めと極端な Duration、
-  最初の成功の採用、失敗時の前倒し、全滅時の候補優先エラー、候補が空の場合、
-  状態機械の不正なイベントを固定する
+  最初の成功の採用、直前に開始した試行の失敗による即時開始 (10 ms の下限を待たないこと
+  を含む)、それ以前の失敗でのタイマー維持、候補を使い切った後の進行中試行の待機、
+  全滅時の候補優先エラー、候補が空の場合、状態機械の不正なイベントを固定する
 - `pbt/tests/prop_happy_eyeballs.rs` で、アドレス集合の保存と設定の安全範囲を検査する
 - `lib.rs` の単体テストで、`Transport::parse("auto")`、`resolve_transport` と
   `candidate_transports` の `connection` ごとの候補集合を固定する

@@ -600,7 +600,7 @@ example 側の `crates/moq-sub` が `playout::buffer` と `playout::timeline` �
   (`refs/moq/draft-nandakumar-moq-qmux-moqt-00.txt`) は MOQT draft-16 を前提としており、
   同 draft の control stream (双方向 stream 0) は draft-ietf-moq-transport-23 §6.4.1
   (control stream は単方向) と矛盾する。本実装は QUIC version 1 との 1 対 1 の対応を採る
-- `--transport auto` は Happy Eyeballs v3 (draft-ietf-happy-happyeyeballs-v3-05) の
+- `--transport auto` は Happy Eyeballs v3 (draft-ietf-happy-happyeyeballs-v3-06) の
   Connection Attempts に従い、`connection` が無ければ `quic` → `wt-h3` → `qmux` → `wt-h2`、
   `connection=q` は `quic` だけ、`connection=wt` は `wt-h3` → `wt-h2` を競争する。
   `connection=q` で QMux を含めないのは draft-ietf-moq-msf-02 §11.1.1 が Native QUIC を

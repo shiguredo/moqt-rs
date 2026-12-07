@@ -6,7 +6,7 @@ QUIC / WebTransport over HTTP/3 / WebTransport over HTTP/2 / QMux の接続確�
 Sans I/O な `shiguredo_moqt::session::core::Session` を Tokio の I/O と結線する
 `MoqtClient` を提供する。`--url` の MOQT URI のパースは `shiguredo_moqt::moqt_uri` が、
 `--transport` の解釈はこのクレートが担う。`--transport auto` では、候補の経路を
-Happy Eyeballs v3 (draft-ietf-happy-happyeyeballs-v3-05) の考え方で競争させ、
+Happy Eyeballs v3 (draft-ietf-happy-happyeyeballs-v3-06) の考え方で競争させ、
 最初に確立した経路を使う。
 
 ネイティブ QUIC と WebTransport over HTTP/3 は tobi-quic を使う。tobi-quic は Linux /
@@ -112,16 +112,16 @@ scheme は RFC 3986 §3.1 に従い大文字小文字を区別しない (`MOQT:/
 
 ### Happy Eyeballs v3 による自動選択
 
-`--transport auto` は draft-ietf-happy-happyeyeballs-v3-05 の Connection Attempts (§6) に従う。
+`--transport auto` は draft-ietf-happy-happyeyeballs-v3-06 の Connection Attempts (§6) に従う。
 
 - 候補は経路の優先順に並べ、各経路のアドレスはアドレスファミリを交互にした順序にする
   (§5.3)。先頭のファミリのアドレスを 1 個並べたあと、もう一方のファミリのアドレスを
   1 個挟む (Preferred Address Family Count は既定 1、設定可能)
 - 最初の候補は即座に開始する。以降は Connection Attempt Delay (既定 250 ms、最小 100 ms、
   最大 2 s、倍率 1) ごとに次の候補を開始する (§6 / §10)
-- 試行が失敗したときは、次の候補の開始を前倒しする。ただし直前の試行の開始から
-  `minimum_connection_attempt_delay` (既定 100 ms) 未満では開始しない。仕様の MUST である
-  10 ms も下限として守る
+- 直前に開始した試行が明示的なエラー (到達不能なネットワーク、ICMP エラー、TCP RST など)
+  で失敗したときは、タイマーと 10 ms の下限を待たずに次の候補を開始する。それより前に
+  開始した試行が失敗したときは、より新しい試行が進行中であるためタイマーを維持する (§6)
 - いずれかの候補でトランスポートが確立した時点で、残りの試行をキャンセルする。成功判定は
   QUIC / TLS のハンドシェイクと、WebTransport の CONNECT およびプロトコル交渉までとする。
   MOQT の SETUP は勝者だけで交換する (§6.1 は成功判定をアプリケーションに委ねる)
@@ -141,7 +141,7 @@ Connection Attempt Delay などの値は `ConnectParams::happy_eyeballs`
 解釈 (§5.1 / §5.2 / §6.2 / §6.3) は `tokio::net::lookup_host` の解決結果を使うため対象外であり、
 アドレスファミリの優先順は OS の解決器に委ねる。0-RTT とセッション再開は使わない。
 
-一次資料は [`refs/happy/draft-ietf-happy-happyeyeballs-v3-05.txt`](../../refs/happy/draft-ietf-happy-happyeyeballs-v3-05.txt)
+一次資料は [`refs/happy/draft-ietf-happy-happyeyeballs-v3-06.txt`](../../refs/happy/draft-ietf-happy-happyeyeballs-v3-06.txt)
 に置く。設計の詳細は [`docs/happy-eyeballs.md`](../../docs/happy-eyeballs.md) を参照する。
 
 ### QUIC 実装

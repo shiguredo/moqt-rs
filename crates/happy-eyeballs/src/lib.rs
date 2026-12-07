@@ -2,7 +2,7 @@
 
 //! Happy Eyeballs v3 の接続候補スケジューラ
 //!
-//! draft-ietf-happy-happyeyeballs-v3-05 のうち、接続候補の並びと接続試行の開始時刻を
+//! draft-ietf-happy-happyeyeballs-v3-06 のうち、接続候補の並びと接続試行の開始時刻を
 //! 決める純粋な状態機械を提供する。I/O、DNS、ソケット、タイマー、非同期タスクは扱わない。
 //! 呼び出し側が単調増加の時刻 (ミリ秒) と試行結果を渡し、状態機械が次に開始する候補や
 //! 次回開始時刻を返す。
@@ -11,10 +11,10 @@
 //!   交互に並べる。本実装は解決器が返した順序をファミリ内の優先順として使い、先頭の
 //!   アドレスのファミリを優先する (Preferred Address Family Count は既定 1、設定可能)
 //! - §6 (Connection Attempts): 最初の候補を即座に開始し、以降は Connection Attempt Delay
-//!   (既定 250 ms、最小 100 ms、最大 2 s) ごとに開始する。試行の成功率を上げるため、
-//!   試行が失敗したときは次の候補の開始を前倒しする。ただし、直前の試行から
-//!   `minimum_connection_attempt_delay` (既定 100 ms、仕様の MUST である 10 ms を下限とする)
-//!   未満では開始しない
+//!   (既定 250 ms、最小 100 ms、最大 2 s) ごとに開始する。直前に開始した試行が明示的な
+//!   エラーで失敗したときは、タイマーと 10 ms の下限を待たずに次の候補を開始する
+//!   (SHOULD)。それより前に開始した試行が失敗したときは、より新しい試行が進行中で
+//!   あるためタイマーをそのまま走らせる
 //! - §6.1 (Determining successful connection establishment): 成功判定は呼び出し側が行う。
 //!   状態機械は試行の成功・失敗を受け取り、最初の成功を勝者として返す
 //!
@@ -34,19 +34,24 @@ pub mod scheduler;
 
 /// 連続する接続試行の開始間隔の絶対下限
 ///
-/// draft-ietf-happy-happyeyeballs-v3-05 §6: "a subsequent connection MUST NOT be started
-/// within 10 milliseconds of the previous attempt." 失敗による前倒しでもこの下限は破らない。
+/// draft-ietf-happy-happyeyeballs-v3-06 §6: "while a previous attempt is still in progress,
+/// a subsequent connection MUST NOT be started within 10 milliseconds of that attempt."
+///
+/// この下限は前の試行が進行中のときの制約である。直前に開始した試行が明示的なエラーで
+/// 失敗した場合は、同節がタイマーと 10 ms の下限を待たずに次の試行を開始すると定めており、
+/// その経路では下限を課さない。
 pub const HARD_MINIMUM_CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 
 /// 設定できる Connection Attempt Delay の安全上限
 ///
-/// 時刻の加算でオーバーフローしないための実装上の上限であり、draft-05 の推奨最大値
-/// (2 秒) より十分に大きい。60 秒を超える値は 60 秒に丸める。
+/// 時刻の加算でオーバーフローしないための実装上の上限であり、
+/// draft-ietf-happy-happyeyeballs-v3-06 §10 の推奨最大値 (2 秒) より十分に大きい。
+/// 60 秒を超える値は 60 秒に丸める。
 const MAXIMUM_ALLOWED_CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_secs(60);
 
 /// Happy Eyeballs v3 の設定
 ///
-/// draft-ietf-happy-happyeyeballs-v3-05 §10 (Summary of Configurable Values) の値を
+/// draft-ietf-happy-happyeyeballs-v3-06 §10 (Summary of Configurable Values) の値を
 /// 保持する。既定値は同節の推奨値である。仕様の範囲外の値と、実装の安全上限
 /// (60 秒) を超える値は [`Self::sanitized`] で丸める。
 #[derive(Debug, Clone, PartialEq)]
@@ -250,7 +255,7 @@ mod tests {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)
     }
 
-    /// 既定値は draft-05 §10 の推奨値である
+    /// 既定値は draft-ietf-happy-happyeyeballs-v3-06 §10 の推奨値である
     #[test]
     fn default_config_matches_draft_values() {
         let config = Config::default();

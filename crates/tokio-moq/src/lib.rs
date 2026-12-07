@@ -2,7 +2,7 @@
 //!
 //! `moq-pub` / `moq-sub` の両バイナリが共通で利用する QUIC / WebTransport over HTTP/3 /
 //! WebTransport over HTTP/2 / QMux のトランスポート層を提供する。`--transport auto` では
-//! 複数の経路を Happy Eyeballs v3 (draft-ietf-happy-happyeyeballs-v3-05) の手順で競争させる。
+//! 複数の経路を Happy Eyeballs v3 (draft-ietf-happy-happyeyeballs-v3-06) の手順で競争させる。
 //! URL の scheme は `moqt://` に統一し、トランスポートは [`Transport`] (`--transport`) で選ぶ。
 //! `--transport` を省略した場合は `--url` の MSF fragment の `connection` で決める
 //! ([`resolve_transport`])。
@@ -156,14 +156,14 @@ pub enum Transport {
     Qmux,
     /// 複数の経路を Happy Eyeballs v3 で競争させ、最初に確立した経路を使う
     ///
-    /// draft-ietf-happy-happyeyeballs-v3-05 の Connection Attempts (§6) に従い、候補を
+    /// draft-ietf-happy-happyeyeballs-v3-06 の Connection Attempts (§6) に従い、候補を
     /// Connection Attempt Delay でずらして開始し、最初にトランスポートが確立した候補を
     /// 採用する。候補は URL の `msf` fragment の `connection` とビルドで利用できる経路から
     /// 決める。
     ///
     /// - `connection` が無い場合: `quic`、`wt-h3`、`qmux`、`wt-h2` の順に競争する。
     ///   QUIC を TCP より優先し
-    ///   (draft-ietf-happy-happyeyeballs-v3-05 §3)、同一の QUIC 系では層の少ない
+    ///   (draft-ietf-happy-happyeyeballs-v3-06 §3)、同一の QUIC 系では層の少ない
     ///   native QUIC を先にする
     /// - `connection=q` の場合: `quic` だけを使う。draft-ietf-moq-msf-02 §11.1.1 は `q` に
     ///   Native QUIC を MUST で対応づけるため、QMux (TCP+TLS 上の QUIC 多重化) は候補に
@@ -892,7 +892,7 @@ pub struct ConnectParams<'a> {
     /// Happy Eyeballs v3 の設定
     ///
     /// [`Transport::Auto`] と、アドレスが複数ある場合の競争に使う。既定値は
-    /// draft-ietf-happy-happyeyeballs-v3-05 §10 の推奨値である。
+    /// draft-ietf-happy-happyeyeballs-v3-06 §10 の推奨値である。
     pub happy_eyeballs: happy_eyeballs::Config,
 }
 
@@ -906,9 +906,9 @@ pub struct ConnectParams<'a> {
 ///
 /// `params.transport` が [`Transport::Auto`] の場合は、URL の `msf` fragment の
 /// `connection` とビルドで利用できる経路から候補を展開し、Happy Eyeballs v3
-/// (draft-ietf-happy-happyeyeballs-v3-05) の手順で競争させる。候補の並びと成功判定は
+/// (draft-ietf-happy-happyeyeballs-v3-06) の手順で競争させる。候補の並びと成功判定は
 /// [`Transport::Auto`] の doc を参照する。競争の勝者だけで SETUP を交換するため、
-/// SETUP の失敗は別の候補へのフォールバックを起こさない (draft-ietf-happy-happyeyeballs-v3-05
+/// SETUP の失敗は別の候補へのフォールバックを起こさない (draft-ietf-happy-happyeyeballs-v3-06
 /// §6.1 は成功判定をアプリケーションに委ねる)。
 ///
 /// 証明書の検証方法は [`ConnectParams`] で決める。`cert` も `insecure` も指定されない
@@ -1039,7 +1039,7 @@ fn connection_requirements(url: &ServerUrl) -> Result<(bool, bool), TransportErr
 
 /// [`Transport::Auto`] を具体的なトランスポートの優先順へ展開する
 ///
-/// `connection` が無い場合は QUIC を TCP より優先し (draft-ietf-happy-happyeyeballs-v3-05 §3)、
+/// `connection` が無い場合は QUIC を TCP より優先し (draft-ietf-happy-happyeyeballs-v3-06 §3)、
 /// 同一の QUIC 系では層の少ない native QUIC を先にする。`connection=q` は
 /// draft-ietf-moq-msf-02 §11.1.1 が Native QUIC を MUST で要求するため `quic` だけにする
 /// (QMux は TCP+TLS 上で QUIC のストリーム操作を多重化する経路であり、Native QUIC ではない)。

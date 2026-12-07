@@ -73,7 +73,7 @@ where
     let mut tasks: JoinSet<(usize, Candidate<Transport>, Result<T, E>)> = JoinSet::new();
 
     loop {
-        // 前倒しや開始時刻の到来で、待たずにタイマーを処理できる場合
+        // 開始時刻の到来や、直前の試行の失敗による即時開始で、待たずに処理できる場合
         if let Some(at) = deadline {
             let now = now(started_at);
             if at <= now {

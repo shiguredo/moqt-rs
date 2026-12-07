@@ -2,6 +2,17 @@
 //!
 //! 時刻は呼び出し側が渡す単調増加のミリ秒だけを使う。状態機械は現在時刻を読まず、
 //! ソケット、タイマー、タスクを所有しない。
+//!
+//! 失敗時の挙動は draft-ietf-happy-happyeyeballs-v3-06 §6 に従う。直前に開始した試行が
+//! 明示的なエラーで失敗したときは、`Next Connection Attempt Timer` と 10 ms の下限を
+//! 待たずに次の候補を開始する。それより前に開始した試行が失敗したときは、より新しい
+//! 試行が進行中であるためタイマーをそのまま走らせる。
+//!
+//! 同節の 10 ms の下限は「前の試行が進行中のとき」の MUST である。呼び出し側が
+//! [`Event::Failed`] を渡す時点でその試行はすでに終了しており、進行中の試行は無いものとして
+//! 扱えるため、本実装は失敗の要因 (経路エラー、TCP RST、タイムアウト) を区別せず、直前に
+//! 開始した試行の失敗では次の候補を即座に開始する。要因ごとの区別が必要になった場合は、
+//! 呼び出し側が失敗の種別を判定して別のイベントとして渡す設計にする。
 
 use alloc::vec::Vec;
 use core::time::Duration;
@@ -44,6 +55,11 @@ pub enum Event {
         index: usize,
     },
     /// 候補のトランスポート確立に失敗した
+    ///
+    /// ローカルの経路エラー (到達不能なネットワーク、ICMP エラー) や TCP RST など、
+    /// 明示的なエラーで試行が終わったことを表す。draft-ietf-happy-happyeyeballs-v3-06 §6 は、
+    /// 直前に開始した試行がこの形で失敗したときに次の試行をタイマーより先に開始すること
+    /// (SHOULD) と、それより前に開始した試行の失敗ではタイマーを維持することを定める。
     Failed {
         /// 失敗した候補のインデックス
         index: usize,
@@ -141,7 +157,6 @@ pub struct Scheduler<C> {
     next_index: usize,
     in_flight: usize,
     next_start_at: Option<Timestamp>,
-    last_start: Option<Timestamp>,
     best_failure: Option<usize>,
 }
 
@@ -163,7 +178,6 @@ impl<C: Copy> Scheduler<C> {
             next_index: 0,
             in_flight: 0,
             next_start_at: None,
-            last_start: None,
             best_failure: None,
         }
     }
@@ -228,7 +242,6 @@ impl<C: Copy> Scheduler<C> {
         self.states[index] = AttemptState::InFlight;
         self.next_index += 1;
         self.in_flight += 1;
-        self.last_start = Some(now);
         self.schedule_next(now);
         Some(Action::Start {
             index,
@@ -295,32 +308,20 @@ impl<C: Copy> Scheduler<C> {
             });
         }
 
-        if self.next_index < self.candidates.len() {
-            self.accelerate_next_start(now);
-            let deadline = self
-                .next_start_at
-                .expect("待機中の候補には開始期限があること");
-            return Ok(Action::WaitUntil { deadline });
+        // draft-ietf-happy-happyeyeballs-v3-06 §6: 直前に開始した試行が明示的なエラーで
+        // 失敗したときは、タイマーと 10 ms の下限を待たずに次の候補を開始し、タイマーを
+        // 新しい遅延で設定し直す。候補の末尾に達していた場合はタイマーを止める
+        // (`start_next` が `next_start_at` を `None` にする)。
+        if self.next_index.checked_sub(1) == Some(index) {
+            return Ok(self.start_next(now).unwrap_or(Action::None));
         }
 
-        self.next_start_at = None;
-        Ok(Action::None)
-    }
-
-    /// 失敗を観測したため、次の候補の開始を前倒しする
-    fn accelerate_next_start(&mut self, now: Timestamp) {
-        if self.next_index >= self.candidates.len() {
-            return;
+        // より新しい試行が進行中に、それより前に開始した試行が失敗した場合は、タイマーを
+        // そのまま走らせる (同節)。失敗した試行の結果は勝敗の判定にだけ使う。
+        match self.next_start_at {
+            Some(deadline) => Ok(Action::WaitUntil { deadline }),
+            None => Ok(Action::None),
         }
-        let Some(last_start) = self.last_start else {
-            return;
-        };
-        let earliest = last_start.saturating_add(self.config.minimum_connection_attempt_delay);
-        let when = earliest.max(now);
-        self.next_start_at = Some(match self.next_start_at {
-            Some(current) => current.min(when),
-            None => when,
-        });
     }
 
     /// 候補が進行中であることを確認する
@@ -412,13 +413,20 @@ mod tests {
         assert_eq!(scheduler.next_deadline(), None);
     }
 
-    /// 失敗を観測すると次の開始を最小遅延まで前倒しする
+    /// 直前に開始した試行の失敗では、タイマーを待たずに次の候補を開始する
+    ///
+    /// draft-ietf-happy-happyeyeballs-v3-06 §6: "If the most recently started connection
+    /// attempt fails with an explicit error before the Next Connection Attempt Timer fires
+    /// ..., the client SHOULD start the next connection attempt immediately without waiting
+    /// for the timer or the 10-millisecond lower bound"。
     #[test]
-    fn failure_accelerates_next_start() {
-        let mut scheduler = Scheduler::new(&groups(2), config());
+    fn failure_of_the_latest_attempt_starts_the_next_immediately() {
+        let mut scheduler = Scheduler::new(&groups(3), config());
         scheduler
             .start(Timestamp::from_millis(0))
             .expect("start の呼び出しに成功すること");
+        assert_eq!(scheduler.next_deadline(), Some(Timestamp::from_millis(250)));
+
         let action = scheduler
             .handle(Event::Failed {
                 index: 0,
@@ -427,17 +435,35 @@ mod tests {
             .expect("failed イベントの処理に成功すること");
         assert_eq!(
             action,
-            Action::WaitUntil {
-                deadline: Timestamp::from_millis(100)
-            }
+            Action::Start {
+                index: 1,
+                candidate: Candidate {
+                    transport: 0,
+                    addr: addr(2)
+                }
+            },
+            "直前に開始した試行の失敗では待たずに次を開始すること"
         );
-        assert_eq!(scheduler.next_deadline(), Some(Timestamp::from_millis(100)));
+        // タイマーは新しい開始時刻から設定し直す
+        assert_eq!(scheduler.next_deadline(), Some(Timestamp::from_millis(270)));
+    }
 
+    /// 直前の試行が失敗した直後でも 10 ms の下限を待たない
+    ///
+    /// 同節はタイマーと 10 ms の下限の両方を待たないと定める。下限は「前の試行が進行中の
+    /// とき」の制約であり、直前に開始した試行が失敗した場合は適用されない。
+    #[test]
+    fn failure_of_the_latest_attempt_ignores_the_hard_minimum_delay() {
+        let mut scheduler = Scheduler::new(&groups(2), config());
+        scheduler
+            .start(Timestamp::from_millis(0))
+            .expect("start の呼び出しに成功すること");
         let action = scheduler
-            .handle(Event::Timer {
-                now: Timestamp::from_millis(100),
+            .handle(Event::Failed {
+                index: 0,
+                now: Timestamp::from_millis(1),
             })
-            .expect("timer イベントの処理に成功すること");
+            .expect("failed イベントの処理に成功すること");
         assert_eq!(
             action,
             Action::Start {
@@ -445,6 +471,81 @@ mod tests {
                 candidate: Candidate {
                     transport: 0,
                     addr: addr(2)
+                }
+            },
+            "10 ms の下限を待たずに開始すること"
+        );
+    }
+
+    /// より新しい試行の進行中に古い試行が失敗しても、タイマーを変えない
+    ///
+    /// 同節: "When an earlier attempt fails while a more recent attempt is still in
+    /// progress, the timer continues running normally."。
+    #[test]
+    fn failure_of_an_earlier_attempt_keeps_the_timer() {
+        let mut scheduler = Scheduler::new(&groups(3), config());
+        scheduler
+            .start(Timestamp::from_millis(0))
+            .expect("start の呼び出しに成功すること");
+        scheduler
+            .handle(Event::Timer {
+                now: Timestamp::from_millis(250),
+            })
+            .expect("timer イベントの処理に成功すること");
+        assert_eq!(scheduler.next_deadline(), Some(Timestamp::from_millis(500)));
+
+        // 直前の開始は index 1 であるため、index 0 の失敗ではタイマーを動かさない
+        let action = scheduler
+            .handle(Event::Failed {
+                index: 0,
+                now: Timestamp::from_millis(260),
+            })
+            .expect("failed イベントの処理に成功すること");
+        assert_eq!(
+            action,
+            Action::WaitUntil {
+                deadline: Timestamp::from_millis(500)
+            },
+            "古い試行の失敗ではタイマーを維持すること"
+        );
+        assert_eq!(scheduler.next_deadline(), Some(Timestamp::from_millis(500)));
+    }
+
+    /// 候補を使い切った後に直前に開始した試行が失敗しても、進行中の試行を待つ
+    #[test]
+    fn failure_after_the_last_candidate_waits_for_the_remaining_attempt() {
+        let mut scheduler = Scheduler::new(&groups(2), config());
+        scheduler
+            .start(Timestamp::from_millis(0))
+            .expect("start の呼び出しに成功すること");
+        scheduler
+            .handle(Event::Timer {
+                now: Timestamp::from_millis(250),
+            })
+            .expect("timer イベントの処理に成功すること");
+        let action = scheduler
+            .handle(Event::Failed {
+                index: 1,
+                now: Timestamp::from_millis(260),
+            })
+            .expect("failed イベントの処理に成功すること");
+        assert_eq!(
+            action,
+            Action::None,
+            "進行中の試行が残っていれば全滅にしないこと"
+        );
+        assert_eq!(scheduler.next_deadline(), None);
+
+        let action = scheduler
+            .handle(Event::Succeeded { index: 0 })
+            .expect("succeeded イベントの処理に成功すること");
+        assert_eq!(
+            action,
+            Action::Winner {
+                index: 0,
+                candidate: Candidate {
+                    transport: 0,
+                    addr: addr(1)
                 }
             }
         );
@@ -491,11 +592,6 @@ mod tests {
                 now: Timestamp::from_millis(20),
             })
             .expect("failed イベントの処理に成功すること");
-        scheduler
-            .handle(Event::Timer {
-                now: Timestamp::from_millis(100),
-            })
-            .expect("timer イベントの処理に成功すること");
         let action = scheduler
             .handle(Event::Failed {
                 index: 1,
