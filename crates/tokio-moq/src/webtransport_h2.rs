@@ -1049,14 +1049,20 @@ impl WtH2RecvStream {
                         }
                         // 空の FIN はデータを挟まず、次の反復で終端として返す。
                     }
-                    Some(StreamPacket::Reset { error_code }) => {
-                        // WT_RESET_STREAM は Reliable Size も運ぶが (draft-ietf-webtrans-http2-16
-                        // §6.2)、`WtEvent::StreamReset` には現れないため `None` にする
-                        // (over HTTP/2 の WT_RESET_STREAM は MOQT §12.5 のコードをそのまま運ぶため
-                        // エラーコードは常にある。HTTP/3 のような code space の remap は不要)
+                    Some(StreamPacket::Reset {
+                        error_code,
+                        reliable_size,
+                    }) => {
+                        // draft-ietf-webtrans-http2-16 §6.2: WT_RESET_STREAM は Reliable Size を
+                        // 運び、送信側が WT_STREAM で送った総バイト数と一致する (MUST)。
+                        // over HTTP/2 の WT stream data は MOQT data stream のバイトそのもので
+                        // (HTTP/3 のようなストリームヘッダーは無い)、Reliable Size は MOQT の
+                        // data stream のバイト数と等しい。over HTTP/2 の WT_RESET_STREAM は
+                        // MOQT §12.5 のコードをそのまま運ぶため、エラーコードは常にある
+                        // (HTTP/3 のような code space の remap は不要)。
                         let end = RequestStreamEnd::Reset {
                             error_code: Some(error_code),
-                            reliable_size: None,
+                            reliable_size: Some(reliable_size),
                         };
                         self.terminal = Some(end);
                         return Ok(RecvChunk::End(end));
@@ -1152,7 +1158,14 @@ enum StreamPacket {
     /// データ (FIN 付きの場合がある)
     Data { data: BufferedRecvData, fin: bool },
     /// peer からの reset
-    Reset { error_code: u64 },
+    Reset {
+        /// WT_RESET_STREAM が運んだ Application Protocol Error Code
+        error_code: u64,
+        /// WT_RESET_STREAM が運んだ Reliable Size (draft-ietf-webtrans-http2-16 §6.2)
+        ///
+        /// 送信側が WT_STREAM で送った総バイト数と一致する (MUST)。
+        reliable_size: u64,
+    },
 }
 
 /// 受信バッファに滞留しているデータと、データを読み取り・破棄したときのクレジットの通知先
@@ -1667,9 +1680,13 @@ impl DriverState {
             WtEvent::StreamReset {
                 stream_id,
                 error_code,
+                reliable_size,
             } => {
                 if let Some(state) = self.streams.remove(&stream_id) {
-                    let _ = state.tx.send(StreamPacket::Reset { error_code });
+                    let _ = state.tx.send(StreamPacket::Reset {
+                        error_code,
+                        reliable_size,
+                    });
                 }
                 self.stop_sending_sent.remove(&stream_id);
                 Ok(true)
@@ -3763,6 +3780,10 @@ mod tests {
                         remaining -= stream_remaining;
                         continue;
                     }
+                    // draft-ietf-webtrans-http2-16 §6.2: WT_RESET_STREAM の Reliable Size は
+                    // 送信側がそのストリームで送った総バイト数と一致する (MUST) ため、
+                    // 受信したバイト数の累計と比較する。
+                    let mut received_on_stream = 0u64;
                     while stream_remaining > 0 {
                         let RecvChunk::Data(data) =
                             stream.recv_chunk().await.expect("データを読めること")
@@ -3772,6 +3793,7 @@ mod tests {
                         assert!(data.iter().all(|&byte| byte == 0x5a));
                         stream_remaining -= data.len() as u64;
                         remaining -= data.len() as u64;
+                        received_on_stream += data.len() as u64;
                     }
                     if reset_and_drop {
                         // 1 本目では受信済みデータに続いてピアの reset が届く。
@@ -3779,7 +3801,7 @@ mod tests {
                             stream.recv_chunk().await.expect("reset を受信できること"),
                             RecvChunk::End(RequestStreamEnd::Reset {
                                 error_code: Some(CREDIT_TEST_RESET),
-                                reliable_size: None,
+                                reliable_size: Some(received_on_stream),
                             })
                         );
                     }

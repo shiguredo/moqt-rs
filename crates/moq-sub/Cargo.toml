@@ -16,7 +16,7 @@ moq-codec = { path = "../moq-codec" }
 # 映像プレイヤー (メインスレッド実行)
 raw_player = "2026.3"
 # AV1 デコーダのエラー型 (デコード処理は moq-codec)
-shiguredo_dav1d = "2026.3"
+shiguredo_dav1d = "2026.4.0-canary.0"
 # VP8 / VP9 デコーダ (libvpx)。Windows は x86_64-pc-windows-msvc のみ対応する
 shiguredo_libvpx = "2026.2.0-canary.3"
 # MOQT 本体 (ローカル参照)
@@ -50,7 +50,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 # テストで WebTransport の終了コード (ErrorCode::AlpnError) を使う
-shiguredo_http3 = "2026.1.0-canary.14"
+shiguredo_http3 = "2026.1.0-canary.16"
 # テストで tokio の時計を止める (start_paused / advance) ため test-util を有効にする。
 # full は通常依存で有効なため、ここでは足りない feature だけを足す
 tokio = { version = "1.54", features = ["test-util"] }
@@ -64,6 +64,6 @@ tokio-moq = { path = "../tokio-moq", features = ["test-support"] }
 shiguredo_audio_toolbox = "2026.2.0-canary.2"
 # H.264 / H.265 ハードウェアデコーダのエラー型 (Apple Video Toolbox、デコード処理は moq-codec)
 # 2026.1.1 は NV12 入力の UV プレーンの大きさをバイト数とピクセル数で比較する不具合があり、
-# 同じ workspace の moq-pub のエンコードが失敗するため、修正が入った canary を使う
+# 同じ workspace の moq-pub のエンコードが失敗するため、修正が入った 2026.2.0 を使う
 # (workspace では shiguredo_video_toolbox が 1 つのバージョンに解決される)
-shiguredo_video_toolbox = "2026.2.0-canary.4"
+shiguredo_video_toolbox = "2026.2.0"

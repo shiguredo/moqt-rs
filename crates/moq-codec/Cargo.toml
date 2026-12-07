@@ -11,7 +11,7 @@ publish = false
 # 時雨堂クレート
 
 # AV1 デコーダ (dav1d)
-shiguredo_dav1d = "2026.3"
+shiguredo_dav1d = "2026.4.0-canary.0"
 # Opus デコーダ
 shiguredo_opus = "2026.4"
 
@@ -19,4 +19,4 @@ shiguredo_opus = "2026.4"
 # H.264 / H.265 ハードウェアデコーダ (Apple Video Toolbox)
 # workspace では shiguredo_video_toolbox が 1 つのバージョンに解決されるため、
 # moq-pub / moq-sub と同じバージョン指定にする
-shiguredo_video_toolbox = "2026.2.0-canary.4"
+shiguredo_video_toolbox = "2026.2.0"

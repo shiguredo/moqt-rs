@@ -1050,6 +1050,10 @@ pub enum RequestStreamEnd {
         /// この節番号・規則は draft 由来であり将来 draft 改版で変わる可能性がある。
         error_code: Option<u64>,
         /// RESET_STREAM_AT の reliable size (`None` は RESET_STREAM)
+        ///
+        /// WebTransport over HTTP/2 は STREAM 系のデータを capsule で運ぶため、QUIC の
+        /// RESET_STREAM_AT に対応する `WT_RESET_STREAM` capsule が常に Reliable Size を
+        /// 運ぶ (draft-ietf-webtrans-http2-16 §6.2) ため、受信側は常に `Some` になる。
         reliable_size: Option<u64>,
     },
 }
