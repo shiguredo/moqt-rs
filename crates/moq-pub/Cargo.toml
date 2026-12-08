@@ -12,6 +12,8 @@ publish = false
 
 # Happy Eyeballs v3 の設定値
 happy-eyeballs = { path = "../happy-eyeballs" }
+# 共有する CENC の暗号化と復号
+moq-cenc = { path = "../moq-cenc" }
 # 共有する codec デコーダ (AV1 / H.264 / H.265 / Opus)
 moq-codec = { path = "../moq-codec" }
 # 疑似キャプチャ用 2D ベクターグラフィックス

@@ -29,5 +29,6 @@ mod encoder;
 mod fake_audio_capture;
 mod fake_capture;
 mod group_id;
+mod locmaf_packaging;
 mod mp4;
 mod stream_writer;

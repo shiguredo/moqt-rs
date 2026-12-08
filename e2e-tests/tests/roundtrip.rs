@@ -384,6 +384,79 @@ fn start_cmaf_publisher(url: &str, transport: &str, namespace: &str) -> Publishe
     spawn_publisher(config)
 }
 
+/// ライブ入力の LOCMAF 音声を ClearKey で暗号化して配信する publisher を起動する
+///
+/// 映像キャプチャと映像エンコーダは開かない。音声は疑似キャプチャの 20 ms フレームを Opus で
+/// エンコードし、1 フレーム = 1 Object = 1 Group の LOCMAF として送出する。鍵は開発用の
+/// 固定値であり、E2E テストの中だけで使う。
+fn start_live_locmaf_clearkey_audio_publisher(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+    clear_key: &str,
+) -> Publisher {
+    let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    let mut args = vec![
+        "--url",
+        url.as_str(),
+        "--transport",
+        transport,
+        "--fake-capture-device",
+        "--no-video",
+        "--packaging",
+        "locmaf",
+        "--clear-key",
+        clear_key,
+    ];
+    // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
+    if e2e_insecure() {
+        args.push("--insecure");
+    }
+    let config = moq_pub::cli::parse_args(&args)
+        .expect("publisher のオプションを解釈できること")
+        .expect("publisher の設定が返ること");
+
+    spawn_publisher(config)
+}
+
+/// ライブ入力の LOCMAF 映像を ClearKey で暗号化して配信する publisher を起動する
+///
+/// 疑似キャプチャの映像を VP9 でエンコードし、1 フレーム = 1 Object = 1 Group の LOCMAF
+/// として送出する。音声は扱わない。VP9 は VP9 binding の subsample 暗号化の規則で
+/// 暗号化される。鍵は開発用の固定値であり、E2E テストの中だけで使う。
+fn start_live_locmaf_clearkey_video_publisher(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+    clear_key: &str,
+    video_codec: &str,
+) -> Publisher {
+    let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    let mut args = vec![
+        "--url",
+        url.as_str(),
+        "--transport",
+        transport,
+        "--fake-capture-device",
+        "--no-audio",
+        "--video-codec",
+        video_codec,
+        "--packaging",
+        "locmaf",
+        "--clear-key",
+        clear_key,
+    ];
+    // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
+    if e2e_insecure() {
+        args.push("--insecure");
+    }
+    let config = moq_pub::cli::parse_args(&args)
+        .expect("publisher のオプションを解釈できること")
+        .expect("publisher の設定が返ること");
+
+    spawn_publisher(config)
+}
+
 /// 音声だけを datagram で配信する publisher を起動する
 ///
 /// 音声は既定で OBJECT_DATAGRAM 配送になる
@@ -1223,6 +1296,22 @@ async fn start_subscriber(
     publisher: &mut Publisher,
     track: TestTrack,
 ) -> Subscriber {
+    start_subscriber_inner(url, transport, namespace, mp4_path, publisher, track, None).await
+}
+
+/// 暗号化された LOCMAF の track を復号する鍵を指定して subscriber を起動する
+///
+/// 通常の [`start_subscriber`] は `--clear-key` を渡さない。この関数は ClearKey で保護された
+/// ライブ LOCMAF の往復テストだけが使う。
+async fn start_subscriber_inner(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+    mp4_path: &std::path::Path,
+    publisher: &mut Publisher,
+    track: TestTrack,
+    clear_key: Option<&str>,
+) -> Subscriber {
     let deadline = Instant::now() + READY_TIMEOUT;
     let mp4_path = mp4_path.to_string_lossy().to_string();
     let url = msf_url(url, namespace, MSF_TRACK_NAME);
@@ -1241,6 +1330,9 @@ async fn start_subscriber(
             args.push(disabled_track);
         }
         args.extend_from_slice(&["--mp4", &mp4_path]);
+        if let Some(clear_key) = clear_key {
+            args.extend_from_slice(&["--clear-key", clear_key]);
+        }
         // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
         if e2e_insecure() {
             args.push("--insecure");
@@ -2269,6 +2361,205 @@ async fn publish_and_subscribe_locmaf_audio_roundtrip() {
     assert!(
         mp4_size > 0,
         "LOCMAF の音声が MP4 に保存されていること: {mp4_size} バイト"
+    );
+
+    // 5. どちらも graceful shutdown で正常終了する
+    subscriber.stop().await;
+    publisher.stop().await;
+}
+
+/// relay を介したライブ LOCMAF 映像の ClearKey 往復を検証する
+///
+/// publisher は疑似キャプチャの映像を VP9 でエンコードし、VP9 binding の subsample の
+/// 規則で暗号化した LOCMAF を送出する。subscriber は `--clear-key` で復号してデコードし、
+/// 暗号化された sample を fragmented MP4 に録画する。VP9 を選ぶのは、暗号化と復号の
+/// 経路が H.264 / H.265 の NAL 走査とは独立しているためである。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_live_locmaf_clearkey_video_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("live-locmaf-clearkey-video");
+    let dir = WorkDir::new("live-locmaf-clearkey-video");
+    let mp4_path = dir.path().join("subscriber-live-locmaf-clearkey-video.mp4");
+    let clear_key = "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
+
+    // 1. publisher を起動して、暗号化した LOCMAF 映像の PUBLISH を完了させる
+    let mut publisher =
+        start_live_locmaf_clearkey_video_publisher(&url, &transport, &namespace, clear_key, "vp9");
+
+    // 2. subscriber を起動し、catalog の locmaf の映像 track を鍵で復号させる
+    let subscriber = start_subscriber_inner(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Video,
+        Some(clear_key),
+    )
+    .await;
+    assert_eq!(
+        subscriber.first_frame_size,
+        Some(VIDEO_SIZE),
+        "復号した映像を catalog の解像度でデコードできること"
+    );
+
+    // 3. 復号した映像フレームを受け取り続ける
+    let mut received: u64 = 1;
+    let mut last_received = Instant::now();
+    let deadline = Instant::now() + STREAM_DURATION;
+    while Instant::now() < deadline {
+        match tokio::task::block_in_place(|| {
+            subscriber.frames.recv_timeout(Duration::from_millis(500))
+        }) {
+            Ok(_frame) => {
+                received += 1;
+                last_received = Instant::now();
+                // 表示側と同じように待ちフレーム数を減らす
+                subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, subscriber.task).await;
+                panic!(
+                    "ClearKey の映像フレームのチャネルが閉じました (pipeline が終了しました): received={received}, result={result:?}"
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    assert!(
+        received >= MIN_FRAMES,
+        "ClearKey の映像フレームを継続して受信できること: received={received}"
+    );
+    assert!(
+        last_received.elapsed() < LAST_FRAME_TIMEOUT,
+        "配信の終了間際まで映像フレームが届くこと: 最後の受信から {:?} (received={received})",
+        last_received.elapsed()
+    );
+
+    // 4. 受信した映像が MP4 に保存されている
+    let mp4_size = std::fs::metadata(&mp4_path)
+        .expect("MP4 ファイルが作成されていること")
+        .len();
+    assert!(
+        mp4_size > 0,
+        "MP4 に映像が保存されていること: {mp4_size} バイト"
+    );
+
+    // 5. どちらも graceful shutdown で正常終了する
+    subscriber.stop().await;
+    publisher.stop().await;
+}
+
+/// relay を介したライブ LOCMAF 音声の ClearKey 往復を検証する
+///
+/// publisher は疑似キャプチャの音声を Opus でエンコードし、full-sample で暗号化した
+/// LOCMAF を送出する。subscriber は `--clear-key` で復号してデコードし、暗号化された
+/// sample を fragmented MP4 に録画する。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("live-locmaf-clearkey-audio");
+    let dir = WorkDir::new("live-locmaf-clearkey-audio");
+    let mp4_path = dir.path().join("subscriber-live-locmaf-clearkey-audio.mp4");
+    let clear_key = "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
+
+    // 1. publisher を起動して、暗号化した LOCMAF 音声の PUBLISH を完了させる
+    let mut publisher =
+        start_live_locmaf_clearkey_audio_publisher(&url, &transport, &namespace, clear_key);
+
+    // 2. subscriber を起動し、catalog の locmaf の音声 track を鍵で復号させる
+    let subscriber = start_subscriber_inner(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Audio,
+        Some(clear_key),
+    )
+    .await;
+    assert_eq!(
+        subscriber.first_audio_params,
+        Some((AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)),
+        "復号した音声を catalog の samplerate と channelConfig でデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_timestamp_kind,
+        Some(TimestampKind::MediaTime),
+        "LOCMAF の音声は TIMESTAMP を載せないため sample の DTS 由来の時刻で届くこと"
+    );
+
+    // 3. 復号した音声フレームを受け取り続ける
+    let mut received: u64 = 1;
+    let mut first_pts: Option<i64> = None;
+    let mut last_pts: Option<i64> = None;
+    let mut last_received = Instant::now();
+    let deadline = Instant::now() + STREAM_DURATION;
+    while Instant::now() < deadline {
+        match tokio::task::block_in_place(|| {
+            subscriber
+                .audio_frames
+                .recv_timeout(Duration::from_millis(500))
+        }) {
+            Ok(frame) => {
+                received += 1;
+                last_received = Instant::now();
+                assert_eq!(
+                    frame.timestamp_kind,
+                    TimestampKind::MediaTime,
+                    "LOCMAF の音声フレームは壁時計ではなくメディア時刻で届くこと"
+                );
+                if first_pts.is_none() {
+                    first_pts = Some(frame.pts_us);
+                }
+                if let Some(previous) = last_pts {
+                    assert!(
+                        frame.pts_us >= previous,
+                        "音声の PTS が巻き戻らないこと: {previous} -> {}",
+                        frame.pts_us
+                    );
+                }
+                last_pts = Some(frame.pts_us);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, subscriber.task).await;
+                panic!(
+                    "ClearKey の音声フレームのチャネルが閉じました (pipeline が終了しました): received={received}, result={result:?}"
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    assert!(
+        received >= MIN_AUDIO_FRAMES,
+        "ClearKey の音声フレームを継続して受信できること: received={received}"
+    );
+    assert!(
+        last_received.elapsed() < LAST_FRAME_TIMEOUT,
+        "配信の終了間際まで ClearKey の音声フレームが届くこと: 最後の受信から {:?} (received={received}, publisher_finished={})",
+        last_received.elapsed(),
+        publisher.is_finished()
+    );
+    let span_us = last_pts.expect("音声フレームの PTS を観測していること")
+        - first_pts.expect("音声フレームの PTS を観測していること");
+    assert!(
+        span_us >= 1_000_000,
+        "音声の PTS が 1 秒以上進むこと: {span_us}us (received={received})"
+    );
+
+    // 4. 復号して再生しても、録画は暗号化された sample のまま保存される
+    let mp4_size = std::fs::metadata(&mp4_path)
+        .expect("ClearKey の音声の MP4 ファイルが作成されていること")
+        .len();
+    assert!(
+        mp4_size > 0,
+        "ClearKey の音声が MP4 に保存されていること: {mp4_size} バイト"
     );
 
     // 5. どちらも graceful shutdown で正常終了する

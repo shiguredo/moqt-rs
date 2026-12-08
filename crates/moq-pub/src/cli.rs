@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use moq_cenc::key::ClearKey;
 use shiguredo_moqt::message::common::TrackNamespace;
 use shiguredo_moqt::moqt_uri::{ServerUrl, parse_url};
 use shiguredo_moqt::msf::{MSF_CATALOG_TRACK_NAME, StreamMapping};
@@ -77,6 +78,8 @@ pub enum Packaging {
     Loc,
     /// CMAF packaging (draft-ietf-moq-cmsf-01)
     Cmaf,
+    /// LOCMAF packaging (draft-einarsson-moq-locmaf-02)
+    Locmaf,
 }
 
 impl Packaging {
@@ -85,8 +88,9 @@ impl Packaging {
         match value {
             "loc" => Ok(Self::Loc),
             "cmaf" => Ok(Self::Cmaf),
+            "locmaf" => Ok(Self::Locmaf),
             other => Err(format!(
-                "unknown packaging '{other}' (expected loc or cmaf)"
+                "unknown packaging '{other}' (expected loc, cmaf, or locmaf)"
             )),
         }
     }
@@ -244,6 +248,10 @@ pub struct Config {
     /// 映像 track に適用する。値はカタログとして全購読者に配信されるため、認証トークン
     /// などを含む URL を指定しないこと。ログとエラーメッセージには値を出さない。
     pub drm_cert_url: Option<String>,
+    /// ClearKey で LOCMAF を暗号化する鍵 (`--clear-key`)
+    ///
+    /// 開発用途に限る。鍵は argv に残るため、ログとエラーメッセージには出さない。
+    pub clear_key: Option<ClearKey>,
     /// LOC packaging の Object を MOQT Stream へ割り当てるモード
     ///
     /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping): `group` は 1 Group を
@@ -826,6 +834,28 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         .take(&mut args)
         .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
 
+    let clear_key_value: Option<String> = noargs::opt("clear-key")
+        .ty("KID:KEY")
+        .doc(
+            "Encrypt the published LOCMAF tracks with ClearKey. KID and KEY are 32 hexadecimal \
+             digits separated by ':' (a hyphenated KID is also accepted). Requires \
+             --packaging locmaf. Development use only: the key is visible in the process list \
+             and is never written to the logs",
+        )
+        .take(&mut args)
+        .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
+    let clear_key = match clear_key_value {
+        Some(value) => Some(ClearKey::parse(&value).map_err(|e| {
+            noargs::Error::other(
+                &args,
+                format!(
+                    "--clear-key must be KID:KEY with 32 hexadecimal digits (a hyphenated KID is also accepted): {e}"
+                ),
+            )
+        })?),
+        None => None,
+    };
+
     let drm_cert_url: Option<String> = noargs::opt("drm-cert-url")
         .ty("URL")
         .doc(
@@ -856,14 +886,15 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         }
     })?;
 
-    // `locmaf` は `--input-cmaf` / `--input-cmaf-audio` が固定する packaging であり、
-    // `--packaging` の値集合には含めない (LOCMAF は入力から CMAF Header を取るため)
+    // LOCMAF は `--input-cmaf` / `--input-cmaf-audio` でも選ばれるが、ライブ入力から
+    // 組み立てるときは `--packaging locmaf` を明示する
     let packaging_opt = noargs::opt("packaging")
         .ty("TYPE")
         .doc(
-            "Media packaging (loc | cmaf; default loc). cmaf sends one sample per Object as a \
-             CMAF chunk (moof + mdat) and carries the CMAF Header in the catalog initDataList. \
-             Cannot be used with --input-cmaf / --input-cmaf-audio (LOCMAF)",
+            "Media packaging (loc | cmaf | locmaf; default loc). cmaf sends one sample per \
+             Object as a CMAF chunk (moof + mdat). locmaf sends the same sample as a LOCMAF \
+             Object and carries the CMAF Header in the catalog initDataList. Cannot be used \
+             with --input-cmaf / --input-cmaf-audio (those inputs already select LOCMAF)",
         )
         .default("loc")
         .take(&mut args);
@@ -880,7 +911,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
     // LOCMAF と cmaf の音声は常に subgroup 配送であり、datagram を使わない。
     // cmaf では Subgroup 0 に置く MUST があるため (draft-ietf-moq-msf-02 §6)、
     // `--audio-subgroup` の指定がなくても subgroup で送る
-    let audio_datagram = !audio_subgroup && !cmaf_audio && packaging != Packaging::Cmaf;
+    let audio_datagram = !audio_subgroup && !cmaf_audio && packaging == Packaging::Loc;
 
     // 音声の CMAF 入力と MP4 の入力は排他である。`--input-mp4` の検証は映像の有効を
     // 前提にするため、`--input-cmaf-audio` が映像を無効にした状態で先に評価されると
@@ -907,6 +938,13 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         return Err(noargs::Error::other(
             &args,
             "--stream-mapping cannot be used with --packaging cmaf (cmaf sends every Object in Subgroup 0)",
+        ));
+    }
+    // LOCMAF も streamMapping を定義しない (draft-einarsson-moq-locmaf-02 §5)
+    if packaging == Packaging::Locmaf && stream_mapping_explicit {
+        return Err(noargs::Error::other(
+            &args,
+            "--stream-mapping cannot be used with --packaging locmaf (LOCMAF does not define streamMapping)",
         ));
     }
 
@@ -956,16 +994,45 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
                 "--input-mp4 and --input-mp4-reencode cannot be used together",
             ));
         }
+        // --clear-key はライブ LOCMAF の暗号化にだけ使う
+        if clear_key.is_some() && packaging != Packaging::Locmaf {
+            return Err(noargs::Error::other(
+                &args,
+                "--clear-key requires --packaging locmaf",
+            ));
+        }
+        if clear_key.is_some() && (drm_system.is_some() || drm_cert_url.is_some()) {
+            return Err(noargs::Error::other(
+                &args,
+                "--clear-key cannot be used with --drm-system or --drm-cert-url (the input is not already protected)",
+            ));
+        }
+        // 映像の CENC は H.264 / H.265 / AV1 / VP9 の subsample 暗号化に対応する。
+        // VP8 は VP9 binding が clear 範囲を定めておらず、参照実装も full-sample 暗号化の
+        // ままであるため対象外とする。`--input-mp4` のパススルーは入力ファイルの
+        // コーデックを使うため CLI では判定できず、暗号化の時点で英語のエラーになる
+        if clear_key.is_some()
+            && video_enabled
+            && input_mp4.is_none()
+            && matches!(video_codec, VideoCodec::Vp8)
+        {
+            return Err(noargs::Error::other(
+                &args,
+                "--clear-key does not support VP8 video; specify --video-codec av1, h264, h265, or vp9, or use --no-video",
+            ));
+        }
         // DRM のオプションは保護された CMAF track に配線する。映像 (--input-cmaf) と
-        // 音声 (--input-cmaf-audio) のどちらの入力でも受け付ける。
+        // 音声 (--input-cmaf-audio) のどちらの入力でも受け付ける。--clear-key では
+        // 出力を暗号化するため、--drm-la-url だけを併用できる。
         // エラーメッセージには --drm-la-url の値を出さない
         if (drm_system.is_some() || drm_la_url.is_some())
             && input_cmaf.is_none()
             && input_cmaf_audio.is_none()
+            && clear_key.is_none()
         {
             return Err(noargs::Error::other(
                 &args,
-                "--drm-system and --drm-la-url require --input-cmaf or --input-cmaf-audio (the DRM options apply to the protected CMAF track)",
+                "--drm-system and --drm-la-url require --input-cmaf, --input-cmaf-audio, or --clear-key (the DRM options apply to the protected CMAF track)",
             ));
         }
         if drm_la_url.as_deref() == Some("") {
@@ -1291,6 +1358,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         drm_system,
         drm_la_url,
         drm_cert_url,
+        clear_key,
         stream_mapping,
         packaging,
     }))
@@ -1426,20 +1494,22 @@ mod tests {
         );
     }
 
-    /// `--packaging` の値集合に locmaf を含めないこと
-    ///
-    /// LOCMAF は `--input-cmaf` / `--input-cmaf-audio` が入力から固定する packaging であり、
-    /// `--packaging` で選ぶと入力の CMAF Header と食い違いうる。
+    /// `--packaging locmaf` をライブ入力で指定できること
     #[test]
-    fn packaging_rejects_locmaf() {
+    fn packaging_accepts_locmaf_for_live_inputs() {
         let mut args = BASE_ARGS.to_vec();
         args.extend_from_slice(&["--packaging", "locmaf"]);
-        let Err(error) = parse_args(&args) else {
-            panic!("locmaf は --packaging の値としてエラーになること");
-        };
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(
+            config.packaging,
+            Packaging::Locmaf,
+            "locmaf を指定できること"
+        );
         assert!(
-            format!("{error:?}").contains("unknown packaging"),
-            "不正値であることが理由として分かること: {error:?}"
+            !config.audio_datagram,
+            "LOCMAF の音声は datagram を使わないこと"
         );
     }
 
@@ -2485,7 +2555,8 @@ mod tests {
                 panic!("CMAF の入力が無いときの DRM オプションはエラーになること: {args:?}");
             };
             assert!(
-                format!("{error:?}").contains("require --input-cmaf or --input-cmaf-audio"),
+                format!("{error:?}")
+                    .contains("require --input-cmaf, --input-cmaf-audio, or --clear-key"),
                 "CMAF の入力が必要であることが分かること: {error:?}"
             );
         }
@@ -2529,6 +2600,182 @@ mod tests {
         assert!(
             !format!("{error:?}").contains("SECRET"),
             "URL の値をエラーメッセージに出さないこと: {error:?}"
+        );
+    }
+
+    /// テスト用の ClearKey
+    const CLEAR_KEY: &str = "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
+
+    /// `--clear-key` は `--packaging locmaf` と併用したときだけ有効になること
+    #[test]
+    fn clear_key_requires_locmaf() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--clear-key", CLEAR_KEY]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--packaging locmaf が無い --clear-key はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("requires --packaging locmaf"),
+            "locmaf が必要であることが分かること: {error:?}"
+        );
+    }
+
+    /// `--clear-key` が KID と鍵にパースされること
+    #[test]
+    fn clear_key_parses_and_sets_config() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--packaging",
+            "locmaf",
+            "--no-video",
+            "--clear-key",
+            CLEAR_KEY,
+        ]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(config.packaging, Packaging::Locmaf, "locmaf であること");
+        let key = config
+            .clear_key
+            .as_ref()
+            .expect("ClearKey が設定されること");
+        assert_eq!(
+            key.kid_uuid(),
+            "01234567-89ab-cdef-0123-456789abcdef",
+            "KID が設定されること"
+        );
+    }
+
+    /// `--clear-key` は VP8 の映像コーデックを拒否すること
+    ///
+    /// VP9 binding は VP8 の clear 範囲を定めておらず、参照実装も subsample 暗号化を
+    /// 行っていないため、VP8 は映像の CENC の対象外である。
+    #[test]
+    fn clear_key_rejects_unsupported_video_codec() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--packaging",
+            "locmaf",
+            "--video-codec",
+            "vp8",
+            "--clear-key",
+            CLEAR_KEY,
+        ]);
+        let Err(error) = parse_args(&args) else {
+            panic!("VP8 と --clear-key の併用はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("does not support VP8"),
+            "対応コーデックが分かること: {error:?}"
+        );
+    }
+
+    /// `--clear-key` が H.264 / H.265 / AV1 / VP9 を受け付けること
+    #[test]
+    fn clear_key_accepts_supported_video_codecs() {
+        for codec in ["av1", "h264", "h265", "vp9"] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&[
+                "--packaging",
+                "locmaf",
+                "--video-codec",
+                codec,
+                "--clear-key",
+                CLEAR_KEY,
+            ]);
+            let config = parse_args(&args)
+                .unwrap_or_else(|e| panic!("--video-codec {codec} を受け付けること: {e:?}"))
+                .expect("設定が返ること");
+            assert!(
+                config.clear_key.is_some(),
+                "--video-codec {codec} で ClearKey が設定されること"
+            );
+        }
+    }
+
+    /// `--input-mp4` では映像コーデックを入力から決めるため、`--clear-key` をコーデックで
+    /// 拒否しないこと
+    #[test]
+    fn clear_key_accepts_mp4_passthrough_without_video_codec() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--packaging",
+            "locmaf",
+            "--input-mp4",
+            "input.mp4",
+            "--clear-key",
+            CLEAR_KEY,
+        ]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(
+            config.input_mp4.as_deref(),
+            Some("input.mp4"),
+            "MP4 パススルーの入力が設定されること"
+        );
+        assert!(config.clear_key.is_some(), "ClearKey が設定されること");
+    }
+
+    /// `--clear-key` のエラーメッセージに鍵の値が含まれないこと
+    #[test]
+    fn clear_key_does_not_echo_the_value() {
+        let value = "0123:nothex";
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--packaging", "locmaf", "--no-video", "--clear-key", value]);
+        let Err(error) = parse_args(&args) else {
+            panic!("不正な --clear-key はエラーになること");
+        };
+        let text = format!("{error:?}");
+        assert!(
+            !text.contains("nothex"),
+            "エラーメッセージに鍵の値が含まれないこと: {text}"
+        );
+    }
+
+    /// `--clear-key` と `--drm-system` は併用できないこと
+    #[test]
+    fn clear_key_cannot_be_used_with_drm_system() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--packaging",
+            "locmaf",
+            "--no-video",
+            "--clear-key",
+            CLEAR_KEY,
+            "--drm-system",
+            "clearkey",
+        ]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--drm-system と --clear-key の併用はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("cannot be used with --drm-system"),
+            "併用できないことが分かること: {error:?}"
+        );
+    }
+
+    /// `--clear-key` と `--drm-la-url` は併用できること
+    #[test]
+    fn clear_key_can_be_used_with_drm_la_url() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--packaging",
+            "locmaf",
+            "--no-video",
+            "--clear-key",
+            CLEAR_KEY,
+            "--drm-la-url",
+            "https://example.com/clearkey",
+        ]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert!(config.clear_key.is_some(), "ClearKey が設定されること");
+        assert_eq!(
+            config.drm_la_url.as_deref(),
+            Some("https://example.com/clearkey"),
+            "laURL が設定されること"
         );
     }
 

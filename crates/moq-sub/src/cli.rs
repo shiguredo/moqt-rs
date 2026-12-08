@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use moq_cenc::key::ClearKey;
 use shiguredo_moqt::message::common::TrackNamespace;
 use shiguredo_moqt::moqt_uri::{ServerUrl, parse_url};
 use tokio_moq::Transport;
@@ -50,6 +51,11 @@ pub struct Config {
     pub audio_min_delay_ms: i64,
     /// 受信した映像・音声を保存する MP4 ファイルのパス
     pub mp4: Option<String>,
+    /// CENC で保護された LOCMAF の track を復号する ClearKey の一覧
+    ///
+    /// `--clear-key KID:KEY` を繰り返し指定した分だけ並ぶ。`KID` は保護された track の
+    /// `tenc.default_KID` と照合する。鍵は argv に残るため、開発と試験の用途に限る。
+    pub clear_keys: Vec<ClearKey>,
     /// 再生を行わないかどうか
     pub no_play: bool,
     /// SUBSCRIBE_TRACKS を送るかどうか
@@ -350,6 +356,40 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
             Ok(value)
         })?;
 
+    // CENC で保護された LOCMAF の track を復号する鍵。繰り返し指定できる。
+    //
+    // noargs の `take` は 1 回につき 1 つだけ取り出すため、見つからなくなるまで繰り返す。
+    // `--help` では例を与えていないため `Opt::None` のまま終わり、Usage に必須として
+    // 表示されない。検証には `then` を使わない。`then` が返す `InvalidOpt` はオプションの
+    // 生値をメッセージへ載せるため、鍵が標準エラーへ反射する。`Error::other` で固定の
+    // メッセージを返し、鍵の値をエラーへ出さない。
+    let mut clear_keys: Vec<ClearKey> = Vec::new();
+    loop {
+        let opt = noargs::opt("clear-key")
+            .ty("KID:KEY")
+            .doc(
+                "ClearKey for decrypting protected LOCMAF tracks (KID:KEY; repeatable; KID is 32 hexadecimal digits or a hyphenated UUID, KEY is 32 hexadecimal digits; the KID is matched against tenc.defaultKID; cbcs and cmaf tracks are not decrypted; the key remains in argv and the shell history, so this option is for development and testing only)",
+            )
+            .take(&mut args);
+        if !opt.is_present() {
+            break;
+        }
+        let value = opt.value().to_string();
+        let key = ClearKey::parse(&value)
+            .map_err(|e| noargs::Error::other(&args, format!("--clear-key: {e}")))?;
+        // 同じ KID の鍵は 1 つだけ受け付ける。後から指定した鍵で黙って上書きしない
+        if clear_keys
+            .iter()
+            .any(|existing| existing.kid() == key.kid())
+        {
+            return Err(noargs::Error::other(
+                &args,
+                "--clear-key: the same KID is specified more than once",
+            ));
+        }
+        clear_keys.push(key);
+    }
+
     let mp4: Option<String> = noargs::opt("mp4")
         .ty("PATH")
         .doc("Save received video and audio to an MP4 file (overwritten if it exists)")
@@ -419,6 +459,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         audio_output_device,
         audio_min_delay_ms,
         mp4,
+        clear_keys,
         no_play,
         subscribe_tracks,
         rendezvous_timeout_ms,
@@ -438,6 +479,14 @@ mod tests {
         "--namespace",
         "moq-example",
     ];
+
+    /// テストで使う ClearKey の KID
+    ///
+    /// UUID 表記では `01234567-89ab-cdef-0123-456789abcdef` になる。
+    const CLEAR_KEY_KID: &str = "0123456789abcdef0123456789abcdef";
+
+    /// テストで使う ClearKey の鍵
+    const CLEAR_KEY_KEY: &str = "00112233445566778899aabbccddeeff";
 
     /// 音声の待ち時間の下限は既定で 50 ms である
     #[test]
@@ -473,6 +522,175 @@ mod tests {
                 "--audio-min-delay-ms {value} を拒否すること"
             );
         }
+    }
+
+    /// `--clear-key` は指定しない限り鍵を持たない
+    #[test]
+    fn clear_key_defaults_to_empty() {
+        let config = parse_args(BASE_ARGS)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert!(config.clear_keys.is_empty(), "既定では鍵を持たないこと");
+    }
+
+    /// `--clear-key KID:KEY` を KID と鍵の組として解釈すること
+    ///
+    /// 復号では `tenc.default_KID` と KID を照合するため、KID と鍵がどちらも 16 バイトに
+    /// 変換されることを固定する。
+    #[test]
+    fn clear_key_parses_a_kid_and_key_pair() {
+        let value = format!("{}:{}", CLEAR_KEY_KID, CLEAR_KEY_KEY);
+        let mut args = BASE_ARGS.to_vec();
+        args.extend(["--clear-key", &value]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(config.clear_keys.len(), 1, "1 つの鍵を持つこと");
+        assert_eq!(
+            config.clear_keys[0].kid(),
+            [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef,
+            ],
+            "KID が 16 バイトに変換されること"
+        );
+        assert_eq!(
+            config.clear_keys[0].content_key(),
+            &[
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff,
+            ],
+            "鍵が 16 バイトに変換されること"
+        );
+        assert_eq!(
+            config.clear_keys[0].kid_uuid(),
+            "01234567-89ab-cdef-0123-456789abcdef",
+            "UUID 表記の KID も同じ値になること"
+        );
+    }
+
+    /// `--clear-key` は繰り返し指定できること
+    ///
+    /// 映像と音声で異なる KID を使う配信を 1 回の起動で受信できるようにする。
+    #[test]
+    fn clear_key_accepts_multiple_pairs() {
+        let first = format!("{}:{}", CLEAR_KEY_KID, CLEAR_KEY_KEY);
+        let second = format!(
+            "{}:{}",
+            "fedcba9876543210fedcba9876543210", "ffeeddccbbaa99887766554433221100"
+        );
+        let mut args = BASE_ARGS.to_vec();
+        args.extend(["--clear-key", &first, "--clear-key", &second]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(config.clear_keys.len(), 2, "2 つの鍵を持つこと");
+        assert_eq!(
+            config.clear_keys[0].kid_uuid(),
+            "01234567-89ab-cdef-0123-456789abcdef"
+        );
+        assert_eq!(
+            config.clear_keys[1].kid_uuid(),
+            "fedcba98-7654-3210-fedc-ba9876543210"
+        );
+    }
+
+    /// 同じ KID を繰り返し指定した場合はエラーにすること
+    ///
+    /// 後から指定した鍵で黙って上書きすると、利用者が指定したつもりの鍵と実際に使う鍵が
+    /// 食い違うため、起動の時点で拒否する。
+    #[test]
+    fn clear_key_rejects_a_duplicate_kid() {
+        let first = format!("{}:{}", CLEAR_KEY_KID, CLEAR_KEY_KEY);
+        let second = format!(
+            "{}:{}",
+            "0123456789abcdef0123456789abcdef", "ffeeddccbbaa99887766554433221100"
+        );
+        let mut args = BASE_ARGS.to_vec();
+        args.extend(["--clear-key", &first, "--clear-key", &second]);
+        let error = match parse_args(&args) {
+            Ok(_) => panic!("同じ KID の重複指定を受理しないこと"),
+            Err(error) => error,
+        };
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("more than once"),
+            "重複した KID であることが分かること: {message}"
+        );
+    }
+
+    /// 不正な `--clear-key` を拒否すること
+    ///
+    /// KID / KEY の長さ・16 進数・区切りの検証は `ClearKey::parse` に任せる。
+    #[test]
+    fn clear_key_rejects_invalid_values() {
+        for value in [
+            // コロンが無い
+            "0123456789abcdef0123456789abcdef",
+            // コロンが複数ある
+            "0123456789abcdef0123456789abcdef:00112233445566778899aabbccddeeff:00",
+            // KID が短い
+            "0123:00112233445566778899aabbccddeeff",
+            // KEY が 16 進数でない
+            "0123456789abcdef0123456789abcdef:00112233445566778899aabbccddeefg",
+            // 値が空
+            "",
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend(["--clear-key", value]);
+            assert!(
+                parse_args(&args).is_err(),
+                "不正な --clear-key を拒否すること: {value}"
+            );
+        }
+    }
+
+    /// `--clear-key` のエラーメッセージに鍵の値を含めないこと
+    ///
+    /// 鍵は argv に残るため、エラーをそのまま端末やログへ出しても鍵を増やさない。
+    /// noargs の `InvalidOpt` は生値を表示するため、`Error::other` の固定メッセージで
+    /// 返していることを固定する。
+    #[test]
+    fn clear_key_error_does_not_contain_the_key() {
+        let value = format!("{}:{}", CLEAR_KEY_KID, "00112233445566778899aabbccddeefg");
+        let mut args = BASE_ARGS.to_vec();
+        args.extend(["--clear-key", &value]);
+        let error = match parse_args(&args) {
+            Ok(_) => panic!("16 進数でない KEY を受理しないこと"),
+            Err(error) => error,
+        };
+        let message = format!("{error:?}");
+        assert!(
+            !message.contains("00112233445566778899aabbccddeefg"),
+            "エラーに鍵の値が含まれないこと: {message}"
+        );
+        assert!(
+            !message.contains(&value),
+            "エラーに KID:KEY の生値が含まれないこと: {message}"
+        );
+        assert!(
+            message.contains("--clear-key"),
+            "どのオプションのエラーか分かること: {message}"
+        );
+
+        // 重複した KID は KID だけを理由にし、鍵の値を出さない
+        let first = format!("{}:{}", CLEAR_KEY_KID, CLEAR_KEY_KEY);
+        let duplicate = format!(
+            "{}:{}",
+            "0123456789abcdef0123456789abcdef", "ffeeddccbbaa99887766554433221100"
+        );
+        let mut args = BASE_ARGS.to_vec();
+        args.extend(["--clear-key", &first, "--clear-key", &duplicate]);
+        let error = match parse_args(&args) {
+            Ok(_) => panic!("同じ KID の重複指定を受理しないこと"),
+            Err(error) => error,
+        };
+        let message = format!("{error:?}");
+        assert!(
+            !message.contains("ffeeddccbbaa99887766554433221100")
+                && !message.contains(CLEAR_KEY_KEY),
+            "エラーに鍵の値が含まれないこと: {message}"
+        );
     }
 
     /// `--url` の `msf` fragment に `connection` が無いときの `--transport` の既定は `quic` である

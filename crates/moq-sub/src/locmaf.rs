@@ -28,8 +28,8 @@ use shiguredo_moqt::locmaf::{
 };
 use shiguredo_moqt::msf::selection::TrackRole;
 use shiguredo_mp4::boxes::{
-    EdtsBox, HvccBox, MdatBox, MoofBox, MoovBox, MvexBox, PsshBox, SampleEncryptionInfo,
-    SampleEntry, SinfBox, TencBox, TrakBox,
+    AvccBox, EdtsBox, HvccBox, MdatBox, MoofBox, MoovBox, MvexBox, PsshBox, SampleEncryptionInfo,
+    SampleEntry, SinfBox, TencBox, TrakBox, UnknownBox,
 };
 use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
 use shiguredo_mp4::{BoxHeader, BoxType, Decode, Encode, TrackKind};
@@ -76,8 +76,9 @@ pub(crate) struct CmafTrack {
     sample_entry: SampleEntry,
     /// H.264 / H.265 のデコーダに渡す avcC / hvcC のレコード本体
     ///
-    /// AV1 は payload 内の Sequence Header OBU で初期化し、VP8 / VP9 は設定を持たないため
-    /// `None` になる。
+    /// 保護された `encv` では `frma` が指す元の codec の avcC / hvcC を子ボックスから
+    /// 取り出す。AV1 は payload 内の Sequence Header OBU で初期化し、VP8 / VP9 は設定を
+    /// 持たないため `None` になる。
     video_config: Option<Vec<u8>>,
     /// Opus の track の dOps から組み立てた OpusHead
     opus_head: Option<OpusHead>,
@@ -195,8 +196,8 @@ impl LocmafUnsupportedTrack {
 /// - `mvex` の `trex` が 1 つだけで、track_ID が `tkhd` と一致する
 /// - `stsd` の entry が 1 つだけで、`codec` の種類と一致する
 /// - `avc1` は avcC に SPS / PPS が、`hev1` / `hvc1` は hvcC に VPS / SPS / PPS がある
-///   (保護された track は再生しないため、保護された sample entry の内側にある
-///   パラメータセットは検査しない)
+///   (保護された `encv` も `frma` が指す元の codec と同じ子ボックスを持つため、内側の
+///   avcC / hvcC を検査する)
 ///
 /// `codec` は catalog の RFC 6381 表記である。デコーダを catalog の codec から作るため、
 /// sample entry の種類が catalog の codec と食い違う track は受け付けない。
@@ -433,8 +434,7 @@ fn extract_codec_configuration(
             }
             SampleEntry::Encv(entry) => {
                 // 保護された sample entry は内側の codec を `frma` から判定する
-                // (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-01 §4.2)。復号しないため
-                // 内側の avcC / hvcC のパラメータセットは検査しない
+                // (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-01 §4.2)。
                 let inner = protected_inner_codec(TrackRole::Video, &entry.sinf_box, track_id)?;
                 if !catalog_codec_matches(&inner, codec) {
                     return Err(codec_mismatch(
@@ -443,7 +443,48 @@ fn extract_codec_configuration(
                         codec,
                     ));
                 }
-                Ok((None, None))
+                // 復号して再生する track のために、内側の codec の設定を `encv` の子ボックス
+                // から取り出す。保護された sample entry の子ボックスの並びは保護されていない
+                // sample entry と同じであり、avcC / hvcC は `unknown_boxes` に入る
+                match &inner {
+                    b"avc1" => {
+                        let bytes = unknown_box_bytes(
+                            &entry.unknown_boxes,
+                            AvccBox::TYPE,
+                            track_id,
+                            "avcC",
+                        )?;
+                        let (avcc_box, _) = AvccBox::decode(&bytes).map_err(|e| {
+                            CmafTrackError::new(format!(
+                                "failed to decode the avcC box of the protected sample entry for trak {track_id}: {e}"
+                            ))
+                        })?;
+                        if avcc_box.sps_list.is_empty() || avcc_box.pps_list.is_empty() {
+                            return Err(CmafTrackError::new(format!(
+                                "the avcC box of the protected sample entry for trak {track_id} does not contain SPS and PPS"
+                            )));
+                        }
+                        Ok((Some(encoded_box_body(&avcc_box)?), None))
+                    }
+                    b"hvc1" | b"hev1" => {
+                        let bytes = unknown_box_bytes(
+                            &entry.unknown_boxes,
+                            HvccBox::TYPE,
+                            track_id,
+                            "hvcC",
+                        )?;
+                        let (hvcc_box, _) = HvccBox::decode(&bytes).map_err(|e| {
+                            CmafTrackError::new(format!(
+                                "failed to decode the hvcC box of the protected sample entry for trak {track_id}: {e}"
+                            ))
+                        })?;
+                        check_hevc_parameter_sets(&hvcc_box, track_id)?;
+                        Ok((Some(encoded_box_body(&hvcc_box)?), None))
+                    }
+                    // AV1 は payload 内の Sequence Header OBU で初期化し、VP8 / VP9 は codec
+                    // 固有の設定を持たないため、保護されていない track と同じく `None` にする
+                    _ => Ok((None, None)),
+                }
             }
             other => Err(CmafTrackError::new(format!(
                 "unsupported video sample entry '{}' for trak {track_id}",
@@ -471,8 +512,10 @@ fn extract_codec_configuration(
                 Ok((None, None))
             }
             SampleEntry::Enca(entry) => {
-                // 保護された音声 track も内側の codec を `frma` から判定する。再生しないため
-                // dOps / esds から OpusHead や AudioSpecificConfig は組み立てない
+                // 保護された音声 track も内側の codec を `frma` から判定する。音声のデコーダは
+                // catalog の samplerate と channelConfig から作れるため、dOps / esds から
+                // OpusHead や AudioSpecificConfig は組み立てない (保護されていない track と
+                // 同じ扱い)
                 let inner = protected_inner_codec(TrackRole::Audio, &entry.sinf_box, track_id)?;
                 if !catalog_codec_matches(&inner, codec) {
                     return Err(codec_mismatch(
@@ -659,6 +702,33 @@ fn check_hevc_parameter_sets(hvcc: &HvccBox, track_id: u32) -> Result<(), CmafTr
         )));
     }
     Ok(())
+}
+
+/// `unknown_boxes` にある指定の box を box header 付きのバイト列として返す
+///
+/// 保護された sample entry (`encv`) は codec 設定の box を `unknown_boxes` に保持する。
+/// `AvccBox::decode` などは box header を含むバイト列を要求するため、decode 済みの
+/// [`UnknownBox`] をそのまま encode して戻す (decode した box は宣言サイズと実サイズが
+/// 一致しているため encode できる)。
+fn unknown_box_bytes(
+    boxes: &[UnknownBox],
+    box_type: BoxType,
+    track_id: u32,
+    name: &str,
+) -> Result<Vec<u8>, CmafTrackError> {
+    let unknown = boxes
+        .iter()
+        .find(|unknown| unknown.box_type == box_type)
+        .ok_or_else(|| {
+            CmafTrackError::new(format!(
+                "the protected sample entry for trak {track_id} does not contain a {name} box"
+            ))
+        })?;
+    unknown.encode_to_vec().map_err(|e| {
+        CmafTrackError::new(format!(
+            "failed to encode the {name} box of the protected sample entry for trak {track_id}: {e}"
+        ))
+    })
 }
 
 /// box を encode し、box header を除いたレコード本体を返す
@@ -1466,13 +1536,13 @@ pub(crate) mod test_support {
     use shiguredo_mp4::boxes::{
         AudioSampleEntryFields, Avc1Box, DopsBox, EncaBox, EncvBox, FrmaBox, HvccBox,
         HvccNalUintArray, OpusBox, PsshBox, SampleEncryptionInfo, SchiBox, SchmBox, SinfBox,
-        Subsample, TencBox, VisualSampleEntryFields,
+        Subsample, TencBox, UnknownBox, VisualSampleEntryFields,
     };
     use shiguredo_mp4::demux::{DemuxError, Fmp4FileDemuxer, Input};
     use shiguredo_mp4::mux::{
         EditList, Fmp4SegmentMuxer, Sample, SegmentMuxerOptions, TrackMetadata,
     };
-    use shiguredo_mp4::{FixedPointNumber, TrackKind, Uint};
+    use shiguredo_mp4::{Encode, FixedPointNumber, TrackKind, Uint};
 
     /// テストで使うタイムスケール (90 kHz)
     pub(crate) const TIMESCALE: u32 = 90_000;
@@ -1682,6 +1752,50 @@ pub(crate) mod test_support {
             },
             sinf_box: sinf_box(*b"Opus", scheme_type, tenc_box),
             unknown_boxes: Vec::new(),
+        })
+    }
+
+    /// encode した box を `encv` の子ボックス (`unknown_boxes`) にする
+    pub(crate) fn unknown_box<T: Encode>(value: &T) -> UnknownBox {
+        let bytes = value
+            .encode_to_vec()
+            .expect("子ボックスにする box を encode できること");
+        let (unknown, used) = UnknownBox::decode(&bytes)
+            .expect("encode した box を UnknownBox として decode できること");
+        assert_eq!(used, bytes.len(), "box 全体を消費すること");
+        unknown
+    }
+
+    /// テストで使う保護された avc1 の sample entry を作る
+    ///
+    /// 保護された sample entry は内側の codec の設定を子ボックスに持つ
+    /// (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-01 §4.2)。
+    pub(crate) fn protected_avc1_sample_entry(
+        scheme_type: [u8; 4],
+        tenc_box: TencBox,
+    ) -> SampleEntry {
+        let SampleEntry::Avc1(plain) = avc1_sample_entry() else {
+            unreachable!("avc1_sample_entry は avc1 を返す");
+        };
+        SampleEntry::Encv(EncvBox {
+            visual: plain.visual,
+            sinf_box: sinf_box(*b"avc1", scheme_type, tenc_box),
+            unknown_boxes: vec![unknown_box(&plain.avcc_box)],
+        })
+    }
+
+    /// テストで使う保護された hvc1 の sample entry を作る
+    pub(crate) fn protected_hvc1_sample_entry(
+        scheme_type: [u8; 4],
+        tenc_box: TencBox,
+    ) -> SampleEntry {
+        let SampleEntry::Hvc1(plain) = hvc1_sample_entry() else {
+            unreachable!("hvc1_sample_entry は hvc1 を返す");
+        };
+        SampleEntry::Encv(EncvBox {
+            visual: plain.visual,
+            sinf_box: sinf_box(*b"hvc1", scheme_type, tenc_box),
+            unknown_boxes: vec![unknown_box(&plain.hvcc_box)],
         })
     }
 
@@ -3316,6 +3430,8 @@ mod protected_tests {
     use super::*;
     use shiguredo_moqt::locmaf::LocmafCenc;
     use shiguredo_mp4::TrackKind;
+    use shiguredo_mp4::Uint;
+    use shiguredo_mp4::boxes::EncvBox;
 
     /// テスト用のキーフレームのデータ
     const KEYFRAME: &[u8] = b"keyframe";
@@ -3359,7 +3475,7 @@ mod protected_tests {
         );
         assert!(
             track.video_config().is_none(),
-            "復号しないため avcC / hvcC のレコードを取り出さないこと"
+            "VP8 は codec 固有の設定を持たないためレコードを取り出さないこと"
         );
         let tenc = track
             .track_defaults()
@@ -3394,6 +3510,154 @@ mod protected_tests {
             track.pssh_boxes()[0].system_id,
             WIDEVINE_SYSTEM_ID,
             "pssh の systemID をそのまま保持すること"
+        );
+    }
+
+    /// 保護された avc1 の `encv` から avcC のレコード本体を取り出せること
+    ///
+    /// 保護された track を復号して再生するデコーダは、保護されていない track と同じ avcC を
+    /// 要求する。`encv` の子ボックスの並びは保護されていない sample entry と同じである
+    /// (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-01 §4.2)。
+    #[test]
+    fn protected_avc1_sample_entry_yields_the_avcc_record() {
+        let entry = protected_avc1_sample_entry(*b"cenc", tenc_box(8, None, None));
+        let (init, _) = build_init_and_chunks_with_encryption(
+            TrackKind::Video,
+            &entry,
+            Vec::new(),
+            &[(true, KEYFRAME)],
+            &[SampleEncryptionInfo {
+                iv: iv(1, 8),
+                subsamples: Vec::new(),
+                kid: None,
+                constant_iv: None,
+            }],
+        );
+        let track = decode_cmaf_init_segment(&init, TrackRole::Video, "avc1.640028")
+            .expect("保護された avc1 の CMAF Header を解析できること");
+        assert!(track.is_protected(), "保護された track であること");
+        let SampleEntry::Avc1(plain) = avc1_sample_entry() else {
+            unreachable!("avc1_sample_entry は avc1 を返す");
+        };
+        let expected = plain
+            .avcc_box
+            .encode_to_vec()
+            .expect("avcC を encode できること");
+        assert_eq!(
+            track.video_config(),
+            Some(&expected[BoxHeader::MIN_SIZE..]),
+            "保護されていない avc1 と同じ avcC のレコード本体を取り出すこと"
+        );
+    }
+
+    /// 保護された hvc1 の `encv` から hvcC のレコード本体を取り出せること
+    #[test]
+    fn protected_hvc1_sample_entry_yields_the_hvcc_record() {
+        let entry = protected_hvc1_sample_entry(*b"cenc", tenc_box(8, None, None));
+        let (init, _) = build_init_and_chunks_with_encryption(
+            TrackKind::Video,
+            &entry,
+            Vec::new(),
+            &[(true, KEYFRAME)],
+            &[SampleEncryptionInfo {
+                iv: iv(1, 8),
+                subsamples: Vec::new(),
+                kid: None,
+                constant_iv: None,
+            }],
+        );
+        let track = decode_cmaf_init_segment(&init, TrackRole::Video, "hvc1.1.6.L120.90")
+            .expect("保護された hvc1 の CMAF Header を解析できること");
+        assert!(track.is_protected(), "保護された track であること");
+        let SampleEntry::Hvc1(plain) = hvc1_sample_entry() else {
+            unreachable!("hvc1_sample_entry は hvc1 を返す");
+        };
+        let expected = plain
+            .hvcc_box
+            .encode_to_vec()
+            .expect("hvcC を encode できること");
+        assert_eq!(
+            track.video_config(),
+            Some(&expected[BoxHeader::MIN_SIZE..]),
+            "保護されていない hvc1 と同じ hvcC のレコード本体を取り出すこと"
+        );
+    }
+
+    /// 保護された avc1 の `encv` に avcC が無い場合は拒否すること
+    ///
+    /// 復号して再生するには SPS / PPS が必要である。codec 設定の無い入力を黙って
+    /// 受け入れると、デコーダを初期化できない track を購読してしまう。
+    #[test]
+    fn protected_avc1_without_avcc_is_rejected() {
+        let entry = SampleEntry::Encv(EncvBox {
+            visual: visual_fields(64, 48),
+            sinf_box: sinf_box(*b"avc1", *b"cenc", tenc_box(8, None, None)),
+            unknown_boxes: Vec::new(),
+        });
+        let (init, _) = build_init_and_chunks_with_encryption(
+            TrackKind::Video,
+            &entry,
+            Vec::new(),
+            &[(true, KEYFRAME)],
+            &[SampleEncryptionInfo {
+                iv: iv(1, 8),
+                subsamples: Vec::new(),
+                kid: None,
+                constant_iv: None,
+            }],
+        );
+        let error = decode_cmaf_init_segment(&init, TrackRole::Video, "avc1.640028")
+            .expect_err("avcC の無い encv を拒否すること");
+        assert!(
+            format!("{error}").contains("avcC"),
+            "avcC が無いことが分かるエラーにすること: {error}"
+        );
+    }
+
+    /// 保護された hvc1 の `encv` の hvcC が VPS / SPS / PPS を持たない場合は拒否すること
+    #[test]
+    fn protected_hvc1_without_parameter_sets_is_rejected() {
+        let empty_hvcc = HvccBox {
+            general_profile_space: Uint::new(0),
+            general_tier_flag: Uint::new(0),
+            general_profile_idc: Uint::new(1),
+            general_profile_compatibility_flags: 0,
+            general_constraint_indicator_flags: Uint::new(0),
+            general_level_idc: 120,
+            min_spatial_segmentation_idc: Uint::new(0),
+            parallelism_type: Uint::new(0),
+            chroma_format_idc: Uint::new(1),
+            bit_depth_luma_minus8: Uint::new(0),
+            bit_depth_chroma_minus8: Uint::new(0),
+            avg_frame_rate: 0,
+            constant_frame_rate: Uint::new(0),
+            num_temporal_layers: Uint::new(1),
+            temporal_id_nested: Uint::new(1),
+            length_size_minus_one: Uint::new(3),
+            nalu_arrays: Vec::new(),
+        };
+        let entry = SampleEntry::Encv(EncvBox {
+            visual: visual_fields(64, 48),
+            sinf_box: sinf_box(*b"hvc1", *b"cenc", tenc_box(8, None, None)),
+            unknown_boxes: vec![unknown_box(&empty_hvcc)],
+        });
+        let (init, _) = build_init_and_chunks_with_encryption(
+            TrackKind::Video,
+            &entry,
+            Vec::new(),
+            &[(true, KEYFRAME)],
+            &[SampleEncryptionInfo {
+                iv: iv(1, 8),
+                subsamples: Vec::new(),
+                kid: None,
+                constant_iv: None,
+            }],
+        );
+        let error = decode_cmaf_init_segment(&init, TrackRole::Video, "hvc1.1.6.L120.90")
+            .expect_err("パラメータセットの無い hvcC を拒否すること");
+        assert!(
+            format!("{error}").contains("VPS"),
+            "パラメータセットが無いことが分かるエラーにすること: {error}"
         );
     }
 
@@ -3472,7 +3736,7 @@ mod protected_tests {
         );
         assert!(
             track.opus_head().is_none(),
-            "復号しないため dOps から OpusHead を組み立てないこと"
+            "音声のデコーダは catalog の値から作るため dOps から OpusHead を組み立てないこと"
         );
         assert_eq!(
             track

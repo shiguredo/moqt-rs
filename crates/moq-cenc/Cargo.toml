@@ -1,0 +1,14 @@
+[package]
+name = "moq-cenc"
+version = "2026.0.0"
+edition = "2024"
+# moq-pub / moq-sub の依存が MSRV 1.95 を要求するため、それに合わせる
+rust-version = "1.95"
+description = "CENC encryption and decryption for the moq-pub and moq-sub samples"
+publish = false
+
+[dependencies]
+# CENC の AES-128-CTR と IV の乱数生成
+aws-lc-rs = "1.19"
+# CENC のボックスと sample entry の組み立て
+shiguredo_mp4 = "2026.6.0-canary.3"

@@ -881,6 +881,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "moq-cenc"
+version = "2026.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "shiguredo_mp4",
+]
+
+[[package]]
 name = "moq-codec"
 version = "2026.0.0"
 dependencies = [
@@ -896,6 +904,7 @@ dependencies = [
  "base64ct",
  "bytes",
  "happy-eyeballs",
+ "moq-cenc",
  "moq-codec",
  "noargs",
  "raden",
@@ -925,6 +934,7 @@ dependencies = [
  "base64ct",
  "bytes",
  "happy-eyeballs",
+ "moq-cenc",
  "moq-codec",
  "noargs",
  "raw_player",

@@ -97,11 +97,25 @@ pub(crate) fn audio_sample_duration(
 /// `timescale` が 0、`entry` が未知の sample entry である、または muxer が init segment を
 /// 組み立てられない場合にエラーになる。
 pub(crate) fn init_segment(entry: &SampleEntry, timescale: u32) -> Result<Vec<u8>> {
+    init_segment_with_pssh(entry, timescale, Vec::new())
+}
+
+/// sample entry と pssh から init segment (ftyp + moov) を組み立てる
+///
+/// 保護された LOCMAF の init segment は、`moov` に ClearKey の pssh を持つ。
+pub(crate) fn init_segment_with_pssh(
+    entry: &SampleEntry,
+    timescale: u32,
+    pssh_boxes: Vec<shiguredo_mp4::boxes::PsshBox>,
+) -> Result<Vec<u8>> {
     let timescale = NonZeroU32::new(timescale)
         .ok_or_else(|| Error::Other("CMAF timescale must not be zero".to_string()))?;
     let track_kind = track_kind_for_sample_entry(entry)?;
-    let mut muxer =
-        Fmp4SegmentMuxer::with_options(SegmentMuxerOptions::default()).map_err(mp4_mux_error)?;
+    let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+        pssh_boxes,
+        ..Default::default()
+    })
+    .map_err(mp4_mux_error)?;
     // sample entry と timescale を学習させるためだけに sample を 1 つ渡す
     muxer
         .create_media_segment_metadata(&[Sample {
@@ -539,7 +553,7 @@ impl ChunkWriter {
 ///
 /// keyframe は sync sample (`sample_is_non_sync_sample = false`)、それ以外は non-sync sample
 /// にする。`sample_depends_on` は keyframe が 2 (他の sample に依存しない)、それ以外が 1 である。
-fn sample_flags(keyframe: bool) -> SampleFlags {
+pub(crate) fn sample_flags(keyframe: bool) -> SampleFlags {
     SampleFlags::from_fields(0, if keyframe { 2 } else { 1 }, 0, 0, 0, !keyframe, 0)
 }
 

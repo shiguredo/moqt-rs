@@ -16,11 +16,14 @@ catalog の packaging が `cmaf` の映像 / 音声トラックも購読でき�
 `initRef` の inline な `initDataList` entry から CMAF Header を受け取り、Object を
 `moof` + `mdat` の組に分割して sample 単位で再生と `--mp4` 録画に載せる。
 
-CENC で保護された LOCMAF の track も購読できる。保護された track は復号しないため再生せず、
-`--mp4` では暗号化された sample のまま fragmented MP4 に録画する。
+CENC で保護された LOCMAF の track も購読できる。`--clear-key` で `tenc.default_KID` に
+一致する KID の鍵を渡すと、sample を復号して再生する。鍵が無い場合は復号しないため再生せず、
+`--mp4` では暗号化された sample のまま fragmented MP4 に録画する。復号する場合も録画は
+暗号化されたままである。
 
-CENC で保護された cmaf の track は購読しない (同じ catalog に同じ source の `loc` の
-track があればそちらを選ぶ)。
+CENC で保護された cmaf の track は復号せず、再生もしない。`--mp4` 録画は保護された
+track を含むと fragmented MP4 になり、その経路は cmaf の track を扱えないため、cmaf は
+録画対象からも外れる (同じ catalog に同じ source の `loc` の track があればそちらを選ぶ)。
 
 AAC-LC は macOS の Audio Toolbox、H.264 / H.265 は macOS の Video Toolbox を使うため macOS 限定である。
 VP8 / VP9 は libvpx を使う (Windows は x86_64-pc-windows-msvc のみ対応する)。
@@ -85,6 +88,14 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --mp
 # 音声を出力せずに受信とデコードだけを続ける
 cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --audio-output-device none
 
+# ClearKey で保護された LOCMAF を復号して再生する (開発用。鍵は argv に残る)
+cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --clear-key 01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff
+
+# KID の異なる映像と音声を 1 回の起動で復号する (`--clear-key` は繰り返せる)
+cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example \
+  --clear-key 01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff \
+  --clear-key fedcba98-7654-3210-fedc-ba9876543210:ffeeddccbbaa99887766554433221100
+
 # MSF fragment から Track Namespace を取る (`--namespace` を省略)
 cargo run -p moq-sub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video'
 
@@ -113,7 +124,8 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --re
 | `--no-audio` | | 音声トラックの購読を無効化する |
 | `--audio-output-device` | `default` | 音声の出力先。`none` はスピーカーへ出力せず受信とデコードだけを続ける (`default` と `none` のみ対応) |
 | `--audio-min-delay-ms` | `50` | 音声の待ち時間の下限 (0〜100 ms)。到着の揺らぎと実出力の先行量から決まる自動予算の下限になる |
-| `--mp4` | | 受信した音声 / 映像を MP4 へ保存する (再エンコードせずに mux する。loc の映像は VP8 / VP9 / AV1 / H.264 / H.265、音声は Opus / AAC-LC。locmaf / cmaf は CMAF Header の sample entry を使う。保護 track を含む録画は fragmented MP4 になり、保護された locmaf と cmaf の混在では cmaf を録画対象から外す。既存ファイルは上書きする) |
+| `--mp4` | | 受信した音声 / 映像を MP4 へ保存する (再エンコードせずに mux する。loc の映像は VP8 / VP9 / AV1 / H.264 / H.265、音声は Opus / AAC-LC。locmaf / cmaf は CMAF Header の sample entry を使う。保護 track を含む録画は fragmented MP4 になり、その経路では cmaf を録画対象から外す。既存ファイルは上書きする) |
+| `--clear-key` | | CENC で保護された LOCMAF の track を復号する鍵を `KID:KEY` で指定する。繰り返し指定でき、同じ KID の重複はエラーになる。KID は `tenc.default_KID` と照合する。`cenc` だけに対応し、`cbcs` と cmaf の保護 track は復号しない。鍵はログとエラーメッセージに出さない。開発用途に限る (鍵は argv に残る) |
 | `--no-play` | | 再生を行わない (SDL を初期化せず、デコードもしない) |
 | `--subscribe-tracks` | | namespace prefix の SUBSCRIBE_TRACKS を送り、publisher からの PUBLISH を受理する。受信した Object は再生に使わず読み捨てる (catalog からの購読は変わらない) |
 | `--rendezvous-timeout-ms` | `10000` | SUBSCRIBE に載せる `RENDEZVOUS_TIMEOUT` (0〜25000 ms)。publisher がまだ居ない track への購読を relay が保持する時間 (draft-ietf-moq-transport-23 §9.19.6)。0 は待たずに `DOES_NOT_EXIST` を返させる指定であり、既定の 10 秒は publisher の起動が購読より遅れる場合に備える |
@@ -247,15 +259,23 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
 - `contentProtectionRefIDs` を持つ track も購読する。カタログの `scheme` と CMAF Header の
   `schm.scheme_type` が一致することを確かめる。カタログと CMAF Header の片方だけが保護を
   示す track と、scheme が一致しない track は購読対象から外し、英語の警告を 1 回出す
-- 保護された track は復号できないため再生しない。デコーダも生成せず、フレームも送出しない。
-  購読と `--mp4` 録画だけを行う
+- 保護された track は、`--clear-key` に `tenc.default_KID` と一致する KID の鍵があるときだけ
+  復号して再生する。鍵が無い場合はデコーダを生成せず、フレームも送出せず、購読と `--mp4`
+  録画だけを行う。復号する場合も録画は暗号化されたままである
+- 復号は `cenc` (AES-128-CTR) だけに対応する。`cbcs` の track は復号せず、鍵があっても
+  録画だけを行う
+- 映像は H.264 / H.265 / AV1 / VP9 の subsample を復号する。音声は Opus / AAC-LC の
+  full-sample を復号する
+- 鍵はログとエラーメッセージに出さない。ただし `--clear-key` の値は argv に残るため、
+  開発と試験の用途に限る
 - `initRef` が inline の `initDataList` entry を指す track だけを購読する。inline 以外を指す
   track は CMAF Header を取得できないため購読対象から外し、英語の警告を 1 回出す
 - LOCMAF は `streamMapping` を定義しないため解釈せず、group モードとして受信する
 - CMAF Header の moov は単一の trak を持ち、trex の track_ID が一致し、stsd の entry が
   catalog の codec と一致することを起動時に検査する。満たさない場合は英語のエラーで起動を
   失敗させる。保護された track の sample entry (`Encv` / `Enca`) は内側の codec を `sinf` の
-  `frma` から判定する。復号しないため、内側の avcC / hvcC のパラメータセットは検査しない
+  `frma` から判定する。復号する track では `avcC` / `hvcC` から NAL 長プレフィックスのサイズと
+  パラメータセットを取る。復号しない track ではこれらを検査しない
 - Object は full / delta の参照状態を group ごとに適用して CMAF chunk に戻し、
   `Fmp4SegmentDemuxer` で sample を取り出す。Object ID の飛びを検出したら参照状態を捨て、
   次の full chunk または rawBoxes Object から再開する

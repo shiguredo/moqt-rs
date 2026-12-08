@@ -120,7 +120,7 @@ CMSF-01 が規範参照しているのは MSF-01 / MoQT-18 / LOC-02 だが、本
 
 ### Content Protection (§4)
 
-CENC の signaling を型として扱う。暗号化・復号そのものは範囲外である。
+CENC の signaling を型として扱う。signaling に加えて、ライブ LOCMAF の ClearKey / CENC による暗号化 (moq-pub) と復号 (moq-sub) を実装する。詳細は [docs/drm.md](drm.md) を参照する。
 
 - `MsfCatalog` に `content_protections: Vec<CmsfContentProtection>` を持つ。JSON のキーは `contentProtections`。空のときは出力しない
 - `CmsfContentProtection` は `ref_id` (`refID`) / `default_kids` (`defaultKID`) / `scheme` / `drm_system` (`drmSystem`) を持つ
@@ -150,8 +150,8 @@ CENC の signaling を型として扱う。暗号化・復号そのものは範�
 ライブラリは CENC の signaling を型として扱い、保護された track の購読可否は購読側が決める。moq-sub は次の判断をする。
 
 - 保護された LOCMAF の track を購読対象に含める。カタログの `contentProtectionRefIDs` と CMAF Header の `tenc.default_is_protected` の両方が保護を示す track だけを購読し、片方だけが保護を示す track と、`scheme` が `schm.scheme_type` と一致しない track は購読対象から外して英語の警告を 1 回出す。`scheme` の許容値は §4.1.1.3 の `cenc` / `cbcs` だけである
-- 保護された track は復号できないため再生しない。デコーダを生成せず、フレームも送出しない。購読と `--mp4` 録画だけを行う
-- `senc` / `saiz` / `saio` は、再構成した CMAF chunk を `Fmp4SegmentDemuxer` で demux した per-sample の暗号化情報 (`iv` / `subsamples`) を fragmented MP4 の moof にそのまま書く。`tenc` と sample entry (`Encv` / `Enca`) は CMAF Header の stsd をそのまま使う
+- 保護された track は、`--clear-key` で一致する KID の鍵が渡されたときだけ復号して再生する。鍵が無い場合はデコーダを生成せず、フレームも送出せず、購読と `--mp4` 録画だけを行う
+- 復号するときは、`senc` / `saiz` / `saio` から得た per-sample の `iv` / `subsamples` を使ってからデコーダへ渡す。`--mp4` 録画は復号せず、暗号化情報を fragmented MP4 の moof にそのまま書き、`tenc` と sample entry (`Encv` / `Enca`) は CMAF Header の stsd をそのまま使う
 - `pssh` は CMAF Header のものだけを init segment に引き継ぐ。複数 track がある場合は box の bytes が同一のものだけを除いた和集合にする。カタログの `pssh` は Base64 文字列であり init segment の box と同一とは限らないため使わない
 - 録画する track に保護されたものが含まれる場合だけ fragmented MP4 にし、含まれない場合は非 fragmented MP4 の経路を変えない。fragmented MP4 に載せられるのは LOCMAF の track だけであり、`loc` packaging の track が混ざる場合はその track を録画対象から外す
 
@@ -213,7 +213,7 @@ moq-sub は cmaf packaging の映像 / 音声 track を購読し、デコード�
 - 表示時刻は、`prft` を読んでいない track では sample の DTS を init segment の `mdhd` の timescale でマイクロ秒に換算したメディア時刻とする。catalog の `timescale` は使わない。`prft` を読んだ track では `prft` の対応で壁時計へ換算する (「prft による壁時計の時刻」を参照)。
 - composition time offset (B フレーム) は対応範囲外である。0 でない sample を検出したら、その track を対応外にして以後の Object を破棄する。B フレームは CMSF の違反ではないため、session は閉じない。
 - `streamMapping` は cmaf が定義しないキーであるため解釈せず、group モードとして受信する (MSF-02 §5.2.5)。
-- `contentProtectionRefIDs` を持つ cmaf の track は購読しない。CENC の復号は範囲外であり、保護された cmaf は再生も録画もできないためである (§4.1.2 / §4.2)。同じ catalog に同じ source の `loc` の track があればそちらを選ぶ。
+- `contentProtectionRefIDs` を持つ cmaf の track は購読しない。保護された cmaf の復号は対象外であり、再生も録画もできないためである (§4.1.2 / §4.2)。保護された locmaf の track は `--clear-key` があるときだけ復号して再生する。同じ catalog に同じ source の `loc` の track があればそちらを選ぶ。
 - cmaf は datagram 配送を禁止していないため、音声は subgroup stream と datagram の両方を受信する。映像の datagram には対応しない。
 
 ### prft による壁時計の時刻 (§3.3 / ISO/IEC 14496-12 §8.16.5)
@@ -366,4 +366,4 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 ## 未対応
 
 - §9 / §10 (Log / Metrics track)：payload codec (`msf::log` / `msf::metrics`) は実装済み。publishTracks への配置、role の MUST ペア検証、example への統合は未実装
-- §4.4 (Content protection and encryption)：catalog の signaling は扱うが、Secure Objects による暗号化と復号は未実装
+- §4.4 (Content protection and encryption)：catalog の signaling と、ライブ LOCMAF の ClearKey / CENC による暗号化・復号を実装する。`cbcs`、VP8 / VP9 / AV1 の暗号化、ブラウザ EME、ライセンスサーバーは未実装
