@@ -966,7 +966,10 @@ pub async fn connect(
 /// アドレス試行で確立した、MOQT SETUP 未交換のトランスポート
 enum ConnectedTransport {
     Quic(crate::quic::Connected, crate::quic::StopSendingReceiver),
-    WtH3(crate::webtransport_h3::WtSession),
+    // WtSession は tobi_quic::Connection を保持するため他の variant より大きい。
+    // この enum は接続競争の候補ごとに 1 回だけ作られてすぐ分解される値であり、
+    // サイズ差によるスタック消費を避ける目的で Box に収める。
+    WtH3(Box<crate::webtransport_h3::WtSession>),
     WtH2(crate::webtransport_h2::WtH2Session),
     Qmux(crate::qmux::QmuxSession),
 }
@@ -1150,7 +1153,8 @@ async fn connect_resolved(
             .await
         }
         ConnectedTransport::WtH3(session) => {
-            MoqtClient::establish_wt(session, params.impl_name, &url.cat_tokens, task_monitor).await
+            MoqtClient::establish_wt(*session, params.impl_name, &url.cat_tokens, task_monitor)
+                .await
         }
         ConnectedTransport::WtH2(session) => {
             MoqtClient::establish_wt_h2(session, params.impl_name, &url.cat_tokens, task_monitor)
@@ -1217,7 +1221,7 @@ async fn connect_transport(
                 apply_tls_config_h3(client_config, context.cert.as_deref(), context.insecure)?;
             let session =
                 crate::webtransport_h3::WtClient::connect(client_config, &url.path).await?;
-            Ok(ConnectedTransport::WtH3(session))
+            Ok(ConnectedTransport::WtH3(Box::new(session)))
         }
         Transport::WtH2 => {
             let mut client_config =

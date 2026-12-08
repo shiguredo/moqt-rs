@@ -742,7 +742,7 @@ dependencies = [
  "simd_cesu8",
  "thiserror",
  "walkdir",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -806,7 +806,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -1062,7 +1062,7 @@ dependencies = [
  "libc",
  "redox_syscall",
  "smallvec",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -1810,7 +1810,7 @@ dependencies = [
 [[package]]
 name = "tobi_core"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#3820ba145f6898f4c05906936c70634dcf15040c"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#f815aa1d2966e7427e74034827f0096a449f30bb"
 dependencies = [
  "hashbrown 0.17.2",
  "libm",
@@ -1820,7 +1820,7 @@ dependencies = [
 [[package]]
 name = "tobi_crypto"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#3820ba145f6898f4c05906936c70634dcf15040c"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#f815aa1d2966e7427e74034827f0096a449f30bb"
 dependencies = [
  "aws-lc-rs",
  "tobi_core",
@@ -1830,7 +1830,7 @@ dependencies = [
 [[package]]
 name = "tobi_platform"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#3820ba145f6898f4c05906936c70634dcf15040c"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#f815aa1d2966e7427e74034827f0096a449f30bb"
 dependencies = [
  "aws-lc-rs",
  "libc",
@@ -1839,17 +1839,18 @@ dependencies = [
  "tobi_core",
  "tobi_crypto",
  "tobi_qlog",
+ "tobi_rustls",
  "tobi_transport",
  "tokio",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 
 [[package]]
 name = "tobi_qlog"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#3820ba145f6898f4c05906936c70634dcf15040c"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#f815aa1d2966e7427e74034827f0096a449f30bb"
 dependencies = [
  "nojson",
  "tobi_core",
@@ -1858,7 +1859,7 @@ dependencies = [
 [[package]]
 name = "tobi_quic"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#3820ba145f6898f4c05906936c70634dcf15040c"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#f815aa1d2966e7427e74034827f0096a449f30bb"
 dependencies = [
  "aws-lc-rs",
  "nojson",
@@ -1867,6 +1868,7 @@ dependencies = [
  "tobi_crypto",
  "tobi_platform",
  "tobi_qlog",
+ "tobi_rustls",
  "tobi_transport",
  "tokio",
 ]
@@ -1874,7 +1876,7 @@ dependencies = [
 [[package]]
 name = "tobi_rustls"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#3820ba145f6898f4c05906936c70634dcf15040c"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#f815aa1d2966e7427e74034827f0096a449f30bb"
 dependencies = [
  "aws-lc-rs",
  "rustls",
@@ -1884,7 +1886,7 @@ dependencies = [
 [[package]]
 name = "tobi_transport"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#3820ba145f6898f4c05906936c70634dcf15040c"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#f815aa1d2966e7427e74034827f0096a449f30bb"
 dependencies = [
  "tobi_core",
  "tobi_crypto",
@@ -2168,7 +2170,7 @@ checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
 dependencies = [
  "windows-implement",
  "windows-interface",
- "windows-link",
+ "windows-link 0.2.1",
  "windows-result",
  "windows-strings",
 ]
@@ -2180,7 +2182,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
  "windows-core",
- "windows-link",
+ "windows-link 0.2.1",
  "windows-threading",
 ]
 
@@ -2213,13 +2215,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
  "windows-core",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2228,7 +2236,7 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2237,7 +2245,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2255,7 +2263,16 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -2280,7 +2297,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
