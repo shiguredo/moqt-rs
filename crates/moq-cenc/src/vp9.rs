@@ -16,6 +16,10 @@
 //! 直後の "so that the counter state can be computed for each frame within the superframe"
 //! という理由とも整合する。
 //!
+//! フレームごとにカウンタをリセットはしない。サンプル全体で 1 本の CTR を連続させ、
+//! フレームの境界が分かるように整列しておくことで、途中から復号を始めるときにも
+//! カウンタを計算できる、というのがこの条件の趣旨である。
+//!
 //! `shiguredo_mp4::bitstream::vp9::parse_frame_header` は再利用していない。この関数は
 //! `render_size` までで読み取りを打ち切り、uncompressed header と compressed header の
 //! 境界 (`header_size_in_bytes` の後) を返さない。CENC では uncompressed header の終端が
