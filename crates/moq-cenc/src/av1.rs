@@ -2575,6 +2575,11 @@ mod tests {
         assert_eq!(tile_log2(1, 2), 1);
         assert_eq!(tile_log2(1, 3), 2);
         assert_eq!(tile_log2(4096, 4096), 0);
+        // 境界の値を仕様の定義から直接確かめる。`tile_log2(blkSize, target)` は
+        // `blkSize * 2^k >= target` を満たす最小の k である
+        assert_eq!(tile_log2(64, 30), 0, "64 * 2^0 >= 30 なので 0");
+        assert_eq!(tile_log2(1, 30), 5, "2^5 = 32 >= 30 なので 5");
+        assert_eq!(tile_log2(1, 64), 6, "2^6 = 64 >= 64 なので 6");
     }
 
     /// `ns(n)` を読めること
