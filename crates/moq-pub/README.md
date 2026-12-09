@@ -279,6 +279,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
   - 音声は `--audio-subgroup` の指定がなくても subgroup で送る。`--datagram-max-size` と `--audio-redundancy` は警告ログを出して無視する
   - 映像は 1 GOP = 1 Group、1 sample = 1 Object であり、Group はキーフレームで始まる。音声は 1 sample = 1 Object = 1 Group である
   - カタログは、配信する track の最初の sample が揃うまで送らない。それまでの sample は保持し、保持量が上限を超えると英語のエラーで終了する
+- `--packaging locmaf` のライブ音声は、映像を配信するときは映像の Group 境界 (キーフレーム) に、映像を配信しないときは `--gop-duration` の時間窓に Group の境界を揃える。1 つの Group の Object は単一の subgroup stream に載せ、Group の先頭 Object だけを full LOCMAF chunk、以降を delta LOCMAF chunk にする。capture の時計の揺れで BMDT が数十マイクロ秒ずれる場合は、直前の Object の終端に揃えて decode timeline を連続させる
 - `--input-mp4` と併用できないオプション
   - `--video-codec`
   - `--width`

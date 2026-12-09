@@ -1032,6 +1032,13 @@ struct CmafAudioTrack {
     duration: u32,
     /// chunk の組み立てと sequence_number / tfdt の追跡
     writer: DeferredTrackWriter,
+    /// 直前に組み立てた LOCMAF の chunk の BMDT と尺 (live の音声だけが使う)
+    ///
+    /// live capture の TIMESTAMP は capture の時計の補正で数百マイクロ秒揺れる。
+    /// draft-einarsson-moq-locmaf-02 §12.2 は delta header の BMDT を直前の chunk の尺から
+    /// 導出し、CMAF は decode timeline の連続性を要求するため、揺れを吸収して直前の chunk の
+    /// 終端に揃える。`--input-cmaf-audio` の BMDT は入力の moof から取るため使わない。
+    decode_timeline: Option<AudioDecodeTimeline>,
 }
 
 /// cmaf / locmaf の配信状態 (LOC では `None`)
@@ -1292,6 +1299,7 @@ fn new_cmaf_audio_track(
                 audio.timescale.is_none(),
             )),
         },
+        decode_timeline: None,
     })
 }
 
@@ -2180,6 +2188,7 @@ struct PublisherPipelineState<'a> {
     locmaf_group_state: &'a mut Option<LocmafGroupState>,
     current_audio_writer: &'a mut Option<SubgroupWriter>,
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
+    locmaf_audio_grouping: &'a mut LocmafAudioGrouping,
     video_object_id: &'a mut u64,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     next_peer_alias: &'a mut u64,
@@ -3547,6 +3556,10 @@ struct AudioInputContext<'a> {
     current_audio_writer: &'a mut Option<SubgroupWriter>,
     /// LOCMAF の音声 track の in-group 参照状態
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
+    /// 直前に開始した映像 Group の ID (音声 Group をキーフレーム境界に揃えるために使う)
+    started_video_group_id: &'a mut Option<u64>,
+    /// LOCMAF の音声 Group の境界を決める状態
+    locmaf_audio_grouping: &'a mut LocmafAudioGrouping,
 }
 
 impl AudioInputContext<'_> {
@@ -3753,18 +3766,55 @@ async fn flush_locmaf_audio_fade(context: &mut AudioInputContext<'_>) -> Result<
         .as_mut()
         .expect("audio encoder enabled");
     let encoded = encoder.encode(&chunk).await?;
-    // ライブ LOCMAF の音声は 1 sample = 1 Object = 1 group であるため、保持していたチャンクも
-    // 新しい group の Object として送る (draft-einarsson-moq-locmaf-02 §3)
+    // 保持していたチャンクは直前に送った Object と時間的に連続している。新しい Group を
+    // 始めるかは、通常のチャンクと同じ規則 (映像のキーフレーム境界、映像が無ければ時間窓) で
+    // 決める (draft-einarsson-moq-locmaf-02 §3)
+    let starts_group = context
+        .locmaf_audio_grouping
+        .starts_group(LocmafAudioGroupBoundary {
+            video_enabled: context.config.video_enabled,
+            started_video_group_id: *context.started_video_group_id,
+            writer_open: context.current_audio_writer.is_some(),
+            timestamp,
+            timescale: locmaf_audio_timescale(context.cmaf)?,
+            gop_duration_ms: context.config.gop_duration_ms,
+        });
+    // TIMESTAMP が壁時計なら送信の遅れを記録できる。再エンコードの TIMESTAMP は入力の
+    // メディア時刻であり、読んだ壁時計との差が遅れにならない
+    let send_timing = if context.audio_timescale.is_some() {
+        AudioSendTiming::Media
+    } else {
+        AudioSendTiming::WallClock {
+            timestamp_us: i64::try_from(timestamp).unwrap_or(i64::MAX),
+            duration_us: i64::try_from(samples_to_micros(
+                context
+                    .audio_samples_per_frame
+                    .expect("audio samples_per_frame enabled") as u64,
+                AUDIO_SAMPLE_RATE,
+            ))
+            .unwrap_or(i64::MAX),
+        }
+    };
     let chunk = build_locmaf_audio_chunk(&mut *context.cmaf, &encoded, timestamp)?;
     let mut locmaf = context.locmaf_audio();
-    send_locmaf_audio_input(
+    let sent = send_locmaf_audio_input(
         &mut locmaf,
         LocmafInput::Chunk {
             chunk: Box::new(chunk),
-            starts_group: true,
+            starts_group,
         },
     )
-    .await
+    .await?;
+    // 送った Object を通常の音声と同じ統計へ記録する
+    if let Some(sent) = sent {
+        record_audio_object_sent(
+            &mut *context.audio_publish_catch_up,
+            &mut *context.audio_frame_count,
+            send_timing,
+            sent,
+        );
+    }
+    Ok(())
 }
 
 /// 音声入力が閉じたときの終了処理
@@ -3854,6 +3904,10 @@ struct AudioProcessContext<'a> {
     current_audio_writer: &'a mut Option<SubgroupWriter>,
     /// LOCMAF の音声 track の in-group 参照状態
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
+    /// 直前に開始した映像 Group の ID (音声 Group をキーフレーム境界に揃えるために使う)
+    started_video_group_id: &'a mut Option<u64>,
+    /// LOCMAF の音声 Group の境界を決める状態
+    locmaf_audio_grouping: &'a mut LocmafAudioGrouping,
     /// session が終了したかどうか
     session_ended: &'a mut bool,
 }
@@ -4067,7 +4121,6 @@ struct AudioSendContext<'a> {
     namespace: &'a mut TrackNamespace,
     audio_config_sent: &'a mut bool,
     media_cache: &'a mut MediaCache,
-    audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     audio_publish_target: &'a mut Option<PublishTarget>,
     audio_request_id: &'a mut Option<u64>,
     audio_group_id: &'a mut u64,
@@ -4082,16 +4135,12 @@ async fn send_audio_datagram(
     context: AudioDatagramContext<'_>,
     encoded: &[u8],
     properties: &LocProperties,
-    send_timestamp_us: i64,
-    send_duration_us: i64,
-    is_reencode: bool,
-) -> Result<()> {
+) -> Result<AudioObjectSent> {
     let AudioDatagramContext {
         config,
         namespace,
         audio_config_sent,
         media_cache,
-        audio_publish_catch_up,
         audio_publish_target,
         audio_request_id,
         audio_group_id,
@@ -4116,6 +4165,8 @@ async fn send_audio_datagram(
     );
     let object_location = writer.next_object_location();
     let outcome = writer.write_object(encoded, properties).await?;
+    // datagram は完了が返らないため、書き込みの戻りを送出の完了とみなす
+    let completed_wall_clock_ms = wall_clock_now_us()? / 1_000;
     if outcome == ObjectFilterOutcome::Pass {
         *audio_config_sent = true;
         media_cache.insert(
@@ -4125,21 +4176,12 @@ async fn send_audio_datagram(
             properties,
             encoded,
         )?;
-        // 送れなかった Object (フィルタで Skip) は送信のキューへ
-        // 入っていないため記録しない。TIMESTAMP が壁時計でない
-        // (再エンコード) 音も、読んだ時刻との差が遅れにならない
-        // ため記録しない
-        if !is_reencode {
-            record_audio_send(
-                audio_publish_catch_up,
-                send_timestamp_us,
-                send_duration_us,
-                queued_wall_clock_ms,
-                wall_clock_now_us()? / 1_000,
-            );
-        }
     }
-    Ok(())
+    Ok(AudioObjectSent {
+        outcome,
+        queued_wall_clock_ms,
+        completed_wall_clock_ms,
+    })
 }
 
 /// 音声 Object を stream で送信する
@@ -4148,15 +4190,11 @@ async fn send_audio_stream(
     encoded: &[u8],
     properties: &LocProperties,
     has_properties: bool,
-    send_timestamp_us: i64,
-    send_duration_us: i64,
-    is_reencode: bool,
-) -> Result<()> {
+) -> Result<AudioObjectSent> {
     let AudioStreamContext {
         namespace,
         audio_config_sent,
         media_cache,
-        audio_publish_catch_up,
         audio_publish_target,
         audio_request_id,
         audio_group_id,
@@ -4216,19 +4254,12 @@ async fn send_audio_stream(
             audio_request_id,
         ))
         .await?;
-    // 送れなかった Object (フィルタで Skip) は記録しない。TIMESTAMP が
-    // 壁時計でない (再エンコード) 音も、読んだ時刻との差が遅れに
-    // ならないため記録しない
-    if outcome == ObjectFilterOutcome::Pass && !is_reencode {
-        record_audio_send(
-            audio_publish_catch_up,
-            send_timestamp_us,
-            send_duration_us,
-            queued_wall_clock_ms,
-            wall_clock_now_us()? / 1_000,
-        );
-    }
-    Ok(())
+    let completed_wall_clock_ms = wall_clock_now_us()? / 1_000;
+    Ok(AudioObjectSent {
+        outcome,
+        queued_wall_clock_ms,
+        completed_wall_clock_ms,
+    })
 }
 
 struct AudioDatagramContext<'a> {
@@ -4236,7 +4267,6 @@ struct AudioDatagramContext<'a> {
     namespace: &'a mut TrackNamespace,
     audio_config_sent: &'a mut bool,
     media_cache: &'a mut MediaCache,
-    audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     audio_publish_target: &'a mut Option<PublishTarget>,
     audio_request_id: &'a mut Option<u64>,
     audio_group_id: &'a mut u64,
@@ -4248,7 +4278,6 @@ struct AudioStreamContext<'a> {
     namespace: &'a mut TrackNamespace,
     audio_config_sent: &'a mut bool,
     media_cache: &'a mut MediaCache,
-    audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     audio_publish_target: &'a mut Option<PublishTarget>,
     audio_request_id: &'a mut Option<u64>,
     audio_group_id: &'a mut u64,
@@ -4261,16 +4290,12 @@ async fn send_audio_object(
     context: AudioSendContext<'_>,
     encoded: &[u8],
     properties: &LocProperties,
-    send_timestamp_us: i64,
-    send_duration_us: i64,
-    is_reencode: bool,
-) -> Result<()> {
+) -> Result<AudioObjectSent> {
     let AudioSendContext {
         config,
         namespace,
         audio_config_sent,
         media_cache,
-        audio_publish_catch_up,
         audio_publish_target,
         audio_request_id,
         audio_group_id,
@@ -4284,13 +4309,12 @@ async fn send_audio_object(
     // 使わず subgroup で送り、Properties を載せない (draft-ietf-moq-cmsf-01 §3.3)
     let has_properties = !is_deferred_packaging(config.packaging);
     if config.audio_datagram && has_properties {
-        send_audio_datagram(
+        return send_audio_datagram(
             AudioDatagramContext {
                 config: &mut *config,
                 namespace: &mut *namespace,
                 audio_config_sent: &mut *audio_config_sent,
                 media_cache: &mut *media_cache,
-                audio_publish_catch_up: &mut *audio_publish_catch_up,
                 audio_publish_target: &mut *audio_publish_target,
                 audio_request_id: &mut *audio_request_id,
                 audio_group_id: &mut *audio_group_id,
@@ -4299,35 +4323,26 @@ async fn send_audio_object(
             },
             encoded,
             properties,
-            send_timestamp_us,
-            send_duration_us,
-            is_reencode,
         )
-        .await?;
-    } else {
-        send_audio_stream(
-            AudioStreamContext {
-                namespace: &mut *namespace,
-                audio_config_sent: &mut *audio_config_sent,
-                media_cache: &mut *media_cache,
-                audio_publish_catch_up: &mut *audio_publish_catch_up,
-                audio_publish_target: &mut *audio_publish_target,
-                audio_request_id: &mut *audio_request_id,
-                audio_group_id: &mut *audio_group_id,
-                handle: &mut *handle,
-                data_plane: &mut *data_plane,
-                client: &mut *client,
-            },
-            encoded,
-            properties,
-            has_properties,
-            send_timestamp_us,
-            send_duration_us,
-            is_reencode,
-        )
-        .await?;
+        .await;
     }
-    Ok(())
+    send_audio_stream(
+        AudioStreamContext {
+            namespace: &mut *namespace,
+            audio_config_sent: &mut *audio_config_sent,
+            media_cache: &mut *media_cache,
+            audio_publish_target: &mut *audio_publish_target,
+            audio_request_id: &mut *audio_request_id,
+            audio_group_id: &mut *audio_group_id,
+            handle: &mut *handle,
+            data_plane: &mut *data_plane,
+            client: &mut *client,
+        },
+        encoded,
+        properties,
+        has_properties,
+    )
+    .await
 }
 
 struct AudioEncodeContext<'a> {
@@ -4439,8 +4454,50 @@ struct AudioDeliverContext<'a> {
     current_audio_writer: &'a mut Option<SubgroupWriter>,
     /// LOCMAF の音声 track の in-group 参照状態
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
+    /// 直前に開始した映像 Group の ID (音声 Group をキーフレーム境界に揃えるために使う)
+    started_video_group_id: &'a mut Option<u64>,
+    /// LOCMAF の音声 Group の境界を決める状態
+    locmaf_audio_grouping: &'a mut LocmafAudioGrouping,
     /// session が終了したかどうか
     session_ended: &'a mut bool,
+}
+
+/// live LOCMAF の音声 chunk の decode timeline の直前の状態
+///
+/// draft-einarsson-moq-locmaf-02 §12.2 は delta header の BMDT を直前の chunk の effective な
+/// sample duration の合計から導出する。導出が成り立つのは decode timeline が連続している
+/// 場合だけであり、CMAF もその連続性を要求する。
+#[derive(Debug, Clone, Copy)]
+struct AudioDecodeTimeline {
+    /// 直前の chunk の BMDT
+    base_media_decode_time: u64,
+    /// 直前の chunk の尺 (音声 track の timescale)
+    duration: u32,
+}
+
+impl AudioDecodeTimeline {
+    /// 次の chunk の BMDT を決め、状態をその値へ進める
+    ///
+    /// capture の TIMESTAMP が直前の chunk の終端から半チャンク以内なら、capture の時計の
+    /// 揺れとみなして終端に揃える。離れている場合は chunk の取りこぼしや入力の splice に
+    /// よる不連続とみなし、TIMESTAMP をそのまま使う。不連続とみなした chunk は導出値と
+    /// 一致しないため、呼び出し側は full header で送る (§12.2)。
+    fn advance(&mut self, timestamp: u64, duration: u32) -> u64 {
+        let expected = self
+            .base_media_decode_time
+            .saturating_add(u64::from(self.duration));
+        // 取りこぼしは 1 chunk 以上 (この実装では 20 ms) のずれになるため、半チャンクを
+        // 境にすれば時計の揺れと不連続を分けられる
+        let tolerance = u64::from(duration) / 2;
+        let base_media_decode_time = if timestamp.abs_diff(expected) <= tolerance {
+            expected
+        } else {
+            timestamp
+        };
+        self.base_media_decode_time = base_media_decode_time;
+        self.duration = duration;
+        base_media_decode_time
+    }
 }
 
 /// LOCMAF の音声 1 サンプルを、暗号化して chunk に組み立てる
@@ -4473,6 +4530,19 @@ fn build_locmaf_audio_chunk(
         None => (None, None),
     };
     let duration = track.duration;
+    // live capture の TIMESTAMP は capture の時計の補正で数百マイクロ秒揺れる。LOCMAF の
+    // delta header は直前の chunk の尺から BMDT を導出するため (§12.2)、揺れを吸収して
+    // decode timeline を連続させる
+    let timestamp = match track.decode_timeline.as_mut() {
+        Some(timeline) => timeline.advance(timestamp, duration),
+        None => {
+            track.decode_timeline = Some(AudioDecodeTimeline {
+                base_media_decode_time: timestamp,
+                duration,
+            });
+            timestamp
+        }
+    };
     match &mut track.writer {
         // 平文の配信ではサンプルをそのまま渡し、chunk の組み立てで 1 回だけ複製する
         DeferredTrackWriter::Locmaf(writer) => Ok(writer.write(
@@ -4485,6 +4555,121 @@ fn build_locmaf_audio_chunk(
         DeferredTrackWriter::Cmaf(_) => Err(Error::Other(
             "LOCMAF packaging is not initialized for the audio track".to_string(),
         )),
+    }
+}
+
+/// LOCMAF の音声 track の timescale を返す
+///
+/// 音声 Group の時間窓を track の timescale へ換算するために使う。
+///
+/// # Errors
+///
+/// LOCMAF の配信状態か音声 track が無い場合にエラーになる。
+fn locmaf_audio_timescale(cmaf: &Option<CmafPublishState>) -> Result<u32> {
+    cmaf.as_ref()
+        .and_then(|cmaf| cmaf.audio.as_ref())
+        .map(|track| track.timescale)
+        .ok_or_else(|| Error::Other("LOCMAF audio track is not configured".to_string()))
+}
+
+/// 音声 Group の境界を決める入力
+struct LocmafAudioGroupBoundary {
+    /// 映像を配信するか
+    video_enabled: bool,
+    /// 直前に開始した映像 Group の ID
+    ///
+    /// 映像の Group が始まるたびに進むため、音声側はこの値の変化でキーフレーム境界を
+    /// 観測する。`None` はまだ映像の Group が始まっていないことを表す。
+    started_video_group_id: Option<u64>,
+    /// 音声の Subgroup writer が開いているか
+    ///
+    /// 開いていない場合 (最初の Object、peer の reset の直後) は、その Object から
+    /// Group を始める必要がある。
+    writer_open: bool,
+    /// 送ろうとしている Object の TIMESTAMP (音声 track の timescale)
+    timestamp: u64,
+    /// 音声 track の timescale
+    timescale: u32,
+    /// 時間窓で区切るときの長さ (ms)
+    gop_duration_ms: u32,
+}
+
+/// 音声 Group の境界の基準
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocmafAudioGroupAnchor {
+    /// 映像の Group。`None` は音声 Group を開始した時点で映像の Group が無かったことを表す
+    Video(Option<u64>),
+    /// 時間窓。音声 Group の先頭 Object の TIMESTAMP を起点にする
+    Time(u64),
+}
+
+/// LOCMAF の音声 Group の境界を決める状態
+///
+/// draft-einarsson-moq-locmaf-02 §3 は「Audio MOQT groups typically have the same
+/// duration as the video MOQT groups with which they will be muxed, to enable joint
+/// tune-in.」とし、Group の境界をランダムアクセスポイントに揃える。ライブ LOCMAF の音声は
+/// 1 sample ごとに Group を進めず、映像を配信するときはキーフレームで始まる映像の Group に、
+/// 映像を配信しないときは `--gop-duration` の時間窓に揃える。
+///
+/// 同じ Group の Object は単一の Subgroup に載せ、Group の先頭 Object だけを full LOCMAF
+/// chunk にする (§3 の MUST)。音声の Group を跨ぐときは [`begin_locmaf_audio_group`] が
+/// [`LocmafGroupState::reset`] を呼び、参照状態を捨てて次の Object を full header にする。
+struct LocmafAudioGrouping {
+    /// 直近に開始した音声 Group の境界の基準
+    anchor: Option<LocmafAudioGroupAnchor>,
+}
+
+impl LocmafAudioGrouping {
+    /// 音声 Group をまだ開始していない状態を作る
+    fn new() -> Self {
+        Self { anchor: None }
+    }
+
+    /// この音声 Object で新しい Group を始めるかを返す
+    ///
+    /// 始める場合は境界の基準を更新する。境界を跨いだ呼び出しは、その Object を
+    /// full LOCMAF chunk として送る (draft-einarsson-moq-locmaf-02 §3 / §7.1)。
+    fn starts_group(&mut self, boundary: LocmafAudioGroupBoundary) -> bool {
+        let starts = if !boundary.writer_open {
+            // Subgroup writer が無いときは、どの Object からでも Group を開き直す必要がある
+            true
+        } else if boundary.video_enabled {
+            // 映像の Group が進んだら次の音声 Object から新しい Group にする。映像の Group は
+            // キーフレームで始まるため、これで音声の Group もキーフレーム境界に揃う
+            !matches!(
+                self.anchor,
+                Some(LocmafAudioGroupAnchor::Video(id)) if id == boundary.started_video_group_id
+            )
+        } else {
+            // 映像が無いため時間窓で区切る
+            !self.within_window(&boundary)
+        };
+        if starts {
+            self.anchor = Some(if boundary.video_enabled {
+                LocmafAudioGroupAnchor::Video(boundary.started_video_group_id)
+            } else {
+                LocmafAudioGroupAnchor::Time(boundary.timestamp)
+            });
+        }
+        starts
+    }
+
+    /// TIMESTAMP が直近の Group の時間窓の中にあるかを返す
+    fn within_window(&self, boundary: &LocmafAudioGroupBoundary) -> bool {
+        let Some(LocmafAudioGroupAnchor::Time(started)) = self.anchor else {
+            return false;
+        };
+        // 窓の長さは track の timescale へ換算する。掛け算は ms と timescale のどちらも
+        // u32 であり u64 に収まるが、念のため飽和させる
+        let window = u64::from(boundary.gop_duration_ms)
+            .saturating_mul(u64::from(boundary.timescale))
+            / 1_000;
+        match boundary.timestamp.checked_sub(started) {
+            Some(elapsed) => elapsed < window,
+            // TIMESTAMP が戻った (入力の周回など)。時間窓では連続していると見なせないため
+            // 境界として扱う
+            None => false,
+        }
     }
 }
 
@@ -4516,11 +4701,34 @@ async fn deliver_audio_chunk(
         audio_config,
         current_audio_writer,
         locmaf_audio_group_state,
+        started_video_group_id,
+        locmaf_audio_grouping,
         session_ended,
     } = context;
+    // Object の TIMESTAMP が壁時計かどうかは送信経路によらず同じ規則であり、送信統計の
+    // 記録で使う。ここで 1 度だけ決める
+    let send_timing = if is_reencode {
+        AudioSendTiming::Media
+    } else {
+        AudioSendTiming::WallClock {
+            timestamp_us: send_timestamp_us,
+            duration_us: send_duration_us,
+        }
+    };
     // LOCMAF は暗号化したサンプルを LOCMAF Object にして、既存の LOCMAF 音声送信経路へ流す
     if config.packaging == Packaging::Locmaf {
         let chunk = build_locmaf_audio_chunk(cmaf, encoded, timestamp)?;
+        // 音声の Group は Object ごとに進めない。映像を配信するときはキーフレームで始まる
+        // 映像の Group に揃え、映像を配信しないときは `--gop-duration` の時間窓で区切る
+        // (draft-einarsson-moq-locmaf-02 §3)
+        let starts_group = locmaf_audio_grouping.starts_group(LocmafAudioGroupBoundary {
+            video_enabled: config.video_enabled,
+            started_video_group_id: *started_video_group_id,
+            writer_open: current_audio_writer.is_some(),
+            timestamp,
+            timescale: locmaf_audio_timescale(cmaf)?,
+            gop_duration_ms: config.gop_duration_ms,
+        });
         let mut locmaf = LocmafAudioContext {
             namespace: &mut *namespace,
             audio_publish_target: &mut *audio_publish_target,
@@ -4535,14 +4743,21 @@ async fn deliver_audio_chunk(
             media_cache: &mut *media_cache,
             session_ended: &mut *session_ended,
         };
-        return send_locmaf_audio_input(
+        let sent = send_locmaf_audio_input(
             &mut locmaf,
             LocmafInput::Chunk {
                 chunk: Box::new(chunk),
-                starts_group: true,
+                starts_group,
             },
         )
-        .await;
+        .await?;
+        // LOCMAF の音声も通常の音声と同じ統計を通す。Group の全 Object を単一の Subgroup に
+        // 載せるため、Object ごとの Group ID の加算はここでは行わない (Group の先頭で
+        // `begin_locmaf_audio_group` が進める)
+        if let Some(sent) = sent {
+            record_audio_object_sent(audio_publish_catch_up, audio_frame_count, send_timing, sent);
+        }
+        return Ok(());
     }
     // cmaf は 1 sample を 1 chunk として組み立て、Properties を載せない。chunk のバイト列は
     // ここで 1 回だけ組み立て、PUBLISH / 受信 SUBSCRIBE / media_cache で同じものを使う
@@ -4578,13 +4793,12 @@ async fn deliver_audio_chunk(
         )
     };
     // LOC draft-ietf-moq-loc-05 §4.1 (Application with one audio track): 1 音声フレーム = 1 Object = 1 Group
-    send_audio_object(
+    let sent = send_audio_object(
         AudioSendContext {
             config: &mut *config,
             namespace: &mut *namespace,
             audio_config_sent: &mut *audio_config_sent,
             media_cache: &mut *media_cache,
-            audio_publish_catch_up: &mut *audio_publish_catch_up,
             audio_publish_target: &mut *audio_publish_target,
             audio_request_id: &mut *audio_request_id,
             audio_group_id: &mut *audio_group_id,
@@ -4594,18 +4808,18 @@ async fn deliver_audio_chunk(
         },
         &payload,
         &properties,
-        send_timestamp_us,
-        send_duration_us,
-        is_reencode,
     )
     .await?;
+    // 送信の遅れは PUBLISH 購読への送出までを測る。受信 SUBSCRIBE の購読者への送出は
+    // 含めない
+    record_audio_object_sent(audio_publish_catch_up, audio_frame_count, send_timing, sent);
     // 受信 SUBSCRIBE の購読 (音声) にも同じ Object を送る
     // (draft-ietf-moq-transport-23 §3.1 の MUST)。フィルタと PAUSED は
     // Session が subscription ごとに評価する。Audio Config は購読ごとの
     // 最初の Object に付与する (`audio_config_sent` を購読ごとに持つ)。
     // datagram モードの購読は Object ごとに writer を作り、subgroup
     // モードの購読は 1 object = 1 stream で PUBLISH 側と同じ形で送る。
-    // 送信統計 (`record_audio_send`) は PUBLISH 購読の Pass を基準に
+    // 送信統計 (`record_audio_object_sent`) は PUBLISH 購読の Pass を基準に
     // するためここでは行わない
     let is_cmaf = config.packaging == Packaging::Cmaf;
     let peer_context = AudioPeerContext {
@@ -4632,7 +4846,6 @@ async fn deliver_audio_chunk(
     )
     .await?;
     *audio_group_id = group_id::next_group_id(*audio_group_id)?;
-    *audio_frame_count += 1;
     Ok(())
 }
 
@@ -4723,6 +4936,8 @@ async fn process_audio_chunks(
         audio_encoder,
         current_audio_writer,
         locmaf_audio_group_state,
+        started_video_group_id,
+        locmaf_audio_grouping,
         session_ended,
     } = context;
     let encoder = audio_encoder.as_mut().expect("audio encoder enabled");
@@ -4802,6 +5017,8 @@ async fn process_audio_chunks(
                 audio_config: &mut *audio_config,
                 current_audio_writer: &mut *current_audio_writer,
                 locmaf_audio_group_state: &mut *locmaf_audio_group_state,
+                started_video_group_id: &mut *started_video_group_id,
+                locmaf_audio_grouping: &mut *locmaf_audio_grouping,
                 session_ended: &mut *session_ended,
             },
             &encoded,
@@ -4833,11 +5050,13 @@ struct LocmafAudioContext<'a> {
     session_ended: &'a mut bool,
 }
 
-/// CMAF segment の先頭で LOCMAF の音声 group を開始する
+/// LOCMAF の音声 Group を開始する
 ///
-/// 1 group = 1 CMAF segment であり、group の全 Object を単一の subgroup に載せる
-/// (draft-einarsson-moq-locmaf-02 §3)。LOCMAF の Object は Properties を載せないため、
-/// `SubgroupWriter` には `has_properties: false` を渡す。音声の datagram 経路は使わない。
+/// Group の全 Object を単一の subgroup に載せる (draft-einarsson-moq-locmaf-02 §3) ため、
+/// Group の先頭で writer を開き直し、前の Group の writer を閉じる。`--input-cmaf-audio` は
+/// CMAF segment の先頭で、ライブ入力は映像のキーフレーム境界 (映像を配信しないときは
+/// `--gop-duration` の時間窓) でこの関数を呼ぶ。LOCMAF の Object は Properties を載せない
+/// ため、`SubgroupWriter` には `has_properties: false` を渡す。音声の datagram 経路は使わない。
 async fn begin_locmaf_audio_group(context: &mut LocmafAudioContext<'_>) -> Result<()> {
     let audio_request_id = context.audio_request_id.expect("audio request_id enabled");
     let (audio_handle, audio_data_plane) = publish_sink(
@@ -4930,14 +5149,19 @@ async fn begin_locmaf_audio_group(context: &mut LocmafAudioContext<'_>) -> Resul
 async fn send_locmaf_audio_object(
     context: &mut LocmafAudioContext<'_>,
     payload: &[u8],
-) -> Result<()> {
+) -> Result<AudioObjectSent> {
     let properties = LocProperties::new();
+    // 送信の遅れを測るため、送信 API を呼ぶ直前の壁時計を控える
+    let queued_wall_clock_ms = wall_clock_now_us()? / 1_000;
     let writer = context
         .current_audio_writer
         .as_mut()
         .expect("LOCMAF audio subgroup writer is open");
     let location = writer.next_object_location();
     let outcome = writer.write_object(payload, &properties).await?;
+    // 送信の遅れは PUBLISH 購読への送出までを測る。受信 SUBSCRIBE の購読者への送出は
+    // 含めない
+    let completed_wall_clock_ms = wall_clock_now_us()? / 1_000;
     if outcome == ObjectFilterOutcome::Pass {
         // フィルタを通過して実際に送った Object だけを保持する。LOCMAF の Object は
         // Properties を載せないため、`has_properties: false` で保持する
@@ -4969,7 +5193,11 @@ async fn send_locmaf_audio_object(
             }
         }
     }
-    Ok(())
+    Ok(AudioObjectSent {
+        outcome,
+        queued_wall_clock_ms,
+        completed_wall_clock_ms,
+    })
 }
 
 /// CMAF chunk 1 件を LOCMAF の音声 Object として送る
@@ -4982,14 +5210,14 @@ async fn send_locmaf_audio_object(
 async fn send_locmaf_audio_input(
     context: &mut LocmafAudioContext<'_>,
     input: LocmafInput,
-) -> Result<()> {
+) -> Result<Option<AudioObjectSent>> {
     if input.starts_group() {
         begin_locmaf_audio_group(context).await?;
     } else if context.current_audio_writer.is_none() {
         // 購読者の reset や session 移行で書き込み先を閉じた後、同じ segment の残りを
         // 中途半端な group として送らない。次の segment (group) の先頭から再開する
         tracing::debug!("Skipping a LOCMAF audio chunk without an open subgroup stream");
-        return Ok(());
+        return Ok(None);
     }
 
     let payload = match input {
@@ -5012,7 +5240,7 @@ async fn send_locmaf_audio_input(
             payload
         }
     };
-    send_locmaf_audio_object(context, &payload).await
+    send_locmaf_audio_object(context, &payload).await.map(Some)
 }
 
 async fn run_audio_input_body(
@@ -5023,7 +5251,18 @@ async fn run_audio_input_body(
     // LOC property の経路を通さず LOCMAF の Object を組み立てて送る
     if let AudioInput::Locmaf(input) = audio_input {
         let mut locmaf = context.locmaf_audio();
-        return send_locmaf_audio_input(&mut locmaf, input).await;
+        let sent = send_locmaf_audio_input(&mut locmaf, input).await?;
+        // CMAF 入力の TIMESTAMP は入力のメディア時刻であり、読んだ壁時計との差が遅れに
+        // ならないため、フレーム数だけを数える
+        if let Some(sent) = sent {
+            record_audio_object_sent(
+                &mut *context.audio_publish_catch_up,
+                &mut *context.audio_frame_count,
+                AudioSendTiming::Media,
+                sent,
+            );
+        }
+        return Ok(());
     }
     let AudioInputContext {
         config,
@@ -5055,6 +5294,8 @@ async fn run_audio_input_body(
         client,
         current_audio_writer,
         locmaf_audio_group_state,
+        started_video_group_id,
+        locmaf_audio_grouping,
     } = context;
     let (pcm, input_timestamp) = match audio_input {
         AudioInput::Raw(frame) => {
@@ -5115,6 +5356,8 @@ async fn run_audio_input_body(
         audio_encoder,
         current_audio_writer,
         locmaf_audio_group_state,
+        started_video_group_id,
+        locmaf_audio_grouping,
         session_ended,
     };
     process_audio_chunks(
@@ -5163,6 +5406,8 @@ async fn handle_audio_input(
         client: &mut *state.client,
         current_audio_writer: &mut *state.current_audio_writer,
         locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
+        started_video_group_id: &mut *state.started_video_group_id,
+        locmaf_audio_grouping: &mut *state.locmaf_audio_grouping,
     };
     let Some(audio_input) = audio_input else {
         tracing::info!("Audio input channel closed");
@@ -6980,6 +7225,8 @@ async fn flush_cmaf_samples(state: &mut PublisherPipelineState<'_>) -> Result<Lo
             audio_config: &mut *state.audio_config,
             current_audio_writer: &mut *state.current_audio_writer,
             locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
+            started_video_group_id: &mut *state.started_video_group_id,
+            locmaf_audio_grouping: &mut *state.locmaf_audio_grouping,
             session_ended: &mut *state.session_ended,
         };
         let send_timestamp_us = i64::try_from(sample.timestamp).unwrap_or(i64::MAX);
@@ -7831,6 +8078,12 @@ struct PublisherLoopState {
     current_audio_writer: Option<SubgroupWriter>,
     /// LOCMAF の音声 track の in-group 参照状態 (`--input-cmaf-audio` を使わない場合は `None`)
     locmaf_audio_group_state: Option<LocmafGroupState>,
+    /// LOCMAF の音声 Group の境界を決める状態
+    ///
+    /// ライブ入力の音声は映像のキーフレーム境界 (映像を配信しないときは `--gop-duration`
+    /// の時間窓) で Group を区切る。`--input-cmaf-audio` の音声は CMAF segment で区切る
+    /// ため、この状態を使わない。
+    locmaf_audio_grouping: LocmafAudioGrouping,
     /// object モードで次に送る Object の Group 内の Object ID
     ///
     /// draft-ietf-moq-msf-02 §6.2 (Object Numbering): Group 内で 0 から 1 ずつ増やす。
@@ -7991,6 +8244,7 @@ impl PublisherLoopState {
             locmaf_group_state: locmaf_track_defaults.map(LocmafGroupState::new),
             current_audio_writer: None,
             locmaf_audio_group_state: locmaf_audio_track_defaults.map(LocmafGroupState::new),
+            locmaf_audio_grouping: LocmafAudioGrouping::new(),
             video_object_id: 0,
             peer_subscriptions: Vec::new(),
             next_peer_alias: AUDIO_TRACK_ALIAS + 1,
@@ -8140,6 +8394,7 @@ impl PublisherSetup {
             locmaf_group_state: &mut self.loop_state.locmaf_group_state,
             current_audio_writer: &mut self.loop_state.current_audio_writer,
             locmaf_audio_group_state: &mut self.loop_state.locmaf_audio_group_state,
+            locmaf_audio_grouping: &mut self.loop_state.locmaf_audio_grouping,
             video_object_id: &mut self.loop_state.video_object_id,
             peer_subscriptions: &mut self.loop_state.peer_subscriptions,
             next_peer_alias: &mut self.loop_state.next_peer_alias,
@@ -10436,6 +10691,66 @@ fn record_audio_send(
     });
 }
 
+/// 音声 Object の TIMESTAMP の種類
+///
+/// 送信の遅れは「読んでから送り終えるまで」で測るため、TIMESTAMP が壁時計である入力だけ
+/// 記録できる。再エンコードと CMAF 入力の TIMESTAMP は入力のメディア時刻であり、読んだ
+/// 壁時計との差が遅れにならない。
+#[derive(Debug, Clone, Copy)]
+enum AudioSendTiming {
+    /// TIMESTAMP が壁時計 (Unix epoch マイクロ秒) のライブ入力
+    WallClock {
+        /// Object の TIMESTAMP (マイクロ秒)
+        timestamp_us: i64,
+        /// Object の長さ (マイクロ秒)
+        duration_us: i64,
+    },
+    /// TIMESTAMP が入力のメディア時刻 (再エンコード / CMAF 入力)
+    Media,
+}
+
+/// 音声 Object を 1 件書き終えた結果
+struct AudioObjectSent {
+    /// PUBLISH 購読のフィルタの評価結果
+    outcome: ObjectFilterOutcome,
+    /// 送信 API を呼ぶ直前の壁時計 (ms)
+    queued_wall_clock_ms: i64,
+    /// PUBLISH 購読への送出が終わった壁時計 (ms)
+    completed_wall_clock_ms: i64,
+}
+
+/// 音声 Object を 1 件送ったことを統計へ記録する
+///
+/// 音声の送信経路は datagram / Subgroup / LOCMAF に分かれる。フレーム数の加算と送信の
+/// 遅れの記録を経路ごとに書くと加算漏れが起きるため、すべての経路がこの関数を通す。
+/// フレーム数はフィルタで Skip された Object も数え、送信の遅れはフィルタを通過して実際に
+/// ワイヤへ送った Object だけを記録する (`record_audio_send` を参照)。
+fn record_audio_object_sent(
+    catch_up: &mut AudioPublishCatchUp,
+    audio_frame_count: &mut u64,
+    timing: AudioSendTiming,
+    sent: AudioObjectSent,
+) {
+    *audio_frame_count += 1;
+    let AudioSendTiming::WallClock {
+        timestamp_us,
+        duration_us,
+    } = timing
+    else {
+        return;
+    };
+    if sent.outcome != ObjectFilterOutcome::Pass {
+        return;
+    }
+    record_audio_send(
+        catch_up,
+        timestamp_us,
+        duration_us,
+        sent.queued_wall_clock_ms,
+        sent.completed_wall_clock_ms,
+    );
+}
+
 /// 残差の要約を出す間隔 (マイクロ秒)
 const CAPTURE_RESIDUAL_REPORT_US: i64 = 5_000_000;
 
@@ -11778,9 +12093,10 @@ mod tests {
         );
         assert!(first.cenc.is_none(), "平文の配信では cenc を持たないこと");
 
-        // 保持していた chunk は開いている group の続きであり、Object を組み立てて送る。
-        // ライブ LOCMAF の音声は 1 sample = 1 Object = 1 group であるため、group の先頭の
-        // Object として full header になる (draft-einarsson-moq-locmaf-02 §3 / §7.1)
+        // 保持していた chunk は開いている Group の続きであり、Object を組み立てて送る。
+        // 参照状態が無いとき (Group の先頭、rawBoxes の直後) は full header で出すため、
+        // 何も送っていないこの状態では最初の Object が full header になる
+        // (draft-einarsson-moq-locmaf-02 §7.1 / §9.3)
         let mut state = LocmafGroupState::new(locmaf_track_defaults(48_000, *b"soun", None));
         let object = encode_locmaf_object(&mut state, &first)
             .expect("最後の chunk から Object を組み立てられること");
@@ -11830,6 +12146,314 @@ mod tests {
             usize::from(LIVE_LOCMAF_PER_SAMPLE_IV_SIZE),
             "IV が cenc に載ること"
         );
+    }
+
+    /// live LOCMAF の音声の decode timeline が capture の揺れを吸収すること
+    ///
+    /// live capture の TIMESTAMP は数百マイクロ秒揺れる。そのまま BMDT にすると、delta
+    /// header は直前の chunk の尺から BMDT を導出するため (draft-einarsson-moq-locmaf-02
+    /// §12.2) 毎回 full header に落ちる。半チャンク以内のずれは直前の終端に揃え、chunk を
+    /// 取りこぼしたときは TIMESTAMP をそのまま使って full header で再開する。
+    #[test]
+    fn live_locmaf_audio_timeline_absorbs_capture_jitter() {
+        use shiguredo_moqt::locmaf::LocmafHeaderKind;
+
+        /// 音声サンプル 1 件分のエンコード済み bytes
+        const SAMPLE: [u8; 5] = [0x01, 0x02, 0x03, 0x04, 0x05];
+        /// live capture の音声 track の timescale (Unix epoch マイクロ秒)
+        const TIMESCALE: u32 = 1_000_000;
+
+        let mut cmaf = Some(test_locmaf_audio_publish_state(None));
+        let mut state = LocmafGroupState::new(locmaf_track_defaults(TIMESCALE, *b"soun", None));
+        // 1 件目は TIMESTAMP をそのまま使う
+        let first = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 1_000_000)
+            .expect("1 件目の chunk を組み立てられること");
+        assert_eq!(
+            first.base_media_decode_time, 1_000_000,
+            "1 件目は TIMESTAMP をそのまま BMDT にすること"
+        );
+        let object =
+            encode_locmaf_object(&mut state, &first).expect("1 件目の Object を組み立てられること");
+        assert_eq!(
+            object.header_kind(),
+            Some(LocmafHeaderKind::Full),
+            "Group の先頭は full header であること"
+        );
+        // 2 件目は capture の時計で +230 us 揺れている。直前の終端へ揃える
+        let second = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 1_020_230)
+            .expect("2 件目の chunk を組み立てられること");
+        assert_eq!(
+            second.base_media_decode_time, 1_020_000,
+            "半チャンク以内の揺れは直前の終端へ揃えること"
+        );
+        let object = encode_locmaf_object(&mut state, &second)
+            .expect("2 件目の Object を組み立てられること");
+        assert_eq!(
+            object.header_kind(),
+            Some(LocmafHeaderKind::Delta),
+            "揃えた chunk は delta header で送れること"
+        );
+        // 1 chunk 分を取りこぼした場合は不連続として TIMESTAMP をそのまま使う
+        let skipped = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 1_060_180)
+            .expect("取りこぼし後の chunk を組み立てられること");
+        assert_eq!(
+            skipped.base_media_decode_time, 1_060_180,
+            "1 chunk を超えるずれは TIMESTAMP をそのまま使うこと"
+        );
+        let object = encode_locmaf_object(&mut state, &skipped)
+            .expect("取りこぼし後の Object を組み立てられること");
+        assert_eq!(
+            object.header_kind(),
+            Some(LocmafHeaderKind::Full),
+            "不連続の chunk は full header で再開すること"
+        );
+        // 不連続の後も、直前の chunk の終端から揺れを吸収する
+        let resumed = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 1_080_300)
+            .expect("不連続の次の chunk を組み立てられること");
+        assert_eq!(
+            resumed.base_media_decode_time, 1_080_180,
+            "不連続の次の chunk は直前の chunk の終端から揃えること"
+        );
+    }
+
+    /// LOCMAF の音声 Group が映像のキーフレーム境界に揃うこと
+    ///
+    /// draft-einarsson-moq-locmaf-02 §3: 「Audio MOQT groups typically have the same
+    /// duration as the video MOQT groups with which they will be muxed, to enable joint
+    /// tune-in.」ライブ LOCMAF の音声は 1 sample ごとに Group を進めず、映像の Group が
+    /// 進んだときだけ新しい Group を始める。
+    #[test]
+    fn locmaf_audio_groups_follow_video_keyframes() {
+        let mut grouping = LocmafAudioGrouping::new();
+        let boundary = |started_video_group_id, writer_open, timestamp| LocmafAudioGroupBoundary {
+            video_enabled: true,
+            started_video_group_id,
+            writer_open,
+            timestamp,
+            timescale: 1_000_000,
+            gop_duration_ms: 2_000,
+        };
+
+        // 最初の Object は開いている Subgroup writer が無いため Group を始める
+        assert!(
+            grouping.starts_group(boundary(None, false, 0)),
+            "最初の Object で Group を始めること"
+        );
+        // 同じ映像 Group の間は、時間が窓を超えても Group を進めない (1 Object = 1 Group ではない)
+        assert!(
+            !grouping.starts_group(boundary(None, true, 3_000_000)),
+            "映像の境界が来るまで同じ Group に載せること"
+        );
+        // 映像のキーフレームで Group が始まったら、次の音声 Object から新しい Group にする
+        assert!(
+            grouping.starts_group(boundary(Some(10), true, 3_020_000)),
+            "映像のキーフレーム境界で Group を始めること"
+        );
+        // 同じ映像 Group に続く Object は同じ Group に載る
+        assert!(
+            !grouping.starts_group(boundary(Some(10), true, 3_040_000)),
+            "同じ映像 Group の Object は同じ Group に載せること"
+        );
+        assert!(
+            !grouping.starts_group(boundary(Some(10), true, 3_060_000)),
+            "同じ映像 Group の Object は同じ Group に載せること"
+        );
+        // 次のキーフレーム境界でも Group を始める
+        assert!(
+            grouping.starts_group(boundary(Some(11), true, 5_020_000)),
+            "次のキーフレーム境界で Group を始めること"
+        );
+    }
+
+    /// 映像を配信しないときは時間窓 (`--gop-duration`) で音声 Group を区切ること
+    #[test]
+    fn locmaf_audio_groups_fall_back_to_the_time_window() {
+        let mut grouping = LocmafAudioGrouping::new();
+        let boundary = |writer_open, timestamp, timescale| LocmafAudioGroupBoundary {
+            video_enabled: false,
+            started_video_group_id: None,
+            writer_open,
+            timestamp,
+            timescale,
+            gop_duration_ms: 2_000,
+        };
+
+        // マイクロ秒の TIMESTAMP では 2 秒の窓が 2,000,000 になる
+        assert!(
+            grouping.starts_group(boundary(false, 1_000_000, 1_000_000)),
+            "先頭の Object で Group を始めること"
+        );
+        assert!(
+            !grouping.starts_group(boundary(true, 2_980_000, 1_000_000)),
+            "窓の中の Object は同じ Group に載せること"
+        );
+        assert!(
+            grouping.starts_group(boundary(true, 3_000_000, 1_000_000)),
+            "窓 (2 秒) を過ぎた最初の Object で Group を始めること"
+        );
+        assert!(
+            !grouping.starts_group(boundary(true, 4_980_000, 1_000_000)),
+            "新しい Group の起点から数え直すこと"
+        );
+        assert!(
+            grouping.starts_group(boundary(true, 5_000_000, 1_000_000)),
+            "新しい Group の起点から 2 秒で区切ること"
+        );
+
+        // 窓の長さは track の timescale へ換算する。48 kHz では 2 秒が 96,000 になる
+        let mut audio_timescale = LocmafAudioGrouping::new();
+        assert!(
+            audio_timescale.starts_group(boundary(false, 0, 48_000)),
+            "先頭の Object で Group を始めること"
+        );
+        assert!(
+            !audio_timescale.starts_group(boundary(true, 95_999, 48_000)),
+            "timescale がマイクロ秒でなくても窓を換算すること"
+        );
+        assert!(
+            audio_timescale.starts_group(boundary(true, 96_000, 48_000)),
+            "換算した窓の境界で Group を始めること"
+        );
+        // TIMESTAMP が戻ったら (入力の周回など) 連続した時間軸として扱わず境界にする
+        assert!(
+            audio_timescale.starts_group(boundary(true, 10_000, 48_000)),
+            "TIMESTAMP が戻ったら Group を始めること"
+        );
+    }
+
+    /// 時間窓で区切ったときに音声 Group の数が期待どおりになること
+    #[test]
+    fn the_time_window_produces_the_expected_number_of_audio_groups() {
+        let mut grouping = LocmafAudioGrouping::new();
+        let mut groups = 0u64;
+        // 20 ms ごとの Object を 6 秒ぶん送る。2 秒の窓なので 3 Group になる
+        for index in 0..300u64 {
+            let starts = grouping.starts_group(LocmafAudioGroupBoundary {
+                video_enabled: false,
+                started_video_group_id: None,
+                writer_open: index > 0,
+                timestamp: index * 20_000,
+                timescale: 1_000_000,
+                gop_duration_ms: 2_000,
+            });
+            if starts {
+                groups += 1;
+            }
+        }
+        assert_eq!(groups, 3, "2 秒の窓で 6 秒ぶん送ると 3 Group になること");
+    }
+
+    /// Subgroup writer が無いときは必ず新しい音声 Group を始めること
+    ///
+    /// peer が Subgroup を reset した後や session を移行した後は writer を捨てるため、
+    /// 次の Object で Group を開き直さないと Object を送れない。
+    #[test]
+    fn locmaf_audio_group_starts_when_no_subgroup_stream_is_open() {
+        let mut grouping = LocmafAudioGrouping::new();
+        let boundary = |writer_open, timestamp| LocmafAudioGroupBoundary {
+            video_enabled: false,
+            started_video_group_id: None,
+            writer_open,
+            timestamp,
+            timescale: 1_000_000,
+            gop_duration_ms: 2_000,
+        };
+        assert!(
+            grouping.starts_group(boundary(false, 0)),
+            "writer が無い最初の Object で Group を始めること"
+        );
+        assert!(
+            !grouping.starts_group(boundary(true, 20_000)),
+            "writer がある間は同じ Group に載せること"
+        );
+        assert!(
+            grouping.starts_group(boundary(false, 40_000)),
+            "writer を捨てた後は Group を開き直すこと"
+        );
+        assert!(
+            !grouping.starts_group(boundary(true, 60_000)),
+            "開き直した Group に次の Object を載せること"
+        );
+    }
+
+    /// 送った音声 Object がフレーム数と送信の遅れの統計に記録されること
+    ///
+    /// LOCMAF の音声は datagram / Subgroup の送信経路を通らないため、統計の更新を経路ごとに
+    /// 書くと加算漏れが起きる。共通の [`record_audio_object_sent`] がフレーム数を加算し、
+    /// フィルタを通過した Object だけ送信の遅れを記録することを固定する。
+    #[test]
+    fn record_audio_object_sent_counts_passed_objects() {
+        let mut catch_up = AudioPublishCatchUp::new();
+        let mut audio_frame_count = 0;
+        record_audio_object_sent(
+            &mut catch_up,
+            &mut audio_frame_count,
+            AudioSendTiming::WallClock {
+                timestamp_us: 1_700_000_000_000_000,
+                duration_us: 20_000,
+            },
+            AudioObjectSent {
+                outcome: ObjectFilterOutcome::Pass,
+                queued_wall_clock_ms: 1_700_000_000_000,
+                completed_wall_clock_ms: 1_700_000_000_010,
+            },
+        );
+        assert_eq!(audio_frame_count, 1, "送った Object を数えること");
+        let stats = catch_up.snapshot();
+        assert_eq!(stats.send_queue_frames, 0, "送信の記録が完了していること");
+        assert_eq!(
+            stats.send_lag_ms,
+            Some(10),
+            "読んでから送り終えるまでの遅れを観測すること"
+        );
+
+        // フィルタで Skip された Object もフレーム数には数える
+        record_audio_object_sent(
+            &mut catch_up,
+            &mut audio_frame_count,
+            AudioSendTiming::WallClock {
+                timestamp_us: 1_700_000_000_020_000,
+                duration_us: 20_000,
+            },
+            AudioObjectSent {
+                outcome: ObjectFilterOutcome::Skip,
+                queued_wall_clock_ms: 1_700_000_000_000,
+                completed_wall_clock_ms: 1_700_000_000_020,
+            },
+        );
+        assert_eq!(audio_frame_count, 2, "Skip した Object も数えること");
+        assert_eq!(
+            catch_up.snapshot().send_queue_frames,
+            0,
+            "Skip した Object は送信のキューへ入れないこと"
+        );
+    }
+
+    /// TIMESTAMP がメディア時刻の音声 Object はフレーム数だけを数えること
+    ///
+    /// 再エンコードと CMAF 入力の TIMESTAMP は入力のメディア時刻であり、読んだ壁時計との差が
+    /// 遅れにならないため、送信の遅れは記録しない。
+    #[test]
+    fn record_audio_object_sent_skips_media_timestamps() {
+        let mut catch_up = AudioPublishCatchUp::new();
+        let mut audio_frame_count = 0;
+        record_audio_object_sent(
+            &mut catch_up,
+            &mut audio_frame_count,
+            AudioSendTiming::Media,
+            AudioObjectSent {
+                outcome: ObjectFilterOutcome::Pass,
+                queued_wall_clock_ms: 1_000,
+                completed_wall_clock_ms: 1_010,
+            },
+        );
+        assert_eq!(audio_frame_count, 1, "Object を数えること");
+        let stats = catch_up.snapshot();
+        assert!(
+            stats.send_lag_ms.is_none(),
+            "メディア時刻では送信の遅れを記録しないこと"
+        );
+        assert_eq!(stats.send_queue_frames, 0, "送信のキューへ入れないこと");
     }
 
     /// `Config` を直接組み立てても `--clear-key` と packaging の整合を検査すること
@@ -19936,6 +20560,174 @@ mod tests {
 
                 let result = publisher.stop().await;
                 assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+            })
+            .await;
+        }
+
+        /// ライブ LOCMAF の音声 Group が Object ごとに進まないこと
+        ///
+        /// draft-einarsson-moq-locmaf-02 §3: LOCMAF の Group の全 Object を単一の Subgroup に
+        /// 載せる MUST があり、Group の最初の moof を持つ Object は full LOCMAF chunk で
+        /// なければならない。1 sample = 1 Group で送ると 50 本/秒の Subgroup を開閉し、
+        /// delta header が一度も使われない。映像を配信しないライブ配信では `--gop-duration`
+        /// の時間窓で Group を区切る。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_live_locmaf_audio_keeps_a_window_in_one_subgroup() {
+            run_with_timeout(async {
+                /// 音声 Group の長さ (ms)。1 sample が 20 ms なので 1 Group に約 10 Object 載る
+                const GOP_DURATION_MS: u32 = 200;
+                /// 観測する音声 Group の数
+                const GROUPS: usize = 4;
+
+                let mut server = start_peer_server().await;
+                let url = format!("moqt://{}", server.local_addr());
+                // 映像を配信せず、音声だけをライブ LOCMAF で送る
+                let config = peer_config_for_url(
+                    &url,
+                    &[
+                        "--fake-capture-device",
+                        "--no-video",
+                        "--packaging",
+                        "locmaf",
+                        "--gop-duration",
+                        &GOP_DURATION_MS.to_string(),
+                    ],
+                );
+                let publisher = RunningPublisher::start(config);
+                let mut peer = accept_publisher(&mut server).await;
+                accept_initial_publishes(
+                    &mut peer,
+                    &[AUDIO_TRACK_NAME.as_bytes(), MSF_CATALOG_TRACK_NAME],
+                )
+                .await;
+
+                // 音声の Group を順に読み、Group ごとの Object 数と header の種類を確かめる
+                let mut groups = Vec::new();
+                while groups.len() < GROUPS {
+                    let (track_alias, group_id, subgroup_id, objects) =
+                        recv_subgroup_with_payloads(&mut peer).await;
+                    if track_alias != AUDIO_TRACK_ALIAS {
+                        continue;
+                    }
+                    assert_eq!(
+                        subgroup_id,
+                        Some(0),
+                        "LOCMAF の Group は単一の Subgroup 0 に載せること: group={group_id}"
+                    );
+                    groups.push((group_id, objects));
+                }
+
+                let mut multi_object_groups = 0;
+                for (index, (group_id, objects)) in groups.iter().enumerate() {
+                    assert!(
+                        !objects.is_empty(),
+                        "音声の Group は Object を 1 つ以上持つこと: group={group_id}"
+                    );
+                    // Group の先頭 Object は full header である (§3 / §7.1)
+                    let first = LocmafObject::decode(&objects[0].1)
+                        .expect("LOCMAF Object をデコードできること");
+                    assert_eq!(
+                        first.header_kind(),
+                        Some(LocmafHeaderKind::Full),
+                        "Group の先頭 Object は full header であること: group={group_id}"
+                    );
+                    if objects.len() > 1 {
+                        multi_object_groups += 1;
+                        // 2 番目以降は直前の Object を参照する delta header になる (§12)
+                        let second = LocmafObject::decode(&objects[1].1)
+                            .expect("LOCMAF Object をデコードできること");
+                        assert_eq!(
+                            second.header_kind(),
+                            Some(LocmafHeaderKind::Delta),
+                            "同じ Group の 2 番目以降は delta header であること: group={group_id}"
+                        );
+                    }
+                    // Group ID は Group を跨ぐときにだけ進む (§3)
+                    if index > 0 {
+                        assert!(
+                            groups[index - 1].0 < *group_id,
+                            "音声の Group ID が単調に増えること: previous={}, current={group_id}",
+                            groups[index - 1].0
+                        );
+                    }
+                }
+                // 最初の Group はカタログ確定までに保持した sample だけで短いことがある。
+                // 残りの Group が複数の Object を 1 本の Subgroup に載せていることを確かめる
+                assert!(
+                    multi_object_groups >= GROUPS - 1,
+                    "音声の Group が Object ごとに進まないこと: multi_object_groups={multi_object_groups}"
+                );
+
+                publisher
+                    .stop()
+                    .await
+                    .expect("publisher がエラーなく停止すること");
+            })
+            .await;
+        }
+
+        /// ライブ LOCMAF の音声 Group が映像のキーフレーム境界に揃うこと
+        ///
+        /// draft-einarsson-moq-locmaf-02 §3: 「Audio MOQT groups typically have the same
+        /// duration as the video MOQT groups with which they will be muxed, to enable joint
+        /// tune-in.」映像の Group はキーフレームで始まるため、音声の Group も同じ境界で
+        /// 進める。音声が Object ごとに Group を進めると、音声の Group 数が映像より桁違いに
+        /// 多くなる。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_live_locmaf_audio_groups_follow_the_video_keyframes() {
+            run_with_timeout(async {
+                /// 観測する Group の数
+                const GROUPS: usize = 4;
+
+                let mut server = start_peer_server().await;
+                let url = format!("moqt://{}", server.local_addr());
+                let mut args = TEST_VIDEO_ARGS.to_vec();
+                args.extend_from_slice(&["--packaging", "locmaf"]);
+                let config = peer_config_for_url(&url, &args);
+                assert!(config.video_enabled, "映像を配信すること");
+                assert!(config.audio_enabled, "音声を配信すること");
+                let publisher = RunningPublisher::start(config);
+                let mut peer = accept_publisher(&mut server).await;
+                accept_initial_publishes(
+                    &mut peer,
+                    &[
+                        b"video".as_slice(),
+                        AUDIO_TRACK_NAME.as_bytes(),
+                        MSF_CATALOG_TRACK_NAME,
+                    ],
+                )
+                .await;
+
+                // 映像と音声の Group を数える
+                let mut video_groups = 0;
+                let mut audio_groups = 0;
+                while video_groups < GROUPS || audio_groups < GROUPS {
+                    let (track_alias, _, _, _) = recv_subgroup_with_payloads(&mut peer).await;
+                    match track_alias {
+                        VIDEO_TRACK_ALIAS => video_groups += 1,
+                        AUDIO_TRACK_ALIAS => audio_groups += 1,
+                        _ => {}
+                    }
+                }
+                assert!(
+                    video_groups >= GROUPS,
+                    "映像の Group を {GROUPS} 個観測できること: video_groups={video_groups}"
+                );
+                assert!(
+                    audio_groups >= GROUPS,
+                    "音声の Group を {GROUPS} 個観測できること: audio_groups={audio_groups}"
+                );
+                // Group の開始の位相が音声 Object 1 つ分ずれることがあるため、その分だけ
+                // 差を許す。Object ごとに Group を進める実装ではこの差に収まらない
+                assert!(
+                    video_groups.abs_diff(audio_groups) <= 2,
+                    "音声の Group 数が映像と同じ間隔で進むこと: video_groups={video_groups}, audio_groups={audio_groups}"
+                );
+
+                publisher
+                    .stop()
+                    .await
+                    .expect("publisher がエラーなく停止すること");
             })
             .await;
         }

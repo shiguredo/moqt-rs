@@ -54,6 +54,28 @@ const MIN_FRAMES: u64 = 30;
 /// publisher は 20 ms ごとに 1 Object を送るため、5 秒で 250 程度になる。relay の負荷を
 /// 見込んで 1 秒分を下限にする。
 const MIN_AUDIO_FRAMES: u64 = 50;
+/// 暗号文の比較に必要な最低 sample 数
+///
+/// 鍵あり録画と鍵なし録画の両方が極端に短いときに、比較した sample 数が少ないまま
+/// 通らないようにする。
+const MIN_CIPHERTEXT_MATCHED_SAMPLES: usize = 30;
+/// 参照録画の全 sample に対して、鍵あり録画が同じ暗号文で一致させる最低割合 (%)
+///
+/// 2 つの subscriber は同時に購読を始められないため、参照録画の方が先に始まり長くなる。
+/// ライブ映像はキーフレームで Group が切り替わるので、鍵ありの購読が 1 Group (既定 2 秒)
+/// 遅れるだけで 5 秒 / 7 秒程度まで減る。開始のずれを sample の欠落と取り違えないよう、
+/// 半分を下限にする。
+const MIN_CIPHERTEXT_MATCH_PERCENT: usize = 50;
+/// 2 つの録画の sample 数の差として許容する最大割合 (%)
+///
+/// 録画の開始がずれる分だけ参照録画が長くなるため、[`MIN_CIPHERTEXT_MATCH_PERCENT`] と
+/// 同じく半分を上限にする。
+const MAX_CIPHERTEXT_SAMPLE_COUNT_DIFF_PERCENT: usize = 50;
+/// 同じ IV が現れる区間で、参照録画の sample を欠いてよい最大割合 (%)
+///
+/// この区間には録画開始のずれが影響しないため、sample の取りこぼしを厳しく見る。relay の
+/// 再送とシャットダウン時の flush の差だけを許す。
+const MAX_CIPHERTEXT_WINDOW_MISSING_PERCENT: usize = 10;
 /// publisher が配信する音声のサンプルレート (moq-pub の既定値)
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
 /// publisher が配信する音声のチャンネル数 (moq-pub の既定値)
@@ -1401,12 +1423,23 @@ fn assert_recorded_clearkey_recording(
 ///
 /// 同じ live の track を、鍵あり (復号して再生) と鍵なし (録画だけ) の 2 つの subscriber で
 /// 同時に受信する。鍵なしの subscriber は復号しないため、録画に残るのは受信した暗号文である。
-/// 同じ per-sample IV を持つ sample の data が一致すれば、鍵ありの録画も復号したデータで
-/// 書き換わっていない。一致した sample 数を返す。
-fn assert_recording_keeps_ciphertext(recorded: &RecordedFmp4, reference: &RecordedFmp4) -> usize {
+///
+/// 確かめる内容は次の 4 点である。
+///
+/// - 同じ per-sample IV を持つ sample の data が一致する (復号したデータで書き換えていない)
+/// - IV の並び順が参照録画と同じである (sample の取り違えが無い)
+/// - 同じ IV が現れる区間で、参照録画の sample をほとんど欠かさず録画している
+/// - 鍵あり録画が参照録画全体に対して十分な割合の sample を持つ (録画が極端に短くない)
+///
+/// 2 つの subscriber は同時に購読を始められないため、sample 数の差だけでは録画開始のずれと
+/// sample の欠落を区別できない。そのため、全体の割合と sample 数の差は開始のずれを見込んだ
+/// 緩い下限にし、同じ IV 区間での欠落を厳しく見る。
+fn assert_recording_keeps_ciphertext(recorded: &RecordedFmp4, reference: &RecordedFmp4) {
     use std::collections::HashMap;
 
-    let reference_samples: HashMap<&[u8], &[u8]> = reference
+    // 参照録画の sample を IV で引けるようにする。IV は sample ごとの乱数なので、同じ録画の
+    // 中で重複することはない
+    let reference_samples: Vec<(&[u8], &[u8])> = reference
         .samples
         .iter()
         .filter_map(|sample| {
@@ -1416,22 +1449,80 @@ fn assert_recording_keeps_ciphertext(recorded: &RecordedFmp4, reference: &Record
                 .map(|info| (info.iv.as_slice(), sample.data.as_slice()))
         })
         .collect();
+    assert!(
+        !reference_samples.is_empty(),
+        "鍵なし録画に暗号化情報を持つ sample があること"
+    );
+    let reference_index: HashMap<&[u8], usize> = reference_samples
+        .iter()
+        .enumerate()
+        .map(|(index, (iv, _))| (*iv, index))
+        .collect();
+    let reference_total = reference_samples.len();
+
     let mut matched = 0;
+    // 一致した sample が参照録画のどの区間に当たるか (IV の並び順の検証にも使う)
+    let mut first_index: Option<usize> = None;
+    let mut last_index: Option<usize> = None;
     for sample in &recorded.samples {
-        let Some(encryption_info) = sample.encryption_info.as_ref() else {
+        let encryption_info = sample
+            .encryption_info
+            .as_ref()
+            .expect("暗号化された track の sample は暗号化情報を持つこと");
+        let Some(&index) = reference_index.get(encryption_info.iv.as_slice()) else {
+            // 参照録画が落とした sample は比較できないため数えない
             continue;
         };
-        let Some(reference_data) = reference_samples.get(encryption_info.iv.as_slice()) else {
-            continue;
-        };
+        if let Some(previous) = last_index {
+            // 参照録画での位置が単調に進むことを確かめる。戻る場合は sample を取り違えて
+            // 録画しているか、2 つの録画で並びが食い違っている
+            assert!(
+                index > previous,
+                "鍵あり録画の IV の並び順が参照録画と一致すること: previous={previous}, current={index}"
+            );
+        }
         assert_eq!(
-            sample.data, *reference_data,
+            sample.data, reference_samples[index].1,
             "復号の有無に関わらず受信した暗号文を録画すること: iv={:?}",
             encryption_info.iv
         );
         matched += 1;
+        if first_index.is_none() {
+            first_index = Some(index);
+        }
+        last_index = Some(index);
     }
-    matched
+
+    // 比較に使えた sample 数が十分であること。2 つの録画がどちらも短いときに、比較した
+    // sample 数が少ないまま通る空疎な検証にしない
+    assert!(
+        matched >= MIN_CIPHERTEXT_MATCHED_SAMPLES,
+        "鍵なし録画と同じ暗号文の sample を {MIN_CIPHERTEXT_MATCHED_SAMPLES} 個以上比較できること: matched={matched}, reference={reference_total}"
+    );
+
+    // 鍵あり録画が参照録画全体に対して十分な割合の sample を持つこと。2 つの購読は同時に
+    // 始まらないため、開始のずれを欠落と取り違えない範囲に留める
+    let recorded_total = recorded.samples.len();
+    assert!(
+        matched * 100 >= reference_total * MIN_CIPHERTEXT_MATCH_PERCENT,
+        "鍵あり録画が鍵なし録画の {MIN_CIPHERTEXT_MATCH_PERCENT}% 以上の sample と一致すること: matched={matched}, recorded={recorded_total}, reference={reference_total}"
+    );
+    assert!(
+        recorded_total.abs_diff(reference_total) * 100
+            <= reference_total * MAX_CIPHERTEXT_SAMPLE_COUNT_DIFF_PERCENT,
+        "2 つの録画の sample 数の差が {MAX_CIPHERTEXT_SAMPLE_COUNT_DIFF_PERCENT}% 以内であること: recorded={recorded_total}, reference={reference_total}"
+    );
+
+    // 同じ IV が現れる区間で、参照録画の sample をほとんど欠かさず録画していること。
+    // ここには録画開始のずれが影響しないため、sample の取りこぼしを厳しく検出できる
+    let first_index = first_index.expect("一致した sample があること");
+    let last_index = last_index.expect("一致した sample があること");
+    let window_samples = last_index - first_index + 1;
+    let missing = window_samples - matched;
+    assert!(
+        missing * 100 <= window_samples * MAX_CIPHERTEXT_WINDOW_MISSING_PERCENT,
+        "同じ IV 区間で鍵なし録画の sample を {MAX_CIPHERTEXT_WINDOW_MISSING_PERCENT}% を超えて欠かさないこと: matched={matched}, window={window_samples}, recorded={recorded_total}"
+    );
 }
 
 /// publisher のパイプラインを起動する
@@ -2649,11 +2740,7 @@ async fn publish_and_subscribe_live_locmaf_clearkey_video_roundtrip() {
     let recorded = read_recorded_fmp4(&mp4_path);
     assert_recorded_clearkey_recording(&recorded, shiguredo_mp4::TrackKind::Video, &kid, true);
     let reference_recorded = read_recorded_fmp4(&reference_path);
-    let matched = assert_recording_keeps_ciphertext(&recorded, &reference_recorded);
-    assert!(
-        matched >= 10,
-        "鍵なしの録画と同じ暗号文の sample を 10 個以上見つけること: {matched}"
-    );
+    assert_recording_keeps_ciphertext(&recorded, &reference_recorded);
 }
 
 /// relay を介したライブ LOCMAF 音声の ClearKey 往復を検証する
@@ -2799,11 +2886,7 @@ async fn publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip() {
     let recorded = read_recorded_fmp4(&mp4_path);
     assert_recorded_clearkey_recording(&recorded, shiguredo_mp4::TrackKind::Audio, &kid, false);
     let reference_recorded = read_recorded_fmp4(&reference_path);
-    let matched = assert_recording_keeps_ciphertext(&recorded, &reference_recorded);
-    assert!(
-        matched >= 10,
-        "鍵なしの録画と同じ暗号文の sample を 10 個以上見つけること: {matched}"
-    );
+    assert_recording_keeps_ciphertext(&recorded, &reference_recorded);
 }
 
 /// relay を介した LOCMAF packaging の映像 + 音声の往復を検証する
