@@ -20,6 +20,18 @@
 //! ためである。`tile_info` の直後で止めると frame header の長さを誤り、タイルの開始位置が
 //! ずれる。
 //!
+//! `shiguredo_mp4::bitstream::av1` の `parse_obus` と `decode_leb128` は再利用していない。
+//! `parse_obus` は OBU ごとの借用スライスだけを返し、payload がサンプル先頭から何バイト目に
+//! あるかを数値で返さない。スライスの長さを積み上げれば位置は復元できるが、その位置管理は
+//! ここでも同じだけ必要になる。また、`parse_obus` はサンプル内の OBU をすべて `Vec` に
+//! 読み切ってから返すため、Sequence Header を状態へ保存して次の frame header を解析すると
+//! いう順序に依存するこの走査とは二段構えになる。加えて、§5.3.2 / §5.3.3 / §6.2.2 の予約
+//! ビット検査と Binding §2.4 の `OBU_TILE_LIST` 拒否は、このモジュールのエラーで返す必要が
+//! あるため、`shiguredo_mp4` のエラーを変換する層を挟むより、OBU ヘッダの走査をここに
+//! 閉じ込めるほうが素直である。`decode_leb128` だけを借りる選択肢も検討したが、
+//! `obu_has_size_field = 0` の扱いとサイズフィールドのバイト数は OBU ヘッダの解析と不可分で
+//! あり、分ける利点がない。
+//!
 //! 参照した仕様は次のとおり。
 //!
 //! - AV1 Bitstream & Decoding Process Specification (<https://aomediacodec.github.io/av1-spec/>)
@@ -30,13 +42,7 @@ use shiguredo_mp4::boxes::Subsample;
 
 use crate::bit::BitReader;
 use crate::error::{Error, Result};
-use crate::subsample::SubsampleBuilder;
-
-/// AES のブロック長
-///
-/// AV1 binding §4.1 は cenc の `BytesOfProtectedData` を 16 バイトの倍数に限る。
-/// 値は `subsample` モジュールに集約している。
-pub(crate) use crate::subsample::AES_BLOCK_SIZE;
+use crate::subsample::{AES_BLOCK_SIZE, SubsampleBuilder};
 
 /// AV1 spec §6.2.2 の `obu_type`
 const OBU_TYPE_SEQUENCE_HEADER: u8 = 1;
@@ -45,9 +51,13 @@ const OBU_TYPE_FRAME_HEADER: u8 = 3;
 const OBU_TYPE_TILE_GROUP: u8 = 4;
 const OBU_TYPE_FRAME: u8 = 6;
 const OBU_TYPE_REDUNDANT_FRAME_HEADER: u8 = 7;
+const OBU_TYPE_TILE_LIST: u8 = 8;
 
 /// AV1 spec §5.9.2 の `KEY_FRAME`
 const FRAME_TYPE_KEY: u32 = 0;
+
+/// AV1 spec §5.9.2 の `INTRA_ONLY_FRAME`
+const FRAME_TYPE_INTRA_ONLY: u32 = 2;
 
 /// AV1 spec §5.9.2 の `SWITCH_FRAME`
 const FRAME_TYPE_SWITCH: u32 = 3;
@@ -206,6 +216,9 @@ impl Av1SubsampleContext {
         // `OBU_FRAME_HEADER` と `OBU_TILE_GROUP` が分かれて届く場合に備え、frame header の
         // 解析結果を最後のタイルグループまで保持する
         let mut pending_frame: Option<(TileInfo, ParsedHeader)> = None;
+        // タイルデータを持つ frame header を読んだ数。frame header だけが届いてタイルが
+        // 1 つも無い場合を検出するために数える
+        let mut frames_with_tiles = 0usize;
         let mut tiles = Vec::new();
         let mut position = 0usize;
         while position < sample.len() {
@@ -254,6 +267,7 @@ impl Av1SubsampleContext {
                                 "the AV1 frame header has no tile info".to_string(),
                             ));
                         };
+                        frames_with_tiles += 1;
                         pending_frame = Some((tile_info, parsed));
                     }
                 }
@@ -274,6 +288,7 @@ impl Av1SubsampleContext {
                         position = payload_end;
                         continue;
                     };
+                    frames_with_tiles += 1;
                     // `frame_obu()` は frame_header_obu の後に byte_alignment を置く (§5.10)
                     reader.check_byte_alignment()?;
                     let header_bytes = reader.position() / 8;
@@ -318,6 +333,13 @@ impl Av1SubsampleContext {
                         pending_frame = Some((tile_info, parsed));
                     }
                 }
+                OBU_TYPE_TILE_LIST => {
+                    // AV1 Codec ISO Media File Format Binding v1.3.0 §2.4 は、MP4 のサンプルで
+                    // `OBU_TILE_LIST` を使うことを SHALL NOT としている
+                    return Err(Error::InvalidBitstream(
+                        "the AV1 sample contains an OBU_TILE_LIST".to_string(),
+                    ));
+                }
                 OBU_TYPE_TEMPORAL_DELIMITER => {
                     // AV1 spec §5.10: temporal delimiter は `SeenFrameHeader` を 0 に戻す
                     self.seen_frame_header = false;
@@ -328,6 +350,21 @@ impl Av1SubsampleContext {
                 _ => {}
             }
             position = payload_end;
+        }
+        if pending_frame.is_some() {
+            // frame header を読んだまま対応するタイルグループが届いていない。このまま
+            // 返すとそのフレームのタイルが clear のまま配信されるため、エラーにする
+            return Err(Error::InvalidBitstream(
+                "the AV1 frame header has no tile group".to_string(),
+            ));
+        }
+        if frames_with_tiles > 0 && tiles.is_empty() {
+            // タイルデータを持つ frame header を読んだのにタイルを 1 つも収集できていない。
+            // 全 clear の subsample map を返すと暗号化されないまま配信される fail-open に
+            // なるため、エラーにする
+            return Err(Error::InvalidBitstream(
+                "the AV1 sample has no tile data for its frame header".to_string(),
+            ));
         }
         Ok(tiles)
     }
@@ -349,11 +386,8 @@ impl Av1SubsampleContext {
         if parsed.frame_type == FRAME_TYPE_KEY && parsed.show_frame {
             self.reference_frames = [ReferenceFrame::default(); NUM_REF_FRAMES];
         }
-        let Some(refresh_frame_flags) = parsed.refresh_frame_flags else {
-            return;
-        };
         for index in 0..NUM_REF_FRAMES {
-            if (refresh_frame_flags >> index) & 1 == 1 {
+            if (parsed.refresh_frame_flags >> index) & 1 == 1 {
                 self.reference_frames[index] = ReferenceFrame {
                     order_hint: parsed.order_hint,
                     frame_type: parsed.frame_type,
@@ -388,8 +422,11 @@ struct ParsedHeader {
     tile_info: Option<TileInfo>,
     /// `show_existing_frame`
     show_existing_frame: bool,
-    /// `refresh_frame_flags`。`show_existing_frame` のときは `None`
-    refresh_frame_flags: Option<u32>,
+    /// `refresh_frame_flags`
+    ///
+    /// `show_existing_frame` のときは構文に現れない。参照元が `KEY_FRAME` なら全スロット、
+    /// そうでなければ 0 を入れる。
+    refresh_frame_flags: u32,
     /// `frame_type`
     frame_type: u32,
     /// `show_frame`
@@ -493,14 +530,36 @@ impl ObuHeader {
                 "the OBU header has the forbidden bit set".to_string(),
             ));
         }
+        // AV1 spec §5.3.2: `obu_reserved_1bit` は 0 であること
+        if first & 0x01 != 0 {
+            return Err(Error::InvalidBitstream(
+                "the OBU header has obu_reserved_1bit set".to_string(),
+            ));
+        }
         let obu_type = (first >> 3) & 0x0f;
         let extension = (first >> 2) & 1 == 1;
         let has_size = (first >> 1) & 1 == 1;
         let mut offset = 1usize;
         if extension {
-            if input.get(offset).is_none() {
+            let extension_header = *input.get(offset).ok_or_else(|| {
+                Error::InvalidBitstream("the OBU extension header is missing".to_string())
+            })?;
+            // AV1 spec §5.3.3: `extension_header_reserved_3bits` は 0 であること
+            if extension_header & 0x07 != 0 {
                 return Err(Error::InvalidBitstream(
-                    "the OBU extension header is missing".to_string(),
+                    "the OBU extension header has extension_header_reserved_3bits set".to_string(),
+                ));
+            }
+            // AV1 spec §6.2.2: Sequence Header と Temporal Delimiter は非 layer-specific
+            // であるため、`obu_extension_flag` は 0 であること
+            if obu_type == OBU_TYPE_SEQUENCE_HEADER {
+                return Err(Error::InvalidBitstream(
+                    "the AV1 sequence header OBU must not have an extension header".to_string(),
+                ));
+            }
+            if obu_type == OBU_TYPE_TEMPORAL_DELIMITER {
+                return Err(Error::InvalidBitstream(
+                    "the AV1 temporal delimiter OBU must not have an extension header".to_string(),
                 ));
             }
             offset += 1;
@@ -647,12 +706,8 @@ fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader> {
         }
         let initial_display_delay_present_flag = reader.read_bit()? != 0;
         let operating_points_cnt_minus_1 = reader.read_bits(5)?;
+        // `operating_points_cnt_minus_1` は 5 ビットであるため、`count` は 32 を超えない
         let count = operating_points_cnt_minus_1 as usize + 1;
-        if count > 32 {
-            return Err(Error::InvalidBitstream(
-                "the AV1 operating point count exceeds 32".to_string(),
-            ));
-        }
         for _ in 0..count {
             let _operating_point_idc = reader.read_bits(12)?;
             let seq_level_idx = reader.read_bits(5)?;
@@ -726,7 +781,7 @@ fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader> {
     header.enable_superres = reader.read_bit()? != 0;
     header.enable_cdef = reader.read_bit()? != 0;
     header.enable_restoration = reader.read_bit()? != 0;
-    skip_color_config(&mut reader, seq_profile, &mut header)?;
+    parse_color_config(&mut reader, seq_profile, &mut header)?;
     header.film_grain_params_present = reader.read_bit()? != 0;
     Ok(header)
 }
@@ -748,11 +803,11 @@ fn skip_uvlc(reader: &mut BitReader<'_>) -> Result<()> {
     Ok(())
 }
 
-/// `color_config()` を読み飛ばす (AV1 §5.5.2)
+/// `color_config()` を解析する (AV1 §5.5.2)
 ///
 /// `separate_uv_delta_q` と `NumPlanes` は `quantization_params()` と `cdef_params()` の
 /// ビット数に影響するため、`header` へ書き戻す。
-fn skip_color_config(
+fn parse_color_config(
     reader: &mut BitReader<'_>,
     seq_profile: u32,
     header: &mut SequenceHeader,
@@ -891,7 +946,7 @@ fn parse_uncompressed_header(
             return Ok(ParsedHeader {
                 tile_info: None,
                 show_existing_frame: true,
-                refresh_frame_flags: Some(refresh),
+                refresh_frame_flags: refresh,
                 frame_type: reference.frame_type,
                 show_frame: true,
                 upscaled_width: reference.upscaled_width,
@@ -901,8 +956,7 @@ fn parse_uncompressed_header(
             });
         }
         frame_type = reader.read_bits(2)?;
-        frame_is_intra = frame_type == FRAME_TYPE_KEY
-            || frame_type == 2 /* INTRA_ONLY_FRAME */;
+        frame_is_intra = frame_type == FRAME_TYPE_KEY || frame_type == FRAME_TYPE_INTRA_ONLY;
         show_frame = reader.read_bit()? != 0;
         if show_frame && seq.decoder_model_info_present_flag && !seq.equal_picture_interval {
             skip_temporal_point_info(reader, seq)?;
@@ -967,7 +1021,6 @@ fn parse_uncompressed_header(
     } else {
         reader.read_bits(8)?
     };
-    let refresh_frame_flags = Some(refresh);
     if (!frame_is_intra || refresh != all_frames) && error_resilient_mode && seq.enable_order_hint {
         for _ in 0..NUM_REF_FRAMES {
             let _ref_order_hint = reader.read_bits(seq.order_hint_bits)?;
@@ -1080,7 +1133,7 @@ fn parse_uncompressed_header(
     Ok(ParsedHeader {
         tile_info: Some(tile_info),
         show_existing_frame: false,
-        refresh_frame_flags,
+        refresh_frame_flags: refresh,
         frame_type,
         show_frame,
         upscaled_width,
@@ -1174,6 +1227,28 @@ struct FrameSize {
     frame_height: u32,
 }
 
+/// `superres_params()` を読み、`FrameWidth` を返す (AV1 §5.9.4)
+///
+/// `UpscaledWidth` は `superres_params()` の影響を受けないため、呼び出し側から受け取る。
+fn read_frame_width(
+    reader: &mut BitReader<'_>,
+    seq: &SequenceHeader,
+    upscaled_width: u32,
+) -> Result<u32> {
+    let use_superres = if seq.enable_superres {
+        reader.read_bit()? != 0
+    } else {
+        false
+    };
+    let superres_denom = if use_superres {
+        reader.read_bits(SUPERRES_DENOM_BITS)? + SUPERRES_DENOM_MIN
+    } else {
+        SUPERRES_NUM
+    };
+    // AV1 spec §5.9.4 の式どおりに `FrameWidth` を求める
+    Ok((upscaled_width * SUPERRES_NUM + (superres_denom / 2)) / superres_denom)
+}
+
 /// `frame_size()` を解析する (AV1 §5.9.5)
 fn read_frame_size(
     reader: &mut BitReader<'_>,
@@ -1188,19 +1263,8 @@ fn read_frame_size(
     } else {
         (seq.max_frame_width, seq.max_frame_height)
     };
-    // `superres_params()` を読む (AV1 §5.9.4)
-    let use_superres = if seq.enable_superres {
-        reader.read_bit()? != 0
-    } else {
-        false
-    };
-    let superres_denom = if use_superres {
-        reader.read_bits(SUPERRES_DENOM_BITS)? + SUPERRES_DENOM_MIN
-    } else {
-        SUPERRES_NUM
-    };
     let upscaled_width = width;
-    let frame_width = (upscaled_width * SUPERRES_NUM + (superres_denom / 2)) / superres_denom;
+    let frame_width = read_frame_width(reader, seq, upscaled_width)?;
     Ok(FrameSize {
         upscaled_width,
         frame_width,
@@ -1244,19 +1308,8 @@ fn read_frame_size_with_refs(
                     "the AV1 frame refers to an unknown frame size".to_string(),
                 ));
             }
-            let use_superres = if seq.enable_superres {
-                reader.read_bit()? != 0
-            } else {
-                false
-            };
-            let superres_denom = if use_superres {
-                reader.read_bits(SUPERRES_DENOM_BITS)? + SUPERRES_DENOM_MIN
-            } else {
-                SUPERRES_NUM
-            };
             let upscaled_width = reference.upscaled_width;
-            let frame_width =
-                (upscaled_width * SUPERRES_NUM + (superres_denom / 2)) / superres_denom;
+            let frame_width = read_frame_width(reader, seq, upscaled_width)?;
             Ok(FrameSize {
                 upscaled_width,
                 frame_width,
@@ -2269,6 +2322,56 @@ mod tests {
         obu
     }
 
+    /// テスト用に `reduced_still_picture_header` の Sequence Header を組み立てる
+    ///
+    /// profile 0、8 ビット、4:2:0、最大 64x64 のフレームを想定する。
+    fn build_reduced_sequence_header() -> Vec<u8> {
+        let mut writer = BitWriter::default();
+        writer.push_bits(0, 3); // seq_profile (profile 0)
+        writer.push_bit(true); // still_picture
+        writer.push_bit(true); // reduced_still_picture_header (1 にする)
+        writer.push_bits(0, 5); // seq_level_idx_0
+        writer.push_bits(5, 4); // frame_width_bits_minus_1 (6 ビット幅)
+        writer.push_bits(5, 4); // frame_height_bits_minus_1 (6 ビット幅)
+        writer.push_bits(63, 6); // max_frame_width_minus_1 (64 ピクセル)
+        writer.push_bits(63, 6); // max_frame_height_minus_1 (64 ピクセル)
+        writer.push_bit(false); // use_128x128_superblock
+        writer.push_bit(false); // enable_filter_intra
+        writer.push_bit(false); // enable_intra_edge_filter
+        writer.push_bit(false); // enable_superres
+        writer.push_bit(false); // enable_cdef
+        writer.push_bit(false); // enable_restoration
+        writer.push_bit(false); // high_bitdepth (8 ビット)
+        writer.push_bit(false); // mono_chrome
+        writer.push_bit(false); // color_description_present_flag
+        writer.push_bit(false); // color_range
+        writer.push_bits(0, 2); // chroma_sample_position (CSP_UNKNOWN)
+        writer.push_bit(false); // separate_uv_delta_q
+        writer.push_bit(false); // film_grain_params_present
+        build_obu(OBU_TYPE_SEQUENCE_HEADER, &writer.into_bytes())
+    }
+
+    /// テスト用にキーフレームの frame header を組み立てる
+    ///
+    /// [`build_reduced_sequence_header`] の Sequence Header と組み合わせる。量子化を
+    /// すべて 0 にして CodedLossless にし、ループフィルタ以降のビットを読ませない。
+    /// `tile_info()` は 1 タイルである。
+    fn build_key_frame_header() -> Vec<u8> {
+        let mut writer = BitWriter::default();
+        writer.push_bit(false); // disable_cdf_update
+        writer.push_bit(false); // allow_screen_content_tools
+        writer.push_bit(false); // render_and_frame_size_different
+        writer.push_bit(true); // uniform_tile_spacing_flag (1 タイルにする)
+        writer.push_bits(0, 8); // base_q_idx (0 で CodedLossless にする)
+        writer.push_bit(false); // DeltaQYDc の delta_coded
+        writer.push_bit(false); // DeltaQUDc の delta_coded
+        writer.push_bit(false); // DeltaQUAc の delta_coded
+        writer.push_bit(false); // using_qmatrix
+        writer.push_bit(false); // segmentation_enabled
+        writer.push_bit(false); // reduced_tx_set
+        build_obu(OBU_TYPE_FRAME_HEADER, &writer.into_bytes())
+    }
+
     /// LEB128 を読めること
     #[test]
     fn decodes_leb128() {
@@ -2531,7 +2634,7 @@ mod tests {
         // subsampling_y=1, chroma_sample_position=0b10, separate_uv_delta_q=0
         let mut reader = BitReader::new(&[0b1100_0111, 0b0000_0000]);
         let mut header = SequenceHeader::default();
-        skip_color_config(&mut reader, 2, &mut header).expect("color_config を読めること");
+        parse_color_config(&mut reader, 2, &mut header).expect("color_config を読めること");
         assert_eq!(
             reader.position(),
             10,
@@ -2624,6 +2727,69 @@ mod tests {
         );
     }
 
+    /// frame header だけでタイルが無いサンプルを拒否すること
+    ///
+    /// タイルを 1 つも収集できていないのに全 clear の subsample map を返すと、
+    /// 暗号化されないまま配信される fail-open になる。
+    #[test]
+    fn rejects_a_frame_header_without_tiles() {
+        let mut sample = build_reduced_sequence_header();
+        sample.extend_from_slice(&build_key_frame_header());
+        let mut context = Av1SubsampleContext::new();
+        let error = context
+            .subsamples(&sample)
+            .expect_err("タイルの無い frame header を拒否すること");
+        assert!(
+            format!("{error}").contains("tile group"),
+            "タイルグループが無いことを示すエラーであること: {error}"
+        );
+    }
+
+    /// `OBU_TILE_LIST` を含むサンプルを拒否すること
+    ///
+    /// AV1 Codec ISO Media File Format Binding v1.3.0 §2.4 は、MP4 のサンプルで
+    /// `OBU_TILE_LIST` を使うことを SHALL NOT としている。
+    #[test]
+    fn rejects_an_obu_tile_list() {
+        let mut sample = build_reduced_sequence_header();
+        sample.extend_from_slice(&build_key_frame_header());
+        sample.extend_from_slice(&build_obu(OBU_TYPE_TILE_LIST, &[0x00]));
+        let mut context = Av1SubsampleContext::new();
+        let error = context
+            .subsamples(&sample)
+            .expect_err("OBU_TILE_LIST を含むサンプルを拒否すること");
+        assert!(
+            format!("{error}").contains("OBU_TILE_LIST"),
+            "タイルリストのエラーであること: {error}"
+        );
+    }
+
+    /// OBU ヘッダの予約ビットと非 layer-specific OBU の拡張ヘッダを拒否すること
+    #[test]
+    fn rejects_reserved_bits_in_the_obu_header() {
+        let mut context = Av1SubsampleContext::new();
+        // AV1 spec §5.3.2: `obu_reserved_1bit` が 1 のヘッダ
+        assert!(
+            context.subsamples(&[0x0b, 0x00]).is_err(),
+            "obu_reserved_1bit が立つ OBU ヘッダを拒否すること"
+        );
+        // AV1 spec §5.3.3: `extension_header_reserved_3bits` が 0 でない拡張ヘッダ
+        assert!(
+            context.subsamples(&[0x06, 0x01, 0x00]).is_err(),
+            "拡張ヘッダの予約ビットが立つ OBU を拒否すること"
+        );
+        // AV1 spec §6.2.2: Sequence Header に `obu_extension_flag` を付けたヘッダ
+        assert!(
+            context.subsamples(&[0x0e, 0x00, 0x00]).is_err(),
+            "Sequence Header の拡張ヘッダを拒否すること"
+        );
+        // AV1 spec §6.2.2: Temporal Delimiter に `obu_extension_flag` を付けたヘッダ
+        assert!(
+            context.subsamples(&[0x16, 0x00, 0x00]).is_err(),
+            "Temporal Delimiter の拡張ヘッダを拒否すること"
+        );
+    }
+
     /// `OBU_FRAME_HEADER` と `OBU_TILE_GROUP` が分かれて届いても、最後のタイルグループで
     /// 参照フレームが更新されること
     ///
@@ -2633,46 +2799,8 @@ mod tests {
     /// 更新が行われることを確かめる。
     #[test]
     fn updates_reference_frames_when_a_tile_group_completes() {
-        // reduced_still_picture_header の Sequence Header (profile 0、8 ビット、4:2:0)
-        let mut writer = BitWriter::default();
-        writer.push_bits(0, 3); // seq_profile
-        writer.push_bit(true); // still_picture
-        writer.push_bit(true); // reduced_still_picture_header
-        writer.push_bits(0, 5); // seq_level_idx_0
-        writer.push_bits(5, 4); // frame_width_bits_minus_1
-        writer.push_bits(5, 4); // frame_height_bits_minus_1
-        writer.push_bits(63, 6); // max_frame_width_minus_1
-        writer.push_bits(63, 6); // max_frame_height_minus_1
-        writer.push_bit(false); // use_128x128_superblock
-        writer.push_bit(false); // enable_filter_intra
-        writer.push_bit(false); // enable_intra_edge_filter
-        writer.push_bit(false); // enable_superres
-        writer.push_bit(false); // enable_cdef
-        writer.push_bit(false); // enable_restoration
-        writer.push_bit(false); // high_bitdepth
-        writer.push_bit(false); // mono_chrome
-        writer.push_bit(false); // color_description_present_flag
-        writer.push_bit(false); // color_range
-        writer.push_bits(0, 2); // chroma_sample_position
-        writer.push_bit(false); // separate_uv_delta_q
-        writer.push_bit(false); // film_grain_params_present
-        let sequence_header = build_obu(OBU_TYPE_SEQUENCE_HEADER, &writer.into_bytes());
-
-        // 同じ Sequence Header を使うキーフレームの frame header。量子化をすべて 0 に
-        // して CodedLossless にし、ループフィルタ以降のビットを読ませない
-        let mut writer = BitWriter::default();
-        writer.push_bit(false); // disable_cdf_update
-        writer.push_bit(false); // allow_screen_content_tools
-        writer.push_bit(false); // render_and_frame_size_different
-        writer.push_bit(true); // uniform_tile_spacing_flag
-        writer.push_bits(0, 8); // base_q_idx
-        writer.push_bit(false); // DeltaQYDc の delta_coded
-        writer.push_bit(false); // DeltaQUDc の delta_coded
-        writer.push_bit(false); // DeltaQUAc の delta_coded
-        writer.push_bit(false); // using_qmatrix
-        writer.push_bit(false); // segmentation_enabled
-        writer.push_bit(false); // reduced_tx_set
-        let frame_header = build_obu(OBU_TYPE_FRAME_HEADER, &writer.into_bytes());
+        let sequence_header = build_reduced_sequence_header();
+        let frame_header = build_key_frame_header();
 
         // 1 タイルのタイルグループ。サイズフィールドは現れず、残りがすべてタイルになる
         let tile_payload = vec![0xab_u8; 32];

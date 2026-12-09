@@ -16,6 +16,12 @@
 //! 直後の "so that the counter state can be computed for each frame within the superframe"
 //! という理由とも整合する。
 //!
+//! `shiguredo_mp4::bitstream::vp9::parse_frame_header` は再利用していない。この関数は
+//! `render_size` までで読み取りを打ち切り、uncompressed header と compressed header の
+//! 境界 (`header_size_in_bytes` の後) を返さない。CENC では uncompressed header の終端が
+//! そのまま clear の終端になるため、`header_size_in_bytes` まで読み切って `trailing_bits()`
+//! の詰めを切り上げるこのモジュールの走査を使う。
+//!
 //! 参照した仕様は次のとおり。
 //!
 //! - VP Codec ISO Media File Format Binding v1.0 (<https://www.webmproject.org/vp9/mp4/>)
@@ -45,6 +51,12 @@ const REF_FRAMES_LOG2: u32 = 3;
 
 /// VP9 spec §6.2 の `REF_FRAMES`
 const REF_FRAMES: usize = 1 << REF_FRAMES_LOG2;
+
+/// `refresh_frame_flags` のビット数
+///
+/// VP9 spec §6.2 の `refresh_frame_flags` は参照フレームスロット 1 つにつき 1 ビットで
+/// あり、スロット数 `REF_FRAMES` と一致する。
+const REFRESH_FRAME_FLAGS_BITS: u32 = REF_FRAMES as u32;
 
 /// VP9 spec §6.2 の `FRAME_CONTEXTS_LOG2`
 const FRAME_CONTEXTS_LOG2: u32 = 2;
@@ -82,10 +94,10 @@ const MI_SIZE_LOG2: u32 = 3;
 /// VP9 spec §6.2 の `MI_BLOCK_SIZE_LOG2`
 const MI_BLOCK_SIZE_LOG2: u32 = 6 - MI_SIZE_LOG2;
 
-/// VP9 spec §6.2.13 の `MIN_TILE_WIDTH_B64`
+/// VP9 spec §6.2.14 の `MIN_TILE_WIDTH_B64`
 const MIN_TILE_WIDTH_B64: u32 = 4;
 
-/// VP9 spec §6.2.13 の `MAX_TILE_WIDTH_B64`
+/// VP9 spec §6.2.14 の `MAX_TILE_WIDTH_B64`
 const MAX_TILE_WIDTH_B64: u32 = 64;
 
 /// VP9 の track ごとの subsample 組み立て
@@ -147,6 +159,16 @@ impl Vp9SubsampleContext {
     /// `frame()` は `header_size_in_bytes` を読んだ後に `trailing_bits()` でバイト境界へ
     /// 揃えるため、`header_size_in_bytes` まで読んだビット位置を切り上げた値が
     /// uncompressed header の終端になる。
+    ///
+    /// 副作用として、`refresh_frame_flags` に従って参照フレームの寸法 ([`Self::ref_width`] /
+    /// [`Self::ref_height`]) を更新する。[`Self::subsamples`] はサンプル内のフレーム順にこの
+    /// 関数を呼ぶため、次のサンプルの inter frame は直前までに更新された参照フレームを
+    /// 参照できる。
+    ///
+    /// # Errors
+    ///
+    /// `frame` が空の場合、uncompressed header の構文が壊れている場合、compressed header が
+    /// フレームの範囲を超える場合にエラーになる。
     fn uncompressed_header_size(&mut self, frame: &[u8]) -> Result<usize> {
         if frame.is_empty() {
             return Err(Error::InvalidBitstream(
@@ -204,11 +226,11 @@ impl Vp9SubsampleContext {
                 if profile > 0 {
                     read_color_config(&mut reader, profile)?;
                 }
-                refresh_frame_flags = reader.read_bits(REF_FRAMES_LOG2 * 2 + 2)?;
+                refresh_frame_flags = reader.read_bits(REFRESH_FRAME_FLAGS_BITS)?;
                 (width, height) = read_frame_size(&mut reader)?;
                 read_render_size(&mut reader)?;
             } else {
-                refresh_frame_flags = reader.read_bits(REF_FRAMES_LOG2 * 2 + 2)?;
+                refresh_frame_flags = reader.read_bits(REFRESH_FRAME_FLAGS_BITS)?;
                 let mut ref_frame_idx = [0usize; REFS_PER_FRAME];
                 for slot in ref_frame_idx.iter_mut() {
                     *slot = reader.read_bits(REF_FRAMES_LOG2)? as usize;
@@ -553,7 +575,7 @@ fn roundup_shift(value: u32, bits: u32) -> u32 {
     (value + (1 << bits) - 1) >> bits
 }
 
-/// `MinLog2TileCols()` を計算する (VP9 spec §6.2.13)
+/// `calc_min_log2_tile_cols()` を計算する (VP9 spec §6.2.14)
 fn min_log2_tile_cols(sb64_cols: u32) -> u32 {
     let mut min_log2 = 0;
     while (MAX_TILE_WIDTH_B64 << min_log2) < sb64_cols {
@@ -565,7 +587,7 @@ fn min_log2_tile_cols(sb64_cols: u32) -> u32 {
     min_log2
 }
 
-/// `MaxLog2TileCols()` を計算する (VP9 spec §6.2.13)
+/// `calc_max_log2_tile_cols()` を計算する (VP9 spec §6.2.14)
 fn max_log2_tile_cols(sb64_cols: u32) -> u32 {
     let mut max_log2 = 1;
     while (sb64_cols >> max_log2) >= MIN_TILE_WIDTH_B64 {
@@ -623,16 +645,16 @@ mod tests {
     /// なり、その後ろに `payload` が続く。
     fn build_keyframe(width: u32, height: u32, payload: &[u8]) -> Vec<u8> {
         let mut writer = BitWriter::new();
-        writer.put(FRAME_MARKER, 2); // frame_marker
+        writer.put(FRAME_MARKER, 2); // frame_marker (2 であること)
         writer.put(0, 1); // profile_low_bit
         writer.put(0, 1); // profile_high_bit
         writer.put(0, 1); // show_existing_frame
-        writer.put(KEY_FRAME, 1); // frame_type
+        writer.put(KEY_FRAME, 1); // frame_type (KEY_FRAME)
         writer.put(1, 1); // show_frame
         writer.put(0, 1); // error_resilient_mode
-        writer.put(0x49, 8); // frame_sync_code
-        writer.put(0x83, 8); // frame_sync_code
-        writer.put(0x42, 8); // frame_sync_code
+        writer.put(0x49, 8); // frame_sync_code の 1 バイト目
+        writer.put(0x83, 8); // frame_sync_code の 2 バイト目
+        writer.put(0x42, 8); // frame_sync_code の 3 バイト目
         writer.put(0, 3); // color_space = CS_UNKNOWN
         writer.put(0, 1); // color_range
         writer.put(width - 1, 16); // frame_width_minus_1
@@ -645,9 +667,9 @@ mod tests {
         writer.put(0, 3); // loop_filter_sharpness
         writer.put(0, 1); // loop_filter_delta_enabled
         writer.put(0, 8); // base_q_idx
-        writer.put(0, 1); // y_dc delta_coded
-        writer.put(0, 1); // y_ac delta_coded
-        writer.put(0, 1); // uv_ac delta_coded
+        writer.put(0, 1); // y_dc の delta_coded
+        writer.put(0, 1); // y_ac の delta_coded
+        writer.put(0, 1); // uv_ac の delta_coded
         writer.put(0, 1); // segmentation_enabled
         writer.put(0, 1); // tile_rows_log2 (16x16 はタイル列のビットを読まない)
         writer.put(0, 16); // header_size_in_bytes

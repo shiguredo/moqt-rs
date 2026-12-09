@@ -58,7 +58,7 @@ pub fn encrypt_sample(
     data: &[u8],
 ) -> Result<Vec<u8>> {
     let mut data = data.to_vec();
-    encrypt_sample_in_place(key, track, sample, &mut data)?;
+    crypt_sample_in_place(key, track, sample, &mut data, true)?;
     Ok(data)
 }
 
@@ -72,36 +72,14 @@ pub fn decrypt_sample(
     data: &[u8],
 ) -> Result<Vec<u8>> {
     let mut data = data.to_vec();
-    decrypt_sample_in_place(key, track, sample, &mut data)?;
+    crypt_sample_in_place(key, track, sample, &mut data, false)?;
     Ok(data)
 }
 
-/// サンプルをその場で暗号化する
-///
-/// clear の範囲は変更せず、protected の範囲だけを AES-128-CTR で暗号化する。
-/// subsample をまたぐ protected の範囲は、1 本の連続した CTR ストリームとして扱う。
-fn encrypt_sample_in_place(
-    key: &ClearKey,
-    track: &TrackEncryption,
-    sample: &SampleEncryption,
-    data: &mut [u8],
-) -> Result<()> {
-    crypt_sample_in_place(key, track, sample, data, true)
-}
-
-/// サンプルをその場で復号する
-///
-/// clear の範囲は変更せず、protected の範囲だけを AES-128-CTR で復号する。
-fn decrypt_sample_in_place(
-    key: &ClearKey,
-    track: &TrackEncryption,
-    sample: &SampleEncryption,
-    data: &mut [u8],
-) -> Result<()> {
-    crypt_sample_in_place(key, track, sample, data, false)
-}
-
 /// 暗号化と復号の共通処理
+///
+/// clear の範囲は変更せず、protected の範囲だけを AES-128-CTR で処理する。
+/// subsample をまたぐ protected の範囲は、1 本の連続した CTR ストリームとして扱う。
 fn crypt_sample_in_place(
     key: &ClearKey,
     track: &TrackEncryption,
@@ -230,46 +208,106 @@ mod tests {
 
     const TEST_KID: [u8; 16] = [0x11; 16];
 
+    /// NIST SP 800-38A F.5.1 (CTR-AES128.Encrypt) の鍵
+    const NIST_F5_1_KEY: [u8; 16] = [
+        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f,
+        0x3c,
+    ];
+
+    /// NIST SP 800-38A F.5.1 の初期カウンタブロック
+    const NIST_F5_1_IV: [u8; 16] = [
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+        0xff,
+    ];
+
+    /// NIST SP 800-38A F.5.1 の平文
+    const NIST_F5_1_PLAINTEXT: [u8; 64] = [
+        0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17,
+        0x2a, 0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf,
+        0x8e, 0x51, 0x30, 0xc8, 0x1c, 0x46, 0xa3, 0x5c, 0xe4, 0x11, 0xe5, 0xfb, 0xc1, 0x19, 0x1a,
+        0x0a, 0x52, 0xef, 0xf6, 0x9f, 0x24, 0x45, 0xdf, 0x4f, 0x9b, 0x17, 0xad, 0x2b, 0x41, 0x7b,
+        0xe6, 0x6c, 0x37, 0x10,
+    ];
+
+    /// NIST SP 800-38A F.5.1 の暗号文
+    const NIST_F5_1_CIPHERTEXT: [u8; 64] = [
+        0x87, 0x4d, 0x61, 0x91, 0xb6, 0x20, 0xe3, 0x26, 0x1b, 0xef, 0x68, 0x64, 0x99, 0x0d, 0xb6,
+        0xce, 0x98, 0x06, 0xf6, 0x6b, 0x79, 0x70, 0xfd, 0xff, 0x86, 0x17, 0x18, 0x7b, 0xb9, 0xff,
+        0xfd, 0xff, 0x5a, 0xe4, 0xdf, 0x3e, 0xdb, 0xd5, 0xd3, 0x5e, 0x5b, 0x4f, 0x09, 0x02, 0x0d,
+        0xb0, 0x3e, 0xab, 0x1e, 0x03, 0x1d, 0xda, 0x2f, 0xbe, 0x03, 0xd1, 0x79, 0x21, 0x70, 0xa0,
+        0xf3, 0x00, 0x9c, 0xee,
+    ];
+
     /// NIST SP 800-38A の F.5.1 (CTR-AES128.Encrypt) と一致すること
     ///
     /// counter block は 16 バイトの IV をそのまま使う。CENC の 16 バイト IV 経路の
     /// AES-CTR が NIST のベクトルと一致することを確かめる。
     #[test]
     fn matches_nist_sp_800_38a_f5_1() {
-        let key_bytes: [u8; 16] = [
-            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
-            0x4f, 0x3c,
-        ];
-        let iv: [u8; 16] = [
-            0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd,
-            0xfe, 0xff,
-        ];
-        let plaintext: [u8; 64] = [
-            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
-            0x17, 0x2a, 0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac,
-            0x45, 0xaf, 0x8e, 0x51, 0x30, 0xc8, 0x1c, 0x46, 0xa3, 0x5c, 0xe4, 0x11, 0xe5, 0xfb,
-            0xc1, 0x19, 0x1a, 0x0a, 0x52, 0xef, 0xf6, 0x9f, 0x24, 0x45, 0xdf, 0x4f, 0x9b, 0x17,
-            0xad, 0x2b, 0x41, 0x7b, 0xe6, 0x6c, 0x37, 0x10,
-        ];
-        let expected: [u8; 64] = [
-            0x87, 0x4d, 0x61, 0x91, 0xb6, 0x20, 0xe3, 0x26, 0x1b, 0xef, 0x68, 0x64, 0x99, 0x0d,
-            0xb6, 0xce, 0x98, 0x06, 0xf6, 0x6b, 0x79, 0x70, 0xfd, 0xff, 0x86, 0x17, 0x18, 0x7b,
-            0xb9, 0xff, 0xfd, 0xff, 0x5a, 0xe4, 0xdf, 0x3e, 0xdb, 0xd5, 0xd3, 0x5e, 0x5b, 0x4f,
-            0x09, 0x02, 0x0d, 0xb0, 0x3e, 0xab, 0x1e, 0x03, 0x1d, 0xda, 0x2f, 0xbe, 0x03, 0xd1,
-            0x79, 0x21, 0x70, 0xa0, 0xf3, 0x00, 0x9c, 0xee,
-        ];
-        let key = ClearKey::new(TEST_KID, key_bytes);
+        let key = ClearKey::new(TEST_KID, NIST_F5_1_KEY);
         let track = TrackEncryption::cenc(TEST_KID, 16).expect("16 バイト IV の cenc を作れること");
         let sample = SampleEncryption {
-            iv: iv.to_vec(),
+            iv: NIST_F5_1_IV.to_vec(),
             subsamples: Vec::new(),
         };
-        let encrypted = encrypt_sample(&key, &track, &sample, &plaintext)
+        let encrypted = encrypt_sample(&key, &track, &sample, &NIST_F5_1_PLAINTEXT)
             .expect("NIST のベクトルを暗号化できること");
-        assert_eq!(encrypted, expected, "NIST F.5.1 の暗号文と一致すること");
+        assert_eq!(
+            encrypted, NIST_F5_1_CIPHERTEXT,
+            "NIST F.5.1 の暗号文と一致すること"
+        );
         let decrypted = decrypt_sample(&key, &track, &sample, &encrypted)
             .expect("NIST のベクトルを復号できること");
-        assert_eq!(decrypted, plaintext, "復号すると平文に戻ること");
+        assert_eq!(decrypted, NIST_F5_1_PLAINTEXT, "復号すると平文に戻ること");
+    }
+
+    /// subsample をまたいでも CTR のカウンタを継続すること
+    ///
+    /// NIST SP 800-38A F.5.1 の 4 ブロックを、各ブロックの手前に 1 バイトの clear を挟んだ
+    /// 4 つの subsample に分ける。protected の範囲は 16 バイトずつで、連結すると F.5.1 の
+    /// 64 バイトの平文になる。範囲ごとに CTR のカウンタを IV へ戻す実装では、2 ブロック目
+    /// 以降の暗号文が期待値と一致しない。
+    #[test]
+    fn keeps_the_ctr_stream_across_subsamples() {
+        let key = ClearKey::new(TEST_KID, NIST_F5_1_KEY);
+        let track = TrackEncryption::cenc(TEST_KID, 16).expect("16 バイト IV の cenc を作れること");
+        let mut data = Vec::new();
+        let mut subsamples = Vec::new();
+        for block in NIST_F5_1_PLAINTEXT.chunks(16) {
+            // 各ブロックの手前に 1 バイトの clear を置き、ブロックの並びを分断する
+            data.push(0x00);
+            data.extend_from_slice(block);
+            subsamples.push(Subsample {
+                bytes_of_clear_data: 1,
+                bytes_of_protected_data: 16,
+            });
+        }
+        let sample = SampleEncryption {
+            iv: NIST_F5_1_IV.to_vec(),
+            subsamples,
+        };
+        let encrypted = encrypt_sample(&key, &track, &sample, &data)
+            .expect("subsample を持つサンプルを暗号化できること");
+
+        let mut protected = Vec::new();
+        let mut offset = 0usize;
+        for subsample in &sample.subsamples {
+            offset += usize::from(subsample.bytes_of_clear_data);
+            let protected_len = usize::try_from(subsample.bytes_of_protected_data)
+                .expect("protected のサイズが usize に収まること");
+            protected.extend_from_slice(&encrypted[offset..offset + protected_len]);
+            offset += protected_len;
+        }
+        assert_eq!(
+            protected, NIST_F5_1_CIPHERTEXT,
+            "protected を連結した暗号文が full-sample の KAT と一致すること"
+        );
+        assert_eq!(data[0], encrypted[0], "clear の範囲は変更しないこと");
+        assert_eq!(data[17], encrypted[17], "各 clear の範囲は変更しないこと");
+
+        let decrypted = decrypt_sample(&key, &track, &sample, &encrypted)
+            .expect("subsample を持つサンプルを復号できること");
+        assert_eq!(decrypted, data, "復号すると平文に戻ること");
     }
 
     /// 8 バイトの IV を bytes 0..7 にコピーし、bytes 8..15 を 0 にすること

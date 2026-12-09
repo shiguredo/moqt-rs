@@ -113,7 +113,7 @@ mod tests {
     fn h264_sample(nalus: &[&[u8]]) -> Vec<u8> {
         let mut sample = Vec::new();
         for nalu in nalus {
-            let len = u32::try_from(nalu.len()).expect("NAL length fits in u32");
+            let len = u32::try_from(nalu.len()).expect("NAL 長が u32 に収まること");
             sample.extend_from_slice(&len.to_be_bytes());
             sample.extend_from_slice(nalu);
         }
@@ -155,7 +155,8 @@ mod tests {
             .iter()
             .map(|subsample| {
                 usize::from(subsample.bytes_of_clear_data)
-                    + usize::try_from(subsample.bytes_of_protected_data).expect("u32 fits usize")
+                    + usize::try_from(subsample.bytes_of_protected_data)
+                        .expect("u32 が usize に収まること")
             })
             .sum();
         assert_eq!(total, sample.len(), "合計がサンプルサイズと一致すること");
