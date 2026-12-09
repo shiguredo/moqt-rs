@@ -200,15 +200,35 @@ impl Av1SubsampleContext {
     /// 1 sample 分の subsample map を組み立てる
     ///
     /// `sample` は MP4 の 1 sample (OBU の列) である。返す [`Subsample`] の clear +
-    /// protected の合計は、必ず `sample.len()` と一致する。
+    /// protected の合計は、必ず `sample.len()` と一致する。空のサンプルは空の
+    /// subsample map を返す。空の subsample map は [`crate::cenc::encrypt_sample`] では
+    /// サンプル全体を 1 つの保護区間として扱う契約だが、空のサンプルには保護するバイトが
+    /// 無いため結果は同じになる。
+    ///
+    /// 解析に失敗した場合、この呼び出しで更新した状態 (参照フレーム、Sequence Header、
+    /// `SeenFrameHeader`) をすべて解析前へ戻す。壊れたサンプルが状態を進めたまま残ると、
+    /// 次に正常なサンプルを渡したときに誤って拒否するためである。
     ///
     /// # Errors
     ///
     /// OBU の走査に失敗した場合、Sequence Header が無い場合、frame header の解析に失敗した
     /// 場合、タイル境界がサンプルの範囲を超える場合にエラーになる。
     pub fn subsamples(&mut self, sample: &[u8]) -> Result<Vec<Subsample>> {
-        let tiles = self.tile_ranges(sample)?;
-        build_subsamples(sample.len(), &tiles)
+        // 状態を更新するのは `tile_ranges` だけだが、`build_subsamples` の検査も含めて
+        // サンプル 1 つの解析全体を 1 つのトランザクションとして扱う
+        let sequence_header = self.sequence_header.clone();
+        let seen_frame_header = self.seen_frame_header;
+        // `ReferenceFrame` は `Copy` であるため、スナップショットは安価である
+        let reference_frames = self.reference_frames;
+        let result = self
+            .tile_ranges(sample)
+            .and_then(|tiles| build_subsamples(sample.len(), &tiles));
+        if result.is_err() {
+            self.sequence_header = sequence_header;
+            self.seen_frame_header = seen_frame_header;
+            self.reference_frames = reference_frames;
+        }
+        result
     }
 
     /// サンプル内の各タイルのバイト範囲を返す
@@ -219,6 +239,9 @@ impl Av1SubsampleContext {
         // タイルデータを持つ frame header を読んだ数。frame header だけが届いてタイルが
         // 1 つも無い場合を検出するために数える
         let mut frames_with_tiles = 0usize;
+        // 次に期待するタイル番号。タイルグループがタイルを飛ばさずに連続しているかを
+        // 検査するために使う。新しい frame header を読んだ時点で 0 に戻る
+        let mut next_tile = 0u32;
         let mut tiles = Vec::new();
         let mut position = 0usize;
         while position < sample.len() {
@@ -276,6 +299,8 @@ impl Av1SubsampleContext {
                         }
                         frames_with_tiles += 1;
                         pending_frame = Some((tile_info, parsed));
+                        // 新しいフレームのタイルは 0 番から始まる
+                        next_tile = 0;
                     }
                 }
                 OBU_TYPE_FRAME => {
@@ -301,18 +326,28 @@ impl Av1SubsampleContext {
                     let header_bytes = reader.position() / 8;
                     let tile_payload = &payload[header_bytes..];
                     let mut tile_reader = BitReader::new(tile_payload);
-                    collect_tiles(
+                    let next = collect_tiles(
                         &mut tile_reader,
                         tile_payload.len(),
                         tile_info,
                         payload_start + header_bytes,
+                        0,
                         &mut tiles,
                     )?;
+                    if next != tile_info.num_tiles() {
+                        // `OBU_FRAME` は frame header とすべてのタイルを 1 つの OBU に含む。
+                        // 一部のタイルだけで終わると、残りのタイルが clear のまま配信される
+                        // ためエラーにする
+                        return Err(Error::InvalidBitstream(
+                            "the AV1 frame OBU does not contain all tiles".to_string(),
+                        ));
+                    }
                     self.finish_frame(&parsed);
                     self.seen_frame_header = false;
                     // `OBU_FRAME` は 1 つの OBU に frame header とすべてのタイルを含むため、
                     // ここで frame が完了する
                     pending_frame = None;
+                    next_tile = 0;
                 }
                 OBU_TYPE_TILE_GROUP => {
                     let (tile_info, parsed) = pending_frame.ok_or_else(|| {
@@ -321,23 +356,26 @@ impl Av1SubsampleContext {
                         )
                     })?;
                     let mut reader = BitReader::new(payload);
-                    let complete = collect_tiles(
+                    let next = collect_tiles(
                         &mut reader,
                         payload.len(),
                         tile_info,
                         payload_start,
+                        next_tile,
                         &mut tiles,
                     )?;
-                    if complete {
+                    if next == tile_info.num_tiles() {
                         // AV1 spec §5.11.1: `tg_end == NumTiles - 1` のときは
                         // `decode_frame_wrapup()` を呼び、`SeenFrameHeader` を 0 にする
                         self.finish_frame(&parsed);
                         self.seen_frame_header = false;
                         pending_frame = None;
+                        next_tile = 0;
                     } else {
                         // 続きのタイルグループが同じフレームのタイルを持つため、frame
                         // header の解析結果を保持したままにする
                         pending_frame = Some((tile_info, parsed));
+                        next_tile = next;
                     }
                 }
                 OBU_TYPE_TILE_LIST => {
@@ -798,6 +836,9 @@ fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader> {
 }
 
 /// `uvlc()` を読み飛ばす (AV1 §4.10.3)
+///
+/// 仕様は `leadingZeros == 32` のとき `(1 << 32) - 1` を値として返し、値ビットを読まない。
+/// 32 ビットを読み飛ばすと、その後のビット位置が 32 ビットずれる。
 fn skip_uvlc(reader: &mut BitReader<'_>) -> Result<()> {
     let mut leading_zeros = 0u32;
     while reader.read_bit()? == 0 {
@@ -807,6 +848,10 @@ fn skip_uvlc(reader: &mut BitReader<'_>) -> Result<()> {
                 "the AV1 uvlc leading zeros exceed 32".to_string(),
             ));
         }
+    }
+    if leading_zeros >= 32 {
+        // `leadingZeros == 32` は最大値を表し、値ビットは存在しない
+        return Ok(());
     }
     if leading_zeros > 0 {
         reader.skip_bits(leading_zeros as usize)?;
@@ -1638,15 +1683,19 @@ fn read_ns(reader: &mut BitReader<'_>, n: u32) -> Result<u32> {
 
 /// `tile_group_obu()` を解析してタイルの範囲を集める (AV1 §5.11.1)
 ///
-/// このタイルグループで frame のすべてのタイルが揃った (`tg_end == NumTiles - 1`)
-/// 場合に `true` を返す。
+/// `expected_start` はこのフレームで次に現れるべきタイル番号である。`tg_start` がこれと
+/// 一致しなければ、タイルが飛ばされたまま clear で配信されることになるためエラーにする。
+///
+/// 次に期待するタイル番号 (`tg_end + 1`) を返す。`NumTiles` と等しければこのフレームの
+/// タイルがすべて揃っている。
 fn collect_tiles(
     reader: &mut BitReader<'_>,
     size: usize,
     tile_info: TileInfo,
     base: usize,
+    expected_start: u32,
     tiles: &mut Vec<TileRange>,
-) -> Result<bool> {
+) -> Result<u32> {
     let num_tiles = tile_info.num_tiles();
     if num_tiles == 0 {
         return Err(Error::InvalidBitstream(
@@ -1669,6 +1718,13 @@ fn collect_tiles(
         return Err(Error::InvalidBitstream(
             "the AV1 tile group range is invalid".to_string(),
         ));
+    }
+    if tg_start != expected_start {
+        // 飛ばされたタイルは subsample map に現れず clear のまま配信されるため、
+        // fail-open を避けてエラーにする
+        return Err(Error::InvalidBitstream(format!(
+            "the AV1 tile group starts at tile {tg_start}, expected {expected_start}"
+        )));
     }
     reader.check_byte_alignment()?;
     let header_bytes = (reader.position() - start_bit) / 8;
@@ -1699,7 +1755,7 @@ fn collect_tiles(
         reader.skip_bits(tile_size.saturating_mul(8))?;
         tile_num += 1;
     }
-    Ok(tg_end == num_tiles - 1)
+    Ok(tg_end + 1)
 }
 
 /// `quantization_params()` の解析結果
@@ -1768,11 +1824,33 @@ fn read_delta_q(reader: &mut BitReader<'_>) -> Result<i32> {
 }
 
 /// `su(n)` を読む (AV1 §4.10.6)
+///
+/// `su(n)` は n ビットの 2 の補数 1 個である (`dav1d_get_sbits(gb, n)` と同じ)。符号ビットを
+/// 別に読むと、`delta_q` や `segmentation_params()` の符号付き feature を読むたびに
+/// ビット位置が 1 ビットずれる。
+///
+/// # Errors
+///
+/// `bits` が 0 または 32 以上の場合、ビットストリームが途中で切れている場合にエラーになる。
+/// 32 ビット以上を受け付けると 2 の補数の計算でシフトが壊れるため、呼び出し元の誤りとして
+/// 扱う。
 fn read_su(reader: &mut BitReader<'_>, bits: u32) -> Result<i32> {
-    let value = reader.read_bits(bits)?;
-    let sign = reader.read_bit()?;
-    let value = i32::try_from(value).unwrap_or(i32::MAX);
-    if sign == 1 { Ok(-value) } else { Ok(value) }
+    if bits == 0 || bits >= 32 {
+        return Err(Error::InvalidBitstream(format!(
+            "the AV1 su(n) bit width {bits} is out of range"
+        )));
+    }
+    let value = i64::from(reader.read_bits(bits)?);
+    // 最上位ビットが 1 なら 2 の補数として負に解釈する
+    let value = if value & (1i64 << (bits - 1)) != 0 {
+        value - (1i64 << bits)
+    } else {
+        value
+    };
+    // `bits` は 32 未満に限っているため、値は i32 の範囲に収まる
+    i32::try_from(value).map_err(|_| {
+        Error::InvalidBitstream(format!("the AV1 su(n) value {value} is out of range"))
+    })
 }
 
 /// `segmentation_params()` のうち `feature_enabled` だけを保持する
@@ -2510,6 +2588,121 @@ mod tests {
         );
     }
 
+    /// `su(n)` が n ビットの 2 の補数 1 個として読めること
+    ///
+    /// AV1 spec §4.10.6 の `su(n)` は符号ビットを別に持たない。7 ビットのすべてのパターン
+    /// で期待値と消費ビット数を確かめる。
+    #[test]
+    fn reads_su_values_with_two_complement() {
+        for raw in 0u8..=127 {
+            // 7 ビットの値の後ろに 1 を置く。実装が 8 ビット目を読むとこの 1 が消費され、
+            // 次のビットが 0 になる
+            let bytes = [(raw << 1) | 0x01, 0x00];
+            let mut reader = BitReader::new(&bytes);
+            let expected = if raw < 64 {
+                i32::from(raw)
+            } else {
+                i32::from(raw) - 128
+            };
+            assert_eq!(
+                read_su(&mut reader, 7).expect("7 ビットの su を読めること"),
+                expected,
+                "0x{raw:02x} が {expected} になること"
+            );
+            assert_eq!(
+                reader.position(),
+                7,
+                "0x{raw:02x} で 7 ビットだけ消費すること"
+            );
+            assert_eq!(
+                reader.read_bit().expect("後続のビットを読めること"),
+                1,
+                "0x{raw:02x} で 8 ビット目を消費していないこと"
+            );
+        }
+    }
+
+    /// `delta_coded == 1` の `delta_q()` が 1 + 7 ビットを消費すること
+    ///
+    /// AV1 spec §5.9.13 の `delta_q()` は `delta_coded` の 1 ビットと `su(7)` の 7 ビットを
+    /// 読む。`su(7)` が符号ビットを別に読む実装だと 9 ビット消費してしまう。
+    #[test]
+    fn consumes_eight_bits_for_a_coded_delta_q() {
+        // 0b1111_1101 は delta_coded=1 と su(7) の -3 である
+        let bytes = [0b1111_1101, 0b1111_1111];
+        let mut reader = BitReader::new(&bytes);
+        assert_eq!(
+            read_delta_q(&mut reader).expect("負の delta_q を読めること"),
+            -3,
+            "2 の補数として -3 を読むこと"
+        );
+        assert_eq!(
+            reader.position(),
+            8,
+            "delta_coded と su(7) で 8 ビットを消費すること"
+        );
+        assert_eq!(
+            reader.read_bit().expect("後続のビットを読めること"),
+            1,
+            "9 ビット目を消費していないこと"
+        );
+
+        // 0b1000_0011 は delta_coded=1 と su(7) の 3 である
+        let bytes = [0b1000_0011, 0b1111_1111];
+        let mut reader = BitReader::new(&bytes);
+        assert_eq!(
+            read_delta_q(&mut reader).expect("正の delta_q を読めること"),
+            3,
+            "そのまま 3 を読むこと"
+        );
+        assert_eq!(reader.position(), 8, "正の値でも 8 ビットを消費すること");
+    }
+
+    /// 2 の補数の計算で扱えない `su(n)` のビット幅を拒否すること
+    ///
+    /// 32 ビット以上はシフトが壊れるため、ビットを読む前にエラーにする。
+    #[test]
+    fn rejects_an_su_width_the_shift_cannot_handle() {
+        for bits in [0u32, 32, 33] {
+            let mut reader = BitReader::new(&[0xff; 8]);
+            let error = read_su(&mut reader, bits).expect_err("扱えないビット幅を拒否すること");
+            assert!(
+                format!("{error}").contains("su(n)"),
+                "su(n) のビット幅のエラーであること: {error}"
+            );
+            assert_eq!(
+                reader.position(),
+                0,
+                "ビット幅 {bits} ではビットを読まないこと"
+            );
+        }
+    }
+
+    /// `uvlc()` の `leadingZeros == 32` が値ビットを読まないこと
+    ///
+    /// AV1 spec §4.10.3 は `leadingZeros == 32` のとき `(1 << 32) - 1` を返し、値ビットを
+    /// 読まない。32 ビットを読み飛ばすとビット位置が 32 ビットずれる。
+    #[test]
+    fn skips_a_maximal_uvlc_without_value_bits() {
+        // 0 が 32 個、その後に終端の 1、その後ろに次のビットとして 1 を置く
+        let mut bytes = [0u8; 5];
+        bytes[4] = 0b1100_0000;
+        let mut reader = BitReader::new(&bytes);
+        skip_uvlc(&mut reader).expect("最大値の uvlc を読み飛ばせること");
+        assert_eq!(reader.position(), 33, "終端の 1 までで 33 ビットであること");
+        assert_eq!(
+            reader.read_bit().expect("後続のビットを読めること"),
+            1,
+            "値ビットを読んでいないこと"
+        );
+
+        // leadingZeros が 32 未満なら値ビットを leadingZeros 個読む。
+        // 0b0011_0000 は 0 が 2 個、終端の 1、値ビット 1 と 0 である
+        let mut reader = BitReader::new(&[0b0011_0000]);
+        skip_uvlc(&mut reader).expect("小さい uvlc を読み飛ばせること");
+        assert_eq!(reader.position(), 5, "値ビット 2 個まで読むこと");
+    }
+
     /// `set_frame_refs` が AV1 spec §7.8 の `RefFrame` の添字どおりに参照を並べること
     ///
     /// `ref_frame_idx` の添字は `refFrame - LAST_FRAME` であり、`GOLDEN_FRAME` は 3、
@@ -2661,7 +2854,9 @@ mod tests {
         );
     }
 
-    /// 最後のタイルグループで `tg_end == NumTiles - 1` になると完了を返すこと
+    /// タイルグループを読むと次に期待するタイル番号を返すこと
+    ///
+    /// 戻り値が `NumTiles` と等しければ、そのフレームのタイルがすべて揃っている。
     #[test]
     fn reports_completion_of_a_tile_group() {
         // 1 タイルのフレームはタイルグループヘッダを持たず、必ず完了する
@@ -2675,9 +2870,9 @@ mod tests {
         let payload = [0u8; 4];
         let mut reader = BitReader::new(&payload);
         let mut tiles = Vec::new();
-        let complete = collect_tiles(&mut reader, payload.len(), single, 0, &mut tiles)
+        let next = collect_tiles(&mut reader, payload.len(), single, 0, 0, &mut tiles)
             .expect("1 タイルのタイルグループを読めること");
-        assert!(complete, "1 タイルのフレームは完了すること");
+        assert_eq!(next, single.num_tiles(), "1 タイルのフレームは完了すること");
         assert_eq!(
             tiles,
             vec![TileRange { start: 0, size: 4 }],
@@ -2696,13 +2891,76 @@ mod tests {
         let payload = [0b1000_0000, 0x00, 0x00];
         let mut reader = BitReader::new(&payload);
         let mut tiles = Vec::new();
-        let complete = collect_tiles(&mut reader, payload.len(), split, 0, &mut tiles)
+        let next = collect_tiles(&mut reader, payload.len(), split, 0, 0, &mut tiles)
             .expect("先頭のタイルグループを読めること");
-        assert!(!complete, "残りのタイルが無いので未完であること");
+        assert!(
+            next < split.num_tiles(),
+            "残りのタイルが無いので未完であること"
+        );
         assert_eq!(
             tiles,
             vec![TileRange { start: 1, size: 2 }],
             "最後のタイルが残りのバイトをすべて使うこと"
+        );
+    }
+
+    /// 最初のタイルグループがタイル 0 から始まらない場合にエラーになること
+    ///
+    /// `tg_start != 0` を許すと、先頭のタイルが subsample map に現れず clear のまま
+    /// 配信される。
+    #[test]
+    fn rejects_a_tile_group_that_does_not_start_at_the_first_tile() {
+        // 2 タイルのフレーム。ビット列: tile_start_and_end_present_flag=1, tg_start=1,
+        // tg_end=1
+        let split = TileInfo {
+            tile_cols: 2,
+            tile_rows: 1,
+            tile_cols_log2: 1,
+            tile_rows_log2: 0,
+            tile_size_bytes: 1,
+        };
+        let payload = [0b1110_0000, 0x00];
+        let mut reader = BitReader::new(&payload);
+        let mut tiles = Vec::new();
+        let error = collect_tiles(&mut reader, payload.len(), split, 0, 0, &mut tiles)
+            .expect_err("タイル 0 から始まらないタイルグループを拒否すること");
+        assert!(
+            format!("{error}").contains("starts at tile 1"),
+            "先頭タイルの不一致を示すエラーであること: {error}"
+        );
+        assert!(tiles.is_empty(), "タイルを集めずにエラーにすること");
+    }
+
+    /// 前のタイルグループから続いていない場合にエラーになること
+    ///
+    /// タイル 2 が飛ばされたまま次のグループが始まると、タイル 2 が clear のまま配信される。
+    #[test]
+    fn rejects_a_gap_between_tile_groups() {
+        // 4 タイルのフレーム。ビット列: tile_start_and_end_present_flag=1,
+        // tg_start=0 (2 ビット), tg_end=1 (2 ビット)
+        let frame = TileInfo {
+            tile_cols: 4,
+            tile_rows: 1,
+            tile_cols_log2: 2,
+            tile_rows_log2: 0,
+            tile_size_bytes: 1,
+        };
+        let payload = [0b1000_1000, 0x01, 0xaa, 0xbb];
+        let mut reader = BitReader::new(&payload);
+        let mut tiles = Vec::new();
+        let next = collect_tiles(&mut reader, payload.len(), frame, 0, 0, &mut tiles)
+            .expect("タイル 0 と 1 のグループを読めること");
+        assert_eq!(next, 2, "次に期待するタイル番号が 2 になること");
+
+        // 2 つ目のグループがタイル 2 ではなくタイル 3 から始まる。
+        // ビット列: tile_start_and_end_present_flag=1, tg_start=3, tg_end=3
+        let payload = [0b1111_1000, 0xaa];
+        let mut reader = BitReader::new(&payload);
+        let error = collect_tiles(&mut reader, payload.len(), frame, 0, next, &mut tiles)
+            .expect_err("タイル 2 を飛ばしたタイルグループを拒否すること");
+        assert!(
+            format!("{error}").contains("starts at tile 3, expected 2"),
+            "飛ばしたタイルを示すエラーであること: {error}"
         );
     }
 
@@ -2860,5 +3118,46 @@ mod tests {
                 "スロット {index} の FrameHeight が 64 になること"
             );
         }
+    }
+
+    /// エラーを返したサンプルが Context の状態を巻き戻すこと
+    ///
+    /// frame header だけのサンプルは `SeenFrameHeader` を立てた後でエラーになる。状態を
+    /// 戻さないと、続く正常なサンプルが frame header の複製として扱われ、タイルが clear の
+    /// まま配信される。
+    #[test]
+    fn restores_the_context_after_an_error() {
+        let tile_payload = vec![0xab_u8; 32];
+        let mut good_sample = build_reduced_sequence_header();
+        good_sample.extend_from_slice(&build_key_frame_header());
+        good_sample.extend_from_slice(&build_obu(OBU_TYPE_TILE_GROUP, &tile_payload));
+
+        let mut broken_sample = build_reduced_sequence_header();
+        broken_sample.extend_from_slice(&build_key_frame_header());
+
+        let mut context = Av1SubsampleContext::new();
+        context
+            .subsamples(&broken_sample)
+            .expect_err("タイルグループの無いサンプルを拒否すること");
+
+        // 新しい Context で同じサンプルを解析した結果を期待値にする
+        let expected = Av1SubsampleContext::new()
+            .subsamples(&good_sample)
+            .expect("正常なサンプルを解析できること");
+        let actual = context
+            .subsamples(&good_sample)
+            .expect("エラーの後でも正常なサンプルを解析できること");
+        assert_eq!(
+            actual, expected,
+            "エラーの前後で同じ subsample map になること"
+        );
+        assert!(
+            !context.seen_frame_header,
+            "SeenFrameHeader が解析前へ戻っていること"
+        );
+        assert_eq!(
+            context.reference_frames[0].frame_type, FRAME_TYPE_KEY,
+            "参照フレームが正常なサンプルで更新されること"
+        );
     }
 }

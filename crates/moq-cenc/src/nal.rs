@@ -48,7 +48,10 @@ const VCL_CLEAR_PREFIX: usize = 32;
 /// 1 サンプル分の subsample map を組み立てる
 ///
 /// `length_size` は `avcC` / `hvcC` の `lengthSizeMinusOne + 1` である。
-/// 返す [`Subsample`] の clear + protected の合計は、必ず `sample.len()` と一致する。
+/// 返す [`Subsample`] の clear + protected の合計は、必ず `sample.len()` と一致する。空の
+/// サンプルは空の subsample map を返す。空の subsample map は
+/// [`crate::cenc::encrypt_sample`] ではサンプル全体を 1 つの保護区間として扱う契約だが、
+/// 空のサンプルには保護するバイトが無いため結果は同じになる。
 ///
 /// # Errors
 ///

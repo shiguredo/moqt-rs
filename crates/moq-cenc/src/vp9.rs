@@ -122,13 +122,36 @@ impl Vp9SubsampleContext {
     /// 1 sample 分の subsample map を組み立てる
     ///
     /// `sample` は MP4 の 1 sample (1 フレームまたは 1 superframe) である。返す
-    /// [`Subsample`] の clear + protected の合計は、必ず `sample.len()` と一致する。
+    /// [`Subsample`] の clear + protected の合計は、必ず `sample.len()` と一致する。空の
+    /// サンプルは空の subsample map を返す。空の subsample map は
+    /// [`crate::cenc::encrypt_sample`] ではサンプル全体を 1 つの保護区間として扱う契約だが、
+    /// 空のサンプルには保護するバイトが無いため結果は同じになる。
+    ///
+    /// 解析に失敗した場合、この呼び出しで更新した参照フレームの寸法を解析前へ戻す。壊れた
+    /// superframe が寸法を更新したまま残ると、次の inter frame が誤った寸法で解析される
+    /// ためである。
     ///
     /// # Errors
     ///
     /// superframe index が壊れている場合、uncompressed header の解析に失敗した場合、
-    /// clear の合計がサンプルの範囲を超える場合にエラーになる。
+    /// フレームの範囲がサンプルを超える場合にエラーになる。
     pub fn subsamples(&mut self, sample: &[u8]) -> Result<Vec<Subsample>> {
+        // 解析の途中で `refresh_reference_frames()` が状態を更新するため、サンプル 1 つの
+        // 解析を 1 つのトランザクションとして扱う
+        let ref_width = self.ref_width;
+        let ref_height = self.ref_height;
+        let result = self.subsamples_inner(sample);
+        if result.is_err() {
+            self.ref_width = ref_width;
+            self.ref_height = ref_height;
+        }
+        result
+    }
+
+    /// 1 sample 分の subsample map を組み立てる本体
+    ///
+    /// 状態の巻き戻しは [`Self::subsamples`] が行う。
+    fn subsamples_inner(&mut self, sample: &[u8]) -> Result<Vec<Subsample>> {
         let layout = SuperframeLayout::parse(sample)?;
         let mut builder = SubsampleBuilder::new();
         for (index, &frame_size) in layout.frame_sizes.iter().enumerate() {
@@ -338,10 +361,17 @@ impl SuperframeLayout {
     ///
     /// VP9 spec Annex B.4 の手順に従う。末尾バイトの上位 3 ビットが `0b110` でなく、
     /// または index の先頭バイトが末尾バイトと一致しなければ superframe ではない。
+    /// 空のサンプルはフレームを持たないため、フレームの並びが空のレイアウトを返す。
     fn parse(sample: &[u8]) -> Result<Self> {
-        let last = *sample
-            .last()
-            .ok_or_else(|| Error::InvalidBitstream("the VP9 sample is empty".to_string()))?;
+        let Some(&last) = sample.last() else {
+            // 空のサンプルは空の subsample map になる。呼び出し元は空のサンプルを
+            // エラーにしない契約である
+            return Ok(Self {
+                frame_offsets: Vec::new(),
+                frame_sizes: Vec::new(),
+                index_size: 0,
+            });
+        };
         if last & 0xe0 != 0xc0 {
             // superframe ではない。サンプル全体が 1 フレームである
             return Ok(Self {
@@ -820,6 +850,50 @@ mod tests {
         assert_eq!(roundup_shift(64, 3), 8);
         assert_eq!(roundup_shift(65, 3), 9);
         assert_eq!(roundup_shift(1, 3), 1);
+    }
+
+    /// 空のサンプルは空の subsample map になること
+    ///
+    /// `Av1SubsampleContext::subsamples()` と `nal::subsamples()` も空のサンプルに空の
+    /// map を返す契約であり、3 つを揃えてある。
+    #[test]
+    fn returns_an_empty_map_for_an_empty_sample() {
+        let mut context = Vp9SubsampleContext::new();
+        let subsamples = context
+            .subsamples(&[])
+            .expect("空のサンプルを拒否しないこと");
+        assert!(subsamples.is_empty(), "空のサンプルは空の map になること");
+    }
+
+    /// 解析に失敗した superframe が参照フレームの寸法を更新しないこと
+    ///
+    /// 1 つ目のフレームの解析で寸法が更新された後、2 つ目のフレームでエラーになる。
+    /// 寸法を巻き戻さないと、次の inter frame が誤った寸法で解析される。
+    #[test]
+    fn keeps_the_reference_frames_after_an_error() {
+        // 1 つ目のフレームは正常な 16x16 のキーフレーム、2 つ目は frame_marker が壊れた
+        // フレームである
+        let good = build_keyframe(16, 16, &[0xaa]);
+        let mut sample = good.clone();
+        sample.extend_from_slice(&[0x00; 4]);
+        // superframe index。マーカー 0xc1 は 0b110_0_001 (フレーム 2 個、サイズ 1 バイト)
+        sample.push(0xc1);
+        sample.push(u8::try_from(good.len()).expect("フレームサイズが u8 に収まること"));
+        sample.push(4);
+        sample.push(0xc1);
+
+        let mut context = Vp9SubsampleContext::new();
+        context
+            .subsamples(&sample)
+            .expect_err("壊れたフレームを含む superframe を拒否すること");
+        assert_eq!(
+            context.ref_width, [0; REF_FRAMES],
+            "参照フレームの幅が解析前のままであること"
+        );
+        assert_eq!(
+            context.ref_height, [0; REF_FRAMES],
+            "参照フレームの高さが解析前のままであること"
+        );
     }
 
     /// タイル列数の下限と上限が仕様どおりであること
