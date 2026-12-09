@@ -1825,7 +1825,9 @@ fn parse_quantization_params(
     if using_qmatrix {
         let _qm_y = reader.read_bits(4)?;
         let _qm_u = reader.read_bits(4)?;
-        if seq.separate_uv_delta_q {
+        // AV1 §5.9.12: `qm_v` は `!separate_uv_delta_q` のときだけ現れる。
+        // `separate_uv_delta_q` が真なら V は U と同じ量子化行列を使うため読まない
+        if !seq.separate_uv_delta_q {
             let _qm_v = reader.read_bits(4)?;
         }
     }
@@ -2611,8 +2613,54 @@ mod tests {
         );
     }
 
-    /// `su(n)` が n ビットの 2 の補数 1 個として読めること
+    /// AV1 spec §5.9.12 の `qm_v` は `!separate_uv_delta_q` のときだけ読むこと
     ///
+    /// 仕様の `quantization_params()` は `if ( !separate_uv_delta_q ) qm_v f(4)` である。
+    /// `separate_uv_delta_q` が真なら V は U と同じ量子化行列を使うため `qm_v` は現れない。
+    /// 条件を逆にすると 4 ビットずれ、後続の解析がすべて狂う。
+    #[test]
+    fn reads_qm_v_only_when_uv_delta_q_is_shared() {
+        // 仕様の `quantization_params()` の順序と実装のビット数:
+        //   base_q_idx                f(8)
+        //   DeltaQYDc = read_delta_q()  -> delta_coded f(1)
+        //   separate_uv_delta_q が偽なので diff_uv_delta は読まない
+        //   DeltaQUDc / DeltaQUAc       -> それぞれ delta_coded f(1)
+        //   diff_uv_delta が偽なので DeltaQVDc / DeltaQVAc は読まない
+        //   using_qmatrix             f(1)
+        //   qm_y f(4) / qm_u f(4) / qm_v f(4)   (!separate_uv_delta_q なので qm_v あり)
+        // 合計 8 + 1 + 1 + 1 + 1 + 4 + 4 + 4 = 24 ビット = 3 バイト
+        //
+        // ビット列 (MSB から): 8 ビットの base_q_idx、delta_coded 3 個 (0)、
+        // using_qmatrix = 1、qm_y / qm_u / qm_v の 0
+        //   0000_0000 | 0 0 0 | 1 | 0000 0000 0000
+        // = 0x00, 0b0001_0000, 0x00
+        let bytes = [0x00, 0b0001_0000, 0x00];
+        let mut seq = SequenceHeader {
+            num_planes: 3,
+            separate_uv_delta_q: false,
+            ..Default::default()
+        };
+        let mut reader = BitReader::new(&bytes);
+        parse_quantization_params(&mut reader, &seq).expect("quantization_params を読めること");
+        assert_eq!(
+            reader.position(),
+            24,
+            "separate_uv_delta_q が偽なら qm_v を含む 24 ビットを読むこと"
+        );
+
+        // `separate_uv_delta_q` が真なら diff_uv_delta f(1) が増え、qm_v f(4) が消える。
+        // diff_uv_delta はテストのビット列で 0 なので DeltaQVDc / DeltaQVAc は増えない。
+        // 8 + 1 + 1(diff_uv_delta) + 1 + 1 + 1(using_qmatrix) + 4 + 4 = 20 ビット
+        seq.separate_uv_delta_q = true;
+        let mut reader = BitReader::new(&bytes);
+        parse_quantization_params(&mut reader, &seq).expect("quantization_params を読めること");
+        assert_eq!(
+            reader.position(),
+            20,
+            "separate_uv_delta_q が真なら qm_v を読まず 20 ビットになること"
+        );
+    }
+
     /// AV1 spec §4.10.7 の `ns(n)` の式どおりの値を返すこと
     ///
     /// `w = FloorLog2(n) + 1`、`m = (1 << w) - n`、`v = f(w - 1)` としたとき、
