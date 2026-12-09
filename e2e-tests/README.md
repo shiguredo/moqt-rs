@@ -5,7 +5,7 @@
 
 `moq-pub` と `moq-sub` の lib API を使い、publisher と subscriber のパイプラインを同一プロセス内で起動します。バイナリを起動してログを照合する方法は取らず、判定はチャネルで受け取るフレームと MP4 の実体で行います。
 
-15 個のテストがあります。
+16 個のテストがあります。
 
 - `publish_and_subscribe_roundtrip`：映像を subgroup stream で配信し、購読側でデコードして MP4 へ保存するまでを検証する
 - `publish_and_subscribe_audio_datagram_roundtrip`：音声を datagram で配信し (`moq-pub` の既定 (音声は datagram 配送))、購読側でデコードして MP4 へ保存するまでを検証する
@@ -66,7 +66,7 @@ Track Namespace は実行ごとに一意な値を使うため、同じ MoQ リ�
 
 ```console
 $ MOQT_E2E_URL=moqt://<HOST>/ cargo test -p e2e-tests -- --ignored
-running 15 tests
+running 16 tests
 test publish_and_subscribe_audio_datagram_roundtrip ... ok
 test publish_and_subscribe_audio_redundancy_roundtrip ... ok
 test publish_and_subscribe_cmaf_roundtrip ... ok
@@ -75,6 +75,7 @@ test publish_and_subscribe_clearkey_without_pssh_roundtrip ... ok
 test publish_and_subscribe_fairplay_with_pssh_roundtrip ... ok
 test publish_and_subscribe_fairplay_without_pssh_roundtrip ... ok
 test publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip ... ok
+test publish_and_subscribe_live_locmaf_clearkey_video_roundtrip ... ok
 test publish_and_subscribe_locmaf_audio_roundtrip ... ok
 test publish_and_subscribe_locmaf_av_roundtrip ... ok
 test publish_and_subscribe_locmaf_roundtrip ... ok
@@ -91,7 +92,7 @@ test publish_and_subscribe_widevine_roundtrip ... ok
 
 ```console
 $ MOQT_E2E_INSECURE=1 MOQT_E2E_URL=moqt://<HOST>/ cargo test -p e2e-tests -- --ignored
-running 15 tests
+running 16 tests
 test publish_and_subscribe_audio_datagram_roundtrip ... ok
 test publish_and_subscribe_audio_redundancy_roundtrip ... ok
 test publish_and_subscribe_cmaf_roundtrip ... ok
@@ -100,6 +101,7 @@ test publish_and_subscribe_clearkey_without_pssh_roundtrip ... ok
 test publish_and_subscribe_fairplay_with_pssh_roundtrip ... ok
 test publish_and_subscribe_fairplay_without_pssh_roundtrip ... ok
 test publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip ... ok
+test publish_and_subscribe_live_locmaf_clearkey_video_roundtrip ... ok
 test publish_and_subscribe_locmaf_audio_roundtrip ... ok
 test publish_and_subscribe_locmaf_av_roundtrip ... ok
 test publish_and_subscribe_locmaf_roundtrip ... ok
@@ -133,7 +135,7 @@ QMux 経路 (`qmux`) は対象外です。これらのテストは実リレー�
 
 `.github/workflows/e2e-test.yml` がこのテストを実行します。接続先は `secrets.TEST_MOQT_URI`、
 トランスポートは `vars.TEST_MOQT_TRANSPORT` から渡し、`secrets.TEST_MOQT_URI` が未設定の
-場合は relay を必要とする 14 テストを実行しません (fork からの PR など)。relay を必要としない
+場合は relay を必要とする 16 テストを実行しません (fork からの PR など)。relay を必要としない
 テストと fmt / clippy は secret の有無にかかわらず実行します。relay が自己署名証明書を使う
 場合は `vars.TEST_MOQT_INSECURE` に `1` を設定します。公開 CA の証明書を使う場合は設定しません
 (未設定のままにします)。

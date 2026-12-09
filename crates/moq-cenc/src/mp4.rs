@@ -5,13 +5,13 @@ use shiguredo_mp4::boxes::{
 };
 use shiguredo_mp4::{Decode, Encode};
 
-use crate::cenc::{ProtectionScheme, TrackEncryption};
+use crate::cenc::TrackEncryption;
 use crate::error::{Error, Result};
 
 /// ClearKey の system ID
 ///
 /// draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4 / §4.3 の Common System ID である。
-pub const CLEARKEY_SYSTEM_ID: [u8; 16] = [
+const CLEARKEY_SYSTEM_ID: [u8; 16] = [
     0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb, 0x4b,
 ];
 
@@ -29,10 +29,7 @@ pub fn clear_key_pssh(kid: [u8; 16]) -> PsshBox {
 }
 
 /// `tenc` を組み立てる
-pub fn tenc_box(track: &TrackEncryption) -> Result<TencBox> {
-    if track.scheme != ProtectionScheme::Cenc {
-        return Err(Error::UnsupportedScheme(track.scheme.as_str()));
-    }
+fn tenc_box(track: &TrackEncryption) -> Result<TencBox> {
     if !matches!(track.per_sample_iv_size, 8 | 16) {
         return Err(Error::InvalidIvSize(usize::from(track.per_sample_iv_size)));
     }
@@ -133,7 +130,19 @@ fn codec_unknown_boxes<T: Encode>(
     original: &[UnknownBox],
 ) -> Result<Vec<UnknownBox>> {
     let bytes = codec_config.encode_to_vec()?;
-    let (codec_box, _) = UnknownBox::decode(&bytes)?;
+    // encode_to_vec は 1 ボックス分のバイト列を返すため、decode は全バイトを消費する。
+    // 消費バイト数が入力長と一致しない場合は、encode と decode の不整合としてエラーにする。
+    let (codec_box, consumed) = UnknownBox::decode(&bytes)?;
+    if consumed != bytes.len() {
+        return Err(shiguredo_mp4::Error::with_reason(
+            shiguredo_mp4::ErrorKind::InvalidData,
+            format!(
+                "the codec configuration box consumed {consumed} of {} bytes",
+                bytes.len()
+            ),
+        )
+        .into());
+    }
     let mut boxes = Vec::new();
     boxes.push(codec_box);
     boxes.extend(original.iter().cloned());
@@ -163,9 +172,20 @@ fn sample_entry_name(entry: &SampleEntry) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use shiguredo_mp4::BoxType;
+    use shiguredo_mp4::bitstream::aac::{
+        Mp4aSampleEntryConfig, build_mp4a_box, parse_audio_specific_config,
+    };
+    use shiguredo_mp4::bitstream::av1::{Av1SampleEntryConfig, build_av01_box_from_config_obus};
     use shiguredo_mp4::bitstream::h264::{H264SampleEntryConfig, LengthSize, build_avc1_box};
+    use shiguredo_mp4::bitstream::h265::{
+        H265ConstantFrameRate, H265SampleEntryConfig, build_hev1_box, build_hvc1_box,
+    };
     use shiguredo_mp4::bitstream::opus::{OpusSampleEntryConfig, build_opus_box};
-    use shiguredo_mp4::boxes::{DopsBox, SampleEntry};
+    use shiguredo_mp4::bitstream::vp8::{Vp8SampleEntryConfig, build_vp08_box};
+    use shiguredo_mp4::bitstream::vp9::{Vp9SampleEntryConfig, build_vp09_box, parse_frame_header};
+    use shiguredo_mp4::boxes::{Av1cBox, DopsBox, EsdsBox, HvccBox, SampleEntry, VpccBox};
+    use shiguredo_mp4::descriptors::EsDescriptor;
 
     use super::*;
 
@@ -177,6 +197,37 @@ mod tests {
     ];
 
     const H264_PPS: &[u8] = &[0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+
+    /// shiguredo_mp4 のテストデータの H.265 VPS
+    const H265_VPS: &[u8] = &[
+        0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x03, 0x00, 0x5A, 0x95, 0x98, 0x09,
+    ];
+
+    /// shiguredo_mp4 のテストデータの H.265 SPS
+    const H265_SPS: &[u8] = &[
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x5A, 0xA0, 0x05, 0x02, 0x01, 0xE1, 0x65, 0x95, 0x9A, 0x49, 0x32, 0xBC, 0x05,
+        0xA0, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x03, 0x21,
+    ];
+
+    /// shiguredo_mp4 のテストデータの H.265 PPS
+    const H265_PPS: &[u8] = &[0x44, 0x01, 0xC1, 0x72, 0xB4, 0x62, 0x40];
+
+    /// 320x240 の VP9 キーフレーム
+    const VP9_KEYFRAME: &[u8] = &[
+        0x82, 0x49, 0x83, 0x42, 0x00, 0x13, 0xF0, 0x0E, 0xF6, 0x00, 0x38, 0x24, 0x1C, 0x18, 0x8A,
+        0x00, 0x00, 0x50, 0x61, 0xF6, 0x30, 0x00, 0x00, 0x67, 0x08, 0xBA, 0x12, 0x77, 0x71, 0x6A,
+        0x6E, 0xBB, 0x7D, 0x35, 0xCA, 0x73, 0x80,
+    ];
+
+    /// shiguredo_mp4 のテストデータの AV1 config OBUs (Sequence Header OBU)
+    const AV1_CONFIG_OBUS: &[u8] = &[
+        0x0A, 0x0B, 0x00, 0x00, 0x00, 0x24, 0xC4, 0xFF, 0xDF, 0x3F, 0xFE, 0x60, 0x10,
+    ];
+
+    /// 48 kHz モノラルの AAC-LC の AudioSpecificConfig
+    const AAC_LC_48K_MONO_ASC: &[u8] = &[0x11, 0x88];
 
     /// テスト用の H.264 の sample entry を作る
     fn avc1_entry() -> SampleEntry {
@@ -203,9 +254,129 @@ mod tests {
         }))
     }
 
+    /// テスト用の H.265 の sample entry 設定を作る
+    fn h265_config() -> H265SampleEntryConfig {
+        H265SampleEntryConfig {
+            length_size: LengthSize::from_length_size_minus_one(3)
+                .expect("4 バイトの長さプレフィックスであること"),
+            avg_frame_rate: H265SampleEntryConfig::AVG_FRAME_RATE_UNSPECIFIED,
+            constant_frame_rate: H265ConstantFrameRate::Unknown,
+        }
+    }
+
+    /// テスト用の hev1 の sample entry を作る
+    fn hev1_entry() -> SampleEntry {
+        SampleEntry::Hev1(
+            build_hev1_box(
+                &[H265_VPS.to_vec()],
+                &[H265_SPS.to_vec()],
+                &[H265_PPS.to_vec()],
+                &h265_config(),
+            )
+            .expect("hev1 の sample entry を作れること"),
+        )
+    }
+
+    /// テスト用の hvc1 の sample entry を作る
+    fn hvc1_entry() -> SampleEntry {
+        SampleEntry::Hvc1(
+            build_hvc1_box(
+                &[H265_VPS.to_vec()],
+                &[H265_SPS.to_vec()],
+                &[H265_PPS.to_vec()],
+                &h265_config(),
+            )
+            .expect("hvc1 の sample entry を作れること"),
+        )
+    }
+
+    /// テスト用の vp08 の sample entry を作る
+    fn vp08_entry() -> SampleEntry {
+        SampleEntry::Vp08(build_vp08_box(&Vp8SampleEntryConfig {
+            video_full_range_flag: false,
+            colour_primaries: Vp8SampleEntryConfig::COLOUR_PRIMARIES_UNSPECIFIED,
+            transfer_characteristics: Vp8SampleEntryConfig::TRANSFER_CHARACTERISTICS_UNSPECIFIED,
+            matrix_coefficients: Vp8SampleEntryConfig::MATRIX_COEFFICIENTS_UNSPECIFIED,
+            width: 320,
+            height: 240,
+        }))
+    }
+
+    /// テスト用の vp09 の sample entry を作る
+    fn vp09_entry() -> SampleEntry {
+        let header = parse_frame_header(VP9_KEYFRAME).expect("VP9 のキーフレームを解析できること");
+        SampleEntry::Vp09(
+            build_vp09_box(
+                &header,
+                &Vp9SampleEntryConfig {
+                    level: Vp9SampleEntryConfig::LEVEL_UNDEFINED,
+                    colour_primaries: Vp9SampleEntryConfig::COLOUR_PRIMARIES_UNSPECIFIED,
+                    transfer_characteristics:
+                        Vp9SampleEntryConfig::TRANSFER_CHARACTERISTICS_UNSPECIFIED,
+                    matrix_coefficients: Vp9SampleEntryConfig::MATRIX_COEFFICIENTS_UNSPECIFIED,
+                    width: 320,
+                    height: 240,
+                },
+            )
+            .expect("vp09 の sample entry を作れること"),
+        )
+    }
+
+    /// テスト用の av01 の sample entry を作る
+    fn av01_entry() -> SampleEntry {
+        SampleEntry::Av01(
+            build_av01_box_from_config_obus(
+                AV1_CONFIG_OBUS,
+                &Av1SampleEntryConfig {
+                    initial_presentation_delay_minus_one: None,
+                },
+            )
+            .expect("av01 の sample entry を作れること"),
+        )
+    }
+
+    /// テスト用の mp4a の sample entry を作る
+    fn mp4a_entry() -> SampleEntry {
+        let asc = parse_audio_specific_config(AAC_LC_48K_MONO_ASC)
+            .expect("AAC-LC の AudioSpecificConfig を解析できること");
+        SampleEntry::Mp4a(
+            build_mp4a_box(
+                &asc,
+                &Mp4aSampleEntryConfig {
+                    es_id: EsDescriptor::MIN_ES_ID,
+                    buffer_size_db: 0,
+                    max_bitrate: 128_000,
+                    avg_bitrate: 128_000,
+                },
+            )
+            .expect("mp4a の sample entry を作れること"),
+        )
+    }
+
     /// テスト用の track 暗号化を作る
     fn track() -> TrackEncryption {
         TrackEncryption::cenc(TEST_KID, 8).expect("8 バイト IV の cenc を作れること")
+    }
+
+    /// 保護後の sample entry が指定の `frma` と codec 設定 box を持つことを確かめる
+    fn assert_protected_sample_entry(entry: &SampleEntry, frma: [u8; 4], codec_box: BoxType) {
+        let protected =
+            protect_sample_entry(entry, &track()).expect("sample entry を保護できること");
+        let (sinf_box, unknown_boxes) = match &protected {
+            SampleEntry::Encv(entry) => (&entry.sinf_box, &entry.unknown_boxes),
+            SampleEntry::Enca(entry) => (&entry.sinf_box, &entry.unknown_boxes),
+            _ => panic!("encv または enca になること"),
+        };
+        assert_eq!(
+            sinf_box.frma_box.data_format, frma,
+            "frma が保護前の 4CC であること"
+        );
+        assert!(
+            unknown_boxes
+                .iter()
+                .any(|unknown| unknown.box_type == codec_box),
+            "codec 設定 box が unknown_boxes に移ること"
+        );
     }
 
     /// H.264 の sample entry を encv に変換できること
@@ -273,6 +444,42 @@ mod tests {
         );
     }
 
+    /// H.265 の hev1 の sample entry を encv に変換できること
+    #[test]
+    fn protects_hev1_sample_entry() {
+        assert_protected_sample_entry(&hev1_entry(), *b"hev1", HvccBox::TYPE);
+    }
+
+    /// H.265 の hvc1 の sample entry を encv に変換できること
+    #[test]
+    fn protects_hvc1_sample_entry() {
+        assert_protected_sample_entry(&hvc1_entry(), *b"hvc1", HvccBox::TYPE);
+    }
+
+    /// VP8 の vp08 の sample entry を encv に変換できること
+    #[test]
+    fn protects_vp08_sample_entry() {
+        assert_protected_sample_entry(&vp08_entry(), *b"vp08", VpccBox::TYPE);
+    }
+
+    /// VP9 の vp09 の sample entry を encv に変換できること
+    #[test]
+    fn protects_vp09_sample_entry() {
+        assert_protected_sample_entry(&vp09_entry(), *b"vp09", VpccBox::TYPE);
+    }
+
+    /// AV1 の av01 の sample entry を encv に変換できること
+    #[test]
+    fn protects_av01_sample_entry() {
+        assert_protected_sample_entry(&av01_entry(), *b"av01", Av1cBox::TYPE);
+    }
+
+    /// AAC の mp4a の sample entry を enca に変換できること
+    #[test]
+    fn protects_mp4a_sample_entry() {
+        assert_protected_sample_entry(&mp4a_entry(), *b"mp4a", EsdsBox::TYPE);
+    }
+
     /// 既に保護された sample entry を再度保護しようとするとエラーになること
     #[test]
     fn rejects_already_protected_sample_entry() {
@@ -303,7 +510,6 @@ mod tests {
     #[test]
     fn rejects_invalid_tenc_iv_size() {
         let track = TrackEncryption {
-            scheme: ProtectionScheme::Cenc,
             kid: TEST_KID,
             per_sample_iv_size: 4,
         };

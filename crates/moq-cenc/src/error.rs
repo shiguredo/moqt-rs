@@ -10,8 +10,6 @@ use std::fmt;
 pub enum Error {
     /// ClearKey の文字列が不正である
     InvalidKey(&'static str),
-    /// 対応していない保護方式である
-    UnsupportedScheme(&'static str),
     /// IV のサイズが 8 でも 16 でもない
     InvalidIvSize(usize),
     /// IV のサイズが tenc の既定値と一致しない
@@ -28,8 +26,10 @@ pub enum Error {
         /// subsample の合計
         actual: usize,
     },
-    /// subsample の数が多すぎる
-    TooManySubsamples(usize),
+    /// protected の範囲が `BytesOfProtectedData` の u32 に収まらない
+    ProtectedSizeTooLarge(usize),
+    /// subsample の範囲の合計が usize を超える
+    SubsampleRangeOverflow,
     /// NAL の長さプレフィックスや NAL の並びが不正である
     InvalidNal(String),
     /// ビットストリームの解析に失敗した
@@ -49,9 +49,6 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidKey(reason) => write!(f, "invalid ClearKey: {reason}"),
-            Self::UnsupportedScheme(scheme) => {
-                write!(f, "unsupported CENC scheme: {scheme}")
-            }
             Self::InvalidIvSize(size) => {
                 write!(f, "invalid CENC IV size: {size} (expected 8 or 16)")
             }
@@ -63,8 +60,15 @@ impl fmt::Display for Error {
                 f,
                 "CENC subsamples cover {actual} bytes but the sample size is {expected}"
             ),
-            Self::TooManySubsamples(count) => {
-                write!(f, "CENC sample has too many subsamples: {count}")
+            Self::ProtectedSizeTooLarge(size) => write!(
+                f,
+                "CENC protected range of {size} bytes exceeds the u32 subsample field"
+            ),
+            Self::SubsampleRangeOverflow => {
+                write!(
+                    f,
+                    "CENC subsample ranges overflow the platform address space"
+                )
             }
             Self::InvalidNal(reason) => write!(f, "invalid NAL unit: {reason}"),
             Self::InvalidBitstream(reason) => write!(f, "invalid bitstream: {reason}"),

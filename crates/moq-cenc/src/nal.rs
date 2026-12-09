@@ -3,6 +3,7 @@
 use shiguredo_mp4::boxes::Subsample;
 
 use crate::error::{Error, Result};
+use crate::subsample::SubsampleBuilder;
 
 /// NAL 構造の映像コーデック
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +27,8 @@ impl NalCodec {
     fn is_vcl(self, header: &[u8]) -> bool {
         match self {
             Self::H264 => {
-                // ITU-T H.264 Table 7-1: 1 = non-IDR slice, 2..=4 = data partition,
-                // 5 = IDR slice
+                // ITU-T H.264 Table 7-1: 1 が非 IDR スライス、2..=4 がデータパーティション、
+                // 5 が IDR スライス
                 matches!(header[0] & 0x1f, 1..=5)
             }
             Self::H265 => {
@@ -61,7 +62,7 @@ pub fn subsamples(sample: &[u8], length_size: u8, codec: NalCodec) -> Result<Vec
         )));
     }
     let header_len = codec.header_len();
-    let mut result = Vec::new();
+    let mut builder = SubsampleBuilder::new();
     let mut offset = 0usize;
     while offset < sample.len() {
         let prefix = sample
@@ -92,62 +93,16 @@ pub fn subsamples(sample: &[u8], length_size: u8, codec: NalCodec) -> Result<Vec
         if codec.is_vcl(header) {
             let clear_in_nal = VCL_CLEAR_PREFIX.min(nal_len);
             let clear = length_size + clear_in_nal;
-            if let Some(count) = nal_len.checked_sub(clear_in_nal) {
-                push_subsample(&mut result, clear, count)?;
-            }
+            builder.add_clear(clear);
+            // clear_in_nal は nal_len 以下であるため、引く値は常に 0 以上になる
+            builder.add_protected(nal_len - clear_in_nal)?;
         } else {
             // 非 VCL は NAL 全体 (長さプレフィックスを含む) を clear にする
-            push_clear(&mut result, length_size + nal_len)?;
+            builder.add_clear(length_size + nal_len);
         }
         offset = nal_end;
     }
-    Ok(result)
-}
-
-/// clear と protected の組を 1 つ追加する
-fn push_subsample(subsamples: &mut Vec<Subsample>, clear: usize, protected: usize) -> Result<()> {
-    if protected == 0 {
-        return push_clear(subsamples, clear);
-    }
-    let clear = u16::try_from(clear).map_err(|_| {
-        Error::InvalidNal("NAL clear range exceeds the u16 subsample field".to_string())
-    })?;
-    let protected = u32::try_from(protected).map_err(|_| {
-        Error::InvalidNal("NAL protected range exceeds the u32 subsample field".to_string())
-    })?;
-    subsamples.push(Subsample {
-        bytes_of_clear_data: clear,
-        bytes_of_protected_data: protected,
-    });
-    Ok(())
-}
-
-/// clear だけの範囲を追加する
-///
-/// 直前の subsample が clear だけならマージする。u16 を超える範囲は分割し、
-/// CENC の subsample 1 件の clear の上限に収める。
-fn push_clear(subsamples: &mut Vec<Subsample>, mut remaining: usize) -> Result<()> {
-    while remaining > 0 {
-        let chunk = remaining.min(usize::from(u16::MAX));
-        let chunk_u16 = u16::try_from(chunk).expect("chunk is at most u16::MAX");
-        if let Some(last) = subsamples.last_mut()
-            && last.bytes_of_protected_data == 0
-        {
-            let combined = u32::from(last.bytes_of_clear_data) + u32::from(chunk_u16);
-            if combined <= u32::from(u16::MAX) {
-                last.bytes_of_clear_data =
-                    u16::try_from(combined).expect("combined is at most u16::MAX");
-                remaining -= chunk;
-                continue;
-            }
-        }
-        subsamples.push(Subsample {
-            bytes_of_clear_data: chunk_u16,
-            bytes_of_protected_data: 0,
-        });
-        remaining -= chunk;
-    }
-    Ok(())
+    builder.finish(sample.len())
 }
 
 #[cfg(test)]
@@ -168,7 +123,8 @@ mod tests {
     /// H.264 の非 VCL と VCL を正しく分けること
     ///
     /// SPS は全体 clear、IDR は長さプレフィックス + 32 バイト clear、SEI は全体 clear に
-    /// なる。clear + protected の合計はサンプルサイズと一致する。
+    /// なる。SPS と IDR の clear は連続するため 1 つの subsample にまとまる。
+    /// clear + protected の合計はサンプルサイズと一致する。
     #[test]
     fn builds_h264_subsamples() {
         let sps = [0x67u8, 0x64, 0x00, 0x1e];
@@ -185,11 +141,7 @@ mod tests {
             subsamples,
             vec![
                 Subsample {
-                    bytes_of_clear_data: 8,
-                    bytes_of_protected_data: 0,
-                },
-                Subsample {
-                    bytes_of_clear_data: 36,
+                    bytes_of_clear_data: 44,
                     bytes_of_protected_data: 18,
                 },
                 Subsample {
@@ -197,7 +149,7 @@ mod tests {
                     bytes_of_protected_data: 0,
                 },
             ],
-            "SPS / IDR / SEI の clear と protected が期待どおりであること"
+            "SPS と IDR の clear がまとまり、SEI の clear が末尾に残ること"
         );
         let total: usize = subsamples
             .iter()
@@ -223,17 +175,11 @@ mod tests {
             subsamples(&sample, 4, NalCodec::H265).expect("H.265 の subsample を作れること");
         assert_eq!(
             subsamples,
-            vec![
-                Subsample {
-                    bytes_of_clear_data: 8,
-                    bytes_of_protected_data: 0,
-                },
-                Subsample {
-                    bytes_of_clear_data: 36,
-                    bytes_of_protected_data: 18,
-                },
-            ],
-            "VPS と IDR の clear と protected が期待どおりであること"
+            vec![Subsample {
+                bytes_of_clear_data: 44,
+                bytes_of_protected_data: 18,
+            }],
+            "VPS と IDR の clear がまとまり protected が続くこと"
         );
     }
 
@@ -252,6 +198,28 @@ mod tests {
             }],
             "長さプレフィックスと NAL 全体が clear になること"
         );
+    }
+
+    /// 連続する非 VCL NAL の clear を 1 つの subsample にまとめること
+    ///
+    /// SPS と PPS が連続するサンプルでは、どちらも NAL 全体が clear になるため、
+    /// [SubsampleBuilder] が 2 つの clear を 1 つの subsample に畳む。
+    #[test]
+    fn merges_consecutive_non_vcl_nalus() {
+        let sps = [0x67u8, 0x64, 0x00, 0x1e];
+        let pps = [0x68u8, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let sample = h264_sample(&[&sps, &pps]);
+        let subsamples =
+            subsamples(&sample, 4, NalCodec::H264).expect("SPS と PPS の subsample を作れること");
+        assert_eq!(
+            subsamples,
+            vec![Subsample {
+                bytes_of_clear_data: 18,
+                bytes_of_protected_data: 0,
+            }],
+            "連続する SPS と PPS の clear が 1 つの subsample にまとまること"
+        );
+        assert_eq!(sample.len(), 18, "サンプル長が clear の合計と一致すること");
     }
 
     /// NAL の長さがサンプルを超える場合にエラーになること

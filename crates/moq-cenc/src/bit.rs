@@ -3,7 +3,7 @@
 //! AV1 と VP9 の uncompressed header はビット単位の可変長フィールドを持つため、
 //! バイト単位ではなくビット位置を保ったまま読む reader を使う。
 //!
-//! 位置はビット数で保持する。`bit_position()` を 8 で割った値が現在のバイト位置であり、
+//! 位置はビット数で保持する。`position()` を 8 で割った値が現在のバイト位置であり、
 //! 8 の倍数でない場合はバイト境界の途中を指す。
 
 use crate::error::{Error, Result};
@@ -41,25 +41,14 @@ impl<'a> BitReader<'a> {
 
     /// `bits` ビットを読む
     ///
-    /// `bits` は 32 以下であること。32 ビットを超える欄は [`Self::read_bits_u64`] を使う。
+    /// `bits` は 32 以下であること。
     pub(crate) fn read_bits(&mut self, bits: u32) -> Result<u32> {
         if bits > 32 {
             return Err(Error::InvalidBitstream(format!(
                 "cannot read {bits} bits into a u32"
             )));
         }
-        let value = self.read_bits_u64(bits)?;
-        Ok(value as u32)
-    }
-
-    /// `bits` ビットを `u64` として読む
-    pub(crate) fn read_bits_u64(&mut self, bits: u32) -> Result<u64> {
-        if bits > 64 {
-            return Err(Error::InvalidBitstream(format!(
-                "cannot read {bits} bits into a u64"
-            )));
-        }
-        let mut value = 0u64;
+        let mut value = 0u32;
         let mut remaining = bits;
         while remaining > 0 {
             if self.bit_position >= self.input.len().saturating_mul(8) {
@@ -71,13 +60,11 @@ impl<'a> BitReader<'a> {
             let offset = self.bit_position % 8;
             let available = 8 - offset;
             let take = available.min(remaining as usize);
+            // byte の下位 `available` ビットのうち、上位 `take` ビットを取り出す
             let shifted = u32::from(byte) >> (available - take);
-            let mask = if take >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << take) - 1
-            };
-            value = (value << take) | (u64::from(shifted) & mask);
+            // take は 8 以下であるため、u32 のシフト幅に収まる
+            let mask = (1u32 << take) - 1;
+            value = (value << take) | (shifted & mask);
             self.bit_position += take;
             remaining -= take as u32;
         }
@@ -165,17 +152,6 @@ mod tests {
         assert!(
             reader.check_byte_alignment().is_err(),
             "0 でない詰めを拒否すること"
-        );
-    }
-
-    /// 32 ビットを超える欄を u64 で読めること
-    #[test]
-    fn reads_wide_fields_into_u64() {
-        let mut reader = BitReader::new(&[0x01, 0x02, 0x03, 0x04, 0x05]);
-        assert_eq!(
-            reader.read_bits_u64(40).expect("40 ビット読めること"),
-            0x01_02_03_04_05,
-            "40 ビットの値をそのまま返すこと"
         );
     }
 }

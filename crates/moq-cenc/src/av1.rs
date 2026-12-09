@@ -14,9 +14,11 @@
 //! start at the first byte of the decode_tile structure, but some number of bytes
 //! following that`)。
 //!
-//! サンプル内の OBU を走査し、uncompressed frame header を `tile_info` まで解析して各タイル
-//! のバイト範囲を求める。`tile_info` は `quantization_params` より前に現れるため、量子化・
-//! セグメンテーション・ループフィルタなどの解析は不要である。
+//! サンプル内の OBU を走査し、uncompressed frame header から各タイルのバイト範囲を求める。
+//! `tile_info` より後の `quantization_params` から `film_grain_params` までも解析するのは、
+//! `tile_info` より後も uncompressed header を読み切って frame header の長さを確定させる
+//! ためである。`tile_info` の直後で止めると frame header の長さを誤り、タイルの開始位置が
+//! ずれる。
 //!
 //! 参照した仕様は次のとおり。
 //!
@@ -33,7 +35,8 @@ use crate::subsample::SubsampleBuilder;
 /// AES のブロック長
 ///
 /// AV1 binding §4.1 は cenc の `BytesOfProtectedData` を 16 バイトの倍数に限る。
-const AES_BLOCK_SIZE: usize = 16;
+/// 値は `subsample` モジュールに集約している。
+pub(crate) use crate::subsample::AES_BLOCK_SIZE;
 
 /// AV1 spec §6.2.2 の `obu_type`
 const OBU_TYPE_SEQUENCE_HEADER: u8 = 1;
@@ -55,11 +58,92 @@ const NUM_REF_FRAMES: usize = 8;
 /// AV1 spec §5.9.2 の `REFS_PER_FRAME`
 const REFS_PER_FRAME: usize = 7;
 
+/// AV1 spec §5.9.2 の `PRIMARY_REF_NONE`
+const PRIMARY_REF_NONE: u32 = 7;
+
+/// AV1 spec §7.8 の `RefFrame` を `ref_frame_idx` の添字に直した値
+///
+/// `ref_frame_idx` の添字は `refFrame - LAST_FRAME` である。
+const LAST_FRAME_INDEX: usize = 0;
+const LAST2_FRAME_INDEX: usize = 1;
+const LAST3_FRAME_INDEX: usize = 2;
+const GOLDEN_FRAME_INDEX: usize = 3;
+const BWDREF_FRAME_INDEX: usize = 4;
+const ALTREF2_FRAME_INDEX: usize = 5;
+const ALTREF_FRAME_INDEX: usize = 6;
+
+/// AV1 spec §7.8 の `Ref_Frame_List`
+///
+/// 仕様の `{ LAST2_FRAME, LAST3_FRAME, BWDREF_FRAME, ALTREF2_FRAME, ALTREF_FRAME }` を
+/// `ref_frame_idx` の添字に直したものである。
+const REF_FRAME_LIST: [usize; REFS_PER_FRAME - 2] = [
+    LAST2_FRAME_INDEX,
+    LAST3_FRAME_INDEX,
+    BWDREF_FRAME_INDEX,
+    ALTREF2_FRAME_INDEX,
+    ALTREF_FRAME_INDEX,
+];
+
 /// AV1 spec §6.4.2 の `SELECT_SCREEN_CONTENT_TOOLS`
 const SELECT_SCREEN_CONTENT_TOOLS: u32 = 2;
 
 /// AV1 spec §6.4.2 の `SELECT_INTEGER_MV`
 const SELECT_INTEGER_MV: u32 = 2;
+
+/// AV1 spec §5.9.14 の `MAX_SEGMENTS`
+const MAX_SEGMENTS: usize = 8;
+
+/// AV1 spec §5.9.14 の `SEG_LVL_MAX`
+const SEG_LVL_MAX: usize = 8;
+
+/// AV1 spec §5.9.14 の `SEG_LVL_ALT_Q`
+const SEG_LVL_ALT_Q: usize = 0;
+
+/// AV1 spec §5.9.14 の `MAX_LOOP_FILTER`
+const MAX_LOOP_FILTER: i32 = 63;
+
+/// AV1 spec §5.9.14 の `Segmentation_Feature_Bits`
+const SEGMENTATION_FEATURE_BITS: [u32; SEG_LVL_MAX] = [8, 6, 6, 6, 6, 3, 0, 0];
+
+/// AV1 spec §5.9.14 の `Segmentation_Feature_Signed`
+const SEGMENTATION_FEATURE_SIGNED: [bool; SEG_LVL_MAX] =
+    [true, true, true, true, true, false, false, false];
+
+/// AV1 spec §5.9.14 の `Segmentation_Feature_Max`
+const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [
+    255,
+    MAX_LOOP_FILTER,
+    MAX_LOOP_FILTER,
+    MAX_LOOP_FILTER,
+    MAX_LOOP_FILTER,
+    7,
+    0,
+    0,
+];
+
+/// AV1 spec §5.9.11 の `TOTAL_REFS_PER_FRAME`
+const TOTAL_REFS_PER_FRAME: usize = 8;
+
+/// AV1 spec §5.9.24 の `IDENTITY`
+const GM_TYPE_IDENTITY: u32 = 0;
+
+/// AV1 spec §5.9.24 の `TRANSLATION`
+const GM_TYPE_TRANSLATION: u32 = 1;
+
+/// AV1 spec §5.9.24 の `ROTZOOM`
+const GM_TYPE_ROTZOOM: u32 = 2;
+
+/// AV1 spec §5.9.24 の `AFFINE`
+const GM_TYPE_AFFINE: u32 = 3;
+
+/// AV1 spec §5.9.25 の `GM_ABS_ALPHA_BITS`
+const GM_ABS_ALPHA_BITS: u32 = 12;
+
+/// AV1 spec §5.9.25 の `GM_ABS_TRANS_ONLY_BITS`
+const GM_ABS_TRANS_ONLY_BITS: u32 = 9;
+
+/// AV1 spec §5.9.25 の `GM_ABS_TRANS_BITS`
+const GM_ABS_TRANS_BITS: u32 = 12;
 
 /// AV1 spec §5.9.2 の `MAX_TILE_WIDTH`
 const MAX_TILE_WIDTH: u32 = 4096;
@@ -119,7 +203,9 @@ impl Av1SubsampleContext {
 
     /// サンプル内の各タイルのバイト範囲を返す
     fn tile_ranges(&mut self, sample: &[u8]) -> Result<Vec<TileRange>> {
-        let mut pending_tile_info: Option<TileInfo> = None;
+        // `OBU_FRAME_HEADER` と `OBU_TILE_GROUP` が分かれて届く場合に備え、frame header の
+        // 解析結果を最後のタイルグループまで保持する
+        let mut pending_frame: Option<(TileInfo, ParsedHeader)> = None;
         let mut tiles = Vec::new();
         let mut position = 0usize;
         while position < sample.len() {
@@ -153,7 +239,23 @@ impl Av1SubsampleContext {
                         &self.reference_frames,
                     )?;
                     self.seen_frame_header = !parsed.show_existing_frame;
-                    pending_tile_info = parsed.tile_info;
+                    if parsed.show_existing_frame {
+                        // `show_existing_frame` はデコード済みのフレームを表示するだけで
+                        // タイルデータを持たない。AV1 spec §7.4 の参照フレームの更新だけを
+                        // 行う。`ParsedHeader` は参照元のスロットの値を写しているため、
+                        // 参照元が `KEY_FRAME` なら `finish_frame()` が全スロットを更新する
+                        self.finish_frame(&parsed);
+                        pending_frame = None;
+                    } else {
+                        // `tile_info()` を持たない frame header は不正である。
+                        // `show_existing_frame` 以外では必ず `Some` になる
+                        let Some(tile_info) = parsed.tile_info else {
+                            return Err(Error::InvalidBitstream(
+                                "the AV1 frame header has no tile info".to_string(),
+                            ));
+                        };
+                        pending_frame = Some((tile_info, parsed));
+                    }
                 }
                 OBU_TYPE_FRAME => {
                     let sequence_header = self.require_sequence_header()?;
@@ -164,9 +266,11 @@ impl Av1SubsampleContext {
                         &self.reference_frames,
                     )?;
                     let Some(tile_info) = parsed.tile_info else {
-                        // show_existing_frame はタイルデータを持たない
+                        // `show_existing_frame` はタイルデータを持たない。参照フレームの
+                        // 更新だけを行う (AV1 spec §7.4)
+                        self.finish_frame(&parsed);
                         self.seen_frame_header = false;
-                        pending_tile_info = None;
+                        pending_frame = None;
                         position = payload_end;
                         continue;
                     };
@@ -184,25 +288,42 @@ impl Av1SubsampleContext {
                     )?;
                     self.finish_frame(&parsed);
                     self.seen_frame_header = false;
-                    pending_tile_info = Some(tile_info);
+                    // `OBU_FRAME` は 1 つの OBU に frame header とすべてのタイルを含むため、
+                    // ここで frame が完了する
+                    pending_frame = None;
                 }
                 OBU_TYPE_TILE_GROUP => {
-                    let tile_info = pending_tile_info.ok_or_else(|| {
+                    let (tile_info, parsed) = pending_frame.ok_or_else(|| {
                         Error::InvalidBitstream(
                             "the AV1 tile group OBU has no preceding frame header".to_string(),
                         )
                     })?;
                     let mut reader = BitReader::new(payload);
-                    collect_tiles(
+                    let complete = collect_tiles(
                         &mut reader,
                         payload.len(),
                         tile_info,
                         payload_start,
                         &mut tiles,
                     )?;
+                    if complete {
+                        // AV1 spec §5.11.1: `tg_end == NumTiles - 1` のときは
+                        // `decode_frame_wrapup()` を呼び、`SeenFrameHeader` を 0 にする
+                        self.finish_frame(&parsed);
+                        self.seen_frame_header = false;
+                        pending_frame = None;
+                    } else {
+                        // 続きのタイルグループが同じフレームのタイルを持つため、frame
+                        // header の解析結果を保持したままにする
+                        pending_frame = Some((tile_info, parsed));
+                    }
                 }
                 OBU_TYPE_TEMPORAL_DELIMITER => {
+                    // AV1 spec §5.10: temporal delimiter は `SeenFrameHeader` を 0 に戻す
                     self.seen_frame_header = false;
+                    // 同じ temporal unit 内でタイルグループが揃わなかった frame header は
+                    // 破棄する
+                    pending_frame = None;
                 }
                 _ => {}
             }
@@ -429,14 +550,11 @@ struct SequenceHeader {
     decoder_model_info_present_flag: bool,
     /// `equal_picture_interval` (`timing_info` 由来)
     equal_picture_interval: bool,
-    /// `operating_points_cnt_minus_1`
-    operating_points_cnt_minus_1: u32,
-    /// `operating_point_idc`
-    operating_point_idc: [u32; 32],
-    /// `decoder_model_present_for_this_op`
-    decoder_model_present_for_this_op: [bool; 32],
-    /// `buffer_removal_time_length_minus_1`
-    buffer_removal_time_length_minus_1: u32,
+    /// `buffer_delay_length_minus_1`
+    ///
+    /// `operating_parameters_info()` の `decoder_buffer_delay` と `encoder_buffer_delay`
+    /// のビット数 (`buffer_delay_length_minus_1 + 1`) に使う (AV1 spec §5.5.3)。
+    buffer_delay_length_minus_1: u32,
     /// `frame_presentation_time_length_minus_1`
     frame_presentation_time_length_minus_1: u32,
     /// `frame_width_bits_minus_1`
@@ -519,31 +637,32 @@ fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader> {
             }
             header.decoder_model_info_present_flag = reader.read_bit()? != 0;
             if header.decoder_model_info_present_flag {
-                header.buffer_removal_time_length_minus_1 = reader.read_bits(5)?;
+                header.buffer_delay_length_minus_1 = reader.read_bits(5)?;
                 let _num_units_in_decoding_tick = reader.read_bits(32)?;
+                // `buffer_removal_time_length_minus_1` は `buffer_removal_time` を読む
+                // ときだけ使うが、`buffer_removal_time` は未対応なので値を捨てる
                 let _buffer_removal_time_length_minus_1 = reader.read_bits(5)?;
                 header.frame_presentation_time_length_minus_1 = reader.read_bits(5)?;
             }
         }
         let initial_display_delay_present_flag = reader.read_bit()? != 0;
-        header.operating_points_cnt_minus_1 = reader.read_bits(5)?;
-        let count = header.operating_points_cnt_minus_1 as usize + 1;
+        let operating_points_cnt_minus_1 = reader.read_bits(5)?;
+        let count = operating_points_cnt_minus_1 as usize + 1;
         if count > 32 {
             return Err(Error::InvalidBitstream(
                 "the AV1 operating point count exceeds 32".to_string(),
             ));
         }
-        for index in 0..count {
-            header.operating_point_idc[index] = reader.read_bits(12)?;
+        for _ in 0..count {
+            let _operating_point_idc = reader.read_bits(12)?;
             let seq_level_idx = reader.read_bits(5)?;
             if seq_level_idx > 7 {
                 let _seq_tier = reader.read_bit()?;
             }
             if header.decoder_model_info_present_flag {
                 let present = reader.read_bit()? != 0;
-                header.decoder_model_present_for_this_op[index] = present;
                 if present {
-                    let bits = header.buffer_removal_time_length_minus_1 + 1;
+                    let bits = header.buffer_delay_length_minus_1 + 1;
                     let _decoder_buffer_delay = reader.read_bits(bits)?;
                     let _encoder_buffer_delay = reader.read_bits(bits)?;
                     let _low_delay_mode_flag = reader.read_bit()?;
@@ -700,9 +819,6 @@ fn skip_color_config(
         header.subsampling_x = reader.read_bits(1)?;
         if header.subsampling_x == 1 {
             header.subsampling_y = reader.read_bits(1)?;
-            if header.subsampling_y == 1 {
-                let _chroma_sample_position = reader.read_bits(2)?;
-            }
         } else {
             header.subsampling_y = 0;
         }
@@ -710,6 +826,8 @@ fn skip_color_config(
         header.subsampling_x = 1;
         header.subsampling_y = 0;
     }
+    // AV1 spec §5.5.2: `chroma_sample_position` は `subsampling_x` と `subsampling_y` が
+    // ともに 1 のときだけ 2 ビット現れる
     if header.subsampling_x == 1 && header.subsampling_y == 1 {
         let _chroma_sample_position = reader.read_bits(2)?;
     }
@@ -719,14 +837,17 @@ fn skip_color_config(
 
 /// `uncompressed_header()` を `tile_info` まで解析する (AV1 §5.9.2)
 ///
-/// `tile_info` より後はタイル境界に影響しないため読まない。
+/// `tile_info` より後も uncompressed header を読み切るために
+/// [`parse_post_tile_info`] を呼ぶ。`tile_info` の直後で止めると frame header の長さを
+/// 誤り、タイルの開始位置がずれる。
+///
+/// `buffer_removal_time` は未対応である。`decoder_model_info_present_flag` が真で
+/// `buffer_removal_time_present_flag` が立つ frame header はエラーにする。
 fn parse_uncompressed_header(
     reader: &mut BitReader<'_>,
     seq: &SequenceHeader,
     reference_frames: &[ReferenceFrame; NUM_REF_FRAMES],
 ) -> Result<ParsedHeader> {
-    /// AV1 spec §5.9.2 の `PRIMARY_REF_NONE`
-    const PRIMARY_REF_NONE: u32 = 7;
     let id_len = seq.id_len();
     let all_frames = (1u32 << NUM_REF_FRAMES) - 1;
     let frame_type;
@@ -755,6 +876,15 @@ fn parse_uncompressed_header(
                 .get(frame_to_show_map_idx)
                 .copied()
                 .unwrap_or_default();
+            // `ReferenceFrame::default()` は `frame_type = KEY_FRAME` と同じ 0 なので、
+            // 未初期化のスロットを KEY_FRAME と誤認しうる。幅 0 は有効なフレームでは
+            // ありえないため、参照先が未初期化ならエラーにする (AV1 §5.9.2 は
+            // `RefValid[frame_to_show_map_idx] == 1` を要求する)
+            if reference.upscaled_width == 0 || reference.frame_height == 0 {
+                return Err(Error::InvalidBitstream(
+                    "the AV1 show_existing_frame refers to an unknown reference frame".to_string(),
+                ));
+            }
             if reference.frame_type == FRAME_TYPE_KEY {
                 refresh = all_frames;
             }
@@ -907,7 +1037,7 @@ fn parse_uncompressed_header(
         if !force_integer_mv {
             allow_high_precision_mv = reader.read_bit()? != 0;
         }
-        // read_interpolation_filter()
+        // `read_interpolation_filter()` を読む (AV1 §5.9.2)
         let is_filter_switchable = reader.read_bit()? != 0;
         if !is_filter_switchable {
             let _interpolation_filter = reader.read_bits(2)?;
@@ -928,7 +1058,7 @@ fn parse_uncompressed_header(
     // `tile_info` より後の構文は、uncompressed header をちょうど読み切るために必要である。
     // `tile_info` の直後の `byte_alignment` までで止めると、frame header の長さを誤る
     // (実際、libaom の出力では 16 バイト近い余りが残る)
-    let coded_lossless = parse_post_tile_info(
+    parse_post_tile_info(
         reader,
         seq,
         PostTileInfoInput {
@@ -947,7 +1077,6 @@ fn parse_uncompressed_header(
             reference_frames: *reference_frames,
         },
     )?;
-    let _ = coded_lossless;
     Ok(ParsedHeader {
         tile_info: Some(tile_info),
         show_existing_frame: false,
@@ -994,12 +1123,11 @@ struct PostTileInfoInput {
 /// `tile_info()` より後の uncompressed header を読む (AV1 §5.9.2)
 ///
 /// `quantization_params()` から `film_grain_params()` までのビット数を消費する。
-/// `CodedLossless` を返す。
 fn parse_post_tile_info(
     reader: &mut BitReader<'_>,
     seq: &SequenceHeader,
     input: PostTileInfoInput,
-) -> Result<bool> {
+) -> Result<()> {
     let quantization = parse_quantization_params(reader, seq)?;
     let segmentation = parse_segmentation_params(reader, input.primary_ref_frame)?;
     let delta_q_present = skip_delta_q_params(reader, quantization.base_q_idx)?;
@@ -1032,7 +1160,7 @@ fn parse_post_tile_info(
         input.showable_frame,
         input.frame_type,
     )?;
-    Ok(coded_lossless)
+    Ok(())
 }
 
 /// `frame_size()` の解析結果
@@ -1060,7 +1188,7 @@ fn read_frame_size(
     } else {
         (seq.max_frame_width, seq.max_frame_height)
     };
-    // superres_params()
+    // `superres_params()` を読む (AV1 §5.9.4)
     let use_superres = if seq.enable_superres {
         reader.read_bit()? != 0
     } else {
@@ -1110,6 +1238,12 @@ fn read_frame_size_with_refs(
     }
     match found {
         Some(reference) => {
+            // 参照先の寸法が未初期化のままだと `superres_params()` の後半で 0 除算になる
+            if reference.upscaled_width == 0 || reference.frame_height == 0 {
+                return Err(Error::InvalidBitstream(
+                    "the AV1 frame refers to an unknown frame size".to_string(),
+                ));
+            }
             let use_superres = if seq.enable_superres {
                 reader.read_bit()? != 0
             } else {
@@ -1138,6 +1272,10 @@ fn read_frame_size_with_refs(
 }
 
 /// `set_frame_refs()` を実行する (AV1 §7.8)
+///
+/// `ref_frame_idx` の添字は `refFrame - LAST_FRAME` である。`LAST_FRAME` は 1 なので、
+/// `LAST_FRAME` は 0、`GOLDEN_FRAME` は 3、`BWDREF_FRAME` は 4、`ALTREF2_FRAME` は 5、
+/// `ALTREF_FRAME` は 6 になる。
 fn set_frame_refs(
     seq: &SequenceHeader,
     reference_frames: &[ReferenceFrame; NUM_REF_FRAMES],
@@ -1145,13 +1283,14 @@ fn set_frame_refs(
     last_frame_idx: usize,
     gold_frame_idx: usize,
 ) -> [usize; REFS_PER_FRAME] {
-    if !seq.enable_order_hint || seq.order_hint_bits == 0 {
-        // `get_relative_dist` は常に 0 を返すため、後段の解決に任せる
-        let mut refs = [last_frame_idx; REFS_PER_FRAME];
-        refs[1] = gold_frame_idx;
-        return refs;
-    }
-    let cur_frame_hint = 1i64 << (seq.order_hint_bits - 1);
+    // `frame_refs_short_signaling` は `enable_order_hint` が真のときだけ現れるため、
+    // `order_hint_bits == 0` では到達しない。それでも 0 ビットシフトで未定義に
+    // ならないよう防御する
+    let cur_frame_hint = if seq.order_hint_bits == 0 {
+        0i64
+    } else {
+        1i64 << (seq.order_hint_bits - 1)
+    };
     let mut shifted = [0i64; NUM_REF_FRAMES];
     for index in 0..NUM_REF_FRAMES {
         shifted[index] = cur_frame_hint
@@ -1164,90 +1303,118 @@ fn set_frame_refs(
     let mut used = [false; NUM_REF_FRAMES];
     used[last_frame_idx] = true;
     used[gold_frame_idx] = true;
-    let mut refs = [-1i64; REFS_PER_FRAME];
-    // LAST_FRAME と GOLDEN_FRAME
-    refs[0] = last_frame_idx as i64;
-    refs[1] = gold_frame_idx as i64;
-    // ALTREF_FRAME (find_latest_backward)
+    let mut refs: [Option<usize>; REFS_PER_FRAME] = [None; REFS_PER_FRAME];
+    // LAST_FRAME と GOLDEN_FRAME は読み取った添字をそのまま使う
+    refs[LAST_FRAME_INDEX] = Some(last_frame_idx);
+    refs[GOLDEN_FRAME_INDEX] = Some(gold_frame_idx);
+    // ALTREF_FRAME は後方参照のうち最も遅いフレームにする
+    refs[ALTREF_FRAME_INDEX] = find_latest_backward(&shifted, &mut used, cur_frame_hint);
+    // BWDREF_FRAME と ALTREF2_FRAME は後方参照のうち最も早いフレームを順に割り当てる
+    refs[BWDREF_FRAME_INDEX] = find_earliest_backward(&shifted, &mut used, cur_frame_hint);
+    refs[ALTREF2_FRAME_INDEX] = find_earliest_backward(&shifted, &mut used, cur_frame_hint);
+    // 残りの参照は前方参照のうち最も遅いフレームを順に割り当てる
+    for slot in REF_FRAME_LIST {
+        if refs[slot].is_some() {
+            continue;
+        }
+        refs[slot] = find_latest_forward(&shifted, &mut used, cur_frame_hint);
+    }
+    // 最後に残った参照は最も小さい出力順のフレームにする
+    let mut earliest = shifted[0];
+    let mut fallback = 0usize;
+    for (index, &hint) in shifted.iter().enumerate() {
+        if index == 0 || hint < earliest {
+            fallback = index;
+            earliest = hint;
+        }
+    }
+    let mut result = [fallback; REFS_PER_FRAME];
+    for (index, slot) in refs.iter().enumerate() {
+        if let Some(slot) = *slot {
+            result[index] = slot;
+        }
+    }
+    result
+}
+
+/// 後方参照のうち最も遅いフレームを選ぶ
+///
+/// AV1 spec §7.8 の `find_latest_backward()` に対応する。選んだフレームは `used` に
+/// 記録し、次以降の探索から外す。
+fn find_latest_backward(
+    shifted: &[i64; NUM_REF_FRAMES],
+    used: &mut [bool; NUM_REF_FRAMES],
+    cur_frame_hint: i64,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
     let mut latest = 0i64;
-    let mut best = -1i64;
-    for index in 0..NUM_REF_FRAMES {
-        let hint = shifted[index];
-        if !used[index] && hint >= cur_frame_hint && (best < 0 || hint >= latest) {
-            best = index as i64;
+    for (index, &hint) in shifted.iter().enumerate() {
+        let better = match best {
+            None => true,
+            Some(_) => hint >= latest,
+        };
+        if !used[index] && hint >= cur_frame_hint && better {
+            best = Some(index);
             latest = hint;
         }
     }
-    if best >= 0 {
-        refs[4] = best;
-        used[best as usize] = true;
+    if let Some(index) = best {
+        used[index] = true;
     }
-    // BWDREF_FRAME (find_earliest_backward)
+    best
+}
+
+/// 後方参照のうち最も早いフレームを選ぶ
+///
+/// AV1 spec §7.8 の `find_earliest_backward()` に対応する。`BWDREF_FRAME` と
+/// `ALTREF2_FRAME` の両方で使う。
+fn find_earliest_backward(
+    shifted: &[i64; NUM_REF_FRAMES],
+    used: &mut [bool; NUM_REF_FRAMES],
+    cur_frame_hint: i64,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
     let mut earliest = 0i64;
-    let mut best = -1i64;
-    for index in 0..NUM_REF_FRAMES {
-        let hint = shifted[index];
-        if !used[index] && hint >= cur_frame_hint && (best < 0 || hint < earliest) {
-            best = index as i64;
-            earliest = hint;
-        }
-    }
-    if best >= 0 {
-        refs[2] = best;
-        used[best as usize] = true;
-    }
-    // ALTREF2_FRAME (find_earliest_backward)
-    let mut earliest = 0i64;
-    let mut best = -1i64;
-    for index in 0..NUM_REF_FRAMES {
-        let hint = shifted[index];
-        if !used[index] && hint >= cur_frame_hint && (best < 0 || hint < earliest) {
-            best = index as i64;
-            earliest = hint;
-        }
-    }
-    if best >= 0 {
-        refs[3] = best;
-        used[best as usize] = true;
-    }
-    // 残りの前方参照 (find_latest_forward)
-    const REF_FRAME_LIST: [usize; REFS_PER_FRAME - 2] = [2, 3, 4, 6, 5];
-    for slot in REF_FRAME_LIST {
-        if refs[slot] >= 0 {
-            continue;
-        }
-        let mut latest = 0i64;
-        let mut best = -1i64;
-        for index in 0..NUM_REF_FRAMES {
-            let hint = shifted[index];
-            if !used[index] && hint < cur_frame_hint && (best < 0 || hint >= latest) {
-                best = index as i64;
-                latest = hint;
-            }
-        }
-        if best >= 0 {
-            refs[slot] = best;
-            used[best as usize] = true;
-        }
-    }
-    // 最後に残った参照は最も小さい出力順のフレームにする
-    let mut earliest = 0i64;
-    let mut fallback = 0i64;
     for (index, &hint) in shifted.iter().enumerate() {
-        if index == 0 || hint < earliest {
-            fallback = index as i64;
+        let better = match best {
+            None => true,
+            Some(_) => hint < earliest,
+        };
+        if !used[index] && hint >= cur_frame_hint && better {
+            best = Some(index);
             earliest = hint;
         }
     }
-    let mut result = [0usize; REFS_PER_FRAME];
-    for index in 0..REFS_PER_FRAME {
-        result[index] = if refs[index] < 0 {
-            fallback as usize
-        } else {
-            refs[index] as usize
-        };
+    if let Some(index) = best {
+        used[index] = true;
     }
-    result
+    best
+}
+
+/// 前方参照のうち最も遅いフレームを選ぶ
+///
+/// AV1 spec §7.8 の `find_latest_forward()` に対応する。
+fn find_latest_forward(
+    shifted: &[i64; NUM_REF_FRAMES],
+    used: &mut [bool; NUM_REF_FRAMES],
+    cur_frame_hint: i64,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut latest = 0i64;
+    for (index, &hint) in shifted.iter().enumerate() {
+        let better = match best {
+            None => true,
+            Some(_) => hint >= latest,
+        };
+        if !used[index] && hint < cur_frame_hint && better {
+            best = Some(index);
+            latest = hint;
+        }
+    }
+    if let Some(index) = best {
+        used[index] = true;
+    }
+    best
 }
 
 /// `get_relative_dist()` を計算する (AV1 §5.9.3)
@@ -1274,7 +1441,15 @@ fn parse_tile_info(
     frame_width: u32,
     frame_height: u32,
 ) -> Result<TileInfo> {
-    // compute_image_size() (AV1 §5.9.8)
+    // 参照フレームの寸法が 0 のまま届くと、superblock 数の計算で 0 除算になる。
+    // `read_frame_size_with_refs()` でも同じ検査をしているが、ここでも多層防御として
+    // 0 を拒否する
+    if frame_width == 0 || frame_height == 0 {
+        return Err(Error::InvalidBitstream(
+            "the AV1 frame refers to an unknown frame size".to_string(),
+        ));
+    }
+    // `compute_image_size()` で superblock 単位の寸法を求める (AV1 §5.9.8)
     let mi_cols = 2 * ((frame_width + 7) >> 3);
     let mi_rows = 2 * ((frame_height + 7) >> 3);
     let sb_shift = if seq.use_128x128_superblock { 5 } else { 4 };
@@ -1398,13 +1573,16 @@ fn read_ns(reader: &mut BitReader<'_>, n: u32) -> Result<u32> {
 }
 
 /// `tile_group_obu()` を解析してタイルの範囲を集める (AV1 §5.11.1)
+///
+/// このタイルグループで frame のすべてのタイルが揃った (`tg_end == NumTiles - 1`)
+/// 場合に `true` を返す。
 fn collect_tiles(
     reader: &mut BitReader<'_>,
     size: usize,
     tile_info: TileInfo,
     base: usize,
     tiles: &mut Vec<TileRange>,
-) -> Result<()> {
+) -> Result<bool> {
     let num_tiles = tile_info.num_tiles();
     if num_tiles == 0 {
         return Err(Error::InvalidBitstream(
@@ -1457,7 +1635,7 @@ fn collect_tiles(
         reader.skip_bits(tile_size.saturating_mul(8))?;
         tile_num += 1;
     }
-    Ok(())
+    Ok(tg_end == num_tiles - 1)
 }
 
 /// `quantization_params()` の解析結果
@@ -1544,40 +1722,6 @@ struct SegmentationParams {
     alt_q: [i32; MAX_SEGMENTS],
 }
 
-/// `MAX_SEGMENTS`
-const MAX_SEGMENTS: usize = 8;
-
-/// `SEG_LVL_MAX`
-const SEG_LVL_MAX: usize = 8;
-
-/// `SEG_LVL_ALT_Q`
-const SEG_LVL_ALT_Q: usize = 0;
-
-/// `PRIMARY_REF_NONE`
-const PRIMARY_REF_NONE: u32 = 7;
-
-/// `MAX_LOOP_FILTER`
-const MAX_LOOP_FILTER: i32 = 63;
-
-/// `Segmentation_Feature_Bits`
-const SEGMENTATION_FEATURE_BITS: [u32; SEG_LVL_MAX] = [8, 6, 6, 6, 6, 3, 0, 0];
-
-/// `Segmentation_Feature_Signed`
-const SEGMENTATION_FEATURE_SIGNED: [bool; SEG_LVL_MAX] =
-    [true, true, true, true, true, false, false, false];
-
-/// `Segmentation_Feature_Max`
-const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [
-    255,
-    MAX_LOOP_FILTER,
-    MAX_LOOP_FILTER,
-    MAX_LOOP_FILTER,
-    MAX_LOOP_FILTER,
-    7,
-    0,
-    0,
-];
-
 /// `segmentation_params()` を解析する (AV1 §5.9.14)
 fn parse_segmentation_params(
     reader: &mut BitReader<'_>,
@@ -1591,10 +1735,20 @@ fn parse_segmentation_params(
     if !enabled {
         return Ok(params);
     }
+    // AV1 spec §5.9.14: `primary_ref_frame == PRIMARY_REF_NONE` のときは
+    // `segmentation_update_map = 1`、`segmentation_temporal_update = 0`、
+    // `segmentation_update_data = 1` として扱い、ビットを読まない
     let segmentation_update_data = if primary_ref_frame == PRIMARY_REF_NONE {
         true
     } else {
-        let _segmentation_update_map = reader.read_bit()?;
+        // `segmentation_update_map == 1` のときだけ `segmentation_temporal_update` が
+        // 1 ビット現れる
+        let segmentation_update_map = reader.read_bit()? != 0;
+        if segmentation_update_map {
+            // `segmentation_temporal_update` は値を使わないが、ビット位置を進めるために
+            // 読む必要がある
+            let _segmentation_temporal_update = reader.read_bit()?;
+        }
         reader.read_bit()? != 0
     };
     if segmentation_update_data {
@@ -1731,9 +1885,6 @@ fn parse_loop_filter_params(
     }
     Ok(())
 }
-
-/// `TOTAL_REFS_PER_FRAME`
-const TOTAL_REFS_PER_FRAME: usize = 8;
 
 /// `cdef_params()` を読む (AV1 §5.9.19)
 fn parse_cdef_params(
@@ -1883,14 +2034,6 @@ fn skip_global_motion_params(
     if frame_is_intra {
         return Ok(());
     }
-    /// `IDENTITY`
-    const GM_TYPE_IDENTITY: u32 = 0;
-    /// `TRANSLATION`
-    const GM_TYPE_TRANSLATION: u32 = 1;
-    /// `ROTZOOM`
-    const GM_TYPE_ROTZOOM: u32 = 2;
-    /// `AFFINE`
-    const GM_TYPE_AFFINE: u32 = 3;
     for _ in 0..REFS_PER_FRAME {
         let is_global = reader.read_bit()? != 0;
         let gm_type = if is_global {
@@ -1924,15 +2067,6 @@ fn skip_global_motion_params(
     Ok(())
 }
 
-/// `GM_ABS_ALPHA_BITS`
-const GM_ABS_ALPHA_BITS: u32 = 12;
-
-/// `GM_ABS_TRANS_ONLY_BITS`
-const GM_ABS_TRANS_ONLY_BITS: u32 = 9;
-
-/// `GM_ABS_TRANS_BITS`
-const GM_ABS_TRANS_BITS: u32 = 12;
-
 /// `global_param()` を読む (AV1 §5.9.25)
 fn skip_global_param(
     reader: &mut BitReader<'_>,
@@ -1940,8 +2074,6 @@ fn skip_global_param(
     index: usize,
     allow_high_precision_mv: bool,
 ) -> Result<()> {
-    /// `TRANSLATION`
-    const GM_TYPE_TRANSLATION: u32 = 1;
     let abs_bits = if index < 2 {
         if gm_type == GM_TYPE_TRANSLATION {
             GM_ABS_TRANS_ONLY_BITS - u32::from(!allow_high_precision_mv)
@@ -2091,6 +2223,52 @@ fn read_little_endian(reader: &mut BitReader<'_>, bytes: u32) -> Result<u32> {
 mod tests {
     use super::*;
 
+    /// テスト用にビット列を組み立てる writer
+    ///
+    /// AV1 のビットストリームはテスト内で組み立てる。モックではなくテストフィクスチャで
+    /// あり、実装のビット位置の扱いをそのまま検証するために使う。
+    #[derive(Default)]
+    struct BitWriter {
+        /// 1 要素が 1 ビットの列
+        bits: Vec<u8>,
+    }
+
+    impl BitWriter {
+        /// `value` の下位 `bits` ビットを追加する
+        fn push_bits(&mut self, value: u32, bits: u32) {
+            for shift in (0..bits).rev() {
+                self.bits.push(((value >> shift) & 1) as u8);
+            }
+        }
+
+        /// 1 ビットを追加する
+        fn push_bit(&mut self, value: bool) {
+            self.push_bits(u32::from(value), 1);
+        }
+
+        /// 8 の倍数まで 0 で埋めてバイト列にする
+        fn into_bytes(mut self) -> Vec<u8> {
+            while !self.bits.len().is_multiple_of(8) {
+                self.bits.push(0);
+            }
+            self.bits
+                .chunks(8)
+                .map(|chunk| chunk.iter().fold(0u8, |acc, bit| (acc << 1) | bit))
+                .collect()
+        }
+    }
+
+    /// テスト用に OBU を組み立てる
+    ///
+    /// `obu_size` は 1 バイトの LEB128 に収まる 127 バイト以下に限る。
+    fn build_obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
+        let size =
+            u8::try_from(payload.len()).expect("テスト用の OBU サイズは 127 バイト以下であること");
+        let mut obu = vec![(obu_type << 3) | 0x02, size];
+        obu.extend_from_slice(payload);
+        obu
+    }
+
     /// LEB128 を読めること
     #[test]
     fn decodes_leb128() {
@@ -2216,5 +2394,332 @@ mod tests {
             2,
             "追加ビットが 1 のとき (1 << 1) - 1 + 1 = 2 になること"
         );
+    }
+
+    /// `set_frame_refs` が AV1 spec §7.8 の `RefFrame` の添字どおりに参照を並べること
+    ///
+    /// `ref_frame_idx` の添字は `refFrame - LAST_FRAME` であり、`GOLDEN_FRAME` は 3、
+    /// `BWDREF_FRAME` は 4、`ALTREF2_FRAME` は 5、`ALTREF_FRAME` は 6 になる。
+    #[test]
+    fn places_frame_refs_at_the_spec_indices() {
+        let seq = SequenceHeader {
+            enable_order_hint: true,
+            order_hint_bits: 3,
+            ..Default::default()
+        };
+        // `OrderHint` を 4 とし、スロットごとに異なる `RefOrderHint` を割り当てる。
+        // スロット 0 と 4 は last / gold として使うため、後方参照の候補から外れる
+        let order_hints = [0u32, 4, 5, 6, 3, 2, 7, 1];
+        let mut reference_frames = [ReferenceFrame::default(); NUM_REF_FRAMES];
+        for (frame, hint) in reference_frames.iter_mut().zip(order_hints) {
+            frame.order_hint = hint;
+        }
+
+        let refs = set_frame_refs(&seq, &reference_frames, 4, 0, 4);
+
+        assert_eq!(
+            refs[LAST_FRAME_INDEX], 0,
+            "LAST_FRAME は last_frame_idx であること"
+        );
+        assert_eq!(
+            refs[GOLDEN_FRAME_INDEX], 4,
+            "GOLDEN_FRAME は gold_frame_idx であること"
+        );
+        assert_eq!(
+            refs[ALTREF_FRAME_INDEX], 6,
+            "ALTREF_FRAME は find_latest_backward() が選んだスロットであること"
+        );
+        assert_eq!(
+            refs[BWDREF_FRAME_INDEX], 1,
+            "BWDREF_FRAME は find_earliest_backward() が選んだスロットであること"
+        );
+        assert_eq!(
+            refs[ALTREF2_FRAME_INDEX], 2,
+            "ALTREF2_FRAME は 2 回目の find_earliest_backward() が選んだスロットであること"
+        );
+        assert_eq!(
+            refs[LAST2_FRAME_INDEX], 5,
+            "LAST2_FRAME は前方参照のうち最も遅いスロットであること"
+        );
+        assert_eq!(
+            refs[LAST3_FRAME_INDEX], 7,
+            "LAST3_FRAME は残った前方参照のスロットであること"
+        );
+        assert_eq!(
+            refs,
+            [0, 5, 7, 4, 1, 2, 6],
+            "仕様の並び (LAST, LAST2, LAST3, GOLDEN, BWDREF, ALTREF2, ALTREF) になること"
+        );
+    }
+
+    /// `OrderHintBits` が 0 でも `set_frame_refs` がパニックしないこと
+    ///
+    /// `frame_refs_short_signaling` は `enable_order_hint` が真のときだけ現れるため実際には
+    /// 到達しない経路だが、シフト量が負にならないようガードしていることを確かめる。
+    #[test]
+    fn keeps_frame_refs_without_order_hint_bits() {
+        let seq = SequenceHeader::default();
+        let reference_frames = [ReferenceFrame::default(); NUM_REF_FRAMES];
+        let refs = set_frame_refs(&seq, &reference_frames, 0, 0, 4);
+        assert_eq!(
+            refs[LAST_FRAME_INDEX], 0,
+            "LAST_FRAME は last_frame_idx のままであること"
+        );
+        assert_eq!(
+            refs[GOLDEN_FRAME_INDEX], 4,
+            "GOLDEN_FRAME は gold_frame_idx のままであること"
+        );
+    }
+
+    /// 幅 0 のフレームで `tile_info()` が 0 除算せずエラーになること
+    #[test]
+    fn rejects_zero_frame_size_in_tile_info() {
+        let mut reader = BitReader::new(&[0x00; 8]);
+        let error = parse_tile_info(&mut reader, &SequenceHeader::default(), 0, 48)
+            .expect_err("幅 0 の tile_info を拒否すること");
+        assert!(
+            format!("{error}").contains("unknown frame size"),
+            "未知のフレームサイズであることを示すエラーであること: {error}"
+        );
+        assert_eq!(reader.position(), 0, "ビットを読まずにエラーにすること");
+    }
+
+    /// `segmentation_update_map == 1` のとき `segmentation_temporal_update` の 1 ビットを
+    /// 余分に読むこと
+    #[test]
+    fn consumes_temporal_update_bit_when_segmentation_updates_the_map() {
+        // `primary_ref_frame != PRIMARY_REF_NONE` では、segmentation_enabled の後に
+        // update_map、update_map が真なら temporal_update、その後に update_data が続く。
+        // ビット列: enabled=1, update_map=1, temporal_update=1, update_data=0
+        let mut reader = BitReader::new(&[0b1110_0000]);
+        let params =
+            parse_segmentation_params(&mut reader, 0).expect("segmentation_params を読めること");
+        assert!(params.enabled, "segmentation_enabled が真であること");
+        assert_eq!(
+            reader.position(),
+            4,
+            "temporal_update を含む 4 ビットを消費すること"
+        );
+
+        // update_map が 0 なら temporal_update は現れないため 3 ビットで終わる
+        let mut reader = BitReader::new(&[0b1000_0000]);
+        parse_segmentation_params(&mut reader, 0).expect("segmentation_params を読めること");
+        assert_eq!(
+            reader.position(),
+            3,
+            "temporal_update が無い場合は 3 ビットだけ消費すること"
+        );
+
+        // `primary_ref_frame == PRIMARY_REF_NONE` では update_map も temporal_update も
+        // 現れず、update_data は 1 として扱うため、enabled の 1 ビットの後に
+        // 8 x 8 個の feature_enabled がそのまま続く
+        let mut reader = BitReader::new(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
+        parse_segmentation_params(&mut reader, PRIMARY_REF_NONE)
+            .expect("segmentation_params を読めること");
+        assert_eq!(
+            reader.position(),
+            1 + MAX_SEGMENTS * SEG_LVL_MAX,
+            "primary_ref_frame が PRIMARY_REF_NONE のときは update_data を読まないこと"
+        );
+    }
+
+    /// profile 2 / 12 ビット / 4:2:0 で `chroma_sample_position` を 1 回だけ読むこと
+    #[test]
+    fn reads_chroma_sample_position_once() {
+        // ビット列: high_bitdepth=1, twelve_bit=1, mono_chrome=0,
+        // color_description_present_flag=0, color_range=0, subsampling_x=1,
+        // subsampling_y=1, chroma_sample_position=0b10, separate_uv_delta_q=0
+        let mut reader = BitReader::new(&[0b1100_0111, 0b0000_0000]);
+        let mut header = SequenceHeader::default();
+        skip_color_config(&mut reader, 2, &mut header).expect("color_config を読めること");
+        assert_eq!(
+            reader.position(),
+            10,
+            "chroma_sample_position を二重に読まず 10 ビットで終わること"
+        );
+        assert_eq!(header.num_planes, 3, "NumPlanes が 3 になること");
+        assert_eq!(header.subsampling_x, 1, "subsampling_x が 1 になること");
+        assert_eq!(header.subsampling_y, 1, "subsampling_y が 1 になること");
+        assert!(!header.mono_chrome, "mono_chrome が偽であること");
+        assert!(
+            !header.separate_uv_delta_q,
+            "separate_uv_delta_q が偽であること"
+        );
+    }
+
+    /// 最後のタイルグループで `tg_end == NumTiles - 1` になると完了を返すこと
+    #[test]
+    fn reports_completion_of_a_tile_group() {
+        // 1 タイルのフレームはタイルグループヘッダを持たず、必ず完了する
+        let single = TileInfo {
+            tile_cols: 1,
+            tile_rows: 1,
+            tile_cols_log2: 0,
+            tile_rows_log2: 0,
+            tile_size_bytes: 0,
+        };
+        let payload = [0u8; 4];
+        let mut reader = BitReader::new(&payload);
+        let mut tiles = Vec::new();
+        let complete = collect_tiles(&mut reader, payload.len(), single, 0, &mut tiles)
+            .expect("1 タイルのタイルグループを読めること");
+        assert!(complete, "1 タイルのフレームは完了すること");
+        assert_eq!(
+            tiles,
+            vec![TileRange { start: 0, size: 4 }],
+            "サンプル全体を 1 タイルとして扱うこと"
+        );
+
+        // 2 タイルのうち先頭だけを含むタイルグループは未完になる。
+        // ビット列: tile_start_and_end_present_flag=1, tg_start=0, tg_end=0
+        let split = TileInfo {
+            tile_cols: 2,
+            tile_rows: 1,
+            tile_cols_log2: 1,
+            tile_rows_log2: 0,
+            tile_size_bytes: 1,
+        };
+        let payload = [0b1000_0000, 0x00, 0x00];
+        let mut reader = BitReader::new(&payload);
+        let mut tiles = Vec::new();
+        let complete = collect_tiles(&mut reader, payload.len(), split, 0, &mut tiles)
+            .expect("先頭のタイルグループを読めること");
+        assert!(!complete, "残りのタイルが無いので未完であること");
+        assert_eq!(
+            tiles,
+            vec![TileRange { start: 1, size: 2 }],
+            "最後のタイルが残りのバイトをすべて使うこと"
+        );
+    }
+
+    /// 壊れたビットストリームでは `subsamples()` が panic せずエラーを返すこと
+    #[test]
+    fn rejects_broken_bitstreams() {
+        let mut context = Av1SubsampleContext::new();
+
+        // OBU ヘッダだけで obu_size の LEB128 が無い
+        assert!(
+            context.subsamples(&[0x0a]).is_err(),
+            "obu_size が無い OBU を拒否すること"
+        );
+
+        // LEB128 の継続ビットが 8 バイト続き、サイズを読めない
+        assert!(
+            context
+                .subsamples(&[0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80])
+                .is_err(),
+            "長すぎる LEB128 を拒否すること"
+        );
+
+        // obu_size がサンプルの範囲を超える
+        assert!(
+            context.subsamples(&[0x0a, 0x10]).is_err(),
+            "サンプルを超える obu_size を拒否すること"
+        );
+
+        // Sequence Header のペイロードが途中で切れている
+        assert!(
+            context.subsamples(&[0x0a, 0x01, 0x00]).is_err(),
+            "切り詰められた Sequence Header を拒否すること"
+        );
+    }
+
+    /// `OBU_FRAME_HEADER` と `OBU_TILE_GROUP` が分かれて届いても、最後のタイルグループで
+    /// 参照フレームが更新されること
+    ///
+    /// `OBU_FRAME` だけで届くストリームは `collect_tiles` から `finish_frame` を呼ぶ経路を
+    /// 通らない。ここでは `reduced_still_picture_header` の 64x64 キーフレームをビット列で
+    /// 組み立て、`tile_group_obu` の完了時に `decode_frame_wrapup()` 相当の参照フレーム
+    /// 更新が行われることを確かめる。
+    #[test]
+    fn updates_reference_frames_when_a_tile_group_completes() {
+        // reduced_still_picture_header の Sequence Header (profile 0、8 ビット、4:2:0)
+        let mut writer = BitWriter::default();
+        writer.push_bits(0, 3); // seq_profile
+        writer.push_bit(true); // still_picture
+        writer.push_bit(true); // reduced_still_picture_header
+        writer.push_bits(0, 5); // seq_level_idx_0
+        writer.push_bits(5, 4); // frame_width_bits_minus_1
+        writer.push_bits(5, 4); // frame_height_bits_minus_1
+        writer.push_bits(63, 6); // max_frame_width_minus_1
+        writer.push_bits(63, 6); // max_frame_height_minus_1
+        writer.push_bit(false); // use_128x128_superblock
+        writer.push_bit(false); // enable_filter_intra
+        writer.push_bit(false); // enable_intra_edge_filter
+        writer.push_bit(false); // enable_superres
+        writer.push_bit(false); // enable_cdef
+        writer.push_bit(false); // enable_restoration
+        writer.push_bit(false); // high_bitdepth
+        writer.push_bit(false); // mono_chrome
+        writer.push_bit(false); // color_description_present_flag
+        writer.push_bit(false); // color_range
+        writer.push_bits(0, 2); // chroma_sample_position
+        writer.push_bit(false); // separate_uv_delta_q
+        writer.push_bit(false); // film_grain_params_present
+        let sequence_header = build_obu(OBU_TYPE_SEQUENCE_HEADER, &writer.into_bytes());
+
+        // 同じ Sequence Header を使うキーフレームの frame header。量子化をすべて 0 に
+        // して CodedLossless にし、ループフィルタ以降のビットを読ませない
+        let mut writer = BitWriter::default();
+        writer.push_bit(false); // disable_cdf_update
+        writer.push_bit(false); // allow_screen_content_tools
+        writer.push_bit(false); // render_and_frame_size_different
+        writer.push_bit(true); // uniform_tile_spacing_flag
+        writer.push_bits(0, 8); // base_q_idx
+        writer.push_bit(false); // DeltaQYDc の delta_coded
+        writer.push_bit(false); // DeltaQUDc の delta_coded
+        writer.push_bit(false); // DeltaQUAc の delta_coded
+        writer.push_bit(false); // using_qmatrix
+        writer.push_bit(false); // segmentation_enabled
+        writer.push_bit(false); // reduced_tx_set
+        let frame_header = build_obu(OBU_TYPE_FRAME_HEADER, &writer.into_bytes());
+
+        // 1 タイルのタイルグループ。サイズフィールドは現れず、残りがすべてタイルになる
+        let tile_payload = vec![0xab_u8; 32];
+        let tile_group = build_obu(OBU_TYPE_TILE_GROUP, &tile_payload);
+
+        let mut sample = Vec::new();
+        sample.extend_from_slice(&sequence_header);
+        sample.extend_from_slice(&frame_header);
+        sample.extend_from_slice(&tile_group);
+
+        let mut context = Av1SubsampleContext::new();
+        let subsamples = context
+            .subsamples(&sample)
+            .expect("frame header とタイルグループを解析できること");
+        let total: usize = subsamples
+            .iter()
+            .map(|subsample| {
+                usize::from(subsample.bytes_of_clear_data)
+                    + usize::try_from(subsample.bytes_of_protected_data)
+                        .expect("protected のサイズが usize に収まること")
+            })
+            .sum();
+        assert_eq!(total, sample.len(), "subsample がサンプル全体を覆うこと");
+
+        assert!(
+            !context.seen_frame_header,
+            "タイルグループの完了で SeenFrameHeader が 0 になること"
+        );
+        // `refresh_frame_flags` はキーフレームのため全スロットである。全スロットが
+        // このフレームの寸法と種別で更新されること
+        for (index, frame) in context.reference_frames.iter().enumerate() {
+            assert_eq!(
+                frame.frame_type, FRAME_TYPE_KEY,
+                "スロット {index} の frame_type がキーフレームになること"
+            );
+            assert_eq!(
+                frame.upscaled_width, 64,
+                "スロット {index} の UpscaledWidth が 64 になること"
+            );
+            assert_eq!(
+                frame.frame_width, 64,
+                "スロット {index} の FrameWidth が 64 になること"
+            );
+            assert_eq!(
+                frame.frame_height, 64,
+                "スロット {index} の FrameHeight が 64 になること"
+            );
+        }
     }
 }

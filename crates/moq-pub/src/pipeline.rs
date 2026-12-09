@@ -19,7 +19,7 @@ use shiguredo_moqt::{
     },
     loc::LocProperties,
     locmaf::{
-        LocmafChunk, LocmafError, LocmafGroupState, LocmafObject, LocmafTencDefaults,
+        LocmafCenc, LocmafChunk, LocmafError, LocmafGroupState, LocmafObject, LocmafTencDefaults,
         LocmafTrackDefaults, LocmafTrexDefaults,
     },
     media_clock::WallClockMapper,
@@ -56,7 +56,7 @@ use shiguredo_moqt::msf::catalog_builder::{
 use shiguredo_moqt::msf::group::{
     GopTracker, accepts_new_group_request, catalog_max_duration_ms, keyframe_interval_frames,
 };
-use shiguredo_mp4::boxes::{PsshBox, SampleEntry};
+use shiguredo_mp4::boxes::{PsshBox, SampleEntry, Subsample};
 use shiguredo_video_device::VideoFrameOwned;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -923,6 +923,34 @@ struct LiveEncryption {
     pssh: PsshBox,
 }
 
+/// ライブ LOCMAF の per-sample IV の長さ (bytes)
+///
+/// `tenc.default_Per_Sample_IV_Size` と、実際に暗号化で使う IV の長さを揃える。
+const LIVE_LOCMAF_PER_SAMPLE_IV_SIZE: u8 = 8;
+
+/// ライブ LOCMAF の `schm.scheme_type`
+///
+/// ライブ LOCMAF の暗号化は `cenc` だけを使う。
+const LIVE_LOCMAF_SCHEME_TYPE: [u8; 4] = *b"cenc";
+
+/// `TrackEncryption` から LOCMAF の track 既定値を導出する
+///
+/// `tenc` と重複する値は、暗号化の設定と食い違わないよう [`TrackEncryption`] から導く。
+/// `default_is_protected` が真なのは、暗号化する track の sample entry を必ず保護するためで
+/// ある。`scheme_type` は対応する保護方式が `cenc` だけであるため
+/// [`LIVE_LOCMAF_SCHEME_TYPE`] で固定する。
+fn locmaf_tenc_defaults(track: &TrackEncryption) -> LocmafTencDefaults {
+    LocmafTencDefaults {
+        default_is_protected: true,
+        default_per_sample_iv_size: track.per_sample_iv_size,
+        default_constant_iv: Vec::new(),
+        default_kid: track.kid,
+        scheme_type: LIVE_LOCMAF_SCHEME_TYPE,
+        default_crypt_byte_block: 0,
+        default_skip_byte_block: 0,
+    }
+}
+
 /// cmaf / locmaf の映像 track の組み立て状態
 struct CmafVideoTrack {
     /// エンコーダの出力から sample entry を組み立てるか
@@ -958,10 +986,14 @@ enum VideoSubsampleState {
         /// NAL の種類
         codec: NalCodec,
     },
-    /// AV1。参照フレームの状態を保持するため `Box` に包む
+    /// AV1
+    ///
+    /// `Av1SubsampleContext` は参照フレームの状態と Sequence Header を抱えて大きいため、
+    /// enum 全体が大きくなって `clippy::large_enum_variant` に触れないよう `Box` に包む。
+    /// VP9 の状態は小さいので包まない。
     Av1(Box<moq_cenc::av1::Av1SubsampleContext>),
-    /// VP9。参照フレームの状態を保持するため `Box` に包む
-    Vp9(Box<moq_cenc::vp9::Vp9SubsampleContext>),
+    /// VP9
+    Vp9(moq_cenc::vp9::Vp9SubsampleContext),
     /// 映像の subsample 暗号化に対応していない sample entry
     Unsupported,
 }
@@ -985,6 +1017,11 @@ impl VideoSubsampleState {
                     .to_string(),
             )),
         }
+    }
+
+    /// subsample 暗号化に対応した sample entry か
+    fn is_supported(&self) -> bool {
+        !matches!(self, Self::Unsupported)
     }
 }
 
@@ -1019,22 +1056,21 @@ struct CmafPublishState {
 }
 
 /// ClearKey の暗号化設定を組み立てる
+///
+/// `--clear-key` で暗号化するのはライブ入力から組み立てる LOCMAF だけである。packaging が
+/// LOCMAF でなければ `None` を返す。この判定は、カタログの Content Protection の付与と
+/// sample entry の保護の両方が同じ条件になるようにするためのものである。
 fn live_encryption(config: &Config) -> Result<Option<LiveEncryption>> {
+    if config.packaging != Packaging::Locmaf {
+        return Ok(None);
+    }
     let Some(key) = config.clear_key.as_ref() else {
         return Ok(None);
     };
     let kid = key.kid();
-    let track = TrackEncryption::cenc(kid, 8)
+    let track = TrackEncryption::cenc(kid, LIVE_LOCMAF_PER_SAMPLE_IV_SIZE)
         .map_err(|e| Error::Other(format!("failed to configure CENC: {e}")))?;
-    let tenc = LocmafTencDefaults {
-        default_is_protected: true,
-        default_per_sample_iv_size: 8,
-        default_constant_iv: Vec::new(),
-        default_kid: kid,
-        scheme_type: *b"cenc",
-        default_crypt_byte_block: 0,
-        default_skip_byte_block: 0,
-    };
+    let tenc = locmaf_tenc_defaults(&track);
     Ok(Some(LiveEncryption {
         key: key.clone(),
         track,
@@ -1054,19 +1090,38 @@ fn video_subsample_state(entry: &SampleEntry) -> VideoSubsampleState {
     match entry {
         SampleEntry::Avc1(_) | SampleEntry::Hvc1(_) | SampleEntry::Hev1(_) => {
             let (length_size, codec) =
-                nal_track_info(entry).expect("NAL の sample entry であること");
+                nal_track_info(entry).expect("the sample entry has a NAL length prefix");
             VideoSubsampleState::Nal { length_size, codec }
         }
         SampleEntry::Av01(_) => {
             VideoSubsampleState::Av1(Box::new(moq_cenc::av1::Av1SubsampleContext::new()))
         }
-        SampleEntry::Vp09(_) => {
-            VideoSubsampleState::Vp9(Box::new(moq_cenc::vp9::Vp9SubsampleContext::new()))
-        }
+        SampleEntry::Vp09(_) => VideoSubsampleState::Vp9(moq_cenc::vp9::Vp9SubsampleContext::new()),
         // VP8 は VP9 binding が clear 範囲を定めておらず、Shaka Packager も full-sample
         // 暗号化のままである。映像の subsample 暗号化は行わない
         _ => VideoSubsampleState::Unsupported,
     }
+}
+
+/// 暗号化する映像 sample entry が subsample 暗号化に対応していることを確かめる
+///
+/// 対応していない sample entry を暗号化すると、init segment とカタログが保護を宣言した
+/// ままサンプルを平文で送ることになる。`encryption` が `Some` なら起動時点で拒否する。
+///
+/// 現在の経路では、CLI の `--video-codec` と MP4 の読み込みが先に対応外のコーデックを
+/// 弾くため、この関数がエラーを返す組み合わせは公開された入口からは作れない。将来
+/// `--input-mp4` で VP8 / VP9 を受け付けるようになったときの防御として残す。
+fn ensure_subsample_encryption_supported(
+    subsample: &VideoSubsampleState,
+    encryption: Option<&LiveEncryption>,
+) -> Result<()> {
+    if encryption.is_none() || subsample.is_supported() {
+        return Ok(());
+    }
+    Err(Error::Other(
+        "CENC video encryption supports avc1, hvc1, hev1, av01, and vp09 sample entries"
+            .to_string(),
+    ))
 }
 
 /// NAL の長さプレフィックスのサイズと種類を返す
@@ -1148,6 +1203,10 @@ fn new_cmaf_video_track(
         })?;
         let clear_entry = reader.sample_entry().clone();
         let subsample = video_subsample_state(&clear_entry);
+        // `--input-mp4` のパススルーはサンプルのコーデックを入力から受け継ぐため、
+        // 暗号化できる sample entry かどうかをここで確かめる。暗号化しない場合
+        // (`--clear-key` なし) は VP8 などの入力もそのまま配信する
+        ensure_subsample_encryption_supported(&subsample, encryption)?;
         let sample_entry = match encryption {
             Some(encryption) => protect_entry(&clear_entry, encryption)?,
             None => clear_entry,
@@ -3088,10 +3147,12 @@ async fn send_live_locmaf_video_frame(
             .ok_or_else(|| Error::Other("LOCMAF video track is not configured".to_string()))?;
         let (payload, cenc) = match encryption {
             Some(encryption) => {
-                let (payload, cenc) = encrypt_video_sample(track, encryption, &ef.data)?;
-                (payload, Some(cenc))
+                let subsamples = track.subsample.subsamples(&ef.data)?;
+                let (payload, cenc) = encrypt_locmaf_sample(encryption, &ef.data, subsamples)?;
+                (Cow::Owned(payload), Some(cenc))
             }
-            None => (ef.data.clone(), None),
+            // 平文の配信ではサンプルを複製せず、そのまま書く
+            None => (Cow::Borrowed(ef.data.as_slice()), None),
         };
         let duration = track.duration;
         match &mut track.writer {
@@ -3115,44 +3176,24 @@ async fn send_live_locmaf_video_frame(
     .await
 }
 
-/// 1 サンプル分の映像を暗号化して LOCMAF の cenc を組み立てる
-fn encrypt_video_sample(
-    track: &mut CmafVideoTrack,
+/// 1 サンプル分を暗号化して LOCMAF の cenc を組み立てる
+///
+/// `subsamples` が空なら full-sample 暗号化、空でなければ subsample 暗号化になる。映像は
+/// [`VideoSubsampleState::subsamples`] が組み立てた並びを渡し、音声は空を渡す。
+fn encrypt_locmaf_sample(
     encryption: &LiveEncryption,
     data: &[u8],
-) -> Result<(Vec<u8>, shiguredo_moqt::locmaf::LocmafCenc)> {
-    let subsamples = track
-        .subsample
-        .subsamples(data)
-        .map_err(|e| Error::Other(format!("failed to build the CENC subsamples: {e}")))?;
-    let iv =
-        cenc::random_iv(8).map_err(|e| Error::Other(format!("failed to generate an IV: {e}")))?;
-    let sample = SampleEncryption {
-        iv: iv.clone(),
-        subsamples: subsamples.clone(),
-    };
-    let encrypted = cenc::encrypt_sample(&encryption.key, &encryption.track, &sample, data)
-        .map_err(|e| Error::Other(format!("failed to encrypt the video sample: {e}")))?;
+    subsamples: Vec<Subsample>,
+) -> Result<(Vec<u8>, LocmafCenc)> {
+    let iv = cenc::random_iv(usize::from(LIVE_LOCMAF_PER_SAMPLE_IV_SIZE))
+        .map_err(|e| Error::Other(format!("failed to generate an IV: {e}")))?;
+    // cenc を先に組み立てておくと、IV と subsample を clone せずに
+    // `SampleEncryption` へ move できる
     let cenc = locmaf_packaging::build_cenc(&iv, &subsamples)
         .map_err(|e| Error::Other(format!("failed to build the LOCMAF cenc: {e}")))?;
-    Ok((encrypted, cenc))
-}
-
-/// 1 サンプル分の音声を full-sample で暗号化して LOCMAF の cenc を組み立てる
-fn encrypt_audio_sample(
-    encryption: &LiveEncryption,
-    data: &[u8],
-) -> Result<(Vec<u8>, shiguredo_moqt::locmaf::LocmafCenc)> {
-    let iv =
-        cenc::random_iv(8).map_err(|e| Error::Other(format!("failed to generate an IV: {e}")))?;
-    let sample = SampleEncryption {
-        iv: iv.clone(),
-        subsamples: Vec::new(),
-    };
+    let sample = SampleEncryption { iv, subsamples };
     let encrypted = cenc::encrypt_sample(&encryption.key, &encryption.track, &sample, data)
-        .map_err(|e| Error::Other(format!("failed to encrypt the audio sample: {e}")))?;
-    let cenc = locmaf_packaging::build_cenc(&iv, &[])
-        .map_err(|e| Error::Other(format!("failed to build the LOCMAF cenc: {e}")))?;
+        .map_err(|e| Error::Other(format!("failed to encrypt the LOCMAF sample: {e}")))?;
     Ok((encrypted, cenc))
 }
 
@@ -3553,7 +3594,7 @@ async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()> {
     let encoded = encoder.encode(&chunk).await?;
     // cmaf は 1 sample を 1 chunk として組み立て、Properties を載せない。フェードの chunk も
     // 同じ音声 track の組み立て状態 (sequence_number と直前の tfdt) の続きから組む
-    let (payload, properties) = if config.packaging == Packaging::Cmaf {
+    let (payload, properties) = if is_deferred_packaging(config.packaging) {
         let cmaf = cmaf
             .as_mut()
             .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
@@ -4386,10 +4427,12 @@ async fn deliver_audio_chunk(
             .ok_or_else(|| Error::Other("LOCMAF audio track is not configured".to_string()))?;
         let (payload, cenc) = match encryption {
             Some(encryption) => {
-                let (payload, cenc) = encrypt_audio_sample(encryption, encoded)?;
-                (payload, Some(cenc))
+                // 音声は full-sample 暗号化なので subsample を渡さない
+                let (payload, cenc) = encrypt_locmaf_sample(encryption, encoded, Vec::new())?;
+                (Cow::Owned(payload), Some(cenc))
             }
-            None => (encoded.to_vec(), None),
+            // 平文の配信ではチャンクを複製せず、そのまま書く
+            None => (Cow::Borrowed(encoded), None),
         };
         let duration = track.duration;
         let chunk = match &mut track.writer {
@@ -6639,6 +6682,17 @@ fn locmaf_track_defaults(
     }
 }
 
+/// init segment の `moov` に載せる pssh を返す
+///
+/// ライブ LOCMAF を暗号化するときだけ、ClearKey の pssh を 1 つ載せる。cmaf と平文の
+/// LOCMAF は pssh を載せない。
+fn locmaf_pssh_boxes(packaging: Packaging, encryption: Option<&LiveEncryption>) -> Vec<PsshBox> {
+    match (packaging, encryption) {
+        (Packaging::Locmaf, Some(encryption)) => vec![encryption.pssh.clone()],
+        _ => Vec::new(),
+    }
+}
+
 /// cmaf のカタログを確定して送信する
 ///
 /// 手順は次のとおりである。
@@ -6665,17 +6719,11 @@ async fn finalize_cmaf_catalog(state: &mut PublisherPipelineState<'_>) -> Result
                         .to_string(),
                 )
             })?;
-            let init_segment = match packaging {
-                Packaging::Locmaf => match cmaf.encryption.as_ref() {
-                    Some(encryption) => cmaf_packaging::init_segment_with_pssh(
-                        entry,
-                        track.timescale,
-                        vec![encryption.pssh.clone()],
-                    )?,
-                    None => cmaf_packaging::init_segment(entry, track.timescale)?,
-                },
-                _ => cmaf_packaging::init_segment(entry, track.timescale)?,
-            };
+            let init_segment = cmaf_packaging::init_segment_with_pssh(
+                entry,
+                track.timescale,
+                locmaf_pssh_boxes(packaging, cmaf.encryption.as_ref()),
+            )?;
             let video = state
                 .catalog
                 .context
@@ -6696,17 +6744,11 @@ async fn finalize_cmaf_catalog(state: &mut PublisherPipelineState<'_>) -> Result
             }
         }
         if let Some(track) = cmaf.audio.as_ref() {
-            let init_segment = match packaging {
-                Packaging::Locmaf => match cmaf.encryption.as_ref() {
-                    Some(encryption) => cmaf_packaging::init_segment_with_pssh(
-                        &track.sample_entry,
-                        track.timescale,
-                        vec![encryption.pssh.clone()],
-                    )?,
-                    None => cmaf_packaging::init_segment(&track.sample_entry, track.timescale)?,
-                },
-                _ => cmaf_packaging::init_segment(&track.sample_entry, track.timescale)?,
-            };
+            let init_segment = cmaf_packaging::init_segment_with_pssh(
+                &track.sample_entry,
+                track.timescale,
+                locmaf_pssh_boxes(packaging, cmaf.encryption.as_ref()),
+            )?;
             let audio = state
                 .catalog
                 .context
@@ -7404,8 +7446,11 @@ fn prepare_catalog_tracks(
         }
     }
     // ライブ LOCMAF の ClearKey は、暗号化する track の Content Protection を起動時に
-    // 組み立てられる。pssh と tenc は sample entry に依存しない
-    if let Some(encryption) = live_encryption(config)? {
+    // 組み立てられる。pssh と tenc は sample entry に依存しない。packaging が LOCMAF の
+    // ときだけ保護を宣言する ([`live_encryption`] の判定との二重防御)
+    if config.packaging == Packaging::Locmaf
+        && let Some(encryption) = live_encryption(config)?
+    {
         let mut content_protections = Vec::new();
         if tracks.video.is_some() {
             let outcome = drm::build_content_protections(
@@ -8080,11 +8125,47 @@ impl PublisherSetup {
     }
 }
 
+/// `--clear-key` と他の設定の整合を検査する
+///
+/// `--clear-key` はライブ入力から組み立てる LOCMAF だけを暗号化する。CLI でも同じ検査を
+/// するが、[`Config`] を直接組み立てる利用者もいるため、パイプラインでも検査する。
+///
+/// # Errors
+///
+/// packaging が LOCMAF でない、または映像の subsample 暗号化に対応しないコーデックを
+/// エンコーダ経路で選んだ場合にエラーになる。
+fn validate_clear_key_config(config: &Config) -> Result<()> {
+    if config.clear_key.is_none() {
+        return Ok(());
+    }
+    if config.packaging != Packaging::Locmaf {
+        return Err(Error::Other(
+            "--clear-key requires locmaf packaging (the packaging must be locmaf)".to_string(),
+        ));
+    }
+    // 映像の subsample 暗号化に対応しないコーデックで暗号化を始めると、sample entry と
+    // カタログだけが保護を宣言してサンプルは平文のままになる。エンコーダ経路のコーデックは
+    // 起動時に決まるため、ここで拒否する。`--input-mp4` のパススルーは入力ファイルの
+    // sample entry で決まるため、MP4 の読み込み後に
+    // [`ensure_subsample_encryption_supported`] で判定する
+    if config.video_enabled
+        && config.input_mp4.is_none()
+        && matches!(config.video_codec, VideoCodec::Vp8)
+    {
+        return Err(Error::Other(
+            "--clear-key does not support VP8 video".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn run(
     mut config: Config,
     task_monitor: tokio_metrics::TaskMonitor,
     shutdown_monitor: tokio_utils::ShutdownMonitor,
 ) -> Result<()> {
+    // `--clear-key` と packaging / コーデックの整合は、ファイルを開く前に確かめる
+    validate_clear_key_config(&config)?;
     // MP4 / CMAF パススルーは接続前にファイルを読み込んで検証する
     // (不正な入力を relay の接続可否に依存せず報告するため)
     let inputs = prepare_inputs(&mut config)?;
@@ -10881,19 +10962,14 @@ mod tests {
     #[test]
     fn live_locmaf_video_encryption_round_trips() {
         use shiguredo_mp4::bitstream::h264::{H264SampleEntryConfig, LengthSize, build_avc1_box};
-        use shiguredo_mp4::boxes::{SampleEntry, Subsample};
 
-        use crate::cli::VideoCodec;
-
-        const KID: [u8; 16] = [0x42; 16];
-        const KEY: [u8; 16] = [0x24; 16];
         const SPS: &[u8] = &[
             0x67, 0x64, 0x00, 0x1e, 0xac, 0xd9, 0x40, 0xa0, 0x3d, 0xb0, 0x11, 0x00, 0x00, 0x03,
             0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x32, 0x0f, 0x16, 0x2d, 0x96,
         ];
         const PPS: &[u8] = &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
-        let clear = SampleEntry::Avc1(
+        let entry = SampleEntry::Avc1(
             build_avc1_box(
                 &[SPS.to_vec()],
                 &[PPS.to_vec()],
@@ -10904,31 +10980,6 @@ mod tests {
             )
             .expect("H.264 の sample entry を作れること"),
         );
-        let subsample = video_subsample_state(&clear);
-        let encryption = LiveEncryption {
-            key: ClearKey::new(KID, KEY),
-            track: TrackEncryption::cenc(KID, 8).expect("8 バイト IV の cenc を作れること"),
-            tenc: LocmafTencDefaults {
-                default_is_protected: true,
-                default_per_sample_iv_size: 8,
-                default_constant_iv: Vec::new(),
-                default_kid: KID,
-                scheme_type: *b"cenc",
-                default_crypt_byte_block: 0,
-                default_skip_byte_block: 0,
-            },
-            pssh: moq_cenc::mp4::clear_key_pssh(KID),
-        };
-        let protected = protect_entry(&clear, &encryption).expect("sample entry を保護できること");
-        let mut track = CmafVideoTrack {
-            from_encoder: true,
-            sample_entry: Some(protected),
-            codec: VideoCodec::H264,
-            timescale: 90_000,
-            duration: 3_000,
-            writer: DeferredTrackWriter::Locmaf(LocmafWriter::new()),
-            subsample,
-        };
 
         // SPS (非 VCL) と IDR (VCL) を 4 バイト長で連結する
         let mut sample = Vec::new();
@@ -10940,66 +10991,24 @@ mod tests {
             );
             sample.extend_from_slice(nalu);
         }
-        let (payload, cenc) = encrypt_video_sample(&mut track, &encryption, &sample)
-            .expect("映像サンプルを暗号化できること");
-        assert_ne!(payload, sample, "暗号文が平文と異なること");
 
-        // clear の範囲が変わっていないことを確かめる
-        let map = cenc
-            .subsample_map
-            .as_ref()
-            .expect("subsample map を持つこと");
-        let mut data_offset = 0usize;
-        let mut subsample_index = 0usize;
-        let mut subsamples = Vec::new();
-        for count in &map.counts {
-            for _ in 0..*count {
-                let clear = map.bytes_of_clear_data[subsample_index];
-                let prot = map.bytes_of_protected_data[subsample_index];
-                let clear_end = data_offset + usize::from(clear);
-                assert_eq!(
-                    &payload[data_offset..clear_end],
-                    &sample[data_offset..clear_end],
-                    "clear の範囲が暗号化で変わらないこと"
-                );
-                subsamples.push(Subsample {
-                    bytes_of_clear_data: clear,
-                    bytes_of_protected_data: prot,
-                });
-                data_offset = clear_end + usize::try_from(prot).expect("u32 が usize に収まること");
-                subsample_index += 1;
-            }
-        }
-        assert_eq!(data_offset, sample.len(), "subsample の合計が一致すること");
-
-        let sample_encryption = SampleEncryption {
-            iv: cenc.initialization_vectors.clone(),
-            subsamples,
-        };
-        let decrypted = cenc::decrypt_sample(
-            &encryption.key,
-            &encryption.track,
-            &sample_encryption,
-            &payload,
-        )
-        .expect("復号できること");
-        assert_eq!(decrypted, sample, "復号すると元のサンプルに戻ること");
+        let encryption = test_live_encryption();
+        let mut track = test_video_track(entry, &encryption);
+        assert_video_encryption_round_trips(&mut track, &encryption, &sample, "H.264 の IDR");
     }
 
     /// 映像サンプルの暗号化と復号が往復することを確かめる補助
     ///
     /// `track` の subsample 状態を使い、暗号化で clear の範囲が変わらないことと、復号で
-    /// 元のサンプルに戻ることを確かめる。`expect_header` は sample entry の fourcc で、
-    /// エラーメッセージにだけ使う。
+    /// 元のサンプルに戻ることを確かめる。`case` はテスト対象の名前で、失敗時のメッセージに
+    /// だけ使う。
     fn assert_video_encryption_round_trips(
         track: &mut CmafVideoTrack,
         encryption: &LiveEncryption,
         sample: &[u8],
         case: &str,
     ) {
-        use shiguredo_mp4::boxes::Subsample;
-
-        let (payload, cenc) = encrypt_video_sample(track, encryption, sample)
+        let (payload, cenc) = test_encrypt_video_sample(track, encryption, sample)
             .unwrap_or_else(|e| panic!("{case} の映像サンプルを暗号化できること: {e}"));
 
         let map = cenc
@@ -11011,6 +11020,9 @@ mod tests {
             1,
             "{case}: LOCMAF の cenc は 1 サンプル 1 エントリであること"
         );
+        // AV1 / VP9 は 16 バイト単位で保護する。H.264 / H.265 は VCL NAL のスライス
+        // ヘッダを clear にした残りを保護するため、protected が 16 の倍数になるとは限らない
+        let block_aligned = !matches!(track.subsample, VideoSubsampleState::Nal { .. });
 
         // clear の範囲が暗号化で変わらないことを確かめつつ、subsample を復元する
         let mut data_offset = 0usize;
@@ -11024,11 +11036,13 @@ mod tests {
                 &sample[data_offset..clear_end],
                 "{case}: clear の範囲が暗号化で変わらないこと"
             );
-            assert_eq!(
-                usize::try_from(protected).unwrap_or(usize::MAX) % 16,
-                0,
-                "{case}: protected の長さが 16 の倍数であること"
-            );
+            if block_aligned {
+                assert_eq!(
+                    usize::try_from(protected).unwrap_or(usize::MAX) % 16,
+                    0,
+                    "{case}: protected の長さが 16 の倍数であること"
+                );
+            }
             subsamples.push(Subsample {
                 bytes_of_clear_data: clear,
                 bytes_of_protected_data: protected,
@@ -11040,8 +11054,8 @@ mod tests {
             sample.len(),
             "{case}: subsample の合計がサンプル長と一致すること"
         );
-        // 16 バイト未満のタイル / フレームは仕様どおり保護しない。その場合はサンプル全体が
-        // clear になり、暗号化してもバイト列は変わらない
+        // 保護区間が無いサンプル (16 バイト未満のタイル / フレームや、VCL NAL を含まない
+        // サンプル) は全体が clear になり、暗号化してもバイト列は変わらない
         let protected_total: usize = subsamples
             .iter()
             .map(|subsample| {
@@ -11078,35 +11092,98 @@ mod tests {
     fn test_live_encryption() -> LiveEncryption {
         const KID: [u8; 16] = [0x42; 16];
         const KEY: [u8; 16] = [0x24; 16];
+        let track = TrackEncryption::cenc(KID, LIVE_LOCMAF_PER_SAMPLE_IV_SIZE)
+            .expect("8 バイト IV の cenc を作れること");
         LiveEncryption {
             key: ClearKey::new(KID, KEY),
-            track: TrackEncryption::cenc(KID, 8).expect("8 バイト IV の cenc を作れること"),
-            tenc: LocmafTencDefaults {
-                default_is_protected: true,
-                default_per_sample_iv_size: 8,
-                default_constant_iv: Vec::new(),
-                default_kid: KID,
-                scheme_type: *b"cenc",
-                default_crypt_byte_block: 0,
-                default_skip_byte_block: 0,
-            },
+            tenc: locmaf_tenc_defaults(&track),
+            track,
             pssh: moq_cenc::mp4::clear_key_pssh(KID),
         }
     }
 
     /// テスト用の映像 track を作る
+    ///
+    /// track の `codec` は暗号化の経路では使わないが、sample entry と食い違わないよう
+    /// entry から決める。
     fn test_video_track(entry: SampleEntry, encryption: &LiveEncryption) -> CmafVideoTrack {
+        let codec = match &entry {
+            SampleEntry::Avc1(_) => VideoCodec::H264,
+            SampleEntry::Hvc1(_) | SampleEntry::Hev1(_) => VideoCodec::H265,
+            SampleEntry::Av01(_) => VideoCodec::Av1,
+            SampleEntry::Vp09(_) => VideoCodec::Vp9,
+            _ => panic!("暗号化に対応した映像の sample entry であること"),
+        };
         let subsample = video_subsample_state(&entry);
         let protected = protect_entry(&entry, encryption).expect("sample entry を保護できること");
         CmafVideoTrack {
             from_encoder: true,
             sample_entry: Some(protected),
-            codec: VideoCodec::Av1,
+            codec,
             timescale: 90_000,
             duration: 3_000,
             writer: DeferredTrackWriter::Locmaf(LocmafWriter::new()),
             subsample,
         }
+    }
+
+    /// テスト用に 1 サンプル分の映像を暗号化する
+    ///
+    /// `track` の subsample 状態を更新しながら 1 サンプルを暗号化する。
+    fn test_encrypt_video_sample(
+        track: &mut CmafVideoTrack,
+        encryption: &LiveEncryption,
+        sample: &[u8],
+    ) -> Result<(Vec<u8>, LocmafCenc)> {
+        let subsamples = track.subsample.subsamples(sample)?;
+        encrypt_locmaf_sample(encryption, sample, subsamples)
+    }
+
+    /// テスト用に AV1 の sample entry を組み立てる
+    ///
+    /// `config_obus` は AV1 の Sequence Header OBU を含む config OBUs である。
+    fn test_av1_sample_entry(config_obus: &[u8]) -> SampleEntry {
+        use shiguredo_mp4::bitstream::av1::{
+            Av1SampleEntryConfig, build_av01_box_from_config_obus,
+        };
+
+        SampleEntry::Av01(
+            build_av01_box_from_config_obus(
+                config_obus,
+                &Av1SampleEntryConfig {
+                    initial_presentation_delay_minus_one: None,
+                },
+            )
+            .expect("AV1 の sample entry を作れること"),
+        )
+    }
+
+    /// テスト用に VP9 の sample entry を組み立てる
+    ///
+    /// `header` は解像度を含むキーフレームの VP9 frame header である。
+    fn test_vp9_sample_entry(
+        header: &shiguredo_mp4::bitstream::vp9::Vp9FrameHeader,
+    ) -> SampleEntry {
+        use shiguredo_mp4::bitstream::vp9::{Vp9FrameSize, Vp9SampleEntryConfig, build_vp09_box};
+
+        let Vp9FrameSize::Resolved { width, height } = header.frame_size else {
+            panic!("キーフレームの frame size が header に載っていること");
+        };
+        SampleEntry::Vp09(
+            build_vp09_box(
+                header,
+                &Vp9SampleEntryConfig {
+                    level: Vp9SampleEntryConfig::LEVEL_UNDEFINED,
+                    colour_primaries: Vp9SampleEntryConfig::COLOUR_PRIMARIES_UNSPECIFIED,
+                    transfer_characteristics:
+                        Vp9SampleEntryConfig::TRANSFER_CHARACTERISTICS_UNSPECIFIED,
+                    matrix_coefficients: Vp9SampleEntryConfig::MATRIX_COEFFICIENTS_UNSPECIFIED,
+                    width: u16::try_from(width).expect("VP9 の幅が u16 に収まること"),
+                    height: u16::try_from(height).expect("VP9 の高さが u16 に収まること"),
+                },
+            )
+            .expect("VP9 の sample entry を作れること"),
+        )
     }
 
     /// 実エンコーダの AV1 出力で暗号化と復号が往復すること
@@ -11117,10 +11194,6 @@ mod tests {
     /// 保持できることもここで確かめる。
     #[test]
     fn av1_live_locmaf_encryption_round_trips() {
-        use shiguredo_mp4::bitstream::av1::{
-            Av1SampleEntryConfig, build_av01_box_from_config_obus,
-        };
-
         let mut encoder = crate::encoder::av1::Av1Encoder::new(64, 48, 30, 500, 30)
             .expect("AV1 エンコーダを作成できること");
         let frames = encoder
@@ -11131,15 +11204,7 @@ mod tests {
             .video_config
             .as_ref()
             .expect("キーフレームが Sequence Header を持つこと");
-        let entry = SampleEntry::Av01(
-            build_av01_box_from_config_obus(
-                config,
-                &Av1SampleEntryConfig {
-                    initial_presentation_delay_minus_one: None,
-                },
-            )
-            .expect("AV1 の sample entry を作れること"),
-        );
+        let entry = test_av1_sample_entry(config);
 
         let encryption = test_live_encryption();
         let mut track = test_video_track(entry, &encryption);
@@ -11169,10 +11234,6 @@ mod tests {
     /// 保護区間が実際に生じることを確かめられる。
     #[test]
     fn av1_live_locmaf_encryption_protects_a_large_frame() {
-        use shiguredo_mp4::bitstream::av1::{
-            Av1SampleEntryConfig, build_av01_box_from_config_obus,
-        };
-
         let mut encoder = crate::encoder::av1::Av1Encoder::new(640, 360, 30, 2_000, 30)
             .expect("AV1 エンコーダを作成できること");
         let frames = encoder
@@ -11183,19 +11244,11 @@ mod tests {
             .video_config
             .as_ref()
             .expect("キーフレームが Sequence Header を持つこと");
-        let entry = SampleEntry::Av01(
-            build_av01_box_from_config_obus(
-                config,
-                &Av1SampleEntryConfig {
-                    initial_presentation_delay_minus_one: None,
-                },
-            )
-            .expect("AV1 の sample entry を作れること"),
-        );
+        let entry = test_av1_sample_entry(config);
 
         let encryption = test_live_encryption();
         let mut track = test_video_track(entry, &encryption);
-        let (payload, cenc) = encrypt_video_sample(&mut track, &encryption, &keyframe.data)
+        let (payload, cenc) = test_encrypt_video_sample(&mut track, &encryption, &keyframe.data)
             .expect("映像サンプルを暗号化できること");
         let map = cenc
             .subsample_map
@@ -11222,9 +11275,7 @@ mod tests {
     /// subsample の合計がサンプル長と一致し、復号で元に戻ることを確かめる。
     #[test]
     fn vp9_live_locmaf_encryption_round_trips() {
-        use shiguredo_mp4::bitstream::vp9::{
-            Vp9FrameSize, Vp9SampleEntryConfig, build_vp09_box, parse_frame_header,
-        };
+        use shiguredo_mp4::bitstream::vp9::parse_frame_header;
 
         let mut encoder = crate::encoder::vpx::VpxEncoder::new(
             crate::encoder::vpx::VpxCodec::Vp9,
@@ -11241,24 +11292,7 @@ mod tests {
         let keyframe = frames.first().expect("キーフレームが出力されること");
         let header =
             parse_frame_header(&keyframe.data).expect("VP9 の frame header を解析できること");
-        let Vp9FrameSize::Resolved { width, height } = header.frame_size else {
-            panic!("キーフレームの frame size が header に載っていること");
-        };
-        let entry = SampleEntry::Vp09(
-            build_vp09_box(
-                &header,
-                &Vp9SampleEntryConfig {
-                    level: Vp9SampleEntryConfig::LEVEL_UNDEFINED,
-                    colour_primaries: Vp9SampleEntryConfig::COLOUR_PRIMARIES_UNSPECIFIED,
-                    transfer_characteristics:
-                        Vp9SampleEntryConfig::TRANSFER_CHARACTERISTICS_UNSPECIFIED,
-                    matrix_coefficients: Vp9SampleEntryConfig::MATRIX_COEFFICIENTS_UNSPECIFIED,
-                    width: u16::try_from(width).expect("VP9 の幅が u16 に収まること"),
-                    height: u16::try_from(height).expect("VP9 の高さが u16 に収まること"),
-                },
-            )
-            .expect("VP9 の sample entry を作れること"),
-        );
+        let entry = test_vp9_sample_entry(&header);
 
         let encryption = test_live_encryption();
         let mut track = test_video_track(entry, &encryption);
@@ -11288,11 +11322,6 @@ mod tests {
     /// バイト列は元のビットストリームと一致するため、デコーダも初期化できる。
     #[test]
     fn av1_decrypted_sample_decodes() {
-        use shiguredo_mp4::bitstream::av1::{
-            Av1SampleEntryConfig, build_av01_box_from_config_obus,
-        };
-        use shiguredo_mp4::boxes::Subsample;
-
         let mut encoder = crate::encoder::av1::Av1Encoder::new(320, 180, 30, 500, 30)
             .expect("AV1 エンコーダを作成できること");
         let frames = encoder
@@ -11303,19 +11332,11 @@ mod tests {
             .video_config
             .as_ref()
             .expect("キーフレームが Sequence Header を持つこと");
-        let entry = SampleEntry::Av01(
-            build_av01_box_from_config_obus(
-                config,
-                &Av1SampleEntryConfig {
-                    initial_presentation_delay_minus_one: None,
-                },
-            )
-            .expect("AV1 の sample entry を作れること"),
-        );
+        let entry = test_av1_sample_entry(config);
 
         let encryption = test_live_encryption();
         let mut track = test_video_track(entry, &encryption);
-        let (payload, cenc) = encrypt_video_sample(&mut track, &encryption, &keyframe.data)
+        let (payload, cenc) = test_encrypt_video_sample(&mut track, &encryption, &keyframe.data)
             .expect("映像サンプルを暗号化できること");
         let map = cenc
             .subsample_map
@@ -11362,10 +11383,7 @@ mod tests {
     #[test]
     fn vp9_decrypted_sample_decodes() {
         use shiguredo_libvpx::{Decoder, DecoderCodec, DecoderConfig};
-        use shiguredo_mp4::bitstream::vp9::{
-            Vp9FrameSize, Vp9SampleEntryConfig, build_vp09_box, parse_frame_header,
-        };
-        use shiguredo_mp4::boxes::Subsample;
+        use shiguredo_mp4::bitstream::vp9::parse_frame_header;
 
         let mut encoder = crate::encoder::vpx::VpxEncoder::new(
             crate::encoder::vpx::VpxCodec::Vp9,
@@ -11382,28 +11400,11 @@ mod tests {
         let keyframe = frames.first().expect("キーフレームが出力されること");
         let header =
             parse_frame_header(&keyframe.data).expect("VP9 の frame header を解析できること");
-        let Vp9FrameSize::Resolved { width, height } = header.frame_size else {
-            panic!("キーフレームの frame size が header に載っていること");
-        };
-        let entry = SampleEntry::Vp09(
-            build_vp09_box(
-                &header,
-                &Vp9SampleEntryConfig {
-                    level: Vp9SampleEntryConfig::LEVEL_UNDEFINED,
-                    colour_primaries: Vp9SampleEntryConfig::COLOUR_PRIMARIES_UNSPECIFIED,
-                    transfer_characteristics:
-                        Vp9SampleEntryConfig::TRANSFER_CHARACTERISTICS_UNSPECIFIED,
-                    matrix_coefficients: Vp9SampleEntryConfig::MATRIX_COEFFICIENTS_UNSPECIFIED,
-                    width: u16::try_from(width).expect("VP9 の幅が u16 に収まること"),
-                    height: u16::try_from(height).expect("VP9 の高さが u16 に収まること"),
-                },
-            )
-            .expect("VP9 の sample entry を作れること"),
-        );
+        let entry = test_vp9_sample_entry(&header);
 
         let encryption = test_live_encryption();
         let mut track = test_video_track(entry, &encryption);
-        let (payload, cenc) = encrypt_video_sample(&mut track, &encryption, &keyframe.data)
+        let (payload, cenc) = test_encrypt_video_sample(&mut track, &encryption, &keyframe.data)
             .expect("映像サンプルを暗号化できること");
         let map = cenc
             .subsample_map
@@ -11454,9 +11455,6 @@ mod tests {
         use shiguredo_aom::{
             AomRational, Encoder, EncoderConfig, ImageData, ImageFormat, RateControlMode, Usage,
         };
-        use shiguredo_mp4::bitstream::av1::{
-            Av1SampleEntryConfig, build_av01_box_from_config_obus,
-        };
 
         let mut config = EncoderConfig::new(640, 360, ImageFormat::Nv12);
         config.g_usage = Usage::Realtime;
@@ -11496,21 +11494,13 @@ mod tests {
         );
         let sequence_header = crate::encoder::av1::extract_av1_sequence_header(&data)
             .expect("キーフレームが Sequence Header を持つこと");
-        let entry = SampleEntry::Av01(
-            build_av01_box_from_config_obus(
-                &sequence_header,
-                &Av1SampleEntryConfig {
-                    initial_presentation_delay_minus_one: None,
-                },
-            )
-            .expect("AV1 の sample entry を作れること"),
-        );
+        let entry = test_av1_sample_entry(&sequence_header);
 
         let encryption = test_live_encryption();
         let mut track = test_video_track(entry, &encryption);
         assert_video_encryption_round_trips(&mut track, &encryption, &data, "AV1 のマルチタイル");
         let map = {
-            let (_, cenc) = encrypt_video_sample(&mut track, &encryption, &data)
+            let (_, cenc) = test_encrypt_video_sample(&mut track, &encryption, &data)
                 .expect("映像サンプルを暗号化できること");
             cenc.subsample_map.expect("subsample map を持つこと")
         };
@@ -11542,9 +11532,7 @@ mod tests {
     /// 生じることを確かめられる。
     #[test]
     fn vp9_live_locmaf_encryption_protects_a_large_frame() {
-        use shiguredo_mp4::bitstream::vp9::{
-            Vp9FrameSize, Vp9SampleEntryConfig, build_vp09_box, parse_frame_header,
-        };
+        use shiguredo_mp4::bitstream::vp9::parse_frame_header;
 
         let mut encoder = crate::encoder::vpx::VpxEncoder::new(
             crate::encoder::vpx::VpxCodec::Vp9,
@@ -11561,28 +11549,11 @@ mod tests {
         let keyframe = frames.first().expect("キーフレームが出力されること");
         let header =
             parse_frame_header(&keyframe.data).expect("VP9 の frame header を解析できること");
-        let Vp9FrameSize::Resolved { width, height } = header.frame_size else {
-            panic!("キーフレームの frame size が header に載っていること");
-        };
-        let entry = SampleEntry::Vp09(
-            build_vp09_box(
-                &header,
-                &Vp9SampleEntryConfig {
-                    level: Vp9SampleEntryConfig::LEVEL_UNDEFINED,
-                    colour_primaries: Vp9SampleEntryConfig::COLOUR_PRIMARIES_UNSPECIFIED,
-                    transfer_characteristics:
-                        Vp9SampleEntryConfig::TRANSFER_CHARACTERISTICS_UNSPECIFIED,
-                    matrix_coefficients: Vp9SampleEntryConfig::MATRIX_COEFFICIENTS_UNSPECIFIED,
-                    width: u16::try_from(width).expect("VP9 の幅が u16 に収まること"),
-                    height: u16::try_from(height).expect("VP9 の高さが u16 に収まること"),
-                },
-            )
-            .expect("VP9 の sample entry を作れること"),
-        );
+        let entry = test_vp9_sample_entry(&header);
 
         let encryption = test_live_encryption();
         let mut track = test_video_track(entry, &encryption);
-        let (payload, cenc) = encrypt_video_sample(&mut track, &encryption, &keyframe.data)
+        let (payload, cenc) = test_encrypt_video_sample(&mut track, &encryption, &keyframe.data)
             .expect("映像サンプルを暗号化できること");
         let map = cenc
             .subsample_map
@@ -11642,8 +11613,8 @@ mod tests {
         );
 
         let data = [0x01, 0x02, 0x03, 0x04, 0x05];
-        let (payload, cenc) =
-            encrypt_audio_sample(&encryption, &data).expect("音声サンプルを暗号化できること");
+        let (payload, cenc) = encrypt_locmaf_sample(&encryption, &data, Vec::new())
+            .expect("音声サンプルを暗号化できること");
         assert_ne!(payload, data, "暗号文が平文と異なること");
         let sample_encryption = SampleEncryption {
             iv: cenc.initialization_vectors,
@@ -11657,6 +11628,108 @@ mod tests {
         )
         .expect("復号できること");
         assert_eq!(decrypted, data, "復号すると元のサンプルに戻ること");
+    }
+
+    /// `Config` を直接組み立てても `--clear-key` と packaging の整合を検査すること
+    ///
+    /// CLI は `--clear-key` に `--packaging locmaf` を要求するが、[`Config`] は公開 API でも
+    /// あるため、pipeline でも同じ条件を検査する。
+    #[test]
+    fn validate_clear_key_config_rejects_non_locmaf_packaging() {
+        const CLEAR_KEY: &str =
+            "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
+        let mut config = config_with(&[
+            "--packaging",
+            "locmaf",
+            "--no-video",
+            "--clear-key",
+            CLEAR_KEY,
+        ]);
+        assert!(
+            validate_clear_key_config(&config).is_ok(),
+            "locmaf のときは通ること"
+        );
+        for packaging in [Packaging::Loc, Packaging::Cmaf] {
+            config.packaging = packaging;
+            let error = validate_clear_key_config(&config)
+                .expect_err("locmaf 以外の packaging では拒否されること");
+            assert!(
+                format!("{error}").contains("locmaf"),
+                "packaging の誤りが分かるエラーであること: {error}"
+            );
+        }
+
+        // エンコーダ経路の VP8 も、暗号化を有効にした時点で拒否する
+        let mut config = config_with(&["--packaging", "locmaf", "--clear-key", CLEAR_KEY]);
+        config.video_codec = VideoCodec::Vp8;
+        let error = validate_clear_key_config(&config)
+            .expect_err("VP8 の映像を暗号化しようとしたら拒否されること");
+        assert!(
+            format!("{error}").contains("VP8"),
+            "コーデックの誤りが分かるエラーであること: {error}"
+        );
+    }
+
+    /// LOCMAF 以外の packaging では ClearKey の暗号化設定を組み立てないこと
+    ///
+    /// 暗号化の設定を組み立ててしまうと、カタログだけが Content Protection を宣言し、
+    /// サンプルは平文のまま配信される。カタログの組み立てはこの結果を使うため、ここで
+    /// `None` になることを確かめる。
+    #[test]
+    fn live_encryption_is_disabled_outside_locmaf_packaging() {
+        const CLEAR_KEY: &str =
+            "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
+        let mut config = config_with(&[
+            "--packaging",
+            "locmaf",
+            "--no-video",
+            "--clear-key",
+            CLEAR_KEY,
+        ]);
+        assert!(
+            live_encryption(&config)
+                .expect("暗号化の設定を組み立てられること")
+                .is_some(),
+            "locmaf では暗号化の設定を組み立てること"
+        );
+        config.packaging = Packaging::Cmaf;
+        assert!(
+            live_encryption(&config)
+                .expect("暗号化の設定を組み立てられること")
+                .is_none(),
+            "cmaf では暗号化の設定を組み立てないこと"
+        );
+    }
+
+    /// 暗号化するとき、subsample 暗号化に対応しない sample entry を起動時に拒否すること
+    ///
+    /// `--input-mp4` のパススルーは入力ファイルの sample entry を使うため、VP8 (vp08) の
+    /// ような対応していない codec は CLI の `--video-codec` による検査では弾けない。
+    /// 最初のサンプルを待たずに拒否できるよう、`video_subsample_state` の判定を起動時に使う。
+    #[test]
+    fn ensure_subsample_encryption_supported_rejects_vp08() {
+        use shiguredo_mp4::bitstream::vp8::{Vp8SampleEntryConfig, build_vp08_box};
+
+        let entry = SampleEntry::Vp08(build_vp08_box(&Vp8SampleEntryConfig {
+            video_full_range_flag: false,
+            colour_primaries: Vp8SampleEntryConfig::COLOUR_PRIMARIES_UNSPECIFIED,
+            transfer_characteristics: Vp8SampleEntryConfig::TRANSFER_CHARACTERISTICS_UNSPECIFIED,
+            matrix_coefficients: Vp8SampleEntryConfig::MATRIX_COEFFICIENTS_UNSPECIFIED,
+            width: 64,
+            height: 48,
+        }));
+        let subsample = video_subsample_state(&entry);
+        let encryption = test_live_encryption();
+        let error = ensure_subsample_encryption_supported(&subsample, Some(&encryption))
+            .expect_err("暗号化するときは VP8 の sample entry を拒否すること");
+        assert!(
+            format!("{error}").contains("avc1"),
+            "対応している sample entry が分かるエラーであること: {error}"
+        );
+        assert!(
+            ensure_subsample_encryption_supported(&subsample, None).is_ok(),
+            "暗号化しないときは VP8 の sample entry を受け付けること"
+        );
     }
 
     /// ライブ LOCMAF の ClearKey がカタログの Content Protection に載ること

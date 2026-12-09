@@ -26,13 +26,7 @@ use shiguredo_mp4::boxes::Subsample;
 
 use crate::bit::BitReader;
 use crate::error::{Error, Result};
-use crate::subsample::SubsampleBuilder;
-
-/// AES のブロック長
-///
-/// VP9 binding は保護区間をブロック境界へ揃えることを要求する。ブロック長は AES の
-/// 16 バイトである。
-const AES_BLOCK_SIZE: usize = 16;
+use crate::subsample::{AES_BLOCK_SIZE, SubsampleBuilder};
 
 /// VP9 spec §6.2 の `frame_marker`
 const FRAME_MARKER: u32 = 2;
@@ -236,7 +230,7 @@ impl Vp9SubsampleContext {
         read_loop_filter_params(&mut reader)?;
         read_quantization_params(&mut reader)?;
         read_segmentation_params(&mut reader)?;
-        read_tile_info(&mut reader, width, height)?;
+        read_tile_info(&mut reader, width)?;
         let header_size_in_bytes = reader.read_bits(16)?;
         // `trailing_bits()` は 0 ビットを並べてバイト境界へ揃える (VP9 spec §6.1)
         let header_size = reader.position() / 8 + usize::from(!reader.position().is_multiple_of(8));
@@ -246,7 +240,8 @@ impl Vp9SubsampleContext {
             ));
         }
         // compressed header は uncompressed header の直後から `header_size_in_bytes` 続く
-        let compressed_bits = usize::try_from(header_size_in_bytes).unwrap_or(usize::MAX) * 8;
+        // header_size_in_bytes は 16 ビットの値であり、usize (32 ビット以上) に収まる
+        let compressed_bits = header_size_in_bytes as usize * 8;
         if compressed_bits > reader.remaining_bits() {
             return Err(Error::InvalidBitstream(
                 "the VP9 compressed header exceeds the frame".to_string(),
@@ -306,7 +301,7 @@ impl Vp9SubsampleContext {
 }
 
 /// superframe index の解析結果
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SuperframeLayout {
     /// 各フレームのサンプル先頭からの開始位置
     frame_offsets: Vec<usize>,
@@ -348,7 +343,7 @@ impl SuperframeLayout {
                 "the VP9 superframe index markers do not match".to_string(),
             ));
         }
-        let mut frame_sizes = Vec::with_capacity(num_frames);
+        let mut frame_sizes = Vec::new();
         let mut offset = index_start + 1;
         for _ in 0..num_frames {
             let mut size = 0usize;
@@ -360,7 +355,7 @@ impl SuperframeLayout {
             offset += frame_size_bytes;
             frame_sizes.push(size);
         }
-        let mut frame_offsets = Vec::with_capacity(num_frames);
+        let mut frame_offsets = Vec::new();
         let mut total = 0usize;
         for (index, &size) in frame_sizes.iter().enumerate() {
             frame_offsets.push(total);
@@ -527,8 +522,7 @@ fn read_segmentation_params(reader: &mut BitReader<'_>) -> Result<()> {
 }
 
 /// `tile_info()` を読み飛ばす (VP9 spec §6.2.13)
-fn read_tile_info(reader: &mut BitReader<'_>, width: u32, height: u32) -> Result<()> {
-    let _height = height;
+fn read_tile_info(reader: &mut BitReader<'_>, width: u32) -> Result<()> {
     let mi_cols = roundup_shift(width, MI_SIZE_LOG2);
     let sb64_cols = roundup_shift(mi_cols, MI_BLOCK_SIZE_LOG2);
     let min_log2_tile_cols = min_log2_tile_cols(sb64_cols);
@@ -586,6 +580,81 @@ fn max_log2_tile_cols(sb64_cols: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VP9 のビット列を組み立てるテスト用の writer
+    struct BitWriter {
+        /// 書き込み済みのビット (先頭が MSB)
+        bits: Vec<bool>,
+    }
+
+    impl BitWriter {
+        /// 空の writer を作る
+        fn new() -> Self {
+            Self { bits: Vec::new() }
+        }
+
+        /// `bits` ビットの `value` を書き込む
+        fn put(&mut self, value: u32, bits: u32) {
+            for shift in (0..bits).rev() {
+                self.bits.push((value >> shift) & 1 == 1);
+            }
+        }
+
+        /// バイト列にする。末尾は 0 ビットでバイト境界まで埋める
+        fn finish(self) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            for chunk in self.bits.chunks(8) {
+                let mut byte = 0u8;
+                for (index, bit) in chunk.iter().enumerate() {
+                    if *bit {
+                        byte |= 1 << (7 - index);
+                    }
+                }
+                bytes.push(byte);
+            }
+            bytes
+        }
+    }
+
+    /// テスト用の VP9 キーフレームを組み立てる
+    ///
+    /// profile 0、`show_frame` が真、`error_resilient_mode` が偽のキーフレームを作る。
+    /// `width` と `height` は 16 の倍数の小さい値を渡す。uncompressed header は 14 バイトに
+    /// なり、その後ろに `payload` が続く。
+    fn build_keyframe(width: u32, height: u32, payload: &[u8]) -> Vec<u8> {
+        let mut writer = BitWriter::new();
+        writer.put(FRAME_MARKER, 2); // frame_marker
+        writer.put(0, 1); // profile_low_bit
+        writer.put(0, 1); // profile_high_bit
+        writer.put(0, 1); // show_existing_frame
+        writer.put(KEY_FRAME, 1); // frame_type
+        writer.put(1, 1); // show_frame
+        writer.put(0, 1); // error_resilient_mode
+        writer.put(0x49, 8); // frame_sync_code
+        writer.put(0x83, 8); // frame_sync_code
+        writer.put(0x42, 8); // frame_sync_code
+        writer.put(0, 3); // color_space = CS_UNKNOWN
+        writer.put(0, 1); // color_range
+        writer.put(width - 1, 16); // frame_width_minus_1
+        writer.put(height - 1, 16); // frame_height_minus_1
+        writer.put(0, 1); // render_and_frame_size_different
+        writer.put(1, 1); // refresh_frame_context
+        writer.put(1, 1); // frame_parallel_decoding_mode
+        writer.put(0, 2); // frame_context_idx
+        writer.put(0, 6); // loop_filter_level
+        writer.put(0, 3); // loop_filter_sharpness
+        writer.put(0, 1); // loop_filter_delta_enabled
+        writer.put(0, 8); // base_q_idx
+        writer.put(0, 1); // y_dc delta_coded
+        writer.put(0, 1); // y_ac delta_coded
+        writer.put(0, 1); // uv_ac delta_coded
+        writer.put(0, 1); // segmentation_enabled
+        writer.put(0, 1); // tile_rows_log2 (16x16 はタイル列のビットを読まない)
+        writer.put(0, 16); // header_size_in_bytes
+        let mut frame = writer.finish();
+        frame.extend_from_slice(payload);
+        frame
+    }
 
     /// superframe ではないサンプルを 1 フレームとして扱うこと
     #[test]
@@ -646,26 +715,26 @@ mod tests {
     /// ここでは `index_size > 0` で判定する。
     #[test]
     fn keeps_a_single_frame_superframe_index_clear() {
-        // マーカー 0xc0 = 0b110_0_000 (フレーム 1 個、サイズ 1 バイト)
-        let mut sample = vec![0x00; 20];
+        // 15 バイトのフレームを 1 個持つ superframe。マーカー 0xc0 は
+        // 0b110_0_000 (フレーム 1 個、サイズ 1 バイト) である
+        let mut sample = build_keyframe(16, 16, &[0x00]);
+        let frame_size = u8::try_from(sample.len()).expect("フレームサイズが u8 に収まること");
+        assert_eq!(
+            frame_size, 15,
+            "uncompressed header と 1 バイトの payload を持つこと"
+        );
         sample.push(0xc0);
-        sample.push(20);
+        sample.push(frame_size);
         sample.push(0xc0);
-        let layout = SuperframeLayout::parse(&sample).expect("解析できること");
-        assert_eq!(layout.frame_sizes, vec![20], "1 フレームとして扱うこと");
-        assert_eq!(layout.index_size, 3, "index の長さを返すこと");
-
-        let mut builder = SubsampleBuilder::new();
-        builder.add_clear(20);
-        builder.add_clear(layout.index_size);
-        let subsamples = builder.finish(23).expect("合計が一致すること");
+        let mut context = Vp9SubsampleContext::new();
+        let subsamples = context.subsamples(&sample).expect("subsample を作れること");
         assert_eq!(
             subsamples,
             vec![Subsample {
-                bytes_of_clear_data: 23,
+                bytes_of_clear_data: 18,
                 bytes_of_protected_data: 0,
             }],
-            "16 バイトフレームの全体と index が clear であること"
+            "16 バイト未満のフレームと index がまとめて clear になること"
         );
     }
 
@@ -690,20 +759,14 @@ mod tests {
     /// 16 バイト未満のフレームをすべて clear にすること
     #[test]
     fn keeps_a_small_frame_clear() {
-        let mut builder = SubsampleBuilder::new();
-        let frame_size = 10;
-        let header_size = 4;
-        let raw = frame_size - header_size;
-        let protect = raw - raw % AES_BLOCK_SIZE;
-        builder.add_clear(header_size + (raw - protect));
-        builder
-            .add_protected(protect)
-            .expect("protected を積めること");
-        let subsamples = builder.finish(frame_size).expect("合計が合うこと");
+        // uncompressed header 14 バイト + payload 1 バイト = 15 バイト
+        let sample = build_keyframe(16, 16, &[0xaa]);
+        let mut context = Vp9SubsampleContext::new();
+        let subsamples = context.subsamples(&sample).expect("subsample を作れること");
         assert_eq!(
             subsamples,
             vec![Subsample {
-                bytes_of_clear_data: 10,
+                bytes_of_clear_data: 15,
                 bytes_of_protected_data: 0,
             }],
             "16 バイト未満のフレームは保護しないこと"
@@ -713,23 +776,19 @@ mod tests {
     /// 保護区間の開始を 16 バイト境界へ揃えること
     #[test]
     fn aligns_the_protected_start() {
-        let mut builder = SubsampleBuilder::new();
-        let frame_size = 50;
-        let header_size = 20;
-        let raw = frame_size - header_size;
-        let protect = raw - raw % AES_BLOCK_SIZE;
-        builder.add_clear(header_size + (raw - protect));
-        builder
-            .add_protected(protect)
-            .expect("protected を積めること");
-        let subsamples = builder.finish(frame_size).expect("合計が合うこと");
+        // uncompressed header 14 バイト + payload 20 バイト = 34 バイト。
+        // 保護区間はフレーム末尾に固定するため、後ろから 16 バイトが protected になる
+        let sample = build_keyframe(16, 16, &[0xbb; 20]);
+        assert_eq!(sample.len(), 34, "header と payload の合計であること");
+        let mut context = Vp9SubsampleContext::new();
+        let subsamples = context.subsamples(&sample).expect("subsample を作れること");
         assert_eq!(
             subsamples,
             vec![Subsample {
-                bytes_of_clear_data: 34,
+                bytes_of_clear_data: 18,
                 bytes_of_protected_data: 16,
             }],
-            "clear 34 バイトの後に protected 16 バイトを置くこと"
+            "clear 18 バイトの後に protected 16 バイトを置くこと"
         );
     }
 

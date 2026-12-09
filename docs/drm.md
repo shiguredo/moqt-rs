@@ -13,15 +13,15 @@ MP4 ファイルを入力にするのではなく、通常の配信経路の中�
 - CLI に `--packaging locmaf` を追加し、カメラ / 疑似キャプチャ / MP4 再エンコードの入力で使えるようにする
 - 保護方式は `cenc` (AES-128-CTR) とする
 - 鍵方式は ClearKey とし、鍵は CLI の `--clear-key KID:KEY` で渡す
-- 音声は full-sample 暗号化、映像は NAL 単位の subsample 暗号化とする
-- 映像の対応コーデックは H.264 / H.265 とする
+- 音声は full-sample 暗号化、映像はコーデックごとの単位で subsample 暗号化する (H.264 / H.265 は NAL 単位、AV1 はタイル単位、VP9 はフレーム単位)
+- 映像の対応コーデックは H.264 / H.265 / AV1 / VP9 とする (VP8 は除く)
 - 暗号化と復号は新しい共有クレート `crates/moq-cenc` に置く
 - `moq-sub` は保護された LOCMAF の track を復号して再生する
 - `--drm` は追加しない。既存の `--drm-system` は入力の保護方式を表すため、出力の暗号化と混ぜない
 
 ## 実装状況
 
-- `crates/moq-cenc` は実装済みである。AES-128-CTR のサンプル暗号化と復号、8 / 16 バイト IV、subsample をまたぐ CTR、H.264 / H.265 の NAL subsample、AV1 のタイル境界、VP9 の superframe と uncompressed header の解析、ClearKey の `pssh`、`tenc`、`encv` / `enca` の組み立てを持つ。テストは 53 件通過している
+- `crates/moq-cenc` は実装済みである。AES-128-CTR のサンプル暗号化と復号、8 / 16 バイト IV、subsample をまたぐ CTR、H.264 / H.265 の NAL subsample、AV1 のタイル境界、VP9 の superframe と uncompressed header の解析、ClearKey の `pssh`、`tenc`、`encv` / `enca` の組み立てを持つ。これらの処理のテストを持つ
 - `moq-pub` のライブ LOCMAF は実装済みである。`--packaging locmaf` と `--clear-key` を追加し、カメラ / 疑似キャプチャ / `--input-mp4` / `--input-mp4-reencode` から `LocmafChunk` を組み立てる
 - 映像は H.264 / H.265 / AV1 / VP9 の subsample、音声は full-sample で暗号化する。保護された sample entry と `pssh` を持つ init segment をカタログの inline の `initDataList` に載せ、`contentProtections` と `contentProtectionRefIDs` も組み立てる
 - `moq-sub` の保護 LOCMAF の復号は実装済みである。`--clear-key KID:KEY` を繰り返し指定でき、`tenc.default_KID` に一致する鍵で映像の subsample と音声の full-sample を復号して再生する。復号は codec に依存せず、`senc` の subsample map だけで動く。復号した sample は録画に使わず、録画は暗号化されたまま fragmented MP4 に書く
@@ -178,19 +178,31 @@ CLI では `KID:KEY` の形式で受け取る。
 
 構成:
 
+- `lib.rs`
+  - 公開モジュールの宣言
 - `key.rs`
   - `ClearKey` (KID と鍵)
   - `KID:KEY` のパースと検証
   - 鍵を伏せる `Debug`
 - `cenc.rs`
-  - `ProtectionScheme` (`Cenc` だけを実装し、`Cbcs` は明示的に拒否する)
-  - `TrackEncryption` (`tenc` の既定値)
+  - `TrackEncryption` (`tenc` の既定値。保護方式は `cenc` 固定)
+  - subsample の clear / protected の組み立て (`subsample.rs`)
   - `SampleEncryption` (per-sample IV と subsample map)
   - IV の展開、AES-128-CTR の暗号化と復号
 - `nal.rs`
   - H.264 / H.265 の長さプレフィックス付き NAL の走査
   - VCL / 非 VCL の判定
   - subsample map の組み立て
+- `av1.rs`
+  - AV1 の OBU とタイル境界の走査
+  - subsample map の組み立て
+- `vp9.rs`
+  - VP9 の superframe と uncompressed header の走査
+  - subsample map の組み立て
+- `bit.rs`
+  - AV1 / VP9 の uncompressed header を読むビット単位の reader
+- `subsample.rs`
+  - codec ごとの解析結果から subsample map を組み立て、clear のマージと `BytesOfClearData` / `BytesOfProtectedData` の上限を扱う
 - `mp4.rs`
   - `tenc` / `sinf` / `schm` / `schi` の組み立て
   - 平文の sample entry から `encv` / `enca` への変換
@@ -208,7 +220,7 @@ CLI では `KID:KEY` の形式で受け取る。
 
 #### init segment
 
-CMAF Header (`ftyp` + `moov`) は、既存の `cmaf_packaging::init_segment` と同じ方法で組み立てる。
+CMAF Header (`ftyp` + `moov`) は、既存の `cmaf_packaging::init_segment_with_pssh` と同じ方法で組み立てる。
 `Fmp4SegmentMuxer` に sample entry と timescale を渡して `ftyp` + `moov` を得る。
 
 暗号化する場合は、次の順で保護する。
@@ -296,7 +308,7 @@ CMAF Header (`ftyp` + `moov`) は、既存の `cmaf_packaging::init_segment` と
 ### 動画の subsample
 
 CENC では、NAL 構造の動画は full-sample 暗号化ではなく subsample 暗号化を使う。
-今回の実装は H.264 / H.265 を対象にする。
+今回の実装は H.264 / H.265 / AV1 / VP9 を対象にする (VP8 は除く)。
 
 H.264:
 
@@ -408,20 +420,24 @@ VP8 / VP9 binding は VP8 も subsample 暗号化の対象と書くが、VP8 の
 
 ### 映像のコーデック設定
 
-`moq-sub` の `decode_cmaf_init_segment` は、保護された `Encv` から内側の codec の 4CC だけを確認し、`video_config` を `None` にしている。
-H.264 / H.265 を復号して再生するには、`Encv` の `unknown_boxes` から `avcC` / `hvcC` を取り出す必要がある。
+`moq-sub` の `decode_cmaf_init_segment` は、保護された `Encv` から内側の codec の 4CC を `frma` で判定し、保護されていない sample entry と同じ検査を行う。
 
-- `frma` が `avc1` の場合は `AvccBox` を探し、SPS / PPS を確認する
-- `frma` が `hvc1` / `hev1` の場合は `HvccBox` を探し、VPS / SPS / PPS を確認する
-- `frma` が `av01` / `vp08` / `vp09` の場合は従来どおり `None` にする
+- `frma` が `avc1` の場合は `Encv` の子ボックスから `avcC` を取り出し、SPS / PPS を確認してレコード本体を `video_config` に保持する
+- `frma` が `hvc1` / `hev1` の場合は子ボックスから `hvcC` を取り出し、VPS / SPS / PPS を確認してレコード本体を `video_config` に保持する
+- `frma` が `av01` / `vp08` / `vp09` の場合は `video_config` を `None` にする
+- これらの検査は鍵の有無や復号の可否に関係なく起動時に常に行い、満たさない場合は起動を失敗させる
 
-音声の Opus は、カタログの samplerate と channelConfig からデコーダを作れるため、`dOps` の取り出しは今回の必須要件にしない。
-ただし、録画と整合させるために `dOps` を読む実装は後続で追加できる。
+音声の Opus は、保護されていない `Opus` entry の `dOps` から OpusHead を組み立て、カタログの samplerate / channelConfig と照合する。
+保護された `Enca` は `frma` で内側の codec だけを判定し、OpusHead は組み立てない (デコーダはカタログの値から作る)。
 
 ### 再生の可否
 
-現在の `moq-sub` は、保護された track ではデコーダを作らない分岐を持っている。
-この分岐を「鍵があり、scheme が `cenc` で、コーデックが復号可能ならデコーダを作る」に変える。
+`moq-sub` は保護された track でも、次のすべてを満たすときだけデコーダを作る。
+
+- `tenc.default_KID` に一致する鍵が `--clear-key` で渡されている
+- `tenc.scheme_type` が `cenc` である
+
+復号は codec に依存せず、`senc` の subsample map だけで動く。
 
 対象となる箇所:
 
@@ -469,8 +485,8 @@ H.264 / H.265 を復号して再生するには、`Encv` の `unknown_boxes` か
 - `--clear-key` は `--packaging locmaf` と併用したときだけ有効にする
 - `--clear-key` と `--drm-system` / `--drm-cert-url` は併用できない
 - `--clear-key` と `--drm-la-url` は併用できる
-- 入力の映像コーデックが H.264 / H.265 以外の場合、`--clear-key` を指定するとエラー
-- 入力の音声コーデックが Opus / AAC 以外の場合、`--clear-key` を指定するとエラー
+- 入力の映像コーデックが VP8 の場合、`--clear-key` を指定するとエラーになる。AV1 / H.264 / H.265 / VP9 を受け付ける。`--input-mp4` は入力ファイルのコーデックを CLI で判定できないため、暗号化が有効なときに限り、sample entry が対応外なら起動時にエラーになる。なお `--input-mp4` の VP8 / VP9 は MP4 の読み込み時点で「対応していない映像コーデック」として拒否される
+- 音声は Opus / AAC-LC のどちらも 1 フレーム全体を protected にし、コーデックによる分岐や検証は無い
 - `--packaging locmaf` で `--clear-key` を指定しない場合は、従来どおり平文の LOCMAF を配信する
 
 使用例 (macOS で映像も暗号化する場合):
@@ -518,59 +534,6 @@ cargo run -p moq-sub -- \
 - 鍵は `Debug` でも伏せる
 - 鍵が argv に残ることを help と README に書く
 
-## 実装計画
-
-### フェーズ 1: moq-cenc
-
-- `crates/moq-cenc` を workspace に追加する
-- ClearKey のパースと検証を実装する
-- AES-128-CTR の暗号化と復号を実装する
-- H.264 / H.265 の NAL 走査と subsample map の組み立てを実装する
-- AV1 の OBU とタイル境界、VP9 の superframe と uncompressed header の走査と subsample map の組み立てを実装する
-- 平文の sample entry から `encv` / `enca` への変換を実装する
-- ClearKey の `pssh` と `tenc` の組み立てを実装する
-- 既知のテストベクタと往復テストを追加する
-
-### フェーズ 2: ライブ LOCMAF publisher
-
-- `crates/moq-pub/src/locmaf_packaging.rs` を追加する
-- エンコーダ出力から `LocmafChunk` を作る
-- 既存の `send_locmaf_input` / `send_locmaf_audio_input` に接続する
-- 保護された init segment を組み立てる
-- カタログを `locmaf` packaging で確定する
-- `--packaging locmaf` を追加する
-
-### フェーズ 3: 暗号化の配線
-
-- `--clear-key` を追加し、検証を実装する
-- 映像と音声のサンプルを暗号化する
-- `LocmafCenc` を組み立てる
-- カタログの `contentProtections` と `contentProtectionRefIDs` を組み立てる
-
-### フェーズ 4: moq-sub
-
-- `--clear-key` を追加する
-- `Encv` から `avcC` / `hvcC` を取り出す
-- 鍵と scheme を照合し、復号の可否を決める
-- デコード直前にサンプルを復号する
-- 録画には暗号化されたデータを渡す
-- 復号失敗時のフォールバックを実装する
-
-### フェーズ 5: テストとドキュメント
-
-- e2e テストを追加する
-- `moq-pub` / `moq-sub` の README を更新する
-- `docs/msf.md` の「暗号化と復号は範囲外」という記述を更新する
-
-### フェーズ 6: 将来
-
-- `cbcs` の暗号化と復号
-- 音声 Group を映像の GOP に揃える
-- cmaf packaging の暗号化と復号
-- ライセンスサーバーと EME
-- LOC から CMAF を作るゲートウェイ
-- 正確なスライスヘッダ解析による clear 範囲の最適化
-
 ## テスト
 
 ### 既知のテストベクタ
@@ -596,19 +559,22 @@ cargo run -p moq-sub -- \
 
 ### E2E
 
-- `--fake-capture-device --packaging locmaf --video-codec h264` で
-  H.264 と Opus を配信する
-- `moq-sub --clear-key` で受信し、映像と音声のフレームがデコードされることを確かめる
-- 録画した MP4 が CENC の `tenc` と `pssh` を持つことを確かめる
-- 映像のデコードは macOS だけで実行する
-- 音声は Opus を使い、対応プラットフォームで実行する
+relay を介したライブ LOCMAF の ClearKey 往復を 2 本のテストで検証する。
 
-既存の保護トラックのテストは、鍵を渡さない場合の「録画だけ」の挙動を引き続き検証する。
-鍵を渡した場合のテストを新しく追加する。
+- `publish_and_subscribe_live_locmaf_clearkey_video_roundtrip`
+  - `--fake-capture-device --no-audio --packaging locmaf --video-codec vp9` で VP9 の映像を暗号化して配信する
+  - `moq-sub --clear-key` で受信し、復号した映像フレームがデコードされることを確かめる
+  - 暗号化された sample が fragmented MP4 に保存されることを確かめる
+- `publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip`
+  - `--fake-capture-device --no-video --packaging locmaf` で Opus の音声を暗号化して配信する
+  - `moq-sub --clear-key` で受信し、復号した音声フレームがデコードされることを確かめる
+  - 暗号化された sample が fragmented MP4 に保存されることを確かめる
+
+既存の保護 LOCMAF の 2 テスト (映像と音声) は、鍵を渡さない場合の「録画だけ」の挙動を引き続き検証する。
 
 ## 制約と未解決事項
 
-- 映像のエンコードと再生は macOS に限られる。H.264 / H.265 のエンコーダとデコーダが macOS の Video Toolbox に依存しているためである
+- H.264 / H.265 の映像のエンコードと再生は macOS に限られる。これらのエンコーダとデコーダが macOS の Video Toolbox に依存しているためである。AV1 と VP9 は macOS 以外の対応プラットフォームでも動く
 - 音声は Opus / AAC を full-sample で暗号化する。AAC の再生も macOS に限られる
 - 映像の H.264 / H.265 の clear 範囲は、長さプレフィックスに続く NAL の先頭 32 バイト固定である。スライスヘッダの終端を厳密に求める最適化は未実装である。AV1 と VP9 はそれぞれのバインディングの規則どおりに clear 範囲を求める
 - VP8 の暗号化と復号は未対応である。VP9 binding が VP8 の clear 範囲を定めておらず、参照実装も subsample 暗号化を行っていないためである

@@ -1080,8 +1080,10 @@ name = "pbt"
 version = "0.0.0"
 dependencies = [
  "happy-eyeballs",
+ "moq-cenc",
  "noprop",
  "shiguredo_moqt",
+ "shiguredo_mp4",
 ]
 
 [[package]]

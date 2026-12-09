@@ -366,4 +366,4 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 ## 未対応
 
 - §9 / §10 (Log / Metrics track)：payload codec (`msf::log` / `msf::metrics`) は実装済み。publishTracks への配置、role の MUST ペア検証、example への統合は未実装
-- §4.4 (Content protection and encryption)：catalog の signaling と、ライブ LOCMAF の ClearKey / CENC による暗号化・復号を実装する。`cbcs`、VP8 / VP9 / AV1 の暗号化、ブラウザ EME、ライセンスサーバーは未実装
+- §4.4 (Content protection and encryption)：catalog の signaling と、ライブ LOCMAF の ClearKey / CENC による暗号化と復号を実装済みである。未実装なのは `cbcs`、VP8 の暗号化、ブラウザ EME、ライセンスサーバーである

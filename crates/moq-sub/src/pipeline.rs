@@ -1095,16 +1095,16 @@ const CLEAR_KEY_SYSTEM_ID: &str = "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b";
 ///
 /// 復号に失敗した track は `failed` を立て、以後は録画だけを続ける。ログは最初の失敗の
 /// 1 回だけ出し、同じ track の sample が届くたびに繰り返さない。状態は track ごとに 1 つ
-/// 作り、同じ track を読むすべての受信経路 (subgroup stream、FETCH 応答、datagram) で
-/// 共有する。
-#[derive(Debug, Clone)]
+/// 作り、同じ track を読むすべての受信経路 (subgroup stream、FETCH 応答) で共有する。
+/// LOCMAF の Object は datagram では受け付けず破棄するため、datagram 経路とは共有しない。
+#[derive(Debug)]
 struct CencDecryption {
     /// サンプルの復号に使う鍵
     key: ClearKey,
     /// `tenc` の既定値 (scheme は `cenc`)
     track: TrackEncryption,
     /// 復号に失敗したか
-    failed: Arc<std::sync::atomic::AtomicBool>,
+    failed: std::sync::atomic::AtomicBool,
 }
 
 impl CencDecryption {
@@ -1113,7 +1113,7 @@ impl CencDecryption {
         Self {
             key,
             track,
-            failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            failed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1143,19 +1143,12 @@ impl CencDecryption {
 /// per-sample の暗号化情報を `moq-cenc` の型へ写す
 ///
 /// `cenc` は per-sample IV を必須とし、sample ごとの KID は `tenc.default_KID` と同じで
-/// なければならない。`cbcs` の constant IV は復号の対象外であり、IV が空になるため
-/// ここで拒否する。
+/// なければならない。IV の長さは [`decrypt_sample`] が `tenc.default_per_sample_IV_size`
+/// と照合するため、ここでは検査しない。
 fn cenc_sample_encryption(
     info: &SampleEncryptionInfo,
     track: &TrackEncryption,
 ) -> std::result::Result<CencSampleEncryption, String> {
-    if info.iv.len() != usize::from(track.per_sample_iv_size) {
-        return Err(format!(
-            "the sample IV size {} does not match tenc default_per_sample_IV_size {}",
-            info.iv.len(),
-            track.per_sample_iv_size
-        ));
-    }
     if info.kid.is_some_and(|kid| kid != track.kid) {
         return Err(
             "the sample uses a per-sample KID which differs from tenc.default_KID".to_string(),
@@ -1193,6 +1186,15 @@ fn log_decryption_failure(decryption: Option<&CencDecryption>, kind: &str, reaso
             "Failed to decrypt a protected {kind} sample; recording without playback: {reason}"
         );
     }
+}
+
+/// 保護された track を復号して再生できるかを返す
+///
+/// 保護されていない track はそのまま再生する。保護された track は鍵があり `cenc` で
+/// 復号できるときだけ再生する。復号に失敗した track は以後の sample を復号しないため
+/// 再生しない ([`CencDecryption::is_failed`] を参照)。
+fn decryption_enabled(protected: bool, decryption: Option<&CencDecryption>) -> bool {
+    !protected || decryption.is_some_and(|decryption| !decryption.is_failed())
 }
 
 /// カタログから取得したビデオトラック情報
@@ -1238,7 +1240,7 @@ struct VideoTrackInfo {
 impl VideoTrackInfo {
     /// 復号して再生できるか
     fn decodable(&self) -> bool {
-        !self.protected || self.decryption.is_some()
+        decryption_enabled(self.protected, self.decryption.as_deref())
     }
 }
 
@@ -1263,7 +1265,7 @@ struct AudioTrackInfo {
 impl AudioTrackInfo {
     /// 復号して再生できるか
     fn decodable(&self) -> bool {
-        !self.protected || self.decryption.is_some()
+        decryption_enabled(self.protected, self.decryption.as_deref())
     }
 }
 
@@ -1352,14 +1354,8 @@ impl MediaTrackSetup {
     /// 復号できるときだけ再生する。復号に失敗した track は以後の sample を復号しないため
     /// 再生しない ([`CencDecryption::is_failed`] を参照)。
     fn video_decoding_enabled(&self) -> bool {
-        match self.init.as_ref() {
-            None => true,
-            Some(track) if !track.is_protected() => true,
-            Some(_) => self
-                .decryption
-                .as_ref()
-                .is_some_and(|decryption| !decryption.is_failed()),
-        }
+        let protected = self.init.as_ref().is_some_and(|track| track.is_protected());
+        decryption_enabled(protected, self.decryption.as_deref())
     }
 }
 
@@ -11548,10 +11544,7 @@ fn resolve_clear_key_decryption(
     clear_keys: &[ClearKey],
 ) -> std::result::Result<Arc<CencDecryption>, String> {
     if !matches!(track.packaging, MsfPackaging::Locmaf) {
-        return Err(
-            "CENC decryption is implemented for LOCMAF tracks only (the cmaf track is recorded as is)"
-                .to_string(),
-        );
+        return Err("CENC decryption is implemented for LOCMAF tracks only".to_string());
     }
     if scheme != "cenc" {
         return Err(format!(

@@ -71,14 +71,16 @@ impl AudioCodec {
 ///
 /// draft-ietf-moq-msf-02 §5.2.4 (Packaging) と draft-ietf-moq-cmsf-01 §3.5.1
 /// (CMAF packaging type) のうち、この publisher が `--packaging` で選べる値である。
-/// LOCMAF は `--input-cmaf` / `--input-cmaf-audio` が固定するため、この値集合には含めない。
+/// `Locmaf` はライブ入力から LOCMAF を組み立てるときに選ぶ。`--input-cmaf` /
+/// `--input-cmaf-audio` も LOCMAF を固定するが、そちらの入力とは排他であり、`--packaging`
+/// の指定と併用できない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Packaging {
     /// LOC packaging
     Loc,
     /// CMAF packaging (draft-ietf-moq-cmsf-01)
     Cmaf,
-    /// LOCMAF packaging (draft-einarsson-moq-locmaf-02)
+    /// ライブ入力から LOCMAF を組み立てる packaging (draft-einarsson-moq-locmaf-02)
     Locmaf,
 }
 
@@ -262,7 +264,9 @@ pub struct Config {
     ///
     /// `--packaging` の指定、無ければ `loc` である。`cmaf` では Object に 1 sample 分の
     /// CMAF chunk (moof + mdat) を載せ、カタログに init segment を inline の
-    /// initDataList entry として載せる (draft-ietf-moq-cmsf-01 §3.1 / §3.3)。
+    /// initDataList entry として載せる (draft-ietf-moq-cmsf-01 §3.1 / §3.3)。`locmaf` では
+    /// 同じ 1 sample を LOCMAF の Object として載せ、CMAF Header をカタログの
+    /// initDataList に載せる (draft-einarsson-moq-locmaf-02 §5)。
     pub packaging: Packaging,
 }
 
@@ -1009,8 +1013,9 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         }
         // 映像の CENC は H.264 / H.265 / AV1 / VP9 の subsample 暗号化に対応する。
         // VP8 は VP9 binding が clear 範囲を定めておらず、参照実装も full-sample 暗号化の
-        // ままであるため対象外とする。`--input-mp4` のパススルーは入力ファイルの
-        // コーデックを使うため CLI では判定できず、暗号化の時点で英語のエラーになる
+        // ままであるため対象外とする。`--input-mp4` のパススルーは入力ファイルのコーデック
+        // を使うため CLI では判定できない。対応していないコーデックの MP4 は、起動時の
+        // 読み込みで unsupported video codec のエラーになる
         if clear_key.is_some()
             && video_enabled
             && input_mp4.is_none()

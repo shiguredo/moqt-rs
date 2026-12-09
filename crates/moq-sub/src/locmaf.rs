@@ -391,26 +391,22 @@ fn extract_codec_configuration(
                 if !codec.starts_with("avc1") {
                     return Err(codec_mismatch(track_id, "avc1", codec));
                 }
-                if entry.avcc_box.sps_list.is_empty() || entry.avcc_box.pps_list.is_empty() {
-                    return Err(CmafTrackError::new(format!(
-                        "the avcC box for trak {track_id} does not contain SPS and PPS"
-                    )));
-                }
-                Ok((Some(encoded_box_body(&entry.avcc_box)?), None))
+                Ok((
+                    Some(avcc_record(&entry.avcc_box, track_id, "the avcC box")?),
+                    None,
+                ))
             }
             SampleEntry::Hvc1(entry) => {
                 if !codec.starts_with("hvc1") {
                     return Err(codec_mismatch(track_id, "hvc1", codec));
                 }
-                check_hevc_parameter_sets(&entry.hvcc_box, track_id)?;
-                Ok((Some(encoded_box_body(&entry.hvcc_box)?), None))
+                Ok((Some(hvcc_record(&entry.hvcc_box, track_id)?), None))
             }
             SampleEntry::Hev1(entry) => {
                 if !codec.starts_with("hev1") {
                     return Err(codec_mismatch(track_id, "hev1", codec));
                 }
-                check_hevc_parameter_sets(&entry.hvcc_box, track_id)?;
-                Ok((Some(encoded_box_body(&entry.hvcc_box)?), None))
+                Ok((Some(hvcc_record(&entry.hvcc_box, track_id)?), None))
             }
             SampleEntry::Av01(_) => {
                 if !codec.starts_with("av01") {
@@ -434,7 +430,8 @@ fn extract_codec_configuration(
             }
             SampleEntry::Encv(entry) => {
                 // 保護された sample entry は内側の codec を `frma` から判定する
-                // (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-01 §4.2)。
+                // (ISO/IEC 14496-12:2022 §8.12.1 / §8.12.3 (frma) /
+                // draft-ietf-moq-cmsf-01 §4.2)。
                 let inner = protected_inner_codec(TrackRole::Video, &entry.sinf_box, track_id)?;
                 if !catalog_codec_matches(&inner, codec) {
                     return Err(codec_mismatch(
@@ -459,12 +456,14 @@ fn extract_codec_configuration(
                                 "failed to decode the avcC box of the protected sample entry for trak {track_id}: {e}"
                             ))
                         })?;
-                        if avcc_box.sps_list.is_empty() || avcc_box.pps_list.is_empty() {
-                            return Err(CmafTrackError::new(format!(
-                                "the avcC box of the protected sample entry for trak {track_id} does not contain SPS and PPS"
-                            )));
-                        }
-                        Ok((Some(encoded_box_body(&avcc_box)?), None))
+                        Ok((
+                            Some(avcc_record(
+                                &avcc_box,
+                                track_id,
+                                "the avcC box of the protected sample entry",
+                            )?),
+                            None,
+                        ))
                     }
                     b"hvc1" | b"hev1" => {
                         let bytes = unknown_box_bytes(
@@ -478,8 +477,7 @@ fn extract_codec_configuration(
                                 "failed to decode the hvcC box of the protected sample entry for trak {track_id}: {e}"
                             ))
                         })?;
-                        check_hevc_parameter_sets(&hvcc_box, track_id)?;
-                        Ok((Some(encoded_box_body(&hvcc_box)?), None))
+                        Ok((Some(hvcc_record(&hvcc_box, track_id)?), None))
                     }
                     // AV1 は payload 内の Sequence Header OBU で初期化し、VP8 / VP9 は codec
                     // 固有の設定を持たないため、保護されていない track と同じく `None` にする
@@ -536,9 +534,9 @@ fn extract_codec_configuration(
 
 /// 保護された sample entry の `frma` が指す元の codec の 4CC を返す
 ///
-/// draft-ietf-moq-cmsf-01 §4.2 / ISO/IEC 14496-12 8.12.1: 保護された sample entry は
-/// `sinf` の `frma` に保護される前の sample entry の 4CC を持つ。role に対応しない 4CC は
-/// 受け付けない。
+/// draft-ietf-moq-cmsf-01 §4.2 / ISO/IEC 14496-12:2022 §8.12.1 / §8.12.3 (frma):
+/// 保護された sample entry は `sinf` の `frma` に保護される前の sample entry の 4CC を
+/// 持つ。role に対応しない 4CC は受け付けない。
 fn protected_inner_codec(
     role: TrackRole,
     sinf_box: &SinfBox,
@@ -702,6 +700,29 @@ fn check_hevc_parameter_sets(hvcc: &HvccBox, track_id: u32) -> Result<(), CmafTr
         )));
     }
     Ok(())
+}
+
+/// avcC を検査し、デコーダへ渡すレコード本体を返す
+///
+/// SPS / PPS を持たない avcC ではデコーダを初期化できないため拒否する。`origin` は
+/// エラーメッセージに出す box の出所であり、保護されていない sample entry では
+/// "the avcC box"、`encv` の子ボックスでは "the avcC box of the protected sample entry"
+/// を渡す。
+fn avcc_record(avcc_box: &AvccBox, track_id: u32, origin: &str) -> Result<Vec<u8>, CmafTrackError> {
+    if avcc_box.sps_list.is_empty() || avcc_box.pps_list.is_empty() {
+        return Err(CmafTrackError::new(format!(
+            "{origin} for trak {track_id} does not contain SPS and PPS"
+        )));
+    }
+    encoded_box_body(avcc_box)
+}
+
+/// hvcC を検査し、デコーダへ渡すレコード本体を返す
+///
+/// VPS / SPS / PPS を持たない hvcC ではデコーダを初期化できないため拒否する。
+fn hvcc_record(hvcc_box: &HvccBox, track_id: u32) -> Result<Vec<u8>, CmafTrackError> {
+    check_hevc_parameter_sets(hvcc_box, track_id)?;
+    encoded_box_body(hvcc_box)
 }
 
 /// `unknown_boxes` にある指定の box を box header 付きのバイト列として返す
@@ -3752,8 +3773,8 @@ mod protected_tests {
 
     /// `frma` の codec が catalog の codec と一致しない入力を拒否すること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.2 / ISO/IEC 14496-12 8.12.1: 保護された sample entry の
-    /// 内側の codec は `frma` が指す。
+    /// draft-ietf-moq-cmsf-01 §4.2 / ISO/IEC 14496-12:2022 §8.12.1 / §8.12.3 (frma):
+    /// 保護された sample entry の内側の codec は `frma` が指す。
     #[test]
     fn protected_init_segment_rejects_a_codec_mismatch() {
         let entry = protected_vp8_sample_entry(*b"cenc", tenc_box(16, None, None));

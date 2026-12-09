@@ -82,12 +82,15 @@ pub(crate) fn audio_sample_duration(
     u32::try_from(duration.max(1)).unwrap_or(u32::MAX)
 }
 
-/// sample entry から init segment (ftyp + moov) を組み立てる
+/// sample entry と pssh から init segment (ftyp + moov) を組み立てる
 ///
 /// `Fmp4SegmentMuxer` を作り、最初の sample を 1 度だけ
 /// [`Fmp4SegmentMuxer::create_media_segment_metadata`] に渡して sample entry と timescale を
 /// 学習させ、[`Fmp4SegmentMuxer::init_segment_bytes`] で init segment を得る。このとき返る
 /// media segment は使わない。
+///
+/// `pssh_boxes` が空なら pssh を載せない。保護された LOCMAF の init segment は、`moov` に
+/// ClearKey の pssh を持つ。
 ///
 /// `SegmentMuxerOptions::cmaf` は指定しない。CMAF 本体 (ISO/IEC 23000-19) が一次資料に
 /// 無く、CMAF Header の brand 要件を確認できないため、既定の ftyp (`iso5`) のまま送る。
@@ -96,13 +99,6 @@ pub(crate) fn audio_sample_duration(
 ///
 /// `timescale` が 0、`entry` が未知の sample entry である、または muxer が init segment を
 /// 組み立てられない場合にエラーになる。
-pub(crate) fn init_segment(entry: &SampleEntry, timescale: u32) -> Result<Vec<u8>> {
-    init_segment_with_pssh(entry, timescale, Vec::new())
-}
-
-/// sample entry と pssh から init segment (ftyp + moov) を組み立てる
-///
-/// 保護された LOCMAF の init segment は、`moov` に ClearKey の pssh を持つ。
 pub(crate) fn init_segment_with_pssh(
     entry: &SampleEntry,
     timescale: u32,
@@ -780,7 +776,8 @@ mod tests {
             audio_entry(AudioCodec::Aac),
         ] {
             let entry_name = format!("{entry:?}");
-            let init = init_segment(&entry, 1_000_000).expect("init segment を構築できること");
+            let init = init_segment_with_pssh(&entry, 1_000_000, Vec::new())
+                .expect("init segment を構築できること");
             let mut demuxer = Fmp4SegmentDemuxer::new();
             demuxer
                 .handle_init_segment(&init)
@@ -877,7 +874,8 @@ mod tests {
     #[test]
     fn cmaf_chunk_marks_non_keyframes_as_non_sync_samples() {
         let entry = video_entry(VideoCodec::Vp8);
-        let init = init_segment(&entry, 90_000).expect("init segment を構築できること");
+        let init = init_segment_with_pssh(&entry, 90_000, Vec::new())
+            .expect("init segment を構築できること");
         let mut demuxer = Fmp4SegmentDemuxer::new();
         demuxer
             .handle_init_segment(&init)
@@ -960,7 +958,8 @@ mod tests {
     #[test]
     fn cmaf_chunk_keeps_tfdt_monotonic() {
         let entry = video_entry(VideoCodec::Vp8);
-        let init = init_segment(&entry, 1_000_000).expect("init segment を構築できること");
+        let init = init_segment_with_pssh(&entry, 1_000_000, Vec::new())
+            .expect("init segment を構築できること");
         let mut demuxer = Fmp4SegmentDemuxer::new();
         demuxer
             .handle_init_segment(&init)

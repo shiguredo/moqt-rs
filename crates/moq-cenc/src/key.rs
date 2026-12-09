@@ -40,7 +40,7 @@ impl ClearKey {
             ));
         }
         let kid = parse_kid(kid)?;
-        let key = parse_hex_16(key, "KEY")?;
+        let key = parse_hex_16(key, HexField::Key)?;
         Ok(Self { kid, key })
     }
 
@@ -95,29 +95,49 @@ fn parse_kid(value: &str) -> Result<[u8; 16]> {
                 hex.push(char::from(*byte));
             }
         }
-        return parse_hex_16(&hex, "KID");
+        return parse_hex_16(&hex, HexField::Kid);
     }
-    parse_hex_16(value, "KID")
+    parse_hex_16(value, HexField::Kid)
+}
+
+/// 16 進数として解釈するフィールド
+///
+/// KID と KEY で長さと 16 進数のエラーメッセージが異なるため、文字列ではなく型で区別する。
+#[derive(Debug, Clone, Copy)]
+enum HexField {
+    /// KID
+    Kid,
+    /// コンテンツ鍵
+    Key,
+}
+
+impl HexField {
+    /// 桁数が不正なときのメッセージを返す
+    fn length_error(self) -> &'static str {
+        match self {
+            Self::Kid => "KID must be 32 hexadecimal digits (a hyphenated KID is also accepted)",
+            Self::Key => "KEY must be 32 hexadecimal digits",
+        }
+    }
+
+    /// 16 進数でない文字が含まれるときのメッセージを返す
+    fn hex_error(self) -> &'static str {
+        match self {
+            Self::Kid => "KID must be hexadecimal",
+            Self::Key => "KEY must be hexadecimal",
+        }
+    }
 }
 
 /// 32 桁の 16 進数を 16 バイトに変換する
-fn parse_hex_16(value: &str, label: &'static str) -> Result<[u8; 16]> {
+fn parse_hex_16(value: &str, field: HexField) -> Result<[u8; 16]> {
     if value.len() != 32 {
-        return Err(Error::InvalidKey(match label {
-            "KID" => "KID must be 32 hexadecimal digits (a hyphenated KID is also accepted)",
-            _ => "KEY must be 32 hexadecimal digits",
-        }));
+        return Err(Error::InvalidKey(field.length_error()));
     }
     let mut bytes = [0u8; 16];
     for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        let high = hex_value(pair[0]).ok_or(Error::InvalidKey(match label {
-            "KID" => "KID must be hexadecimal",
-            _ => "KEY must be hexadecimal",
-        }))?;
-        let low = hex_value(pair[1]).ok_or(Error::InvalidKey(match label {
-            "KID" => "KID must be hexadecimal",
-            _ => "KEY must be hexadecimal",
-        }))?;
+        let high = hex_value(pair[0]).ok_or(Error::InvalidKey(field.hex_error()))?;
+        let low = hex_value(pair[1]).ok_or(Error::InvalidKey(field.hex_error()))?;
         bytes[index] = (high << 4) | low;
     }
     Ok(bytes)

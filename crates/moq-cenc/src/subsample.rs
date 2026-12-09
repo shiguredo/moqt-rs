@@ -1,12 +1,18 @@
 //! subsample map の組み立て
 //!
-//! `senc` / `saiz` に載せる subsample の列は、`BytesOfClearData` が u16、
-//! `BytesOfProtectedData` が u32 である (ISO/IEC 23001-7:2023 8.1.2)。codec ごとの
-//! 解析結果をこの型に積むことで、フィールド幅の扱いと clear のマージを 1 箇所に閉じ込める。
+//! ISO/IEC 23001-7 の `senc` / `saiz` が持つ subsample 構造では、`BytesOfClearData` が
+//! u16、`BytesOfProtectedData` が u32 である。codec ごとの解析結果をこの型に積むことで、
+//! フィールド幅の扱いと clear のマージを 1 箇所に閉じ込める。
 
 use shiguredo_mp4::boxes::Subsample;
 
 use crate::error::{Error, Result};
+
+/// AES のブロック長
+///
+/// CENC の subsample は AES のブロック境界に揃える。AV1 と VP9 の binding が要求する
+/// 保護区間の整列にもこの値を使う。
+pub(crate) const AES_BLOCK_SIZE: usize = 16;
 
 /// subsample map を組み立てる
 ///
@@ -56,10 +62,8 @@ impl SubsampleBuilder {
         }
         let clear =
             u16::try_from(self.accumulated_clear).expect("accumulated_clear is at most u16::MAX");
-        let protected = u32::try_from(protected).map_err(|_| Error::InvalidSubsamples {
-            expected: protected,
-            actual: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
-        })?;
+        let protected =
+            u32::try_from(protected).map_err(|_| Error::ProtectedSizeTooLarge(protected))?;
         self.subsamples.push(Subsample {
             bytes_of_clear_data: clear,
             bytes_of_protected_data: protected,
@@ -84,14 +88,16 @@ impl SubsampleBuilder {
             });
             self.accumulated_clear = 0;
         }
-        let total: usize = self
-            .subsamples
-            .iter()
-            .map(|subsample| {
-                usize::from(subsample.bytes_of_clear_data)
-                    + usize::try_from(subsample.bytes_of_protected_data).unwrap_or(usize::MAX)
-            })
-            .sum();
+        let mut total = 0usize;
+        for subsample in &self.subsamples {
+            let clear = usize::from(subsample.bytes_of_clear_data);
+            let protected = usize::try_from(subsample.bytes_of_protected_data)
+                .map_err(|_| Error::SubsampleRangeOverflow)?;
+            total = total
+                .checked_add(clear)
+                .and_then(|value| value.checked_add(protected))
+                .ok_or(Error::SubsampleRangeOverflow)?;
+        }
         if total != sample_len {
             return Err(Error::InvalidSubsamples {
                 expected: sample_len,
@@ -195,6 +201,25 @@ mod tests {
         assert!(
             builder.finish(8).is_err(),
             "サンプルを覆い切らない subsample を拒否すること"
+        );
+    }
+
+    /// u32 を超える protected の範囲を拒否すること
+    ///
+    /// `BytesOfProtectedData` は u32 であるため、1 つの subsample が u32 を超える
+    /// protected を持つことはできない。
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn rejects_protected_ranges_larger_than_u32() {
+        let mut builder = SubsampleBuilder::new();
+        let too_large =
+            usize::try_from(u32::MAX).expect("u32 は 64 ビットの usize に収まること") + 1;
+        let error = builder
+            .add_protected(too_large)
+            .expect_err("u32 を超える protected を拒否すること");
+        assert!(
+            format!("{error}").contains("u32"),
+            "protected の範囲のエラーであること: {error}"
         );
     }
 }

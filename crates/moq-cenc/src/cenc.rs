@@ -1,4 +1,4 @@
-//! CENC の保護方式と AES-128-CTR によるサンプルの暗号化・復号
+//! AES-128-CTR によるサンプルの暗号化と復号
 
 use std::ops::Range;
 
@@ -11,56 +11,11 @@ use shiguredo_mp4::boxes::Subsample;
 use crate::error::{Error, Result};
 use crate::key::ClearKey;
 
-/// CENC の保護方式
-///
-/// 今回は `cenc` だけを実装する。`cbcs` は将来の FairPlay 向けに値を定義だけしておき、
-/// 暗号化と復号では明示的に拒否する。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtectionScheme {
-    /// AES-128-CTR の `cenc`
-    Cenc,
-    /// AES-128-CBC のパターン暗号を使う `cbcs`
-    Cbcs,
-}
-
-impl ProtectionScheme {
-    /// `schm` の 4CC から保護方式を作る
-    pub fn from_fourcc(value: [u8; 4]) -> Result<Self> {
-        match &value {
-            b"cenc" => Ok(Self::Cenc),
-            b"cbcs" => Ok(Self::Cbcs),
-            other => Err(Error::UnsupportedScheme(match other {
-                b"cbc1" => "cbc1",
-                b"cens" => "cens",
-                _ => "unknown",
-            })),
-        }
-    }
-
-    /// `schm` に書く 4CC を返す
-    pub fn as_fourcc(self) -> [u8; 4] {
-        match self {
-            Self::Cenc => *b"cenc",
-            Self::Cbcs => *b"cbcs",
-        }
-    }
-
-    /// ログとエラーメッセージに使う名前を返す
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Cenc => "cenc",
-            Self::Cbcs => "cbcs",
-        }
-    }
-}
-
 /// track の暗号化の既定値
 ///
 /// `tenc` に写す値と、per-sample の IV のサイズを保持する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackEncryption {
-    /// 保護方式
-    pub scheme: ProtectionScheme,
     /// `tenc.default_kid`
     pub kid: [u8; 16],
     /// `tenc.default_per_sample_iv_size`
@@ -76,7 +31,6 @@ impl TrackEncryption {
             return Err(Error::InvalidIvSize(usize::from(per_sample_iv_size)));
         }
         Ok(Self {
-            scheme: ProtectionScheme::Cenc,
             kid,
             per_sample_iv_size,
         })
@@ -126,7 +80,7 @@ pub fn decrypt_sample(
 ///
 /// clear の範囲は変更せず、protected の範囲だけを AES-128-CTR で暗号化する。
 /// subsample をまたぐ protected の範囲は、1 本の連続した CTR ストリームとして扱う。
-pub fn encrypt_sample_in_place(
+fn encrypt_sample_in_place(
     key: &ClearKey,
     track: &TrackEncryption,
     sample: &SampleEncryption,
@@ -138,7 +92,7 @@ pub fn encrypt_sample_in_place(
 /// サンプルをその場で復号する
 ///
 /// clear の範囲は変更せず、protected の範囲だけを AES-128-CTR で復号する。
-pub fn decrypt_sample_in_place(
+fn decrypt_sample_in_place(
     key: &ClearKey,
     track: &TrackEncryption,
     sample: &SampleEncryption,
@@ -155,9 +109,6 @@ fn crypt_sample_in_place(
     data: &mut [u8],
     encrypt: bool,
 ) -> Result<()> {
-    if track.scheme != ProtectionScheme::Cenc {
-        return Err(Error::UnsupportedScheme(track.scheme.as_str()));
-    }
     if key.kid() != track.kid {
         return Err(Error::InvalidKey(
             "the ClearKey KID does not match tenc.default_kid",
@@ -202,22 +153,14 @@ fn protected_ranges(data_len: usize, subsamples: &[Subsample]) -> Result<Vec<Ran
     let mut offset = 0usize;
     for subsample in subsamples {
         let clear = usize::from(subsample.bytes_of_clear_data);
-        let protected = usize::try_from(subsample.bytes_of_protected_data).map_err(|_| {
-            Error::InvalidSubsamples {
-                expected: data_len,
-                actual: usize::MAX,
-            }
-        })?;
-        let clear_end = offset.checked_add(clear).ok_or(Error::InvalidSubsamples {
-            expected: data_len,
-            actual: usize::MAX,
-        })?;
+        let protected = usize::try_from(subsample.bytes_of_protected_data)
+            .map_err(|_| Error::SubsampleRangeOverflow)?;
+        let clear_end = offset
+            .checked_add(clear)
+            .ok_or(Error::SubsampleRangeOverflow)?;
         let protected_end = clear_end
             .checked_add(protected)
-            .ok_or(Error::InvalidSubsamples {
-                expected: data_len,
-                actual: usize::MAX,
-            })?;
+            .ok_or(Error::SubsampleRangeOverflow)?;
         if protected_end > data_len {
             return Err(Error::InvalidSubsamples {
                 expected: data_len,
@@ -258,9 +201,10 @@ fn apply_ctr(key: &ClearKey, iv: &[u8], data: &mut [u8], encrypt: bool) -> Resul
 
 /// 8 バイトまたは 16 バイトの IV を 16 バイトの counter block に展開する
 ///
-/// ISO/IEC 23001-7:2023 §9.1: 8 バイトの IV は bytes 0..7 にコピーし、bytes 8..15 を 0 に
+/// ISO/IEC 23001-7 の `senc` / `tenc` が使う per-sample IV は 8 バイトまたは 16 バイトで
+/// ある。8 バイトの IV は counter block の先頭 8 バイトにコピーし、残りの 8 バイトを 0 に
 /// する。16 バイトの IV はそのまま使う。
-pub fn expand_iv(iv: &[u8]) -> Result<[u8; 16]> {
+fn expand_iv(iv: &[u8]) -> Result<[u8; 16]> {
     let mut counter = [0u8; 16];
     match iv.len() {
         8 => counter[..8].copy_from_slice(iv),
@@ -439,27 +383,6 @@ mod tests {
         assert!(
             format!("{error}").contains("IV size"),
             "IV のサイズのエラーであること: {error}"
-        );
-    }
-
-    /// cbcs を明示的に拒否すること
-    #[test]
-    fn rejects_cbcs() {
-        let key = ClearKey::new(TEST_KID, [0x00; 16]);
-        let track = TrackEncryption {
-            scheme: ProtectionScheme::Cbcs,
-            kid: TEST_KID,
-            per_sample_iv_size: 8,
-        };
-        let sample = SampleEncryption {
-            iv: vec![0x00; 8],
-            subsamples: Vec::new(),
-        };
-        let error =
-            encrypt_sample(&key, &track, &sample, b"data").expect_err("cbcs を拒否すること");
-        assert!(
-            format!("{error}").contains("cbcs"),
-            "cbcs のエラーであること: {error}"
         );
     }
 

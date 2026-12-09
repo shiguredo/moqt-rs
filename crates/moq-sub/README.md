@@ -274,8 +274,8 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
 - CMAF Header の moov は単一の trak を持ち、trex の track_ID が一致し、stsd の entry が
   catalog の codec と一致することを起動時に検査する。満たさない場合は英語のエラーで起動を
   失敗させる。保護された track の sample entry (`Encv` / `Enca`) は内側の codec を `sinf` の
-  `frma` から判定する。復号する track では `avcC` / `hvcC` から NAL 長プレフィックスのサイズと
-  パラメータセットを取る。復号しない track ではこれらを検査しない
+  `frma` から判定する。`frma` が `avc1` / `hvc1` / `hev1` の `Encv` では、復号するかどうかに
+  関係なく `avcC` / `hvcC` を取り出してパラメータセットを検査し、無ければ起動を失敗させる
 - Object は full / delta の参照状態を group ごとに適用して CMAF chunk に戻し、
   `Fmp4SegmentDemuxer` で sample を取り出す。Object ID の飛びを検出したら参照状態を捨て、
   次の full chunk または rawBoxes Object から再開する
