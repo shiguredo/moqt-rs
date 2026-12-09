@@ -274,8 +274,10 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
 - CMAF Header の moov は単一の trak を持ち、trex の track_ID が一致し、stsd の entry が
   catalog の codec と一致することを起動時に検査する。満たさない場合は英語のエラーで起動を
   失敗させる。保護された track の sample entry (`Encv` / `Enca`) は内側の codec を `sinf` の
-  `frma` から判定する。`frma` が `avc1` / `hvc1` / `hev1` の `Encv` では、復号するかどうかに
-  関係なく `avcC` / `hvcC` を取り出してパラメータセットを検査し、無ければ起動を失敗させる
+  `frma` から判定する。`frma` が `avc1` / `hvc1` / `hev1` の `Encv` では `avcC` / `hvcC` から
+  パラメータセットを取り出して `video_config` に保持する。`avcC` / `hvcC` が無い場合は、
+  `hev1` がパラメータセットを in-band のみで運べるため起動を失敗させず、英語の警告を出して
+  録画だけを行う。復号して再生するときだけ `avcC` / `hvcC` を要求し、無い track は再生しない
 - Object は full / delta の参照状態を group ごとに適用して CMAF chunk に戻し、
   `Fmp4SegmentDemuxer` で sample を取り出す。Object ID の飛びを検出したら参照状態を捨て、
   次の full chunk または rawBoxes Object から再開する
@@ -326,7 +328,8 @@ ABR の枠組みで運ぶ (draft-ietf-moq-cmsf-01)。moq-sub は次の規則で�
 - `initRef` が inline の `initDataList` entry を指す track だけを購読する。inline 以外を指す
   track と、init segment の前提 (moov の trak が 1 つ、trex が 1 つで track_ID が一致、stsd の
   entry が 1 つで扱える種類、catalog の codec と一致、avcC / hvcC にパラメータセットがある)
-  を満たさない track は英語のエラーで起動を失敗させる
+  を満たさない track は英語のエラーで起動を失敗させる。ただし保護された `Encv` の
+  `avcC` / `hvcC` は必須にしない (locmaf packaging と同じ扱い)
 - `contentProtectionRefIDs` を持つ cmaf の track は購読しない。CENC の復号は範囲外であり、
   保護された cmaf は再生も録画もできないためである (§4.1.2 / §4.2)。同じ catalog に同じ
   source の `loc` の track があればそちらを選ぶ

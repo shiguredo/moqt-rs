@@ -688,8 +688,8 @@ impl CatalogPublication {
     ///
     /// `group_id` は今回の送出に使った Group ID である。
     /// - `location` の更新規則は packaging で分ける
-    ///   - cmaf: PUBLISH または受信 SUBSCRIBE の購読フィルタが 1 つでも Pass なら更新する
-    ///     (session 層が Largest Object を記録する条件と揃える)
+    ///   - cmaf / locmaf: PUBLISH または受信 SUBSCRIBE の購読フィルタが 1 つでも Pass なら
+    ///     更新する (session 層が Largest Object を記録する条件と揃える)
     ///   - loc: PUBLISH 購読のフィルタが Pass で、かつ PUBLISH 側の送出エラーが無い場合だけ
     ///     更新する (従来どおり)
     /// - 完全カタログを正常に送出したら初回送出完了にする。再送で初めて成功した場合も同じ
@@ -724,7 +724,7 @@ struct CatalogState {
 }
 
 impl CatalogState {
-    /// cmaf のカタログ状態を作る
+    /// cmaf / locmaf のカタログ状態を作る (カタログは確定まで未公開になる)
     fn deferred(context: CatalogContext) -> Self {
         Self {
             context,
@@ -764,18 +764,18 @@ fn catalog_packaging(context: &CatalogContext) -> Packaging {
     }
 }
 
-/// cmaf のカタログ確定までの保持量の上限 (sample 数)
+/// cmaf / locmaf のカタログ確定までの保持量の上限 (sample 数)
 ///
 /// 映像の最初のキーフレームと音声の最初の sample が揃わないまま入力を読み続けないための
 /// 期限である。設定値から一意に導けないため定数にする。目安は 30 fps で 20 秒分である。
 const CMAF_MAX_BUFFERED_SAMPLES: usize = 600;
 
-/// cmaf のカタログ確定までの保持量の上限 (エンコード済み payload の合計バイト数)
+/// cmaf / locmaf のカタログ確定までの保持量の上限 (エンコード済み payload の合計バイト数)
 ///
 /// metadata (Timestamp / sample entry / 組み立て後の moof + mdat) は含めない。
 const CMAF_MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 
-/// cmaf のカタログ確定の契機と保持量の上限を判定する状態 (I/O を持たない)
+/// cmaf / locmaf のカタログ確定の契機と保持量の上限を判定する状態 (I/O を持たない)
 ///
 /// 疑似キャプチャの入力とイベントの到着順は `run_publisher_loop` の `select!` で決まらず、
 /// モックも使えないため、判断だけを型に切り出して単体テストで固定する。
@@ -971,7 +971,13 @@ struct CmafVideoTrack {
     /// chunk の組み立てと sequence_number / tfdt の追跡
     writer: DeferredTrackWriter,
     /// 暗号化する映像の subsample の組み立て状態
-    subsample: VideoSubsampleState,
+    ///
+    /// エンコーダ経路では最初のキーフレームが届くまで `None` である
+    /// ([`record_cmaf_video_sample_entry`] が sample entry を確定させた時点で入る)。
+    /// subsample 暗号化に対応しない sample entry (VP8 など) でも `None` になるが、起動時の
+    /// gate ([`validate_clear_key_config`]) が暗号化するコーデックを限定しているため、
+    /// 暗号化の経路で `None` になることはない。
+    subsample: Option<VideoSubsampleState>,
 }
 
 /// 映像コーデックごとの subsample 組み立て状態
@@ -994,8 +1000,6 @@ enum VideoSubsampleState {
     Av1(Box<moq_cenc::av1::Av1SubsampleContext>),
     /// VP9
     Vp9(moq_cenc::vp9::Vp9SubsampleContext),
-    /// 映像の subsample 暗号化に対応していない sample entry
-    Unsupported,
 }
 
 impl VideoSubsampleState {
@@ -1012,16 +1016,7 @@ impl VideoSubsampleState {
             Self::Vp9(context) => context
                 .subsamples(data)
                 .map_err(|e| Error::Other(format!("failed to build the VP9 subsamples: {e}"))),
-            Self::Unsupported => Err(Error::Other(
-                "CENC video encryption supports avc1, hvc1, hev1, av01, and vp09 sample entries"
-                    .to_string(),
-            )),
         }
-    }
-
-    /// subsample 暗号化に対応した sample entry か
-    fn is_supported(&self) -> bool {
-        !matches!(self, Self::Unsupported)
     }
 }
 
@@ -1085,43 +1080,28 @@ fn protect_entry(entry: &SampleEntry, encryption: &LiveEncryption) -> Result<Sam
         .map_err(|e| Error::Other(format!("failed to protect the sample entry: {e}")))
 }
 
-/// 平文の映像 sample entry から NAL の長さと種類を取り出す
-fn video_subsample_state(entry: &SampleEntry) -> VideoSubsampleState {
+/// 平文の映像 sample entry から subsample の組み立て状態を作る
+///
+/// subsample 暗号化に対応しない sample entry (VP8 など) では `None` を返す。VP8 は VP9
+/// binding が clear 範囲を定めておらず、参照実装も full-sample 暗号化のままであるため、
+/// 映像の subsample 暗号化を行わない。
+///
+/// 暗号化する track が対応した sample entry になることは、起動時の gate
+/// ([`validate_clear_key_config`]) と MP4 の読み込み (`mp4` モジュールが AV1 / H.264 / H.265
+/// だけを受け付ける) が保証する。
+fn video_subsample_state(entry: &SampleEntry) -> Option<VideoSubsampleState> {
+    if let Some((length_size, codec)) = nal_track_info(entry) {
+        return Some(VideoSubsampleState::Nal { length_size, codec });
+    }
     match entry {
-        SampleEntry::Avc1(_) | SampleEntry::Hvc1(_) | SampleEntry::Hev1(_) => {
-            let (length_size, codec) =
-                nal_track_info(entry).expect("the sample entry has a NAL length prefix");
-            VideoSubsampleState::Nal { length_size, codec }
-        }
-        SampleEntry::Av01(_) => {
-            VideoSubsampleState::Av1(Box::new(moq_cenc::av1::Av1SubsampleContext::new()))
-        }
-        SampleEntry::Vp09(_) => VideoSubsampleState::Vp9(moq_cenc::vp9::Vp9SubsampleContext::new()),
-        // VP8 は VP9 binding が clear 範囲を定めておらず、Shaka Packager も full-sample
-        // 暗号化のままである。映像の subsample 暗号化は行わない
-        _ => VideoSubsampleState::Unsupported,
+        SampleEntry::Av01(_) => Some(VideoSubsampleState::Av1(Box::new(
+            moq_cenc::av1::Av1SubsampleContext::new(),
+        ))),
+        SampleEntry::Vp09(_) => Some(VideoSubsampleState::Vp9(
+            moq_cenc::vp9::Vp9SubsampleContext::new(),
+        )),
+        _ => None,
     }
-}
-
-/// 暗号化する映像 sample entry が subsample 暗号化に対応していることを確かめる
-///
-/// 対応していない sample entry を暗号化すると、init segment とカタログが保護を宣言した
-/// ままサンプルを平文で送ることになる。`encryption` が `Some` なら起動時点で拒否する。
-///
-/// 現在の経路では、CLI の `--video-codec` と MP4 の読み込みが先に対応外のコーデックを
-/// 弾くため、この関数がエラーを返す組み合わせは公開された入口からは作れない。将来
-/// `--input-mp4` で VP8 / VP9 を受け付けるようになったときの防御として残す。
-fn ensure_subsample_encryption_supported(
-    subsample: &VideoSubsampleState,
-    encryption: Option<&LiveEncryption>,
-) -> Result<()> {
-    if encryption.is_none() || subsample.is_supported() {
-        return Ok(());
-    }
-    Err(Error::Other(
-        "CENC video encryption supports avc1, hvc1, hev1, av01, and vp09 sample entries"
-            .to_string(),
-    ))
 }
 
 /// NAL の長さプレフィックスのサイズと種類を返す
@@ -1203,10 +1183,6 @@ fn new_cmaf_video_track(
         })?;
         let clear_entry = reader.sample_entry().clone();
         let subsample = video_subsample_state(&clear_entry);
-        // `--input-mp4` のパススルーはサンプルのコーデックを入力から受け継ぐため、
-        // 暗号化できる sample entry かどうかをここで確かめる。暗号化しない場合
-        // (`--clear-key` なし) は VP8 などの入力もそのまま配信する
-        ensure_subsample_encryption_supported(&subsample, encryption)?;
         let sample_entry = match encryption {
             Some(encryption) => protect_entry(&clear_entry, encryption)?,
             None => clear_entry,
@@ -1255,7 +1231,9 @@ fn new_cmaf_video_track(
                 video.timescale.is_none(),
             )),
         },
-        subsample: VideoSubsampleState::Unsupported,
+        // エンコーダ経路の sample entry は最初のキーフレームが届くまで決まらない
+        // ([`record_cmaf_video_sample_entry`] が設定する)
+        subsample: None,
     })
 }
 
@@ -3117,7 +3095,19 @@ fn record_cmaf_video_sample_entry(cmaf: &mut CmafPublishState, ef: &EncodedFrame
         cmaf_packaging::video_sample_entry(track.codec, ef.video_config.as_deref(), &ef.data)?;
     let subsample = video_subsample_state(&clear_entry);
     let entry = match cmaf.encryption.as_ref() {
-        Some(encryption) => protect_entry(&clear_entry, encryption)?,
+        Some(encryption) => {
+            // 対応しない sample entry を暗号化すると、カタログと init segment だけが保護を
+            // 宣言してサンプルは平文のまま送ることになる。起動時の gate
+            // ([`validate_clear_key_config`]) がエンコーダ経路のコーデックを限定しているため
+            // 公開された入口からは到達しないが、sample entry が対応外ならここで失敗させる
+            if subsample.is_none() {
+                return Err(Error::Other(
+                    "CENC video encryption supports avc1, hvc1, hev1, av01, and vp09 sample entries"
+                        .to_string(),
+                ));
+            }
+            protect_entry(&clear_entry, encryption)?
+        }
         None => clear_entry,
     };
     match track.sample_entry.as_ref() {
@@ -3147,18 +3137,34 @@ async fn send_live_locmaf_video_frame(
             .ok_or_else(|| Error::Other("LOCMAF video track is not configured".to_string()))?;
         let (payload, cenc) = match encryption {
             Some(encryption) => {
-                let subsamples = track.subsample.subsamples(&ef.data)?;
+                // 暗号化する track の sample entry は最初のキーフレームで確定している。対応しない
+                // sample entry は `record_cmaf_video_sample_entry` が拒否するため、ここで
+                // `None` になるのは実装の不整合である
+                let subsamples = track
+                    .subsample
+                    .as_mut()
+                    .ok_or_else(|| {
+                        Error::Other(
+                            "the video subsample state is not initialized; CENC subsample encryption needs a supported sample entry"
+                                .to_string(),
+                        )
+                    })?
+                    .subsamples(&ef.data)?;
                 let (payload, cenc) = encrypt_locmaf_sample(encryption, &ef.data, subsamples)?;
-                (Cow::Owned(payload), Some(cenc))
+                (Some(payload), Some(cenc))
             }
-            // 平文の配信ではサンプルを複製せず、そのまま書く
-            None => (Cow::Borrowed(ef.data.as_slice()), None),
+            None => (None, None),
         };
         let duration = track.duration;
         match &mut track.writer {
-            DeferredTrackWriter::Locmaf(writer) => {
-                Box::new(writer.write(&payload, duration, ef.is_keyframe, ef.timestamp, cenc)?)
-            }
+            // 平文の配信ではサンプルをそのまま渡し、chunk の組み立てで 1 回だけ複製する
+            DeferredTrackWriter::Locmaf(writer) => Box::new(writer.write(
+                payload.as_deref().unwrap_or(ef.data.as_slice()),
+                duration,
+                ef.is_keyframe,
+                ef.timestamp,
+                cenc,
+            )?),
             DeferredTrackWriter::Cmaf(_) => {
                 return Err(Error::Other(
                     "LOCMAF packaging is not initialized for the video track".to_string(),
@@ -3540,8 +3546,30 @@ struct AudioInputContext<'a> {
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
 }
 
-/// 音声入力 1 件をエンコードして送信する
-/// 音声入力が閉じたときの残余フレームの処理
+impl AudioInputContext<'_> {
+    /// LOCMAF の音声 Object を送るための context を組み立てる
+    fn locmaf_audio(&mut self) -> LocmafAudioContext<'_> {
+        LocmafAudioContext {
+            namespace: &mut *self.namespace,
+            audio_publish_target: &mut *self.audio_publish_target,
+            audio_request_id: &mut *self.audio_request_id,
+            data_plane: &mut *self.data_plane,
+            handle: &mut *self.handle,
+            client: &mut *self.client,
+            peer_subscriptions: &mut *self.peer_subscriptions,
+            audio_group_id: &mut *self.audio_group_id,
+            current_audio_writer: &mut *self.current_audio_writer,
+            locmaf_audio_group_state: &mut *self.locmaf_audio_group_state,
+            media_cache: &mut *self.media_cache,
+            session_ended: &mut *self.session_ended,
+        }
+    }
+}
+
+/// 音声入力が閉じたときに、フェード用に保持している最後のチャンクを送るための context
+///
+/// LOCMAF の音声は [`flush_locmaf_audio_fade`] が扱うため、この context には LOCMAF の
+/// 送出に必要な状態を持たせない。
 struct AudioFadeContext<'a> {
     config: &'a mut Config,
     /// カタログの公開状態 (未公開のメディアを送出しないために使う)
@@ -3563,7 +3591,9 @@ struct AudioFadeContext<'a> {
     client: &'a mut MoqtClient,
 }
 
-/// フェード用に保持している最後の音声チャンクを送る
+/// フェード用に保持している最後の音声チャンクを cmaf / loc として送る
+///
+/// LOCMAF の音声は [`flush_locmaf_audio_fade`] が送る。
 async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()> {
     let AudioFadeContext {
         config,
@@ -3594,7 +3624,7 @@ async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()> {
     let encoded = encoder.encode(&chunk).await?;
     // cmaf は 1 sample を 1 chunk として組み立て、Properties を載せない。フェードの chunk も
     // 同じ音声 track の組み立て状態 (sequence_number と直前の tfdt) の続きから組む
-    let (payload, properties) = if is_deferred_packaging(config.packaging) {
+    let (payload, properties) = if config.packaging == Packaging::Cmaf {
         let cmaf = cmaf
             .as_mut()
             .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
@@ -3607,9 +3637,10 @@ async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()> {
             DeferredTrackWriter::Cmaf(writer) => {
                 writer.write(&encoded, duration, true, timestamp)?
             }
+            // LOCMAF の音声は 1 sample = 1 Object であり、この経路を通らない
             DeferredTrackWriter::Locmaf(_) => {
                 return Err(Error::Other(
-                    "CMAF packaging is not initialized for the audio track".to_string(),
+                    "the LOCMAF audio track must be flushed through the LOCMAF path".to_string(),
                 ));
             }
         };
@@ -3700,65 +3731,89 @@ async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()> {
     Ok(())
 }
 
-async fn finish_audio_input(context: &mut AudioInputContext<'_>) -> Result<()> {
-    let AudioInputContext {
-        config,
-        namespace,
-        catalog,
-        cmaf,
-        audio_encoder,
-        audio_publish_catch_up: _,
-        audio_catch_up_logged_dropped_frames: _,
-        audio_samples_per_frame: _,
-        audio_timescale,
-        audio_config,
-        peer_subscriptions: _,
-        handle,
-        audio_group_id,
-        audio_frame_count: _,
-        session_ended: _,
-        audio_pcm_buf: _,
-        audio_fade_pending,
-        audio_fade_next_head: _,
-        audio_clock: _,
-        capture_residuals: _,
-        audio_timeline: _,
-        audio_config_sent,
-        media_cache,
-        audio_publish_target,
-        audio_request_id,
-        data_plane,
-        client,
-        current_audio_writer: _,
-        locmaf_audio_group_state,
-    } = context;
-    tracing::info!("Audio input channel closed");
-    // LOCMAF の音声は音声エンコーダを通さず、フェードのために保持するチャンクも無い。
-    // 開いたままの subgroup は終了処理 (`finish_publish_streams`) が閉じる
-    if locmaf_audio_group_state.is_some() {
+/// フェード用に保持している最後の音声チャンクを LOCMAF の Object として送る
+///
+/// LOCMAF の音声も音声エンコーダを通り、フェードのために 1 チャンクを保持している。
+/// 入力が尽きたときにここで捨てると、最後の 1 フレームが無言で失われる。
+///
+/// 開いたままの subgroup は終了処理 (`finish_publish_streams`) が閉じる。
+async fn flush_locmaf_audio_fade(context: &mut AudioInputContext<'_>) -> Result<()> {
+    // カタログの初回送出が完了していない LOCMAF では、未公開のメディアを送出しない
+    if !context.catalog.publication.can_publish_media() {
         return Ok(());
     }
-    // フェードのために符号化へ渡すチャンクを 1 つ保持している。送らないと
-    // 最後の 1 フレームが失われるため、符号化してから閉じる
-    let outcome = flush_audio_fade(AudioFadeContext {
-        config,
-        catalog,
-        cmaf,
-        audio_fade_pending,
-        audio_encoder,
-        audio_config_sent,
-        audio_timescale,
-        audio_publish_target,
-        handle,
-        data_plane,
-        audio_request_id,
-        audio_group_id,
-        namespace,
-        media_cache,
-        audio_config,
-        client,
-    })
-    .await;
+    let Some((chunk, timestamp)) = context.audio_fade_pending.take() else {
+        return Ok(());
+    };
+    let encoder = context
+        .audio_encoder
+        .as_mut()
+        .expect("audio encoder enabled");
+    let encoded = encoder.encode(&chunk).await?;
+    // ライブ LOCMAF の音声は 1 sample = 1 Object = 1 group であるため、保持していたチャンクも
+    // 新しい group の Object として送る (draft-einarsson-moq-locmaf-02 §3)
+    let chunk = build_locmaf_audio_chunk(&mut *context.cmaf, &encoded, timestamp)?;
+    let mut locmaf = context.locmaf_audio();
+    send_locmaf_audio_input(
+        &mut locmaf,
+        LocmafInput::Chunk {
+            chunk: Box::new(chunk),
+            starts_group: true,
+        },
+    )
+    .await
+}
+
+/// 音声入力が閉じたときの終了処理
+///
+/// フェードのために保持している最後のチャンクを送ってからループを抜ける。
+async fn finish_audio_input(context: &mut AudioInputContext<'_>) -> Result<()> {
+    tracing::info!("Audio input channel closed");
+    // フェードのために符号化へ渡すチャンクを 1 つ保持している。送らないと最後の 1 フレームが
+    // 失われるため、packaging に応じた経路で送ってから閉じる。LOCMAF の音声も音声エンコーダを
+    // 通るため、ここで送る対象になる
+    let outcome = if context.config.packaging == Packaging::Locmaf {
+        flush_locmaf_audio_fade(context).await
+    } else {
+        let AudioInputContext {
+            config,
+            namespace,
+            catalog,
+            cmaf,
+            audio_encoder,
+            audio_timescale,
+            audio_config,
+            handle,
+            audio_group_id,
+            audio_fade_pending,
+            audio_config_sent,
+            media_cache,
+            audio_publish_target,
+            audio_request_id,
+            data_plane,
+            client,
+            ..
+        } = context;
+        flush_audio_fade(AudioFadeContext {
+            config,
+            catalog,
+            cmaf,
+            audio_fade_pending,
+            audio_encoder,
+            audio_config_sent,
+            audio_timescale,
+            audio_publish_target,
+            handle,
+            data_plane,
+            audio_request_id,
+            audio_group_id,
+            namespace,
+            media_cache,
+            audio_config,
+            client,
+        })
+        .await
+    };
     if let Err(e) = outcome {
         tracing::warn!("Failed to flush the held audio chunk: {e}");
     }
@@ -4385,6 +4440,51 @@ struct AudioDeliverContext<'a> {
     session_ended: &'a mut bool,
 }
 
+/// LOCMAF の音声 1 サンプルを、暗号化して chunk に組み立てる
+///
+/// 音声は full-sample 暗号化なので subsample を渡さない。ライブ入力の通常の音声と、
+/// 入力が尽きたときに送る [`flush_locmaf_audio_fade`] の最後のチャンクが同じ組み立てを通る。
+///
+/// # Errors
+///
+/// LOCMAF の配信状態か音声 track が無い、または track の writer が LOCMAF 用でない場合に
+/// エラーになる。
+fn build_locmaf_audio_chunk(
+    cmaf: &mut Option<CmafPublishState>,
+    encoded: &[u8],
+    timestamp: u64,
+) -> Result<LocmafChunk> {
+    let cmaf = cmaf
+        .as_mut()
+        .ok_or_else(|| Error::Other("LOCMAF publishing state is not initialized".to_string()))?;
+    let encryption = cmaf.encryption.as_ref();
+    let track = cmaf
+        .audio
+        .as_mut()
+        .ok_or_else(|| Error::Other("LOCMAF audio track is not configured".to_string()))?;
+    let (payload, cenc) = match encryption {
+        Some(encryption) => {
+            let (payload, cenc) = encrypt_locmaf_sample(encryption, encoded, Vec::new())?;
+            (Some(payload), Some(cenc))
+        }
+        None => (None, None),
+    };
+    let duration = track.duration;
+    match &mut track.writer {
+        // 平文の配信ではサンプルをそのまま渡し、chunk の組み立てで 1 回だけ複製する
+        DeferredTrackWriter::Locmaf(writer) => Ok(writer.write(
+            payload.as_deref().unwrap_or(encoded),
+            duration,
+            true,
+            timestamp,
+            cenc,
+        )?),
+        DeferredTrackWriter::Cmaf(_) => Err(Error::Other(
+            "LOCMAF packaging is not initialized for the audio track".to_string(),
+        )),
+    }
+}
+
 /// エンコード済み音声 1 チャンクを送信し、購読・カウンタを更新する
 async fn deliver_audio_chunk(
     context: AudioDeliverContext<'_>,
@@ -4417,34 +4517,7 @@ async fn deliver_audio_chunk(
     } = context;
     // LOCMAF は暗号化したサンプルを LOCMAF Object にして、既存の LOCMAF 音声送信経路へ流す
     if config.packaging == Packaging::Locmaf {
-        let cmaf = cmaf.as_mut().ok_or_else(|| {
-            Error::Other("LOCMAF publishing state is not initialized".to_string())
-        })?;
-        let encryption = cmaf.encryption.as_ref();
-        let track = cmaf
-            .audio
-            .as_mut()
-            .ok_or_else(|| Error::Other("LOCMAF audio track is not configured".to_string()))?;
-        let (payload, cenc) = match encryption {
-            Some(encryption) => {
-                // 音声は full-sample 暗号化なので subsample を渡さない
-                let (payload, cenc) = encrypt_locmaf_sample(encryption, encoded, Vec::new())?;
-                (Cow::Owned(payload), Some(cenc))
-            }
-            // 平文の配信ではチャンクを複製せず、そのまま書く
-            None => (Cow::Borrowed(encoded), None),
-        };
-        let duration = track.duration;
-        let chunk = match &mut track.writer {
-            DeferredTrackWriter::Locmaf(writer) => {
-                writer.write(&payload, duration, true, timestamp, cenc)?
-            }
-            DeferredTrackWriter::Cmaf(_) => {
-                return Err(Error::Other(
-                    "LOCMAF packaging is not initialized for the audio track".to_string(),
-                ));
-            }
-        };
+        let chunk = build_locmaf_audio_chunk(cmaf, encoded, timestamp)?;
         let mut locmaf = LocmafAudioContext {
             namespace: &mut *namespace,
             audio_publish_target: &mut *audio_publish_target,
@@ -4946,20 +5019,7 @@ async fn run_audio_input_body(
     // CMAF 音声入力はエンコード済み sample ではなく CMAF chunk を運ぶため、音声エンコーダと
     // LOC property の経路を通さず LOCMAF の Object を組み立てて送る
     if let AudioInput::Locmaf(input) = audio_input {
-        let mut locmaf = LocmafAudioContext {
-            namespace: &mut *context.namespace,
-            audio_publish_target: &mut *context.audio_publish_target,
-            audio_request_id: &mut *context.audio_request_id,
-            data_plane: &mut *context.data_plane,
-            handle: &mut *context.handle,
-            client: &mut *context.client,
-            peer_subscriptions: &mut *context.peer_subscriptions,
-            audio_group_id: &mut *context.audio_group_id,
-            current_audio_writer: &mut *context.current_audio_writer,
-            locmaf_audio_group_state: &mut *context.locmaf_audio_group_state,
-            media_cache: &mut *context.media_cache,
-            session_ended: &mut *context.session_ended,
-        };
+        let mut locmaf = context.locmaf_audio();
         return send_locmaf_audio_input(&mut locmaf, input).await;
     }
     let AudioInputContext {
@@ -6684,13 +6744,25 @@ fn locmaf_track_defaults(
 
 /// init segment の `moov` に載せる pssh を返す
 ///
-/// ライブ LOCMAF を暗号化するときだけ、ClearKey の pssh を 1 つ載せる。cmaf と平文の
-/// LOCMAF は pssh を載せない。
-fn locmaf_pssh_boxes(packaging: Packaging, encryption: Option<&LiveEncryption>) -> Vec<PsshBox> {
-    match (packaging, encryption) {
-        (Packaging::Locmaf, Some(encryption)) => vec![encryption.pssh.clone()],
-        _ => Vec::new(),
-    }
+/// `encryption` はライブ LOCMAF を暗号化するときだけ `Some` になる ([`live_encryption`])。
+/// 暗号化しない cmaf / 平文の LOCMAF は pssh を載せない。
+fn locmaf_pssh_boxes(encryption: Option<&LiveEncryption>) -> Vec<PsshBox> {
+    encryption
+        .map(|encryption| vec![encryption.pssh.clone()])
+        .unwrap_or_default()
+}
+
+/// LOCMAF の track の in-group 参照状態を作る
+///
+/// 暗号化する track は `tenc` を再構成の既定値に載せる。delta header の復号に必要な
+/// 情報を Object へ載せないため、track の既定値として受け渡す。
+fn new_locmaf_group_state(
+    encryption: Option<&LiveEncryption>,
+    timescale: u32,
+    handler_type: [u8; 4],
+) -> LocmafGroupState {
+    let tenc = encryption.map(|encryption| encryption.tenc.clone());
+    LocmafGroupState::new(locmaf_track_defaults(timescale, handler_type, tenc))
 }
 
 /// cmaf のカタログを確定して送信する
@@ -6722,7 +6794,7 @@ async fn finalize_cmaf_catalog(state: &mut PublisherPipelineState<'_>) -> Result
             let init_segment = cmaf_packaging::init_segment_with_pssh(
                 entry,
                 track.timescale,
-                locmaf_pssh_boxes(packaging, cmaf.encryption.as_ref()),
+                locmaf_pssh_boxes(cmaf.encryption.as_ref()),
             )?;
             let video = state
                 .catalog
@@ -6732,22 +6804,18 @@ async fn finalize_cmaf_catalog(state: &mut PublisherPipelineState<'_>) -> Result
                 .ok_or_else(|| Error::Other("the catalog has no video track".to_string()))?;
             video.init_segment = Some(init_segment);
             if packaging == Packaging::Locmaf {
-                let tenc = cmaf
-                    .encryption
-                    .as_ref()
-                    .map(|encryption| encryption.tenc.clone());
-                *state.locmaf_group_state = Some(LocmafGroupState::new(locmaf_track_defaults(
+                *state.locmaf_group_state = Some(new_locmaf_group_state(
+                    cmaf.encryption.as_ref(),
                     track.timescale,
                     *b"vide",
-                    tenc,
-                )));
+                ));
             }
         }
         if let Some(track) = cmaf.audio.as_ref() {
             let init_segment = cmaf_packaging::init_segment_with_pssh(
                 &track.sample_entry,
                 track.timescale,
-                locmaf_pssh_boxes(packaging, cmaf.encryption.as_ref()),
+                locmaf_pssh_boxes(cmaf.encryption.as_ref()),
             )?;
             let audio = state
                 .catalog
@@ -6757,12 +6825,10 @@ async fn finalize_cmaf_catalog(state: &mut PublisherPipelineState<'_>) -> Result
                 .ok_or_else(|| Error::Other("the catalog has no audio track".to_string()))?;
             audio.init_segment = Some(init_segment);
             if packaging == Packaging::Locmaf {
-                let tenc = cmaf
-                    .encryption
-                    .as_ref()
-                    .map(|encryption| encryption.tenc.clone());
-                *state.locmaf_audio_group_state = Some(LocmafGroupState::new(
-                    locmaf_track_defaults(track.timescale, *b"soun", tenc),
+                *state.locmaf_audio_group_state = Some(new_locmaf_group_state(
+                    cmaf.encryption.as_ref(),
+                    track.timescale,
+                    *b"soun",
                 ));
             }
         }
@@ -7282,6 +7348,28 @@ struct CatalogTracks {
     content_protections: Vec<CmsfContentProtection>,
 }
 
+/// ライブ LOCMAF の 1 track 分の ClearKey の Content Protection を組み立てる
+///
+/// `ref_id_prefix` は映像が `cp-`、音声が `cp-audio-` である。1 つのカタログに両方を並べても
+/// `refID` が衝突しないよう、track ごとに変える (draft-ietf-moq-cmsf-01 §4.1.2)。
+fn build_live_encryption_content_protections(
+    encryption: &LiveEncryption,
+    config: &Config,
+    ref_id_prefix: &str,
+) -> Result<drm::ContentProtectionOutcome> {
+    drm::build_content_protections(
+        Some(&encryption.tenc),
+        std::slice::from_ref(&encryption.pssh),
+        DrmOptions {
+            system: Some(DrmSystem::ClearKey),
+            // 認証トークンを含みうるため、値はログとエラーに出さない
+            la_url: config.drm_la_url.as_deref(),
+            cert_url: None,
+        },
+        ref_id_prefix,
+    )
+}
+
 /// カタログに載せる映像 / 音声トラックを組み立てる
 ///
 /// エンコーダは `Sync` ではないため、非同期のカタログ送信へはエンコーダの参照ではなく
@@ -7446,39 +7534,20 @@ fn prepare_catalog_tracks(
         }
     }
     // ライブ LOCMAF の ClearKey は、暗号化する track の Content Protection を起動時に
-    // 組み立てられる。pssh と tenc は sample entry に依存しない。packaging が LOCMAF の
-    // ときだけ保護を宣言する ([`live_encryption`] の判定との二重防御)
-    if config.packaging == Packaging::Locmaf
-        && let Some(encryption) = live_encryption(config)?
-    {
+    // 組み立てられる。pssh と tenc は sample entry に依存しない。暗号化の設定は packaging が
+    // LOCMAF のときだけ組み立てられる ([`live_encryption`])
+    if let Some(encryption) = live_encryption(config)? {
         let mut content_protections = Vec::new();
         if tracks.video.is_some() {
-            let outcome = drm::build_content_protections(
-                Some(&encryption.tenc),
-                std::slice::from_ref(&encryption.pssh),
-                DrmOptions {
-                    system: Some(DrmSystem::ClearKey),
-                    la_url: config.drm_la_url.as_deref(),
-                    cert_url: None,
-                },
-                "cp-",
-            )?;
+            let outcome = build_live_encryption_content_protections(&encryption, config, "cp-")?;
             if let Some(video) = tracks.video.as_mut() {
                 video.content_protection_ref_ids = outcome.content_protection_ref_ids;
             }
             content_protections.extend(outcome.content_protections);
         }
         if tracks.audio.is_some() {
-            let outcome = drm::build_content_protections(
-                Some(&encryption.tenc),
-                std::slice::from_ref(&encryption.pssh),
-                DrmOptions {
-                    system: Some(DrmSystem::ClearKey),
-                    la_url: config.drm_la_url.as_deref(),
-                    cert_url: None,
-                },
-                "cp-audio-",
-            )?;
+            let outcome =
+                build_live_encryption_content_protections(&encryption, config, "cp-audio-")?;
             if let Some(audio) = tracks.audio.as_mut() {
                 audio.content_protection_ref_ids = outcome.content_protection_ref_ids;
             }
@@ -8130,30 +8199,37 @@ impl PublisherSetup {
 /// `--clear-key` はライブ入力から組み立てる LOCMAF だけを暗号化する。CLI でも同じ検査を
 /// するが、[`Config`] を直接組み立てる利用者もいるため、パイプラインでも検査する。
 ///
+/// 映像の subsample 暗号化に対応するコーデックの gate はここに集約する。
+/// `--input-mp4` のパススルーは入力ファイルの sample entry でコーデックが決まるが、MP4 の
+/// 読み込みが AV1 / H.264 / H.265 以外を拒否するため、ここでは扱わない。
+///
 /// # Errors
 ///
-/// packaging が LOCMAF でない、または映像の subsample 暗号化に対応しないコーデックを
-/// エンコーダ経路で選んだ場合にエラーになる。
+/// packaging が LOCMAF でない、またはエンコーダ経路で映像の subsample 暗号化に対応しない
+/// コーデックを選んだ場合にエラーになる。
 fn validate_clear_key_config(config: &Config) -> Result<()> {
     if config.clear_key.is_none() {
         return Ok(());
     }
     if config.packaging != Packaging::Locmaf {
+        // `--input-cmaf` / `--input-cmaf-audio` は入力の暗号化をそのまま配信するため、
+        // `--packaging locmaf` を足しても `--clear-key` とは併用できない。追加の指定で
+        // 解決できると誤解させないよう、メッセージで示す
         return Err(Error::Other(
-            "--clear-key requires locmaf packaging (the packaging must be locmaf)".to_string(),
+            "--clear-key encrypts the live LOCMAF output and requires locmaf packaging; it cannot be used with --input-cmaf or --input-cmaf-audio, which pass the input encryption through"
+                .to_string(),
         ));
     }
     // 映像の subsample 暗号化に対応しないコーデックで暗号化を始めると、sample entry と
     // カタログだけが保護を宣言してサンプルは平文のままになる。エンコーダ経路のコーデックは
-    // 起動時に決まるため、ここで拒否する。`--input-mp4` のパススルーは入力ファイルの
-    // sample entry で決まるため、MP4 の読み込み後に
-    // [`ensure_subsample_encryption_supported`] で判定する
+    // 起動時に決まるため、ここで拒否する
     if config.video_enabled
         && config.input_mp4.is_none()
         && matches!(config.video_codec, VideoCodec::Vp8)
     {
         return Err(Error::Other(
-            "--clear-key does not support VP8 video".to_string(),
+            "--clear-key does not support VP8 video; specify --video-codec av1, h264, h265, or vp9, or use --no-video"
+                .to_string(),
         ));
     }
     Ok(())
@@ -11022,7 +11098,7 @@ mod tests {
         );
         // AV1 / VP9 は 16 バイト単位で保護する。H.264 / H.265 は VCL NAL のスライス
         // ヘッダを clear にした残りを保護するため、protected が 16 の倍数になるとは限らない
-        let block_aligned = !matches!(track.subsample, VideoSubsampleState::Nal { .. });
+        let block_aligned = !matches!(track.subsample, Some(VideoSubsampleState::Nal { .. }));
 
         // clear の範囲が暗号化で変わらないことを確かめつつ、subsample を復元する
         let mut data_offset = 0usize;
@@ -11135,7 +11211,11 @@ mod tests {
         encryption: &LiveEncryption,
         sample: &[u8],
     ) -> Result<(Vec<u8>, LocmafCenc)> {
-        let subsamples = track.subsample.subsamples(sample)?;
+        let subsamples = track
+            .subsample
+            .as_mut()
+            .expect("テスト用 track は subsample 状態を持つこと")
+            .subsamples(sample)?;
         encrypt_locmaf_sample(encryption, sample, subsamples)
     }
 
@@ -11630,6 +11710,117 @@ mod tests {
         assert_eq!(decrypted, data, "復号すると元のサンプルに戻ること");
     }
 
+    /// テスト用に、LOCMAF の音声 track だけを持つ配信状態を作る
+    fn test_locmaf_audio_publish_state(encryption: Option<LiveEncryption>) -> CmafPublishState {
+        use crate::cli::AudioCodec;
+
+        let config = config_with(&["--packaging", "locmaf", "--no-video"]);
+        let encoder = AudioEncoder::new(AudioCodec::Opus, 48_000, 1, 64)
+            .expect("Opus エンコーダを作れること");
+        let audio_config = encoder
+            .audio_config(48_000, 1)
+            .expect("Opus の設定を組み立てられること");
+        let audio = PreparedAudioEncoder {
+            encoder: Some(encoder),
+            samples_per_frame: Some(960),
+            timescale: None,
+            config_bytes: Some(audio_config),
+        };
+        let track = new_cmaf_audio_track(&config, &audio, encryption.as_ref())
+            .expect("LOCMAF の音声 track を組み立てられること");
+        CmafPublishState {
+            packaging: Packaging::Locmaf,
+            gate: CmafCatalogGate::new(false, true),
+            buffer: CmafMediaBuffer::default(),
+            video: None,
+            audio: Some(track),
+            encryption,
+        }
+    }
+
+    /// 入力が尽きたときに送る最後の音声チャンクが LOCMAF の Object として組み立てられること
+    ///
+    /// ライブ LOCMAF の音声も音声エンコーダを通り、フェードのために 1 チャンクを保持している。
+    /// 入力が尽きたら [`flush_locmaf_audio_fade`] がそのチャンクを [`build_locmaf_audio_chunk`]
+    /// で Object に組み立てて送る。ここで組み立てられないと最後の 1 フレームが無言で失われる。
+    #[test]
+    fn the_final_audio_chunk_becomes_a_locmaf_object() {
+        use shiguredo_moqt::locmaf::LocmafHeaderKind;
+
+        /// 音声サンプル 1 件分のエンコード済み bytes
+        const SAMPLE: [u8; 5] = [0x01, 0x02, 0x03, 0x04, 0x05];
+
+        // 平文の配信ではサンプルをそのまま 1 sample の chunk にする
+        let mut cmaf = Some(test_locmaf_audio_publish_state(None));
+        let first = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 960)
+            .expect("最後の音声チャンクを LOCMAF の chunk に組み立てられること");
+        assert_eq!(first.mdat_payload, SAMPLE, "サンプルがそのまま入ること");
+        assert_eq!(
+            first.base_media_decode_time, 960,
+            "BMDT が保持していた TIMESTAMP であること"
+        );
+        assert_eq!(first.sequence_number, 1, "最初の chunk であること");
+        assert_eq!(
+            first.sample_flags,
+            vec![cmaf_packaging::sample_flags(true).get()],
+            "音声の sample が同期 sample として印を付けられること"
+        );
+        assert!(first.cenc.is_none(), "平文の配信では cenc を持たないこと");
+
+        // 保持していた chunk は開いている group の続きであり、Object を組み立てて送る。
+        // ライブ LOCMAF の音声は 1 sample = 1 Object = 1 group であるため、group の先頭の
+        // Object として full header になる (draft-einarsson-moq-locmaf-02 §3 / §7.1)
+        let mut state = LocmafGroupState::new(locmaf_track_defaults(48_000, *b"soun", None));
+        let object = encode_locmaf_object(&mut state, &first)
+            .expect("最後の chunk から Object を組み立てられること");
+        assert_eq!(
+            object.header_kind(),
+            Some(LocmafHeaderKind::Full),
+            "group の最初の Object は full header であること"
+        );
+        assert!(
+            !object
+                .encode()
+                .expect("Object を bytes にできること")
+                .is_empty(),
+            "送る payload が空でないこと"
+        );
+        let second = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 1_920)
+            .expect("続く音声チャンクを LOCMAF の chunk に組み立てられること");
+        assert_eq!(
+            second.sequence_number, 2,
+            "chunk の sequence_number が進むこと"
+        );
+
+        // 暗号化する配信では full-sample 暗号化になり、mdat の payload が変わる
+        let mut cmaf = Some(test_locmaf_audio_publish_state(
+            Some(test_live_encryption()),
+        ));
+        let encrypted = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 960)
+            .expect("暗号化する track でも最後の音声チャンクを組み立てられること");
+        let cenc = encrypted
+            .cenc
+            .as_ref()
+            .expect("暗号化する track は cenc を持つこと");
+        assert_eq!(
+            cenc.per_sample_iv_size, LIVE_LOCMAF_PER_SAMPLE_IV_SIZE,
+            "per-sample IV が live LOCMAF の 8 バイトであること"
+        );
+        assert!(
+            cenc.subsample_map.is_none(),
+            "音声は full-sample 暗号化であること"
+        );
+        assert_ne!(
+            encrypted.mdat_payload, SAMPLE,
+            "暗号化した payload が平文と異なること"
+        );
+        assert_eq!(
+            cenc.initialization_vectors.len(),
+            usize::from(LIVE_LOCMAF_PER_SAMPLE_IV_SIZE),
+            "IV が cenc に載ること"
+        );
+    }
+
     /// `Config` を直接組み立てても `--clear-key` と packaging の整合を検査すること
     ///
     /// CLI は `--clear-key` に `--packaging locmaf` を要求するが、[`Config`] は公開 API でも
@@ -11701,34 +11892,73 @@ mod tests {
         );
     }
 
-    /// 暗号化するとき、subsample 暗号化に対応しない sample entry を起動時に拒否すること
+    /// 暗号化するエンコーダ経路で、subsample 暗号化に対応しない sample entry を拒否すること
     ///
-    /// `--input-mp4` のパススルーは入力ファイルの sample entry を使うため、VP8 (vp08) の
-    /// ような対応していない codec は CLI の `--video-codec` による検査では弾けない。
-    /// 最初のサンプルを待たずに拒否できるよう、`video_subsample_state` の判定を起動時に使う。
+    /// 起動時の gate ([`validate_clear_key_config`]) がエンコーダ経路の VP8 を弾くため、
+    /// 公開された入口からは到達しない。対応外の sample entry のまま暗号化すると、カタログと
+    /// init segment だけが保護を宣言してサンプルは平文で送ることになるため、最初のキーフレームを
+    /// 受け取った時点で失敗することを固定する。
     #[test]
-    fn ensure_subsample_encryption_supported_rejects_vp08() {
-        use shiguredo_mp4::bitstream::vp8::{Vp8SampleEntryConfig, build_vp08_box};
-
-        let entry = SampleEntry::Vp08(build_vp08_box(&Vp8SampleEntryConfig {
-            video_full_range_flag: false,
-            colour_primaries: Vp8SampleEntryConfig::COLOUR_PRIMARIES_UNSPECIFIED,
-            transfer_characteristics: Vp8SampleEntryConfig::TRANSFER_CHARACTERISTICS_UNSPECIFIED,
-            matrix_coefficients: Vp8SampleEntryConfig::MATRIX_COEFFICIENTS_UNSPECIFIED,
-            width: 64,
-            height: 48,
-        }));
-        let subsample = video_subsample_state(&entry);
-        let encryption = test_live_encryption();
-        let error = ensure_subsample_encryption_supported(&subsample, Some(&encryption))
-            .expect_err("暗号化するときは VP8 の sample entry を拒否すること");
+    fn record_cmaf_video_sample_entry_rejects_an_unsupported_entry() {
+        let config = config_with(&[
+            "--packaging",
+            "locmaf",
+            "--no-audio",
+            "--video-codec",
+            "vp8",
+        ]);
+        let inputs = PreparedInputs {
+            mp4_reader: None,
+            reencode_reader: None,
+            cmaf_reader: None,
+            cmaf_audio_reader: None,
+        };
+        // 対応外の sample entry (vp08) は VP8 のキーフレームからしか組み立てられないため、
+        // 実際に 1 フレームをエンコードして入力にする
+        let keyframe = encoder::test_frame(64, 64);
+        let frame = encoder::vpx::VpxEncoder::new(encoder::vpx::VpxCodec::Vp8, 64, 64, 30, 200, 60)
+            .expect("VP8 エンコーダを生成できること")
+            .encode(&keyframe, 0, true)
+            .expect("VP8 のキーフレームをエンコードできること")
+            .into_iter()
+            .find(|frame| frame.is_keyframe)
+            .expect("キーフレームが得られること");
+        let track = new_cmaf_video_track(
+            &config,
+            &inputs,
+            &PreparedVideoEncoder {
+                encoder: Some(encoder::VideoEncoder::Vp8(
+                    encoder::vpx::VpxEncoder::new(encoder::vpx::VpxCodec::Vp8, 64, 64, 30, 200, 60)
+                        .expect("VP8 エンコーダを生成できること"),
+                )),
+                timescale: None,
+                reencode_timescale: None,
+                encode_width: 64,
+                encode_height: 64,
+                encode_fps: 30,
+            },
+            None,
+        )
+        .expect("VP8 の映像 track を組み立てられること");
+        let mut cmaf = CmafPublishState {
+            packaging: Packaging::Locmaf,
+            gate: CmafCatalogGate::new(true, false),
+            buffer: CmafMediaBuffer::default(),
+            video: Some(track),
+            audio: None,
+            encryption: Some(test_live_encryption()),
+        };
+        let error = record_cmaf_video_sample_entry(&mut cmaf, &frame)
+            .expect_err("対応しない sample entry の暗号化は拒否されること");
         assert!(
             format!("{error}").contains("avc1"),
             "対応している sample entry が分かるエラーであること: {error}"
         );
         assert!(
-            ensure_subsample_encryption_supported(&subsample, None).is_ok(),
-            "暗号化しないときは VP8 の sample entry を受け付けること"
+            cmaf.video
+                .as_ref()
+                .is_some_and(|track| track.sample_entry.is_none()),
+            "拒否した sample entry を track に残さないこと"
         );
     }
 

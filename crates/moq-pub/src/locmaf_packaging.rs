@@ -29,7 +29,9 @@ impl LocmafWriter {
 
     /// 1 sample 分の chunk を組み立てる
     ///
-    /// `payload` は暗号化済みのサンプルである。`cenc` は保護する場合だけ渡す。
+    /// `payload` は暗号化済みのサンプルであり、chunk の `mdat_payload` へ 1 回だけ複製する。
+    /// 呼び出し側は複製を避けるために `Cow` などを使う必要がない。`cenc` は保護する場合だけ
+    /// 渡す。
     ///
     /// # Errors
     ///
@@ -66,21 +68,22 @@ impl LocmafWriter {
 
 /// 1 sample 分の [`LocmafCenc`] を組み立てる
 ///
-/// `iv` は `per_sample_iv_size` と一致する長さでなければならない。`subsamples` が空なら
-/// full-sample 暗号化として `subsample_map` を `None` にする。
+/// `subsamples` が空なら full-sample 暗号化として `subsample_map` を `None` にする。
+///
+/// 呼び出し元は次の制約を満たすこと。
+///
+/// - `iv` を空にせず、長さ (`per_sample_iv_size`) を `tenc.default_per_sample_iv_size` と
+///   一致させる。ライブ LOCMAF は [`crate::pipeline`] の
+///   `LIVE_LOCMAF_PER_SAMPLE_IV_SIZE` (8 バイト) で固定する
+/// - subsample の clear と protected の合計をサンプルサイズと一致させる。この検査は暗号化を
+///   行う `moq-cenc` の `encrypt_sample` が行うため、ここでは行わない
 ///
 /// # Errors
 ///
-/// subsample の clear + protected の合計がサンプルサイズと一致しない、subsample の数が
-/// `saiz` の上限を超える、IV の長さが 0 の場合にエラーになる。
+/// subsample の数が `saiz` の上限を超える場合にエラーになる。
 pub(crate) fn build_cenc(iv: &[u8], subsamples: &[Subsample]) -> Result<LocmafCenc> {
     let per_sample_iv_size = u8::try_from(iv.len())
         .map_err(|_| Error::Other("the LOCMAF per-sample IV is too large".to_string()))?;
-    if per_sample_iv_size == 0 {
-        return Err(Error::Other(
-            "the LOCMAF per-sample IV must not be empty".to_string(),
-        ));
-    }
     let subsample_map = if subsamples.is_empty() {
         None
     } else {
@@ -88,10 +91,7 @@ pub(crate) fn build_cenc(iv: &[u8], subsamples: &[Subsample]) -> Result<LocmafCe
             .map_err(|_| Error::Other("the LOCMAF sample has too many subsamples".to_string()))?;
         // saiz v0 の aux_size は 8 bit である。IV と subsample 数 (2 バイト) と
         // subsample 1 件あたり 6 バイトが 255 バイトを超えないことを確かめる
-        let aux_size = usize::from(per_sample_iv_size)
-            .checked_add(2)
-            .and_then(|size| size.checked_add(usize::from(count) * 6))
-            .ok_or_else(|| Error::Other("the LOCMAF saiz size overflowed".to_string()))?;
+        let aux_size = usize::from(per_sample_iv_size) + 2 + usize::from(count) * 6;
         if aux_size > 255 {
             return Err(Error::Other(format!(
                 "the LOCMAF saiz auxiliary information is {aux_size} bytes; the limit is 255"

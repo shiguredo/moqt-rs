@@ -49,7 +49,7 @@ pub struct Config {
     /// 到着の揺らぎと実出力の先行量から決まる自動予算の下限である。moqt-js の
     /// `audio.minDelayMs` に対応する。
     pub audio_min_delay_ms: i64,
-    /// 受信した映像・音声を保存する MP4 ファイルのパス
+    /// 受信した映像 / 音声を保存する MP4 ファイルのパス
     pub mp4: Option<String>,
     /// CENC で保護された LOCMAF の track を復号する ClearKey の一覧
     ///
@@ -621,7 +621,7 @@ mod tests {
 
     /// 不正な `--clear-key` を拒否すること
     ///
-    /// KID / KEY の長さ・16 進数・区切りの検証は `ClearKey::parse` に任せる。
+    /// KID / KEY の長さ、16 進数、区切りの検証は `ClearKey::parse` に任せる。
     #[test]
     fn clear_key_rejects_invalid_values() {
         for value in [
@@ -1084,7 +1084,7 @@ mod tests {
         );
     }
 
-    /// 未対応のデバイス名・表記ゆれ・空文字はエラーにする
+    /// 未対応のデバイス名、表記ゆれ、空文字はエラーにする
     #[test]
     fn audio_output_device_rejects_unsupported_values() {
         for value in ["coreaudio", "None", "DEFAULT", ""] {

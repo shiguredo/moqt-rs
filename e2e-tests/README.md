@@ -12,8 +12,8 @@
 - `publish_and_subscribe_audio_redundancy_roundtrip`：音声を `--audio-redundancy 2` (同じ Object を 2 回送る) で配信し、購読側が 2 回目を捨てて同じ音を 2 回鳴らさないこと (PTS が厳密に進むこと) を検証する
 - `publish_and_subscribe_locmaf_roundtrip`：`--input-cmaf` で LOCMAF packaging の映像を配信し、購読側で LOCMAF Object を CMAF chunk に再構成してデコードし、MP4 へ保存するまでを検証する
 - `publish_and_subscribe_protected_locmaf_roundtrip`：CENC で保護された LOCMAF の映像を配信し、購読側で fragmented MP4 へ `senc` / `saiz` / `saio` / `tenc` / `pssh` を引き継いで保存するまでを検証する (保護 track は再生しない)
-- `publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip`：ライブ入力の LOCMAF 音声を ClearKey で暗号化して配信し、購読側が `--clear-key` で復号してデコード・録画できることを検証する
-- `publish_and_subscribe_live_locmaf_clearkey_video_roundtrip`：ライブ入力の LOCMAF 映像を VP9 でエンコードし、ClearKey で暗号化して配信する。購読側が `--clear-key` で復号してデコード・録画できることを検証する
+- `publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip`：ライブ入力の LOCMAF 音声を ClearKey で暗号化して配信し、購読側が `--clear-key` で復号してデコード / 録画できることを検証する。録画した fragmented MP4 が `senc` / `tenc` / `pssh` を持ち、sample が受信した暗号文のままであることを併せて検証する
+- `publish_and_subscribe_live_locmaf_clearkey_video_roundtrip`：ライブ入力の LOCMAF 映像を VP9 でエンコードし、ClearKey で暗号化して配信する。購読側が `--clear-key` で復号してデコード / 録画できることを検証する。録画した fragmented MP4 が `senc` / `tenc` / `pssh` を持ち、sample が受信した暗号文のままであることを併せて検証する
 - `publish_and_subscribe_locmaf_audio_roundtrip`：`--input-cmaf-audio` で LOCMAF packaging の音声を配信し、購読側でデコードして再生・MP4 へ保存するまでを検証する
 - `publish_and_subscribe_protected_locmaf_audio_roundtrip`：CENC で保護された LOCMAF の音声を配信し、購読側で fragmented MP4 へ `senc` / `saiz` / `saio` / `tenc` / `pssh` を引き継いで保存するまでを検証する (保護 track は再生しない)
 - `publish_and_subscribe_locmaf_av_roundtrip`：`--input-cmaf` と `--input-cmaf-audio` を併用し、LOCMAF packaging の映像と音声を 1 つのカタログで配信して、購読側で両方を再生・録画できることを検証する
@@ -38,6 +38,13 @@ CMSF の DRM の 6 テストはこれらに加えて、catalog track を購読�
 4. subscriber がデコードしたフレームの端末間遅延 (publisher の capture からデコード完了まで) の p95 が 1 秒以下である (映像と音声のそれぞれ)
 5. subscriber が書き出した MP4 が 0 バイトより大きい
 6. どちらのパイプラインも shutdown で正常終了する
+
+ライブ LOCMAF の ClearKey の 2 テストは 5 に加えて、録画した fragmented MP4 を
+`read_recorded_fmp4` で読み戻し、次の点を検証します。
+
+- init segment に ClearKey の `pssh` と `tenc` があり、`schm.scheme_type` が `cenc` である
+- 各 sample に `senc` の per-sample IV があり、映像は subsample map を、音声は full-sample 暗号化を持つ
+- 鍵を渡さない subscriber の録画と、同じ per-sample IV を持つ sample の data が一致する (復号したデータで録画を書き換えていない)
 
 ## 遅延の検証
 

@@ -1258,6 +1258,182 @@ fn read_recorded_fmp4(path: &std::path::Path) -> RecordedFmp4 {
     }
 }
 
+/// `KID:KEY` 形式の ClearKey を 16 バイトずつに分解する
+///
+/// KID は `8-4-4-4-12` の UUID 表記、KEY は 32 桁の 16 進数である。テストの中の固定値だけを
+/// 扱うため、書式の検証は最小限にする。
+fn parse_clear_key(value: &str) -> ([u8; 16], [u8; 16]) {
+    let (kid, key) = value
+        .split_once(':')
+        .expect("ClearKey は KID:KEY の形式であること");
+    (uuid_bytes(kid), uuid_bytes(key))
+}
+
+/// `8-4-4-4-12` の UUID 表記を 16 バイトにする
+fn uuid_bytes(value: &str) -> [u8; 16] {
+    let hex: String = value.chars().filter(|c| *c != '-').collect();
+    assert_eq!(hex.len(), 32, "16 バイトの 16 進数表記であること: {value}");
+    let mut bytes = [0u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
+            .expect("16 進数として読めること");
+    }
+    bytes
+}
+
+/// ClearKey で保護された録画から `senc` / `tenc` / `pssh` を検証する
+///
+/// 復号して再生する場合も `--mp4` の録画は暗号化された sample をそのまま保存する。
+/// そのため init segment には ClearKey の `pssh` と `tenc` が残り、各 sample には `senc` の
+/// per-sample IV と subsample map が付く。`expect_subsamples` は映像の subsample 暗号化
+/// (true) と音声の full-sample 暗号化 (false) を切り替える。
+fn assert_recorded_clearkey_recording(
+    recorded: &RecordedFmp4,
+    kind: shiguredo_mp4::TrackKind,
+    kid: &[u8; 16],
+    expect_subsamples: bool,
+) {
+    use shiguredo_mp4::boxes::SampleEntry;
+
+    assert_eq!(
+        recorded.tracks,
+        vec![kind],
+        "保護された track だけを録画すること"
+    );
+    // pssh は CMAF Header のものを init segment に引き継ぐ
+    assert_eq!(
+        recorded.pssh_boxes.len(),
+        1,
+        "ClearKey の pssh を 1 つ引き継ぐこと: {:?}",
+        recorded.pssh_boxes
+    );
+    let pssh = &recorded.pssh_boxes[0];
+    assert_eq!(
+        pssh.system_id, CMSF_CLEARKEY_SYSTEM_ID,
+        "pssh の systemID が ClearKey であること"
+    );
+    assert_eq!(
+        pssh.kids,
+        vec![*kid],
+        "pssh の KID リストが tenc.default_kid であること"
+    );
+    assert!(
+        pssh.data.is_empty(),
+        "ClearKey の pssh は systemID と KID リストだけを持つこと"
+    );
+
+    // sample entry の tenc が CMAF Header の値を引き継いでいる
+    let entry = recorded
+        .samples
+        .first()
+        .and_then(|sample| sample.sample_entry.as_ref())
+        .expect("録画した sample が sample entry を持つこと");
+    let sinf_box = match entry {
+        SampleEntry::Encv(encv_box) => &encv_box.sinf_box,
+        SampleEntry::Enca(enca_box) => &enca_box.sinf_box,
+        other => panic!("保護された sample entry が録画されること: {other:?}"),
+    };
+    let schm_box = sinf_box
+        .schm_box
+        .as_ref()
+        .expect("録画した sample entry が schm を持つこと");
+    assert_eq!(
+        schm_box.scheme_type, *b"cenc",
+        "schm.scheme_type が cenc であること"
+    );
+    let tenc = sinf_box
+        .schi_box
+        .as_ref()
+        .and_then(|schi_box| schi_box.tenc_box.as_ref())
+        .expect("録画した sample entry が tenc を持つこと");
+    assert_eq!(tenc.default_is_protected, 1, "保護された track であること");
+    assert_eq!(
+        tenc.default_per_sample_iv_size, 8,
+        "per-sample IV のサイズを引き継ぐこと"
+    );
+    assert_eq!(tenc.default_kid, *kid, "tenc.default_kid を引き継ぐこと");
+    assert!(
+        tenc.default_constant_iv.is_none(),
+        "cenc は constant IV を持たないこと"
+    );
+
+    // senc の per-sample IV と subsample map が付いている
+    assert!(
+        !recorded.samples.is_empty(),
+        "保護された sample を録画すること"
+    );
+    for sample in &recorded.samples {
+        assert_eq!(sample.kind, kind, "録画する track の種別が一致すること");
+        let encryption_info = sample
+            .encryption_info
+            .as_ref()
+            .expect("保護された sample は暗号化情報を持つこと");
+        assert_eq!(
+            encryption_info.iv.len(),
+            8,
+            "tenc の per-sample IV サイズと同じ IV を持つこと"
+        );
+        assert!(
+            encryption_info.constant_iv.is_none(),
+            "cenc は constant IV を持たないこと"
+        );
+        if expect_subsamples {
+            // VP9 の subsample 暗号化は clear の先頭と protected の範囲を持つ
+            assert!(
+                sample
+                    .encryption_info
+                    .as_ref()
+                    .is_some_and(|info| !info.subsamples.is_empty()),
+                "映像は subsample 暗号化の情報を持つこと: iv={:?}",
+                encryption_info.iv
+            );
+        } else {
+            assert!(
+                encryption_info.subsamples.is_empty(),
+                "音声は full-sample 暗号化であること: iv={:?}",
+                encryption_info.iv
+            );
+        }
+    }
+}
+
+/// 復号の有無が録画の sample に影響しないことを確かめる
+///
+/// 同じ live の track を、鍵あり (復号して再生) と鍵なし (録画だけ) の 2 つの subscriber で
+/// 同時に受信する。鍵なしの subscriber は復号しないため、録画に残るのは受信した暗号文である。
+/// 同じ per-sample IV を持つ sample の data が一致すれば、鍵ありの録画も復号したデータで
+/// 書き換わっていない。一致した sample 数を返す。
+fn assert_recording_keeps_ciphertext(recorded: &RecordedFmp4, reference: &RecordedFmp4) -> usize {
+    use std::collections::HashMap;
+
+    let reference_samples: HashMap<&[u8], &[u8]> = reference
+        .samples
+        .iter()
+        .filter_map(|sample| {
+            sample
+                .encryption_info
+                .as_ref()
+                .map(|info| (info.iv.as_slice(), sample.data.as_slice()))
+        })
+        .collect();
+    let mut matched = 0;
+    for sample in &recorded.samples {
+        let Some(encryption_info) = sample.encryption_info.as_ref() else {
+            continue;
+        };
+        let Some(reference_data) = reference_samples.get(encryption_info.iv.as_slice()) else {
+            continue;
+        };
+        assert_eq!(
+            sample.data, *reference_data,
+            "復号の有無に関わらず受信した暗号文を録画すること: iv={:?}",
+            encryption_info.iv
+        );
+        matched += 1;
+    }
+    matched
+}
+
 /// publisher のパイプラインを起動する
 fn spawn_publisher(config: moq_pub::cli::Config) -> Publisher {
     let shutdown = ShutdownController::new();
@@ -2389,7 +2565,22 @@ async fn publish_and_subscribe_live_locmaf_clearkey_video_roundtrip() {
     let mut publisher =
         start_live_locmaf_clearkey_video_publisher(&url, &transport, &namespace, clear_key, "vp9");
 
-    // 2. subscriber を起動し、catalog の locmaf の映像 track を鍵で復号させる
+    // 2. 鍵を渡さない subscriber も起動し、同じ暗号文を別の MP4 に録画させる。
+    //    復号したデータで録画を書き換えていないことを、あとで 2 つの録画を比べて確かめる
+    let reference_path = dir
+        .path()
+        .join("subscriber-live-locmaf-clearkey-video-reference.mp4");
+    let reference = start_protected_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &reference_path,
+        &mut publisher,
+        TestTrack::Video,
+    )
+    .await;
+
+    // 3. subscriber を起動し、catalog の locmaf の映像 track を鍵で復号させる
     let subscriber = start_subscriber_inner(
         &url,
         &transport,
@@ -2406,7 +2597,7 @@ async fn publish_and_subscribe_live_locmaf_clearkey_video_roundtrip() {
         "復号した映像を catalog の解像度でデコードできること"
     );
 
-    // 3. 復号した映像フレームを受け取り続ける
+    // 4. 復号した映像フレームを受け取り続ける
     let mut received: u64 = 1;
     let mut last_received = Instant::now();
     let deadline = Instant::now() + STREAM_DURATION;
@@ -2439,7 +2630,7 @@ async fn publish_and_subscribe_live_locmaf_clearkey_video_roundtrip() {
         last_received.elapsed()
     );
 
-    // 4. 受信した映像が MP4 に保存されている
+    // 5. 受信した映像が MP4 に保存されている
     let mp4_size = std::fs::metadata(&mp4_path)
         .expect("MP4 ファイルが作成されていること")
         .len();
@@ -2448,9 +2639,21 @@ async fn publish_and_subscribe_live_locmaf_clearkey_video_roundtrip() {
         "MP4 に映像が保存されていること: {mp4_size} バイト"
     );
 
-    // 5. どちらも graceful shutdown で正常終了する
+    // 6. どちらも graceful shutdown で正常終了する
     subscriber.stop().await;
+    reference.stop().await;
     publisher.stop().await;
+
+    // 7. 録画した MP4 に CENC のメタデータが残り、sample が受信した暗号文のままである
+    let (kid, _) = parse_clear_key(clear_key);
+    let recorded = read_recorded_fmp4(&mp4_path);
+    assert_recorded_clearkey_recording(&recorded, shiguredo_mp4::TrackKind::Video, &kid, true);
+    let reference_recorded = read_recorded_fmp4(&reference_path);
+    let matched = assert_recording_keeps_ciphertext(&recorded, &reference_recorded);
+    assert!(
+        matched >= 10,
+        "鍵なしの録画と同じ暗号文の sample を 10 個以上見つけること: {matched}"
+    );
 }
 
 /// relay を介したライブ LOCMAF 音声の ClearKey 往復を検証する
@@ -2473,7 +2676,22 @@ async fn publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip() {
     let mut publisher =
         start_live_locmaf_clearkey_audio_publisher(&url, &transport, &namespace, clear_key);
 
-    // 2. subscriber を起動し、catalog の locmaf の音声 track を鍵で復号させる
+    // 2. 鍵を渡さない subscriber も起動し、同じ暗号文を別の MP4 に録画させる。
+    //    復号したデータで録画を書き換えていないことを、あとで 2 つの録画を比べて確かめる
+    let reference_path = dir
+        .path()
+        .join("subscriber-live-locmaf-clearkey-audio-reference.mp4");
+    let reference = start_protected_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &reference_path,
+        &mut publisher,
+        TestTrack::Audio,
+    )
+    .await;
+
+    // 3. subscriber を起動し、catalog の locmaf の音声 track を鍵で復号させる
     let subscriber = start_subscriber_inner(
         &url,
         &transport,
@@ -2495,7 +2713,7 @@ async fn publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip() {
         "LOCMAF の音声は TIMESTAMP を載せないため sample の DTS 由来の時刻で届くこと"
     );
 
-    // 3. 復号した音声フレームを受け取り続ける
+    // 4. 復号した音声フレームを受け取り続ける
     let mut received: u64 = 1;
     let mut first_pts: Option<i64> = None;
     let mut last_pts: Option<i64> = None;
@@ -2553,7 +2771,7 @@ async fn publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip() {
         "音声の PTS が 1 秒以上進むこと: {span_us}us (received={received})"
     );
 
-    // 4. 復号して再生しても、録画は暗号化された sample のまま保存される
+    // 5. 復号して再生しても、録画は暗号化された sample のまま保存される
     let mp4_size = std::fs::metadata(&mp4_path)
         .expect("ClearKey の音声の MP4 ファイルが作成されていること")
         .len();
@@ -2562,9 +2780,21 @@ async fn publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip() {
         "ClearKey の音声が MP4 に保存されていること: {mp4_size} バイト"
     );
 
-    // 5. どちらも graceful shutdown で正常終了する
+    // 6. どちらも graceful shutdown で正常終了する
     subscriber.stop().await;
+    reference.stop().await;
     publisher.stop().await;
+
+    // 7. 録画した MP4 に CENC のメタデータが残り、sample が受信した暗号文のままである
+    let (kid, _) = parse_clear_key(clear_key);
+    let recorded = read_recorded_fmp4(&mp4_path);
+    assert_recorded_clearkey_recording(&recorded, shiguredo_mp4::TrackKind::Audio, &kid, false);
+    let reference_recorded = read_recorded_fmp4(&reference_path);
+    let matched = assert_recording_keeps_ciphertext(&recorded, &reference_recorded);
+    assert!(
+        matched >= 10,
+        "鍵なしの録画と同じ暗号文の sample を 10 個以上見つけること: {matched}"
+    );
 }
 
 /// relay を介した LOCMAF packaging の映像 + 音声の往復を検証する

@@ -27,29 +27,6 @@ MP4 ファイルを入力にするのではなく、通常の配信経路の中�
 - `moq-sub` の保護 LOCMAF の復号は実装済みである。`--clear-key KID:KEY` を繰り返し指定でき、`tenc.default_KID` に一致する鍵で映像の subsample と音声の full-sample を復号して再生する。復号は codec に依存せず、`senc` の subsample map だけで動く。復号した sample は録画に使わず、録画は暗号化されたまま fragmented MP4 に書く
 - `cbcs`、VP8 の暗号化、ブラウザ EME、ライセンスサーバー、LOC から CMAF へのゲートウェイは未実装である
 
-## 設計時の現状
-
-このリポジトリには CENC の signaling とコンテナの再構成が既に実装されている。
-
-- CMSF カタログの `contentProtections` / `contentProtectionRefIDs` の encode / decode と検証
-- `tenc` / `pssh` / `senc` / `saiz` / `saio` のボックスと、LOCMAF の CENC フィールド
-- `--input-cmaf` / `--input-cmaf-audio` による保護された CMAF のパススルー配信
-- `moq-sub` による保護された LOCMAF の購読と、暗号化されたままの fragmented MP4 録画
-
-この設計を始めた時点では、次のものは実装されていなかった。
-
-- ライブ入力から LOCMAF を組み立てる publisher 経路
-- 平文のサンプルを CENC で暗号化する処理
-- 平文の sample entry を `encv` / `enca` に置き換える処理
-- 保護されたトラックを復号してデコードする処理
-- ClearKey の鍵を CLI から受け取る処理
-
-設計当時の LOCMAF は `--input-cmaf` / `--input-cmaf-audio` のファイル入力からしか作れなかった。
-ライブ入力の LOCMAF は今回新しく追加した。
-
-`docs/msf.md` には「暗号化と復号そのものは範囲外である」と書いてあった。
-この文書は、その範囲をライブ LOCMAF のサンプルに限って実装するための設計である。
-
 ## 全体像
 
 ### サンプルの構成
@@ -103,19 +80,6 @@ Sora の Media over QUIC 実装
 
 ゲートウェイに固有の作業は、LOC から CMAF を作る部分 (Annex B から長さプレフィックスへの変換、avcC / hvcC の組み立て、タイムスタンプの補正) である。
 これは暗号化とは独立している。
-
-### 今回の実装範囲
-
-- `crates/moq-pub` と `crates/moq-sub` を拡張する
-- リポジトリ直下に別のバイナリを新設するのではなく、既存のサンプルを使う
-- `moq-pub` の追加は次のとおり
-  - `--packaging locmaf` を追加する
-  - カメラ / 疑似キャプチャ / `--input-mp4` / `--input-mp4-reencode` の入力を対象にする
-  - `--clear-key` で出力を暗号化する
-- `moq-sub` の追加は次のとおり
-  - `--clear-key` で保護された LOCMAF を復号する
-- `--input-cmaf` / `--input-cmaf-audio` は既存のパススルー経路として残す。今回の暗号化の対象にはしない
-- cmaf packaging の保護トラックの購読と復号は対象外とする
 
 ## 方式の決定
 
@@ -395,14 +359,19 @@ VP8 / VP9 binding は VP8 も subsample 暗号化の対象と書くが、VP8 の
 
 ### 鍵の照合
 
-`moq-sub` は保護された LOCMAF の track について、次の条件を満たすときだけ復号する。
+`moq-sub` は保護された LOCMAF の track について、次のすべてを満たすときだけ復号する。
+判定は `resolve_clear_key_decryption` が 1 箇所で行う。
 
+- packaging が `locmaf` である (cmaf packaging の復号は対象外)
 - カタログの `contentProtections` に ClearKey の system ID がある
 - `tenc.scheme_type` が `cenc` である
+- `tenc` が constant IV を持たず、per-sample IV の大きさが 8 バイトまたは 16 バイトである
+- 保護された映像 sample entry に `avcC` または `hvcC` がある
 - `tenc.default_kid` に対応する鍵が `--clear-key` で渡されている
 
 条件を満たさない場合は、従来どおり購読と録画だけを行い、再生しない。
 `cbcs` の track は復号せず、理由を 1 回だけ警告する。
+`avcC` / `hvcC` が無い track も、デコーダを初期化できないため再生せず、理由を 1 回だけ警告する。
 
 ### 復号の位置
 
@@ -420,23 +389,21 @@ VP8 / VP9 binding は VP8 も subsample 暗号化の対象と書くが、VP8 の
 
 ### 映像のコーデック設定
 
-`moq-sub` の `decode_cmaf_init_segment` は、保護された `Encv` から内側の codec の 4CC を `frma` で判定し、保護されていない sample entry と同じ検査を行う。
+`moq-sub` の `decode_cmaf_init_segment` は、保護された `Encv` から内側の codec の 4CC を `frma` で判定し、保護されていない sample entry と同じ種類の検査を行う。
 
 - `frma` が `avc1` の場合は `Encv` の子ボックスから `avcC` を取り出し、SPS / PPS を確認してレコード本体を `video_config` に保持する
 - `frma` が `hvc1` / `hev1` の場合は子ボックスから `hvcC` を取り出し、VPS / SPS / PPS を確認してレコード本体を `video_config` に保持する
 - `frma` が `av01` / `vp08` / `vp09` の場合は `video_config` を `None` にする
-- これらの検査は鍵の有無や復号の可否に関係なく起動時に常に行い、満たさない場合は起動を失敗させる
+- `avcC` / `hvcC` が無い、またはパラメータセットを持たない場合は `video_config` を `None` にし、英語の警告を出して録画を続ける。この入力を起動の失敗にしないのは、`hev1` がパラメータセットを in-band のみで運べるためである (ISO/IEC 14496-15:2022 §8.4.1)
+- `avcC` / `hvcC` を要求するのは復号して再生する場合だけである。無い track はデコーダを初期化できないため再生せず、購読と録画だけを行う
 
 音声の Opus は、保護されていない `Opus` entry の `dOps` から OpusHead を組み立て、カタログの samplerate / channelConfig と照合する。
 保護された `Enca` は `frma` で内側の codec だけを判定し、OpusHead は組み立てない (デコーダはカタログの値から作る)。
 
 ### 再生の可否
 
-`moq-sub` は保護された track でも、次のすべてを満たすときだけデコーダを作る。
-
-- `tenc.default_KID` に一致する鍵が `--clear-key` で渡されている
-- `tenc.scheme_type` が `cenc` である
-
+デコーダを作る条件は「鍵の照合」に挙げた条件と同じである。
+条件を満たさない track はデコーダを作らず、購読と録画だけを行う。
 復号は codec に依存せず、`senc` の subsample map だけで動く。
 
 対象となる箇所:
@@ -468,7 +435,6 @@ VP8 / VP9 binding は VP8 も subsample 暗号化の対象と書くが、VP8 の
 将来は次のオプションを追加できる。
 
 - `--clear-key-file PATH`: W3C EME の JWK Set (base64url)
-- `--drm-la-url URL`: カタログの `laURL`
 - `--cpix-url URL`: CPIX で鍵を取得する key provider
 - `--protection-scheme cenc|cbcs`
 
@@ -485,7 +451,7 @@ VP8 / VP9 binding は VP8 も subsample 暗号化の対象と書くが、VP8 の
 - `--clear-key` は `--packaging locmaf` と併用したときだけ有効にする
 - `--clear-key` と `--drm-system` / `--drm-cert-url` は併用できない
 - `--clear-key` と `--drm-la-url` は併用できる
-- 入力の映像コーデックが VP8 の場合、`--clear-key` を指定するとエラーになる。AV1 / H.264 / H.265 / VP9 を受け付ける。`--input-mp4` は入力ファイルのコーデックを CLI で判定できないため、暗号化が有効なときに限り、sample entry が対応外なら起動時にエラーになる。なお `--input-mp4` の VP8 / VP9 は MP4 の読み込み時点で「対応していない映像コーデック」として拒否される
+- 入力の映像コーデックが VP8 の場合、`--clear-key` を指定するとエラーになる。AV1 / H.264 / H.265 / VP9 を受け付ける。`--input-mp4` の VP8 / VP9 は、`--clear-key` の有無に関わらず MP4 の読み込み時点で「対応していない映像コーデック」として拒否される
 - 音声は Opus / AAC-LC のどちらも 1 フレーム全体を protected にし、コーデックによる分岐や検証は無い
 - `--packaging locmaf` で `--clear-key` を指定しない場合は、従来どおり平文の LOCMAF を配信する
 
@@ -564,11 +530,14 @@ relay を介したライブ LOCMAF の ClearKey 往復を 2 本のテストで�
 - `publish_and_subscribe_live_locmaf_clearkey_video_roundtrip`
   - `--fake-capture-device --no-audio --packaging locmaf --video-codec vp9` で VP9 の映像を暗号化して配信する
   - `moq-sub --clear-key` で受信し、復号した映像フレームがデコードされることを確かめる
-  - 暗号化された sample が fragmented MP4 に保存されることを確かめる
+  - 録画した fragmented MP4 が `senc` / `tenc` / `pssh` を持ち、sample が受信した暗号文のままであることを確かめる
 - `publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip`
   - `--fake-capture-device --no-video --packaging locmaf` で Opus の音声を暗号化して配信する
   - `moq-sub --clear-key` で受信し、復号した音声フレームがデコードされることを確かめる
-  - 暗号化された sample が fragmented MP4 に保存されることを確かめる
+  - 録画した fragmented MP4 が `senc` / `tenc` / `pssh` を持ち、sample が受信した暗号文のままであることを確かめる
+
+受信した暗号文のままであることは、鍵を渡さない subscriber を同時に起動して別の MP4 に録画させ、
+同じ per-sample IV を持つ sample の data が一致することで確かめる。
 
 既存の保護 LOCMAF の 2 テスト (映像と音声) は、鍵を渡さない場合の「録画だけ」の挙動を引き続き検証する。
 
@@ -577,7 +546,7 @@ relay を介したライブ LOCMAF の ClearKey 往復を 2 本のテストで�
 - H.264 / H.265 の映像のエンコードと再生は macOS に限られる。これらのエンコーダとデコーダが macOS の Video Toolbox に依存しているためである。AV1 と VP9 は macOS 以外の対応プラットフォームでも動く
 - 音声は Opus / AAC を full-sample で暗号化する。AAC の再生も macOS に限られる
 - 映像の H.264 / H.265 の clear 範囲は、長さプレフィックスに続く NAL の先頭 32 バイト固定である。スライスヘッダの終端を厳密に求める最適化は未実装である。AV1 と VP9 はそれぞれのバインディングの規則どおりに clear 範囲を求める
-- VP8 の暗号化と復号は未対応である。VP9 binding が VP8 の clear 範囲を定めておらず、参照実装も subsample 暗号化を行っていないためである
+- VP8 の暗号化は未対応である。VP9 binding が VP8 の clear 範囲を定めておらず、参照実装も subsample 暗号化を行っていないためである。復号は `senc` の subsample map に従うため codec に依存せず、他の実装が暗号化した VP8 の track は復号できる
 - `cbcs` は未対応である
 - 音声は最初は 1 フレーム = 1 Group とする。delta header の圧縮効果は得られない
 - cmaf packaging の保護トラックは未対応である

@@ -126,7 +126,8 @@ cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --pa
 cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --packaging locmaf --no-video --clear-key 01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff
 
 # ライブ LOCMAF の映像を再エンコードせずに MP4 から配信し、ClearKey で暗号化する
-# 入力の映像コーデックは H.264 / H.265 / AV1 / VP9 であること
+# 入力の映像コーデックは H.264 / H.265 / AV1 であること
+# VP9 を暗号化できるのはライブ入力の --video-codec vp9 であり、VP9 の MP4 は読み込み時に拒否する
 cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-mp4 input.mp4 --packaging locmaf --clear-key 01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff
 
 # 保護された音声 fMP4 を Widevine として配信し、ライセンスサーバーの URL をカタログに載せる
@@ -184,7 +185,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--namespace` | (省略時は `--url` の `msf` fragment) | Track Namespace (§8.8 表現。`-` が namespace フィールドの区切り) |
 | `--track-name` | `video` | Track Name |
 | `--fake-capture-device` | | 実デバイスの代わりに 440 Hz サイン波音声と raden 生成の疑似映像を使う |
-| `--input-mp4` | | MP4 ファイルの映像トラックを再エンコードせずに配信する (AV1 / H.264 / H.265。音声は配信せず、B フレームを含む MP4 は拒否する) |
+| `--input-mp4` | | MP4 ファイルの映像トラックを再エンコードせずに配信する (AV1 / H.264 / H.265。VP9 / VP8 の MP4 は読み込み時に拒否する。音声は配信せず、B フレームを含む MP4 は拒否する) |
 | `--input-mp4-reencode` | | MP4 ファイルの音声 / 映像をデコードして再エンコード配信する (音声は Opus のみ、映像は AV1 / H.264 / H.265。解像度 / フレームレートは MP4 から自動検出する) |
 | `--input-cmaf` | | fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object。音声は配信せず、CMAF Header をカタログの inline の initDataList entry で運ぶ) |
 | `--input-cmaf-audio` | | fMP4 (CMAF) ファイルの音声トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object、常に subgroup 配送。単独で指定すると音声だけを配信し、`--input-cmaf` と併用すると映像と音声を 1 つのカタログで配信する)。保護された音声 track (`enca`) は復号せず、カタログに `contentProtections` と `contentProtectionRefIDs` を載せる |
@@ -192,7 +193,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--drm-system` | | 入力 CMAF の DRM システム (`clearkey` / `widevine`)。`--input-cmaf` または `--input-cmaf-audio` が必須であり、`--clear-key` とは併用できない。`pssh` を持たない保護 track は `--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から version 1 の PSSH box を合成する。Widevine は入力の `pssh` を必須とする |
 | `--drm-la-url` | | カタログの `drmSystem.laURL` に載せるライセンスサーバーの URL。`--input-cmaf` / `--input-cmaf-audio` / `--clear-key` のいずれかが必須である。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーには値を出さない。ClearKey と Widevine の entry にだけ載せ、適用先のシステムが 1 つに決まらない入力では `--drm-system` で 1 つを選ぶ (FairPlay は適用先にせず、システム数にも数えない) |
 | `--drm-cert-url` | | カタログの FairPlay の `drmSystem.certURL` に載せる証明書サーバーの URL。`--input-cmaf` が必須である (`--input-cmaf-audio` 単独では指定できない)。入力の FairPlay の `pssh` があればその Base64 を残し、無ければ `pssh` を持たない entry を作る。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーメッセージには値を出さない |
-| `--clear-key` | | ライブ LOCMAF を ClearKey で暗号化する `KID:KEY`。`--packaging locmaf` が必須で、`--drm-system` / `--drm-cert-url` とは併用不可、`--drm-la-url` とは併用可。映像は H.264 / H.265 / AV1 / VP9 に対応する (VP8 は除く)。開発用途に限り、鍵はログとエラーメッセージに出さない。ただし argv には残る |
+| `--clear-key` | | ライブ LOCMAF を ClearKey で暗号化する `KID:KEY`。`--packaging locmaf` が必須で、`--drm-system` / `--drm-cert-url` とは併用不可、`--drm-la-url` とは併用可。映像はエンコーダ経路 (`--video-codec`) の H.264 / H.265 / AV1 / VP9 に対応する (VP8 は除く)。`--input-mp4` は入力の H.264 / H.265 / AV1 に限る。鍵はログとエラーに出さない (argv には残る) |
 | `--video-codec` | `av1` | 映像コーデック (vp8 / vp9 / av1 / h264 / h265。h264 / h265 は macOS 限定) |
 | `--no-video` | | 映像トラックの送信を無効化する |
 | `--no-audio` | | 音声トラックの送信を無効化する |
@@ -311,6 +312,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
   - `--height`
   - `--fps`
   - `--no-video`
+  - `--clear-key` (入力の暗号化をそのまま配信するため、配信側では暗号化しない)
   - `--stream-mapping` (LOCMAF は `streamMapping` を定義しない)
 - `--input-cmaf` と同時に指定すると無視されるオプション
   - `--device-id`
@@ -327,6 +329,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
   - `--input-mp4-reencode`
   - `--no-audio`
   - `--audio-codec` (codec は CMAF Header の sample entry から決まる)
+  - `--clear-key` (入力の暗号化をそのまま配信するため、配信側では暗号化しない)
   - `--stream-mapping` (LOCMAF は `streamMapping` を定義しない)
 - `--input-cmaf-audio` と同時に指定すると無視されるオプション
   - `--audio-bitrate`

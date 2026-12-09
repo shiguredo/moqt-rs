@@ -521,6 +521,17 @@ struct AudioDelivery<'a> {
     delivery_order: &'a std::sync::Mutex<AudioDeliveryOrder>,
 }
 
+/// LOCMAF の音声 sample 1 つの送出結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocmafSampleDelivery {
+    /// 送出した
+    Delivered,
+    /// 復号に失敗したため、この Object の残りの sample を処理しない
+    DecryptionFailed,
+    /// 送出先が閉じた
+    Closed,
+}
+
 /// この Audio Config を処理すべきか
 ///
 /// 処理を試みた session の世代を単調非減少に記録し、自分の session の世代がそれより新しければ
@@ -872,97 +883,128 @@ impl AudioDelivery<'_> {
         // 到着は Object 単位の時刻を使い、複数 sample の Object では同じ値を使う
         let object_arrival_us = crate::wall_clock_us();
         for sample in samples {
-            // 保護された sample は復号してからデコーダへ渡す。復号に失敗した track は
-            // 以後の sample を復号しないため、ここで打ち切って録画だけを続ける
-            let decrypted = match decrypt_sample_for_decoder(decryption, sample) {
-                Ok(decrypted) => decrypted,
-                Err(e) => {
-                    log_decryption_failure(decryption, "audio", &e);
-                    return true;
-                }
-            };
-            let pts_us = audio_sample_pts_us(sample, timescale);
-            let timestamp_kind = match sample.wall_clock_us {
-                Some(_) => TimestampKind::WallClock,
-                None => TimestampKind::MediaTime,
-            };
-            // 壁時計の時刻を持つ sample は Object の到着を、持たない sample (LOCMAF) は
-            // 従来どおり復号の直前の時刻を到着として使う
-            let arrival_us = match sample.wall_clock_us {
-                Some(_) => object_arrival_us,
-                None => crate::wall_clock_us(),
-            };
-            let payload = decrypted.as_deref().unwrap_or(&sample.data);
-            let pcm = match decoder.decode(payload).await {
-                Ok(pcm) => pcm,
-                Err(e) => {
-                    tracing::warn!("Audio decode error: {e}, payload_len={}", sample.data.len());
-                    continue;
-                }
-            };
-            let decoded_at = Instant::now();
-            let decoded_us = crate::wall_clock_us();
-            let sample_rate = decoder.sample_rate();
-            let channels = decoder.channels();
-            // 壁時計の時刻を持つ sample (prft 付きの cmaf) だけ、受信の入口の入力の遅れと
-            // 出力の遅れを観測する。LOCMAF の音声の時刻はメディア時刻であるため壁時計との
-            // 対応を持たず、従来どおり両方とも「未観測」として渡す。ここで `now_us - pts_us`
-            // を遅れとして渡すと、epoch でないメディア時刻では常に巨大な遅れになり、
-            // catch-up が毎回デコーダを作り直してしまう
-            let now_us = crate::wall_clock_us();
-            let (lag_us, input_lag_us) = match sample.wall_clock_us {
-                Some(wall_clock_us) => {
-                    let input_lag_us = receive_input_lag_us(Some(wall_clock_us), object_arrival_us);
-                    (now_us.saturating_sub(wall_clock_us), input_lag_us)
-                }
-                // 遅れは「未観測」を表す 0 にする (0 は catch-up の開始条件を満たさない)
-                None => (0, None),
-            };
-            // 端末間遅延 (prft の壁時計から Object の到着まで) を 5 秒に 1 回 debug で出す
-            if let Some(input_lag_us) = input_lag_us {
-                log_audio_end_to_end_lag(object_arrival_us, input_lag_us);
-            }
-            let (decision, stats) = {
-                let mut catch_up = self
-                    .catch_up
-                    .lock()
-                    .expect("audio catch up の lock が poison されていないこと");
-                let decision = catch_up.observe(AudioReceiveCatchUpObservation {
-                    now_us,
-                    lag_us,
-                    input_lag_us,
-                    duration_us: pcm_duration_us(pcm.len(), usize::from(channels), sample_rate),
-                    timestamp_us: pts_us,
-                });
-                (decision, catch_up.snapshot())
-            };
-            if decision.rebuild_decoder {
-                tracing::info!(
-                    "Rebuilding the audio decoder to catch up (lag {}ms, input_lag {}ms, decode_lag {}ms, starts {})",
-                    lag_us / 1_000,
-                    optional_ms_log(stats.input_lag_ms),
-                    optional_ms_log(stats.decode_lag_ms),
-                    stats.catch_up_starts,
-                );
-                if let Err(e) = decoder.reset() {
-                    tracing::warn!("Failed to rebuild the audio decoder: {e}");
-                }
-            }
-            let frame = DecodedAudioFrame {
-                pcm,
-                sample_rate,
-                channels,
-                location: Some(location),
-                pts_us,
-                arrival_us,
-                decoded_us,
-                timestamp_kind,
-            };
-            if !self.audio_tx.send(frame, decoded_at) {
-                return false;
+            match self
+                .deliver_locmaf_sample(
+                    location,
+                    sample,
+                    timescale,
+                    decoder,
+                    decryption,
+                    object_arrival_us,
+                )
+                .await
+            {
+                LocmafSampleDelivery::Delivered => {}
+                // 復号に失敗した track は以後の sample を復号しないため、この Object の
+                // 残りを打ち切って録画だけを続ける
+                LocmafSampleDelivery::DecryptionFailed => return true,
+                LocmafSampleDelivery::Closed => return false,
             }
         }
         true
+    }
+
+    /// LOCMAF の音声 sample 1 つを復号してデコードし、再生経路へ送る
+    ///
+    /// 保護された sample は復号してからデコーダへ渡す。復号に失敗した track は
+    /// [`CencDecryption::mark_failed`] で記録し、以後の sample を復号しない。
+    async fn deliver_locmaf_sample(
+        &self,
+        location: Location,
+        sample: &LocmafSample,
+        timescale: u32,
+        decoder: &mut AudioDecoder,
+        decryption: Option<&CencDecryption>,
+        object_arrival_us: i64,
+    ) -> LocmafSampleDelivery {
+        let decrypted = match decrypt_sample_for_decoder(decryption, sample) {
+            Ok(decrypted) => decrypted,
+            Err(e) => {
+                log_decryption_failure(decryption, "audio", &e);
+                return LocmafSampleDelivery::DecryptionFailed;
+            }
+        };
+        let pts_us = audio_sample_pts_us(sample, timescale);
+        let timestamp_kind = match sample.wall_clock_us {
+            Some(_) => TimestampKind::WallClock,
+            None => TimestampKind::MediaTime,
+        };
+        // 壁時計の時刻を持つ sample は Object の到着を、持たない sample (LOCMAF) は
+        // 従来どおり復号の直前の時刻を到着として使う
+        let arrival_us = match sample.wall_clock_us {
+            Some(_) => object_arrival_us,
+            None => crate::wall_clock_us(),
+        };
+        let payload = decrypted.as_deref().unwrap_or(&sample.data);
+        let pcm = match decoder.decode(payload).await {
+            Ok(pcm) => pcm,
+            Err(e) => {
+                tracing::warn!("Audio decode error: {e}, payload_len={}", sample.data.len());
+                return LocmafSampleDelivery::Delivered;
+            }
+        };
+        let decoded_at = Instant::now();
+        let decoded_us = crate::wall_clock_us();
+        let sample_rate = decoder.sample_rate();
+        let channels = decoder.channels();
+        // 壁時計の時刻を持つ sample (prft 付きの cmaf) だけ、受信の入口の入力の遅れと
+        // 出力の遅れを観測する。LOCMAF の音声の時刻はメディア時刻であるため壁時計との
+        // 対応を持たず、従来どおり両方とも「未観測」として渡す。ここで `now_us - pts_us`
+        // を遅れとして渡すと、epoch でないメディア時刻では常に巨大な遅れになり、
+        // catch-up が毎回デコーダを作り直してしまう
+        let now_us = crate::wall_clock_us();
+        let (lag_us, input_lag_us) = match sample.wall_clock_us {
+            Some(wall_clock_us) => {
+                let input_lag_us = receive_input_lag_us(Some(wall_clock_us), object_arrival_us);
+                (now_us.saturating_sub(wall_clock_us), input_lag_us)
+            }
+            // 遅れは「未観測」を表す 0 にする (0 は catch-up の開始条件を満たさない)
+            None => (0, None),
+        };
+        // 端末間遅延 (prft の壁時計から Object の到着まで) を 5 秒に 1 回 debug で出す
+        if let Some(input_lag_us) = input_lag_us {
+            log_audio_end_to_end_lag(object_arrival_us, input_lag_us);
+        }
+        let (decision, stats) = {
+            let mut catch_up = self
+                .catch_up
+                .lock()
+                .expect("audio catch up の lock が poison されていないこと");
+            let decision = catch_up.observe(AudioReceiveCatchUpObservation {
+                now_us,
+                lag_us,
+                input_lag_us,
+                duration_us: pcm_duration_us(pcm.len(), usize::from(channels), sample_rate),
+                timestamp_us: pts_us,
+            });
+            (decision, catch_up.snapshot())
+        };
+        if decision.rebuild_decoder {
+            tracing::info!(
+                "Rebuilding the audio decoder to catch up (lag {}ms, input_lag {}ms, decode_lag {}ms, starts {})",
+                lag_us / 1_000,
+                optional_ms_log(stats.input_lag_ms),
+                optional_ms_log(stats.decode_lag_ms),
+                stats.catch_up_starts,
+            );
+            if let Err(e) = decoder.reset() {
+                tracing::warn!("Failed to rebuild the audio decoder: {e}");
+            }
+        }
+        let frame = DecodedAudioFrame {
+            pcm,
+            sample_rate,
+            channels,
+            location: Some(location),
+            pts_us,
+            arrival_us,
+            decoded_us,
+            timestamp_kind,
+        };
+        if !self.audio_tx.send(frame, decoded_at) {
+            return LocmafSampleDelivery::Closed;
+        }
+        LocmafSampleDelivery::Delivered
     }
 }
 
@@ -11516,7 +11558,7 @@ fn resolve_cmaf_protection(
     if let Some(decryption) = decryption.as_ref() {
         // KID はログに出してよい。鍵の値は出さない
         tracing::info!(
-            "Playing the protected track {:?} with the ClearKey KID {} (scheme={scheme}, system_ids={system_ids:?})",
+            "Resolved the ClearKey decryption for the protected track {:?} (KID {}, scheme={scheme}, system_ids={system_ids:?})",
             track.name,
             decryption.key.kid_uuid(),
         );
@@ -11534,8 +11576,11 @@ fn resolve_cmaf_protection(
 /// - packaging が locmaf である (cmaf の復号は今回の対象外)
 /// - `schm.scheme_type` が `cenc` である (`cbcs` のパターン暗号は未対応)
 /// - カタログの `contentProtections` に ClearKey の system ID がある
-/// - `tenc` が per-sample IV を持ち、`tenc.default_KID` に一致する鍵が `--clear-key` で
-///   渡されている
+/// - `tenc` が constant IV を持たず、実装が対応する大きさの per-sample IV を持つ
+///   (`cenc` は per-sample IV を使う。ISO/IEC 23001-7:2023 9.2)
+/// - 保護された映像 sample entry に avcC / hvcC がある (無い場合はデコーダを初期化できない。
+///   in-band のみでパラメータセットを運ぶ `hev1` が該当し、この track は録画だけを行う)
+/// - `tenc.default_KID` に一致する鍵が `--clear-key` で渡されている
 fn resolve_clear_key_decryption(
     track: &MsfTrack,
     init: &CmafTrack,
@@ -11559,10 +11604,22 @@ fn resolve_clear_key_decryption(
             "the catalog contentProtections do not declare the ClearKey DRM system".to_string(),
         );
     }
-    let Some(tenc) = init.track_defaults().tenc.as_ref() else {
-        // `is_protected` が true なら tenc は必ず存在する
-        return Err("the CMAF Header has no tenc defaults".to_string());
-    };
+    // 保護された映像 sample entry に avcC / hvcC が無いとデコーダを初期化できないため、
+    // 復号しても再生できない。録画は sample entry と暗号化された sample をそのまま使うため
+    // 続けられる。鍵の有無より先に判定し、再生できない理由として設定の不足を伝える
+    if init.lacks_video_decoder_config() {
+        return Err(
+            "the protected video sample entry has no avcC/hvcC, so the video decoder cannot be initialized"
+                .to_string(),
+        );
+    }
+    // `classify_cmaf_protection` が保護を示した track は tenc を必ず持つため、ここでの不在は
+    // 実装の不整合である
+    let tenc = init
+        .track_defaults()
+        .tenc
+        .as_ref()
+        .expect("a protected CMAF track has tenc defaults");
     // cenc は per-sample IV を使い、constant IV を持たない (ISO/IEC 23001-7:2023 9.2)。
     // constant IV を持つ track は per-sample の IV で復号できないため復号しない
     if !tenc.default_constant_iv.is_empty() {
@@ -13945,36 +14002,11 @@ async fn deliver_video_samples(
     // 購読の境界以下でも復号は行う。境界以降のフレームが境界以下のフレームを参照しうる
     // ためである (LOC 経路と同じ)。判定は復号の後、`frame_tx` への送出前に行う
     let video_config = track.video_config();
-    let mut decoded_samples = Vec::new();
-    for sample in samples {
-        // 保護された sample は復号してからデコーダへ渡す。復号に失敗した track は
-        // 以後の sample を復号しないため、ここで打ち切って録画だけを続ける
-        let decrypted = match decrypt_sample_for_decoder(decryption, sample) {
-            Ok(decrypted) => decrypted,
-            Err(e) => {
-                log_decryption_failure(decryption, "video", &e);
-                return VideoDelivery::Delivered(0);
-            }
-        };
-        let payload = decrypted.as_deref().unwrap_or(&sample.data);
-        let decoded = tokio::task::block_in_place(|| {
-            decode_video_frames(payload, video_config, video_decoder)
-        });
-        // prft の対応で換算した時刻は sample ごとに壁時計かメディア時刻かが分かれ得る
-        let (timestamp_us, timestamp_kind) = match sample.wall_clock_us {
-            Some(wall_clock_us) => (wall_clock_us, TimestampKind::WallClock),
-            None => (
-                decode_time_us(sample.decode_time, timescale),
-                TimestampKind::MediaTime,
-            ),
-        };
-        decoded_samples.push((
-            decoded,
-            timestamp_us,
-            timestamp_kind,
-            crate::wall_clock_us(),
-        ));
-    }
+    let Some(decoded_samples) =
+        decode_video_samples(samples, timescale, video_config, video_decoder, decryption)
+    else {
+        return VideoDelivery::Delivered(0);
+    };
     let (before_boundary, boundary) = {
         let mut order = delivery
             .video_delivery_order
@@ -13996,16 +14028,70 @@ async fn deliver_video_samples(
         return VideoDelivery::Delivered(0);
     }
     let mut frames = 0;
-    for (decoded, timestamp_us, timestamp_kind, decoded_us) in decoded_samples {
+    for sample in decoded_samples {
         frames += send_decoded_frames(
-            decoded,
-            Some(timestamp_us),
-            timestamp_kind,
-            decoded_us,
+            sample.frames,
+            Some(sample.timestamp_us),
+            sample.timestamp_kind,
+            sample.decoded_us,
             delivery.sink,
         );
     }
     VideoDelivery::Delivered(frames)
+}
+
+/// 復号してデコードした映像 sample 1 つ
+struct DecodedVideoSample {
+    /// デコードしたフレーム (キーフレームでは複数になり得る)
+    frames: Vec<DecodedVideoFrame>,
+    /// 表示時刻 (prft で換算した壁時計、または DTS 由来のメディア時刻)
+    timestamp_us: i64,
+    /// 表示時刻の種類
+    timestamp_kind: TimestampKind,
+    /// 復号の出力が揃った時刻 (受信側の壁時計)
+    decoded_us: i64,
+}
+
+/// sample 列を復号してデコードする
+///
+/// 保護された sample は復号してからデコーダへ渡す。復号に失敗した track は以後の sample を
+/// 復号しないため、その時点で打ち切って `None` を返す (呼び出し側は録画だけを続ける)。
+/// prft の対応で換算した時刻は sample ごとに壁時計かメディア時刻かが分かれ得る。
+fn decode_video_samples(
+    samples: &[LocmafSample],
+    timescale: u32,
+    video_config: Option<&[u8]>,
+    video_decoder: &mut decoder::VideoDecoder,
+    decryption: Option<&CencDecryption>,
+) -> Option<Vec<DecodedVideoSample>> {
+    let mut decoded_samples = Vec::new();
+    for sample in samples {
+        let decrypted = match decrypt_sample_for_decoder(decryption, sample) {
+            Ok(decrypted) => decrypted,
+            Err(e) => {
+                log_decryption_failure(decryption, "video", &e);
+                return None;
+            }
+        };
+        let payload = decrypted.as_deref().unwrap_or(&sample.data);
+        let frames = tokio::task::block_in_place(|| {
+            decode_video_frames(payload, video_config, video_decoder)
+        });
+        let (timestamp_us, timestamp_kind) = match sample.wall_clock_us {
+            Some(wall_clock_us) => (wall_clock_us, TimestampKind::WallClock),
+            None => (
+                decode_time_us(sample.decode_time, timescale),
+                TimestampKind::MediaTime,
+            ),
+        };
+        decoded_samples.push(DecodedVideoSample {
+            frames,
+            timestamp_us,
+            timestamp_kind,
+            decoded_us: crate::wall_clock_us(),
+        });
+    }
+    Some(decoded_samples)
 }
 
 /// cmaf の音声 Object 1 つをサンプル単位の配送経路へ流す
@@ -14662,27 +14748,23 @@ async fn decode_audio_stream(
         let location = subgroup_object_location(context.header, &object);
         record_last_location(context.last_received_locations, TrackKind::Audio, location);
         if let Some(receiver) = locmaf_receiver.as_mut() {
-            let unsupported = context
+            // receiver は LOCMAF の track から作るため、ここで setup を 1 回だけ取る
+            let setup = context
                 .audio
                 .as_ref()
-                .and_then(|setup| setup.unsupported.as_deref());
+                .filter(|setup| setup.is_locmaf())
+                .expect("the receiver is created from the LOCMAF track");
+            let unsupported = setup.unsupported.as_deref();
             if let Some(unsupported) = unsupported
                 && unsupported.is_marked()
             {
                 // 対応外になった track の Object は読み捨てる
                 continue;
             }
-            let track = context
-                .audio
-                .as_ref()
-                .filter(|setup| setup.is_locmaf())
-                .and_then(|setup| setup.init())
+            let track = setup
+                .init()
                 .expect("the receiver is created from the LOCMAF track");
-            let decryption = context
-                .audio
-                .as_ref()
-                .filter(|setup| setup.is_locmaf())
-                .and_then(|setup| setup.decryption());
+            let decryption = setup.decryption();
             let timescale = track.track_defaults().timescale;
             match receiver.accept_object(object.object_id, &payload) {
                 LocmafObjectOutcome::Samples(samples) => {
@@ -26929,7 +27011,7 @@ mod tests {
 
         use shiguredo_moqt::msf::{CmsfScheme, MsfPackaging, MsfTrack};
         use shiguredo_mp4::TrackKind;
-        use shiguredo_mp4::boxes::{SampleEncryptionInfo, SampleEntry, Subsample};
+        use shiguredo_mp4::boxes::{EncvBox, SampleEncryptionInfo, SampleEntry, Subsample};
 
         use crate::locmaf::LocmafUnsupportedTrack;
 
@@ -26942,7 +27024,8 @@ mod tests {
         use crate::locmaf::test_support::{
             TEST_CODEC, TEST_KID, TIMESCALE, WIDEVINE_SYSTEM_ID, build_protected_track,
             locmaf_cenc_from_encryption_infos, protected_locmaf_payloads,
-            protected_opus_sample_entry, protected_vp8_sample_entry, subsample, tenc_box,
+            protected_opus_sample_entry, protected_vp8_sample_entry, sinf_box, subsample, tenc_box,
+            visual_fields,
         };
 
         /// テストで使う ClearKey の DRM system ID
@@ -27307,6 +27390,45 @@ mod tests {
             assert!(
                 info.decryption.is_none(),
                 "cbcs は復号せず録画だけを行うこと"
+            );
+        }
+
+        /// パラメータセットを in-band のみで運ぶ `hev1` を録画だけの購読で起動できること
+        ///
+        /// `hev1` はパラメータセットを in-band で運べるため、保護された sample entry に
+        /// hvcC が無くても仕様に適合する (ISO/IEC 14496-15:2022 §8.4.1)。この入力を購読の
+        /// 起動で失敗させず、デコーダを初期化できないため再生だけを見送る。録画は hvcC を
+        /// 使わないため続けられる。
+        #[test]
+        fn protected_hev1_without_hvcc_starts_recording_only() {
+            let namespace = test_namespace("moq-example");
+            let entry = SampleEntry::Encv(EncvBox {
+                visual: visual_fields(64, 48),
+                sinf_box: sinf_box(*b"hev1", *b"cenc", tenc_box(8, None, None)),
+                unknown_boxes: Vec::new(),
+            });
+            let init = protected_video_init_with(&entry, &[encrypted_info(vec![1; 8], Vec::new())]);
+            let catalog = catalog_with(
+                &init,
+                vec![protection_entry(CmsfScheme::Cenc, CLEAR_KEY_SYSTEM_ID)],
+            );
+            // catalog の codec は `frma` の `hev1` と一致させる
+            let mut track = protected_video_track_entry();
+            track.codec = Some("hev1.1.6.L120.90".to_string());
+
+            // 鍵を渡しても hvcC が無いため復号せず、購読の起動は失敗させない
+            let info = extract_video_info(&track, &namespace, &catalog, &[test_clear_key()])
+                .expect("hvcC の無い保護された track でも起動を失敗させないこと")
+                .expect("録画だけの購読対象に残ること");
+            assert!(info.protected, "保護された track であること");
+            assert!(
+                info.decryption.is_none(),
+                "hvcC が無くデコーダを初期化できないため復号しないこと"
+            );
+            let init = info.init.as_ref().expect("再構成情報を持つこと");
+            assert!(
+                init.lacks_video_decoder_config(),
+                "hvcC を取り出せなかったことを表すこと"
             );
         }
 

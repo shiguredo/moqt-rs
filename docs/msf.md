@@ -120,7 +120,7 @@ CMSF-01 が規範参照しているのは MSF-01 / MoQT-18 / LOC-02 だが、本
 
 ### Content Protection (§4)
 
-CENC の signaling を型として扱う。signaling に加えて、ライブ LOCMAF の ClearKey / CENC による暗号化 (moq-pub) と復号 (moq-sub) を実装する。詳細は [docs/drm.md](drm.md) を参照する。
+CENC の signaling を型として扱う。signaling に加えて、ライブ LOCMAF の ClearKey / CENC による暗号化 (moq-pub) と復号 (moq-sub) を実装済みである。詳細は [docs/drm.md](drm.md) を参照する。
 
 - `MsfCatalog` に `content_protections: Vec<CmsfContentProtection>` を持つ。JSON のキーは `contentProtections`。空のときは出力しない
 - `CmsfContentProtection` は `ref_id` (`refID`) / `default_kids` (`defaultKID`) / `scheme` / `drm_system` (`drmSystem`) を持つ
@@ -151,7 +151,7 @@ CENC の signaling を型として扱う。signaling に加えて、ライブ LO
 
 - 保護された LOCMAF の track を購読対象に含める。カタログの `contentProtectionRefIDs` と CMAF Header の `tenc.default_is_protected` の両方が保護を示す track だけを購読し、片方だけが保護を示す track と、`scheme` が `schm.scheme_type` と一致しない track は購読対象から外して英語の警告を 1 回出す。`scheme` の許容値は §4.1.1.3 の `cenc` / `cbcs` だけである
 - 保護された track は、`--clear-key` で一致する KID の鍵が渡されたときだけ復号して再生する。鍵が無い場合はデコーダを生成せず、フレームも送出せず、購読と `--mp4` 録画だけを行う
-- 復号するときは、`senc` / `saiz` / `saio` から得た per-sample の `iv` / `subsamples` を使ってからデコーダへ渡す。`--mp4` 録画は復号せず、暗号化情報を fragmented MP4 の moof にそのまま書き、`tenc` と sample entry (`Encv` / `Enca`) は CMAF Header の stsd をそのまま使う
+- 復号するときは、`senc` / `saiz` / `saio` から得た per-sample の `iv` / `subsamples` を使って復号してからデコーダへ渡す。`--mp4` 録画は復号せず、暗号化情報を fragmented MP4 の moof にそのまま書き、`tenc` と sample entry (`Encv` / `Enca`) は CMAF Header の stsd をそのまま使う
 - `pssh` は CMAF Header のものだけを init segment に引き継ぐ。複数 track がある場合は box の bytes が同一のものだけを除いた和集合にする。カタログの `pssh` は Base64 文字列であり init segment の box と同一とは限らないため使わない
 - 録画する track に保護されたものが含まれる場合だけ fragmented MP4 にし、含まれない場合は非 fragmented MP4 の経路を変えない。fragmented MP4 に載せられるのは LOCMAF の track だけであり、`loc` packaging の track が混ざる場合はその track を録画対象から外す
 
