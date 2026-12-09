@@ -20633,14 +20633,21 @@ mod tests {
                     );
                     if objects.len() > 1 {
                         multi_object_groups += 1;
-                        // 2 番目以降は直前の Object を参照する delta header になる (§12)
-                        let second = LocmafObject::decode(&objects[1].1)
-                            .expect("LOCMAF Object をデコードできること");
-                        assert_eq!(
-                            second.header_kind(),
-                            Some(LocmafHeaderKind::Delta),
-                            "同じ Group の 2 番目以降は delta header であること: group={group_id}"
-                        );
+                        // 2 番目以降は delta header になることが多いが、捕獲時刻が揺れて
+                        // BMDT が不連続になった場合は full header で再アンカーする (§12.2)。
+                        // どちらも仕様に適合するため、ここでは全 Object がデコードできること
+                        // だけを確認し、delta の生成は時刻を制御できる単体テストで固定する
+                        for (_, payload) in &objects[1..] {
+                            let object = LocmafObject::decode(payload)
+                                .expect("LOCMAF Object をデコードできること");
+                            assert!(
+                                matches!(
+                                    object.header_kind(),
+                                    Some(LocmafHeaderKind::Full) | Some(LocmafHeaderKind::Delta)
+                                ),
+                                "2 番目以降は full か delta のどちらかであること: group={group_id}"
+                            );
+                        }
                     }
                     // Group ID は Group を跨ぐときにだけ進む (§3)
                     if index > 0 {
