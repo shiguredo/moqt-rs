@@ -7082,6 +7082,14 @@ async fn run_publisher_loop(mut state: PublisherPipelineState<'_>) -> Result<()>
             }
             _ = state.shutdown_monitor.recv() => {
                 tracing::info!("Shutdown signal received");
+                // フェードのために保持している最後の音声チャンクを送ってから抜ける。
+                // `ShutdownController::shutdown()` はこのループが終わるまで待つだけで、
+                // セッションや data plane を先に閉じないため、ここから送信できる
+                if state.config.audio_enabled
+                    && let Err(e) = handle_audio_input(&mut state, None).await
+                {
+                    tracing::warn!("Failed to flush the held audio chunk on shutdown: {e}");
+                }
                 break;
             }
         }

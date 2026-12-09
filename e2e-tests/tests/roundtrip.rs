@@ -2539,9 +2539,19 @@ async fn publish_and_subscribe_locmaf_audio_roundtrip() {
         "LOCMAF の音声が MP4 に保存されていること: {mp4_size} バイト"
     );
 
-    // 5. どちらも graceful shutdown で正常終了する
-    subscriber.stop().await;
+    // 5. publisher を止めるときに、フェードのために保持していた最後の音声チャンクが
+    //    送られる。shutdown はセッションを閉じる前に flush するため、subscriber は
+    //    もう 1 フレーム受け取れる
     publisher.stop().await;
+    let flushed = tokio::task::block_in_place(|| {
+        subscriber.audio_frames.recv_timeout(Duration::from_secs(5))
+    });
+    assert!(
+        flushed.is_ok(),
+        "シャットダウン時に保持していた最後の音声チャンクが届くこと"
+    );
+    // 6. subscriber も graceful shutdown で正常終了する
+    subscriber.stop().await;
 }
 
 /// relay を介したライブ LOCMAF 映像の ClearKey 往復を検証する
