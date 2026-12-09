@@ -31,8 +31,8 @@ use shiguredo_mp4::bitstream::vp9::{
     parse_frame_header as parse_vp9_frame_header,
 };
 use shiguredo_mp4::boxes::{
-    AvccBox, HvccBox, MdatBox, MfhdBox, MoofBox, SampleEntry, TfdtBox, TfhdBox, TrafBox, TrunBox,
-    TrunSample, TrunSamples,
+    AvccBox, HvccBox, MdatBox, MfhdBox, MoofBox, SampleEncryptionInfo, SampleEntry, TfdtBox,
+    TfhdBox, TrafBox, TrunBox, TrunSample, TrunSamples,
 };
 use shiguredo_mp4::descriptors::EsDescriptor;
 use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Sample, SegmentMuxerOptions};
@@ -112,6 +112,7 @@ pub(crate) fn init_segment_with_pssh(
         ..Default::default()
     })
     .map_err(mp4_mux_error)?;
+    let encryption_info = init_sample_encryption_info(entry);
     // sample entry と timescale を学習させるためだけに sample を 1 つ渡す
     muxer
         .create_media_segment_metadata(&[Sample {
@@ -123,10 +124,37 @@ pub(crate) fn init_segment_with_pssh(
             composition_time_offset: None,
             data_offset: 0,
             data_size: 0,
-            encryption_info: None,
+            encryption_info,
         }])
         .map_err(mp4_mux_error)?;
     muxer.init_segment_bytes().map_err(mp4_mux_error)
+}
+
+/// init segment の組み立てに渡す暗号化情報を作る
+///
+/// `Fmp4SegmentMuxer` は保護された track の sample すべてに暗号化情報を要求する。init
+/// segment には sample が載らないため、`tenc` の既定値に合わせた長さの値で足りる。
+/// per-sample IV を持たない `cbcs` の track では `tenc` の constant IV をそのまま使う。
+fn init_sample_encryption_info(entry: &SampleEntry) -> Option<SampleEncryptionInfo> {
+    let sinf_box = match entry {
+        SampleEntry::Encv(entry) => &entry.sinf_box,
+        SampleEntry::Enca(entry) => &entry.sinf_box,
+        _ => return None,
+    };
+    let tenc_box = sinf_box.schi_box.as_ref()?.tenc_box.as_ref()?;
+    if tenc_box.default_is_protected != 1 {
+        return None;
+    }
+    Some(SampleEncryptionInfo {
+        iv: vec![0; usize::from(tenc_box.default_per_sample_iv_size)],
+        subsamples: Vec::new(),
+        kid: None,
+        constant_iv: if tenc_box.default_per_sample_iv_size == 0 {
+            tenc_box.default_constant_iv.clone()
+        } else {
+            None
+        },
+    })
 }
 
 /// sample entry が映像か音声かを返す
@@ -867,6 +895,58 @@ mod tests {
         assert_eq!(
             tfdt_box.base_media_decode_time, tfdt,
             "tfdt が timestamp であること"
+        );
+    }
+
+    /// 保護された sample entry から init segment を構築できること
+    ///
+    /// `Fmp4SegmentMuxer` は保護された track の sample すべてに暗号化情報を要求する。
+    /// init segment の組み立てでも同じ検査が走るため、`encv` / `enca` を渡すときは
+    /// `tenc` の既定値に合わせた暗号化情報を添える必要がある。これが欠けると
+    /// `encrypted track requires sample encryption info for every sample` で失敗する。
+    #[test]
+    fn cmaf_init_segment_builds_for_a_protected_entry() {
+        const KID: [u8; 16] = [0x42; 16];
+        let track = moq_cenc::cenc::TrackEncryption::cenc(KID, 8)
+            .expect("8 バイト IV の tenc を作れること");
+        for (codec, encryption) in [
+            (VideoCodec::H264, true),
+            (VideoCodec::Av1, true),
+            (VideoCodec::Vp9, true),
+            (VideoCodec::H264, false),
+        ] {
+            let clear = video_entry(codec);
+            let entry = if encryption {
+                moq_cenc::mp4::protect_sample_entry(&clear, &track)
+                    .expect("sample entry を保護できること")
+            } else {
+                clear
+            };
+            let init = init_segment_with_pssh(&entry, 90_000, Vec::new())
+                .expect("保護された entry でも init segment を構築できること");
+            let mut demuxer = Fmp4SegmentDemuxer::new();
+            demuxer
+                .handle_init_segment(&init)
+                .expect("init segment を demux できること");
+        }
+    }
+
+    /// 暗号化情報が `tenc` の既定値に一致すること
+    #[test]
+    fn cmaf_init_sample_encryption_info_follows_the_tenc_defaults() {
+        const KID: [u8; 16] = [0x42; 16];
+        let track = moq_cenc::cenc::TrackEncryption::cenc(KID, 16)
+            .expect("16 バイト IV の tenc を作れること");
+        let clear = video_entry(VideoCodec::H264);
+        let protected =
+            moq_cenc::mp4::protect_sample_entry(&clear, &track).expect("保護できること");
+        let info = init_sample_encryption_info(&protected).expect("暗号化情報を作れること");
+        assert_eq!(info.iv.len(), 16, "IV の長さが tenc と一致すること");
+        assert!(info.subsamples.is_empty(), "subsample を持たないこと");
+        assert!(info.constant_iv.is_none(), "constant IV を持たないこと");
+        assert!(
+            init_sample_encryption_info(&clear).is_none(),
+            "保護されていない entry は暗号化情報を持たないこと"
         );
     }
 
