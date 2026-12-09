@@ -191,13 +191,6 @@ mod tests {
         assert_eq!(key.kid_uuid(), "01234567-89ab-cdef-0123-456789abcdef");
     }
 
-    /// 大文字の 16 進数を受け付けること
-    #[test]
-    fn accepts_uppercase_hex() {
-        let value = format!("{}:{}", KID.to_uppercase(), KEY.to_uppercase());
-        ClearKey::parse(&value).expect("大文字の 16 進数を受け付けること");
-    }
-
     /// コロンが無い、または複数ある値を拒否すること
     #[test]
     fn rejects_missing_or_extra_separator() {

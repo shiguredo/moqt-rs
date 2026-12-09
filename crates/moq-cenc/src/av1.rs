@@ -271,7 +271,7 @@ impl Av1SubsampleContext {
                     let mut reader = BitReader::new(payload);
                     let parsed = parse_uncompressed_header(
                         &mut reader,
-                        &sequence_header,
+                        sequence_header,
                         &self.reference_frames,
                     )?;
                     self.seen_frame_header = !parsed.show_existing_frame;
@@ -293,9 +293,7 @@ impl Av1SubsampleContext {
                         if pending_frame.is_some() {
                             // 前の frame header のタイルグループが揃う前に次の frame header が
                             // 来た。前のフレームのタイルが clear のまま配信されるためエラーにする
-                            return Err(Error::InvalidBitstream(
-                                "the AV1 frame header has no tile group".to_string(),
-                            ));
+                            return Err(no_tile_group_error());
                         }
                         frames_with_tiles += 1;
                         pending_frame = Some((tile_info, parsed));
@@ -308,7 +306,7 @@ impl Av1SubsampleContext {
                     let mut reader = BitReader::new(payload);
                     let parsed = parse_uncompressed_header(
                         &mut reader,
-                        &sequence_header,
+                        sequence_header,
                         &self.reference_frames,
                     )?;
                     let Some(tile_info) = parsed.tile_info else {
@@ -390,9 +388,7 @@ impl Av1SubsampleContext {
                     // タイルグループが揃わないまま次の temporal unit に入ると、そのフレームの
                     // タイルが clear のまま配信されるため、捨てずにエラーにする
                     if pending_frame.is_some() {
-                        return Err(Error::InvalidBitstream(
-                            "the AV1 frame header has no tile group".to_string(),
-                        ));
+                        return Err(no_tile_group_error());
                     }
                     self.seen_frame_header = false;
                 }
@@ -403,9 +399,7 @@ impl Av1SubsampleContext {
         if pending_frame.is_some() {
             // frame header を読んだまま対応するタイルグループが届いていない。このまま
             // 返すとそのフレームのタイルが clear のまま配信されるため、エラーにする
-            return Err(Error::InvalidBitstream(
-                "the AV1 frame header has no tile group".to_string(),
-            ));
+            return Err(no_tile_group_error());
         }
         if frames_with_tiles > 0 && tiles.is_empty() {
             // タイルデータを持つ frame header を読んだのにタイルを 1 つも収集できていない。
@@ -419,8 +413,10 @@ impl Av1SubsampleContext {
     }
 
     /// Sequence Header が解析済みであることを確かめる
-    fn require_sequence_header(&self) -> Result<SequenceHeader> {
-        self.sequence_header.clone().ok_or_else(|| {
+    ///
+    /// 呼び出し元は解析結果を読むだけなので、clone せずに借用を返す。
+    fn require_sequence_header(&self) -> Result<&SequenceHeader> {
+        self.sequence_header.as_ref().ok_or_else(|| {
             Error::InvalidBitstream(
                 "the AV1 sample has a frame header before the sequence header".to_string(),
             )
@@ -447,6 +443,13 @@ impl Av1SubsampleContext {
             }
         }
     }
+}
+
+/// タイルグループが揃っていないフレームを検出したときのエラーを返す
+///
+/// タイルが clear のまま配信される fail-open を防ぐため、走査の 3 箇所で同じエラーを返す。
+fn no_tile_group_error() -> Error {
+    Error::InvalidBitstream("the AV1 frame header has no tile group".to_string())
 }
 
 /// 1 つの参照フレームスロット

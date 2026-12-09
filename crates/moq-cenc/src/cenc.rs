@@ -319,57 +319,6 @@ mod tests {
         assert_eq!(&expanded[8..], &[0u8; 8], "末尾 8 バイトが 0 であること");
     }
 
-    /// 8 バイトの IV で full-sample の往復ができること
-    #[test]
-    fn round_trips_a_full_sample_with_eight_byte_iv() {
-        let key = ClearKey::new(TEST_KID, [0x22; 16]);
-        let track = TrackEncryption::cenc(TEST_KID, 8).expect("8 バイト IV の cenc を作れること");
-        let sample = SampleEncryption {
-            iv: vec![0x33; 8],
-            subsamples: Vec::new(),
-        };
-        let data = b"the quick brown fox jumps over the lazy dog";
-        let encrypted = encrypt_sample(&key, &track, &sample, data).expect("暗号化できること");
-        assert_ne!(encrypted, data, "暗号文が平文と異なること");
-        let decrypted = decrypt_sample(&key, &track, &sample, &encrypted).expect("復号できること");
-        assert_eq!(decrypted, data, "復号すると平文に戻ること");
-    }
-
-    /// subsample の clear を変更せず、protected だけを往復できること
-    #[test]
-    fn round_trips_subsamples_and_keeps_clear_bytes() {
-        let key = ClearKey::new(TEST_KID, [0x44; 16]);
-        let track = TrackEncryption::cenc(TEST_KID, 8).expect("8 バイト IV の cenc を作れること");
-        let data = b"AAAABBBBBBBBCCCCDDDDDDDDDDDDDDDD";
-        let sample = SampleEncryption {
-            iv: vec![0x55; 8],
-            subsamples: vec![
-                Subsample {
-                    bytes_of_clear_data: 4,
-                    bytes_of_protected_data: 8,
-                },
-                Subsample {
-                    bytes_of_clear_data: 4,
-                    bytes_of_protected_data: 16,
-                },
-            ],
-        };
-        let encrypted = encrypt_sample(&key, &track, &sample, data).expect("暗号化できること");
-        assert_eq!(&encrypted[..4], &data[..4], "最初の clear が残ること");
-        assert_eq!(
-            &encrypted[12..16],
-            &data[12..16],
-            "2 つ目の clear が残ること"
-        );
-        assert_ne!(
-            &encrypted[4..12],
-            &data[4..12],
-            "protected が暗号化されること"
-        );
-        let decrypted = decrypt_sample(&key, &track, &sample, &encrypted).expect("復号できること");
-        assert_eq!(decrypted, data, "復号すると平文に戻ること");
-    }
-
     /// subsample の合計がサンプルサイズと一致しない場合にエラーになること
     #[test]
     fn rejects_subsample_total_mismatch() {

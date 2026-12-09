@@ -101,9 +101,13 @@ pub fn protect_sample_entry(entry: &SampleEntry, track: &TrackEncryption) -> Res
         SampleEntry::Enca(_) => Err(Error::UnsupportedSampleEntry(
             "enca is already protected".to_string(),
         )),
-        other => Err(Error::UnsupportedSampleEntry(
-            sample_entry_name(other).to_string(),
-        )),
+        // 残る sample entry は保護の対象外である。対応していない variant を直接名指しして
+        // エラーにすることで、名前を引くための別の `match` を網羅的に保つ必要をなくす。
+        SampleEntry::Flac(_) => Err(Error::UnsupportedSampleEntry("fLaC".to_string())),
+        SampleEntry::Stpp(_) => Err(Error::UnsupportedSampleEntry("stpp".to_string())),
+        SampleEntry::Wvtt(_) => Err(Error::UnsupportedSampleEntry("wvtt".to_string())),
+        SampleEntry::Tx3g(_) => Err(Error::UnsupportedSampleEntry("tx3g".to_string())),
+        SampleEntry::Unknown(_) => Err(Error::UnsupportedSampleEntry("unknown".to_string())),
     }
 }
 
@@ -147,27 +151,6 @@ fn codec_unknown_boxes<T: Encode>(
     boxes.push(codec_box);
     boxes.extend(original.iter().cloned());
     Ok(boxes)
-}
-
-/// sample entry の種類名を返す
-fn sample_entry_name(entry: &SampleEntry) -> &'static str {
-    match entry {
-        SampleEntry::Avc1(_) => "avc1",
-        SampleEntry::Hev1(_) => "hev1",
-        SampleEntry::Hvc1(_) => "hvc1",
-        SampleEntry::Vp08(_) => "vp08",
-        SampleEntry::Vp09(_) => "vp09",
-        SampleEntry::Av01(_) => "av01",
-        SampleEntry::Opus(_) => "Opus",
-        SampleEntry::Mp4a(_) => "mp4a",
-        SampleEntry::Flac(_) => "fLaC",
-        SampleEntry::Stpp(_) => "stpp",
-        SampleEntry::Wvtt(_) => "wvtt",
-        SampleEntry::Tx3g(_) => "tx3g",
-        SampleEntry::Encv(_) => "encv",
-        SampleEntry::Enca(_) => "enca",
-        SampleEntry::Unknown(_) => "unknown",
-    }
 }
 
 #[cfg(test)]
