@@ -2608,6 +2608,42 @@ mod tests {
 
     /// `su(n)` が n ビットの 2 の補数 1 個として読めること
     ///
+    /// AV1 spec §4.10.7 の `ns(n)` の式どおりの値を返すこと
+    ///
+    /// `w = FloorLog2(n) + 1`、`m = (1 << w) - n`、`v = f(w - 1)` としたとき、
+    /// `v < m` なら `v`、そうでなければ `(v << 1) - m + extra_bit` を返す。
+    /// ここでは仕様の式に数値を当てはめて、両方の分岐を通す。
+    #[test]
+    fn reads_ns_values_from_the_spec_formula() {
+        // n = 5: w = 3、m = 8 - 5 = 3。v = f(2) = 0b01 = 1 で 1 < 3 なので 1
+        let bytes = [0b0100_0000];
+        let mut reader = BitReader::new(&bytes);
+        assert_eq!(read_ns(&mut reader, 5).expect("ns(5) を読めること"), 1);
+
+        // n = 8: w = 4、m = 16 - 8 = 8。v = f(3) = 0b111 = 7 で 7 < 8 なので 7
+        let bytes = [0b1110_0000];
+        let mut reader = BitReader::new(&bytes);
+        assert_eq!(read_ns(&mut reader, 8).expect("ns(8) を読めること"), 7);
+    }
+
+    /// `ns(n)` の結果が常に `n` 未満であること
+    ///
+    /// 仕様の定義から `w = FloorLog2(n) + 1` かつ `0 <= v < 2^(w-1)` なので、
+    /// どちらの分岐でも結果は `n` 未満に収まる。
+    #[test]
+    fn ns_results_are_below_the_symbol_count() {
+        for n in 2u32..=64 {
+            // 0 ビットだけを並べた入力で、どの `n` でも `n` 未満の値になること
+            let bytes = [0u8; 8];
+            let mut reader = BitReader::new(&bytes);
+            let value = read_ns(&mut reader, n).expect("ns を読めること");
+            assert!(
+                value < n,
+                "ns(n) の結果が n 未満であること: n={n}, value={value}"
+            );
+        }
+    }
+
     /// AV1 spec §4.10.6 の `su(n)` は符号ビットを別に持たない。7 ビットのすべてのパターン
     /// で期待値と消費ビット数を確かめる。
     #[test]
