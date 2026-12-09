@@ -366,12 +366,12 @@ VP8 / VP9 binding は VP8 も subsample 暗号化の対象と書くが、VP8 の
 - カタログの `contentProtections` に ClearKey の system ID がある
 - `tenc.scheme_type` が `cenc` である
 - `tenc` が constant IV を持たず、per-sample IV の大きさが 8 バイトまたは 16 バイトである
-- 保護された映像 sample entry に `avcC` または `hvcC` がある
+- 保護された映像 sample entry が `avc1` / `hvc1` / `hev1` を内側に持ち、そこから `avcC` / `hvcC` を取り出せる (AV1 / VP9 はこれらの box を持たないため対象外)
 - `tenc.default_kid` に対応する鍵が `--clear-key` で渡されている
 
 条件を満たさない場合は、従来どおり購読と録画だけを行い、再生しない。
 `cbcs` の track は復号せず、理由を 1 回だけ警告する。
-`avcC` / `hvcC` が無い track も、デコーダを初期化できないため再生せず、理由を 1 回だけ警告する。
+`avc1` / `hvc1` / `hev1` の `encv` から `avcC` / `hvcC` を取り出せない track も、デコーダを初期化できないため再生せず、理由を 1 回だけ警告する。
 
 ### 復号の位置
 

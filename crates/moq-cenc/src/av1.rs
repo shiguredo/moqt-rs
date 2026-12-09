@@ -267,6 +267,13 @@ impl Av1SubsampleContext {
                                 "the AV1 frame header has no tile info".to_string(),
                             ));
                         };
+                        if pending_frame.is_some() {
+                            // 前の frame header のタイルグループが揃う前に次の frame header が
+                            // 来た。前のフレームのタイルが clear のまま配信されるためエラーにする
+                            return Err(Error::InvalidBitstream(
+                                "the AV1 frame header has no tile group".to_string(),
+                            ));
+                        }
                         frames_with_tiles += 1;
                         pending_frame = Some((tile_info, parsed));
                     }
@@ -341,11 +348,15 @@ impl Av1SubsampleContext {
                     ));
                 }
                 OBU_TYPE_TEMPORAL_DELIMITER => {
-                    // AV1 spec §5.10: temporal delimiter は `SeenFrameHeader` を 0 に戻す
+                    // AV1 spec §5.10: temporal delimiter は `SeenFrameHeader` を 0 に戻す。
+                    // タイルグループが揃わないまま次の temporal unit に入ると、そのフレームの
+                    // タイルが clear のまま配信されるため、捨てずにエラーにする
+                    if pending_frame.is_some() {
+                        return Err(Error::InvalidBitstream(
+                            "the AV1 frame header has no tile group".to_string(),
+                        ));
+                    }
                     self.seen_frame_header = false;
-                    // 同じ temporal unit 内でタイルグループが揃わなかった frame header は
-                    // 破棄する
-                    pending_frame = None;
                 }
                 _ => {}
             }
