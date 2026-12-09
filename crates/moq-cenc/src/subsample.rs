@@ -37,7 +37,9 @@ impl SubsampleBuilder {
     /// `BytesOfClearData` は u16 であるため、上限を超えた分は `BytesOfProtectedData` が
     /// 0 の subsample として確定する。
     pub(crate) fn add_clear(&mut self, clear: usize) {
-        self.accumulated_clear += clear;
+        // 合計は `finish` でサンプル長と照合するため、溢れても検出はできる。ただし
+        // 32 ビット環境で黙って wrap しないよう、飽和させておく
+        self.accumulated_clear = self.accumulated_clear.saturating_add(clear);
         while self.accumulated_clear > usize::from(u16::MAX) {
             let chunk = u16::MAX;
             self.subsamples.push(Subsample {

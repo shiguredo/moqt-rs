@@ -3440,6 +3440,9 @@ async fn handle_video_input_outcome(
             // (`send_data_stream_closed(Reset)`) を通知済みである。writer を捨てても
             // Session の追跡は終端され、保留 PUBLISH_DONE の flush 条件を満たす
             *context.current_video_writer = None;
+            if let Some(state) = context.locmaf_group_state.as_mut() {
+                state.reset();
+            }
             if context.config.stream_mapping == StreamMapping::Group {
                 *context.video_group_id = group_id::next_group_id(*context.video_group_id)?;
                 tracing::info!(

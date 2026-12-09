@@ -1675,6 +1675,13 @@ fn read_ns(reader: &mut BitReader<'_>, n: u32) -> Result<u32> {
         return Ok(0);
     }
     let w = 32 - n.leading_zeros();
+    // `w == 32` のとき `1u32 << w` がシフト溢れになる。呼び出し元はこれより小さい値しか
+    // 渡さないが、公開 API として値を制限していないため防ぐ
+    if w >= 32 {
+        return Err(Error::InvalidBitstream(format!(
+            "the AV1 ns(n) value {n} is out of range"
+        )));
+    }
     let m = (1u32 << w) - n;
     let v = reader.read_bits(w - 1)?;
     if v < m {
@@ -1741,8 +1748,16 @@ fn collect_tiles(
             remaining
         } else {
             let tile_size_minus_1 = read_little_endian(reader, tile_info.tile_size_bytes)?;
-            let tile_size = tile_size_minus_1 as usize + 1;
-            let consumed = tile_size + tile_info.tile_size_bytes as usize;
+            // `tile_size_minus_1` は u32 の最大値まで取り得るため、usize が 32 ビットの
+            // 環境では `as usize + 1` が 0 に wrap する。u64 で計算してから変換する
+            let tile_size = usize::try_from(u64::from(tile_size_minus_1) + 1).map_err(|_| {
+                Error::InvalidBitstream("the AV1 tile size exceeds the platform limit".to_string())
+            })?;
+            let consumed = tile_size
+                .checked_add(tile_info.tile_size_bytes as usize)
+                .ok_or_else(|| {
+                    Error::InvalidBitstream("the AV1 tile size overflows".to_string())
+                })?;
             remaining = remaining.checked_sub(consumed).ok_or_else(|| {
                 Error::InvalidBitstream(
                     "the AV1 tile size exceeds the remaining payload".to_string(),

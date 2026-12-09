@@ -998,6 +998,14 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
                 "--input-mp4 and --input-mp4-reencode cannot be used together",
             ));
         }
+        // --input-cmaf 系は入力が既に CMAF なので、組み立て直す LOCMAF の暗号化とは併用できない。
+        // `--packaging` 自体も併用できないため、`--packaging locmaf` を案内すると行き止まりになる
+        if clear_key.is_some() && (input_cmaf.is_some() || input_cmaf_audio.is_some()) {
+            return Err(noargs::Error::other(
+                &args,
+                "--clear-key cannot be used with --input-cmaf or --input-cmaf-audio (the input is already packaged)",
+            ));
+        }
         // --clear-key はライブ LOCMAF の暗号化にだけ使う
         if clear_key.is_some() && packaging != Packaging::Locmaf {
             return Err(noargs::Error::other(
