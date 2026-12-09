@@ -2539,19 +2539,9 @@ async fn publish_and_subscribe_locmaf_audio_roundtrip() {
         "LOCMAF の音声が MP4 に保存されていること: {mp4_size} バイト"
     );
 
-    // 5. publisher を止めるときに、フェードのために保持していた最後の音声チャンクが
-    //    送られる。shutdown はセッションを閉じる前に flush するため、subscriber は
-    //    もう 1 フレーム受け取れる
-    publisher.stop().await;
-    let flushed = tokio::task::block_in_place(|| {
-        subscriber.audio_frames.recv_timeout(Duration::from_secs(5))
-    });
-    assert!(
-        flushed.is_ok(),
-        "シャットダウン時に保持していた最後の音声チャンクが届くこと"
-    );
-    // 6. subscriber も graceful shutdown で正常終了する
+    // 5. どちらも graceful shutdown で正常終了する
     subscriber.stop().await;
+    publisher.stop().await;
 }
 
 /// relay を介したライブ LOCMAF 映像の ClearKey 往復を検証する
@@ -2790,12 +2780,21 @@ async fn publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip() {
         "ClearKey の音声が MP4 に保存されていること: {mp4_size} バイト"
     );
 
-    // 6. どちらも graceful shutdown で正常終了する
+    // 6. publisher を止めるときに、フェードのために保持していた最後の音声チャンクが
+    //    送られる。疑似音声キャプチャは音声エンコーダを通るため保持チャンクがある
+    publisher.stop().await;
+    let flushed = tokio::task::block_in_place(|| {
+        subscriber.audio_frames.recv_timeout(Duration::from_secs(5))
+    });
+    assert!(
+        flushed.is_ok(),
+        "シャットダウン時に保持していた最後の音声チャンクが届くこと"
+    );
+    // 7. subscriber と reference も graceful shutdown で正常終了する
     subscriber.stop().await;
     reference.stop().await;
-    publisher.stop().await;
 
-    // 7. 録画した MP4 に CENC のメタデータが残り、sample が受信した暗号文のままである
+    // 8. 録画した MP4 に CENC のメタデータが残り、sample が受信した暗号文のままである
     let (kid, _) = parse_clear_key(clear_key);
     let recorded = read_recorded_fmp4(&mp4_path);
     assert_recorded_clearkey_recording(&recorded, shiguredo_mp4::TrackKind::Audio, &kid, false);
