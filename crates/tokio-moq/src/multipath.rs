@@ -3,6 +3,7 @@
 //! tokio-moq から tobi-quic の Multipath QUIC を使うための設定値と、その検証を提供する。
 //! パスの開設・検証・切り替えは QUIC 層が行うため、MOQT の Session からは透過である。
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 /// 追加パスに使える Path ID の上限
@@ -105,6 +106,23 @@ pub enum LossDetection {
     Rfc9002,
 }
 
+/// 接続後に明示的に開く追加パス
+///
+/// ネットワーク監視やインターフェースフィルタを使わず、指定したローカルアドレスで
+/// パスを開く。IPv6 のグローバルアドレスなど、自動選択では使われないアドレスを
+/// 検証したいときに使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExplicitPath {
+    /// パスのローカルアドレス
+    ///
+    /// ポート 0 を指定すると、OS が空いているポートを選ぶ。
+    pub local: SocketAddr,
+    /// パスのリモートアドレス
+    ///
+    /// `None` の場合は初期パスのリモートアドレスを使う。ポート 0 は指定できない。
+    pub remote: Option<SocketAddr>,
+}
+
 /// Multipath QUIC の設定
 ///
 /// [`MultipathMode::Off`] の場合は Multipath QUIC を広告しない。有効にできるのは
@@ -114,6 +132,11 @@ pub enum LossDetection {
 pub struct MultipathOptions {
     /// パスの使い方
     pub mode: MultipathMode,
+    /// 初期パスのローカルアドレス
+    ///
+    /// `None` の場合はリモートアドレスのファミリに合わせて OS に任せる。
+    /// 特定の回線を初期パスにしたいときに指定する。
+    pub local_bind: Option<SocketAddr>,
     /// 自動でパスを開くインターフェースのフィルタ
     pub interface_filter: InterfaceFilter,
     /// 自動で開くパスの同時数の上限
@@ -143,12 +166,22 @@ pub struct MultipathOptions {
     pub retransmission: Option<RetransmissionPolicy>,
     /// 損失検出の閾値の選択。`None` は tobi-quic の既定を維持する。
     pub loss_detection: Option<LossDetection>,
+    /// 接続後に明示的に開く追加パス
+    ///
+    /// ネットワーク監視による自動開設とは独立している。空の場合は何も開かない。
+    pub explicit_paths: Vec<ExplicitPath>,
+    /// パス別の状態と累積統計をログに出す間隔
+    ///
+    /// `Some` の場合は接続中、指定間隔で全パスのスナップショットを
+    /// `tracing::info!` に出す。`None` の場合は出さない。
+    pub stats_interval: Option<Duration>,
 }
 
 impl Default for MultipathOptions {
     fn default() -> Self {
         Self {
             mode: MultipathMode::Off,
+            local_bind: None,
             interface_filter: InterfaceFilter::All,
             max_paths: 2,
             initial_max_path_id: 4,
@@ -157,6 +190,8 @@ impl Default for MultipathOptions {
             data_scheduler: None,
             retransmission: None,
             loss_detection: None,
+            explicit_paths: Vec::new(),
+            stats_interval: None,
         }
     }
 }
@@ -177,13 +212,16 @@ impl MultipathOptions {
             // 既定値と比較し、Off のまま Multipath 固有の設定が残っていないかを見る。
             // 既定値を 1 箇所 (Default 実装) に保つため、ここで数値を書かない。
             let defaults = Self::default();
-            if self.interface_filter != defaults.interface_filter
+            if self.local_bind.is_some()
+                || self.interface_filter != defaults.interface_filter
                 || self.max_paths != defaults.max_paths
                 || self.initial_max_path_id != defaults.initial_max_path_id
                 || self.network_monitor_interval.is_some()
                 || self.keep_alive_interval.is_some()
                 || self.has_scheduler_overrides()
                 || self.loss_detection.is_some()
+                || !self.explicit_paths.is_empty()
+                || self.stats_interval.is_some()
             {
                 return Err(
                     "multipath settings require a multipath mode other than off".to_string()
@@ -218,6 +256,27 @@ impl MultipathOptions {
         {
             return Err("multipath keep-alive interval must be greater than zero".to_string());
         }
+        if let Some(interval) = self.stats_interval
+            && interval.is_zero()
+        {
+            return Err("multipath statistics interval must be greater than zero".to_string());
+        }
+        if self.explicit_paths.len() > self.initial_max_path_id as usize {
+            return Err(format!(
+                "multipath explicit paths must not exceed initial_max_path_id: {} > {}",
+                self.explicit_paths.len(),
+                self.initial_max_path_id
+            ));
+        }
+        for path in &self.explicit_paths {
+            if let Some(remote) = path.remote
+                && remote.port() == 0
+            {
+                return Err(format!(
+                    "multipath explicit path remote port must be greater than zero: {remote}"
+                ));
+            }
+        }
         if let InterfaceFilter::Allow(names) | InterfaceFilter::Deny(names) = &self.interface_filter
         {
             if names.is_empty() {
@@ -251,6 +310,59 @@ pub fn parse_interface_names(value: &str) -> Result<Vec<String>, String> {
         ));
     }
     Ok(names)
+}
+
+/// カンマ区切りの明示パス指定を解釈する
+///
+/// 各要素は `LOCAL` または `LOCAL=REMOTE` の形式である。`LOCAL` と `REMOTE` は
+/// ポート番号を含むソケットアドレスで、IPv6 アドレスは `[ADDR]:PORT` と角括弧で
+/// 囲む。ローカルのポート 0 は OS による自動割り当てを表す。空の要素、空の
+/// アドレス、リモートのポート 0 は拒否する。
+///
+/// CLI の `--multipath-open-path` が使う。
+pub fn parse_explicit_paths(value: &str) -> Result<Vec<ExplicitPath>, String> {
+    let mut paths = Vec::new();
+    for spec in value.split(',') {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Err(format!(
+                "multipath explicit path list must not contain empty entries: {value:?}"
+            ));
+        }
+        let (local, remote) = match spec.split_once('=') {
+            Some((local, remote)) => (local.trim(), Some(remote.trim())),
+            None => (spec, None),
+        };
+        if local.is_empty() {
+            return Err(format!(
+                "multipath explicit path local address is empty: {spec:?}"
+            ));
+        }
+        let local: SocketAddr = local
+            .parse()
+            .map_err(|_| format!("multipath explicit path local address is invalid: {local:?}"))?;
+        let remote = match remote {
+            Some(remote) => {
+                if remote.is_empty() {
+                    return Err(format!(
+                        "multipath explicit path remote address is empty: {spec:?}"
+                    ));
+                }
+                let remote: SocketAddr = remote.parse().map_err(|_| {
+                    format!("multipath explicit path remote address is invalid: {remote:?}")
+                })?;
+                if remote.port() == 0 {
+                    return Err(format!(
+                        "multipath explicit path remote port must be greater than zero: {remote}"
+                    ));
+                }
+                Some(remote)
+            }
+            None => None,
+        };
+        paths.push(ExplicitPath { local, remote });
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -290,11 +402,14 @@ mod tests {
     fn multipath_options_default_to_disabled() {
         let options = MultipathOptions::default();
         assert_eq!(options.mode, MultipathMode::Off);
+        assert!(options.local_bind.is_none());
         assert_eq!(options.interface_filter, InterfaceFilter::All);
         assert_eq!(options.max_paths, 2);
         assert_eq!(options.initial_max_path_id, 4);
         assert!(options.network_monitor_interval.is_none());
         assert!(options.keep_alive_interval.is_none());
+        assert!(options.explicit_paths.is_empty());
+        assert!(options.stats_interval.is_none());
         options.validate().expect("既定値は妥当であること");
     }
 
@@ -358,6 +473,57 @@ mod tests {
             options.validate().is_err(),
             "keep-alive 間隔 0 は拒否すること"
         );
+
+        let options = MultipathOptions {
+            mode: MultipathMode::Handover,
+            stats_interval: Some(Duration::ZERO),
+            ..MultipathOptions::default()
+        };
+        assert!(options.validate().is_err(), "統計間隔 0 は拒否すること");
+    }
+
+    /// 明示パスの数が Path ID の上限を超える場合を拒否すること
+    #[test]
+    fn multipath_options_reject_too_many_explicit_paths() {
+        let path = ExplicitPath {
+            local: "127.0.0.1:0"
+                .parse()
+                .expect("ループバックアドレスのリテラルを解析できること"),
+            remote: None,
+        };
+        let options = MultipathOptions {
+            mode: MultipathMode::Handover,
+            initial_max_path_id: 1,
+            explicit_paths: vec![path, path],
+            ..MultipathOptions::default()
+        };
+        assert!(
+            options.validate().is_err(),
+            "明示パスが Path ID の上限を超える場合は拒否すること"
+        );
+    }
+
+    /// 明示パスのリモートポート 0 を拒否すること
+    #[test]
+    fn multipath_options_reject_zero_explicit_remote_port() {
+        let options = MultipathOptions {
+            mode: MultipathMode::Handover,
+            explicit_paths: vec![ExplicitPath {
+                local: "127.0.0.1:0"
+                    .parse()
+                    .expect("ループバックアドレスのリテラルを解析できること"),
+                remote: Some(
+                    "127.0.0.1:0"
+                        .parse()
+                        .expect("ループバックアドレスのリテラルを解析できること"),
+                ),
+            }],
+            ..MultipathOptions::default()
+        };
+        assert!(
+            options.validate().is_err(),
+            "リモートポート 0 は拒否すること"
+        );
     }
 
     /// 空のインターフェース名を拒否すること
@@ -411,6 +577,64 @@ mod tests {
             assert!(
                 parse_interface_names(value).is_err(),
                 "空の要素を含む一覧を拒否すること: {value:?}"
+            );
+        }
+    }
+
+    /// 明示パスの指定をローカルとリモートに分解すること
+    #[test]
+    fn parse_explicit_paths_accepts_ipv4_and_ipv6() {
+        let paths = parse_explicit_paths("127.0.0.1:0=127.0.0.1:4433, [::1]:0=[::1]:4433")
+            .expect("解釈できること");
+        assert_eq!(paths.len(), 2, "2 本のパスを解釈すること");
+        assert_eq!(
+            paths[0],
+            ExplicitPath {
+                local: "127.0.0.1:0".parse().expect("解析できること"),
+                remote: Some("127.0.0.1:4433".parse().expect("解析できること")),
+            },
+            "IPv4 のローカルとリモートを解釈すること"
+        );
+        assert_eq!(
+            paths[1],
+            ExplicitPath {
+                local: "[::1]:0".parse().expect("解析できること"),
+                remote: Some("[::1]:4433".parse().expect("解析できること")),
+            },
+            "IPv6 のローカルとリモートを解釈すること"
+        );
+    }
+
+    /// リモートを省略した明示パスを解釈すること
+    #[test]
+    fn parse_explicit_paths_accepts_local_only() {
+        let paths = parse_explicit_paths("192.0.2.1:0").expect("解釈できること");
+        assert_eq!(
+            paths,
+            vec![ExplicitPath {
+                local: "192.0.2.1:0".parse().expect("解析できること"),
+                remote: None,
+            }],
+            "リモートを省略できること"
+        );
+    }
+
+    /// 空の要素や不正なアドレスを拒否すること
+    #[test]
+    fn parse_explicit_paths_rejects_invalid_entries() {
+        for value in [
+            "",
+            "127.0.0.1:0,",
+            ",127.0.0.1:0",
+            "127.0.0.1:0,,127.0.0.1:0",
+            "127.0.0.1",
+            "127.0.0.1:0=",
+            "=127.0.0.1:4433",
+            "127.0.0.1:0=127.0.0.1:0",
+        ] {
+            assert!(
+                parse_explicit_paths(value).is_err(),
+                "不正な明示パスを拒否すること: {value:?}"
             );
         }
     }

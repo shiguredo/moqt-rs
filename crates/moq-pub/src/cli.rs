@@ -2,6 +2,7 @@
 //!
 //! noargs でオプションを定義し、[`Config`] にまとめる。
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use shiguredo_moqt::message::common::TrackNamespace;
@@ -9,8 +10,8 @@ use shiguredo_moqt::moqt_uri::{ServerUrl, parse_url};
 use shiguredo_moqt::msf::{MSF_CATALOG_TRACK_NAME, StreamMapping};
 use tokio_moq::Transport;
 use tokio_moq::multipath::{
-    DataScheduler, InterfaceFilter, LossDetection, MultipathMode, MultipathOptions,
-    RetransmissionPolicy, parse_interface_names,
+    DataScheduler, ExplicitPath, InterfaceFilter, LossDetection, MultipathMode, MultipathOptions,
+    RetransmissionPolicy, parse_explicit_paths, parse_interface_names,
 };
 
 use crate::pipeline::AUDIO_TRACK_NAME;
@@ -411,6 +412,18 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         .default("off")
         .take(&mut args)
         .then(|o| MultipathMode::parse(o.value()))?;
+    let multipath_bind: Option<SocketAddr> = noargs::opt("multipath-bind")
+        .ty("ADDR")
+        .doc("Bind the initial QUIC socket to this local address (requires --multipath; e.g. 192.0.2.10:0)")
+        .take(&mut args)
+        .present_and_then(|o| {
+            o.value().parse().map_err(|_| {
+                format!(
+                    "--multipath-bind must be a socket address: {}",
+                    o.value()
+                )
+            })
+        })?;
     let multipath_data_scheduler: Option<DataScheduler> = noargs::opt("multipath-data-scheduler")
         .ty("SCHEDULER")
         .doc("Override the Multipath QUIC scheduler for new data (weighted-round-robin | min-completion-time | redundant; redundant uses up to 2 paths; requires enabled --multipath)")
@@ -510,12 +523,34 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
             }
             Ok(value)
         })?;
+    let multipath_open_path: Option<Vec<ExplicitPath>> = noargs::opt("multipath-open-path")
+        .ty("PATHS")
+        .doc("Comma-separated explicit additional paths to open after connecting (LOCAL or LOCAL=REMOTE; IPv6 addresses require brackets; requires --multipath)")
+        .take(&mut args)
+        .present_and_then(|o| parse_explicit_paths(o.value()))?;
+    let multipath_stats_ms: Option<u64> = noargs::opt("multipath-stats-ms")
+        .ty("MS")
+        .doc("Log per-path multipath statistics every MS milliseconds (requires --multipath)")
+        .take(&mut args)
+        .present_and_then(|o| {
+            let value: u64 = o
+                .value()
+                .parse()
+                .map_err(|_| format!("--multipath-stats-ms must be an integer: {}", o.value()))?;
+            if value == 0 {
+                return Err("--multipath-stats-ms must be greater than zero".to_string());
+            }
+            Ok(value)
+        })?;
     if !multipath_mode.is_enabled()
-        && (multipath_interface.is_some()
+        && (multipath_bind.is_some()
+            || multipath_interface.is_some()
             || multipath_interface_deny.is_some()
             || multipath_max_paths.is_some()
             || multipath_network_monitor_ms.is_some()
             || multipath_keep_alive_ms.is_some()
+            || multipath_open_path.is_some()
+            || multipath_stats_ms.is_some()
             || multipath_data_scheduler.is_some()
             || multipath_retransmission.is_some()
             || multipath_loss_detection.is_some())
@@ -539,16 +574,21 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
     // 自動で開くパス数の上限に合わせて、Path ID の上限も少なくとも 4 にする。
     // Path ID は接続中に使い回さないため、同時数より小さいと開き直しで枯渇する。
     let max_paths = multipath_max_paths.unwrap_or(2);
+    let explicit_paths = multipath_open_path.unwrap_or_default();
+    let path_id_limit = u32::try_from(max_paths + explicit_paths.len()).unwrap_or(u32::MAX);
     let multipath = MultipathOptions {
         mode: multipath_mode,
+        local_bind: multipath_bind,
         interface_filter,
         max_paths,
-        initial_max_path_id: (max_paths as u32).max(4),
+        initial_max_path_id: path_id_limit.max(4),
         network_monitor_interval: multipath_network_monitor_ms.map(Duration::from_millis),
         keep_alive_interval: multipath_keep_alive_ms.map(Duration::from_millis),
         data_scheduler: multipath_data_scheduler,
         retransmission: multipath_retransmission,
         loss_detection: multipath_loss_detection,
+        explicit_paths,
+        stats_interval: multipath_stats_ms.map(Duration::from_millis),
     };
     if multipath.mode.is_enabled() {
         if let Some(reason) = tokio_moq::multipath_unavailable_reason() {
@@ -2987,6 +3027,8 @@ mod tests {
         args.extend_from_slice(&[
             "--multipath",
             "aggregate",
+            "--multipath-bind",
+            "127.0.0.1:0",
             "--multipath-interface",
             "en0, wlan0",
             "--multipath-max-paths",
@@ -2995,11 +3037,23 @@ mod tests {
             "1000",
             "--multipath-keep-alive-ms",
             "5000",
+            "--multipath-open-path",
+            "127.0.0.1:0=127.0.0.1:4433, [::1]:0",
+            "--multipath-stats-ms",
+            "1000",
         ]);
         let config = parse_args(&args)
             .expect("パースできること")
             .expect("設定が返ること");
         assert_eq!(config.multipath.mode, MultipathMode::Aggregate);
+        assert_eq!(
+            config.multipath.local_bind,
+            Some(
+                "127.0.0.1:0"
+                    .parse()
+                    .expect("ループバックアドレスのリテラルを解析できること")
+            )
+        );
         assert_eq!(
             config.multipath.interface_filter,
             InterfaceFilter::Allow(vec!["en0".to_string(), "wlan0".to_string()])
@@ -3012,6 +3066,35 @@ mod tests {
         assert_eq!(
             config.multipath.keep_alive_interval,
             Some(Duration::from_millis(5000))
+        );
+        assert_eq!(
+            config.multipath.explicit_paths,
+            vec![
+                ExplicitPath {
+                    local: "127.0.0.1:0"
+                        .parse()
+                        .expect("IPv4 のソケットアドレスを解析できること"),
+                    remote: Some(
+                        "127.0.0.1:4433"
+                            .parse()
+                            .expect("IPv4 のソケットアドレスを解析できること"),
+                    ),
+                },
+                ExplicitPath {
+                    local: "[::1]:0"
+                        .parse()
+                        .expect("IPv6 のソケットアドレスを解析できること"),
+                    remote: None,
+                },
+            ]
+        );
+        assert_eq!(
+            config.multipath.stats_interval,
+            Some(Duration::from_millis(1000))
+        );
+        assert_eq!(
+            config.multipath.initial_max_path_id, 5,
+            "自動 3 本と明示 2 本の Path ID を確保すること"
         );
         assert!(config.multipath.data_scheduler.is_none());
         assert!(config.multipath.retransmission.is_none());

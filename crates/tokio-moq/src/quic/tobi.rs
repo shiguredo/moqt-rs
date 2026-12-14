@@ -298,6 +298,52 @@ pub(crate) fn spawn_path_observer(connection: &Connection) {
     });
 }
 
+/// パス別の状態と累積統計を定期的にログに出す
+///
+/// パスごとの送受信量、RTT、輻輳ウィンドウ、損失を 1 行にまとめる。どのパスが
+/// 実際にデータを運んでいるかを、パケットキャプチャやインターフェースの
+/// カウンタなしで確認できるようにする。
+pub(crate) fn spawn_path_stats(connection: &Connection, interval: std::time::Duration) {
+    let connection = connection.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                // 接続が終了したら統計も止める
+                _ = connection.closed() => return,
+            }
+            for path in connection.paths().await {
+                tracing::info!(
+                    path_id = path.handle.id(),
+                    state = ?path.state,
+                    status = ?path.status,
+                    peer_status = ?path.peer_path_status,
+                    smoothed_rtt_us =
+                        u64::try_from(path.smoothed_rtt.as_micros()).unwrap_or(u64::MAX),
+                    min_rtt_us = u64::try_from(path.min_rtt.as_micros()).unwrap_or(u64::MAX),
+                    latest_rtt_us =
+                        u64::try_from(path.latest_rtt.as_micros()).unwrap_or(u64::MAX),
+                    congestion_window = path.congestion_window,
+                    bytes_in_flight = path.bytes_in_flight,
+                    pacing_rate = ?path.pacing_rate,
+                    bandwidth_estimate = ?path.bandwidth_estimate,
+                    pmtu = path.pmtu,
+                    pto_count = path.pto_count,
+                    sent_bytes = path.stats.sent_bytes,
+                    sent_packets = path.stats.sent_packets,
+                    received_bytes = path.stats.received_bytes,
+                    received_packets = path.stats.received_packets,
+                    lost_packets = path.stats.lost_packets,
+                    retransmitted_packets = path.stats.retransmitted_packets,
+                    "multipath path stats"
+                );
+            }
+        }
+    });
+}
+
 /// パスイベントをログに出す
 ///
 /// Path ID は接続内で一意な識別子であり、ローカル / リモートのアドレスと合わせて

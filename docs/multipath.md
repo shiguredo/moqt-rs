@@ -31,13 +31,37 @@ moq-pub と moq-sub で同じオプションを使う。
 | オプション | デフォルト | 説明 |
 | --- | --- | --- |
 | `--multipath` | `off` | パスの使い方 (`off` / `handover` / `aggregate` / `backup`)。`off` 以外で Multipath QUIC を広告する |
+| `--multipath-bind` | (リモートに合わせる) | 初期パスのローカルアドレス。`ADDR:PORT` で指定し、ポート 0 は OS が選ぶ。リモートとアドレスファミリが異なる場合はエラーになる |
 | `--multipath-interface` | (すべて) | 自動でパスを開くインターフェース名のカンマ区切り。`--multipath-interface-deny` とは同時に指定できない |
 | `--multipath-interface-deny` | | 自動でパスを開かないインターフェース名のカンマ区切り |
-| `--multipath-max-paths` | `2` | 自動で開くパスの同時数の上限 (1〜64)。`Connection::open_path` で明示的に開くパスは制限しない。Path ID の上限は `max(4, この値)` になる |
+| `--multipath-max-paths` | `2` | 自動で開くパスの同時数の上限 (1〜64)。`--multipath-open-path` で開くパスは制限しない。Path ID の上限は `max(4, 自動 + 明示のパス数)` になる |
 | `--multipath-network-monitor-ms` | (監視しない) | ネットワークインターフェースの増減を監視する間隔 (ms)。変化に応じてパスを自動で開閉する |
 | `--multipath-keep-alive-ms` | (アイドルタイムアウトから算出) | 待機パスに keep-alive を送る間隔 (ms) |
+| `--multipath-open-path` | (なし) | 接続後に開く追加パスのカンマ区切り。`LOCAL` または `LOCAL=REMOTE` で、IPv6 アドレスは `[ADDR]:PORT` と角括弧で囲む。ローカルポート 0 は OS が選ぶ |
+| `--multipath-stats-ms` | (出さない) | パス別の状態と累積統計をログに出す間隔 (ms) |
 
 `--multipath-interface` と `--multipath-interface-deny` は、ネットワーク監視を有効にしたときだけ意味を持つ。監視しない場合でも、ピアが開いたパスと `Connection::open_path` で開いたパスは Multipath の対象になる。
+
+`--multipath-bind` は初期パスのローカルアドレスを固定する。特定の回線を最初のパスにしたいときに使う。ホスト名で接続する場合は Happy Eyeballs が選んだアドレスファミリに合わせる必要があるため、IPv4 に固定したい場合は URL も IPv4 のアドレスを指定する。
+
+### 明示パスを開く
+
+`--multipath-open-path` は、ネットワーク監視やインターフェースフィルタを使わずに、指定したローカルアドレスから追加パスを開く。カンマ区切りで複数指定できる。
+
+```bash
+moq-pub --url moqt://127.0.0.1:4443 --namespace moq-example \
+  --multipath aggregate \
+  --multipath-open-path '192.168.0.240:0=203.0.113.10:443' \
+  --multipath-stats-ms 1000
+```
+
+`LOCAL` だけを指定した場合は初期パスのリモートアドレスを使う。ローカルポートに 0 を指定すると OS が空いているポートを選ぶ。IPv6 アドレスは `[2001:db8::1]:0` のように角括弧で囲む。リンクローカル IPv6 の scope ID は CLI のソケットアドレス表記では指定できないため、必要な場合は `MultipathOptions::explicit_paths` に scope ID 付きの `SocketAddr` を設定する。
+
+明示パスは `--multipath-max-paths` の自動開設とは独立して開かれる。Path ID の上限は `max(4, --multipath-max-paths + 明示パス数)` になる。ポート 0 を指定した場合、`multipath path opened` のログには指定値の 0 が出るが、実際のポートは OS が選んでいる。
+
+### パス別の統計
+
+`--multipath-stats-ms` を指定すると、指定した間隔で全パスの状態と累積統計を `multipath path stats` としてログに出す。Path ID、状態、RTT、輻輳ウィンドウ、送受信バイト数、送受信パケット数、損失数、再送数が分かる。パケットキャプチャやインターフェースのカウンタを使わずに、どのパスがどれだけデータを運んだかを確認できる。
 
 ## パスの使い方
 

@@ -3,7 +3,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tobi_quic::{Client, ClientTlsConfig, Connect, Connection as TobiConnection, IoConfig};
+use tobi_quic::{
+    Client, ClientTlsConfig, Connect, Connection as TobiConnection, IoConfig, NewPath,
+};
 #[cfg(any(test, feature = "test-support"))]
 use tobi_quic::{Server as TobiServer, ServerTlsConfig};
 
@@ -262,6 +264,18 @@ pub(crate) async fn connect(
     // qlog は QLOGDIR が設定されているときだけ有効にする (診断用)
     let qlog_factory = crate::quic::qlog::DirFactory::from_env();
 
+    // 初期パスのローカルアドレスを明示した場合は、リモートと同じアドレスファミリで
+    // なければソケットを作れない。OS に任せる場合と同じ扱いにするため、ここで
+    // リモートに合わせた既定値へフォールバックする。
+    let local_bind = multipath
+        .local_bind
+        .unwrap_or_else(|| crate::local_bind_addr(socket_addr));
+    if local_bind.is_ipv4() != socket_addr.is_ipv4() {
+        return Err(TransportError::InvalidState(
+            "multipath local bind address family does not match the remote address".to_string(),
+        ));
+    }
+
     // Multipath を有効にする場合だけ、Path ID の上限と keep-alive を設定した
     // transport parameter を使う。パスの使い方とインターフェースのフィルタは
     // `with_multipath` の `MultipathConfig` が上書きする。
@@ -276,7 +290,7 @@ pub(crate) async fn connect(
     // 依存しない
     let mut builder = Client::builder()
         .with_tls(ClientTlsConfig::new(tls))
-        .with_io(IoConfig::new(crate::local_bind_addr(socket_addr)))
+        .with_io(IoConfig::new(local_bind))
         .with_transport(transport)
         .with_datagram(tobi::datagram_config())
         // tobi-quic の既定はコマンド駆動であり、アプリが API を呼んでいない間は受信と
@@ -321,7 +335,10 @@ pub(crate) async fn connect(
     super::verify_alpn(selected.as_deref())?;
     let close_guard = Arc::new(CloseGuard::new(connection.clone()));
 
-    if multipath.has_scheduler_overrides() || multipath.loss_detection.is_some() {
+    if multipath.has_scheduler_overrides()
+        || multipath.loss_detection.is_some()
+        || !multipath.explicit_paths.is_empty()
+    {
         // RFC 10069 Section 2.1: Multipath 専用の方針を明示したときは、単一パスへ
         // フォールバックしないようにピアの Multipath 広告も確かめる。
         let peer = connection
@@ -362,6 +379,30 @@ pub(crate) async fn connect(
             .map_err(|e| TransportError::Quic(format!("failed to enable keep-alive: {e}")))?;
         // パスの開設・検証・切り替えは診断ログに出す。MOQT 層はパスを意識しない
         tobi::spawn_path_observer(&connection);
+    }
+
+    // 自動選択に任せず、指定されたローカル / リモートアドレスでパスを開く。
+    // 検証の完了は待たず、パスイベントと統計で状態を観測できるようにする。
+    for explicit in &multipath.explicit_paths {
+        let request = match explicit.remote {
+            Some(remote) => NewPath::with_addrs(explicit.local, remote),
+            None => NewPath::with_local_addr(explicit.local),
+        };
+        let path = connection.open_path(request).await.map_err(|e| {
+            TransportError::Quic(format!(
+                "failed to open explicit multipath path {}: {e}",
+                explicit.local
+            ))
+        })?;
+        tracing::info!(
+            path_id = path.id(),
+            local = %explicit.local,
+            remote = ?explicit.remote,
+            "Opened explicit multipath path"
+        );
+    }
+    if let Some(interval) = multipath.stats_interval {
+        tobi::spawn_path_stats(&connection, interval);
     }
 
     tracing::info!("Connected to {socket_addr}");
@@ -607,6 +648,52 @@ mod tests {
         })
         .await
         .expect("Aggregate の Multipath が制限時間内に完了すること");
+    }
+
+    /// 明示指定した追加パスが接続時に開設され、検証されること
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multipath_explicit_path_is_opened() {
+        use crate::multipath::ExplicitPath;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let options = MultipathOptions {
+                mode: MultipathMode::Aggregate,
+                local_bind: Some(
+                    "127.0.0.1:0"
+                        .parse()
+                        .expect("ループバックアドレスのリテラルを解析できること"),
+                ),
+                explicit_paths: vec![ExplicitPath {
+                    local: "127.0.0.1:0"
+                        .parse()
+                        .expect("ループバックアドレスのリテラルを解析できること"),
+                    remote: None,
+                }],
+                ..MultipathOptions::default()
+            };
+            let (client, _server) = connect_multipath_pair(&options).await;
+
+            // 明示パスは接続時に開設される。検証は非同期なので、Active になるまで待つ
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let paths = client.inner.paths().await;
+                if paths.len() >= 2
+                    && paths.iter().any(|snapshot| {
+                        snapshot.handle.id() != 0 && snapshot.state == PathState::Active
+                    })
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "明示指定した追加パスが検証されて Active になること"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("明示パスの開設が制限時間内に完了すること");
     }
 
     /// 送信と再送の方針を両方指定した状態でも、実 QUIC 接続で追加パスとデータ転送が成立すること
