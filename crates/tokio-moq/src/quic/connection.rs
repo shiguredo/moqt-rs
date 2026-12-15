@@ -2,9 +2,10 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tobi_quic::{
-    Client, ClientTlsConfig, Connect, Connection as TobiConnection, IoConfig, NewPath,
+    Client, ClientTlsConfig, Connect, Connection as TobiConnection, IoConfig, NewPath, PathHandle,
 };
 #[cfg(any(test, feature = "test-support"))]
 use tobi_quic::{Server as TobiServer, ServerTlsConfig};
@@ -244,6 +245,70 @@ impl StreamAcceptor {
     }
 }
 
+/// 明示パスを開くときの再試行間隔の初期値
+const EXPLICIT_PATH_OPEN_RETRY_INITIAL: Duration = Duration::from_millis(50);
+
+/// 明示パスを開くときの再試行間隔の上限
+const EXPLICIT_PATH_OPEN_RETRY_MAX: Duration = Duration::from_millis(500);
+
+/// 明示パス 1 本を開くまで待つ時間の上限
+///
+/// パス起動のレート制限と同時検証数の上限は、時間経過や既存パスの検証完了で
+/// 解消する。無期限に待たず、接続処理を失敗させられるようにする。
+const EXPLICIT_PATH_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 明示パスの開設を待って再試行すべきエラーかを返す
+///
+/// RFC 10069 Section 7.2 は、パスの起動間隔を 1 PTO 以上空けることを求める。
+/// tobi-quic はこの制限に違反する開設を拒否する。また、同時に検証できるパス数の
+/// 上限に達した場合も、既存の検証が完了すれば開設できる。どちらも待てば解消する
+/// ため、同じ要求を再試行する。
+fn is_retryable_explicit_path_open_error(error: &tobi_quic::Error) -> bool {
+    matches!(
+        error,
+        tobi_quic::Error::Protocol(message)
+            if message.contains("path open rate limited")
+                || message.contains("concurrent path validation limit reached")
+    )
+}
+
+/// 明示パスを 1 本開く
+///
+/// パス起動のレート制限や同時検証数の上限で拒否された場合は、待って再試行する。
+async fn open_explicit_path(
+    connection: &TobiConnection,
+    request: NewPath,
+    local: SocketAddr,
+) -> Result<PathHandle> {
+    let started = tokio::time::Instant::now();
+    let mut retry_interval = EXPLICIT_PATH_OPEN_RETRY_INITIAL;
+    loop {
+        match connection.open_path(request).await {
+            Ok(path) => return Ok(path),
+            Err(error) if is_retryable_explicit_path_open_error(&error) => {
+                if started.elapsed() >= EXPLICIT_PATH_OPEN_TIMEOUT {
+                    return Err(TransportError::Quic(format!(
+                        "failed to open explicit multipath path {local}: {error} (gave up after {EXPLICIT_PATH_OPEN_TIMEOUT:?})"
+                    )));
+                }
+                tracing::debug!(
+                    local = %local,
+                    %error,
+                    ?retry_interval,
+                    "explicit multipath path open was rate limited; retrying"
+                );
+                tokio::time::sleep(retry_interval).await;
+                retry_interval = (retry_interval * 2).min(EXPLICIT_PATH_OPEN_RETRY_MAX);
+            }
+            Err(error) => {
+                return Err(TransportError::Quic(format!(
+                    "failed to open explicit multipath path {local}: {error}"
+                )));
+            }
+        }
+    }
+}
+
 /// QUIC クライアント接続を確立する
 ///
 /// `cert_path` が指定された場合はその CA 証明書で検証し、`insecure` が true の場合は
@@ -394,12 +459,7 @@ pub(crate) async fn connect(
             Some(remote) => NewPath::with_addrs(explicit.local, remote),
             None => NewPath::with_local_addr(explicit.local),
         };
-        let path = connection.open_path(request).await.map_err(|e| {
-            TransportError::Quic(format!(
-                "failed to open explicit multipath path {}: {e}",
-                explicit.local
-            ))
-        })?;
+        let path = open_explicit_path(&connection, request, explicit.local).await?;
         tracing::info!(
             path_id = path.id(),
             local = %explicit.local,
@@ -703,6 +763,109 @@ mod tests {
         })
         .await
         .expect("明示パスの開設が制限時間内に完了すること");
+    }
+
+    /// 複数の明示パスがレート制限を越えて開設され、検証されること
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multipath_multiple_explicit_paths_are_opened() {
+        use crate::multipath::ExplicitPath;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let explicit_paths: Vec<ExplicitPath> = (0..3)
+                .map(|_| ExplicitPath {
+                    local: "127.0.0.1:0"
+                        .parse()
+                        .expect("ループバックアドレスのリテラルを解析できること"),
+                    remote: None,
+                })
+                .collect();
+            let options = MultipathOptions {
+                mode: MultipathMode::Aggregate,
+                local_bind: Some(
+                    "127.0.0.1:0"
+                        .parse()
+                        .expect("ループバックアドレスのリテラルを解析できること"),
+                ),
+                explicit_paths,
+                ..MultipathOptions::default()
+            };
+            let (client, _server) = connect_multipath_pair(&options).await;
+
+            // 明示パスは接続時に順番に開設される。レート制限を越えて 3 本とも
+            // 検証されることを確かめる。
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let paths = client.inner.paths().await;
+                let active_additional = paths
+                    .iter()
+                    .filter(|snapshot| {
+                        snapshot.handle.id() != 0 && snapshot.state == PathState::Active
+                    })
+                    .count();
+                if active_additional >= 3 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "明示指定した 3 本の追加パスが検証されて Active になること"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("複数の明示パスの開設が制限時間内に完了すること");
+    }
+
+    /// 同時検証数の上限に達しても、枠が空けば次の明示パスを開設できること
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multipath_explicit_paths_wait_for_validation_slots() {
+        use crate::multipath::ExplicitPath;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let explicit_paths: Vec<ExplicitPath> = (0..2)
+                .map(|_| ExplicitPath {
+                    local: "127.0.0.1:0"
+                        .parse()
+                        .expect("ループバックアドレスのリテラルを解析できること"),
+                    remote: None,
+                })
+                .collect();
+            let options = MultipathOptions {
+                mode: MultipathMode::Aggregate,
+                local_bind: Some(
+                    "127.0.0.1:0"
+                        .parse()
+                        .expect("ループバックアドレスのリテラルを解析できること"),
+                ),
+                max_concurrent_validations: 1,
+                explicit_paths,
+                ..MultipathOptions::default()
+            };
+            let (client, _server) = connect_multipath_pair(&options).await;
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let paths = client.inner.paths().await;
+                let active_additional = paths
+                    .iter()
+                    .filter(|snapshot| {
+                        snapshot.handle.id() != 0 && snapshot.state == PathState::Active
+                    })
+                    .count();
+                if active_additional >= 2 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "同時検証数を 1 にしても 2 本の明示パスが検証されて Active になること"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("同時検証数の上限を待つ明示パスの開設が制限時間内に完了すること");
     }
 
     /// 送信と ACK と再送と輻輳制御の方針を指定しても、実 QUIC 接続で追加パスとデータ転送が成立すること
