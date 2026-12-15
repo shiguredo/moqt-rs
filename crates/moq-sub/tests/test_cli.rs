@@ -50,6 +50,21 @@ fn help_prints_help_and_exits_successfully() {
             stdout.contains("--rendezvous-timeout-ms"),
             "--rendezvous-timeout-ms の説明が表示されること ({flag}): {stdout}"
         );
+        for option in [
+            "--multipath-data-scheduler",
+            "--multipath-redundant-paths",
+            "--multipath-ack-path",
+            "--multipath-retransmission",
+            "--multipath-loss-detection",
+            "--multipath-congestion-control",
+            "--multipath-max-concurrent-validations",
+            "--multipath-initial-max-path-id",
+        ] {
+            assert!(
+                stdout.contains(option),
+                "{option} の説明が表示されること ({flag}): {stdout}"
+            );
+        }
         assert!(
             stdout.contains("MOQT subscriber client"),
             "アプリの説明が表示されること ({flag}): {stdout}"

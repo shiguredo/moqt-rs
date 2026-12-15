@@ -34,22 +34,20 @@ Windows 以外のビルドでは、native QUIC 経路で Multipath QUIC (RFC 100
 
 WebTransport、QMux、Windows では使えない。`--transport auto` とは併用できない。接続経路の解決結果が `quic` である必要がある。詳細は [docs/multipath.md](../../docs/multipath.md) を参照すること。
 
-パブリッシャーの送信パスの選択と損失検出の閾値は、Multipath QUIC を有効にしたうえで個別に指定できる。いずれかを指定すると、接続先との Multipath QUIC のネゴシエーションにも成功する必要がある。`--multipath off` とは併用できない。
-指定しなかった項目、ACK の返送パス、輻輳制御は、モードの既定から変わらない。複数のパスで同時に送るには `aggregate` を使う。
+パブリッシャーの送信パスの選択、ACK の返送パス、再送方針、輻輳制御、損失検出の閾値、同時パス検証数、Path ID の上限は、Multipath QUIC を有効にしたうえで個別に指定できる。
+データ送信・ACK 返送・再送のスケジューラー、損失検出、明示パスのいずれかを指定すると、接続先との Multipath QUIC のネゴシエーションにも成功する必要がある。
+輻輳制御、同時パス検証数、Path ID の上限は単一パスへのフォールバックを拒否しない。`--multipath off` とは併用できない。指定しなかった項目はモードの既定を維持する。複数のパスで同時に送るには `aggregate` を使う。
 
-- `--multipath-data-scheduler` は新規データの送信パスを選ぶ
-  - `weighted-round-robin`: パスの推定帯域に比例して送信を振り分ける (`aggregate` の既定)
-  - `min-completion-time`: 送信完了時間の推定値が最小のパスを選ぶ
-  - `redundant`: 送信可能な最大 2 本のパスへ同じ STREAM データを送る。帯域の消費が増え、DATAGRAM は複製しない
-- `--multipath-retransmission` は STREAM データの損失を回復する再送パスを選ぶ
-  - `same-path-then-cross-path`: 元のパスを優先し、PTO 超過時や元のパスが使えないときは代替パスを選ぶ (既定)
-  - `cross-path-immediate`: 損失を検知すると代替パスを優先する
-  - `earliest-recovery-path`: 回復完了時間の推定値に基づいてパスを選ぶ
+- `--multipath-data-scheduler` は新規データの送信パスを選ぶ (`min-rtt` / `min-completion-time` / `blest-like` / `round-robin` / `rate-aware` / `weighted-round-robin` / `weighted-round-robin-delivery-rate` / `blest` / `redundant`)。`aggregate` の既定は `weighted-round-robin`
+- `--multipath-redundant-paths` は `redundant` のときにデータを複製するパスの最大数を指定する (1〜8、既定 2)。`--multipath-data-scheduler redundant` が必要
+- `--multipath-ack-path` は ACK の返送パスを選ぶ (`shortest-path` / `same-path` / `sticky`)。`aggregate` の既定は `same-path`
+- `--multipath-retransmission` は STREAM データの再送パスを選ぶ (`same-path-then-cross-path` / `cross-path-immediate` / `earliest-recovery-path` / `selective-duplicate`)
+- `--multipath-loss-detection` はパケットを損失と判定する閾値を選ぶ (`tolerant` / `rfc9002`)。既定は `tolerant`
+- `--multipath-congestion-control` は輻輳制御を選ぶ (`newreno` / `cubic` / `bbrv2` / `bbrv3` / `cuback` / `balm` / `lia`)。`aggregate` の既定は `bbrv3`
+- `--multipath-max-concurrent-validations` は同時に検証する追加パスと migration の上限を指定する (既定 4)
+- `--multipath-initial-max-path-id` は相手へ広告する Path ID の上限を指定する (1〜64。省略時は `max(4, --multipath-max-paths - 1 + 明示のパス数)`)
 
-`--multipath-loss-detection` は、パケットを損失と判定する閾値を選ぶ。
-
-- `tolerant` (既定): tobi-quic の再順序トレランス (パケット番号差 32、時間閾値の下限 250 ms) を維持する
-- `rfc9002`: 再順序トレランスを外し、RFC 9002 §6.1.1 / §6.1.2 の推奨値 (パケット番号差 3、時間閾値の RTT 係数 9/8) を使う。実際の損失を早く検出して回復できる一方、到着順の入れ替わりを損失と誤判定し、不要な再送や輻輳ウィンドウの減少を招くことがある
+各設定の意味とモードごとの既定は [docs/multipath.md](../../docs/multipath.md) を参照すること。
 
 ```bash
 # Multipath QUIC の Handover で接続する
@@ -67,7 +65,9 @@ cargo run -p moq-pub -- \
   --url moqt://127.0.0.1:4443 --namespace moq-example \
   --transport quic --multipath aggregate --multipath-max-paths 4 \
   --multipath-data-scheduler min-completion-time \
-  --multipath-retransmission cross-path-immediate --fake-capture-device
+  --multipath-ack-path same-path \
+  --multipath-retransmission cross-path-immediate \
+  --multipath-congestion-control bbrv2 --fake-capture-device
 ```
 
 ## 実行例
@@ -152,14 +152,22 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--cert` | | TLS CA 証明書パス。省略時は OS のシステムルートストアで検証する |
 | `--insecure` | | 証明書検証をスキップする (開発用。接続時に警告ログが出る。`--cert` と同時には指定できない) |
 | `--multipath` | `off` | Multipath QUIC のパスの使い方 (`off` / `handover` / `aggregate` / `backup`)。`off` 以外で `initial_max_path_id` を広告する。tobi-quic の native QUIC 経路だけで使える (Windows では使えない) |
-| `--multipath-data-scheduler` | (モードの既定) | 新規データの送信パスの選択 (`weighted-round-robin` / `min-completion-time` / `redundant`) |
-| `--multipath-retransmission` | `same-path-then-cross-path` | STREAM データの再送パスの選択 (`same-path-then-cross-path` / `cross-path-immediate` / `earliest-recovery-path`) |
+| `--multipath-bind` | (リモートに合わせる) | 初期パスのローカルアドレス。`ADDR:PORT` で指定し、ポート 0 は OS が選ぶ |
+| `--multipath-data-scheduler` | (モードの既定) | 新規データの送信パスの選択 (`min-rtt` / `min-completion-time` / `blest-like` / `round-robin` / `rate-aware` / `weighted-round-robin` / `weighted-round-robin-delivery-rate` / `blest` / `redundant`) |
+| `--multipath-redundant-paths` | `2` | `redundant` のときにデータを複製するパスの最大数 (1〜8) |
+| `--multipath-ack-path` | (モードの既定) | ACK を返送するパスの選択 (`shortest-path` / `same-path` / `sticky`) |
+| `--multipath-retransmission` | `same-path-then-cross-path` | STREAM データの再送パスの選択 (`same-path-then-cross-path` / `cross-path-immediate` / `earliest-recovery-path` / `selective-duplicate`) |
 | `--multipath-loss-detection` | `tolerant` | パケット損失検出の閾値 (`tolerant` / `rfc9002`) |
+| `--multipath-congestion-control` | (モードの既定) | 輻輳制御の選択 (`newreno` / `cubic` / `bbrv2` / `bbrv3` / `cuback` / `balm` / `lia`) |
 | `--multipath-interface` | (すべて) | 自動でパスを開くインターフェース名のカンマ区切り |
 | `--multipath-interface-deny` | | 自動でパスを開かないインターフェース名のカンマ区切り |
-| `--multipath-max-paths` | `2` | 自動で開くパスの同時数の上限 (1〜64) |
+| `--multipath-max-paths` | `2` | 初期パスを含む、同時に保持するパスの上限 (1〜64) |
+| `--multipath-initial-max-path-id` | (Path 数から算出) | 相手へ広告する Path ID の上限 (1〜64)。省略時は `max(4, --multipath-max-paths - 1 + 明示のパス数)` |
+| `--multipath-max-concurrent-validations` | `4` | 同時に検証する追加パスと migration の上限 |
 | `--multipath-network-monitor-ms` | (監視しない) | ネットワークインターフェースの増減を監視する間隔 (ms) |
 | `--multipath-keep-alive-ms` | (アイドルタイムアウトから算出) | 待機パスに keep-alive を送る間隔 (ms) |
+| `--multipath-open-path` | (なし) | 接続後に開く追加パスのカンマ区切り。`LOCAL` または `LOCAL=REMOTE` |
+| `--multipath-stats-ms` | (出さない) | パス別の状態と累積統計をログに出す間隔 (ms) |
 | `--device-id` | | カメラデバイス ID |
 | `--width` | `1280` | 映像幅 (px) |
 | `--height` | `720` | 映像高さ (px) |

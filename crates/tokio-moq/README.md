@@ -22,7 +22,7 @@ macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では�
 - 接続確立：`quic` / `webtransport_h3` / `webtransport_h2` / `qmux` の各モジュールが TLS とハンドシェイクを行う。`happy-eyeballs` クレートの Sans I/O スケジューラが `--transport auto` の候補の並びと開始時刻を決め、`tokio-moq` のアダプタが接続 future とタイマーを駆動する
 - `transport`：4 経路を統一的に扱う `SendStream` / `RecvStream` / `StreamHandle` / `StreamAcceptor` / `BidiStreamAcceptor`
 - `happy_eyeballs::Config`：`--transport auto` と複数アドレスの競争に使う Connection Attempt Delay、最小値、最大値、倍率、Preferred Address Family Count を設定する
-- `multipath`：Multipath QUIC (RFC 10069) のモード、インターフェースのフィルタ、パス数の上限、ネットワーク監視、keep-alive を設定する。tobi-quic の native QUIC 経路だけで使える (Windows では使えない)
+- `multipath`：Multipath QUIC (RFC 10069) のモード、インターフェースのフィルタ、パス数と Path ID の上限、同時パス検証数、データ送信・ACK 返送・再送のスケジューラー、輻輳制御、損失検出、ネットワーク監視、keep-alive を設定する。tobi-quic の native QUIC 経路だけで使える (Windows では使えない)
 - `moqt_client::MoqtClient`：control stream と bidi request stream を駆動する。`establish_quic` /
   `establish_wt` (wt-h3) / `establish_wt_h2` / `establish_qmux` (qmux) で確立し、`publish_track` /
   `subscribe_track` / `send_subscribe_ok` / `send_request_error` / `next_event` / `tick` などで
@@ -159,6 +159,8 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --tr
 Windows 以外のビルドでは、native QUIC 経路で Multipath QUIC (RFC 10069) を使える。既定は無効であり、`ConnectParams::multipath` (`tokio_moq::multipath::MultipathOptions`) の `mode` を `Off` 以外にしたときだけ `initial_max_path_id` を広告する。moq-pub / moq-sub では `--multipath` などで指定する。
 
 - パスの使い方は `handover` / `aggregate` / `backup` から選ぶ
+- `data_scheduler` / `ack_path` / `retransmission` でデータ送信・ACK 返送・再送のスケジューラーを、`congestion_control` で輻輳制御を個別に選べる。未指定の場合はモードの既定を使う
+- `max_concurrent_validations` で同時に検証する追加パスと migration の数を制限する
 - `network_monitor_interval` を指定すると、インターフェースの増減に追従してパスを自動で開閉する
 - `keep_alive_interval` を指定すると、待機パスを keep-alive で維持する。未指定の場合はアイドルタイムアウトから間隔を決める
 - 接続確立後にパスの開設・検証・切り替えを観測し、ログに出す

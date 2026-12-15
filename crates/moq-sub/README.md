@@ -52,6 +52,19 @@ Windows 以外のビルドでは、native QUIC 経路で Multipath QUIC (RFC 100
 
 WebTransport、QMux、Windows では使えない。`--transport auto` とも併用できず、`--transport quic` を明示する必要がある。詳細は [docs/multipath.md](../../docs/multipath.md) を参照すること。
 
+データ送信のスケジューラー、ACK の返送パス、再送方針、輻輳制御、損失検出の閾値、同時パス検証数、Path ID の上限は、Multipath QUIC を有効にしたうえで個別に指定できる。データ送信・ACK 返送・再送のスケジューラー、損失検出、明示パスのいずれかを指定すると、接続先との Multipath QUIC のネゴシエーションにも成功する必要がある。輻輳制御、同時パス検証数、Path ID の上限は単一パスへのフォールバックを拒否しない。`--multipath off` とは併用できない。指定しなかった項目はモードの既定を維持する。
+
+- `--multipath-data-scheduler` は新規データの送信パスを選ぶ (`min-rtt` / `min-completion-time` / `blest-like` / `round-robin` / `rate-aware` / `weighted-round-robin` / `weighted-round-robin-delivery-rate` / `blest` / `redundant`)。`aggregate` の既定は `weighted-round-robin`
+- `--multipath-redundant-paths` は `redundant` のときにデータを複製するパスの最大数を指定する (1〜8、既定 2)。`--multipath-data-scheduler redundant` が必要
+- `--multipath-ack-path` は ACK の返送パスを選ぶ (`shortest-path` / `same-path` / `sticky`)。`aggregate` の既定は `same-path`
+- `--multipath-retransmission` は STREAM データの再送パスを選ぶ (`same-path-then-cross-path` / `cross-path-immediate` / `earliest-recovery-path` / `selective-duplicate`)
+- `--multipath-loss-detection` はパケットを損失と判定する閾値を選ぶ (`tolerant` / `rfc9002`)。既定は `tolerant`
+- `--multipath-congestion-control` は輻輳制御を選ぶ (`newreno` / `cubic` / `bbrv2` / `bbrv3` / `cuback` / `balm` / `lia`)。`aggregate` の既定は `bbrv3`
+- `--multipath-max-concurrent-validations` は同時に検証する追加パスと migration の上限を指定する (既定 4)
+- `--multipath-initial-max-path-id` は相手へ広告する Path ID の上限を指定する (1〜64。省略時は `max(4, --multipath-max-paths - 1 + 明示のパス数)`)
+
+各設定の意味とモードごとの既定は [docs/multipath.md](../../docs/multipath.md) を参照すること。
+
 ```bash
 # Multipath QUIC の Handover で接続する
 cargo run -p moq-sub -- \
@@ -62,6 +75,12 @@ cargo run -p moq-sub -- \
   --url moqt://127.0.0.1:4443 --namespace moq-example \
   --multipath handover --multipath-network-monitor-ms 1000 \
   --multipath-keep-alive-ms 10000
+
+# 複数回線の帯域を集約し、ACK を同じパスで返す
+cargo run -p moq-sub -- \
+  --url moqt://127.0.0.1:4443 --namespace moq-example \
+  --transport quic --multipath aggregate --multipath-max-paths 4 \
+  --multipath-ack-path same-path --multipath-congestion-control bbrv2
 ```
 
 ## 実行例
@@ -103,11 +122,22 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --re
 | `--cert` | | TLS CA 証明書パス。省略時は OS のシステムルートストアで検証する |
 | `--insecure` | | 証明書検証をスキップする (開発用。接続時に警告ログが出る。`--cert` と同時には指定できない) |
 | `--multipath` | `off` | Multipath QUIC のパスの使い方 (`off` / `handover` / `aggregate` / `backup`)。`off` 以外で `initial_max_path_id` を広告する。tobi-quic の native QUIC 経路だけで使える (Windows では使えない) |
+| `--multipath-bind` | (リモートに合わせる) | 初期パスのローカルアドレス。`ADDR:PORT` で指定し、ポート 0 は OS が選ぶ |
+| `--multipath-data-scheduler` | (モードの既定) | 新規データの送信パスの選択 (`min-rtt` / `min-completion-time` / `blest-like` / `round-robin` / `rate-aware` / `weighted-round-robin` / `weighted-round-robin-delivery-rate` / `blest` / `redundant`) |
+| `--multipath-redundant-paths` | `2` | `redundant` のときにデータを複製するパスの最大数 (1〜8) |
+| `--multipath-ack-path` | (モードの既定) | ACK を返送するパスの選択 (`shortest-path` / `same-path` / `sticky`) |
+| `--multipath-retransmission` | `same-path-then-cross-path` | STREAM データの再送パスの選択 (`same-path-then-cross-path` / `cross-path-immediate` / `earliest-recovery-path` / `selective-duplicate`) |
+| `--multipath-loss-detection` | `tolerant` | パケット損失検出の閾値 (`tolerant` / `rfc9002`) |
+| `--multipath-congestion-control` | (モードの既定) | 輻輳制御の選択 (`newreno` / `cubic` / `bbrv2` / `bbrv3` / `cuback` / `balm` / `lia`) |
 | `--multipath-interface` | (すべて) | 自動でパスを開くインターフェース名のカンマ区切り |
 | `--multipath-interface-deny` | | 自動でパスを開かないインターフェース名のカンマ区切り |
-| `--multipath-max-paths` | `2` | 自動で開くパスの同時数の上限 (1〜64) |
+| `--multipath-max-paths` | `2` | 初期パスを含む、同時に保持するパスの上限 (1〜64) |
+| `--multipath-initial-max-path-id` | (Path 数から算出) | 相手へ広告する Path ID の上限 (1〜64)。省略時は `max(4, --multipath-max-paths - 1 + 明示のパス数)` |
+| `--multipath-max-concurrent-validations` | `4` | 同時に検証する追加パスと migration の上限 |
 | `--multipath-network-monitor-ms` | (監視しない) | ネットワークインターフェースの増減を監視する間隔 (ms) |
 | `--multipath-keep-alive-ms` | (アイドルタイムアウトから算出) | 待機パスに keep-alive を送る間隔 (ms) |
+| `--multipath-open-path` | (なし) | 接続後に開く追加パスのカンマ区切り。`LOCAL` または `LOCAL=REMOTE` |
+| `--multipath-stats-ms` | (出さない) | パス別の状態と累積統計をログに出す間隔 (ms) |
 | `--namespace` | (省略時は `--url` の `msf` fragment) | Track Namespace (§8.8 表現。`-` が namespace フィールドの区切り) |
 | `--no-video` | | 映像トラックの購読を無効化する |
 | `--no-audio` | | 音声トラックの購読を無効化する |

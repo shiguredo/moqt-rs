@@ -63,8 +63,13 @@ fn help_prints_help_and_exits_successfully() {
         );
         for option in [
             "--multipath-data-scheduler",
+            "--multipath-redundant-paths",
+            "--multipath-ack-path",
             "--multipath-retransmission",
             "--multipath-loss-detection",
+            "--multipath-congestion-control",
+            "--multipath-max-concurrent-validations",
+            "--multipath-initial-max-path-id",
         ] {
             assert!(
                 stdout.contains(option),

@@ -34,13 +34,23 @@ moq-pub と moq-sub で同じオプションを使う。
 | `--multipath-bind` | (リモートに合わせる) | 初期パスのローカルアドレス。`ADDR:PORT` で指定し、ポート 0 は OS が選ぶ。リモートとアドレスファミリが異なる場合はエラーになる |
 | `--multipath-interface` | (すべて) | 自動でパスを開くインターフェース名のカンマ区切り。`--multipath-interface-deny` とは同時に指定できない |
 | `--multipath-interface-deny` | | 自動でパスを開かないインターフェース名のカンマ区切り |
-| `--multipath-max-paths` | `2` | 自動で開くパスの同時数の上限 (1〜64)。`--multipath-open-path` で開くパスは制限しない。Path ID の上限は `max(4, 自動 + 明示のパス数)` になる |
+| `--multipath-max-paths` | `2` | 初期パスを含む、同時に保持するパスの上限 (1〜64)。`--multipath-open-path` で開くパスはこの上限では制限しない |
+| `--multipath-initial-max-path-id` | (Path 数から算出) | 相手へ広告する Path ID の上限 (1〜64)。省略時は `max(4, --multipath-max-paths - 1 + 明示のパス数)`。指定する場合は `--multipath-max-paths - 1 + 明示のパス数` 以上でなければならない |
+| `--multipath-max-concurrent-validations` | `4` | 同時に検証する追加パスと migration の上限 (1 以上) |
 | `--multipath-network-monitor-ms` | (監視しない) | ネットワークインターフェースの増減を監視する間隔 (ms)。変化に応じてパスを自動で開閉する |
 | `--multipath-keep-alive-ms` | (アイドルタイムアウトから算出) | 待機パスに keep-alive を送る間隔 (ms) |
 | `--multipath-open-path` | (なし) | 接続後に開く追加パスのカンマ区切り。`LOCAL` または `LOCAL=REMOTE` で、IPv6 アドレスは `[ADDR]:PORT` と角括弧で囲む。ローカルポート 0 は OS が選ぶ |
 | `--multipath-stats-ms` | (出さない) | パス別の状態と累積統計をログに出す間隔 (ms) |
+| `--multipath-data-scheduler` | (モードの既定) | 新規データの送信パス (`min-rtt` / `min-completion-time` / `blest-like` / `round-robin` / `rate-aware` / `weighted-round-robin` / `weighted-round-robin-delivery-rate` / `blest` / `redundant`) |
+| `--multipath-redundant-paths` | `2` | `redundant` のときにデータを複製するパスの最大数 (1〜8)。`--multipath-data-scheduler redundant` と同時にだけ指定できる |
+| `--multipath-ack-path` | (モードの既定) | ACK を返送するパス (`shortest-path` / `same-path` / `sticky`) |
+| `--multipath-retransmission` | `same-path-then-cross-path` | STREAM データの再送パス (`same-path-then-cross-path` / `cross-path-immediate` / `earliest-recovery-path` / `selective-duplicate`) |
+| `--multipath-loss-detection` | `tolerant` | パケット損失検出の閾値 (`tolerant` / `rfc9002`) |
+| `--multipath-congestion-control` | (モードの既定) | 輻輳制御 (`newreno` / `cubic` / `bbrv2` / `bbrv3` / `cuback` / `balm` / `lia`) |
 
 `--multipath-interface` と `--multipath-interface-deny` は、ネットワーク監視を有効にしたときだけ意味を持つ。監視しない場合でも、ピアが開いたパスと `Connection::open_path` で開いたパスは Multipath の対象になる。
+
+`--multipath-max-paths` は初期パスを含む、同時に保持するパスの上限である。明示パスはこの上限では止められないが、アクティブなパス数に数えられる。Path ID の上限は、自動開設に必要な `max_paths - 1` 本と明示パス数の合計を下限とする。
 
 `--multipath-bind` は初期パスのローカルアドレスを固定する。特定の回線を最初のパスにしたいときに使う。ホスト名で接続する場合は Happy Eyeballs が選んだアドレスファミリに合わせる必要があるため、IPv4 に固定したい場合は URL も IPv4 のアドレスを指定する。
 
@@ -57,7 +67,7 @@ moq-pub --url moqt://127.0.0.1:4443 --namespace moq-example \
 
 `LOCAL` だけを指定した場合は初期パスのリモートアドレスを使う。ローカルポートに 0 を指定すると OS が空いているポートを選ぶ。IPv6 アドレスは `[2001:db8::1]:0` のように角括弧で囲む。リンクローカル IPv6 の scope ID は CLI のソケットアドレス表記では指定できないため、必要な場合は `MultipathOptions::explicit_paths` に scope ID 付きの `SocketAddr` を設定する。
 
-明示パスは `--multipath-max-paths` の自動開設とは独立して開かれる。Path ID の上限は `max(4, --multipath-max-paths + 明示パス数)` になる。ポート 0 を指定した場合、`multipath path opened` のログには指定値の 0 が出るが、実際のポートは OS が選んでいる。
+明示パスは `--multipath-max-paths` の自動開設とは独立して開かれるが、開いたパスはアクティブなパス数に数えられる。Path ID の上限は `max(4, --multipath-max-paths - 1 + 明示パス数)` になる。`--multipath-initial-max-path-id` を指定した場合はその値を使い、`--multipath-max-paths - 1 + 明示のパス数` に足りない場合はエラーになる。ポート 0 を指定した場合、`multipath path opened` のログには指定値の 0 が出るが、実際のポートは OS が選んでいる。
 
 ### パス別の統計
 
@@ -75,12 +85,43 @@ moq-pub --url moqt://127.0.0.1:4443 --namespace moq-example \
 
 `handover` と `backup` では待機させているパスを keep-alive で維持する。`--multipath-keep-alive-ms` を指定しない場合は接続のアイドルタイムアウトから間隔を決めるため、アイドルタイムアウトが無効だと keep-alive は動かない。この実装の transport parameter はアイドルタイムアウトを 30 秒に設定するため、指定しない場合も 22.5 秒間隔で keep-alive を送る。
 
-`aggregate` を指定したときは、複数のパスへデータを振り分けるために tobi-quic の
-`WeightedRoundRobin` スケジューラー (ACK はデータを受信したパスで返す `SamePath`) と
-BBRv3 を選ぶ。tobi-quic の既定の `MinRtt` は最短 RTT の 1 本にだけ新しいデータを載せるため、
-そのままでは `aggregate` でも複数パスが使われない。`handover` / `backup` は tobi-quic の既定
-(`MinRtt` / `ShortestPath` / CUBIC) のままである。ほかのスケジューラーや輻輳制御を使う場合は、
-tokio-moq の API では選べないため tobi-quic のビルダーを直接使う必要がある。
+`aggregate` の既定は、複数のパスへデータを振り分けるために tobi-quic の
+`WeightedRoundRobin` スケジューラー (ACK はデータを受信したパスで返す `SamePath`)、
+再送は `SamePathThenCrossPath`、輻輳制御は BBRv3 を選ぶ。tobi-quic の既定の `MinRtt` は
+最短 RTT の 1 本にだけ新しいデータを載せるため、そのままでは `aggregate` でも複数パスが
+使われない。`handover` / `backup` は tobi-quic の既定
+(`MinRtt` / `ShortestPath` / `SamePathThenCrossPath` / CUBIC) のままである。
+
+### スケジューラーと輻輳制御
+
+`--multipath-data-scheduler`、`--multipath-ack-path`、`--multipath-retransmission`、
+`--multipath-congestion-control` は、モードの既定を項目ごとに上書きする。指定しない項目は
+モードの既定のままである。データ送信・ACK 返送・再送のスケジューラー、損失検出、明示パスの
+いずれかを指定した接続は、ピアが Multipath QUIC を広告しなければエラーになる。輻輳制御、
+同時パス検証数、Path ID の上限は、単一パスへのフォールバックを拒否しない。
+
+| 設定 | 指定できる値 | モードの既定 |
+| --- | --- | --- |
+| データ送信 (`--multipath-data-scheduler`) | `min-rtt` / `min-completion-time` / `blest-like` / `round-robin` / `rate-aware` / `weighted-round-robin` / `weighted-round-robin-delivery-rate` / `blest` / `redundant` | `aggregate` は `weighted-round-robin`、それ以外は `min-rtt` |
+| ACK 返送 (`--multipath-ack-path`) | `shortest-path` / `same-path` / `sticky` | `aggregate` は `same-path`、それ以外は `shortest-path` |
+| 再送 (`--multipath-retransmission`) | `same-path-then-cross-path` / `cross-path-immediate` / `earliest-recovery-path` / `selective-duplicate` | `same-path-then-cross-path` |
+| 輻輳制御 (`--multipath-congestion-control`) | `newreno` / `cubic` / `bbrv2` / `bbrv3` / `cuback` / `balm` / `lia` | `aggregate` は `bbrv3`、それ以外は `cubic` |
+
+`redundant` は同じ STREAM データを最大 `--multipath-redundant-paths` 本のパスへ複製する。
+DATAGRAM は複製しない。tobi-quic が冗長送信に使えるパス数は最大 8 本であり、実際に複製する
+パス数は指定値、利用可能なパス数、tobi-quic の上限の最小になる。
+`--multipath-redundant-paths` は `--multipath-data-scheduler redundant` と同時にだけ指定できる。
+帯域の消費が増えるため、既定の 2 本から増やす場合は利用できる帯域を確認する。
+
+`balm` は tobi-quic 独自のアンカー結合 BBRv3 である。アンカーは配送レートから自動推定し、
+推定の頑健化は tobi-quic の既定値を使う。`--multipath-congestion-control` は tobi-quic の
+設定をそのまま選ぶものであり、スケジューラーとの組み合わせは利用者が決める。帯域推定に
+比例して振り分けるスケジューラーは BBR 系の輻輳制御と組み合わせることを前提にしている。
+
+`--multipath-loss-detection` は、パケットを損失と判定する閾値を選ぶ。
+
+- `tolerant` (既定): tobi-quic の再順序トレランス (パケット番号差 32、時間閾値の下限 250 ms) を維持する
+- `rfc9002`: 再順序トレランスを外し、RFC 9002 Section 6.1.1 / 6.1.2 の推奨値を使う。実際の損失を早く検出して回復できる一方、到着順の入れ替わりを損失と誤判定し、不要な再送や輻輳ウィンドウの減少を招くことがある
 
 ## ライブラリ API
 
@@ -90,31 +131,42 @@ tokio-moq の API では選べないため tobi-quic のビルダーを直接使
 use std::time::Duration;
 
 use tokio_moq::ConnectParams;
-use tokio_moq::multipath::{InterfaceFilter, MultipathMode, MultipathOptions};
+use tokio_moq::multipath::{
+    AckPathPolicy, CongestionControl, DataScheduler, LossDetection, MultipathMode,
+    MultipathOptions, RetransmissionPolicy,
+};
 
 let params = ConnectParams {
     url: &url,
     transport: tokio_moq::Transport::Quic,
     // ... ほかのフィールド ...
     multipath: MultipathOptions {
-        mode: MultipathMode::Handover,
-        interface_filter: InterfaceFilter::Allow(vec!["en0".to_string()]),
-        max_paths: 2,
-        initial_max_path_id: 4,
+        mode: MultipathMode::Aggregate,
+        data_scheduler: Some(DataScheduler::WeightedRoundRobin),
+        ack_path: Some(AckPathPolicy::SamePath),
+        retransmission: Some(RetransmissionPolicy::CrossPathImmediate),
+        loss_detection: Some(LossDetection::Rfc9002),
+        congestion_control: Some(CongestionControl::BbrV3),
+        max_concurrent_validations: 4,
         network_monitor_interval: Some(Duration::from_secs(1)),
         keep_alive_interval: Some(Duration::from_secs(10)),
+        ..MultipathOptions::default()
     },
     happy_eyeballs: happy_eyeballs::Config::default(),
 };
 ```
 
-`MultipathOptions::default()` は `mode: MultipathMode::Off` であり、Multipath を広告しない。`mode` を `Off` 以外にした場合は、接続前に次を検証する。
+`MultipathOptions::default()` は `mode: MultipathMode::Off` であり、Multipath を広告しない。`mode` を `Off` 以外にした場合は、接続前に次を検証する。`mode` が `Off` の場合は、Multipath 固有の設定が既定のままであることも検証する。
 
 - tobi-quic の Windows 以外のビルドであること
 - `transport` が `Transport::Quic` であること
 - `max_paths` が 1〜64、`initial_max_path_id` が 1〜64 であること
-- 監視間隔と keep-alive 間隔が 0 でないこと
+- `max_paths - 1 + explicit_paths.len()` が 64 以下で、`initial_max_path_id` がその値以上であること
+- `max_concurrent_validations` が 1 以上であること
+- `data_scheduler` が `Redundant` のとき、その `max_paths` が 1〜8 であること
+- 監視間隔、keep-alive 間隔、統計出力間隔が 0 でないこと
 - インターフェース名の一覧が空でないこと
+- 明示パスのリモートポートが 0 でないこと
 
 `initial_max_path_id` は接続の生存期間で使い回さない Path ID の上限であり、接続中に開ける追加パスの総数の上限になる。パスを何度も開き直す場合は、接続前に大きくするか、接続後に tobi-quic の `Connection::set_max_path_id` を使う。tokio-moq は接続後の Path ID 上限の変更 API を公開していない。
 

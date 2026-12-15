@@ -9,8 +9,9 @@ use shiguredo_moqt::message::common::TrackNamespace;
 use shiguredo_moqt::moqt_uri::{ServerUrl, parse_url};
 use tokio_moq::Transport;
 use tokio_moq::multipath::{
-    ExplicitPath, InterfaceFilter, MultipathMode, MultipathOptions, parse_explicit_paths,
-    parse_interface_names,
+    AckPathPolicy, CongestionControl, DataScheduler, ExplicitPath, InterfaceFilter, LossDetection,
+    MAX_REDUNDANT_PATHS, MultipathMode, MultipathOptions, RetransmissionPolicy,
+    parse_explicit_paths, parse_interface_names,
 };
 
 /// CLI オプション
@@ -201,6 +202,50 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
                 )
             })
         })?;
+    let multipath_data_scheduler: Option<DataScheduler> = noargs::opt("multipath-data-scheduler")
+        .ty("SCHEDULER")
+        .doc("Override the Multipath QUIC scheduler for new data (min-rtt | min-completion-time | blest-like | round-robin | rate-aware | weighted-round-robin | weighted-round-robin-delivery-rate | blest | redundant; requires enabled --multipath)")
+        .take(&mut args)
+        .present_and_then(|o| DataScheduler::parse(o.value()))?;
+    let multipath_redundant_paths: Option<u8> = noargs::opt("multipath-redundant-paths")
+        .ty("N")
+        .doc("Number of paths used by the redundant data scheduler (1-8, default 2; requires --multipath-data-scheduler redundant)")
+        .take(&mut args)
+        .present_and_then(|o| {
+            let value: u8 = o.value().parse().map_err(|_| {
+                format!(
+                    "--multipath-redundant-paths must be an integer: {}",
+                    o.value()
+                )
+            })?;
+            if !(1..=MAX_REDUNDANT_PATHS).contains(&value) {
+                return Err(format!(
+                    "--multipath-redundant-paths must be between 1 and {MAX_REDUNDANT_PATHS}"
+                ));
+            }
+            Ok(value)
+        })?;
+    let multipath_ack_path: Option<AckPathPolicy> = noargs::opt("multipath-ack-path")
+        .ty("POLICY")
+        .doc("Override the Multipath QUIC ACK path policy (shortest-path | same-path | sticky; requires enabled --multipath)")
+        .take(&mut args)
+        .present_and_then(|o| AckPathPolicy::parse(o.value()))?;
+    let multipath_retransmission: Option<RetransmissionPolicy> = noargs::opt("multipath-retransmission")
+        .ty("POLICY")
+        .doc("Override the Multipath QUIC retransmission path policy (same-path-then-cross-path | cross-path-immediate | earliest-recovery-path | selective-duplicate; requires enabled --multipath)")
+        .take(&mut args)
+        .present_and_then(|o| RetransmissionPolicy::parse(o.value()))?;
+    let multipath_loss_detection: Option<LossDetection> = noargs::opt("multipath-loss-detection")
+        .ty("MODE")
+        .doc("Multipath QUIC packet loss detection (tolerant | rfc9002; default: tolerant; requires enabled --multipath)")
+        .take(&mut args)
+        .present_and_then(|o| LossDetection::parse(o.value()))?;
+    let multipath_congestion_control: Option<CongestionControl> =
+        noargs::opt("multipath-congestion-control")
+            .ty("ALGORITHM")
+            .doc("Override the Multipath QUIC congestion control (newreno | cubic | bbrv2 | bbrv3 | cuback | balm | lia; requires enabled --multipath)")
+            .take(&mut args)
+            .present_and_then(|o| CongestionControl::parse(o.value()))?;
     let multipath_interface: Option<Vec<String>> = noargs::opt("multipath-interface")
         .ty("NAMES")
         .doc("Comma-separated network interface names to use for automatic multipath path management (default: all interfaces)")
@@ -219,7 +264,9 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
     }
     let multipath_max_paths: Option<usize> = noargs::opt("multipath-max-paths")
         .ty("N")
-        .doc("Maximum number of automatically opened multipath paths (1-64, default 2)")
+        .doc(
+            "Maximum number of active multipath paths including the initial path (1-64, default 2)",
+        )
         .take(&mut args)
         .present_and_then(|o| {
             let value: usize = o
@@ -231,6 +278,45 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
             }
             Ok(value)
         })?;
+    let multipath_initial_max_path_id: Option<u32> =
+        noargs::opt("multipath-initial-max-path-id")
+            .ty("ID")
+            .doc("Maximum Path ID advertised to the peer (1-64; default: max(4, max_paths - 1 + explicit paths); requires enabled --multipath)")
+            .take(&mut args)
+            .present_and_then(|o| {
+                let value: u32 = o.value().parse().map_err(|_| {
+                    format!(
+                        "--multipath-initial-max-path-id must be an integer: {}",
+                        o.value()
+                    )
+                })?;
+                if !(1..=64).contains(&value) {
+                    return Err(
+                        "--multipath-initial-max-path-id must be between 1 and 64".to_string()
+                    );
+                }
+                Ok(value)
+            })?;
+    let multipath_max_concurrent_validations: Option<usize> =
+        noargs::opt("multipath-max-concurrent-validations")
+            .ty("N")
+            .doc("Maximum number of concurrent multipath path validations (default 4, greater than zero; requires enabled --multipath)")
+            .take(&mut args)
+            .present_and_then(|o| {
+                let value: usize = o.value().parse().map_err(|_| {
+                    format!(
+                        "--multipath-max-concurrent-validations must be an integer: {}",
+                        o.value()
+                    )
+                })?;
+                if value == 0 {
+                    return Err(
+                        "--multipath-max-concurrent-validations must be greater than zero"
+                            .to_string(),
+                    );
+                }
+                Ok(value)
+            })?;
     let multipath_network_monitor_ms: Option<u64> = noargs::opt("multipath-network-monitor-ms")
         .ty("MS")
         .doc("Poll the network interfaces every MS milliseconds and open or close multipath paths automatically (requires --multipath)")
@@ -289,16 +375,37 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
             || multipath_interface.is_some()
             || multipath_interface_deny.is_some()
             || multipath_max_paths.is_some()
+            || multipath_initial_max_path_id.is_some()
+            || multipath_max_concurrent_validations.is_some()
             || multipath_network_monitor_ms.is_some()
             || multipath_keep_alive_ms.is_some()
             || multipath_open_path.is_some()
-            || multipath_stats_ms.is_some())
+            || multipath_stats_ms.is_some()
+            || multipath_data_scheduler.is_some()
+            || multipath_redundant_paths.is_some()
+            || multipath_ack_path.is_some()
+            || multipath_retransmission.is_some()
+            || multipath_loss_detection.is_some()
+            || multipath_congestion_control.is_some())
     {
         return Err(noargs::Error::other(
             &args,
-            "multipath options require --multipath <off|handover|aggregate|backup>",
+            "multipath options require --multipath <handover|aggregate|backup>",
         ));
     }
+    let multipath_data_scheduler = match (multipath_data_scheduler, multipath_redundant_paths) {
+        (Some(DataScheduler::Redundant { .. }), Some(max_paths)) => {
+            Some(DataScheduler::Redundant { max_paths })
+        }
+        (Some(scheduler), None) => Some(scheduler),
+        (None, None) => None,
+        (None, Some(_)) | (Some(_), Some(_)) => {
+            return Err(noargs::Error::other(
+                &args,
+                "--multipath-redundant-paths requires --multipath-data-scheduler redundant",
+            ));
+        }
+    };
     let interface_filter = match (multipath_interface, multipath_interface_deny) {
         (Some(names), None) => InterfaceFilter::Allow(names),
         (None, Some(names)) => InterfaceFilter::Deny(names),
@@ -310,22 +417,46 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
             ));
         }
     };
-    // 自動で開くパス数の上限に合わせて、Path ID の上限も少なくとも 4 にする。
-    // Path ID は接続中に使い回さないため、同時数より小さいと開き直しで枯渇する。
+    // 自動開設は初期パスを含めて max_paths 本まで行われるため、追加の Path ID は
+    // max_paths - 1 本あればよい。明示パスはそれとは別に開かれるので、両方を
+    // 合わせた本数を Path ID の下限にする。既定では従来の下限 4 も維持する。
     let max_paths = multipath_max_paths.unwrap_or(2);
     let explicit_paths = multipath_open_path.unwrap_or_default();
-    let path_id_limit = u32::try_from(max_paths + explicit_paths.len()).unwrap_or(u32::MAX);
+    let required_path_id_limit = u32::try_from(
+        max_paths
+            .saturating_sub(1)
+            .saturating_add(explicit_paths.len()),
+    )
+    .unwrap_or(u32::MAX);
+    let initial_max_path_id = match multipath_initial_max_path_id {
+        Some(value) if required_path_id_limit <= 64 && value < required_path_id_limit => {
+            return Err(noargs::Error::other(
+                &args,
+                format!(
+                    "--multipath-initial-max-path-id must be at least {required_path_id_limit} for --multipath-max-paths {max_paths} and {} explicit paths",
+                    explicit_paths.len()
+                ),
+            ));
+        }
+        Some(value) => value,
+        None => required_path_id_limit.max(4),
+    };
     let multipath = MultipathOptions {
         mode: multipath_mode,
         local_bind: multipath_bind,
         interface_filter,
         max_paths,
-        initial_max_path_id: path_id_limit.max(4),
+        initial_max_path_id,
+        max_concurrent_validations: multipath_max_concurrent_validations.unwrap_or(4),
         network_monitor_interval: multipath_network_monitor_ms.map(Duration::from_millis),
         keep_alive_interval: multipath_keep_alive_ms.map(Duration::from_millis),
+        data_scheduler: multipath_data_scheduler,
+        ack_path: multipath_ack_path,
+        retransmission: multipath_retransmission,
+        loss_detection: multipath_loss_detection,
+        congestion_control: multipath_congestion_control,
         explicit_paths,
         stats_interval: multipath_stats_ms.map(Duration::from_millis),
-        ..MultipathOptions::default()
     };
     if multipath.mode.is_enabled() {
         if let Some(reason) = tokio_moq::multipath_unavailable_reason() {
@@ -1016,24 +1147,391 @@ mod tests {
         assert_eq!(config.multipath.interface_filter, InterfaceFilter::All);
         assert_eq!(config.multipath.max_paths, 2);
         assert_eq!(config.multipath.initial_max_path_id, 4);
+        assert_eq!(config.multipath.max_concurrent_validations, 4);
         assert!(config.multipath.network_monitor_interval.is_none());
         assert!(config.multipath.keep_alive_interval.is_none());
+        assert!(config.multipath.data_scheduler.is_none());
+        assert!(config.multipath.ack_path.is_none());
+        assert!(config.multipath.retransmission.is_none());
+        assert!(config.multipath.loss_detection.is_none());
+        assert!(config.multipath.congestion_control.is_none());
     }
 
     /// Multipath の付随オプションはモードの指定を要求すること
     #[test]
     fn multipath_options_require_the_mode() {
-        let mut args = BASE_ARGS.to_vec();
-        args.extend_from_slice(&["--multipath-max-paths", "3"]);
-        let error = match parse_args(&args) {
-            Ok(_) => panic!("--multipath の無い Multipath オプションを受理しないこと"),
-            Err(error) => error,
+        for mode_args in [&[][..], &["--multipath", "off"][..]] {
+            for (option, value) in [
+                ("--multipath-max-paths", "3"),
+                ("--multipath-initial-max-path-id", "8"),
+                ("--multipath-max-concurrent-validations", "2"),
+                ("--multipath-data-scheduler", "redundant"),
+                ("--multipath-redundant-paths", "3"),
+                ("--multipath-ack-path", "sticky"),
+                ("--multipath-retransmission", "cross-path-immediate"),
+                ("--multipath-loss-detection", "rfc9002"),
+                ("--multipath-congestion-control", "bbrv3"),
+            ] {
+                let mut args = BASE_ARGS.to_vec();
+                args.extend_from_slice(mode_args);
+                args.extend_from_slice(&[option, value]);
+                let error = parse_args(&args)
+                    .err()
+                    .expect("Multipath が無効な場合は付随オプションを拒否すること");
+                let message = format!("{error:?}");
+                assert!(
+                    message.contains("require --multipath <handover|aggregate|backup>"),
+                    "{option} は有効なモードの指定が必要であることを示すこと: {message}"
+                );
+            }
+        }
+    }
+
+    /// スケジューラーと再送方針の各値を独立に設定へ反映すること
+    #[cfg(not(windows))]
+    #[test]
+    fn multipath_scheduler_options_are_independent() {
+        let parse = |option, value| {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--multipath", "aggregate", option, value]);
+            parse_args(&args)
+                .expect("パースできること")
+                .expect("設定が返ること")
+                .multipath
         };
+        for (value, expected) in [
+            ("min-rtt", DataScheduler::MinRtt),
+            ("min-completion-time", DataScheduler::MinCompletionTime),
+            ("blest-like", DataScheduler::BlestLike),
+            ("round-robin", DataScheduler::RoundRobin),
+            ("rate-aware", DataScheduler::RateAware),
+            ("weighted-round-robin", DataScheduler::WeightedRoundRobin),
+            (
+                "weighted-round-robin-delivery-rate",
+                DataScheduler::WeightedRoundRobinDeliveryRate,
+            ),
+            ("blest", DataScheduler::Blest),
+            ("redundant", DataScheduler::Redundant { max_paths: 2 }),
+        ] {
+            let options = parse("--multipath-data-scheduler", value);
+            assert_eq!(options.data_scheduler, Some(expected), "入力値: {value}");
+            assert!(
+                options.ack_path.is_none(),
+                "ACK 返送パスの既定を維持すること"
+            );
+            assert!(options.retransmission.is_none(), "再送の既定を維持すること");
+        }
+        for (value, expected) in [
+            (
+                "same-path-then-cross-path",
+                RetransmissionPolicy::SamePathThenCrossPath,
+            ),
+            (
+                "cross-path-immediate",
+                RetransmissionPolicy::CrossPathImmediate,
+            ),
+            (
+                "earliest-recovery-path",
+                RetransmissionPolicy::EarliestRecoveryPath,
+            ),
+            (
+                "selective-duplicate",
+                RetransmissionPolicy::SelectiveDuplicate,
+            ),
+        ] {
+            let options = parse("--multipath-retransmission", value);
+            assert_eq!(options.retransmission, Some(expected), "入力値: {value}");
+            assert!(
+                options.data_scheduler.is_none(),
+                "新規データの既定を維持すること"
+            );
+            assert!(
+                options.ack_path.is_none(),
+                "ACK 返送パスの既定を維持すること"
+            );
+        }
+    }
+
+    /// ACK 返送パスと輻輳制御の各値を独立に設定へ反映すること
+    #[cfg(not(windows))]
+    #[test]
+    fn multipath_ack_path_and_congestion_control_are_independent() {
+        let parse = |option, value| {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--multipath", "aggregate", option, value]);
+            parse_args(&args)
+                .expect("パースできること")
+                .expect("設定が返ること")
+                .multipath
+        };
+        for (value, expected) in [
+            ("shortest-path", AckPathPolicy::ShortestPath),
+            ("same-path", AckPathPolicy::SamePath),
+            ("sticky", AckPathPolicy::Sticky),
+        ] {
+            let options = parse("--multipath-ack-path", value);
+            assert_eq!(options.ack_path, Some(expected), "入力値: {value}");
+            assert!(options.data_scheduler.is_none());
+            assert!(options.retransmission.is_none());
+            assert!(options.congestion_control.is_none());
+        }
+        for (value, expected) in [
+            ("newreno", CongestionControl::NewReno),
+            ("cubic", CongestionControl::Cubic),
+            ("bbrv2", CongestionControl::BbrV2),
+            ("bbrv3", CongestionControl::BbrV3),
+            ("cuback", CongestionControl::Cuback),
+            ("balm", CongestionControl::Balm),
+            ("lia", CongestionControl::Lia),
+        ] {
+            let options = parse("--multipath-congestion-control", value);
+            assert_eq!(
+                options.congestion_control,
+                Some(expected),
+                "入力値: {value}"
+            );
+            assert!(options.data_scheduler.is_none());
+            assert!(options.ack_path.is_none());
+            assert!(options.retransmission.is_none());
+        }
+    }
+
+    /// 損失検出は等号付き構文でも指定でき、ほかの方針を上書きしないこと
+    #[cfg(not(windows))]
+    #[test]
+    fn multipath_loss_detection_is_independent() {
+        for (option, expected) in [
+            ("--multipath-loss-detection=rfc9002", LossDetection::Rfc9002),
+            (
+                "--multipath-loss-detection=tolerant",
+                LossDetection::Tolerant,
+            ),
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--multipath", "aggregate", option]);
+            let options = parse_args(&args)
+                .expect("パースできること")
+                .expect("設定が返ること")
+                .multipath;
+            assert_eq!(options.loss_detection, Some(expected));
+            assert!(options.data_scheduler.is_none());
+            assert!(options.ack_path.is_none());
+            assert!(options.retransmission.is_none());
+        }
+    }
+
+    /// 未知の値を無視せず、オプション名と選択肢を含むエラーを返すこと
+    #[test]
+    fn multipath_policy_options_reject_unknown_values() {
+        for (option, expected_value) in [
+            ("--multipath-data-scheduler", "min-completion-time"),
+            ("--multipath-ack-path", "shortest-path"),
+            ("--multipath-retransmission", "cross-path-immediate"),
+            ("--multipath-loss-detection", "rfc9002"),
+            ("--multipath-congestion-control", "bbrv3"),
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--multipath", "aggregate", option, "unknown"]);
+            let error = parse_args(&args).err().expect("未知の値は拒否すること");
+            let message = format!("{error:?}");
+            assert!(
+                message.contains(option) && message.contains(expected_value),
+                "オプション名と対応する値を示すこと: {message}"
+            );
+        }
+    }
+
+    /// 冗長送信の最大パス数は、冗長スケジューラーを指定したときだけ変更できること
+    #[cfg(not(windows))]
+    #[test]
+    fn multipath_redundant_paths_override_requires_redundant_scheduler() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--multipath",
+            "aggregate",
+            "--multipath-data-scheduler",
+            "redundant",
+            "--multipath-redundant-paths",
+            "3",
+        ]);
+        let options = parse_args(&args)
+            .expect("パースできること")
+            .expect("設定が返ること")
+            .multipath;
+        assert_eq!(
+            options.data_scheduler,
+            Some(DataScheduler::Redundant { max_paths: 3 }),
+            "指定した最大パス数を冗長スケジューラーへ反映すること"
+        );
+
+        for scheduler_args in [&[][..], &["--multipath-data-scheduler", "round-robin"][..]] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--multipath", "aggregate"]);
+            args.extend_from_slice(scheduler_args);
+            args.extend_from_slice(&["--multipath-redundant-paths", "3"]);
+            let error = parse_args(&args)
+                .err()
+                .expect("冗長スケジューラー以外では最大パス数を指定できないこと");
+            let message = format!("{error:?}");
+            assert!(
+                message.contains("--multipath-data-scheduler redundant"),
+                "冗長スケジューラーが必要であることを示すこと: {message}"
+            );
+        }
+    }
+
+    /// Path ID の上限は Path 数から算出し、明示した場合は不足だけを拒否すること
+    #[cfg(not(windows))]
+    #[test]
+    fn multipath_initial_max_path_id_can_be_overridden() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--multipath",
+            "aggregate",
+            "--multipath-max-paths",
+            "3",
+            "--multipath-initial-max-path-id",
+            "8",
+        ]);
+        let options = parse_args(&args)
+            .expect("パースできること")
+            .expect("設定が返ること")
+            .multipath;
+        assert_eq!(options.initial_max_path_id, 8);
+
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--multipath",
+            "aggregate",
+            "--multipath-max-paths",
+            "4",
+            "--multipath-initial-max-path-id",
+            "2",
+        ]);
+        let error = parse_args(&args)
+            .err()
+            .expect("Path 数に足りない Path ID の上限を拒否すること");
         let message = format!("{error:?}");
         assert!(
-            message.contains("require --multipath"),
-            "モードの指定が必要であることを示すこと: {message}"
+            message.contains("--multipath-initial-max-path-id") && message.contains("at least 3"),
+            "必要な下限を示すこと: {message}"
         );
+
+        // 自動開設 4 本 (初期パスを含む) で必要な Path ID は 3 本までだが、
+        // 明示パス 1 本を加えた合計は 4 本になる。Path ID の上限 4 で足りる。
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--multipath",
+            "aggregate",
+            "--multipath-max-paths",
+            "4",
+            "--multipath-open-path",
+            "127.0.0.1:0",
+            "--multipath-initial-max-path-id",
+            "4",
+        ]);
+        let options = parse_args(&args)
+            .expect("パースできること")
+            .expect("設定が返ること")
+            .multipath;
+        assert_eq!(
+            options.initial_max_path_id, 4,
+            "明示パスを含めた Path ID の下限ちょうどを受理すること"
+        );
+
+        // 自動開設 64 本 (初期パスを含む) と明示パス 1 本の合計は 64 で、
+        // 省略時の Path ID の上限も 64 になる。
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--multipath",
+            "aggregate",
+            "--multipath-max-paths",
+            "64",
+            "--multipath-open-path",
+            "127.0.0.1:0",
+        ]);
+        let options = parse_args(&args)
+            .expect("パースできること")
+            .expect("設定が返ること")
+            .multipath;
+        assert_eq!(
+            options.initial_max_path_id, 64,
+            "最大の max_paths と明示パス 1 本の Path ID を確保すること"
+        );
+    }
+
+    /// 数値系 Multipath オプションの範囲外と整数以外を拒否すること
+    #[cfg(not(windows))]
+    #[test]
+    fn multipath_numeric_options_reject_invalid_values() {
+        for (options, expected) in [
+            (
+                &[
+                    "--multipath-data-scheduler",
+                    "redundant",
+                    "--multipath-redundant-paths",
+                    "0",
+                ][..],
+                "between 1 and 8",
+            ),
+            (
+                &[
+                    "--multipath-data-scheduler",
+                    "redundant",
+                    "--multipath-redundant-paths",
+                    "9",
+                ][..],
+                "between 1 and 8",
+            ),
+            (
+                &[
+                    "--multipath-data-scheduler",
+                    "redundant",
+                    "--multipath-redundant-paths",
+                    "x",
+                ][..],
+                "must be an integer",
+            ),
+            (
+                &["--multipath-max-concurrent-validations", "0"][..],
+                "greater than zero",
+            ),
+            (
+                &["--multipath-max-concurrent-validations", "x"][..],
+                "must be an integer",
+            ),
+            (
+                &["--multipath-initial-max-path-id", "0"][..],
+                "between 1 and 64",
+            ),
+            (
+                &["--multipath-initial-max-path-id", "65"][..],
+                "between 1 and 64",
+            ),
+            (
+                &["--multipath-initial-max-path-id", "x"][..],
+                "must be an integer",
+            ),
+            (
+                &[
+                    "--multipath-max-paths",
+                    "64",
+                    "--multipath-open-path",
+                    "127.0.0.1:0,127.0.0.1:0",
+                ][..],
+                "beyond 64",
+            ),
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--multipath", "aggregate"]);
+            args.extend_from_slice(options);
+            let error = parse_args(&args).err().expect("不正な値を拒否すること");
+            let message = format!("{error:?}");
+            assert!(
+                message.contains(expected),
+                "期待するエラーを含むこと ({expected}): {message}"
+            );
+        }
     }
 
     /// 未知の Multipath モードを拒否すること
@@ -1076,6 +1574,7 @@ mod tests {
     }
 
     /// Multipath の各オプションを設定へ反映すること
+    #[cfg(not(windows))]
     #[test]
     fn multipath_options_are_parsed() {
         let mut args = BASE_ARGS.to_vec();
@@ -1088,6 +1587,20 @@ mod tests {
             "en0, wlan0",
             "--multipath-max-paths",
             "3",
+            "--multipath-max-concurrent-validations",
+            "6",
+            "--multipath-data-scheduler",
+            "redundant",
+            "--multipath-redundant-paths",
+            "3",
+            "--multipath-ack-path",
+            "sticky",
+            "--multipath-retransmission",
+            "selective-duplicate",
+            "--multipath-loss-detection",
+            "rfc9002",
+            "--multipath-congestion-control",
+            "bbrv2",
             "--multipath-network-monitor-ms",
             "1000",
             "--multipath-keep-alive-ms",
@@ -1114,6 +1627,35 @@ mod tests {
             InterfaceFilter::Allow(vec!["en0".to_string(), "wlan0".to_string()])
         );
         assert_eq!(config.multipath.max_paths, 3);
+        assert_eq!(
+            config.multipath.max_concurrent_validations, 6,
+            "同時パス検証数の上限を反映すること"
+        );
+        assert_eq!(
+            config.multipath.data_scheduler,
+            Some(DataScheduler::Redundant { max_paths: 3 }),
+            "冗長スケジューラーの最大パス数を反映すること"
+        );
+        assert_eq!(
+            config.multipath.ack_path,
+            Some(AckPathPolicy::Sticky),
+            "ACK 返送パスを反映すること"
+        );
+        assert_eq!(
+            config.multipath.retransmission,
+            Some(RetransmissionPolicy::SelectiveDuplicate),
+            "再送パスを反映すること"
+        );
+        assert_eq!(
+            config.multipath.loss_detection,
+            Some(LossDetection::Rfc9002),
+            "損失検出を反映すること"
+        );
+        assert_eq!(
+            config.multipath.congestion_control,
+            Some(CongestionControl::BbrV2),
+            "輻輳制御を反映すること"
+        );
         assert_eq!(
             config.multipath.network_monitor_interval,
             Some(Duration::from_millis(1000))
@@ -1148,12 +1690,13 @@ mod tests {
             Some(Duration::from_millis(1000))
         );
         assert_eq!(
-            config.multipath.initial_max_path_id, 5,
-            "自動 3 本と明示 2 本の Path ID を確保すること"
+            config.multipath.initial_max_path_id, 4,
+            "自動開設 3 本 (初期パスを含む) と明示 2 本の Path ID を確保すること"
         );
     }
 
     /// Multipath は native QUIC 以外の経路では指定できないこと
+    #[cfg(not(windows))]
     #[test]
     fn multipath_requires_native_quic() {
         let mut args = BASE_ARGS.to_vec();

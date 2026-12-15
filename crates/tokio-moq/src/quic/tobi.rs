@@ -10,8 +10,8 @@ use tobi_quic::{Connection, DatagramConfig, ReceiveStream};
 use super::{QuicError, StopSendingObserved, StopSendingReceiver};
 use crate::error::{Result, TransportError};
 use crate::multipath::{
-    DataScheduler, InterfaceFilter, LossDetection, MultipathMode, MultipathOptions,
-    RetransmissionPolicy,
+    AckPathPolicy, CongestionControl, DataScheduler, InterfaceFilter, LossDetection, MultipathMode,
+    MultipathOptions, RetransmissionPolicy,
 };
 
 /// 接続で広告する transport parameter を構築する
@@ -116,9 +116,7 @@ pub(crate) fn build_multipath_config(
         interface_filter,
         max_paths: options.max_paths,
         initial_max_path_id: options.initial_max_path_id,
-        // 同時に検証するパス数の既定は 4 である。MOQT のメディア転送では複数パスを
-        // 同時に検証する場面が限られるため、tobi-quic の既定をそのまま使う。
-        max_concurrent_validations: 4,
+        max_concurrent_validations: options.max_concurrent_validations,
     })
 }
 
@@ -137,11 +135,11 @@ pub(crate) fn aggregate_scheduler_config() -> tobi_quic::SchedulerConfig {
     }
 }
 
-/// クライアント用のスケジューラー構成をモードの既定から組み立てる
+/// Multipath のスケジューラー構成をモードの既定から組み立てる
 ///
-/// 明示された項目だけを上書きし、ACK 返送パスはモードの既定のままにする。
+/// データ送信、ACK 返送パス、再送のうち明示された項目だけを上書きする。
 /// `None` のときはビルダーのベース設定をそのまま使う。
-pub(crate) fn client_scheduler_config(
+pub(crate) fn multipath_scheduler_config(
     options: &MultipathOptions,
     base: tobi_quic::SchedulerConfig,
 ) -> Option<tobi_quic::SchedulerConfig> {
@@ -153,9 +151,26 @@ pub(crate) fn client_scheduler_config(
     };
     if let Some(data) = options.data_scheduler {
         config.data = match data {
-            DataScheduler::WeightedRoundRobin => tobi_quic::DataSchedulerKind::WeightedRoundRobin,
+            DataScheduler::MinRtt => tobi_quic::DataSchedulerKind::MinRtt,
             DataScheduler::MinCompletionTime => tobi_quic::DataSchedulerKind::MinCompletionTime,
-            DataScheduler::Redundant => tobi_quic::DataSchedulerKind::Redundant { max_paths: 2 },
+            DataScheduler::BlestLike => tobi_quic::DataSchedulerKind::BlestLike,
+            DataScheduler::RoundRobin => tobi_quic::DataSchedulerKind::RoundRobin,
+            DataScheduler::RateAware => tobi_quic::DataSchedulerKind::RateAware,
+            DataScheduler::WeightedRoundRobin => tobi_quic::DataSchedulerKind::WeightedRoundRobin,
+            DataScheduler::WeightedRoundRobinDeliveryRate => {
+                tobi_quic::DataSchedulerKind::WeightedRoundRobinDeliveryRate
+            }
+            DataScheduler::Blest => tobi_quic::DataSchedulerKind::Blest,
+            DataScheduler::Redundant { max_paths } => {
+                tobi_quic::DataSchedulerKind::Redundant { max_paths }
+            }
+        };
+    }
+    if let Some(ack_path) = options.ack_path {
+        config.ack = match ack_path {
+            AckPathPolicy::ShortestPath => tobi_quic::AckPathPolicyKind::ShortestPath,
+            AckPathPolicy::SamePath => tobi_quic::AckPathPolicyKind::SamePath,
+            AckPathPolicy::Sticky => tobi_quic::AckPathPolicyKind::Sticky,
         };
     }
     if let Some(retx) = options.retransmission {
@@ -169,9 +184,38 @@ pub(crate) fn client_scheduler_config(
             RetransmissionPolicy::EarliestRecoveryPath => {
                 tobi_quic::RetransmissionPolicyKind::EarliestRecoveryPath
             }
+            RetransmissionPolicy::SelectiveDuplicate => {
+                tobi_quic::RetransmissionPolicyKind::SelectiveDuplicate
+            }
         };
     }
     Some(config)
+}
+
+/// Multipath の輻輳制御をモードの既定から組み立てる
+///
+/// 明示されたアルゴリズムを優先する。指定が無い場合は `Aggregate` の既定として
+/// BBRv3 を選び、それ以外のモードではビルダーの既定 (CUBIC) を維持する。
+pub(crate) fn multipath_congestion_control(
+    options: &MultipathOptions,
+) -> Option<tobi_quic::CongestionControlAlgorithm> {
+    if let Some(congestion_control) = options.congestion_control {
+        return Some(match congestion_control {
+            CongestionControl::NewReno => tobi_quic::CongestionControlAlgorithm::NewReno,
+            CongestionControl::Cubic => tobi_quic::CongestionControlAlgorithm::Cubic,
+            CongestionControl::BbrV2 => tobi_quic::CongestionControlAlgorithm::BbrV2,
+            CongestionControl::BbrV3 => tobi_quic::CongestionControlAlgorithm::BbrV3,
+            CongestionControl::Cuback => tobi_quic::CongestionControlAlgorithm::Cuback,
+            // Balm のアンカーは自動推定し、推定頑健化は tobi-quic の既定を使う。
+            CongestionControl::Balm => tobi_quic::CongestionControlAlgorithm::Balm {
+                anchor_bytes_per_second: None,
+                robustness: Default::default(),
+            },
+            CongestionControl::Lia => tobi_quic::CongestionControlAlgorithm::Lia,
+        });
+    }
+    (options.mode == MultipathMode::Aggregate)
+        .then_some(tobi_quic::CongestionControlAlgorithm::BbrV3)
 }
 
 /// WebTransport over HTTP/3 用の transport parameter を構築する
@@ -472,7 +516,8 @@ pub(crate) fn map_error(error: tobi_quic::Error) -> QuicError {
 mod tests {
     use super::*;
     use tobi_quic::{
-        AckPathPolicyKind, DataSchedulerKind, RetransmissionPolicyKind, SchedulerConfig,
+        AckPathPolicyKind, CongestionControlAlgorithm, DataSchedulerKind, RetransmissionPolicyKind,
+        SchedulerConfig,
     };
 
     /// RFC 9002 を明示した場合だけ再順序トレランスを外すこと
@@ -517,7 +562,7 @@ mod tests {
                 ..MultipathOptions::default()
             };
             assert_eq!(
-                client_scheduler_config(&options, base),
+                multipath_scheduler_config(&options, base),
                 None,
                 "モード: {mode:?}"
             );
@@ -527,7 +572,7 @@ mod tests {
             ..MultipathOptions::default()
         };
         assert_eq!(
-            client_scheduler_config(&options, base),
+            multipath_scheduler_config(&options, base),
             Some(SchedulerConfig {
                 data: DataSchedulerKind::WeightedRoundRobin,
                 ack: AckPathPolicyKind::SamePath,
@@ -544,22 +589,24 @@ mod tests {
         let aggregate = aggregate_scheduler_config();
         let options = MultipathOptions {
             mode: MultipathMode::Aggregate,
-            data_scheduler: Some(DataScheduler::Redundant),
+            data_scheduler: Some(DataScheduler::Redundant { max_paths: 2 }),
             ..MultipathOptions::default()
         };
         let redundant = SchedulerConfig {
             data: DataSchedulerKind::Redundant { max_paths: 2 },
             ..aggregate
         };
-        assert_eq!(client_scheduler_config(&options, base), Some(redundant));
+        assert_eq!(multipath_scheduler_config(&options, base), Some(redundant));
 
         let options = MultipathOptions {
+            ack_path: Some(AckPathPolicy::Sticky),
             retransmission: Some(RetransmissionPolicy::EarliestRecoveryPath),
             ..options
         };
         assert_eq!(
-            client_scheduler_config(&options, base),
+            multipath_scheduler_config(&options, base),
             Some(SchedulerConfig {
+                ack: AckPathPolicyKind::Sticky,
                 retx: RetransmissionPolicyKind::EarliestRecoveryPath,
                 ..redundant
             })
@@ -571,12 +618,171 @@ mod tests {
             ..MultipathOptions::default()
         };
         assert_eq!(
-            client_scheduler_config(&options, base),
+            multipath_scheduler_config(&options, base),
             Some(SchedulerConfig {
                 retx: RetransmissionPolicyKind::CrossPathImmediate,
                 ..base
             }),
             "Aggregate 以外でも未指定の項目はモードの既定を維持すること"
+        );
+    }
+
+    /// すべてのデータスケジューラーが tobi-quic の対応する設定へ変換されること
+    #[test]
+    fn multipath_data_scheduler_maps_every_choice() {
+        let base = build_transport_config().scheduler;
+        for (scheduler, expected) in [
+            (DataScheduler::MinRtt, DataSchedulerKind::MinRtt),
+            (
+                DataScheduler::MinCompletionTime,
+                DataSchedulerKind::MinCompletionTime,
+            ),
+            (DataScheduler::BlestLike, DataSchedulerKind::BlestLike),
+            (DataScheduler::RoundRobin, DataSchedulerKind::RoundRobin),
+            (DataScheduler::RateAware, DataSchedulerKind::RateAware),
+            (
+                DataScheduler::WeightedRoundRobin,
+                DataSchedulerKind::WeightedRoundRobin,
+            ),
+            (
+                DataScheduler::WeightedRoundRobinDeliveryRate,
+                DataSchedulerKind::WeightedRoundRobinDeliveryRate,
+            ),
+            (DataScheduler::Blest, DataSchedulerKind::Blest),
+            (
+                DataScheduler::Redundant { max_paths: 3 },
+                DataSchedulerKind::Redundant { max_paths: 3 },
+            ),
+        ] {
+            let options = MultipathOptions {
+                mode: MultipathMode::Handover,
+                data_scheduler: Some(scheduler),
+                ..MultipathOptions::default()
+            };
+            let config = multipath_scheduler_config(&options, base).expect("設定が返ること");
+            assert_eq!(config.data, expected, "データスケジューラー: {scheduler:?}");
+            assert_eq!(config.ack, base.ack, "ACK 返送パスの既定を維持すること");
+            assert_eq!(config.retx, base.retx, "再送パスの既定を維持すること");
+        }
+    }
+
+    /// ACK 返送パスと再送パスのすべての選択が tobi-quic の対応する設定へ変換されること
+    #[test]
+    fn multipath_ack_and_retransmission_map_every_choice() {
+        let base = build_transport_config().scheduler;
+        for (policy, expected) in [
+            (AckPathPolicy::ShortestPath, AckPathPolicyKind::ShortestPath),
+            (AckPathPolicy::SamePath, AckPathPolicyKind::SamePath),
+            (AckPathPolicy::Sticky, AckPathPolicyKind::Sticky),
+        ] {
+            let options = MultipathOptions {
+                mode: MultipathMode::Handover,
+                ack_path: Some(policy),
+                ..MultipathOptions::default()
+            };
+            let config = multipath_scheduler_config(&options, base).expect("設定が返ること");
+            assert_eq!(config.ack, expected, "ACK 返送パス: {policy:?}");
+            assert_eq!(config.data, base.data, "データ送信の既定を維持すること");
+            assert_eq!(config.retx, base.retx, "再送パスの既定を維持すること");
+        }
+        for (policy, expected) in [
+            (
+                RetransmissionPolicy::SamePathThenCrossPath,
+                RetransmissionPolicyKind::SamePathThenCrossPath,
+            ),
+            (
+                RetransmissionPolicy::CrossPathImmediate,
+                RetransmissionPolicyKind::CrossPathImmediate,
+            ),
+            (
+                RetransmissionPolicy::EarliestRecoveryPath,
+                RetransmissionPolicyKind::EarliestRecoveryPath,
+            ),
+            (
+                RetransmissionPolicy::SelectiveDuplicate,
+                RetransmissionPolicyKind::SelectiveDuplicate,
+            ),
+        ] {
+            let options = MultipathOptions {
+                mode: MultipathMode::Handover,
+                retransmission: Some(policy),
+                ..MultipathOptions::default()
+            };
+            let config = multipath_scheduler_config(&options, base).expect("設定が返ること");
+            assert_eq!(config.retx, expected, "再送パス: {policy:?}");
+            assert_eq!(config.data, base.data, "データ送信の既定を維持すること");
+            assert_eq!(config.ack, base.ack, "ACK 返送パスの既定を維持すること");
+        }
+    }
+
+    /// 輻輳制御はモードの既定を維持し、明示した場合だけ上書きすること
+    #[test]
+    fn multipath_congestion_control_keeps_mode_defaults_and_overrides() {
+        for (mode, expected) in [
+            (MultipathMode::Off, None),
+            (MultipathMode::Handover, None),
+            (MultipathMode::Backup, None),
+            (
+                MultipathMode::Aggregate,
+                Some(CongestionControlAlgorithm::BbrV3),
+            ),
+        ] {
+            let options = MultipathOptions {
+                mode,
+                ..MultipathOptions::default()
+            };
+            assert_eq!(
+                multipath_congestion_control(&options),
+                expected,
+                "モードの既定: {mode:?}"
+            );
+        }
+        for (congestion_control, expected) in [
+            (
+                CongestionControl::NewReno,
+                CongestionControlAlgorithm::NewReno,
+            ),
+            (CongestionControl::Cubic, CongestionControlAlgorithm::Cubic),
+            (CongestionControl::BbrV2, CongestionControlAlgorithm::BbrV2),
+            (CongestionControl::BbrV3, CongestionControlAlgorithm::BbrV3),
+            (
+                CongestionControl::Cuback,
+                CongestionControlAlgorithm::Cuback,
+            ),
+            (
+                CongestionControl::Balm,
+                CongestionControlAlgorithm::Balm {
+                    anchor_bytes_per_second: None,
+                    robustness: Default::default(),
+                },
+            ),
+            (CongestionControl::Lia, CongestionControlAlgorithm::Lia),
+        ] {
+            let options = MultipathOptions {
+                mode: MultipathMode::Aggregate,
+                congestion_control: Some(congestion_control),
+                ..MultipathOptions::default()
+            };
+            assert_eq!(
+                multipath_congestion_control(&options),
+                Some(expected),
+                "輻輳制御の明示指定: {congestion_control:?}"
+            );
+        }
+    }
+
+    /// 同時パス検証数の上限が tobi-quic の MultipathConfig へ反映されること
+    #[test]
+    fn multipath_config_applies_max_concurrent_validations() {
+        let options = MultipathOptions {
+            mode: MultipathMode::Handover,
+            max_concurrent_validations: 7,
+            ..MultipathOptions::default()
+        };
+        let config = build_multipath_config(&options).expect("Multipath の設定が返ること");
+        assert_eq!(
+            config.max_concurrent_validations, 7,
+            "同時パス検証数の上限をそのまま渡すこと"
         );
     }
 

@@ -16,7 +16,7 @@ use super::tobi;
 pub use super::tobi::RecvStream;
 use super::{ALPN, QuicError, StopSendingReceiver};
 use crate::error::{Result, TransportError};
-use crate::multipath::{MultipathMode, MultipathOptions};
+use crate::multipath::MultipathOptions;
 
 /// 接続を確立する前の接続
 ///
@@ -284,7 +284,8 @@ pub(crate) async fn connect(
     } else {
         tobi::build_transport_config()
     };
-    let scheduler = tobi::client_scheduler_config(multipath, transport.scheduler);
+    let scheduler = tobi::multipath_scheduler_config(multipath, transport.scheduler);
+    let congestion_control = tobi::multipath_congestion_control(multipath);
 
     // ビルダーに保持した設定は `start()` で固定順に適用されるため、呼ぶ順序に
     // 依存しない
@@ -303,9 +304,8 @@ pub(crate) async fn connect(
     if let Some(scheduler) = scheduler {
         builder = builder.with_scheduler(scheduler);
     }
-    if multipath.mode == MultipathMode::Aggregate {
-        // 輻輳制御はデータスケジューラーを明示した場合も従来どおりにする。
-        builder = builder.with_congestion_control(tobi_quic::CongestionControlAlgorithm::BbrV3);
+    if let Some(congestion_control) = congestion_control {
+        builder = builder.with_congestion_control(congestion_control);
     }
     if multipath.mode.is_enabled()
         && let Some(interval) = multipath.network_monitor_interval
@@ -364,6 +364,12 @@ pub(crate) async fn connect(
     }
     if let Some(loss_detection) = multipath.loss_detection {
         tracing::info!(?loss_detection, "Configured Multipath QUIC loss detection");
+    }
+    if let Some(congestion_control) = multipath.congestion_control {
+        tracing::info!(
+            ?congestion_control,
+            "Configured Multipath QUIC congestion control"
+        );
     }
 
     tobi::spawn_packet_diagnostics(&connection);
@@ -472,6 +478,10 @@ pub(crate) async fn start_server_with_multipath(
     } else {
         tobi::build_transport_config()
     };
+    // クライアントと同じ変換を使い、テスト用サーバーでも明示されたスケジューラーと
+    // 輻輳制御を反映する。モードの既定もクライアントと揃う。
+    let scheduler = tobi::multipath_scheduler_config(multipath, transport.scheduler);
+    let congestion_control = tobi::multipath_congestion_control(multipath);
     let mut builder = TobiServer::builder()
         .with_tls(ServerTlsConfig::new(Arc::new(config)))
         .with_io(IoConfig::new(bind_addr))
@@ -481,12 +491,11 @@ pub(crate) async fn start_server_with_multipath(
     if let Some(config) = tobi::build_multipath_config(multipath) {
         builder = builder.with_multipath(config);
     }
-    if multipath.mode == MultipathMode::Aggregate {
-        // クライアントと同じく、Aggregate モードでは複数パスへ振り分けるスケジューラーと
-        // BBR 系の輻輳制御を使う。
-        builder = builder
-            .with_scheduler(tobi::aggregate_scheduler_config())
-            .with_congestion_control(tobi_quic::CongestionControlAlgorithm::BbrV3);
+    if let Some(scheduler) = scheduler {
+        builder = builder.with_scheduler(scheduler);
+    }
+    if let Some(congestion_control) = congestion_control {
+        builder = builder.with_congestion_control(congestion_control);
     }
     if multipath.mode.is_enabled()
         && let Some(interval) = multipath.network_monitor_interval
@@ -696,18 +705,23 @@ mod tests {
         .expect("明示パスの開設が制限時間内に完了すること");
     }
 
-    /// 送信と再送の方針を両方指定した状態でも、実 QUIC 接続で追加パスとデータ転送が成立すること
+    /// 送信と ACK と再送と輻輳制御の方針を指定しても、実 QUIC 接続で追加パスとデータ転送が成立すること
     #[cfg(not(windows))]
     #[tokio::test(flavor = "multi_thread")]
     async fn multipath_overrides_allow_additional_path() {
-        use crate::multipath::{DataScheduler, RetransmissionPolicy};
+        use crate::multipath::{
+            AckPathPolicy, CongestionControl, DataScheduler, RetransmissionPolicy,
+        };
 
         tokio::time::timeout(
             Duration::from_secs(10),
             assert_multipath_round_trip(MultipathOptions {
                 mode: MultipathMode::Aggregate,
-                data_scheduler: Some(DataScheduler::Redundant),
+                max_concurrent_validations: 2,
+                data_scheduler: Some(DataScheduler::Redundant { max_paths: 2 }),
+                ack_path: Some(AckPathPolicy::Sticky),
                 retransmission: Some(RetransmissionPolicy::EarliestRecoveryPath),
+                congestion_control: Some(CongestionControl::BbrV3),
                 ..MultipathOptions::default()
             }),
         )
@@ -715,11 +729,36 @@ mod tests {
         .expect("方針を指定した Multipath 接続の転送が制限時間内に完了すること");
     }
 
+    /// Handover と Backup でもクライアントとサーバーにスケジューラーの上書きを適用して通信できること
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multipath_non_aggregate_overrides_allow_additional_path() {
+        use crate::multipath::{
+            AckPathPolicy, CongestionControl, DataScheduler, RetransmissionPolicy,
+        };
+
+        for mode in [MultipathMode::Handover, MultipathMode::Backup] {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                assert_multipath_round_trip(MultipathOptions {
+                    mode,
+                    data_scheduler: Some(DataScheduler::RoundRobin),
+                    ack_path: Some(AckPathPolicy::Sticky),
+                    retransmission: Some(RetransmissionPolicy::SelectiveDuplicate),
+                    congestion_control: Some(CongestionControl::BbrV2),
+                    ..MultipathOptions::default()
+                }),
+            )
+            .await
+            .expect("非 Aggregate で上書きした Multipath 接続の転送が制限時間内に完了すること");
+        }
+    }
+
     /// ピアが Multipath を広告しない接続は、方針を明示した場合に限り拒否すること
     #[cfg(not(windows))]
     #[tokio::test(flavor = "multi_thread")]
     async fn multipath_overrides_require_peer_negotiation() {
-        use crate::multipath::{LossDetection, RetransmissionPolicy};
+        use crate::multipath::{AckPathPolicy, LossDetection, RetransmissionPolicy};
 
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut server = start_server(test_server_tls(), SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -739,10 +778,15 @@ mod tests {
             let _accepted = accepted.expect("従来の接続を受理できること");
             client.close();
 
-            // 再送ポリシーまたは損失検出の単独指定でも、Multipath を広告しないピアは拒否する。
+            // 再送ポリシー、ACK 返送パス、損失検出の単独指定でも、Multipath を広告しない
+            // ピアは拒否する。
             for options in [
                 MultipathOptions {
                     retransmission: Some(RetransmissionPolicy::CrossPathImmediate),
+                    ..defaults.clone()
+                },
+                MultipathOptions {
+                    ack_path: Some(AckPathPolicy::SamePath),
                     ..defaults.clone()
                 },
                 MultipathOptions {

@@ -916,8 +916,9 @@ pub struct ConnectParams<'a> {
 /// スキップし、その旨を試行ごとに警告する。`cert` と `insecure` を同時に指定すると、
 /// 名前解決より前にエラーを返す。
 ///
-/// Multipath のデータスケジューラー、再送ポリシー、損失検出のいずれかを明示した場合、
-/// ピアが Multipath QUIC を広告しない接続は [`TransportError::Unsupported`] になる。
+/// Multipath のデータスケジューラー、ACK 返送パス、再送ポリシー、損失検出、明示パスの
+/// いずれかを明示した場合、ピアが Multipath QUIC を広告しない接続は
+/// [`TransportError::Unsupported`] になる。
 ///
 /// # Errors
 ///
