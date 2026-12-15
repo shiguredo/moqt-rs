@@ -292,6 +292,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 
 - 同じ effective 値、genBox 列、mdat payload、CMAF Header からは、byte 単位で同一の CMAF chunk を再構成できなければならない (§15)。`LocmafChunk::reconstruct` がこの正規形を返す
 - 再構成順は genBox* → moof → mdat で、moof の中は mfhd → traf、traf の中は tfhd → tfdt → trun (CENC metadata がある場合は続けて saiz → saio → senc) である (§15.2)。`tfhd` の flag、`trun` の version、`data_offset`、`mdat` のヘッダ、`saio` の offset は §15.4〜§15.8 のとおりに固定する
+- 受信側は、full header のリストを trunSampleCount から、delta header のリストを参照状態の trunSampleCount と sencSubsampleCount の合計から、要素を確保する前に境界する (§10.3, §18)。full header のリストは decode 時に、delta header のリストは apply 時に復号する
 - rawBoxes Object の正規形は運ばれた box の bytes そのものである (§9.4, §15)。再構成した box の ISO BMFF 構造の検証は呼び出し側の責務である (§18)
 
 ### API の使い方
