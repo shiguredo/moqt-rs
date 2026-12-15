@@ -270,7 +270,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 - Object の欠落 (Object ID の飛び、subgroup stream の reset) を検出したら、以降の delta を適用してはならない (MUST NOT)。次の full chunk、次の rawBoxes Object、または次の group から再開する。欠落の検出と state の reset は session / application の責務である
 - Object の形は 2 つある。moof を持つ形は `genBox* → locmafHeader → mdat raw payload`、もう 1 つは Object 全体が単一の rawBoxes 要素になる形である (§7)
 - element_type は 1 = genBox、2 = locmafFullHeader、3 = locmafDeltaHeader、4 = rawBoxes である (§7.1 Table 2)。full と delta の区別は element_type だけで行い、Object の位置から推測してはならない
-- 未知の先頭 element_type は malformed として拒否する。未知の要素は自己区切りではないため読み飛ばせない。rawBoxes が先頭以外に現れる Object と、header の後に genBox が続く Object も拒否する
+- 未知の先頭 element_type は malformed として拒否する。未知の要素は自己区切りではないため読み飛ばせない。rawBoxes が先頭以外に現れる Object は拒否する。header の property block より後ろのバイト列は mdat payload として扱うため (§7.1)、header の後に genBox が続く Object は受理され、その genBox は mdat payload の一部になる
 - rawBoxes Object は in-group の delta state を reset する (§9.3)。直後の moof を持つ Object は full header でなければならない
 - sample を持たない event-only track の full header は、`trunSampleCount = 0`、`tfdtBaseMediaDecodeTime`、対象 chunk の `emsg` genBox、空の mdat payload で表す (§14)
 - field ID は LOC-05 の Properties ではなく、LOCMAF-02 §10 が独自に定める (§7.3)。偶奇の framing だけを LOC と共有する。未知の field ID は偶奇の framing で読み飛ばし、同じ field ID の重複は拒否する
