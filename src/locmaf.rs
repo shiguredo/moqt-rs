@@ -19,6 +19,10 @@
 //! MOQT の transport や subgroup の順序保証、Object 欠落の検出も呼び出し側の責務である
 //! (§3)。
 //!
+//! リスト長は trunSampleCount (と sencSubsampleCount の合計) を境界として、要素を確保する
+//! 前に検証する (§10.3, §18)。full header のリストは decode 時に、delta header のリストは
+//! 参照状態が決まる apply 時に復号する。
+//!
 //! 本モジュールは LOCMAF の bounds (要素の長さ、box_size、mdat 長、CENC の幅) を検証する
 //! が、box_name ごとの ISO BMFF の構造 (FullBox の version/flags や emsg のフィールド
 //! 配置など) は検証しない。draft-einarsson-moq-locmaf-02 §18 は、再構成した box を media
@@ -107,6 +111,18 @@ const MAX_MDAT_PAYLOAD: u64 = 0xFFFF_FFF7;
 /// 低遅延 CMAF の chunk は通常 1〜数 sample であり、48 kHz 音声でも 1 秒あたり 48,000
 /// sample であるため、65,536 は 1 秒強の音声 chunk を許す実用的な上限である。
 const MAX_SAMPLES_PER_CHUNK: u32 = 65_536;
+/// 1 sample あたりの sencSubsampleCount の上限
+///
+/// §15.8 の aux_size = per_sample_IV_size + 2 + 6 * subsample_count は 8 bit の
+/// sample_info_size に収まらなければならない。per_sample_IV_size >= 0 なので
+/// subsample_count は最大 42 であり、これを超える値を持つ chunk は malformed である。
+const MAX_SUBSAMPLES_PER_SAMPLE: u16 = 42;
+/// sencSubsampleCount の合計の防御的上限
+///
+/// 1 sample あたり 42 個 × sample 数 65,536 である。13 / 15 のリスト長をこの値で
+/// 抑え、malformed な chunk で巨大なメモリを確保しない。
+const MAX_SUBSAMPLE_TOTAL: usize =
+    MAX_SAMPLES_PER_CHUNK as usize * MAX_SUBSAMPLES_PER_SAMPLE as usize;
 /// tfhd の default-base-is-moof (ISO/IEC 14496-12 §8.8.7.1)
 const TFHD_DEFAULT_BASE_IS_MOOF: u32 = 0x0002_0000;
 /// tfhd の sample-description-index-present
@@ -623,10 +639,20 @@ enum FieldValue {
     Scalar(u64),
     /// delta header の偶数 ID スカラー (zigzag の差分)
     SignedScalar(i64),
-    /// full header の奇数 ID リスト、および delta header の ID 27
+    /// full header の奇数 ID リスト
     UnsignedList(Vec<u64>),
-    /// delta header の奇数 ID リスト、および ID 5
+    /// full header の ID 5 の符号付きリスト
     SignedList(Vec<i64>),
+    /// delta header の奇数 ID リストの wire bytes (要素は zigzag vi64)
+    ///
+    /// §10.3 / §18: リスト長は参照状態の trunSampleCount で決まるため、decode では
+    /// 要素を確保せず wire bytes のまま保持し、apply で長さを境界してから復号する。
+    SignedListBytes(Vec<u8>),
+    /// delta header の deltaDeletedLocmafIDs (ID 27) の wire bytes
+    ///
+    /// 要素は zigzag ではない符号なし vi64。参照状態の長さに縛られないため、apply で
+    /// 要素を確保せずに先頭から適用する。
+    UnsignedListBytes(Vec<u8>),
     /// ID 9 の生バイト列
     Bytes(Vec<u8>),
 }
@@ -634,8 +660,10 @@ enum FieldValue {
 impl LocmafObject {
     /// LOCMAF Object payload をデコードする
     ///
-    /// draft-einarsson-moq-locmaf-02 §7.1 の要素列を解析する。delta header のリスト長は
-    /// 参照状態が決まるため、[`LocmafGroupState::apply`] で検証する。box_name ごとの
+    /// draft-einarsson-moq-locmaf-02 §7.1 の要素列を解析する。full header のリストは
+    /// trunSampleCount から期待要素数を決めて照合してから要素を確保する。delta header の
+    /// リスト長は参照状態が決まるため、要素を復号せず wire bytes のまま保持し、
+    /// [`LocmafGroupState::apply`] で境界してから復号する (§10.3, §18)。box_name ごとの
     /// ISO BMFF 構造検証は行わない (モジュールの境界を参照)。
     ///
     /// # Errors
@@ -803,15 +831,176 @@ fn parse_gen_box(payload: &[u8], pos: &mut usize) -> Result<LocmafGenBox, Locmaf
     })
 }
 
+/// full header のリスト長を決める境界
+///
+/// draft-einarsson-moq-locmaf-02 §10.3 / §18: リストの要素数は trunSampleCount と
+/// sencSubsampleCount の合計から決まる。リストの要素を確保する前にこの境界へ照合する。
+struct FullHeaderListBounds {
+    /// trunSampleSizes (ID 1) の要素数 (n == 0 のときは 0)
+    sample_sizes: usize,
+    /// trunSampleDurations (3)、trunSampleCompositionTimeOffsets (5)、
+    /// trunSampleFlags (7)、sencSubsampleCount (11) の要素数
+    per_sample: usize,
+    /// sencBytesOfClearData (13)、sencBytesOfProtectedData (15) の要素数
+    subsample_total: usize,
+}
+
+/// full header の property block からリスト長の境界を求める
+///
+/// field の framing と重複・種別制約だけを検証し、リストの要素は確保しない。
+/// trunSampleCount (ID 14) と sencSubsampleCount (ID 11) の値から、各リストの
+/// 期待要素数を決める (§10.3, §11.2, §18)。
+fn full_header_list_bounds(block: &[u8]) -> Result<FullHeaderListBounds, LocmafError> {
+    let mut seen = HashSet::new();
+    let mut pos = 0usize;
+    let mut sample_count_raw = None;
+    let mut sample_sizes_present = false;
+    let mut subsample_count = None;
+    while pos < block.len() {
+        let (id, len) = varint::decode(&block[pos..]).map_err(|_| LocmafError::UnexpectedEof)?;
+        pos += len;
+        if !seen.insert(id) {
+            return Err(LocmafError::DuplicateFieldId(id));
+        }
+        // full header の種別制約 (§7.3, §10.1)
+        if id == FIELD_MFHD_SEQUENCE_NUMBER_STEP || id == FIELD_DELTA_DELETED_LOCMAF_IDS {
+            return Err(LocmafError::InvalidHeaderKind(id));
+        }
+        if id % 2 == 0 {
+            let (raw, len) =
+                varint::decode(&block[pos..]).map_err(|_| LocmafError::UnexpectedEof)?;
+            pos += len;
+            if id == FIELD_TRUN_SAMPLE_COUNT {
+                sample_count_raw = Some(raw);
+            }
+            continue;
+        }
+        let (byte_length, len) =
+            varint::decode(&block[pos..]).map_err(|_| LocmafError::UnexpectedEof)?;
+        pos += len;
+        let byte_length = varint::checked_len(byte_length, block.len() - pos)
+            .map_err(|_| LocmafError::UnexpectedEof)?;
+        let bytes = &block[pos..pos + byte_length];
+        pos += byte_length;
+        match id {
+            FIELD_TRUN_SAMPLE_SIZES => sample_sizes_present = true,
+            FIELD_SENC_SUBSAMPLE_COUNT => subsample_count = Some(bytes),
+            _ => {}
+        }
+    }
+    let sample_count_raw =
+        sample_count_raw.ok_or(LocmafError::MissingRequiredField(FIELD_TRUN_SAMPLE_COUNT))?;
+    let sample_count = u32::try_from(sample_count_raw)
+        .map_err(|_| LocmafError::InvalidFieldValue(FIELD_TRUN_SAMPLE_COUNT))?;
+    if sample_count > MAX_SAMPLES_PER_CHUNK {
+        return Err(LocmafError::InvalidSampleCount);
+    }
+    let n = sample_count as usize;
+    if n == 0 && sample_sizes_present {
+        // n == 0 では ID 1 自体が malformed である (§10.3, §11.2)
+        return Err(LocmafError::InvalidListLength);
+    }
+    let mut subsample_total = 0u64;
+    if let Some(bytes) = subsample_count {
+        let mut rest = bytes;
+        let mut count = 0usize;
+        while !rest.is_empty() {
+            let (raw, len) = varint::decode(rest).map_err(|_| LocmafError::UnexpectedEof)?;
+            let value = u16::try_from(raw)
+                .map_err(|_| LocmafError::InvalidFieldValue(FIELD_SENC_SUBSAMPLE_COUNT))?;
+            subsample_total = subsample_total.saturating_add(u64::from(value));
+            count += 1;
+            rest = &rest[len..];
+        }
+        if count != n {
+            return Err(LocmafError::InvalidListLength);
+        }
+    }
+    if subsample_total > MAX_SUBSAMPLE_TOTAL as u64 {
+        // 1 sample あたり 42 個を超える場合、aux_size が 8 bit に収まらない (§15.8)
+        return Err(LocmafError::InvalidCenc);
+    }
+    Ok(FullHeaderListBounds {
+        sample_sizes: if n == 0 { 0 } else { n - 1 },
+        per_sample: n,
+        subsample_total: subsample_total as usize,
+    })
+}
+
+/// full header のリスト field の期待要素数を返す
+fn expected_full_list_len(id: u64, bounds: &FullHeaderListBounds) -> Option<usize> {
+    match id {
+        FIELD_TRUN_SAMPLE_SIZES => Some(bounds.sample_sizes),
+        FIELD_TRUN_SAMPLE_DURATIONS
+        | FIELD_TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS
+        | FIELD_TRUN_SAMPLE_FLAGS
+        | FIELD_SENC_SUBSAMPLE_COUNT => Some(bounds.per_sample),
+        FIELD_SENC_BYTES_OF_CLEAR_DATA | FIELD_SENC_BYTES_OF_PROTECTED_DATA => {
+            Some(bounds.subsample_total)
+        }
+        _ => None,
+    }
+}
+
+/// full header のリスト要素の幅を、要素を確保せずに検証する
+///
+/// full_state_from_fields の型変換と同じ幅を、リスト長の検証より先に確かめる。
+fn validate_full_list_values(id: u64, bytes: &[u8]) -> Result<(), LocmafError> {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (raw, len) = varint::decode(rest).map_err(|_| LocmafError::UnexpectedEof)?;
+        rest = &rest[len..];
+        let valid = match id {
+            FIELD_TRUN_SAMPLE_SIZES
+            | FIELD_TRUN_SAMPLE_DURATIONS
+            | FIELD_TRUN_SAMPLE_FLAGS
+            | FIELD_SENC_BYTES_OF_PROTECTED_DATA => u32::try_from(raw).is_ok(),
+            FIELD_SENC_SUBSAMPLE_COUNT | FIELD_SENC_BYTES_OF_CLEAR_DATA => {
+                u16::try_from(raw).is_ok()
+            }
+            FIELD_TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS => i32::try_from(zigzag_decode(raw)).is_ok(),
+            _ => true,
+        };
+        if !valid {
+            return Err(LocmafError::InvalidFieldValue(id));
+        }
+    }
+    Ok(())
+}
+
+/// 長さ付きの vi64 列の要素数を数える
+///
+/// リストの要素を確保する前に、wire の要素数が期待値と一致するかを確かめるために使う。
+fn count_vi64_elements(bytes: &[u8]) -> Result<usize, LocmafError> {
+    let mut rest = bytes;
+    let mut count = 0usize;
+    while !rest.is_empty() {
+        let (_, len) = varint::decode(rest).map_err(|_| LocmafError::UnexpectedEof)?;
+        count += 1;
+        rest = &rest[len..];
+    }
+    Ok(count)
+}
+
 /// property block を解析する
 ///
 /// draft-einarsson-moq-locmaf-02 §7.3: field ID の偶奇で値の framing が決まる。未知の
 /// field ID は framing に従って読み飛ばし、保持しない。同じ field ID の重複は拒否する。
 /// full / delta の種別に対して現れてはならない field ID も拒否する。
+///
+/// full header のリストは trunSampleCount から決まる期待要素数を先に照合してから
+/// 確保する (§10.3, §18)。delta header のリストは参照状態が必要なため、要素を
+/// 復号せず wire bytes のまま保持し、[`LocmafGroupState::apply`] で境界してから復号する。
 fn parse_header_fields(
     block: &[u8],
     kind: LocmafHeaderKind,
 ) -> Result<Vec<HeaderField>, LocmafError> {
+    // full header は trunSampleCount が同じ block にあるため、リストの要素を
+    // 確保する前に境界を決められる (§10.3, §18)
+    let full_bounds = match kind {
+        LocmafHeaderKind::Full => Some(full_header_list_bounds(block)?),
+        LocmafHeaderKind::Delta => None,
+    };
     let mut fields = Vec::new();
     let mut seen = HashSet::new();
     let mut pos = 0;
@@ -863,21 +1052,35 @@ fn parse_header_fields(
             // 未知の奇数 ID は長さ付きバイト列として読み飛ばす (§7.3)
             continue;
         }
-        let value = match id {
-            FIELD_SENC_INITIALIZATION_VECTOR => FieldValue::Bytes(bytes.to_vec()),
-            FIELD_DELTA_DELETED_LOCMAF_IDS => {
+        let value = match (kind, id) {
+            (_, FIELD_SENC_INITIALIZATION_VECTOR) => FieldValue::Bytes(bytes.to_vec()),
+            (LocmafHeaderKind::Full, _) => {
+                // full_state_from_fields と同じ幅の検証を、リスト長の検証より先に
+                // 行う (要素を確保せずに走査する)
+                validate_full_list_values(id, bytes)?;
+                let expected = full_bounds
+                    .as_ref()
+                    .and_then(|bounds| expected_full_list_len(id, bounds))
+                    .ok_or(LocmafError::InvalidFieldValue(id))?;
+                if count_vi64_elements(bytes)? != expected {
+                    return Err(LocmafError::InvalidListLength);
+                }
+                match id {
+                    // ID 5 は full / delta のどちらでも zigzag vi64 (§7.3)
+                    FIELD_TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS => {
+                        FieldValue::SignedList(decode_signed_list(bytes)?)
+                    }
+                    // それ以外の既知リストは full では絶対値 (§7.3)
+                    _ => FieldValue::UnsignedList(decode_unsigned_list(bytes)?),
+                }
+            }
+            (LocmafHeaderKind::Delta, FIELD_DELTA_DELETED_LOCMAF_IDS) => {
                 // ID 27 の要素は zigzag ではない符号なし vi64 (§10.5)
-                FieldValue::UnsignedList(decode_unsigned_list(bytes)?)
+                FieldValue::UnsignedListBytes(bytes.to_vec())
             }
-            FIELD_TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS => {
-                // ID 5 は full / delta のどちらでも zigzag vi64 (§7.3)
-                FieldValue::SignedList(decode_signed_list(bytes)?)
-            }
-            _ => match kind {
-                // それ以外の既知リストは full では絶対値、delta では差分 (§7.3)
-                LocmafHeaderKind::Full => FieldValue::UnsignedList(decode_unsigned_list(bytes)?),
-                LocmafHeaderKind::Delta => FieldValue::SignedList(decode_signed_list(bytes)?),
-            },
+            // delta header のリストは参照状態の trunSampleCount で長さを決めるまで
+            // 復号しない (§10.3, §18)
+            (LocmafHeaderKind::Delta, _) => FieldValue::SignedListBytes(bytes.to_vec()),
         };
         fields.push(HeaderField { id, value });
     }
@@ -938,13 +1141,10 @@ fn validate_header_fields(
                 let expected = match field.id {
                     FIELD_SENC_INITIALIZATION_VECTOR => matches!(field.value, FieldValue::Bytes(_)),
                     FIELD_DELTA_DELETED_LOCMAF_IDS => {
-                        matches!(field.value, FieldValue::UnsignedList(_))
-                    }
-                    FIELD_TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS => {
-                        matches!(field.value, FieldValue::SignedList(_))
+                        matches!(field.value, FieldValue::UnsignedListBytes(_))
                     }
                     id if id % 2 == 0 => matches!(field.value, FieldValue::SignedScalar(_)),
-                    _ => matches!(field.value, FieldValue::SignedList(_)),
+                    _ => matches!(field.value, FieldValue::SignedListBytes(_)),
                 };
                 if !expected {
                     return Err(LocmafError::InvalidFieldValue(field.id));
@@ -1366,6 +1566,31 @@ fn signed_list_i32(values: &[i64], id: u64) -> Result<Vec<i32>, LocmafError> {
         .collect()
 }
 
+/// 削除 marker に列挙された 1 つの field ID を参照状態へ適用する
+fn apply_deleted_field_id(
+    state: &mut StateFields,
+    step: &mut i32,
+    id: u64,
+) -> Result<(), LocmafError> {
+    match id {
+        // sample count には既定値が無いため削除できない
+        FIELD_TRUN_SAMPLE_COUNT => Err(LocmafError::InvalidFieldValue(FIELD_TRUN_SAMPLE_COUNT)),
+        // step は削除 marker で 0 にできる (§12.3)
+        FIELD_MFHD_SEQUENCE_NUMBER_STEP => {
+            *step = 0;
+            Ok(())
+        }
+        // ID 10 / 18 は delta の表現対象ではなく、ID 27 自身も状態に無い
+        FIELD_TFDT_BASE_MEDIA_DECODE_TIME
+        | FIELD_MFHD_SEQUENCE_NUMBER
+        | FIELD_DELTA_DELETED_LOCMAF_IDS => Ok(()),
+        other => {
+            state.clear(other);
+            Ok(())
+        }
+    }
+}
+
 /// delta header の削除と差分を参照状態に適用する
 ///
 /// draft-einarsson-moq-locmaf-02 §12.4: 削除を差分より先に適用する。リストの長さは
@@ -1381,23 +1606,22 @@ fn apply_delta_fields(
         .iter()
         .find(|field| field.id == FIELD_DELTA_DELETED_LOCMAF_IDS)
     {
-        let FieldValue::UnsignedList(ids) = &field.value else {
-            return Err(LocmafError::InvalidFieldValue(field.id));
-        };
-        for id in ids {
-            match *id {
-                // sample count には既定値が無いため削除できない
-                FIELD_TRUN_SAMPLE_COUNT => {
-                    return Err(LocmafError::InvalidFieldValue(FIELD_TRUN_SAMPLE_COUNT));
+        match &field.value {
+            FieldValue::UnsignedList(ids) => {
+                for id in ids {
+                    apply_deleted_field_id(state, step, *id)?;
                 }
-                // step は削除 marker で 0 にできる (§12.3)
-                FIELD_MFHD_SEQUENCE_NUMBER_STEP => *step = 0,
-                // ID 10 / 18 は delta の表現対象ではなく、ID 27 自身も状態に無い
-                FIELD_TFDT_BASE_MEDIA_DECODE_TIME
-                | FIELD_MFHD_SEQUENCE_NUMBER
-                | FIELD_DELTA_DELETED_LOCMAF_IDS => {}
-                other => state.clear(other),
             }
+            FieldValue::UnsignedListBytes(bytes) => {
+                // 削除対象の一覧を確保せず、wire の先頭から順に適用する
+                let mut rest = bytes.as_slice();
+                while !rest.is_empty() {
+                    let (id, len) = varint::decode(rest).map_err(|_| LocmafError::UnexpectedEof)?;
+                    rest = &rest[len..];
+                    apply_deleted_field_id(state, step, id)?;
+                }
+            }
+            _ => return Err(LocmafError::InvalidFieldValue(field.id)),
         }
     }
 
@@ -1448,6 +1672,12 @@ fn apply_delta_fields(
         }
     }
     let subsample_total = state.subsample_total()?;
+    if subsample_total > MAX_SUBSAMPLE_TOTAL {
+        // §15.8: 1 sample あたり 42 個を超えると、per_sample_IV_size >= 0 のもとで
+        // aux_size = per_sample_IV_size + 2 + 6 * count が 255 を超える。
+        // 13 / 15 のリストを確保する前に、malformed な総数をここで拒否する。
+        return Err(LocmafError::InvalidCenc);
+    }
     for id in [
         FIELD_SENC_BYTES_OF_CLEAR_DATA,
         FIELD_SENC_BYTES_OF_PROTECTED_DATA,
@@ -1594,12 +1824,31 @@ fn apply_list_delta(
         truncate_state_list(state, id, expected_len);
         return Ok(());
     };
-    let FieldValue::SignedList(values) = &field.value else {
-        return Err(LocmafError::InvalidFieldValue(id));
-    };
-    if values.len() != expected_len {
-        return Err(LocmafError::InvalidListLength);
+    match &field.value {
+        FieldValue::SignedList(values) => {
+            if values.len() != expected_len {
+                return Err(LocmafError::InvalidListLength);
+            }
+            apply_list_delta_values(state, id, values)
+        }
+        FieldValue::SignedListBytes(bytes) => {
+            // §18: 要素を確保する前に wire の要素数を期待長へ照合する
+            if count_vi64_elements(bytes)? != expected_len {
+                return Err(LocmafError::InvalidListLength);
+            }
+            let values = decode_signed_list(bytes)?;
+            apply_list_delta_values(state, id, &values)
+        }
+        _ => Err(LocmafError::InvalidFieldValue(id)),
     }
+}
+
+/// 復号済みの差分リストを参照状態へ適用する
+fn apply_list_delta_values(
+    state: &mut StateFields,
+    id: u64,
+    values: &[i64],
+) -> Result<(), LocmafError> {
     match id {
         FIELD_TRUN_SAMPLE_SIZES => {
             state.sample_sizes = Some(delta_list_u32(&state.sample_sizes, values, id)?);
@@ -2175,6 +2424,40 @@ fn encode_header(header: &Header, buf: &mut Vec<u8>) -> Result<(), LocmafError> 
                 }
                 (encoded.len(), encoded)
             }
+            FieldValue::UnsignedListBytes(bytes) => {
+                if field.id != FIELD_DELTA_DELETED_LOCMAF_IDS
+                    || header.kind != LocmafHeaderKind::Delta
+                {
+                    return Err(LocmafError::InvalidFieldValue(field.id));
+                }
+                // 非最小の vi64 を最短形へ正規化して書き直す
+                let mut encoded = Vec::new();
+                let mut rest = bytes.as_slice();
+                while !rest.is_empty() {
+                    let (value, len) =
+                        varint::decode(rest).map_err(|_| LocmafError::UnexpectedEof)?;
+                    varint::encode(value, &mut encoded);
+                    rest = &rest[len..];
+                }
+                (encoded.len(), encoded)
+            }
+            FieldValue::SignedListBytes(bytes) => {
+                if field.id == FIELD_SENC_INITIALIZATION_VECTOR
+                    || header.kind != LocmafHeaderKind::Delta
+                {
+                    return Err(LocmafError::InvalidFieldValue(field.id));
+                }
+                // 非最小の vi64 を最短形へ正規化して書き直す
+                let mut encoded = Vec::new();
+                let mut rest = bytes.as_slice();
+                while !rest.is_empty() {
+                    let (raw, len) =
+                        varint::decode(rest).map_err(|_| LocmafError::UnexpectedEof)?;
+                    varint::encode(zigzag_encode(zigzag_decode(raw)), &mut encoded);
+                    rest = &rest[len..];
+                }
+                (encoded.len(), encoded)
+            }
             FieldValue::Scalar(_) | FieldValue::SignedScalar(_) => {
                 return Err(LocmafError::InvalidFieldValue(field.id));
             }
@@ -2628,9 +2911,13 @@ fn delta_fields_from_states(
 
     if !deleted.is_empty() {
         deleted.sort_unstable();
+        let mut bytes = Vec::new();
+        for id in &deleted {
+            varint::encode(*id, &mut bytes);
+        }
         fields.push(HeaderField {
             id: FIELD_DELTA_DELETED_LOCMAF_IDS,
-            value: FieldValue::UnsignedList(deleted),
+            value: FieldValue::UnsignedListBytes(bytes),
         });
     }
     fields.sort_by_key(|field| field.id);
@@ -2682,18 +2969,17 @@ fn push_u32_list_delta(
     old: &Option<Vec<u32>>,
 ) {
     match (new.as_deref(), old.as_deref()) {
-        (Some(new), old) if old != Some(new) => fields.push(HeaderField {
-            id,
-            value: FieldValue::SignedList(
-                new.iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        *value as i64
-                            - old.and_then(|list| list.get(index)).copied().unwrap_or(0) as i64
-                    })
-                    .collect(),
-            ),
-        }),
+        (Some(new), old) if old != Some(new) => {
+            let mut bytes = Vec::new();
+            for (index, value) in new.iter().enumerate() {
+                let previous = old.and_then(|list| list.get(index)).copied().unwrap_or(0);
+                varint::encode(zigzag_encode(*value as i64 - previous as i64), &mut bytes);
+            }
+            fields.push(HeaderField {
+                id,
+                value: FieldValue::SignedListBytes(bytes),
+            });
+        }
         (None, Some(_)) => deleted.push(id),
         _ => {}
     }
@@ -2708,18 +2994,17 @@ fn push_u16_list_delta(
     old: &Option<Vec<u16>>,
 ) {
     match (new.as_deref(), old.as_deref()) {
-        (Some(new), old) if old != Some(new) => fields.push(HeaderField {
-            id,
-            value: FieldValue::SignedList(
-                new.iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        *value as i64
-                            - old.and_then(|list| list.get(index)).copied().unwrap_or(0) as i64
-                    })
-                    .collect(),
-            ),
-        }),
+        (Some(new), old) if old != Some(new) => {
+            let mut bytes = Vec::new();
+            for (index, value) in new.iter().enumerate() {
+                let previous = old.and_then(|list| list.get(index)).copied().unwrap_or(0);
+                varint::encode(zigzag_encode(*value as i64 - previous as i64), &mut bytes);
+            }
+            fields.push(HeaderField {
+                id,
+                value: FieldValue::SignedListBytes(bytes),
+            });
+        }
         (None, Some(_)) => deleted.push(id),
         _ => {}
     }
@@ -2734,18 +3019,17 @@ fn push_i32_list_delta(
     old: &Option<Vec<i32>>,
 ) {
     match (new.as_deref(), old.as_deref()) {
-        (Some(new), old) if old != Some(new) => fields.push(HeaderField {
-            id,
-            value: FieldValue::SignedList(
-                new.iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        *value as i64
-                            - old.and_then(|list| list.get(index)).copied().unwrap_or(0) as i64
-                    })
-                    .collect(),
-            ),
-        }),
+        (Some(new), old) if old != Some(new) => {
+            let mut bytes = Vec::new();
+            for (index, value) in new.iter().enumerate() {
+                let previous = old.and_then(|list| list.get(index)).copied().unwrap_or(0);
+                varint::encode(zigzag_encode(*value as i64 - previous as i64), &mut bytes);
+            }
+            fields.push(HeaderField {
+                id,
+                value: FieldValue::SignedListBytes(bytes),
+            });
+        }
         (None, Some(_)) => deleted.push(id),
         _ => {}
     }

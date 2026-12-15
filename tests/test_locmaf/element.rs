@@ -642,6 +642,33 @@ fn non_minimal_vi64_is_accepted_and_normalized() {
 }
 
 #[test]
+fn non_minimal_vi64_in_delta_lists_is_normalized() {
+    // §7.3 / §15.9: delta header のリストは参照状態の長さで要素を復号するまで wire
+    // bytes のまま保持するが、encode では各要素を最短形の vi64 に正規化する。
+    //
+    // ID 5 (trunSampleCompositionTimeOffsets): zigzag(1) = 2 と zigzag(-5) = 9 を
+    // それぞれ 2 バイトの非最小形で運ぶ
+    let offsets = [0x05, 0x04, 0x80, 0x02, 0x80, 0x09];
+    let object = LocmafObject::decode(&delta_object(&offsets, &[]))
+        .expect("非最小 vi64 の delta リストを受理すること");
+    assert_eq!(
+        object.encode().expect("encode できること"),
+        delta_object(&[0x05, 0x02, 0x02, 0x09], &[]),
+        "ID 5 の要素が最短形へ正規化されること"
+    );
+
+    // ID 27 (deltaDeletedLocmafIDs): 符号なし ID 2 と 9 を非最小形で運ぶ
+    let deleted = [0x1B, 0x04, 0x80, 0x02, 0x80, 0x09];
+    let object = LocmafObject::decode(&delta_object(&deleted, &[]))
+        .expect("非最小 vi64 の削除 marker を受理すること");
+    assert_eq!(
+        object.encode().expect("encode できること"),
+        delta_object(&[0x1B, 0x02, 0x02, 0x09], &[]),
+        "ID 27 の要素が最短形へ正規化されること"
+    );
+}
+
+#[test]
 fn full_header_accepts_the_maximum_sample_count() {
     // 実装上限 65,536 ちょうどの sample 数は受理する (boundary の受理側)。
     let block = minimal_full_block(65_536, 0);

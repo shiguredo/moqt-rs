@@ -31,8 +31,8 @@ use shiguredo_mp4::bitstream::vp9::{
     parse_frame_header as parse_vp9_frame_header,
 };
 use shiguredo_mp4::boxes::{
-    AvccBox, HvccBox, MdatBox, MfhdBox, MoofBox, SampleEntry, TfdtBox, TfhdBox, TrafBox, TrunBox,
-    TrunSample, TrunSamples,
+    AvccBox, HvccBox, MdatBox, MfhdBox, MoofBox, SampleEncryptionInfo, SampleEntry, TfdtBox,
+    TfhdBox, TrafBox, TrunBox, TrunSample, TrunSamples,
 };
 use shiguredo_mp4::descriptors::EsDescriptor;
 use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Sample, SegmentMuxerOptions};
@@ -82,12 +82,15 @@ pub(crate) fn audio_sample_duration(
     u32::try_from(duration.max(1)).unwrap_or(u32::MAX)
 }
 
-/// sample entry から init segment (ftyp + moov) を組み立てる
+/// sample entry と pssh から init segment (ftyp + moov) を組み立てる
 ///
 /// `Fmp4SegmentMuxer` を作り、最初の sample を 1 度だけ
 /// [`Fmp4SegmentMuxer::create_media_segment_metadata`] に渡して sample entry と timescale を
 /// 学習させ、[`Fmp4SegmentMuxer::init_segment_bytes`] で init segment を得る。このとき返る
 /// media segment は使わない。
+///
+/// `pssh_boxes` が空なら pssh を載せない。保護された LOCMAF の init segment は、`moov` に
+/// ClearKey の pssh を持つ。
 ///
 /// `SegmentMuxerOptions::cmaf` は指定しない。CMAF 本体 (ISO/IEC 23000-19) が一次資料に
 /// 無く、CMAF Header の brand 要件を確認できないため、既定の ftyp (`iso5`) のまま送る。
@@ -96,12 +99,20 @@ pub(crate) fn audio_sample_duration(
 ///
 /// `timescale` が 0、`entry` が未知の sample entry である、または muxer が init segment を
 /// 組み立てられない場合にエラーになる。
-pub(crate) fn init_segment(entry: &SampleEntry, timescale: u32) -> Result<Vec<u8>> {
+pub(crate) fn init_segment_with_pssh(
+    entry: &SampleEntry,
+    timescale: u32,
+    pssh_boxes: Vec<shiguredo_mp4::boxes::PsshBox>,
+) -> Result<Vec<u8>> {
     let timescale = NonZeroU32::new(timescale)
         .ok_or_else(|| Error::Other("CMAF timescale must not be zero".to_string()))?;
     let track_kind = track_kind_for_sample_entry(entry)?;
-    let mut muxer =
-        Fmp4SegmentMuxer::with_options(SegmentMuxerOptions::default()).map_err(mp4_mux_error)?;
+    let mut muxer = Fmp4SegmentMuxer::with_options(SegmentMuxerOptions {
+        pssh_boxes,
+        ..Default::default()
+    })
+    .map_err(mp4_mux_error)?;
+    let encryption_info = init_sample_encryption_info(entry);
     // sample entry と timescale を学習させるためだけに sample を 1 つ渡す
     muxer
         .create_media_segment_metadata(&[Sample {
@@ -113,10 +124,37 @@ pub(crate) fn init_segment(entry: &SampleEntry, timescale: u32) -> Result<Vec<u8
             composition_time_offset: None,
             data_offset: 0,
             data_size: 0,
-            encryption_info: None,
+            encryption_info,
         }])
         .map_err(mp4_mux_error)?;
     muxer.init_segment_bytes().map_err(mp4_mux_error)
+}
+
+/// init segment の組み立てに渡す暗号化情報を作る
+///
+/// `Fmp4SegmentMuxer` は保護された track の sample すべてに暗号化情報を要求する。init
+/// segment には sample が載らないため、`tenc` の既定値に合わせた長さの値で足りる。
+/// per-sample IV を持たない `cbcs` の track では `tenc` の constant IV をそのまま使う。
+fn init_sample_encryption_info(entry: &SampleEntry) -> Option<SampleEncryptionInfo> {
+    let sinf_box = match entry {
+        SampleEntry::Encv(entry) => &entry.sinf_box,
+        SampleEntry::Enca(entry) => &entry.sinf_box,
+        _ => return None,
+    };
+    let tenc_box = sinf_box.schi_box.as_ref()?.tenc_box.as_ref()?;
+    if tenc_box.default_is_protected != 1 {
+        return None;
+    }
+    Some(SampleEncryptionInfo {
+        iv: vec![0; usize::from(tenc_box.default_per_sample_iv_size)],
+        subsamples: Vec::new(),
+        kid: None,
+        constant_iv: if tenc_box.default_per_sample_iv_size == 0 {
+            tenc_box.default_constant_iv.clone()
+        } else {
+            None
+        },
+    })
 }
 
 /// sample entry が映像か音声かを返す
@@ -539,7 +577,7 @@ impl ChunkWriter {
 ///
 /// keyframe は sync sample (`sample_is_non_sync_sample = false`)、それ以外は non-sync sample
 /// にする。`sample_depends_on` は keyframe が 2 (他の sample に依存しない)、それ以外が 1 である。
-fn sample_flags(keyframe: bool) -> SampleFlags {
+pub(crate) fn sample_flags(keyframe: bool) -> SampleFlags {
     SampleFlags::from_fields(0, if keyframe { 2 } else { 1 }, 0, 0, 0, !keyframe, 0)
 }
 
@@ -766,7 +804,8 @@ mod tests {
             audio_entry(AudioCodec::Aac),
         ] {
             let entry_name = format!("{entry:?}");
-            let init = init_segment(&entry, 1_000_000).expect("init segment を構築できること");
+            let init = init_segment_with_pssh(&entry, 1_000_000, Vec::new())
+                .expect("init segment を構築できること");
             let mut demuxer = Fmp4SegmentDemuxer::new();
             demuxer
                 .handle_init_segment(&init)
@@ -859,11 +898,64 @@ mod tests {
         );
     }
 
+    /// 保護された sample entry から init segment を構築できること
+    ///
+    /// `Fmp4SegmentMuxer` は保護された track の sample すべてに暗号化情報を要求する。
+    /// init segment の組み立てでも同じ検査が走るため、`encv` / `enca` を渡すときは
+    /// `tenc` の既定値に合わせた暗号化情報を添える必要がある。これが欠けると
+    /// `encrypted track requires sample encryption info for every sample` で失敗する。
+    #[test]
+    fn cmaf_init_segment_builds_for_a_protected_entry() {
+        const KID: [u8; 16] = [0x42; 16];
+        let track = moq_cenc::cenc::TrackEncryption::cenc(KID, 8)
+            .expect("8 バイト IV の tenc を作れること");
+        for (codec, encryption) in [
+            (VideoCodec::H264, true),
+            (VideoCodec::Av1, true),
+            (VideoCodec::Vp9, true),
+            (VideoCodec::H264, false),
+        ] {
+            let clear = video_entry(codec);
+            let entry = if encryption {
+                moq_cenc::mp4::protect_sample_entry(&clear, &track)
+                    .expect("sample entry を保護できること")
+            } else {
+                clear
+            };
+            let init = init_segment_with_pssh(&entry, 90_000, Vec::new())
+                .expect("保護された entry でも init segment を構築できること");
+            let mut demuxer = Fmp4SegmentDemuxer::new();
+            demuxer
+                .handle_init_segment(&init)
+                .expect("init segment を demux できること");
+        }
+    }
+
+    /// 暗号化情報が `tenc` の既定値に一致すること
+    #[test]
+    fn cmaf_init_sample_encryption_info_follows_the_tenc_defaults() {
+        const KID: [u8; 16] = [0x42; 16];
+        let track = moq_cenc::cenc::TrackEncryption::cenc(KID, 16)
+            .expect("16 バイト IV の tenc を作れること");
+        let clear = video_entry(VideoCodec::H264);
+        let protected =
+            moq_cenc::mp4::protect_sample_entry(&clear, &track).expect("保護できること");
+        let info = init_sample_encryption_info(&protected).expect("暗号化情報を作れること");
+        assert_eq!(info.iv.len(), 16, "IV の長さが tenc と一致すること");
+        assert!(info.subsamples.is_empty(), "subsample を持たないこと");
+        assert!(info.constant_iv.is_none(), "constant IV を持たないこと");
+        assert!(
+            init_sample_encryption_info(&clear).is_none(),
+            "保護されていない entry は暗号化情報を持たないこと"
+        );
+    }
+
     /// 非キーフレームの chunk が non-sync sample として demux されること
     #[test]
     fn cmaf_chunk_marks_non_keyframes_as_non_sync_samples() {
         let entry = video_entry(VideoCodec::Vp8);
-        let init = init_segment(&entry, 90_000).expect("init segment を構築できること");
+        let init = init_segment_with_pssh(&entry, 90_000, Vec::new())
+            .expect("init segment を構築できること");
         let mut demuxer = Fmp4SegmentDemuxer::new();
         demuxer
             .handle_init_segment(&init)
@@ -946,7 +1038,8 @@ mod tests {
     #[test]
     fn cmaf_chunk_keeps_tfdt_monotonic() {
         let entry = video_entry(VideoCodec::Vp8);
-        let init = init_segment(&entry, 1_000_000).expect("init segment を構築できること");
+        let init = init_segment_with_pssh(&entry, 1_000_000, Vec::new())
+            .expect("init segment を構築できること");
         let mut demuxer = Fmp4SegmentDemuxer::new();
         demuxer
             .handle_init_segment(&init)

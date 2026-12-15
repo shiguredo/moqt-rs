@@ -120,7 +120,7 @@ CMSF-01 が規範参照しているのは MSF-01 / MoQT-18 / LOC-02 だが、本
 
 ### Content Protection (§4)
 
-CENC の signaling を型として扱う。暗号化・復号そのものは範囲外である。
+CENC の signaling を型として扱う。signaling に加えて、ライブ LOCMAF の ClearKey / CENC による暗号化 (moq-pub) と復号 (moq-sub) を実装済みである。詳細は [docs/drm.md](drm.md) を参照する。
 
 - `MsfCatalog` に `content_protections: Vec<CmsfContentProtection>` を持つ。JSON のキーは `contentProtections`。空のときは出力しない
 - `CmsfContentProtection` は `ref_id` (`refID`) / `default_kids` (`defaultKID`) / `scheme` / `drm_system` (`drmSystem`) を持つ
@@ -150,8 +150,8 @@ CENC の signaling を型として扱う。暗号化・復号そのものは範�
 ライブラリは CENC の signaling を型として扱い、保護された track の購読可否は購読側が決める。moq-sub は次の判断をする。
 
 - 保護された LOCMAF の track を購読対象に含める。カタログの `contentProtectionRefIDs` と CMAF Header の `tenc.default_is_protected` の両方が保護を示す track だけを購読し、片方だけが保護を示す track と、`scheme` が `schm.scheme_type` と一致しない track は購読対象から外して英語の警告を 1 回出す。`scheme` の許容値は §4.1.1.3 の `cenc` / `cbcs` だけである
-- 保護された track は復号できないため再生しない。デコーダを生成せず、フレームも送出しない。購読と `--mp4` 録画だけを行う
-- `senc` / `saiz` / `saio` は、再構成した CMAF chunk を `Fmp4SegmentDemuxer` で demux した per-sample の暗号化情報 (`iv` / `subsamples`) を fragmented MP4 の moof にそのまま書く。`tenc` と sample entry (`Encv` / `Enca`) は CMAF Header の stsd をそのまま使う
+- 保護された track は、`--clear-key` で一致する KID の鍵が渡されたときだけ復号して再生する。鍵が無い場合はデコーダを生成せず、フレームも送出せず、購読と `--mp4` 録画だけを行う
+- 復号するときは、`senc` / `saiz` / `saio` から得た per-sample の `iv` / `subsamples` を使って復号してからデコーダへ渡す。`--mp4` 録画は復号せず、暗号化情報を fragmented MP4 の moof にそのまま書き、`tenc` と sample entry (`Encv` / `Enca`) は CMAF Header の stsd をそのまま使う
 - `pssh` は CMAF Header のものだけを init segment に引き継ぐ。複数 track がある場合は box の bytes が同一のものだけを除いた和集合にする。カタログの `pssh` は Base64 文字列であり init segment の box と同一とは限らないため使わない
 - 録画する track に保護されたものが含まれる場合だけ fragmented MP4 にし、含まれない場合は非 fragmented MP4 の経路を変えない。fragmented MP4 に載せられるのは LOCMAF の track だけであり、`loc` packaging の track が混ざる場合はその track を録画対象から外す
 
@@ -213,7 +213,7 @@ moq-sub は cmaf packaging の映像 / 音声 track を購読し、デコード�
 - 表示時刻は、`prft` を読んでいない track では sample の DTS を init segment の `mdhd` の timescale でマイクロ秒に換算したメディア時刻とする。catalog の `timescale` は使わない。`prft` を読んだ track では `prft` の対応で壁時計へ換算する (「prft による壁時計の時刻」を参照)。
 - composition time offset (B フレーム) は対応範囲外である。0 でない sample を検出したら、その track を対応外にして以後の Object を破棄する。B フレームは CMSF の違反ではないため、session は閉じない。
 - `streamMapping` は cmaf が定義しないキーであるため解釈せず、group モードとして受信する (MSF-02 §5.2.5)。
-- `contentProtectionRefIDs` を持つ cmaf の track は購読しない。CENC の復号は範囲外であり、保護された cmaf は再生も録画もできないためである (§4.1.2 / §4.2)。同じ catalog に同じ source の `loc` の track があればそちらを選ぶ。
+- `contentProtectionRefIDs` を持つ cmaf の track は購読しない。保護された cmaf の復号は対象外であり、再生も録画もできないためである (§4.1.2 / §4.2)。保護された locmaf の track は `--clear-key` があるときだけ復号して再生する。同じ catalog に同じ source の `loc` の track があればそちらを選ぶ。
 - cmaf は datagram 配送を禁止していないため、音声は subgroup stream と datagram の両方を受信する。映像の datagram には対応しない。
 
 ### prft による壁時計の時刻 (§3.3 / ISO/IEC 14496-12 §8.16.5)
@@ -270,7 +270,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 - Object の欠落 (Object ID の飛び、subgroup stream の reset) を検出したら、以降の delta を適用してはならない (MUST NOT)。次の full chunk、次の rawBoxes Object、または次の group から再開する。欠落の検出と state の reset は session / application の責務である
 - Object の形は 2 つある。moof を持つ形は `genBox* → locmafHeader → mdat raw payload`、もう 1 つは Object 全体が単一の rawBoxes 要素になる形である (§7)
 - element_type は 1 = genBox、2 = locmafFullHeader、3 = locmafDeltaHeader、4 = rawBoxes である (§7.1 Table 2)。full と delta の区別は element_type だけで行い、Object の位置から推測してはならない
-- 未知の先頭 element_type は malformed として拒否する。未知の要素は自己区切りではないため読み飛ばせない。rawBoxes が先頭以外に現れる Object と、header の後に genBox が続く Object も拒否する
+- 未知の先頭 element_type は malformed として拒否する。未知の要素は自己区切りではないため読み飛ばせない。rawBoxes が先頭以外に現れる Object は拒否する。header の property block より後ろのバイト列は mdat payload として扱うため (§7.1)、header の後に genBox が続く Object は受理され、その genBox は mdat payload の一部になる
 - rawBoxes Object は in-group の delta state を reset する (§9.3)。直後の moof を持つ Object は full header でなければならない
 - sample を持たない event-only track の full header は、`trunSampleCount = 0`、`tfdtBaseMediaDecodeTime`、対象 chunk の `emsg` genBox、空の mdat payload で表す (§14)
 - field ID は LOC-05 の Properties ではなく、LOCMAF-02 §10 が独自に定める (§7.3)。偶奇の framing だけを LOC と共有する。未知の field ID は偶奇の framing で読み飛ばし、同じ field ID の重複は拒否する
@@ -292,6 +292,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 
 - 同じ effective 値、genBox 列、mdat payload、CMAF Header からは、byte 単位で同一の CMAF chunk を再構成できなければならない (§15)。`LocmafChunk::reconstruct` がこの正規形を返す
 - 再構成順は genBox* → moof → mdat で、moof の中は mfhd → traf、traf の中は tfhd → tfdt → trun (CENC metadata がある場合は続けて saiz → saio → senc) である (§15.2)。`tfhd` の flag、`trun` の version、`data_offset`、`mdat` のヘッダ、`saio` の offset は §15.4〜§15.8 のとおりに固定する
+- 受信側は、full header のリストを trunSampleCount から、delta header のリストを参照状態の trunSampleCount と sencSubsampleCount の合計から、要素を確保する前に境界する (§10.3, §18)。full header のリストは decode 時に、delta header のリストは apply 時に復号する
 - rawBoxes Object の正規形は運ばれた box の bytes そのものである (§9.4, §15)。再構成した box の ISO BMFF 構造の検証は呼び出し側の責務である (§18)
 
 ### API の使い方
@@ -366,4 +367,4 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 ## 未対応
 
 - §9 / §10 (Log / Metrics track)：payload codec (`msf::log` / `msf::metrics`) は実装済み。publishTracks への配置、role の MUST ペア検証、example への統合は未実装
-- §4.4 (Content protection and encryption)：catalog の signaling は扱うが、Secure Objects による暗号化と復号は未実装
+- §4.4 (Content protection and encryption)：catalog の signaling と、ライブ LOCMAF の ClearKey / CENC による暗号化と復号を実装済みである。未実装なのは `cbcs`、VP8 の暗号化、ブラウザ EME、ライセンスサーバーである

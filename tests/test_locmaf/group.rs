@@ -694,6 +694,37 @@ fn delta_rejects_a_subsample_count_list_with_the_wrong_length() {
 }
 
 #[test]
+fn delta_list_with_truncated_vi64_is_rejected_on_apply() {
+    // §7.3 / §18: delta header のリストは参照状態の trunSampleCount で長さを境界して
+    // apply で復号する。宣言長の中に途中で切れた vi64 があれば decode ではなく apply が
+    // 拒否する。
+    let defaults = audio_defaults();
+    let mut encoder = LocmafGroupState::new(defaults.clone());
+    let first = audio_chunk(&[10], &[1024]);
+    let first_object = roundtrip_object(
+        &encoder
+            .encode_full(&first)
+            .expect("full encode に成功すること"),
+    );
+    let mut state = LocmafGroupState::new(defaults);
+    state
+        .apply(&first_object)
+        .expect("full を適用できること")
+        .expect("chunk を返すこと");
+
+    // ID 3 (trunSampleDurations) の wire が 1 バイトの 0x80 で途中終了している
+    let delta_block = [0x03, 0x01, 0x80];
+    let object = LocmafObject::decode(&delta_object(&delta_block, &[0xAB; 10]))
+        .expect("framing としては delta を decode できること");
+    assert_eq!(
+        state
+            .apply(&object)
+            .expect_err("途中で切れた vi64 は apply で拒否すること"),
+        LocmafError::UnexpectedEof
+    );
+}
+
+#[test]
 fn failed_delta_application_keeps_the_reference_state() {
     // 不正な delta で apply が失敗しても、参照状態は失敗前のままである。失敗後に有効な
     // delta を適用し、BMDT / sequence number / sample count が失敗前の状態から導出される

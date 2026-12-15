@@ -12,6 +12,7 @@ include = ["/LICENSE", "/README.md", "/src/**"]
 [workspace]
 members = [
   "crates/happy-eyeballs",
+  "crates/moq-cenc",
   "crates/moq-codec",
   "crates/moq-pub",
   "crates/moq-sub",

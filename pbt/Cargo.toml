@@ -9,8 +9,12 @@ publish = false
 # integration test は lib 経由で使うため dev 依存は不要
 # Happy Eyeballs v3 の Sans I/O スケジューラ
 happy-eyeballs = { path = "../crates/happy-eyeballs" }
+# CENC の暗号化と復号 (ローカル参照)
+moq-cenc = { path = "../crates/moq-cenc" }
 # Property-Based Testing
 noprop = "0.2"
 # MOQT 本体 (ローカル参照)
 # COSE Key Thumbprint (RFC 9679) の property テストで実 SHA-256 を使う
 shiguredo_moqt = { path = "..", features = ["aws-lc-rs"] }
+# CENC の subsample 型 (moq-cenc の公開 API で使う)
+shiguredo_mp4 = "2026.6.0-canary.3"
