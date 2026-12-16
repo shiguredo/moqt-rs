@@ -24,6 +24,8 @@ use moq_cenc::key::ClearKey;
 use shiguredo_moqt::error::{MessageError, STREAM_CANCELLED};
 use shiguredo_moqt::locmaf::LOCMAF_VERSION;
 use shiguredo_moqt::moqt_uri::{ServerUrl, same_session_url};
+// LOC の Video Config プロパティ ID を Track Property から読むために使う。
+use shiguredo_moqt::loc::PROP_VIDEO_CONFIG;
 // テストのフィクスチャ (URL のパース) だけで使う
 use shiguredo_moqt::loc::LocProperties;
 #[cfg(test)]
@@ -34,7 +36,7 @@ use shiguredo_moqt::loc::TimestampKind;
 #[cfg(test)]
 use shiguredo_moqt::loc::{
     LocPropertyValue, PROP_AUDIO_CONFIG, PROP_AUDIO_LEVEL, PROP_TIMESCALE, PROP_TIMESTAMP,
-    PROP_VIDEO_CONFIG, PROP_VIDEO_FRAME_MARKING,
+    PROP_VIDEO_FRAME_MARKING,
 };
 use shiguredo_moqt::message_parameter::{
     audio_subscribe_parameters, catalog_subscribe_parameters, fetch_range_parameters,
@@ -45,7 +47,7 @@ use shiguredo_moqt::msf::receiver::{
 };
 use shiguredo_moqt::msf::selection::{
     SubscribedTrackLatency, TrackRole, catalog_target_latency_ms, locmaf_init_ref_is_inline,
-    resolve_track_namespace, select_track,
+    resolve_track_namespace, select_track_candidates,
 };
 use shiguredo_moqt::pending_subgroup_buffer::{
     DEFAULT_PENDING_SUBGROUP_BUFFER_OPTIONS, PendingNotifyReason, PendingSubgroupBuffer,
@@ -1339,6 +1341,12 @@ struct MediaTrackSetup {
     /// datagram の両方から届くため、同じインスタンスをすべての受信経路へ配る。復号に
     /// 失敗したことはこの状態が共有する。
     decryption: Option<Arc<CencDecryption>>,
+    /// SUBSCRIBE_OK の Track Property 0x0D で運ばれた LOC の Video Config
+    ///
+    /// Object Property に Video Config が無い場合のフォールバックに使う。Shaka Player は
+    /// Object Property と Track Property の両方を読み、Object Property を優先する
+    /// (draft-ietf-moq-msf-02 §12.2 (Initialization Data))。
+    track_video_config: Option<Vec<u8>>,
 }
 
 impl MediaTrackSetup {
@@ -1362,6 +1370,7 @@ impl MediaTrackSetup {
             unsupported,
             prft,
             decryption,
+            track_video_config: None,
         }
     }
 
@@ -1388,6 +1397,11 @@ impl MediaTrackSetup {
     /// 保護された track を復号する状態を返す (復号して再生できるときだけ `Some`)
     fn decryption(&self) -> Option<&CencDecryption> {
         self.decryption.as_deref()
+    }
+
+    /// Track Property で運ばれた LOC の Video Config を返す
+    fn track_video_config(&self) -> Option<&[u8]> {
+        self.track_video_config.as_deref()
     }
 
     /// 映像を復号して再生できるか
@@ -4136,6 +4150,7 @@ async fn run_side_session(
                                     prft,
                                     &delivery,
                                     decoder.as_deref_mut(),
+                                    shared.audio.as_ref().and_then(|setup| setup.decryption()),
                                 )
                                 .await
                                 {
@@ -4256,6 +4271,8 @@ struct DatagramTaskContext {
     audio_unsupported: Option<Arc<crate::locmaf::LocmafUnsupportedTrack>>,
     /// cmaf の音声 track の prft の対応を共有する状態
     cmaf_audio_prft: Option<Arc<CmafPrftState>>,
+    /// 保護された cmaf の音声 track を復号する状態 (鍵が無ければ `None`)
+    cmaf_audio_decryption: Option<Arc<CencDecryption>>,
 }
 
 /// datagram を受信し、音声 Object を subgroup stream と同じ配送経路へ流す
@@ -4478,6 +4495,7 @@ async fn deliver_datagram(
                 prft,
                 &delivery,
                 decoder.as_deref_mut(),
+                context.cmaf_audio_decryption.as_deref(),
             )
             .await;
             context.cmaf_audio = Some(receiver);
@@ -4967,7 +4985,7 @@ struct SubscribeVideoContext<'a> {
 /// 購読より前に publish された Group は購読では届かないため、SUBSCRIBE_OK の Largest Object を
 /// 基準に直近の Group を FETCH で要求する。再生する場合は復号器を 1 つ作って利用可能か
 /// 確認する (録画のみの場合は復号器が無くても録画を続ける)。
-async fn subscribe_video_track(context: SubscribeVideoContext<'_>) -> Result<()> {
+async fn subscribe_video_track(context: SubscribeVideoContext<'_>) -> Result<Option<Vec<u8>>> {
     let SubscribeVideoContext {
         client,
         video_info,
@@ -5006,6 +5024,13 @@ async fn subscribe_video_track(context: SubscribeVideoContext<'_>) -> Result<()>
     *video_request_id = Some(video_sub.request_id);
     active_requests.insert(video_sub.request_id);
     *video_largest_object = video_sub.largest_object;
+    // LOC の Video Config は Object Property だけでなく Track Property でも通知され得る。
+    // Shaka Player と同じく、Object Property が無い場合のフォールバックとして保持する
+    // (draft-ietf-moq-msf-02 §12.2 (Initialization Data))。
+    let track_video_config = video_sub
+        .track_properties
+        .find_bytes(PROP_VIDEO_CONFIG)
+        .map(<[u8]>::to_vec);
 
     // REQUEST_UPDATE で video subscription の subscriber priority を変更するサンプル
     //
@@ -5063,7 +5088,7 @@ async fn subscribe_video_track(context: SubscribeVideoContext<'_>) -> Result<()>
         }
     }
     *video_codec = Some(v.codec.clone());
-    Ok(())
+    Ok(track_video_config)
 }
 
 /// 音声トラックの購読に使う main ループ側の状態
@@ -5323,7 +5348,8 @@ fn prepare_recorders_and_decoders(inputs: RecorderSetup<'_>) -> Result<PreparedR
     // stream ごとにデコーダを作り直すと 20 ms ごとにデコーダ状態が失われ、
     // フレーム境界で波形が不連続になってノイズになる。
     // subscription で 1 つのデコーダを共有し、Audio Config の検証済み世代も共有する。
-    // 録画中はデコーダが使えなくても録画を続けるため、警告に留める。
+    // 録画中または映像再生中は、音声デコーダが使えなくても録画と映像再生を続けるため
+    // 警告に留める。音声だけの購読でデコーダが無い場合は従来どおり起動を失敗させる。
     //
     // デコーダは録画のセットアップより先に作る。AAC は AudioToolbox の出力がステレオ固定で
     // catalog の channelConfig と食い違うことがあり、再生と録画に渡すチャンネル数を
@@ -5358,9 +5384,12 @@ fn prepare_recorders_and_decoders(inputs: RecorderSetup<'_>) -> Result<PreparedR
                         }
                         Some(decoder)
                     }
-                    Err(e) if recording_requested => {
+                    // 録画中は録画だけを続け、映像を購読している場合は音声なしで映像再生を
+                    // 続ける。Shaka Player のページが音声 LOC の開始失敗時に音声を外して
+                    // 再試行するのと同じく、音声だけで起動全体を失敗させない。
+                    Err(e) if recording_requested || subscribe_video => {
                         tracing::warn!(
-                            "Audio decoder is unavailable; recording without audio playback: {e}"
+                            "Audio decoder is unavailable; continuing without audio playback: {e}"
                         );
                         None
                     }
@@ -5859,6 +5888,10 @@ fn spawn_datagram_receiver(
                     .audio
                     .as_ref()
                     .and_then(|setup| setup.prft().cloned()),
+                cmaf_audio_decryption: inputs
+                    .audio
+                    .as_ref()
+                    .and_then(|setup| setup.decryption.clone()),
             },
             datagram_session_rx,
         )),
@@ -6153,7 +6186,7 @@ async fn subscribe_media_tracks(
     media: &mut MediaSubscriptionState,
 ) -> Result<()> {
     if session.subscribe_video {
-        subscribe_video_track(SubscribeVideoContext {
+        let track_video_config = subscribe_video_track(SubscribeVideoContext {
             client: &mut session.client,
             video_info: &session.video_info,
             config,
@@ -6169,6 +6202,9 @@ async fn subscribe_media_tracks(
             recording_requested,
         })
         .await?;
+        if let Some(setup) = media.video.as_mut() {
+            setup.track_video_config = track_video_config;
+        }
     }
     if session.subscribe_audio {
         media.audio_params = subscribe_audio_track(SubscribeAudioContext {
@@ -10675,28 +10711,13 @@ async fn receive_catalog(
     // targetLatency は再生側の時間軸が表示の遅れの下限に使う。どの track を購読するかは
     // 呼び出し側が決めるため、ここでは選択した track の情報だけを返し、値の決定は呼び出し側で行う
     warn_unusable_locmaf_tracks(catalog);
-    let video_track = select_track(catalog, TrackRole::Video, decoder::is_supported_video_codec);
+    // 候補ごとに初期化と保護の判定を行い、使えない track は飛ばして次を試す。Shaka Player は
+    // 1 本の track の失敗で他の track の再生を止めないため、同じ振る舞いに揃える。
+    let (video, video_latency) = select_video_info(catalog, &catalog_namespace, clear_keys);
     // 音声トラックは本 example がデコードできる codec (opus / mp4a.* (AAC)) から選ぶ。
     // codec の文字列は draft-ietf-moq-msf-02 §5.2.19 (Codec) が定める RFC 6381 の表記である。
     // デコードできない codec を購読すると、録画中でも再生時にデコーダを生成できずに失敗する。
-    let audio_track = select_track(catalog, TrackRole::Audio, decoder::is_supported_audio_codec);
-    let selected_latency = |track: Option<&MsfTrack>| {
-        track.map(|track| SubscribedTrackLatency {
-            render_group: track.render_group,
-            target_latency: track.target_latency,
-        })
-    };
-    let video = video_track
-        .map(|track| extract_video_info(track, &catalog_namespace, catalog, clear_keys))
-        .transpose()?
-        .flatten();
-    let audio = audio_track
-        .map(|track| extract_audio_info(track, &catalog_namespace, catalog, clear_keys))
-        .transpose()?
-        .flatten();
-    // `state` を move する前に catalog への借用を終わらせる
-    let video_latency = selected_latency(video_track);
-    let audio_latency = selected_latency(audio_track);
+    let (audio, audio_latency) = select_audio_info(catalog, &catalog_namespace, clear_keys);
     if video.is_none() && audio.is_none() {
         return Err(Error::Other(
             "no usable tracks found in catalog (expected av01/avc1/hvc1/hev1/opus/mp4a)"
@@ -11113,6 +11134,110 @@ fn subscribed_track_latencies(
     .collect()
 }
 
+/// 映像の購読候補を順に試し、使える最初の track の情報と targetLatency の材料を返す
+///
+/// 候補の初期化データが壊れている、保護を鍵で復号できないなどの理由で使えない track は
+/// 警告を残して次へ進む。Shaka Player は track ごとに失敗を閉じて残りを再生するため、
+/// 1 本の失敗で起動全体を失敗させない。
+///
+/// 保護された cmaf は ClearKey で復号できる場合だけ購読する。復号できない保護 cmaf は
+/// 録画も再生もできないため、同じ catalog の次の候補へ進む。保護された locmaf は鍵が
+/// 無くても暗号化されたまま録画できるため、従来どおり候補に残す。
+fn select_video_info(
+    catalog: &MsfCatalog,
+    inherited_namespace: &TrackNamespace,
+    clear_keys: &[ClearKey],
+) -> (Option<VideoTrackInfo>, Option<SubscribedTrackLatency>) {
+    for track in
+        select_track_candidates(catalog, TrackRole::Video, decoder::is_supported_video_codec)
+    {
+        let latency = SubscribedTrackLatency {
+            render_group: track.render_group,
+            target_latency: track.target_latency,
+        };
+        match extract_video_info(track, inherited_namespace, catalog, clear_keys) {
+            Ok(Some(info)) => {
+                if info.packaging == MsfPackaging::Cmaf
+                    && info.protected
+                    && info.decryption.is_none()
+                {
+                    tracing::warn!(
+                        "Skipping the cmaf video track {:?}: its protection cannot be decrypted with the configured ClearKeys",
+                        track.name
+                    );
+                    continue;
+                }
+                return (Some(info), Some(latency));
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    "Skipping the video track {:?}: no usable initialization data",
+                    track.name
+                );
+            }
+            Err(e) => {
+                tracing::warn!("Skipping the video track {:?}: {e}", track.name);
+            }
+        }
+    }
+    (None, None)
+}
+
+/// 音声の購読候補を順に試し、使える最初の track の情報と targetLatency の材料を返す
+///
+/// 失敗した候補を飛ばして次を試す規則は [`select_video_info`] と同じである。保護された
+/// cmaf は ClearKey で復号できる場合だけ購読し、保護された locmaf は鍵が無くても録画の
+/// ために残す。
+fn select_audio_info(
+    catalog: &MsfCatalog,
+    inherited_namespace: &TrackNamespace,
+    clear_keys: &[ClearKey],
+) -> (Option<AudioTrackInfo>, Option<SubscribedTrackLatency>) {
+    for track in
+        select_track_candidates(catalog, TrackRole::Audio, decoder::is_supported_audio_codec)
+    {
+        let latency = SubscribedTrackLatency {
+            render_group: track.render_group,
+            target_latency: track.target_latency,
+        };
+        match extract_audio_info(track, inherited_namespace, catalog, clear_keys) {
+            Ok(Some(info)) => {
+                // この example のデコーダと録画器は mono / stereo だけを扱う。5.1 などの
+                // track は音声なしで映像再生を続けるため、候補から外して次を試す。
+                if !matches!(info.channel_config.as_str(), "1" | "2") {
+                    tracing::warn!(
+                        "Skipping the audio track {:?}: unsupported channelConfig {:?}",
+                        track.name,
+                        info.channel_config
+                    );
+                    continue;
+                }
+                if info.packaging == MsfPackaging::Cmaf
+                    && info.protected
+                    && info.decryption.is_none()
+                {
+                    tracing::warn!(
+                        "Skipping the cmaf audio track {:?}: its protection cannot be decrypted with the configured ClearKeys",
+                        track.name
+                    );
+                    continue;
+                }
+                return (Some(info), Some(latency));
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    "Skipping the audio track {:?}: no usable initialization data",
+                    track.name
+                );
+            }
+            Err(e) => {
+                tracing::warn!("Skipping the audio track {:?}: {e}", track.name);
+            }
+        }
+    }
+    (None, None)
+}
+
 fn extract_video_info(
     track: &MsfTrack,
     inherited_namespace: &TrackNamespace,
@@ -11123,22 +11248,10 @@ fn extract_video_info(
         .codec
         .clone()
         .ok_or_else(|| Error::Other("catalog video track missing codec".to_string()))?;
-    let width = u32::try_from(
-        track
-            .width
-            .ok_or_else(|| Error::Other("catalog track missing width".to_string()))?,
-    )
-    .map_err(|_| Error::Other("catalog track width is out of u32 range".to_string()))?;
-    let height = u32::try_from(
-        track
-            .height
-            .ok_or_else(|| Error::Other("catalog track missing height".to_string()))?,
-    )
-    .map_err(|_| Error::Other("catalog track height is out of u32 range".to_string()))?;
     let fps = track.framerate.unwrap_or(30.0);
     // locmaf / cmaf の track は initRef から CMAF Header を得る。取得できない locmaf は
-    // 購読対象から外し (draft-einarsson-moq-locmaf-02 §5 / §6)、cmaf は起動を失敗させる
-    // (draft-ietf-moq-cmsf-01 §3.1)
+    // 購読対象から外し (draft-einarsson-moq-locmaf-02 §5 / §6)、cmaf はエラーを返して
+    // 呼び出し側が次の候補へ進む (draft-ietf-moq-cmsf-01 §3.1)
     let Some(ResolvedMediaInit {
         packaging,
         init,
@@ -11147,6 +11260,34 @@ fn extract_video_info(
     else {
         return Ok(None);
     };
+    // MSF-02 §5.2.27 / §5.2.28 (Width / Height) は SHOULD であり、catalog に無い track も
+    // ある。cmaf / locmaf は CMAF Header の visual sample entry が解像度を持つため、catalog
+    // に無い分をそこから補う。両方に無い track だけをエラーにする。
+    let init_resolution = init
+        .as_ref()
+        .and_then(|track| track.sample_entry().video_resolution());
+    let width = track
+        .width
+        .or(init_resolution.map(|(width, _)| u64::from(width)))
+        .ok_or_else(|| {
+            Error::Other(
+                "video track missing width: not set in the catalog and not available from the init segment"
+                    .to_string(),
+            )
+        })?;
+    let height = track
+        .height
+        .or(init_resolution.map(|(_, height)| u64::from(height)))
+        .ok_or_else(|| {
+            Error::Other(
+                "video track missing height: not set in the catalog and not available from the init segment"
+                    .to_string(),
+            )
+        })?;
+    let width = u32::try_from(width)
+        .map_err(|_| Error::Other("catalog track width is out of u32 range".to_string()))?;
+    let height = u32::try_from(height)
+        .map_err(|_| Error::Other("catalog track height is out of u32 range".to_string()))?;
     // streamMapping は loc packaging 向けのキーであり、他の packaging では値を解釈しない
     // (draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) / §5.2.5 (Packaging metadata))。
     // locmaf は LOCMAF-02 §5 が streamMapping を定義せず、1 group の Object を単一の
@@ -11274,7 +11415,8 @@ impl ResolvedProtection {
 ///
 /// `Ok(None)` は購読対象から外すことを表す。locmaf は取得できないヘッダを警告して外す
 /// (draft-einarsson-moq-locmaf-02 §5 / §6)。cmaf はヘッダの前提を満たさない track で
-/// 起動を失敗させる (draft-ietf-moq-cmsf-01 §3.1)。
+/// エラーを返し、呼び出し側が track を飛ばして次の候補へ進む
+/// (draft-ietf-moq-cmsf-01 §3.1)。
 ///
 /// 保護の有無はカタログの `contentProtectionRefIDs` と CMAF Header の `tenc` の両方で
 /// 判定する (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。食い違う track は購読対象から外す
@@ -11313,8 +11455,8 @@ fn resolve_media_init(
 /// draft-einarsson-moq-locmaf-02 §5 / §6: initRef は全 role で必須であり、参照先の
 /// initDataList entry の type に応じて CMAF Header を取り出す。本実装が取得できるのは
 /// `inline` (Base64) の entry だけである。取得できない track は購読対象から外し、英語の
-/// 警告を 1 回だけ出す。ヘッダが得られた後の前提検査の失敗は起動の失敗にする
-/// (`extract_video_info` の他の失敗と同じ扱い)。
+/// 警告を 1 回だけ出す。ヘッダが得られた後の前提検査の失敗はエラーとして返し、
+/// 呼び出し側が次の候補へ進む。
 fn resolve_locmaf_track(
     track: &MsfTrack,
     catalog: &MsfCatalog,
@@ -11365,7 +11507,7 @@ fn resolve_locmaf_track(
 /// draft-ietf-moq-cmsf-01 §3.1 (Initialization data): cmaf の track は `initRef` を必須とし、
 /// 参照先の initDataList entry は `inline` でなければならない。参照先が `inline` である
 /// ことはカタログの decode が検査するが、この example はカタログの組み立てを経ない入力も
-/// 扱うため、ここでも確かめて起動を失敗させる (英語のエラー)。
+/// 扱うため、ここでも確かめて英語のエラーを返す。
 fn resolve_cmaf_track(
     track: &MsfTrack,
     catalog: &MsfCatalog,
@@ -11537,13 +11679,7 @@ fn resolve_cmaf_protection(
             );
         }
     }
-    let decryption = match resolve_clear_key_decryption(
-        track,
-        init,
-        scheme,
-        &system_ids,
-        clear_keys,
-    ) {
+    let decryption = match resolve_clear_key_decryption(init, scheme, &system_ids, clear_keys) {
         Ok(decryption) => Some(decryption),
         Err(reason) => {
             tracing::info!(
@@ -11573,7 +11709,7 @@ fn resolve_cmaf_protection(
 ///
 /// 次のすべてを満たすときだけ復号できる。満たさない場合は `Err` に理由 (英語) を返す。
 ///
-/// - packaging が locmaf である (cmaf の復号は今回の対象外)
+/// - packaging が locmaf または cmaf である
 /// - `schm.scheme_type` が `cenc` である (`cbcs` のパターン暗号は未対応)
 /// - カタログの `contentProtections` に ClearKey の system ID がある
 /// - `tenc` が constant IV を持たず、実装が対応する大きさの per-sample IV を持つ
@@ -11582,15 +11718,11 @@ fn resolve_cmaf_protection(
 ///   in-band のみでパラメータセットを運ぶ `hev1` が該当し、この track は録画だけを行う)
 /// - `tenc.default_KID` に一致する鍵が `--clear-key` で渡されている
 fn resolve_clear_key_decryption(
-    track: &MsfTrack,
     init: &CmafTrack,
     scheme: &str,
     system_ids: &[String],
     clear_keys: &[ClearKey],
 ) -> std::result::Result<Arc<CencDecryption>, String> {
-    if !matches!(track.packaging, MsfPackaging::Locmaf) {
-        return Err("CENC decryption is implemented for LOCMAF tracks only".to_string());
-    }
     if scheme != "cenc" {
         return Err(format!(
             "the '{scheme}' protection scheme is not supported for decryption"
@@ -11884,6 +12016,10 @@ async fn deliver_video_fetch_response(
         recorder: ctx.recorder.as_ref(),
         last_received_locations: &ctx.last_received_locations,
         termination_tx: &ctx.termination_tx,
+        track_video_config: ctx
+            .video
+            .as_ref()
+            .and_then(MediaTrackSetup::track_video_config),
     };
     if let Some(setup) = ctx.video.as_ref().filter(|setup| setup.init().is_some()) {
         // locmaf / cmaf の映像は sample 単位の配送経路へ流す。どちらも FETCH 応答は 1 本の
@@ -11937,6 +12073,7 @@ async fn deliver_video_fetch_response(
                     .prft()
                     .map(|state| state.as_ref())
                     .expect("the cmaf track carries the prft state"),
+                decryption: setup.decryption(),
             }
         };
         read_video_fetch_stream(
@@ -12036,6 +12173,8 @@ enum VideoFetchDecoding<'a> {
         unsupported: &'a crate::locmaf::LocmafUnsupportedTrack,
         /// prft の対応を共有する状態
         prft: &'a CmafPrftState,
+        /// 保護された track を復号する状態 (鍵が無ければ `None`)
+        decryption: Option<&'a CencDecryption>,
     },
 }
 
@@ -12277,6 +12416,10 @@ async fn handle_subgroup_video_stream(
         recorder: ctx.recorder.as_ref(),
         last_received_locations: &ctx.last_received_locations,
         termination_tx: &ctx.termination_tx,
+        track_video_config: ctx
+            .video
+            .as_ref()
+            .and_then(MediaTrackSetup::track_video_config),
     };
     if ctx.object_mode_video.is_object_mode() {
         decode_subgroup_video_object_mode(stream, stream_id, header, sg_decoder, ctx, &delivery)
@@ -12395,6 +12538,7 @@ async fn decode_subgroup_video_group_mode(
                 .prft()
                 .map(|state| state.as_ref())
                 .expect("the cmaf track carries the prft state"),
+            decryption: setup.decryption(),
         }),
         _ => None,
     };
@@ -13088,10 +13232,14 @@ impl VideoReorderMetadata {
     ///
     /// 書式違反は「キーフレームでない」「Gap 0」に潰さず、呼び出し側が
     /// [`video_delivery_on_properties_error`] で扱う。
-    fn from_properties(properties_bytes: Option<&[u8]>) -> ExtractResult<Self> {
+    fn from_properties(
+        properties_bytes: Option<&[u8]>,
+        track_video_config: Option<&[u8]>,
+    ) -> ExtractResult<Self> {
         let video_config = extract_video_config(properties_bytes)?;
+        let video_config = video_config.as_deref().or(track_video_config);
         Ok(Self {
-            is_key_frame: is_video_keyframe(properties_bytes, video_config.as_deref())?,
+            is_key_frame: is_video_keyframe(properties_bytes, video_config)?,
             prior_object_id_gap: prior_object_id_gap_of(properties_bytes)?,
         })
     }
@@ -13114,6 +13262,8 @@ struct VideoObjectDelivery<'a> {
     last_received_locations: &'a std::sync::Arc<std::sync::Mutex<LastReceivedLocations>>,
     /// 書式違反によるセッション終了を依頼するチャネル
     termination_tx: &'a tokio::sync::mpsc::Sender<SessionError>,
+    /// Track Property で運ばれた LOC の Video Config (Object Property が無いときの補完)
+    track_video_config: Option<&'a [u8]>,
 }
 
 /// group モードの Subgroup stream で映像 Object を配送するときに使う購読の状態
@@ -13150,6 +13300,8 @@ struct CmafStreamState<'a> {
     unsupported: &'a crate::locmaf::LocmafUnsupportedTrack,
     /// prft の対応を共有する状態
     prft: &'a CmafPrftState,
+    /// 保護された track を復号する状態 (鍵が無ければ `None`)
+    decryption: Option<&'a CencDecryption>,
 }
 
 /// object モードの映像 Object の並べ替えと復号器の共有状態
@@ -13250,11 +13402,13 @@ impl ObjectModeVideo {
     ) -> VideoDelivery {
         // キーフレームと Gap を読めない Object は並べ替えへ入れない (書式違反は録画と復号の
         // 経路と同じ扱いにする)
-        let metadata =
-            match VideoReorderMetadata::from_properties(object.properties_bytes.as_deref()) {
-                Ok(metadata) => metadata,
-                Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
-            };
+        let metadata = match VideoReorderMetadata::from_properties(
+            object.properties_bytes.as_deref(),
+            delivery.track_video_config,
+        ) {
+            Ok(metadata) => metadata,
+            Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
+        };
         // 並べ替えと配送を同じロックで直列化する。配送中に別の stream task が Object を
         // 追加しても、渡す順序が崩れない
         let mut state = self.state.lock().await;
@@ -13293,7 +13447,10 @@ impl ObjectModeVideo {
         payload: &[u8],
         delivery: &VideoObjectDelivery<'_>,
     ) -> VideoDelivery {
-        let metadata = match VideoReorderMetadata::from_properties(properties_bytes) {
+        let metadata = match VideoReorderMetadata::from_properties(
+            properties_bytes,
+            delivery.track_video_config,
+        ) {
             Ok(metadata) => metadata,
             Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
         };
@@ -13618,6 +13775,7 @@ async fn decode_video_stream(
                 delivery,
                 cmaf.unsupported,
                 cmaf.prft,
+                cmaf.decryption,
             )
             .await
         } else {
@@ -13733,7 +13891,10 @@ async fn deliver_video_object(
         Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
     };
     let video_config = match extract_video_config(properties_bytes) {
-        Ok(config) => config,
+        // Object Property の Video Config を優先し、無ければ Track Property の値を使う。
+        // Shaka Player の LOC パーサも同じ優先順位で両方を読む
+        // (draft-ietf-moq-msf-02 §12.2 (Initialization Data))。
+        Ok(config) => config.or_else(|| delivery.track_video_config.map(<[u8]>::to_vec)),
         Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
     };
     if let Some(recorder) = delivery.recorder
@@ -13889,6 +14050,7 @@ async fn deliver_cmaf_video_object(
     delivery: &VideoObjectDelivery<'_>,
     unsupported: &crate::locmaf::LocmafUnsupportedTrack,
     prft: &CmafPrftState,
+    decryption: Option<&CencDecryption>,
 ) -> VideoDelivery {
     if unsupported.is_marked() {
         // 対応外になった track の Object は、読み捨てるだけで復号も録画もしない
@@ -13925,8 +14087,7 @@ async fn deliver_cmaf_video_object(
         track,
         video_decoder,
         delivery,
-        // cmaf の復号は今回の対象外である。保護された cmaf の track は録画だけを行う
-        None,
+        decryption,
     )
     .await
 }
@@ -14102,6 +14263,10 @@ fn decode_video_samples(
 ///
 /// 戻り値は呼び出し側が処理を継続してよいかどうかである (`false` は送出先が閉じたことを
 /// 表す)。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cmaf の音声配送に必要な入力と共有状態をまとめて渡すため"
+)]
 async fn deliver_cmaf_audio_object(
     location: Location,
     payload: &[u8],
@@ -14110,6 +14275,7 @@ async fn deliver_cmaf_audio_object(
     prft: &CmafPrftState,
     delivery: &AudioDelivery<'_>,
     decoder: Option<&mut AudioDecoder>,
+    decryption: Option<&CencDecryption>,
 ) -> bool {
     if let Some(unsupported) = unsupported
         && unsupported.is_marked()
@@ -14141,8 +14307,7 @@ async fn deliver_cmaf_audio_object(
         .flat_map(|segment| segment.samples)
         .collect();
     delivery
-        // cmaf の復号は今回の対象外である。保護された cmaf の track は録画だけを行う
-        .deliver_locmaf_object(location, &samples, timescale, decoder, None)
+        .deliver_locmaf_object(location, &samples, timescale, decoder, decryption)
         .await
 }
 
@@ -14813,6 +14978,7 @@ async fn decode_audio_stream(
                 prft,
                 delivery,
                 audio_decoder.as_deref_mut(),
+                setup.decryption(),
             )
             .await
             {
@@ -15112,6 +15278,7 @@ async fn read_video_fetch_stream(
                 decoder,
                 unsupported,
                 prft,
+                decryption,
             } => {
                 // cmaf の Object は moof + mdat そのものであり、初期化済みの demuxer を
                 // FETCH 応答の Group をまたいで使い回す
@@ -15125,6 +15292,7 @@ async fn read_video_fetch_stream(
                     delivery,
                     unsupported,
                     prft,
+                    *decryption,
                 )
                 .await
             }
@@ -15168,6 +15336,7 @@ mod tests {
     use shiguredo_moqt::message_parameter::{
         LocationFilter, MessageParameter, MessageParameterValue, PARAM_RENDEZVOUS_TIMEOUT,
     };
+    use shiguredo_moqt::msf::selection::select_track;
     use shiguredo_moqt::msf::{MsfCatalog, MsfPackaging, parse_catalog_namespace};
     use shiguredo_moqt::stream::subgroup::SubgroupIdMode;
     use shiguredo_moqt::stream::subgroup::SubgroupObject;
@@ -16071,6 +16240,32 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// 対応外の channelConfig を持つ音声 track を飛ばして次の候補を選ぶこと
+    ///
+    /// この example のデコーダと録画器は mono / stereo だけを扱う。5.1 の track で起動全体を
+    /// 失敗させず、対応する音声 track があればそちらを選ぶ。
+    #[test]
+    fn audio_track_selection_skips_unsupported_channel_config() {
+        let mut catalog = MsfCatalog::new();
+        let mut surround = track_with_namespace("opus", None);
+        surround.name = "surround".to_string();
+        surround.role = Some("audio".to_string());
+        surround.samplerate = Some(48_000);
+        surround.channel_config = Some("6".to_string());
+        catalog.tracks.push(surround);
+        let mut stereo = track_with_namespace("opus", None);
+        stereo.name = "stereo".to_string();
+        stereo.role = Some("audio".to_string());
+        stereo.samplerate = Some(48_000);
+        stereo.channel_config = Some("2".to_string());
+        catalog.tracks.push(stereo);
+
+        let (info, _) = select_audio_info(&catalog, &test_namespace("moq-example"), &[]);
+        let info = info.expect("対応する channelConfig の音声 track を選ぶこと");
+        assert_eq!(info.track_name, "stereo");
+        assert_eq!(info.channel_config, "2");
     }
 
     /// LOC 以外の packaging は media として選ばないこと
@@ -18466,6 +18661,7 @@ mod tests {
             recorder: None,
             last_received_locations: &last_received_locations,
             termination_tx: &termination_tx,
+            track_video_config: None,
         };
         let result =
             deliver_video_object(10, 0, Some(&properties), b"payload", None, &delivery).await;
@@ -20028,6 +20224,7 @@ mod tests {
                 recorder: None,
                 last_received_locations: &last_received_locations,
                 termination_tx: &termination_tx,
+                track_video_config: None,
             };
             let group_id = 7;
 
@@ -20149,6 +20346,7 @@ mod tests {
                 recorder: None,
                 last_received_locations: &last_received_locations,
                 termination_tx: &termination_tx,
+                track_video_config: None,
             };
             let group_id = 9;
 
@@ -20347,6 +20545,7 @@ mod tests {
                 recorder,
                 last_received_locations: &last_received_locations,
                 termination_tx,
+                track_video_config: None,
             };
             deliver_video_object(
                 location.group_id,
@@ -20804,6 +21003,70 @@ mod tests {
             assert!(
                 frame_rx.try_recv().is_ok(),
                 "境界が無ければ frame_tx へ送出すること"
+            );
+        }
+
+        /// Track Property の Video Config を Object Property が無い場合の補完に使うこと
+        ///
+        /// Shaka Player は LOC の Video Config を Object Property と Track Property の
+        /// 両方から読み、Object Property を優先する。Object に Video Config と Frame
+        /// Marking が無くても、Track Property の Video Config があればキーフレームと
+        /// 判定して復号できる。
+        #[tokio::test(flavor = "multi_thread")]
+        async fn track_video_config_is_used_when_the_object_has_no_video_config() {
+            let (keyframe, _) = encode_vp8_frames();
+            let mut properties = LocProperties::new();
+            properties.push(LocProperty {
+                prop_id: PROP_TIMESTAMP,
+                value: LocPropertyValue::VarInt(0),
+            });
+            properties.push(LocProperty {
+                prop_id: PROP_TIMESCALE,
+                value: LocPropertyValue::VarInt(1_000_000),
+            });
+            let properties_bytes = properties
+                .encode()
+                .expect("テスト用の LOC Properties を encode できること");
+
+            let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+            let display_backlog = std::sync::atomic::AtomicI64::new(0);
+            let (termination_tx, _termination_rx) = tokio::sync::mpsc::channel(1);
+            let decode_order =
+                std::sync::Arc::new(tokio::sync::Mutex::new(VideoDecodeOrder::new()));
+            let delivery_order = delivery_order_with_boundary(None);
+            let last_received_locations =
+                std::sync::Arc::new(std::sync::Mutex::new(LastReceivedLocations::default()));
+            let sink = FrameSink {
+                frame_tx: &frame_tx,
+                display_backlog: &display_backlog,
+            };
+            let mut decoder =
+                decoder::build_video_decoder("vp8").expect("VP8 デコーダを生成できること");
+            let delivery = VideoObjectDelivery {
+                video_decode_order: &decode_order,
+                video_delivery_order: &delivery_order,
+                sink: &sink,
+                recorder: None,
+                last_received_locations: &last_received_locations,
+                termination_tx: &termination_tx,
+                track_video_config: Some(b"track-video-config"),
+            };
+            let result = deliver_video_object(
+                0,
+                0,
+                Some(&properties_bytes),
+                &keyframe,
+                Some(&mut decoder),
+                &delivery,
+            )
+            .await;
+            assert!(
+                matches!(result, VideoDelivery::Delivered(1)),
+                "Track Property の Video Config でキーフレームを判定して送出すること: {result:?}"
+            );
+            assert!(
+                frame_rx.try_recv().is_ok(),
+                "Track Property の Video Config から復号したフレームを送出すること"
             );
         }
 
@@ -24453,6 +24716,7 @@ mod tests {
             opus_sample_entry,
         };
         use crate::locmaf::{LocmafGroupReceiver, LocmafUnsupportedTrack};
+        use shiguredo_moqt::msf::selection::select_track;
         use shiguredo_moqt::msf::{MsfInitData, MsfInitDataKind, MsfPackaging};
 
         /// テスト用の映像 sample データ (キーフレーム)
@@ -24735,6 +24999,7 @@ mod tests {
                 recorder: Some(&recorder_sender),
                 last_received_locations: &last_received_locations,
                 termination_tx: &termination_tx,
+                track_video_config: None,
             };
             let unsupported = LocmafUnsupportedTrack::new();
             let mut video_decoder =
@@ -24881,6 +25146,7 @@ mod tests {
                 recorder: Some(&recorder_sender),
                 last_received_locations: &last_received_locations,
                 termination_tx: &termination_tx,
+                track_video_config: None,
             };
             let unsupported = LocmafUnsupportedTrack::new();
             let mut receiver = LocmafGroupReceiver::new(std::sync::Arc::clone(&track));
@@ -25100,6 +25366,7 @@ mod tests {
         use crate::locmaf::{
             CmafObjectReceiver, CmafPrftState, LocmafUnsupportedTrack, decode_cmaf_init_segment,
         };
+        use shiguredo_moqt::msf::selection::select_track;
         use shiguredo_moqt::msf::{MsfInitData, MsfInitDataKind, MsfPackaging};
 
         /// テスト用の映像 sample データ (キーフレーム)
@@ -25205,6 +25472,62 @@ mod tests {
             assert!(error.to_string().contains("initRef"), "{error}");
         }
 
+        /// catalog に width / height が無い cmaf は init segment の解像度で補うこと
+        ///
+        /// MSF-02 §5.2.27 / §5.2.28 (Width / Height) は SHOULD であり、catalog は省略し得る。
+        /// CMAF Header の visual sample entry が解像度を持つため、そこから補う。
+        #[test]
+        fn cmaf_video_info_fills_dimensions_from_the_init_segment() {
+            let (init, _) = build_init_and_multi_sample_chunks(
+                shiguredo_mp4::TrackKind::Video,
+                &vp8_sample_entry(),
+                &[&[(true, KEYFRAME)]],
+            );
+            let mut catalog = cmaf_video_catalog(&init);
+            catalog.tracks[0].width = None;
+            catalog.tracks[0].height = None;
+            let info = extract_video_info(
+                &catalog.tracks[0],
+                &test_namespace("moq-example"),
+                &catalog,
+                &[],
+            )
+            .expect("init segment の解像度で補えること")
+            .expect("購読対象に残ること");
+            assert_eq!((info.width, info.height), (64, 48));
+        }
+
+        /// cmaf の初期化に失敗しても、同じ catalog の次の映像 track を選ぶこと
+        ///
+        /// Shaka Player は 1 本の track の初期化失敗で他の track の再生を止めない。壊れた
+        /// cmaf を飛ばして loc の track を選び、targetLatency も選んだ track の値を使う。
+        #[test]
+        fn broken_cmaf_falls_back_to_the_next_video_track() {
+            let (init, _) = build_init_and_multi_sample_chunks(
+                shiguredo_mp4::TrackKind::Video,
+                &vp8_sample_entry(),
+                &[&[(true, KEYFRAME)]],
+            );
+            let mut catalog = cmaf_video_catalog(&init);
+            // sample entry (VP8) と catalog の codec (VP9) を食い違わせ、cmaf の初期化を失敗させる
+            catalog.tracks[0].codec = Some("vp09.00.10.08".to_string());
+            let mut fallback = MsfTrack::new("video-loc".to_string(), MsfPackaging::Loc, true);
+            fallback.codec = Some("vp09.00.10.08".to_string());
+            fallback.role = Some("video".to_string());
+            fallback.width = Some(64);
+            fallback.height = Some(48);
+            fallback.render_group = Some(2);
+            fallback.target_latency = Some(150);
+            catalog.tracks.push(fallback);
+
+            let (info, latency) = select_video_info(&catalog, &test_namespace("moq-example"), &[]);
+            let info = info.expect("壊れた cmaf を飛ばして loc を選ぶこと");
+            assert_eq!(info.track_name, "video-loc");
+            let latency = latency.expect("選んだ track の targetLatency の材料を返すこと");
+            assert_eq!(latency.render_group, Some(2));
+            assert_eq!(latency.target_latency, Some(150));
+        }
+
         /// テスト用の映像の配送状態を組み立てる
         fn video_test_delivery<'a>(
             sink: &'a FrameSink<'a>,
@@ -25221,6 +25544,7 @@ mod tests {
                 recorder,
                 last_received_locations,
                 termination_tx,
+                track_video_config: None,
             }
         }
 
@@ -25316,6 +25640,7 @@ mod tests {
                 &delivery,
                 &unsupported,
                 &prft,
+                None,
             )
             .await;
             assert_eq!(
@@ -25439,6 +25764,7 @@ mod tests {
                 &prft,
                 &delivery,
                 Some(&mut decoder),
+                None,
             )
             .await;
             assert!(ok, "音声の配送を継続すること");
@@ -25543,6 +25869,7 @@ mod tests {
                 &prft,
                 &delivery,
                 Some(&mut decoder),
+                None,
             )
             .await;
             assert!(ok, "音声の配送を継続すること");
@@ -25648,6 +25975,7 @@ mod tests {
                 &delivery,
                 &unsupported,
                 &prft,
+                None,
             )
             .await;
             assert_eq!(
@@ -25774,6 +26102,7 @@ mod tests {
                 &delivery,
                 &video_unsupported,
                 &video_prft,
+                None,
             )
             .await;
             assert_eq!(
@@ -25822,6 +26151,7 @@ mod tests {
                 &audio_prft,
                 &audio_delivery,
                 Some(&mut decoder),
+                None,
             )
             .await;
             assert!(ok, "音声の配送を継続すること");
@@ -26755,6 +27085,7 @@ mod tests {
                 recorder: Some(&recorder_sender),
                 last_received_locations: &last_received_locations,
                 termination_tx: &termination_tx,
+                track_video_config: None,
             };
             let unsupported = crate::locmaf::LocmafUnsupportedTrack::new();
             let mut receiver = LocmafGroupReceiver::new(Arc::clone(&track));
@@ -26999,6 +27330,35 @@ mod tests {
                 "fragmented 経路に載せられない cmaf の映像を録画対象から外すこと"
             );
             std::fs::remove_file(&path).ok();
+        }
+
+        /// 音声デコーダを生成できないとき、映像を購読していれば映像再生を続けること
+        ///
+        /// 音声だけで起動全体を失敗させない。音声デコーダの生成は sample rate 0 で確実に
+        /// 失敗させ、映像の情報だけがある状態で準備処理が成功することを確かめる。
+        #[test]
+        fn audio_decoder_failure_continues_with_video() {
+            let mut config = test_config_with_mp4(std::path::Path::new("unused"));
+            config.mp4 = None;
+            config.no_play = false;
+            let video = video_info(None, false);
+            let audio = audio_info(None, false);
+            let resources = prepare_recorders_and_decoders(RecorderSetup {
+                config: &config,
+                playback: true,
+                recording_requested: false,
+                subscribe_video: true,
+                video_info: &Some(video),
+                audio_info: &Some(audio),
+                audio_params: Some((0, 1)),
+                audio_codec: Some("opus"),
+            })
+            .expect("音声デコーダが失敗しても映像再生を続けること");
+            assert!(
+                resources.audio_decoder.is_none(),
+                "音声デコーダを持たずに映像再生へ進むこと"
+            );
+            assert!(resources.recorder.is_none(), "録画器を作らないこと");
         }
     }
 
@@ -27283,7 +27643,7 @@ mod tests {
         /// 鍵の有無と scheme で再生の可否が決まること
         ///
         /// 再生できるのは、カタログが ClearKey を宣言し、`cenc` で、`tenc.default_KID` に
-        /// 一致する鍵が渡されている場合だけである。cmaf と `cbcs` は復号せず録画だけを行う。
+        /// 一致する鍵が渡されている場合だけである。`cbcs` は復号せず録画だけを行う。
         #[test]
         fn clear_key_and_scheme_decide_playback() {
             let namespace = test_namespace("moq-example");
@@ -27341,7 +27701,7 @@ mod tests {
                 "ClearKey を宣言しないカタログでは復号しないこと"
             );
 
-            // cmaf packaging の保護された track は録画だけを行う
+            // cmaf packaging の保護された track も ClearKey で復号して再生する
             let mut cmaf_track = protected_video_track_entry();
             cmaf_track.packaging = MsfPackaging::Cmaf;
             let info = extract_video_info(
@@ -27354,8 +27714,36 @@ mod tests {
             .expect("保護された cmaf の track は購読対象に残ること");
             assert!(info.protected, "保護された track であること");
             assert!(
-                info.decryption.is_none(),
-                "cmaf の復号は対象外であるため録画だけを行うこと"
+                info.decodable(),
+                "cmaf も ClearKey で復号して再生できること"
+            );
+        }
+
+        /// 保護された cmaf は ClearKey で復号できるときだけ映像トラックとして選ぶこと
+        ///
+        /// 鍵が無い保護 cmaf は、同じ catalog に別の映像候補があればそちらへ進む必要がある。
+        #[test]
+        fn protected_cmaf_is_selected_only_when_clear_key_can_decrypt() {
+            let namespace = test_namespace("moq-example");
+            let (init, _) = protected_video_init();
+            let mut catalog = catalog_with(
+                &init,
+                vec![protection_entry(CmsfScheme::Cenc, CLEAR_KEY_SYSTEM_ID)],
+            );
+            let mut track = protected_video_track_entry();
+            track.packaging = MsfPackaging::Cmaf;
+            catalog.tracks.push(track);
+
+            let (info, _) = select_video_info(&catalog, &namespace, &[test_clear_key()]);
+            assert!(
+                info.expect("鍵がある保護 cmaf は選ぶこと").decodable(),
+                "鍵がある保護 cmaf は再生できること"
+            );
+
+            let (info, _) = select_video_info(&catalog, &namespace, &[]);
+            assert!(
+                info.is_none(),
+                "鍵が無い保護 cmaf は次の候補が無いため選ばないこと"
             );
         }
 
@@ -27482,6 +27870,7 @@ mod tests {
                 recorder: Some(&recorder_sender),
                 last_received_locations: &last_received_locations,
                 termination_tx: &termination_tx,
+                track_video_config: None,
             };
             let unsupported = LocmafUnsupportedTrack::new();
             let mut decoder =

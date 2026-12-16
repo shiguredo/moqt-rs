@@ -149,11 +149,11 @@ CENC の signaling を型として扱う。signaling に加えて、ライブ LO
 
 ライブラリは CENC の signaling を型として扱い、保護された track の購読可否は購読側が決める。moq-sub は次の判断をする。
 
-- 保護された LOCMAF の track を購読対象に含める。カタログの `contentProtectionRefIDs` と CMAF Header の `tenc.default_is_protected` の両方が保護を示す track だけを購読し、片方だけが保護を示す track と、`scheme` が `schm.scheme_type` と一致しない track は購読対象から外して英語の警告を 1 回出す。`scheme` の許容値は §4.1.1.3 の `cenc` / `cbcs` だけである
-- 保護された track は、`--clear-key` で一致する KID の鍵が渡されたときだけ復号して再生する。鍵が無い場合はデコーダを生成せず、フレームも送出せず、購読と `--mp4` 録画だけを行う
+- 保護された LOCMAF と cmaf の track を購読候補に含める。カタログの `contentProtectionRefIDs` と CMAF Header の `tenc.default_is_protected` の両方が保護を示す track だけを購読し、片方だけが保護を示す track と、`scheme` が `schm.scheme_type` と一致しない track は購読対象から外して英語の警告を 1 回出す。`scheme` の許容値は §4.1.1.3 の `cenc` / `cbcs` だけである
+- 保護された track は、`--clear-key` で一致する KID の鍵が渡されたときだけ復号して再生する。鍵が無い場合、LOCMAF はデコーダを生成せず、フレームも送出せず、購読と `--mp4` 録画だけを行い、cmaf は再生も録画もできないため次の候補へ進む
 - 復号するときは、`senc` / `saiz` / `saio` から得た per-sample の `iv` / `subsamples` を使って復号してからデコーダへ渡す。`--mp4` 録画は復号せず、暗号化情報を fragmented MP4 の moof にそのまま書き、`tenc` と sample entry (`Encv` / `Enca`) は CMAF Header の stsd をそのまま使う
 - `pssh` は CMAF Header のものだけを init segment に引き継ぐ。複数 track がある場合は box の bytes が同一のものだけを除いた和集合にする。カタログの `pssh` は Base64 文字列であり init segment の box と同一とは限らないため使わない
-- 録画する track に保護されたものが含まれる場合だけ fragmented MP4 にし、含まれない場合は非 fragmented MP4 の経路を変えない。fragmented MP4 に載せられるのは LOCMAF の track だけであり、`loc` packaging の track が混ざる場合はその track を録画対象から外す
+- 録画する track に保護されたものが含まれる場合だけ fragmented MP4 にし、含まれない場合は非 fragmented MP4 の経路を変えない。fragmented MP4 に載せられるのは LOCMAF の track だけであり、`loc` または `cmaf` packaging の track が混ざる場合はその track を録画対象から外す
 
 #### moq-pub の送信側の判断
 
@@ -213,7 +213,7 @@ moq-sub は cmaf packaging の映像 / 音声 track を購読し、デコード�
 - 表示時刻は、`prft` を読んでいない track では sample の DTS を init segment の `mdhd` の timescale でマイクロ秒に換算したメディア時刻とする。catalog の `timescale` は使わない。`prft` を読んだ track では `prft` の対応で壁時計へ換算する (「prft による壁時計の時刻」を参照)。
 - composition time offset (B フレーム) は対応範囲外である。0 でない sample を検出したら、その track を対応外にして以後の Object を破棄する。B フレームは CMSF の違反ではないため、session は閉じない。
 - `streamMapping` は cmaf が定義しないキーであるため解釈せず、group モードとして受信する (MSF-02 §5.2.5)。
-- `contentProtectionRefIDs` を持つ cmaf の track は購読しない。保護された cmaf の復号は対象外であり、再生も録画もできないためである (§4.1.2 / §4.2)。保護された locmaf の track は `--clear-key` があるときだけ復号して再生する。同じ catalog に同じ source の `loc` の track があればそちらを選ぶ。
+- `contentProtectionRefIDs` を持つ cmaf の track も購読候補にする。`--clear-key` に `tenc.default_KID` と一致する KID の鍵があり、scheme が `cenc` のときだけ sample を復号して再生する。鍵が無い cmaf は再生も録画もできないため次の候補へ進む。保護された locmaf の track は鍵が無くても暗号化されたまま録画できるため候補に残す (§4.1.2 / §4.2)。
 - cmaf は datagram 配送を禁止していないため、音声は subgroup stream と datagram の両方を受信する。映像の datagram には対応しない。
 
 ### prft による壁時計の時刻 (§3.3 / ISO/IEC 14496-12 §8.16.5)
@@ -260,7 +260,8 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 - ライブラリは locmaf の track に initRef を要求し、参照先を検証するが、CMAF Header の中身は検証しない。検証の詳細は CMSF 節の「cmaf / locmaf の track の initRef」を参照する
 - LOCMAF は `streamMapping` を定義しない (§5)。ライブラリは locmaf の track に `streamMapping` を要求せず、購読の可否にも使わない
 - DRM は CMSF の `contentProtections` / `contentProtectionRefIDs` で通知し、LOCMAF は catalog フィールドを追加しない (§5)
-- `msf::selection::is_locmaf_packaging` は `LOCMAF_VERSION` と一致する version を持つ locmaf の track だけを真にする。`locmaf_init_ref_is_inline` は `initRef` が `inline` の entry を指すかを返す。`select_track` は未対応の version を持つか `inline` 以外の `initRef` を持つ locmaf の track を候補から外し、カタログ順で最初に条件を満たす track を返す (`loc` の track が先にあればそちらが選ばれる)
+- `msf::selection::select_track_candidates` は未対応の version を持つか `inline` 以外の `initRef` を持つ locmaf の track を候補から外し、条件を満たす track をカタログ順に返す。`select_track` はその先頭を返す。`is_locmaf_packaging` は version 一致、`locmaf_init_ref_is_inline` は inline 参照かを判定する
+- 初期化や保護の判定で使えない track は呼び出し側の moq-sub が飛ばして次の候補へ進む
 
 ### Group / Object (§3, §7, §9)
 
@@ -346,7 +347,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 
 - `msf::catalog_builder` が publisher 側のカタログ組み立て (`build_catalog_json`) を持つ。サンプル側は送信だけを行う
 - `msf::receiver::MsfCatalogReceiver` が受信したカタログ Object の適用状態を持つ。Group / Object の配置規則と Location の重複・逆戻りの判定を 1 箇所に閉じる
-- `msf::selection` が loc / locmaf / cmaf の packaging、予約 role、namespace 継承、renderGroup と targetLatency の規則を持つ。保護された cmaf (`contentProtectionRefIDs` を持つ track) は選ばない
+- `msf::selection` が loc / locmaf / cmaf の packaging、予約 role、namespace 継承、renderGroup と targetLatency の規則を持つ。保護された cmaf (`contentProtectionRefIDs` を持つ track) も候補に含め、復号できるかどうかは呼び出し側が判定する
 - `msf::variant` が §4.3 の packaging 検証と §6.3 の switch point 判定を持つ
 - `msf::group` が GOP の境界 (`NEW_GROUP_REQUEST` を含む) と Group ID の採番規則を持つ
 
@@ -367,4 +368,4 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 ## 未対応
 
 - §9 / §10 (Log / Metrics track)：payload codec (`msf::log` / `msf::metrics`) は実装済み。publishTracks への配置、role の MUST ペア検証、example への統合は未実装
-- §4.4 (Content protection and encryption)：catalog の signaling と、ライブ LOCMAF の ClearKey / CENC による暗号化と復号を実装済みである。未実装なのは `cbcs`、VP8 の暗号化、ブラウザ EME、ライセンスサーバーである
+- §4.4 (Content protection and encryption)：catalog の signaling と、ライブ LOCMAF の ClearKey / CENC による暗号化と復号、保護された cmaf の ClearKey 復号を実装済みである。未実装なのは `cbcs`、VP8 の暗号化、cmaf の暗号化、ブラウザ EME、ライセンスサーバーである

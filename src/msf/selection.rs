@@ -13,8 +13,9 @@
 //!
 //! draft-ietf-moq-cmsf-01 §3 (CMAF packaging) は packaging 値 `cmaf` を追加する。`cmaf` の
 //! track は CMAF Header を initRef の initDataList entry で運ぶため、`initRef` の解決と
-//! ヘッダの検査は呼び出し側が行う。CENC で保護された `cmaf` の track は、この実装が復号を
-//! 行わないため選択の述語で除外する (`locmaf` は録画だけを目的に購読するため除外しない)。
+//! ヘッダの検査は呼び出し側が行う。CENC で保護された `cmaf` の track も購読候補にする。
+//! 保護の有無、復号できるかどうかは呼び出し側が track ごとに検査し、復号できない保護
+//! `cmaf` は次の候補へ進む。
 //!
 //! Sans I/O である。コーデックの対応可否は呼び出し側の述語で受け取り、I/O も時刻も持たない。
 
@@ -187,38 +188,30 @@ pub fn role_allows_audio(track: &MsfTrack) -> bool {
     }
 }
 
-/// 指定の種別として購読する最初の track を選ぶ
+/// 指定の種別として購読できる track をカタログの順に返す
 ///
 /// media として購読できる packaging ([`is_supported_media_packaging`]) と予約 role を満たし、
-/// codec が種別に合い、かつ `supported` が真を返す最初の track を返す。`supported` は
+/// codec が種別に合い、かつ `supported` が真を返す track を順に返す。`supported` は
 /// 呼び出し側のデコーダが扱える codec かを表す述語である (ライブラリは特定のコーデック実装に
 /// 依存しない)。
 ///
-/// `locmaf` の track は購読できる版のときだけ候補になる。保護された `locmaf` の track も
-/// 候補になるため、保護の判定と録画の可否は呼び出し側が決める。同じ source を `loc` でも
-/// 提供しているカタログでは、`locmaf` の track が版または `initRef` の理由で除外されても
-/// `loc` の track が選ばれる。保護の判定は選択後に行うため、その理由で除外された場合は
-/// 次の候補に戻らない。
-///
-/// `cmaf` の track は CENC で保護されていれば候補にしない。この実装は CENC の復号を行わず、
-/// 保護された `cmaf` は再生も録画もできないためである (draft-ietf-moq-cmsf-01 §4.2)。
-/// 除外した場合は同じ catalog の `loc` の track が次の候補になる。
-pub fn select_track(
-    catalog: &MsfCatalog,
+/// `locmaf` の track は購読できる版のときだけ候補になる。保護された track も候補になる
+/// ため、保護の判定と録画の可否は呼び出し側が決める。同じ source を `loc` でも提供している
+/// カタログでは、`locmaf` の track が版または `initRef` の理由で除外されても `loc` の
+/// track が候補に残る。保護の判定など、カタログだけでは決まらない理由で候補を外す場合は、
+/// 呼び出し側がこの反復を続けて次の候補を選ぶ。
+pub fn select_track_candidates<'a>(
+    catalog: &'a MsfCatalog,
     role: TrackRole,
-    supported: impl Fn(&str) -> bool,
-) -> Option<&MsfTrack> {
-    catalog.tracks.iter().find(|track| {
+    supported: impl Fn(&str) -> bool + 'a,
+) -> impl Iterator<Item = &'a MsfTrack> + 'a {
+    catalog.tracks.iter().filter(move |track| {
         is_supported_media_packaging(track)
             // `locmaf` の CMAF Header は `initRef` でしか得られない。参照先が `inline` の
             // entry でない track は購読できないため候補から外し、同じ source の `loc` が
             // あればそちらを選べるようにする (draft-einarsson-moq-locmaf-02 §5 / §6)。
             && (!matches!(track.packaging, MsfPackaging::Locmaf)
                 || locmaf_init_ref_is_inline(catalog, track))
-            // cmaf の CENC は復号の範囲外である。保護された cmaf を選ぶと再生も録画も
-            // できないため、選択の段階で除外して同じ catalog の `loc` へ戻す
-            // (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)
-            && !(is_cmaf_packaging(track) && track.content_protection_ref_ids.is_some())
             && match role {
                 TrackRole::Video => role_allows_video(track),
                 TrackRole::Audio => role_allows_audio(track),
@@ -230,6 +223,19 @@ pub fn select_track(
                 }) && supported(codec)
             })
     })
+}
+
+/// 指定の種別として購読する最初の track を選ぶ
+///
+/// [`select_track_candidates`] の先頭を返す。保護された track も候補になるため、保護の
+/// 判定や初期化データの解決で候補を外す場合は、呼び出し側が [`select_track_candidates`]
+/// を反復して次の候補を選ぶ。
+pub fn select_track<'a>(
+    catalog: &'a MsfCatalog,
+    role: TrackRole,
+    supported: impl Fn(&str) -> bool + 'a,
+) -> Option<&'a MsfTrack> {
+    select_track_candidates(catalog, role, supported).next()
 }
 
 /// カタログの track から、購読する track の `targetLatency` (ミリ秒) を求める
@@ -275,6 +281,7 @@ mod tests {
     use super::*;
     use alloc::string::ToString;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     /// テスト用の track を作る
     fn track(
@@ -605,25 +612,40 @@ mod tests {
         assert!(is_cmaf_packaging(selected), "cmaf packaging として選ぶこと");
     }
 
-    /// 保護された cmaf を除外し、同じ source の loc を選ぶこと
+    /// 保護された cmaf も購読候補に含めること
     ///
-    /// CENC の復号はこの実装の範囲外である。`cmaf` の track に `contentProtectionRefIDs` が
-    /// ある場合は選択の段階で除外し、同じ catalog の `loc` の track を選ぶ
+    /// ClearKey の CENC を復号できるため、保護された cmaf を選択の述語では除外しない。
+    /// 保護の判定と鍵の有無による再生可否は呼び出し側が決める
     /// (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。
     #[test]
-    fn selection_falls_back_to_loc_when_the_cmaf_track_is_protected() {
+    fn selection_accepts_a_protected_cmaf_track() {
         let mut catalog = MsfCatalog::new();
         let index = push_cmaf_track(&mut catalog, "video", "video", "av01.0.08M.08");
         catalog.tracks[index].content_protection_ref_ids = Some(vec!["drm".to_string()]);
+        let selected =
+            select_track(&catalog, TrackRole::Video, |_| true).expect("保護された cmaf を選ぶこと");
+        assert_eq!(selected.name, "video");
+        assert!(is_cmaf_packaging(selected));
+    }
+
+    /// カタログ順に候補を返し、呼び出し側が次の候補を選べること
+    ///
+    /// 先頭の track が初期化や保護の判定で使えない場合に、次の候補へ進めるようにする。
+    #[test]
+    fn candidates_keep_the_catalog_order() {
+        let mut catalog = MsfCatalog::new();
+        let first = push_cmaf_track(&mut catalog, "video-cmaf", "video", "av01.0.08M.08");
+        catalog.tracks[first].content_protection_ref_ids = Some(vec!["drm".to_string()]);
         catalog.tracks.push(track(
             "video-loc",
             MsfPackaging::Loc,
             Some("video"),
             Some("av01.0.08M.08"),
         ));
-        let selected = select_track(&catalog, TrackRole::Video, |_| true).expect("loc を選ぶこと");
-        assert_eq!(selected.name, "video-loc");
-        assert!(is_loc_packaging(selected));
+        let names: Vec<&str> = select_track_candidates(&catalog, TrackRole::Video, |_| true)
+            .map(|track| track.name.as_str())
+            .collect();
+        assert_eq!(names, ["video-cmaf", "video-loc"]);
     }
 
     /// render group が同じ track の targetLatency を使うこと

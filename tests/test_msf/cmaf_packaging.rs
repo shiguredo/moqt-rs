@@ -44,6 +44,38 @@ fn cmaf_packaging_str_roundtrip() {
     );
 }
 
+/// Shaka Player が受け付ける旧称 `chunk-per-object` を cmaf として decode すること
+///
+/// CMSF-01 が定義する値は `cmaf` だけである。旧称で公開されたカタログも再生できるよう、
+/// decode では cmaf と同じ packaging として扱い、encode では `cmaf` に正規化する。
+#[test]
+fn chunk_per_object_is_decoded_as_cmaf() {
+    let json = br#"{
+            "version": "draft-02",
+            "tracks": [{"name": "v", "packaging": "chunk-per-object", "isLive": true, "initRef": "i1"}],
+            "initDataList": [{"id": "i1", "type": "inline", "data": "AAEC"}]
+        }"#;
+    let doc = MsfCatalogDocument::decode(json, shiguredo_moqt::msf::MsfCompression::None)
+        .expect("旧称 chunk-per-object のカタログが decode できること");
+    let MsfCatalogDocument::Full(catalog) = &doc else {
+        panic!("完全カタログとして decode されること");
+    };
+    assert_eq!(
+        catalog.tracks[0].packaging,
+        MsfPackaging::Cmaf,
+        "chunk-per-object を cmaf として扱うこと"
+    );
+
+    let encoded = doc
+        .encode(shiguredo_moqt::msf::MsfCompression::None)
+        .expect("chunk-per-object のカタログが encode できること");
+    let text = String::from_utf8(encoded).expect("encode の出力は UTF-8 であること");
+    assert!(
+        text.contains("\"packaging\":\"cmaf\"") && !text.contains("chunk-per-object"),
+        "旧称を cmaf に正規化して出力すること: {text}"
+    );
+}
+
 #[test]
 fn cmaf_catalog_roundtrip_with_sap_starting_types() {
     // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): cmaf の track では

@@ -16,7 +16,7 @@ MP4 ファイルを入力にするのではなく、通常の配信経路の中�
 - 音声は full-sample 暗号化、映像はコーデックごとの単位で subsample 暗号化する (H.264 / H.265 は NAL 単位、AV1 はタイル単位、VP9 はフレーム単位)
 - 映像の対応コーデックは H.264 / H.265 / AV1 / VP9 とする (VP8 は除く)
 - 暗号化と復号は新しい共有クレート `crates/moq-cenc` に置く
-- `moq-sub` は保護された LOCMAF の track を復号して再生する
+- `moq-sub` は保護された LOCMAF と cmaf の track を復号して再生する (cmaf は `--clear-key` があるときだけ購読候補にする)
 - `--drm` は追加しない。既存の `--drm-system` は入力の保護方式を表すため、出力の暗号化と混ぜない
 
 ## 実装状況
@@ -25,7 +25,8 @@ MP4 ファイルを入力にするのではなく、通常の配信経路の中�
 - `moq-pub` のライブ LOCMAF は実装済みである。`--packaging locmaf` と `--clear-key` を追加し、カメラ / 疑似キャプチャ / `--input-mp4` / `--input-mp4-reencode` から `LocmafChunk` を組み立てる
 - 映像は H.264 / H.265 / AV1 / VP9 の subsample、音声は full-sample で暗号化する。保護された sample entry と `pssh` を持つ init segment をカタログの inline の `initDataList` に載せ、`contentProtections` と `contentProtectionRefIDs` も組み立てる
 - `moq-sub` の保護 LOCMAF の復号は実装済みである。`--clear-key KID:KEY` を繰り返し指定でき、`tenc.default_KID` に一致する鍵で映像の subsample と音声の full-sample を復号して再生する。復号は codec に依存せず、`senc` の subsample map だけで動く。復号した sample は録画に使わず、録画は暗号化されたまま fragmented MP4 に書く
-- `cbcs`、VP8 の暗号化、ブラウザ EME、ライセンスサーバー、LOC から CMAF へのゲートウェイは未実装である
+- `moq-sub` の保護 cmaf の ClearKey 復号は実装済みである。鍵が一致する cmaf は sample を復号して再生し、鍵が無い cmaf は次の購読候補へ進む。moq-pub の cmaf 暗号化は未実装である
+- `cbcs`、VP8 の暗号化、cmaf の暗号化、ブラウザ EME、ライセンスサーバー、LOC から CMAF へのゲートウェイは未実装である
 
 ## 全体像
 
@@ -359,17 +360,18 @@ VP8 / VP9 binding は VP8 も subsample 暗号化の対象と書くが、VP8 の
 
 ### 鍵の照合
 
-`moq-sub` は保護された LOCMAF の track について、次のすべてを満たすときだけ復号する。
+`moq-sub` は保護された LOCMAF と cmaf の track について、次のすべてを満たすときだけ復号する。
 判定は `resolve_clear_key_decryption` が 1 箇所で行う。
 
-- packaging が `locmaf` である (cmaf packaging の復号は対象外)
+- packaging が `locmaf` または `cmaf` である
 - カタログの `contentProtections` に ClearKey の system ID がある
 - `tenc.scheme_type` が `cenc` である
 - `tenc` が constant IV を持たず、per-sample IV の大きさが 8 バイトまたは 16 バイトである
 - 保護された映像 sample entry が `avc1` / `hvc1` / `hev1` を内側に持ち、そこから `avcC` / `hvcC` を取り出せる (AV1 / VP9 はこれらの box を持たないため対象外)
 - `tenc.default_kid` に対応する鍵が `--clear-key` で渡されている
 
-条件を満たさない場合は、従来どおり購読と録画だけを行い、再生しない。
+条件を満たさない場合、LOCMAF は従来どおり購読と録画だけを行い再生しない。cmaf は再生も
+録画もできないため、次の購読候補へ進む。
 `cbcs` の track は復号せず、理由を 1 回だけ警告する。
 `avc1` / `hvc1` / `hev1` の `encv` から `avcC` / `hvcC` を取り出せない track も、デコーダを初期化できないため再生せず、理由を 1 回だけ警告する。
 

@@ -546,6 +546,10 @@ impl MsfPackaging {
             "moqmetrics" => Ok(Self::MoqMetrics),
             "catalog" => Ok(Self::Catalog),
             "cmaf" => Ok(Self::Cmaf),
+            // Shaka Player は CMSF の旧称 `chunk-per-object` を cmaf として扱う。仕様上の
+            // 値は `cmaf` だけだが、旧称で公開されたカタログも同じ packaging として
+            // decode し、encode は `cmaf` に正規化する
+            "chunk-per-object" => Ok(Self::Cmaf),
             "locmaf" => Ok(Self::Locmaf),
             other => Err(MessageError::InvalidCatalog(format!(
                 "unknown packaging value '{other}'"

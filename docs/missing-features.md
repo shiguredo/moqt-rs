@@ -90,7 +90,7 @@ C4M draft-02 の `moqt` クレームの map 化と未知キーの fail-closed、
 | `PRIOR_GROUP_ID_GAP` | `ObjectProperties::prior_group_id_gap` | §10.8 / MSF §6.1 | moq-pub は前回の Group ID を永続化しないため gap を宣言できない (SHOULD の前提を満たさない) |
 | `END_OF_GROUP` | Subgroup Header / Object Datagram のフラグ | §11.2.1 / §11.3.1 | moq-pub は常に false を送る。音声は 1 Group = 1 Object のため、終端を早期に通知できない |
 | `publishTracks` | `MsfCatalog::publish_tracks` | MSF §5.1.5 / §5.6.17 | 逆方向 track (Log / Metrics) を告知できず、QoE メトリクスの返送経路が無い |
-| `track-property` 型 entry と loc の `initRef` 読み取り | `MsfInitDataKind::TrackProperty`、`MsfTrack::init_ref` | MSF §5.1.7 / §5.2.14 / §12.2 | moq-pub は loc に `object-property` の initRef を載せ、moq-sub は loc では読まず in-band の Video / Audio Config を使う。cmaf / locmaf は inline entry を使い、`track-property` 未使用 |
+| `track-property` 型 entry と loc の `initRef` 読み取り | `MsfInitDataKind::TrackProperty`、`MsfTrack::init_ref` | MSF §5.1.7 / §5.2.14 / §12.2 | moq-sub は loc の initRef を読まず、Video Config は Track Property 0x0D をフォールバックに使う。cmaf / locmaf は inline entry を使い、`track-property` 型の initData は未使用 |
 | SAP starting type と SAP Type timeline | `MsfTrack` / `MsfCloneTrack` の `max_grp_sap_starting_type` / `max_obj_sap_starting_type`、`CmsfSapTypeRecord` / `CMSF_SAP_TYPE_EVENT_TYPE` と `MsfEventTimeline` との相互変換 | CMSF-01 §3.5.2 / §3.6 | moq-pub は設定せず、moq-sub も参照しない。SAP Type timeline の発行と購読もしない |
 | `buffers` / `maxGopDuration` / `maxGroupDuration` | `MsfBuffers` / `MsfTrack` | MSF §5.2.10 / §5.2.25 / §5.2.26 | moq-pub は宣言するが moq-sub は読まない。バッファ下限 / 上限の指示が再生に反映されない |
 | `altGroup` | `MsfTrack::alt_group` | MSF §5.2.13 / §4.2 | 品質切替 (ABR) の告知も選択もできない |
@@ -308,11 +308,11 @@ publisher 起点 data stream を破棄対象へ移し、`SessionEvent::StopSendi
 ### 5.8 メディアの FETCH に応答しない
 
 FETCH に応答するのは catalog track だけで、映像 / 音声の FETCH は `DOES_NOT_EXIST` で
-拒否する (`crates/moq-pub/src/pipeline.rs`)。fill fetch も catalog のみで、
-映像 / 音声は reset する (`pipeline.rs`)。
+拒否する (`crates/moq-pub/src/pipeline.rs`)。一方、SUBSCRIBE に起源を持つ fill fetch
+stream には、catalog に加えて映像 / 音声も `MediaCache` から応答する。fill fetch は
+`FETCH_HEADER` の後に fill range の Object と End of Range を書いて FIN で閉じる。
 draft-23 §3.2 は FETCH を「過去の Object を取得する」機構として定義しており、
-publisher が保持していれば応答できる。現状はメディアを保持もしないため、
-subscriber は途中参加より前の Group を取得できない。
+publisher が保持していれば応答できる。通常のメディア FETCH は未対応のままである。
 
 ### 5.9 REQUEST_UPDATE の扱いが限定的
 
@@ -423,9 +423,10 @@ moq-sub は `authInfo` を参照せず (grep で 0 件)、track ごとの認可�
 
 トラックを選ぶ条件は codec の一致、予約 role、`packaging` (§5.2.4) の種別である。`loc` / `locmaf` /
 `cmaf` 以外の packaging (`mediatimeline` / `eventtimeline` / `moqlog` / `moqmetrics`) の track は
-選ばない。cmaf の track は `contentProtectionRefIDs` を持つ場合に選ばない (CMSF-01 §4.1.2)。
-一方、`isLive` (§5.2.8) は判定せず、`isLive=false` の track も live と同じ経路で購読する
-(4.2 も参照)。
+選ばない。保護された cmaf の track は `contentProtectionRefIDs` を持つが、選択の述語では
+除外せず、ClearKey で復号できる場合だけ購読する (CMSF-01 §4.1.2)。選択した track の
+初期化に失敗した場合は次の候補へ進む。一方、`isLive` (§5.2.8) は判定せず、`isLive=false` の
+track も live と同じ経路で購読する (4.2 も参照)。
 
 ### 6.6 GOAWAY によるセッション移行
 

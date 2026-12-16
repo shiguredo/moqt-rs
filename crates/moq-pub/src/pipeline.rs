@@ -86,7 +86,8 @@ use crate::stream_writer::SubgroupWriter;
 use tokio_moq::error::TransportError;
 use tokio_moq::error::session_error_code;
 use tokio_moq::moqt_client::{
-    ClientEvent, DataPlaneHandle, IncomingRequest, MoqtClient, ObjectFilterOutcome,
+    ClientEvent, DataPlaneHandle, FetchResponseWriter, IncomingRequest, MoqtClient,
+    ObjectFilterOutcome,
 };
 use tokio_moq::transport::{self, StreamHandle};
 use tokio_moq::webtransport::WtSessionState;
@@ -6018,82 +6019,17 @@ async fn handle_publisher_session_event(
             start,
             end,
         } => {
-            // draft-ietf-moq-transport-23 §3.4 (Fill Semantics) / §3.4.1:
-            // FILL_PARAMETERS 付き SUBSCRIBE / REQUEST_UPDATE を受けた publisher は
-            // uni stream を開き、起因メッセージの Request ID を載せた FETCH_HEADER に
-            // 続けて fill range の Object を送り、FIN で閉じる (FETCH_OK は送らない)。
-            // 応答できない場合は FETCH_HEADER の直後で reset して失敗を伝える
-            // (無応答にすると peer が fill を待ち続ける)
-            match context
-                .client
-                .subscription_track_name(subscription_request_id)
-            {
-                Some(track) if track == MSF_CATALOG_TRACK_NAME => {
-                    // 送るのは現在のカタログ Object 1 つだけである。これが fill range に
-                    // 入らない場合 (過去 Group だけを指す range など) は応答できないため
-                    // reset で失敗を伝える
-                    let Some(location) = context.catalog.publication.location else {
-                        // カタログ未確定 (cmaf の確定前) は Largest Object が無い
-                        tracing::info!(
-                            "Rejecting catalog fill fetch before the catalog is published: request_id={request_id}"
-                        );
-                        reject_fill_fetch(context.client, request_id).await;
-                        return Ok(false);
-                    };
-                    let Some(catalog_json) = context.catalog.json() else {
-                        tracing::info!(
-                            "Rejecting catalog fill fetch without a catalog JSON: request_id={request_id}"
-                        );
-                        reject_fill_fetch(context.client, request_id).await;
-                        return Ok(false);
-                    };
-                    if location < start || location > end {
-                        tracing::info!(
-                            "Rejecting catalog fill fetch outside the requested range: request_id={request_id}, location={:?}",
-                            location,
-                        );
-                        reject_fill_fetch(context.client, request_id).await;
-                    } else if let Err(e) = context
-                        .client
-                        .send_fill_fetch_response(
-                            request_id,
-                            location.group_id,
-                            location.object_id,
-                            catalog_json,
-                            CATALOG_PUBLISHER_PRIORITY,
-                        )
-                        .await
-                    {
-                        // 失敗しても publisher は停止しない。Terminated / 回収済みの
-                        // subscription は通常の失敗条件である (§3.4.1)
-                        tracing::warn!(
-                            "Failed to serve catalog fill fetch (request_id={request_id}): {e}"
-                        );
-                    } else {
-                        tracing::info!(
-                            "Served catalog fill fetch (request_id={request_id}, group={})",
-                            location.group_id,
-                        );
-                    }
-                }
-                Some(track) => {
-                    // moq-pub はカタログ以外の fill range を判定できないため、
-                    // FETCH_HEADER の直後で reset する (§3.4.1)。
-                    // video / audio への FILL_PARAMETERS 付き SUBSCRIBE もここへ来る
-                    tracing::warn!(
-                        "Rejecting fill fetch for an unsupported track: track={}",
-                        String::from_utf8_lossy(&track),
-                    );
-                    reject_fill_fetch(context.client, request_id).await;
-                }
-                None => {
-                    // subscription を引けない経路 (回収済みなど) も reset で伝える
-                    tracing::warn!(
-                        "Rejecting fill fetch for an unresolved subscription: request_id={request_id}",
-                    );
-                    reject_fill_fetch(context.client, request_id).await;
-                }
-            }
+            serve_fill_fetch_stream(
+                context.client,
+                context.config,
+                context.catalog,
+                context.media_cache,
+                request_id,
+                subscription_request_id,
+                start,
+                end,
+            )
+            .await?;
             Ok(false)
         }
         _ => Ok(false),
@@ -10455,6 +10391,237 @@ async fn serve_media_fetch(
     Ok(())
 }
 
+/// FILL_PARAMETERS 付き購読のために開かれた fill fetch stream に応答する
+///
+/// draft-ietf-moq-transport-23 §3.4 (Fill Semantics) / §3.4.1 (Opening and Closing Fill
+/// Fetch Streams): FILL_PARAMETERS 付き SUBSCRIBE / REQUEST_UPDATE を処理した publisher は、
+/// 起因メッセージの Request ID を載せた FETCH_HEADER に続けて fill range の Object を書き、
+/// FIN で閉じる。FETCH_OK は送らない。応答できない場合は FETCH_HEADER の直後で reset して
+/// 失敗を伝える (無応答にすると peer が fill を待ち続ける)。
+///
+/// カタログは従来どおり現在のカタログ Object 1 つだけを返し、映像 / 音声は
+/// [`MediaCache::plan`] が決めた fill range の Object と End of Range を返す。
+/// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fill fetch stream の応答に必要な要求と配信状態をまとめて渡すため"
+)]
+async fn serve_fill_fetch_stream(
+    client: &mut MoqtClient,
+    config: &Config,
+    catalog: &CatalogState,
+    media_cache: &mut MediaCache,
+    request_id: u64,
+    subscription_request_id: u64,
+    start: Location,
+    end: Location,
+) -> Result<()> {
+    match client.subscription_track_name(subscription_request_id) {
+        Some(track) if track == MSF_CATALOG_TRACK_NAME => {
+            // 送るのは現在のカタログ Object 1 つだけである。これが fill range に
+            // 入らない場合 (過去 Group だけを指す range など) は応答できないため
+            // reset で失敗を伝える
+            let Some(location) = catalog.publication.location else {
+                // カタログ未確定 (cmaf の確定前) は Largest Object が無い
+                tracing::info!(
+                    "Rejecting catalog fill fetch before the catalog is published: request_id={request_id}"
+                );
+                reject_fill_fetch(client, request_id).await;
+                return Ok(());
+            };
+            let Some(catalog_json) = catalog.json() else {
+                tracing::info!(
+                    "Rejecting catalog fill fetch without a catalog JSON: request_id={request_id}"
+                );
+                reject_fill_fetch(client, request_id).await;
+                return Ok(());
+            };
+            if location < start || location > end {
+                tracing::info!(
+                    "Rejecting catalog fill fetch outside the requested range: request_id={request_id}, location={:?}",
+                    location,
+                );
+                reject_fill_fetch(client, request_id).await;
+            } else if let Err(e) = client
+                .send_fill_fetch_response(
+                    request_id,
+                    location.group_id,
+                    location.object_id,
+                    catalog_json,
+                    CATALOG_PUBLISHER_PRIORITY,
+                )
+                .await
+            {
+                // 失敗しても publisher は停止しない。Terminated / 回収済みの
+                // subscription は通常の失敗条件である (§3.4.1)
+                tracing::warn!("Failed to serve catalog fill fetch (request_id={request_id}): {e}");
+            } else {
+                tracing::info!(
+                    "Served catalog fill fetch (request_id={request_id}, group={})",
+                    location.group_id,
+                );
+            }
+        }
+        Some(track) => {
+            // SUBSCRIBE は配信中の track だけを受理しているが、namespace の一致も含めて
+            // published_track で改めて照合する。映像 / 音声以外は MediaCache に
+            // 対応する保持が無いため reset する (§3.4.1)
+            match published_track(config, &config.namespace, &track) {
+                Some(PublishedTrack::Video | PublishedTrack::Audio) => {
+                    serve_media_fill_fetch(
+                        client,
+                        config,
+                        media_cache,
+                        request_id,
+                        subscription_request_id,
+                        &track,
+                        start,
+                        end,
+                    )
+                    .await?;
+                }
+                _ => {
+                    tracing::warn!(
+                        "Rejecting fill fetch for an unsupported track: track={}",
+                        String::from_utf8_lossy(&track),
+                    );
+                    reject_fill_fetch(client, request_id).await;
+                }
+            }
+        }
+        None => {
+            // subscription を引けない経路 (回収済みなど) も reset で伝える
+            tracing::warn!(
+                "Rejecting fill fetch for an unresolved subscription: request_id={request_id}",
+            );
+            reject_fill_fetch(client, request_id).await;
+        }
+    }
+    Ok(())
+}
+
+/// 映像 / 音声 track の fill fetch stream に応答する
+///
+/// fill fetch stream は FETCH_OK を送らず、FETCH_HEADER の後に [`FetchPlan::entries`] が
+/// 決めた Object と End of Range を書いて FIN で閉じる (draft-ietf-moq-transport-23
+/// §3.4 / §3.4.1)。FETCH では REQUEST_ERROR で拒否する `NoPublishedObjects` と
+/// `UnsupportedGroupOrder` は、fill fetch stream に REQUEST_ERROR が無いため reset で
+/// 伝える。空 range は FETCH_HEADER だけを書いて FIN (FETCH の空応答と同じ本文)、
+/// `AllUnknown` は End of Unknown Range を書いて FIN にする (§3.2.1 / §3.2.2)。
+///
+/// GROUP_ORDER は購読の値を解決する。`FILL_PARAMETERS` 内側の GROUP_ORDER で上書きできる
+/// (draft-ietf-moq-transport-23 §9.19.8) が、`SessionEvent::OpenFillFetchStream` は
+/// 解決後の GROUP_ORDER を運ばないため、ここでは購読の GROUP_ORDER だけを使う。
+/// 降順は FETCH と同様に昇順で返さず reset する。
+/// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "media の fill fetch 応答に必要な要求と保持状態をまとめて渡すため"
+)]
+async fn serve_media_fill_fetch(
+    client: &mut MoqtClient,
+    config: &Config,
+    media_cache: &mut MediaCache,
+    request_id: u64,
+    subscription_request_id: u64,
+    track_name: &[u8],
+    start: Location,
+    end: Location,
+) -> Result<()> {
+    let group_order = client.subscription_group_order(subscription_request_id);
+    let plan = media_cache.plan(&config.namespace, track_name, group_order, start, end);
+    tracing::debug!(
+        "Media fill fetch plan selected: request_id={request_id}, track={}, start={start:?}, \
+         end={end:?}, plan={}",
+        String::from_utf8_lossy(track_name),
+        fetch_plan_kind(&plan),
+    );
+    match &plan {
+        FetchPlan::NoPublishedObjects => {
+            tracing::warn!(
+                "Rejecting fill fetch for a track without published objects: request_id={request_id}, track={}",
+                String::from_utf8_lossy(track_name),
+            );
+            reject_fill_fetch(client, request_id).await;
+        }
+        FetchPlan::UnsupportedGroupOrder => {
+            tracing::warn!(
+                "Rejecting fill fetch with an unsupported group order (request_id={request_id}, track={})",
+                String::from_utf8_lossy(track_name),
+            );
+            reject_fill_fetch(client, request_id).await;
+        }
+        FetchPlan::EmptyRange => {
+            // FETCH は FETCH_OK と FETCH_HEADER だけの stream を返す。fill fetch stream は
+            // FETCH_OK を送らないため、FETCH_HEADER だけを書いて FIN で閉じる
+            let result = async {
+                let writer = client.open_fill_fetch_response(request_id).await?;
+                writer.finish().await
+            }
+            .await
+            .map_err(Error::from);
+            log_media_fill_fetch_result(result, request_id, track_name, None, start, end);
+        }
+        FetchPlan::AllUnknown { .. } | FetchPlan::Serve { .. } => {
+            let entries = plan.entries();
+            let result = async {
+                let mut writer = client.open_fill_fetch_response(request_id).await?;
+                write_fetch_response_entries(&mut writer, &entries).await?;
+                writer.finish().await
+            }
+            .await
+            .map_err(Error::from);
+            log_media_fill_fetch_result(
+                result,
+                request_id,
+                track_name,
+                Some(entries.len()),
+                start,
+                end,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 映像 / 音声の fill fetch stream 応答結果をログに残す
+///
+/// 送信失敗で publisher を停止しない。peer による fill fetch stream の cancel /
+/// Terminated / 回収済みの subscription は通常の失敗条件である (§3.4.1)。
+fn log_media_fill_fetch_result(
+    result: Result<()>,
+    request_id: u64,
+    track_name: &[u8],
+    entry_count: Option<usize>,
+    start: Location,
+    end: Location,
+) {
+    match result {
+        Ok(()) => match entry_count {
+            Some(entries) => {
+                tracing::info!(
+                    "Served media fill fetch (request_id={request_id}, track={}, entries={entries}, \
+                     start={start:?}, end={end:?})",
+                    String::from_utf8_lossy(track_name),
+                );
+            }
+            None => {
+                tracing::info!(
+                    "Served media fill fetch with an empty range (request_id={request_id}, track={}, \
+                     start={start:?}, end={end:?})",
+                    String::from_utf8_lossy(track_name),
+                );
+            }
+        },
+        Err(e) => {
+            tracing::warn!(
+                "Failed to serve media fill fetch (request_id={request_id}, track={}): {e}",
+                String::from_utf8_lossy(track_name),
+            );
+        }
+    }
+}
+
 /// FETCH_OK を返し、entry を 1 本の応答 stream に書いて FIN する
 ///
 /// entry の並びは [`FetchPlan::entries`] が決める。End of Range は位置に意味を持つ
@@ -10480,6 +10647,25 @@ async fn serve_fetch_entries(
         )
         .await?;
     let mut writer = client.open_fetch_response(request_id).await?;
+    write_fetch_response_entries(&mut writer, entries).await?;
+    writer.finish().await?;
+    tracing::info!(
+        "Served media FETCH (request_id={request_id}, track={}, entries={}, end={end_location:?})",
+        String::from_utf8_lossy(track_name),
+        entries.len(),
+    );
+    Ok(())
+}
+
+/// [`FetchResponseWriter`] に Object と End of Range の entry を順に書く
+///
+/// FETCH 応答と fill fetch stream で、保持 Object の properties の有無と End of Range の
+/// 書き方を同じにするために共通化する (draft-ietf-moq-transport-23 §3.4.1 / §11.4.2)。
+/// entry の並びは [`FetchPlan::entries`] が決める。
+async fn write_fetch_response_entries(
+    writer: &mut FetchResponseWriter,
+    entries: &[FetchResponseEntry<'_>],
+) -> std::result::Result<(), TransportError> {
     for entry in entries {
         match entry {
             FetchResponseEntry::NonExistent(location) => {
@@ -10514,12 +10700,6 @@ async fn serve_fetch_entries(
             }
         }
     }
-    writer.finish().await?;
-    tracing::info!(
-        "Served media FETCH (request_id={request_id}, track={}, entries={}, end={end_location:?})",
-        String::from_utf8_lossy(track_name),
-        entries.len(),
-    );
     Ok(())
 }
 
@@ -15667,13 +15847,15 @@ mod tests {
         use std::path::{Path, PathBuf};
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+        use shiguredo_moqt::error::STREAM_INTERNAL_ERROR;
         use shiguredo_moqt::locmaf::{LocmafHeaderKind, LocmafTrexDefaults};
         use shiguredo_moqt::message::{
             ControlMessage, Publish, RequestError, RequestOk, Subscribe, SubscribeOk,
         };
         use shiguredo_moqt::message_parameter::{
-            LocationFilter, MessageParameter, MessageParameterValue, PARAM_GROUP_ORDER,
-            PARAM_LOCATION_FILTER, PARAM_NEW_GROUP_REQUEST, PARAM_PAUSED, PARAM_SUBGROUP_FILTER,
+            LocationFilter, MessageParameter, MessageParameterValue, PARAM_FILL_PARAMETERS,
+            PARAM_GROUP_ORDER, PARAM_LOCATION_FILTER, PARAM_NEW_GROUP_REQUEST, PARAM_PAUSED,
+            PARAM_SUBGROUP_FILTER,
         };
         use shiguredo_moqt::msf::{CmsfDrmUrl, MsfCatalogDocument, MsfCompression};
         use shiguredo_moqt::session::types::RequestStreamEnd;
@@ -16067,6 +16249,28 @@ mod tests {
             })
         }
 
+        /// FILL_PARAMETERS 1 件だけを持つ Message Parameters を組み立てる
+        fn fill_parameters(inner: MessageParameters) -> MessageParameters {
+            one_parameter(MessageParameter {
+                param_type: PARAM_FILL_PARAMETERS,
+                value: MessageParameterValue::FillParameters(inner),
+            })
+        }
+
+        /// 内側に LOCATION_FILTER 1 件だけを持つ FILL_PARAMETERS を組み立てる
+        fn fill_location_filter_parameters(filter: LocationFilter) -> MessageParameters {
+            fill_parameters(location_filter_parameters(filter))
+        }
+
+        /// 外側パラメータに、指定の LOCATION_FILTER を内側に持つ FILL_PARAMETERS を追加する
+        fn with_fill_location_filter(
+            mut outer: MessageParameters,
+            inner_filter: LocationFilter,
+        ) -> MessageParameters {
+            outer.merge_from(&fill_location_filter_parameters(inner_filter));
+            outer
+        }
+
         /// PAUSED だけを持つ Message Parameters を組み立てる
         fn paused_parameters(paused: u8) -> MessageParameters {
             one_parameter(MessageParameter {
@@ -16204,24 +16408,30 @@ mod tests {
                 config: &Config,
                 request: IncomingRequest,
             ) -> Result<Option<AcceptedPeerSubscribe>> {
+                let catalog = self.catalog_state();
                 serve_peer_request(
                     client,
                     request,
                     config,
-                    &CatalogState {
-                        context: test_catalog_context(),
-                        publication: CatalogPublication::initial(
-                            5,
-                            self.catalog_json.clone(),
-                            self.catalog_location,
-                        ),
-                    },
+                    &catalog,
                     &mut self.gop_tracker,
                     self.started_video_group_id,
                     &mut self.media_cache,
                     &mut self.next_peer_alias,
                 )
                 .await
+            }
+
+            /// `serve` が `serve_peer_request` へ渡すのと同じカタログ状態を組み立てる
+            fn catalog_state(&self) -> CatalogState {
+                CatalogState {
+                    context: test_catalog_context(),
+                    publication: CatalogPublication::initial(
+                        5,
+                        self.catalog_json.clone(),
+                        self.catalog_location,
+                    ),
+                }
             }
         }
 
@@ -16546,6 +16756,162 @@ mod tests {
             }
             decoder.finish().ok()?;
             Some(entries)
+        }
+
+        /// テストで PUBLISH を発行し、peer に受理させて Request ID を返す
+        async fn publish_track_for_test(
+            peer: &mut TestPeer,
+            client: &mut MoqtClient,
+            config: &Config,
+            track_name: &[u8],
+            track_alias: u64,
+        ) -> u64 {
+            let (result, (request_id, publish)) = tokio::join!(
+                client.publish_track(
+                    config.namespace.clone(),
+                    track_name.to_vec(),
+                    track_alias,
+                    TrackProperties::new(),
+                ),
+                accept_publish(peer),
+            );
+            let publish_request_id = result.expect("テスト用の PUBLISH を発行できること");
+            assert_eq!(
+                publish_request_id, request_id,
+                "PUBLISH の Request ID が一致すること"
+            );
+            assert_eq!(
+                publish.track_name, track_name,
+                "PUBLISH の track 名が一致すること"
+            );
+            publish_request_id
+        }
+
+        /// PUBLISH 済み track に実 transport 上で Subgroup Object を書き、peer の stream を読み捨てる
+        ///
+        /// Session の `publisher_track_largest` を観測させるための経路であり、
+        /// 検証対象の fill fetch stream と混ざらないよう peer 側で読み切る。
+        async fn write_published_subgroup_for_test(
+            peer: &mut TestPeer,
+            client: &MoqtClient,
+            publish_request_id: u64,
+            track_alias: u64,
+            group_id: u64,
+            has_properties: bool,
+            objects: &[(&[u8], &LocProperties)],
+        ) {
+            let handle = client.handle();
+            let data_plane = client.data_plane();
+            let mut writer = SubgroupWriter::new(
+                &handle,
+                &data_plane,
+                publish_request_id,
+                track_alias,
+                group_id,
+                SubgroupIdMode::Zero,
+                0,
+                DEFAULT_PUBLISHER_PRIORITY,
+                has_properties,
+                None,
+            )
+            .await
+            .expect("テスト用の Subgroup stream を開けること");
+            for (payload, properties) in objects {
+                let outcome = wait_for(writer.write_object(payload, properties))
+                    .await
+                    .expect("テスト用の Subgroup Object を書けること");
+                assert_eq!(
+                    outcome,
+                    ObjectFilterOutcome::Pass,
+                    "フィルタの無い PUBLISH では全 Object を送ること"
+                );
+            }
+            wait_for(writer.finish(None))
+                .await
+                .expect("テスト用の Subgroup stream を終端できること");
+            let (_, stream_end) = wait_for(peer.recv_uni_data_stream_end())
+                .await
+                .expect("テストで publish した Subgroup stream を peer が読めること");
+            assert_eq!(
+                stream_end,
+                RequestStreamEnd::Fin,
+                "テストで publish した Subgroup stream が FIN で閉じること"
+            );
+        }
+
+        /// 次の `OpenFillFetchStream` イベントの Request ID と fill range を返す
+        async fn next_open_fill_fetch_stream(
+            client: &mut MoqtClient,
+        ) -> (u64, u64, Location, Location) {
+            loop {
+                match wait_for(client.next_event())
+                    .await
+                    .expect("Session のイベントを取得できること")
+                {
+                    Some(ClientEvent::Session(SessionEvent::OpenFillFetchStream {
+                        request_id,
+                        subscription_request_id,
+                        start,
+                        end,
+                    })) => return (request_id, subscription_request_id, start, end),
+                    Some(_) => continue,
+                    None => panic!("OpenFillFetchStream が届く前に session が終了しました"),
+                }
+            }
+        }
+
+        /// FILL_PARAMETERS 付き SUBSCRIBE を受理させ、fill fetch stream の応答を読む
+        ///
+        /// 戻り値は (fill の Request ID, fill range の開始・終端, 応答 stream のバイト列,
+        /// 応答 stream の終端種別) である。
+        async fn subscribe_fill_and_receive(
+            peer: &mut TestPeer,
+            client: &mut MoqtClient,
+            state: &mut ServeState,
+            config: &Config,
+            track_name: &[u8],
+            parameters: MessageParameters,
+        ) -> (u64, Location, Location, Vec<u8>, RequestStreamEnd) {
+            let (accepted, response) = serve_subscribe(
+                peer,
+                client,
+                state,
+                config,
+                &config.namespace,
+                track_name,
+                parameters,
+            )
+            .await;
+            let accepted = accepted.expect("FILL_PARAMETERS 付き SUBSCRIBE は受理されること");
+            expect_subscribe_ok(response);
+
+            let (request_id, subscription_request_id, start, end) =
+                next_open_fill_fetch_stream(client).await;
+            assert_eq!(
+                subscription_request_id, accepted.request_id,
+                "fill 対象の subscription Request ID が一致すること"
+            );
+            assert_eq!(
+                request_id, accepted.request_id,
+                "SUBSCRIBE 起源の fill は購読の Request ID を FETCH_HEADER に載せること"
+            );
+            let catalog = state.catalog_state();
+            wait_for(serve_fill_fetch_stream(
+                client,
+                config,
+                &catalog,
+                &mut state.media_cache,
+                request_id,
+                subscription_request_id,
+                start,
+                end,
+            ))
+            .await
+            .expect("fill fetch stream に応答できること");
+            let (bytes, stream_end) = wait_for(peer.recv_uni_data_stream_end())
+                .await
+                .expect("fill fetch stream を peer が読めること");
+            (request_id, start, end, bytes, stream_end)
         }
 
         /// Object の LOC Properties を decode する
@@ -17886,6 +18252,573 @@ mod tests {
                         );
                     }
                     other => panic!("Object 以外の entry が載らないこと: {other:?}"),
+                }
+            })
+            .await;
+        }
+
+        /// 映像 / 音声の fill fetch が現在 Group の Object を返して FIN で閉じること
+        ///
+        /// draft-ietf-moq-transport-23 §3.4 (Fill Semantics) / §3.4.1 / §9.19.15:
+        /// SUBSCRIBE の外側 LOCATION_FILTER が Next Object でも、FILL_PARAMETERS 内側の
+        /// LOCATION_FILTER が RelativeGroup StartGroup=1 なら現在 Group の先頭から Largest
+        /// Object までが fill range になる。LOC の映像 Object は Properties 付き、LOCMAF の
+        /// 音声 Object は Properties なし (保持した形のまま) で返る。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn media_fill_fetch_serves_video_and_audio_objects() {
+            run_with_timeout(async {
+                let config = peer_config(&[]);
+                let mut server = start_peer_server().await;
+                let (mut peer, mut client) = connect_client(&mut server, &config).await;
+                drop(server);
+                let mut state = ServeState::new(&config);
+
+                // 映像と音声の PUBLISH を受理させる
+                let video_request_id = publish_track_for_test(
+                    &mut peer,
+                    &mut client,
+                    &config,
+                    b"video",
+                    VIDEO_TRACK_ALIAS,
+                )
+                .await;
+                let audio_request_id = publish_track_for_test(
+                    &mut peer,
+                    &mut client,
+                    &config,
+                    AUDIO_TRACK_NAME.as_bytes(),
+                    AUDIO_TRACK_ALIAS,
+                )
+                .await;
+
+                // 映像: 古い Group 9 と現在 Group 10 の Object を LOC Properties 付きで publish する
+                let mut video_properties = LocProperties::new();
+                video_properties.push(LocProperty {
+                    prop_id: PROP_TIMESTAMP,
+                    value: LocPropertyValue::VarInt(1_000),
+                });
+                let video_properties_data = video_properties
+                    .encode()
+                    .expect("テスト用の LOC Properties を encode できること");
+                let old_payload = b"old-group";
+                let video0 = b"video-0";
+                let video1 = b"video-1";
+                write_published_subgroup_for_test(
+                    &mut peer,
+                    &client,
+                    video_request_id,
+                    VIDEO_TRACK_ALIAS,
+                    9,
+                    true,
+                    &[(old_payload.as_slice(), &video_properties)],
+                )
+                .await;
+                write_published_subgroup_for_test(
+                    &mut peer,
+                    &client,
+                    video_request_id,
+                    VIDEO_TRACK_ALIAS,
+                    10,
+                    true,
+                    &[
+                        (video0.as_slice(), &video_properties),
+                        (video1.as_slice(), &video_properties),
+                    ],
+                )
+                .await;
+                for (location, payload) in [
+                    (
+                        Location {
+                            group_id: 9,
+                            object_id: 0,
+                        },
+                        old_payload.as_slice(),
+                    ),
+                    (
+                        Location {
+                            group_id: 10,
+                            object_id: 0,
+                        },
+                        video0.as_slice(),
+                    ),
+                    (
+                        Location {
+                            group_id: 10,
+                            object_id: 1,
+                        },
+                        video1.as_slice(),
+                    ),
+                ] {
+                    state
+                        .media_cache
+                        .insert(
+                            &config.namespace,
+                            b"video",
+                            location,
+                            &video_properties,
+                            payload,
+                        )
+                        .expect("映像 Object を保持できること");
+                }
+
+                // 音声: LOCMAF 相当 (Properties フィールドなし) の Object を Group 20 で publish する
+                let audio_properties = LocProperties::new();
+                let audio0 = b"audio-0";
+                let audio1 = b"audio-1";
+                write_published_subgroup_for_test(
+                    &mut peer,
+                    &client,
+                    audio_request_id,
+                    AUDIO_TRACK_ALIAS,
+                    20,
+                    false,
+                    &[
+                        (audio0.as_slice(), &audio_properties),
+                        (audio1.as_slice(), &audio_properties),
+                    ],
+                )
+                .await;
+                for (location, payload) in [
+                    (
+                        Location {
+                            group_id: 20,
+                            object_id: 0,
+                        },
+                        audio0.as_slice(),
+                    ),
+                    (
+                        Location {
+                            group_id: 20,
+                            object_id: 1,
+                        },
+                        audio1.as_slice(),
+                    ),
+                ] {
+                    state.media_cache.insert_without_properties(
+                        &config.namespace,
+                        AUDIO_TRACK_NAME.as_bytes(),
+                        location,
+                        payload,
+                    );
+                }
+
+                // 映像の fill: 外側は Next Object、内側は Relative Start Group=1 (現在 Group)
+                let (request_id, start, end, bytes, stream_end) = subscribe_fill_and_receive(
+                    &mut peer,
+                    &mut client,
+                    &mut state,
+                    &config,
+                    b"video",
+                    with_fill_location_filter(
+                        location_filter_parameters(LocationFilter::NextObject),
+                        LocationFilter::RelativeGroup { start_group: 1 },
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    (start, end),
+                    (
+                        Location {
+                            group_id: 10,
+                            object_id: 0,
+                        },
+                        Location {
+                            group_id: 10,
+                            object_id: 1,
+                        },
+                    ),
+                    "fill range が現在 Group の先頭から Largest Object までになること"
+                );
+                assert_eq!(
+                    stream_end,
+                    RequestStreamEnd::Fin,
+                    "fill fetch stream が FIN で閉じること"
+                );
+                let entries = decode_fetch_stream(&bytes, request_id);
+                assert_eq!(entries.len(), 2, "現在 Group の Object 2 件だけが載ること");
+                for (index, (expected_payload, expected_object_id)) in
+                    [(video0.as_slice(), 0u64), (video1.as_slice(), 1u64)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    match &entries[index] {
+                        (DecodedFetchEntry::Object(object), payload) => {
+                            assert_eq!(
+                                (object.group_id, object.object_id),
+                                (10, expected_object_id),
+                                "現在 Group の Object だけが載ること"
+                            );
+                            assert_eq!(
+                                object.properties_bytes.as_deref(),
+                                Some(video_properties_data.as_slice()),
+                                "LOC の Object は Properties 付きで書くこと"
+                            );
+                            assert_eq!(
+                                payload.as_slice(),
+                                expected_payload,
+                                "保持した payload と同じであること"
+                            );
+                        }
+                        other => panic!("Object の entry であること: {other:?}"),
+                    }
+                }
+
+                // 音声の fill: 同じく現在 Group の先頭から Largest Object まで
+                let (request_id, start, end, bytes, stream_end) = subscribe_fill_and_receive(
+                    &mut peer,
+                    &mut client,
+                    &mut state,
+                    &config,
+                    AUDIO_TRACK_NAME.as_bytes(),
+                    with_fill_location_filter(
+                        location_filter_parameters(LocationFilter::NextObject),
+                        LocationFilter::RelativeGroup { start_group: 1 },
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    (start, end),
+                    (
+                        Location {
+                            group_id: 20,
+                            object_id: 0,
+                        },
+                        Location {
+                            group_id: 20,
+                            object_id: 1,
+                        },
+                    ),
+                    "音声の fill range が現在 Group の先頭から Largest Object までになること"
+                );
+                assert_eq!(
+                    stream_end,
+                    RequestStreamEnd::Fin,
+                    "音声の fill fetch stream が FIN で閉じること"
+                );
+                let entries = decode_fetch_stream(&bytes, request_id);
+                assert_eq!(entries.len(), 2, "音声の Object 2 件が載ること");
+                for (index, (expected_payload, expected_object_id)) in
+                    [(audio0.as_slice(), 0u64), (audio1.as_slice(), 1u64)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    match &entries[index] {
+                        (DecodedFetchEntry::Object(object), payload) => {
+                            assert_eq!(
+                                (object.group_id, object.object_id),
+                                (20, expected_object_id),
+                                "音声の Object が載ること"
+                            );
+                            assert!(
+                                object.properties_bytes.is_none(),
+                                "Properties を持たない LOCMAF の Object は Properties フィールドも載せないこと"
+                            );
+                            assert_eq!(
+                                payload.as_slice(),
+                                expected_payload,
+                                "音声の payload が一致すること"
+                            );
+                        }
+                        other => panic!("Object の entry であること: {other:?}"),
+                    }
+                }
+            })
+            .await;
+        }
+
+        /// カタログの fill fetch が従来どおりカタログ Object を返し、範囲外は reset すること
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn catalog_fill_fetch_serves_catalog_and_rejects_out_of_range() {
+            run_with_timeout(async {
+                let config = peer_config(&[]);
+                let mut server = start_peer_server().await;
+                let (mut peer, mut client) = connect_client(&mut server, &config).await;
+                drop(server);
+                let mut state = ServeState::new(&config);
+                let catalog_location = state.catalog_location;
+                let catalog_json = state.catalog_json.clone();
+
+                // カタログ track を publish し、現在のカタログ Object を Session に観測させる
+                let catalog_request_id = publish_track_for_test(
+                    &mut peer,
+                    &mut client,
+                    &config,
+                    MSF_CATALOG_TRACK_NAME,
+                    CATALOG_TRACK_ALIAS,
+                )
+                .await;
+                let no_properties = LocProperties::new();
+                write_published_subgroup_for_test(
+                    &mut peer,
+                    &client,
+                    catalog_request_id,
+                    CATALOG_TRACK_ALIAS,
+                    catalog_location.group_id,
+                    false,
+                    &[(catalog_json.as_slice(), &no_properties)],
+                )
+                .await;
+
+                // カタログの Location を含む fill: 従来どおりカタログ Object 1 件を返す
+                let (request_id, start, end, bytes, stream_end) = subscribe_fill_and_receive(
+                    &mut peer,
+                    &mut client,
+                    &mut state,
+                    &config,
+                    MSF_CATALOG_TRACK_NAME,
+                    with_fill_location_filter(
+                        location_filter_parameters(LocationFilter::NextObject),
+                        LocationFilter::RelativeGroup { start_group: 1 },
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    (start, end),
+                    (catalog_location, catalog_location),
+                    "fill range がカタログの Location を含むこと"
+                );
+                assert_eq!(
+                    stream_end,
+                    RequestStreamEnd::Fin,
+                    "カタログ fill が FIN で閉じること"
+                );
+                let entries = decode_fetch_stream(&bytes, request_id);
+                assert_eq!(entries.len(), 1, "カタログ Object 1 件が載ること");
+                match &entries[0] {
+                    (DecodedFetchEntry::Object(object), payload) => {
+                        assert_eq!(
+                            (object.group_id, object.object_id),
+                            (catalog_location.group_id, catalog_location.object_id),
+                            "カタログの Location に載ること"
+                        );
+                        assert!(
+                            object.properties_bytes.is_none(),
+                            "カタログ Object は Properties なしで書くこと"
+                        );
+                        assert_eq!(
+                            payload.as_slice(),
+                            catalog_json.as_slice(),
+                            "カタログ JSON がそのまま返ること"
+                        );
+                    }
+                    other => panic!("Object の entry であること: {other:?}"),
+                }
+
+                // カタログの Location を含まない fill: 応答できないため reset する
+                let (_, _, _, _, stream_end) = subscribe_fill_and_receive(
+                    &mut peer,
+                    &mut client,
+                    &mut state,
+                    &config,
+                    MSF_CATALOG_TRACK_NAME,
+                    with_fill_location_filter(
+                        location_filter_parameters(LocationFilter::NextObject),
+                        LocationFilter::AbsoluteRangeWithEnd {
+                            start: Location {
+                                group_id: catalog_location.group_id - 1,
+                                object_id: 0,
+                            },
+                            end_group_delta: 0,
+                            end_object: 0,
+                        },
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(
+                        stream_end,
+                        RequestStreamEnd::Reset {
+                            error_code: Some(STREAM_INTERNAL_ERROR),
+                            ..
+                        }
+                    ),
+                    "範囲外のカタログ fill は INTERNAL_ERROR で reset すること: {stream_end:?}"
+                );
+            })
+            .await;
+        }
+
+        /// media の fill fetch が plan の各判定に従って reset / 空応答 / Unknown になること
+        ///
+        /// - NoPublishedObjects: cache に Object が無い -> reset (FETCH の INVALID_RANGE 相当)
+        /// - UnsupportedGroupOrder: 降順 GROUP_ORDER -> reset (FETCH の NOT_SUPPORTED 相当)
+        /// - EmptyRange: 保持より前の範囲 -> FETCH_HEADER だけを書いて FIN
+        /// - AllUnknown: evict 済み範囲 -> End of Unknown Range を書いて FIN
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn media_fill_fetch_handles_rejected_empty_and_unknown_ranges() {
+            run_with_timeout(async {
+                let config = peer_config(&[]);
+                let mut server = start_peer_server().await;
+                let (mut peer, mut client) = connect_client(&mut server, &config).await;
+                drop(server);
+                let mut state = ServeState::new(&config);
+
+                let video_request_id = publish_track_for_test(
+                    &mut peer,
+                    &mut client,
+                    &config,
+                    b"video",
+                    VIDEO_TRACK_ALIAS,
+                )
+                .await;
+                let mut video_properties = LocProperties::new();
+                video_properties.push(LocProperty {
+                    prop_id: PROP_TIMESTAMP,
+                    value: LocPropertyValue::VarInt(1),
+                });
+                let payload = b"video-0";
+                write_published_subgroup_for_test(
+                    &mut peer,
+                    &client,
+                    video_request_id,
+                    VIDEO_TRACK_ALIAS,
+                    10,
+                    true,
+                    &[(payload.as_slice(), &video_properties)],
+                )
+                .await;
+
+                // (1) NoPublishedObjects: Session は Largest Object を観測しているが cache は空
+                let (_, _, _, _, stream_end) = subscribe_fill_and_receive(
+                    &mut peer,
+                    &mut client,
+                    &mut state,
+                    &config,
+                    b"video",
+                    with_fill_location_filter(
+                        location_filter_parameters(LocationFilter::NextObject),
+                        LocationFilter::RelativeGroup { start_group: 1 },
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(
+                        stream_end,
+                        RequestStreamEnd::Reset {
+                            error_code: Some(STREAM_INTERNAL_ERROR),
+                            ..
+                        }
+                    ),
+                    "cache に Object が無い fill は reset すること: {stream_end:?}"
+                );
+
+                // 以降のケース用に Object を保持する
+                state
+                    .media_cache
+                    .insert(
+                        &config.namespace,
+                        b"video",
+                        Location {
+                            group_id: 10,
+                            object_id: 0,
+                        },
+                        &video_properties,
+                        payload,
+                    )
+                    .expect("映像 Object を保持できること");
+
+                // (2) UnsupportedGroupOrder: 購読の GROUP_ORDER が Descending
+                let (_, _, _, _, stream_end) = subscribe_fill_and_receive(
+                    &mut peer,
+                    &mut client,
+                    &mut state,
+                    &config,
+                    b"video",
+                    with_fill_location_filter(
+                        group_order_parameters(0x02),
+                        LocationFilter::RelativeGroup { start_group: 1 },
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(
+                        stream_end,
+                        RequestStreamEnd::Reset {
+                            error_code: Some(STREAM_INTERNAL_ERROR),
+                            ..
+                        }
+                    ),
+                    "降順 GROUP_ORDER の fill は reset すること: {stream_end:?}"
+                );
+
+                // (3) EmptyRange: 保持より前の範囲 -> FETCH_HEADER だけ書いて FIN
+                let (request_id, start, end, bytes, stream_end) = subscribe_fill_and_receive(
+                    &mut peer,
+                    &mut client,
+                    &mut state,
+                    &config,
+                    b"video",
+                    with_fill_location_filter(
+                        location_filter_parameters(LocationFilter::NextObject),
+                        LocationFilter::AbsoluteRangeWithEnd {
+                            start: Location {
+                                group_id: 4,
+                                object_id: 0,
+                            },
+                            end_group_delta: 1,
+                            end_object: 0,
+                        },
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    (start, end),
+                    (
+                        Location {
+                            group_id: 4,
+                            object_id: 0,
+                        },
+                        Location {
+                            group_id: 5,
+                            object_id: 0,
+                        },
+                    ),
+                    "要求した range が fill range になること"
+                );
+                assert_eq!(
+                    stream_end,
+                    RequestStreamEnd::Fin,
+                    "空 range の fill は FIN で閉じること"
+                );
+                let entries = decode_fetch_stream(&bytes, request_id);
+                assert!(
+                    entries.is_empty(),
+                    "空 range では Object も End of Range も載せないこと"
+                );
+
+                // (4) AllUnknown: 期限切れで evict 後の範囲 -> End of Unknown Range を書いて FIN
+                state.media_cache.tick(u64::MAX);
+                let (request_id, _, _, bytes, stream_end) = subscribe_fill_and_receive(
+                    &mut peer,
+                    &mut client,
+                    &mut state,
+                    &config,
+                    b"video",
+                    with_fill_location_filter(
+                        location_filter_parameters(LocationFilter::NextObject),
+                        LocationFilter::RelativeGroup { start_group: 1 },
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    stream_end,
+                    RequestStreamEnd::Fin,
+                    "AllUnknown の fill は FIN で閉じること"
+                );
+                let entries = decode_fetch_stream(&bytes, request_id);
+                assert_eq!(entries.len(), 1, "End of Unknown Range が 1 件載ること");
+                match &entries[0].0 {
+                    DecodedFetchEntry::EndOfUnknownRange {
+                        group_id,
+                        object_id,
+                    } => {
+                        assert_eq!(
+                            (*group_id, *object_id),
+                            (10, 0),
+                            "要求 range の終端が End of Unknown Range になること"
+                        );
+                    }
+                    other => panic!("End of Unknown Range であること: {other:?}"),
                 }
             })
             .await;

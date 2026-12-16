@@ -322,8 +322,9 @@ pub struct SubscribeResult {
 
 /// FETCH 応答ストリームの writer (publisher 側)
 ///
-/// [`MoqtClient::open_fetch_response`] が返す。1 本の uni stream に Object と End of Range、
-/// End of Group / End of Track の marker を順に書き、[`FetchResponseWriter::finish`] で FIN する。
+/// [`MoqtClient::open_fetch_response`] または [`MoqtClient::open_fill_fetch_response`] が返す。
+/// 1 本の uni stream に Object と End of Range、End of Group / End of Track の marker を
+/// 順に書き、[`FetchResponseWriter::finish`] で FIN する。
 ///
 /// End of Range は「直前に書いた entry の Location から自分の Location までの区間」を表すため
 /// (draft-ietf-moq-transport-23 §11.4.2 (End of Range))、書く順序と Location は呼び出し側が決める。
@@ -2601,6 +2602,19 @@ impl MoqtClient {
             .map(|subscription| subscription.track_name.clone())
     }
 
+    /// 自側が持つ購読の GROUP_ORDER パラメータ値を返す (publisher 側)
+    ///
+    /// draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter): GROUP_ORDER は SUBSCRIBE
+    /// に載り、省略時は publisher の選好 (`DEFAULT_PUBLISHER_GROUP_ORDER`) または Ascending に
+    /// なる。`SessionEvent::OpenFillFetchStream` は GROUP_ORDER を運ばないため、fill fetch
+    /// stream が継承する購読の GROUP_ORDER を引くために使う。回収済みの request では
+    /// `None` を返す。
+    pub fn subscription_group_order(&self, subscription_request_id: u64) -> Option<u8> {
+        lock_session(&self.session)
+            .subscription(subscription_request_id)
+            .and_then(|subscription| subscription.group_order)
+    }
+
     /// SUBSCRIBE を発行して確立まで待ち、結果を組み立てる
     async fn subscribe_track_inner(
         &mut self,
@@ -2943,6 +2957,51 @@ impl MoqtClient {
 
         let encoder = FetchStreamEncoder::new(request_id);
         stream.send(Bytes::from(encoder.encode_header())).await?;
+        Ok(FetchResponseWriter {
+            stream,
+            data_plane,
+            stream_id,
+            encoder,
+        })
+    }
+
+    /// fill fetch stream を開き、FETCH_HEADER を書く (publisher 側)
+    ///
+    /// draft-ietf-moq-transport-23 §3.4 (Fill Semantics) / §3.4.1 (Opening and Closing Fill
+    /// Fetch Streams): fill fetch stream は起因メッセージの Request ID を載せた FETCH_HEADER に
+    /// 続けて fill range の Object と End of Range を書き、FIN で閉じる。FETCH_OK は送らない。
+    ///
+    /// 返る [`FetchResponseWriter`] で Object と End of Range を書き、最後に
+    /// [`FetchResponseWriter::finish`] で FIN する。`fill_request_id` には起因メッセージの
+    /// Request ID (REQUEST_UPDATE 起因なら REQUEST_UPDATE 自身の Request ID) を渡す。
+    /// `outgoing_fetch_streams` には登録せず、Session の `outgoing_fill` を
+    /// `send_fill_fetch_header` / `send_fetch_data_stream_closed` で更新する
+    /// (`send_fill_fetch_response` と同じ会計)。
+    pub async fn open_fill_fetch_response(
+        &mut self,
+        fill_request_id: u64,
+    ) -> Result<FetchResponseWriter> {
+        let data_plane = self.data_plane();
+        let mut stream = self.handle.open_send_stream().await?;
+        let stream_id = DataStreamId(stream.stream_id());
+        if let Err(e) = data_plane.send_fill_fetch_header(stream_id, fill_request_id) {
+            // 開いた stream を閉じずに返すと、Session にも peer にも終端が伝わらない
+            let _ = stream
+                .reset(DataStreamResetReason::InternalError.error_code(), None)
+                .await;
+            return Err(e);
+        }
+
+        let encoder = FetchStreamEncoder::new(fill_request_id);
+        let header = encoder.encode_header();
+        if let Err(e) = stream.send(Bytes::from(header)).await {
+            // header 登録後に送信できなかった場合は transport と Session の双方を閉じる
+            let _ = stream
+                .reset(DataStreamResetReason::InternalError.error_code(), None)
+                .await;
+            let _ = data_plane.send_fetch_data_stream_closed(stream_id);
+            return Err(e);
+        }
         Ok(FetchResponseWriter {
             stream,
             data_plane,
