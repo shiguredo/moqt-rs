@@ -43,6 +43,9 @@ pub mod group;
 /// 受信したカタログ Object の適用状態 (draft-ietf-moq-msf-02 §5)
 pub mod receiver;
 
+/// 受信した音声 / 映像 Object の配送順と購読境界の判定
+pub mod delivery_order;
+
 /// カタログから購読する track を選ぶ規則 (draft-ietf-moq-msf-02 §4.1 / §5.2)
 pub mod selection;
 

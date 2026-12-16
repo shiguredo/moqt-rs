@@ -122,3 +122,6 @@ mod locmaf_packaging;
 
 #[path = "test_msf/content_protection.rs"]
 mod content_protection;
+
+#[path = "test_msf/delivery_order.rs"]
+mod delivery_order;

@@ -348,6 +348,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 - `msf::catalog_builder` が publisher 側のカタログ組み立て (`build_catalog_json`) を持つ。サンプル側は送信だけを行う
 - `msf::receiver::MsfCatalogReceiver` が受信したカタログ Object の適用状態を持つ。Group / Object の配置規則と Location の重複・逆戻りの判定を 1 箇所に閉じる
 - `msf::selection` が loc / locmaf / cmaf の packaging、予約 role、namespace 継承、renderGroup と targetLatency の規則を持つ。保護された cmaf (`contentProtectionRefIDs` を持つ track) も候補に含め、復号できるかどうかは呼び出し側が判定する
+- `msf::delivery_order` が受信した音声 / 映像 Object の配送順と購読境界の判定を持つ。`AudioDeliveryOrder` は重複、購読境界以下、送出済みの位置と TIMESTAMP からの古い音声 Object を、`VideoDeliveryOrder` は購読境界以下を判定する。どちらも時計と I/O を持たない状態機械である
 - `msf::variant` が §4.3 の packaging 検証と §6.3 の switch point 判定を持つ
 - `msf::group` が GOP の境界 (`NEW_GROUP_REQUEST` を含む) と Group ID の採番規則を持つ
 
