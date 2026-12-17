@@ -78,7 +78,7 @@ C4M draft-02 の `moqt` クレームの map 化と未知キーの fail-closed、
 | --- | --- | --- | --- |
 | FETCH の要求 | `Session::send_fetch` はあるが、`MoqtClient` に発行 API が無い (削除済み) | §3.2 / §9.11 | moq-sub は過去の Object を取得できない。シーク、巻き戻し、切断後の追いつきができない |
 | TRACK_STATUS | `send_track_status` / `forget_track_status` | §9.12 | 購読前にトラックの存在・最新 Object を確認できない。moq-pub 側は受信しても `NOT_SUPPORTED` で拒否する |
-| Media / Event Timeline | `msf::encode_media_timeline` / `encode_event_timeline` | MSF §7 / §8 | moq-pub はタイムラインを配信せず、moq-sub も受信しない |
+| Media / Event Timeline | `msf::encode_media_timeline` / `encode_event_timeline` | MSF §7 / §8 | SAP Type timeline 以外のタイムラインは moq-pub が配信せず、moq-sub も受信しない |
 | Timeline のテンプレート展開 | `MsfTemplate::resolve_entry` | MSF §7.4 | テンプレート形式の Timeline を使えない |
 | MSF の変数置換 | `msf::resolve_catalog_variables` | MSF §5.4 / §5.2.43 | moq-pub が `authInfo` に `"%cat%"` を書くのに、moq-sub が解決しないため認可トークンの受け渡しが example 間で成立しない |
 | MSF fragment の範囲指定 | `msf::uri` の `wallclock_ranges` / `mediatime_ranges` / `location_ranges` / 各 `*_range_union` | MSF §11.1.1 | 範囲指定を購読に反映せず全期間を購読する |
@@ -90,12 +90,11 @@ C4M draft-02 の `moqt` クレームの map 化と未知キーの fail-closed、
 | `PRIOR_GROUP_ID_GAP` | `ObjectProperties::prior_group_id_gap` | §10.8 / MSF §6.1 | moq-pub は前回の Group ID を永続化しないため gap を宣言できない (SHOULD の前提を満たさない) |
 | `END_OF_GROUP` | Subgroup Header / Object Datagram のフラグ | §11.2.1 / §11.3.1 | moq-pub は常に false を送る。音声は 1 Group = 1 Object のため、終端を早期に通知できない |
 | `publishTracks` | `MsfCatalog::publish_tracks` | MSF §5.1.5 / §5.6.17 | 逆方向 track (Log / Metrics) を告知できず、QoE メトリクスの返送経路が無い |
-| `track-property` 型 entry と loc の `initRef` 読み取り | `MsfInitDataKind::TrackProperty`、`MsfTrack::init_ref` | MSF §5.1.7 / §5.2.14 / §12.2、CMSF-02 §3.1 | cmaf は `inline` と `track-property` を許し `object-property` を拒否する。moq-pub は inline を送り、moq-sub は inline だけを読むため track-property の cmaf は次の候補へ進む |
-| SAP starting type と SAP Type timeline | `max_grp_sap_starting_type` / `max_obj_sap_starting_type`、`CmsfSapTypeRecord` (`time_ms`)、SAP timeline の `depends` 検証 | CMSF-02 §3.7.4 / §3.8 | record 変換と `depends` 検証 (media track 名 1 要素、§3.8.2) を実装する。moq-pub は設定せず moq-sub も参照せず、SAP timeline は発行・購読しない |
-| cmaf の `emsg` | `CmsfEmsg` / `MsfTrack::emsg` | CMSF-02 §3.7.5 | カタログの encode / decode と空配列・重複の検証は実装済み。moq-pub は `emsg` を出力せず Event Message box も生成せず、moq-sub は Event Message box を解析せず `emsg` を track 選択に使わない |
-| cmaf の音声 `streamMapping=object` | `extract_audio_info` | CMSF-02 §3.5 | moq-sub は cmaf の音声の object mapping に未対応で、英語の警告を残して次の候補へ進む。moq-pub は cmaf の音声を常に group で送る |
-| cmaf / locmaf の object-level 暗号化 (`encryptionScheme`) | `classify_cmaf_protection` | MSF §4.4 / CMSF-02 §5.1 | moq-sub は解除に未対応のため、`encryptionScheme` を持つ track を購読対象から外す。平文として扱うのは `encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけである。moq-pub の暗号化も未対応 |
-| cmaf の multi-variant switching | `msf::variant::validate_multi_variant_packaging`、`keyframeSpacing` | CMSF-02 §3.6 | moq-pub / moq-sub は multi-variant の配信と切替を実装しない。keyframeSpacing が Group 内の Object 数であること、各 Group がちょうどその数の Object を持つこと、altGroup 内の全 Object の media duration が同じことは catalog から検証しない |
+| `track-property` 型 entry と loc の `initRef` 読み取り | `MsfInitDataKind::TrackProperty`、`MsfTrack::init_ref` | MSF §5.1.7 / §5.2.14 / §12.2、CMSF-02 §3.1 | moq-sub は cmaf の track-property initData を購読し、SUBSCRIBE_OK の Track Property から CMAF Header を取得する。moq-pub は inline を送る。loc の initRef は読まない |
+| SAP starting type と SAP Type timeline | `max_grp_sap_starting_type` / `max_obj_sap_starting_type`、`CmsfSapTypeTimeline` | CMSF-02 §3.7.4 / §3.8 | record 変換、`depends` 検証、逐次適用状態、selection、builder を実装し、moq-pub の `--sap-timeline` と moq-sub の自動購読に対応する。record は再生に使わず、`MSF_EVENT_TIMELINE_HEADER` も解釈しない |
+| cmaf の `emsg` | `CmsfEmsg` / `CmsfEmsg::matches` / `MsfTrack::emsg`、`moq_codec::emsg::EventMessage` | CMSF-02 §3.7.5 | カタログ encode / decode、空配列・重複検証、`matches`、Event Message box の version 0/1 codec を実装済み。moq-pub は cmaf 映像のキーフレーム Object にだけ生成し、moq-sub は解析してログに出す。イベントチャネル API は無い |
+| cmaf / locmaf の object-level 暗号化 (`encryptionScheme`) | `classify_cmaf_protection` | MSF §4.4 / CMSF-02 §5.1 | moq-sub は解除に未対応のため `encryptionScheme` を持つ track を除外する。平文は `encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけである。moq-pub は `encryptionScheme` を出力せず、ClearKey の暗号化だけに対応する |
+| cmaf の multi-variant switching | `msf::variant::validate_multi_variant_packaging`、`keyframeSpacing` | CMSF-02 §3.6 | moq-pub / moq-sub は multi-variant の配信と切替を実装しない。`validate_multi_variant_packaging` は `keyframeSpacing` が正であることと各 Group の Object 数が一致することを入力から検証する。altGroup 内の media duration 一致は未検証 |
 | `buffers` / `maxGopDuration` / `maxGroupDuration` | `MsfBuffers` / `MsfTrack` | MSF §5.2.10 / §5.2.25 / §5.2.26 | moq-pub は宣言するが moq-sub は読まない。バッファ下限 / 上限の指示が再生に反映されない |
 | `altGroup` | `MsfTrack::alt_group` | MSF §5.2.13 / §4.2 | 品質切替 (ABR) の告知も選択もできない |
 | Audio Level | `PROP_AUDIO_LEVEL` | LOC §2.3.3.2 | moq-pub が送らず moq-sub も読まない |
@@ -334,7 +333,8 @@ priority の変更は購読状態に保存されるだけで送信に反映さ�
 ### 5.10 複数トラック / 階層符号化を出せない
 
 1 つの namespace に `--track-name` (既定 `video`) の 1 本と `audio` の 1 本、
-catalog の 1 本しか publish しない (`crates/moq-pub/src/pipeline.rs`)。
+catalog の 1 本を publish する。`--sap-timeline` 指定時は `sap-timeline` を加えた 4 本になる
+(`crates/moq-pub/src/pipeline.rs`)。
 MSF §5.6.2 (simulcast) / §5.6.3 (SVC) や LOC §4.4〜§4.6 が想定する
 `altGroup` / `renderGroup` を使った複数品質の同時配信、`temporalId` / `spatialId` の
 告知ができない。品質の切り替えには再起動が要る。
@@ -360,7 +360,11 @@ loc と cmaf の映像 track にだけ設定し、cmaf の映像 track は packa
 `displayWidth` / `displayHeight` (§5.2.31 / .32) / `lang` (§5.2.33) /
 `label` (§5.2.11) / `altGroup` (§5.2.13) / `depends` (§5.2.15) /
 `template` (§5.2.16) / `temporalId` / `spatialId` (§5.2.17 / .18) /
-`trackDuration` (§5.2.36) / `accessibility` (§5.2.44) / `emsg` (§3.7.5) は未設定である。
+`trackDuration` (§5.2.36) / `accessibility` (§5.2.44) は未設定である。`emsg` (§3.7.5) は
+`--emsg-scheme-uri` 指定時に cmaf 映像 track にだけ設定する。`authzURL` / `robustness` (§5.2.1.4.4 / .6) は
+カタログ型では扱うが moq-pub は設定せず、event timeline track は `build_catalog_json_with_event_timelines` や
+`build_catalog_json_with_event_timelines_and_emsg` で組み立てられ、moq-pub は `--sap-timeline` で SAP Type timeline track を追加する。
+SAP 以外の event timeline は moq-pub が使わない。
 購読側の言語選択や表示制御の材料が無い。
 
 ### 5.13 逆方向 track (Log / Metrics) を告知しない
@@ -435,7 +439,8 @@ moq-sub は `authInfo` を参照せず (grep で 0 件)、track ごとの認可�
 除外せず、カタログの ClearKey systemID (`e2719d58-a985-b3c9-781a-b030af78d30e`) で ClearKey と
 判定でき復号できる場合だけ購読する (CMSF-02 §5.2.2 / §5.4)。PSSH の Common SystemID
 (`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) は ClearKey の判定に使わない。選択した track の
-初期化に失敗した場合は次の候補へ進む。一方、`isLive` (§5.2.8) は判定せず、`isLive=false` の
+初期化に失敗した場合は次の候補へ進む。cmaf の track-property initData は候補選択時点では解決できないため、
+購読確立後に Track Property を検査し、使えない場合は購読をキャンセルして次の候補へ進む。一方、`isLive` (§5.2.8) は判定せず、`isLive=false` の
 track も live と同じ経路で購読する (4.2 も参照)。
 
 ### 6.6 GOAWAY によるセッション移行
@@ -538,8 +543,10 @@ Media / Event Timeline (§7 / §8)、`msf::uri` の範囲パラメータ (§11.1
 `buffers` / `maxGopDuration` / `maxGroupDuration` (§5.2.10 / §5.2.25 / §5.2.26) は
 いずれも example から使われない。Timeline を使った A/V 同期と任意位置再生、
 バッファ量の指示に基づく再生制御に対応しない。
-ライブラリにも §7.3 / §8.4 の「各 Group の最初の Object は独立、以降は差分」を
-蓄積する状態型が無い (payload の encode / decode のみ)。
+SAP Type timeline は moq-pub が発行し moq-sub が
+自動購読するが、受信した record は再生・表示に使わず、公開 API やイベントチャネルへも出さない。
+SAP Type timeline には `CmsfSapTypeTimeline` の逐次適用状態があり、independent / incremental の
+規則を扱う。一方、一般の Media Timeline / Event Timeline の状態型は無い。
 
 ### 6.13 再生面の機能が無い
 
@@ -551,11 +558,14 @@ Media / Event Timeline (§7 / §8)、`msf::uri` の範囲パラメータ (§11.1
 (AAC-LC 以外の `mp4a.*` と、Audio Config を持たない `mp4a` 単独は音声を録画しない)。
 locmaf packaging と cmaf packaging は CMAF Header の sample entry をそのまま録画に使うため、
 この制限は当てはまらない。
+保護された cmaf の track も fragmented MP4 に録画され、sample entry (`Encv` / `Enca`)、PSSH、sample の暗号化情報を保持する。cmaf の録画は保護 track を含む場合 fragmented MP4、含まない場合非 fragmented MP4 になる。
 
 ### 6.14 datagram は音声しか扱わない
 
 datagram で届いた Object を処理するのは音声だけで (`pipeline.rs`)、
-映像と catalog の datagram は 1 回警告して捨てる (`pipeline.rs`)。
+映像と catalog の datagram は 1 回警告して捨てる (`pipeline.rs`)。cmaf の音声も `streamMapping=object` では
+datagram を Subgroup stream の並べ替えに混ぜずに無視する (group mapping の cmaf 音声は互換受信する)。
+moq-sub は SAP Type timeline の datagram も扱わず無視する。
 §11.2 は任意の track に datagram を許すため、publisher が datagram 配送を選ぶと追随できない。
 
 ### 6.15 playout の適用層・復号前の層・高レベル API を移植していない

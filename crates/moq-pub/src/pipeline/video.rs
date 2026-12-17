@@ -16,6 +16,7 @@ pub(super) struct VideoInputContext<'a> {
     pub(super) video_group_id: &'a mut u64,
     pub(super) started_video_group_id: &'a mut Option<u64>,
     pub(super) current_video_writer: &'a mut Option<SubgroupWriter>,
+    pub(super) current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
     pub(super) locmaf_group_state: &'a mut Option<LocmafGroupState>,
     pub(super) video_object_id: &'a mut u64,
     pub(super) peer_subscriptions: &'a mut Vec<PeerSubscription>,
@@ -27,6 +28,8 @@ pub(super) struct VideoInputContext<'a> {
     pub(super) media_cache: &'a mut MediaCache,
     pub(super) video_publish_target: &'a mut Option<PublishTarget>,
     pub(super) video_request_id: &'a mut Option<u64>,
+    pub(super) sap_timeline_publish_target: &'a mut Option<PublishTarget>,
+    pub(super) sap_timeline_request_id: &'a mut Option<u64>,
     pub(super) data_plane: &'a mut DataPlaneHandle,
     pub(super) client: &'a mut MoqtClient,
 }
@@ -430,7 +433,10 @@ pub(super) async fn send_encoded_video_frames(
 /// cmaf の Object は Properties を載せないため、`SubgroupWriter` には
 /// `has_properties: false` を渡して作られた writer を使う。streamMapping が `object` の
 /// ときは 1 Object を Object ID と同じ Subgroup ID の Subgroup に載せる
-/// (draft-ietf-moq-cmsf-02 §3.5 (Stream mapping))。
+/// (draft-ietf-moq-cmsf-02 §3.5 (Stream mapping))。`--clear-key` が設定されている場合は、
+/// sample を CENC で暗号化し、chunk の moof に `senc` / `saiz` / `saio` を載せる。
+/// `--emsg-scheme-uri` が設定されている場合は、キーフレーム Object の chunk の先頭に
+/// Event Message box を 1 つ載せる (draft-ietf-moq-cmsf-02 §3.7.5 (Event messages))。
 pub(super) async fn send_cmaf_video_frame(
     context: &mut VideoInputContext<'_>,
     ef: EncodedFrame,
@@ -452,19 +458,62 @@ pub(super) async fn send_cmaf_video_frame(
         let mut no_group_durations = Vec::<Option<u64>>::new().into_iter();
         begin_video_group(context, &mut no_group_durations).await?;
     }
+    let keyframe = ef.is_keyframe;
+    let timestamp = ef.timestamp;
     let cmaf = context
         .cmaf
         .as_mut()
         .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
+    let (encrypted_payload, encryption_info) = match cmaf.encryption.as_ref() {
+        Some(encryption) => {
+            let track = cmaf
+                .video
+                .as_mut()
+                .ok_or_else(|| Error::Other("CMAF video track is not configured".to_string()))?;
+            let subsamples = track
+                .subsample
+                .as_mut()
+                .ok_or_else(|| {
+                    Error::Other(
+                        "the video subsample state is not initialized; CENC subsample encryption needs a supported sample entry"
+                            .to_string(),
+                    )
+                })?
+                .subsamples(&ef.data)?;
+            let (payload, info) = encrypt_cmaf_sample(encryption, &ef.data, subsamples)?;
+            (Some(payload), Some(info))
+        }
+        None => (None, None),
+    };
     let track = cmaf
         .video
         .as_mut()
         .ok_or_else(|| Error::Other("CMAF video track is not configured".to_string()))?;
     let duration = track.duration;
-    let (payload, _) = match &mut track.writer {
-        DeferredTrackWriter::Cmaf(writer) => {
-            writer.write(&ef.data, duration, ef.is_keyframe, ef.timestamp)?
+    let timescale = track.timescale;
+    // Event Message box は Group の先頭 Object (キーフレーム) にだけ載せる。
+    // `id` は track 内で 0 から単調増加する
+    let emsg_box = if keyframe {
+        match track.emsg.as_mut() {
+            Some(emsg) => Some(emsg.encode_next(timestamp, timescale)?),
+            None => None,
         }
+    } else {
+        None
+    };
+    let payload = match encrypted_payload {
+        Some(payload) => Cow::Owned(payload),
+        None => Cow::Borrowed(ef.data.as_slice()),
+    };
+    let (payload, _) = match &mut track.writer {
+        DeferredTrackWriter::Cmaf(writer) => writer.write_with_encryption_and_emsg(
+            &payload,
+            duration,
+            keyframe,
+            timestamp,
+            encryption_info.as_ref(),
+            emsg_box.as_deref(),
+        )?,
         DeferredTrackWriter::Locmaf(_) => {
             return Err(Error::Other(
                 "CMAF packaging is not initialized for the video track".to_string(),
@@ -512,7 +561,7 @@ pub(super) async fn send_cmaf_video_frame(
         0
     };
     // PUBLISH の writer へ書き、フィルタを通過した Object だけを FETCH 用に保持する
-    if let Some(writer) = context.current_video_writer.as_mut() {
+    let media_location = if let Some(writer) = context.current_video_writer.as_mut() {
         let location = writer.next_object_location();
         let outcome = writer.write_object(&payload, &properties).await?;
         if outcome == ObjectFilterOutcome::Pass {
@@ -523,12 +572,13 @@ pub(super) async fn send_cmaf_video_frame(
                 &payload,
             );
         }
+        Some(location)
     } else {
         // peer の reset や session 移行で writer を閉じた後、同じ Group の残りを
         // 中途半端に送らない。次のキーフレーム (Group の先頭) から再開する
         tracing::debug!("Skipping a CMAF video sample without an open subgroup stream");
         return Ok(());
-    }
+    };
     if object_mode {
         // object モードでは 1 Object を書いたら Subgroup を閉じる
         let video_request_id = context.video_request_id.expect("video request_id enabled");
@@ -596,6 +646,11 @@ pub(super) async fn send_cmaf_video_frame(
                 return Err(e);
             }
         }
+    }
+    if context.config.sap_timeline
+        && let Some(location) = media_location
+    {
+        send_sap_timeline_object(context, location, timestamp, timescale).await?;
     }
     Ok(())
 }
@@ -775,7 +830,7 @@ pub(super) fn encrypt_locmaf_sample(
     data: &[u8],
     subsamples: Vec<Subsample>,
 ) -> Result<(Vec<u8>, LocmafCenc)> {
-    let iv = cenc::random_iv(usize::from(LIVE_LOCMAF_PER_SAMPLE_IV_SIZE))
+    let iv = cenc::random_iv(usize::from(LIVE_CLEARKEY_PER_SAMPLE_IV_SIZE))
         .map_err(|e| Error::Other(format!("failed to generate an IV: {e}")))?;
     // cenc を先に組み立てておくと、IV と subsample を clone せずに
     // `SampleEncryption` へ move できる
@@ -1086,6 +1141,9 @@ pub(super) async fn handle_video_input(
         media_cache: &mut *state.media_cache,
         video_publish_target: &mut *state.video_publish_target,
         video_request_id: &mut *state.video_request_id,
+        current_sap_timeline_writer: &mut *state.current_sap_timeline_writer,
+        sap_timeline_publish_target: &mut *state.sap_timeline_publish_target,
+        sap_timeline_request_id: &mut *state.sap_timeline_request_id,
         data_plane: &mut *state.data_plane,
         client: &mut *state.client,
     };

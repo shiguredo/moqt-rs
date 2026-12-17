@@ -49,6 +49,8 @@ pub(super) struct DatagramTaskContext {
     pub(super) video_packaging: Option<MsfPackaging>,
     /// 購読している音声 track の packaging (未購読なら `None`)
     pub(super) audio_packaging: Option<MsfPackaging>,
+    /// 購読している音声 track が cmaf の `streamMapping=object` か
+    pub(super) audio_object_mode: bool,
     /// cmaf packaging の音声 track の受信状態 (track の情報と初期化済み demuxer)
     ///
     /// datagram は購読と同時に届くため、track の demuxer を clone して受信タスクが所有する。
@@ -84,6 +86,8 @@ pub(super) async fn run_datagram_task(
     let mut unsupported_aliases: HashSet<u64> = HashSet::new();
     // LOCMAF の track の datagram を 1 回だけ記録するための alias
     let mut locmaf_aliases: HashSet<u64> = HashSet::new();
+    // cmaf 音声の object モードで無視した datagram を 1 回だけ記録するための alias
+    let mut cmaf_audio_object_mode_aliases: HashSet<u64> = HashSet::new();
     // 最初の datagram を受け取ったことを 1 回だけ記録する。届いていないのか、届いて
     // いるのに配送経路へ流れていないのかを切り分けるために出す
     let mut datagram_received = false;
@@ -149,6 +153,7 @@ pub(super) async fn run_datagram_task(
                 &mut context,
                 &mut unsupported_aliases,
                 &mut locmaf_aliases,
+                &mut cmaf_audio_object_mode_aliases,
             )
             .await
             {
@@ -173,6 +178,7 @@ pub(super) async fn deliver_datagram(
     context: &mut DatagramTaskContext,
     unsupported_aliases: &mut HashSet<u64>,
     locmaf_aliases: &mut HashSet<u64>,
+    cmaf_audio_object_mode_aliases: &mut HashSet<u64>,
 ) -> bool {
     // type 分岐は Session が行う。未知 type は
     // draft-ietf-moq-transport-23 §11 (Data Streams and Datagrams) に従いセッションクローズになる。
@@ -198,6 +204,7 @@ pub(super) async fn deliver_datagram(
         &session.track_map,
         context.video_packaging,
         context.audio_packaging,
+        context.audio_object_mode,
     ) {
         DatagramAction::DeliverAudio { datagram, payload } => {
             // session の世代は切り替えのたびに変わるため、配送のたびに作る
@@ -289,6 +296,14 @@ pub(super) async fn deliver_datagram(
             .await;
             context.cmaf_audio = Some(receiver);
             delivered
+        }
+        DatagramAction::CmafAudioObjectMode { track_alias } => {
+            if cmaf_audio_object_mode_aliases.insert(track_alias) {
+                tracing::warn!(
+                    "Ignoring a cmaf audio object delivered as a datagram while streamMapping=object (alias={track_alias})"
+                );
+            }
+            true
         }
         DatagramAction::Ignore => true,
     }

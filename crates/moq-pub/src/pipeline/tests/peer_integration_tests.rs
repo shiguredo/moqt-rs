@@ -1197,9 +1197,23 @@ impl Drop for TempMp4 {
 /// 映像トラック 1 本だけを持つファイルを作る。`samples` は
 /// (キーフレームかどうか, 尺, データ) であり、尺は入力トラックの timescale 単位である。
 fn write_mp4_fixture(path: &Path, timescale: u32, samples: &[(bool, u32, &[u8])]) {
+    write_av1_mp4_fixture(path, AV1_CONFIG_OBUS, timescale, samples);
+}
+
+/// テスト用の AV1 の MP4 fixture を、指定した Sequence Header で書き出す
+///
+/// sample entry の `av01` に `config_obus` を入れ、渡された sample を入力の timescale と
+/// 尺で並べる。sample entry と bitstream の Sequence Header を一致させる必要があるテストで
+/// 使う。
+fn write_av1_mp4_fixture(
+    path: &Path,
+    config_obus: &[u8],
+    timescale: u32,
+    samples: &[(bool, u32, &[u8])],
+) {
     let entry = SampleEntry::Av01(
         build_av01_box_from_config_obus(
-            AV1_CONFIG_OBUS,
+            config_obus,
             &Av1SampleEntryConfig {
                 initial_presentation_delay_minus_one: None,
             },
@@ -3159,6 +3173,1148 @@ async fn run_cmaf_packaging_with_object_stream_mapping_sends_one_object_per_subg
 
         let result = publisher.stop().await;
         assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// `--emsg-scheme-uri` が cmaf の映像 track に Event Message を宣言し、キーフレーム
+/// Object の chunk の先頭に Event Message box を載せること
+///
+/// draft-ietf-moq-cmsf-02 §3.7.5 (Event messages): cmaf の Event Message box は chunk の
+/// 先頭に置き、catalog の `emsg` で `schemeIdUri` と `value` を宣言する。group と object の
+/// 両方の streamMapping で、Group 先頭 Object (キーフレーム) にだけ emsg が載り、id が
+/// track 内で 0 から単調増加することを実 stream で確かめる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_cmaf_packaging_with_emsg_declares_and_emits_event_messages() {
+    run_with_timeout(async {
+        /// 入力 MP4 の映像トラックのタイムスケール
+        const MP4_TIMESCALE: u32 = 90_000;
+        /// 入力 MP4 の 1 サンプル分の尺
+        const SAMPLE_DURATION: u32 = 3_000;
+        /// Event Message box の message_data
+        const EMSG_DATA: &[u8] = &[0x01, 0x02, 0x03, 0x04];
+
+        // 5 sample で 2 Group になり、キーフレームは timestamp 0 と 9000 の 2 つである
+        let samples: Vec<(bool, u32, &[u8])> = vec![
+            (true, SAMPLE_DURATION, AV1_CONFIG_OBUS),
+            (false, SAMPLE_DURATION, &[0x32, 0x00]),
+            (false, SAMPLE_DURATION, &[0x32, 0x01]),
+            (true, SAMPLE_DURATION, &[0x32, 0x02]),
+            (false, SAMPLE_DURATION, &[0x32, 0x03]),
+        ];
+
+        for stream_mapping in [None, Some("object")] {
+            let fixture = TempMp4::new(&format!(
+                "cmaf-emsg-{}",
+                stream_mapping.unwrap_or("group")
+            ));
+            write_mp4_fixture(fixture.path(), MP4_TIMESCALE, &samples);
+
+            let mut server = start_peer_server().await;
+            let url = format!("moqt://{}", server.local_addr());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 MP4 のパスが UTF-8 であること");
+            let mut extra = vec![
+                "--input-mp4",
+                fixture_path,
+                "--packaging",
+                "cmaf",
+                "--emsg-scheme-uri",
+                "urn:example:emsg",
+                "--emsg-value",
+                "event-1",
+                "--emsg-data-base64",
+                "AQIDBA==",
+            ];
+            if let Some(mapping) = stream_mapping {
+                extra.extend_from_slice(&["--stream-mapping", mapping]);
+            }
+            let config = peer_config_for_url(&url, &extra);
+            assert_eq!(config.packaging, Packaging::Cmaf, "cmaf で配信すること");
+            assert_eq!(
+                config.emsg_scheme_uri.as_deref(),
+                Some("urn:example:emsg"),
+                "Event Message の設定が CLI から渡ること"
+            );
+            let publisher = RunningPublisher::start(config);
+            let mut peer = accept_publisher(&mut server).await;
+            accept_initial_publishes(&mut peer, &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME])
+                .await;
+
+            let mut catalog_json = None;
+            // (group_id, object_id, payload) の列
+            let mut received_objects = Vec::new();
+            while catalog_json.is_none() || received_objects.len() < samples.len() {
+                let (track_alias, group_id, subgroup_id, objects) =
+                    recv_subgroup_with_payloads(&mut peer).await;
+                match track_alias {
+                    CATALOG_TRACK_ALIAS => {
+                        assert_eq!(
+                            subgroup_id,
+                            Some(0),
+                            "カタログは Subgroup 0 に置かれること: mapping={stream_mapping:?}"
+                        );
+                        assert_eq!(
+                            objects.len(),
+                            1,
+                            "カタログは 1 Object であること: mapping={stream_mapping:?}"
+                        );
+                        catalog_json = Some(objects[0].1.clone());
+                    }
+                    VIDEO_TRACK_ALIAS => {
+                        if stream_mapping == Some("object") {
+                            assert_eq!(
+                                objects.len(),
+                                1,
+                                "object モードでは 1 Subgroup に 1 Object だけが載ること: group={group_id}, objects={objects:?}"
+                            );
+                            assert_eq!(
+                                subgroup_id,
+                                Some(objects[0].0.object_id),
+                                "object モードでは Subgroup ID が Object ID と等しいこと: group={group_id}"
+                            );
+                        } else {
+                            assert_eq!(
+                                subgroup_id,
+                                Some(0),
+                                "group モードでは Subgroup 0 に載ること: group={group_id}"
+                            );
+                        }
+                        for (object, payload) in objects {
+                            received_objects.push((group_id, object.object_id, payload));
+                        }
+                    }
+                    other => {
+                        panic!("配信していない track alias の stream が届いた: {other}")
+                    }
+                }
+            }
+
+            // カタログの映像 track に emsg が宣言されている
+            let catalog_json = catalog_json.expect("カタログの Object を受信できること");
+            let document = MsfCatalogDocument::decode(&catalog_json, MsfCompression::None)
+                .expect("cmaf のカタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("publisher は完全カタログを送ること");
+            };
+            let track = &catalog.tracks[0];
+            assert_eq!(track.packaging, MsfPackaging::Cmaf);
+            assert_eq!(
+                track.emsg,
+                Some(vec![shiguredo_moqt::msf::CmsfEmsg {
+                    scheme_id_uri: "urn:example:emsg".to_string(),
+                    value: Some("event-1".to_string()),
+                }]),
+                "映像 track に emsg が宣言されること: mapping={stream_mapping:?}"
+            );
+
+            // Group と Object ID の順に並べ、キーフレーム Object にだけ emsg が載ることと
+            // その内容を確かめる
+            received_objects.sort_by_key(|(group_id, object_id, _)| (*group_id, *object_id));
+            assert_eq!(
+                received_objects.len(),
+                samples.len(),
+                "すべての映像 Object を受信できること: mapping={stream_mapping:?}"
+            );
+            let mut keyframe_events = Vec::new();
+            for (group_id, object_id, payload) in &received_objects {
+                let (emsg, rest) = if payload.get(4..8) == Some(b"emsg".as_slice()) {
+                    let (emsg, size) = moq_codec::emsg::EventMessage::decode_box(payload)
+                        .expect("payload の先頭の emsg を decode できること");
+                    (Some(emsg), &payload[size..])
+                } else {
+                    (None, payload.as_slice())
+                };
+                assert_eq!(
+                    rest.get(4..8),
+                    Some(b"moof".as_slice()),
+                    "emsg の有無にかかわらず、その後ろに moof が続くこと: group={group_id}, object={object_id}, mapping={stream_mapping:?}"
+                );
+                // emsg がある Object はキーフレーム Object である
+                if let Some(event) = emsg {
+                    assert_eq!(
+                        event.flags, 0,
+                        "emsg の flags が 0 であること: group={group_id}, object={object_id}"
+                    );
+                    assert_eq!(
+                        event.event_duration, 0,
+                        "emsg の event_duration が 0 であること: group={group_id}, object={object_id}"
+                    );
+                    assert_eq!(
+                        event.timescale, MP4_TIMESCALE,
+                        "emsg の timescale が track の timescale であること: group={group_id}, object={object_id}"
+                    );
+                    assert_eq!(
+                        event.scheme_id_uri, "urn:example:emsg",
+                        "emsg の scheme_id_uri が CLI の指定と一致すること"
+                    );
+                    assert_eq!(
+                        event.value, "event-1",
+                        "emsg の value が CLI の指定と一致すること"
+                    );
+                    assert_eq!(
+                        event.message_data, EMSG_DATA,
+                        "emsg の message_data が CLI の Base64 と一致すること"
+                    );
+                    keyframe_events.push((*group_id, *object_id, event));
+                }
+            }
+            assert_eq!(
+                keyframe_events.len(),
+                2,
+                "キーフレーム Object の数だけ emsg が載ること: mapping={stream_mapping:?}"
+            );
+            let expected_presentation_times = [0, u64::from(SAMPLE_DURATION) * 3];
+            for (index, ((group_id, object_id, event), expected_time)) in keyframe_events
+                .iter()
+                .zip(expected_presentation_times)
+                .enumerate()
+            {
+                assert_eq!(
+                    event.id, index as u32,
+                    "emsg の id が track 内で 0 から単調増加すること: group={group_id}, object={object_id}, mapping={stream_mapping:?}"
+                );
+                assert_eq!(
+                    event.presentation_time,
+                    moq_codec::emsg::EventMessagePresentationTime::Absolute(expected_time),
+                    "emsg の presentation_time がキーフレーム Object の timestamp であること: group={group_id}, object={object_id}, mapping={stream_mapping:?}"
+                );
+            }
+
+            let result = publisher.stop().await;
+            assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+        }
+    })
+    .await;
+}
+
+/// `--sap-timeline` が SAP Type timeline track をカタログに追加し、映像 Object と同じ
+/// Group ID / Object ID の timeline Object を PUBLISH / SUBSCRIBE / FETCH で配ること
+///
+/// draft-ietf-moq-msf-02 §8.3 / draft-ietf-moq-cmsf-02 §3.8.2 / §3.8.3:
+/// timeline の Group 先頭 Object は independent timeline、以降は incremental update で、
+/// record の Group ID / Object ID は対応する media Object と一致する。group mapping と
+/// object mapping + ClearKey の両方で、カタログ・PUBLISH・受信 SUBSCRIBE・FETCH の
+/// payload を実際の stream から確認する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_cmaf_packaging_with_sap_timeline_publishes_catalog_objects_and_fetches() {
+    run_with_timeout(async {
+        use shiguredo_moqt::msf::{
+            CMSF_SAP_TYPE_EVENT_TYPE, CmsfEmsg, CmsfSapTypeRecord, MsfDependency,
+            decode_event_timeline,
+        };
+
+        /// 入力 MP4 の映像トラックのタイムスケール
+        const MP4_TIMESCALE: u32 = 90_000;
+        /// 入力 MP4 の 1 サンプル分の尺
+        const SAMPLE_DURATION: u32 = 3_000;
+        /// CLI に渡す ClearKey
+        const CLEAR_KEY: &str =
+            "42424242-4242-4242-4242-424242424242:24242424242424242424242424242424";
+
+        // ClearKey の subsample 解析が通る AV1 bitstream を生成する。5 sample で
+        // 2 Group になり、最初の Group は timestamp 0 / 3000 / 6000 の 3 Object である。
+        // MP4 入力は周回するため、SUBSCRIBE の受信確認に次の Group も使える
+        let mut encoder = crate::encoder::av1::Av1Encoder::new(64, 48, 30, 500, 30)
+            .expect("AV1 エンコーダを作成できること");
+        let keyframe_flags = [true, false, false, true, false];
+        let mut encoded_samples = Vec::new();
+        let mut config_obus = None;
+        for (index, keyframe) in keyframe_flags.iter().enumerate() {
+            let frames = encoder
+                .encode(
+                    &crate::encoder::test_frame(64, 48),
+                    u64::try_from(index).expect("sample index が u64 に収まること") * 33_333,
+                    *keyframe,
+                )
+                .expect("AV1 フレームをエンコードできること");
+            let frame = frames
+                .into_iter()
+                .next()
+                .expect("エンコードしたフレームが出力されること");
+            assert_eq!(
+                frame.is_keyframe, *keyframe,
+                "要求したキーフレーム位置でエンコードされること: index={index}"
+            );
+            if index == 0 {
+                config_obus = Some(
+                    frame
+                        .video_config
+                        .clone()
+                        .expect("最初のキーフレームが Sequence Header を持つこと"),
+                );
+            }
+            encoded_samples.push(frame.data);
+        }
+        let config_obus = config_obus.expect("Sequence Header を持つこと");
+        let samples: Vec<(bool, u32, &[u8])> = keyframe_flags
+            .iter()
+            .zip(encoded_samples.iter())
+            .map(|(keyframe, data)| (*keyframe, SAMPLE_DURATION, data.as_slice()))
+            .collect();
+
+        // group mapping + EMSG と object mapping + ClearKey の両方を確認する
+        for (label, stream_mapping, clear_key, emsg) in [
+            ("group-emsg", None, false, true),
+            ("object-clearkey", Some("object"), true, false),
+        ] {
+            let fixture = TempMp4::new(&format!("cmaf-sap-{label}"));
+            write_av1_mp4_fixture(fixture.path(), &config_obus, MP4_TIMESCALE, &samples);
+
+            let mut server = start_peer_server().await;
+            let url = format!("moqt://{}", server.local_addr());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 MP4 のパスが UTF-8 であること");
+            let mut extra = vec![
+                "--input-mp4",
+                fixture_path,
+                "--packaging",
+                "cmaf",
+                "--sap-timeline",
+            ];
+            if let Some(mapping) = stream_mapping {
+                extra.extend_from_slice(&["--stream-mapping", mapping]);
+            }
+            if clear_key {
+                extra.extend_from_slice(&["--clear-key", CLEAR_KEY]);
+            }
+            if emsg {
+                extra.extend_from_slice(&["--emsg-scheme-uri", "urn:example:emsg"]);
+            }
+            let config = peer_config_for_url(&url, &extra);
+            assert!(config.sap_timeline, "SAP Type timeline が有効であること");
+            let namespace = config.namespace.clone();
+            let publisher = RunningPublisher::start(config);
+            let mut peer = accept_publisher(&mut server).await;
+            accept_initial_publishes(
+                &mut peer,
+                &[
+                    b"video".as_slice(),
+                    SAP_TIMELINE_TRACK_NAME.as_bytes(),
+                    MSF_CATALOG_TRACK_NAME,
+                ],
+            )
+            .await;
+            // 最初のカタログ・映像 Group・timeline Group を読む
+            let mut catalog_json = None;
+            let mut publish_video_groups: HashMap<u64, Vec<(u64, Vec<u8>)>> = HashMap::new();
+            let mut publish_timeline_groups: HashMap<u64, Vec<(u64, Vec<u8>)>> = HashMap::new();
+            let first_group_id = loop {
+                let (track_alias, group_id, subgroup_id, objects) =
+                    recv_subgroup_with_payloads(&mut peer).await;
+                match track_alias {
+                    CATALOG_TRACK_ALIAS => {
+                        assert_eq!(
+                            subgroup_id,
+                            Some(0),
+                            "カタログは Subgroup 0 に置かれること: label={label}"
+                        );
+                        assert_eq!(objects.len(), 1, "カタログは 1 Object であること: label={label}");
+                        catalog_json = Some(objects[0].1.clone());
+                    }
+                    VIDEO_TRACK_ALIAS => {
+                        if stream_mapping == Some("object") {
+                            assert_eq!(
+                                objects.len(),
+                                1,
+                                "object モードでは映像の 1 Subgroup に 1 Object だけが載ること: label={label}"
+                            );
+                            assert_eq!(
+                                subgroup_id,
+                                Some(objects[0].0.object_id),
+                                "object モードでは映像の Subgroup ID が Object ID と等しいこと: label={label}"
+                            );
+                        } else {
+                            assert_eq!(
+                                subgroup_id,
+                                Some(0),
+                                "group モードでは映像を Subgroup 0 に載せること: label={label}"
+                            );
+                        }
+                        let entry = publish_video_groups.entry(group_id).or_default();
+                        for (object, payload) in objects {
+                            entry.push((object.object_id, payload));
+                        }
+                    }
+                    SAP_TIMELINE_TRACK_ALIAS => {
+                        assert_eq!(
+                            subgroup_id,
+                            Some(0),
+                            "SAP Type timeline は streamMapping にかかわらず Subgroup 0 に置くこと: label={label}"
+                        );
+                        let entry = publish_timeline_groups.entry(group_id).or_default();
+                        for (object, payload) in objects {
+                            entry.push((object.object_id, payload));
+                        }
+                    }
+                    other => panic!(
+                        "配信していない track alias の stream が届いた: alias={other}, label={label}"
+                    ),
+                }
+                // 最初の Group は 3 Object あり、timeline も同じ 3 Object を持つ
+                if catalog_json.is_some()
+                    && let Some((&group_id, _)) =
+                        publish_video_groups.iter().find(|(group_id, video_objects)| {
+                            video_objects.len() == 3
+                                && publish_timeline_groups
+                                    .get(group_id)
+                                    .is_some_and(|timeline| timeline.len() == 3)
+                        })
+                {
+                    break group_id;
+                }
+            };
+            assert_eq!(
+                first_group_id,
+                *publish_video_groups
+                    .keys()
+                    .min()
+                    .expect("映像 Group が 1 つ以上あること"),
+                "最初に観測した映像 Group を検証すること: label={label}"
+            );
+
+            let catalog_json = catalog_json.expect("カタログを受信できること");
+            let document = MsfCatalogDocument::decode(&catalog_json, MsfCompression::None)
+                .expect("SAP Type timeline 付きのカタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("publisher は完全カタログを送ること");
+            };
+            assert_eq!(
+                catalog.tracks.len(),
+                2,
+                "映像と SAP Type timeline の 2 track をカタログに載せること: label={label}"
+            );
+            let video_track = catalog
+                .tracks
+                .iter()
+                .find(|track| track.name == "video")
+                .expect("映像 track を持つこと");
+            let timeline_track = catalog
+                .tracks
+                .iter()
+                .find(|track| track.name == SAP_TIMELINE_TRACK_NAME)
+                .expect("SAP Type timeline track を持つこと");
+            assert_eq!(
+                timeline_track.packaging,
+                MsfPackaging::EventTimeline,
+                "SAP Type timeline track の packaging が eventtimeline であること: label={label}"
+            );
+            assert_eq!(
+                timeline_track.event_type.as_deref(),
+                Some(CMSF_SAP_TYPE_EVENT_TYPE),
+                "eventType が SAP Type timeline であること: label={label}"
+            );
+            assert_eq!(
+                timeline_track.depends,
+                vec![MsfDependency::TrackName("video".to_string())],
+                "depends が映像 track 名であること: label={label}"
+            );
+            assert!(timeline_track.is_live, "live 配信の track であること");
+            assert_eq!(
+                timeline_track.namespace, video_track.namespace,
+                "映像と同じ namespace を持つこと: label={label}"
+            );
+            if emsg {
+                assert_eq!(
+                    video_track.emsg,
+                    Some(vec![CmsfEmsg {
+                        scheme_id_uri: "urn:example:emsg".to_string(),
+                        value: None,
+                    }]),
+                    "emsg 宣言と SAP Type timeline を同時に載せられること: label={label}"
+                );
+            } else {
+                assert_eq!(
+                    video_track.emsg, None,
+                    "emsg を指定しないときは宣言しないこと: label={label}"
+                );
+            }
+
+            // 最初の Group の timeline Object と media Object が同じ Object ID で、
+            // record の Group ID / Object ID / SAP type / time_ms が一致すること
+            let mut video_objects = publish_video_groups
+                .get(&first_group_id)
+                .expect("最初の Group の映像 Object を持つこと")
+                .clone();
+            video_objects.sort_by_key(|(object_id, _)| *object_id);
+            let mut timeline_objects = publish_timeline_groups
+                .get(&first_group_id)
+                .expect("最初の Group の timeline Object を持つこと")
+                .clone();
+            timeline_objects.sort_by_key(|(object_id, _)| *object_id);
+            assert_eq!(
+                timeline_objects
+                    .iter()
+                    .map(|(object_id, _)| *object_id)
+                    .collect::<Vec<_>>(),
+                video_objects
+                    .iter()
+                    .map(|(object_id, _)| *object_id)
+                    .collect::<Vec<_>>(),
+                "timeline Object の Object ID が media Object と一致すること: label={label}"
+            );
+            assert_eq!(
+                timeline_objects
+                    .iter()
+                    .map(|(object_id, _)| *object_id)
+                    .collect::<Vec<_>>(),
+                vec![0, 1, 2],
+                "最初の Group は Object ID 0 から 3 Object を持つこと: label={label}"
+            );
+            let expected_time_ms = [0i64, 33, 66];
+            for ((object_id, payload), expected_ms) in
+                timeline_objects.iter().zip(expected_time_ms)
+            {
+                let timeline = decode_event_timeline(payload, MsfCompression::None)
+                    .expect("SAP Type timeline payload を decode できること");
+                let records = Vec::<CmsfSapTypeRecord>::try_from(&timeline)
+                    .expect("SAP Type timeline の record に変換できること");
+                assert_eq!(
+                    records.len(),
+                    1,
+                    "1 つの timeline Object に 1 record を載せること: object={object_id}, label={label}"
+                );
+                let record = &records[0];
+                assert_eq!(
+                    record.group_id, first_group_id,
+                    "record の Group ID が media Object と一致すること: label={label}"
+                );
+                assert_eq!(
+                    record.object_id, *object_id,
+                    "record の Object ID が timeline Object と一致すること: label={label}"
+                );
+                assert_eq!(
+                    record.sap_type,
+                    if *object_id == 0 { 1 } else { 0 },
+                    "Group 先頭 Object は SAP type 1、それ以外は 0 であること: object={object_id}, label={label}"
+                );
+                assert_eq!(
+                    record.time_ms, expected_ms,
+                    "record の time_ms が media Object の PTS のミリ秒 floor であること: object={object_id}, label={label}"
+                );
+            }
+
+            // 受信 SUBSCRIBE で SAP Type timeline track を購読し、次の Group から届く
+            // timeline Object が PUBLISH と同じ bytes であることを確認する
+            let subscribe_request_id = peer
+                .next_request_id()
+                .expect("peer 側の Request ID を採番できること");
+            wait_for(
+                peer.send_request_start(ControlMessage::Subscribe(Subscribe {
+                    request_id: subscribe_request_id,
+                    track_namespace: namespace.clone(),
+                    track_name: SAP_TIMELINE_TRACK_NAME.as_bytes().to_vec(),
+                    parameters: MessageParameters::new(),
+                })),
+            )
+            .await
+            .expect("SAP Type timeline の SUBSCRIBE を送信できること");
+            let subscribe_ok = expect_subscribe_ok(
+                wait_for(peer.recv_response(subscribe_request_id))
+                    .await
+                    .expect("SUBSCRIBE_OK を読めること"),
+            );
+            assert!(
+                subscribe_ok.track_alias > SAP_TIMELINE_TRACK_ALIAS,
+                "受信 SUBSCRIBE の Track Alias が PUBLISH の固定値を避けること: label={label}"
+            );
+
+            let mut peer_timeline_groups: HashMap<u64, Vec<(u64, Vec<u8>)>> = HashMap::new();
+            let matched_group = loop {
+                let (track_alias, group_id, subgroup_id, objects) =
+                    recv_subgroup_with_payloads(&mut peer).await;
+                match track_alias {
+                    CATALOG_TRACK_ALIAS | VIDEO_TRACK_ALIAS => {}
+                    SAP_TIMELINE_TRACK_ALIAS => {
+                        assert_eq!(
+                            subgroup_id,
+                            Some(0),
+                            "PUBLISH の timeline stream は Subgroup 0 に置かれること: label={label}"
+                        );
+                        let entry = publish_timeline_groups.entry(group_id).or_default();
+                        for (object, payload) in objects {
+                            entry.push((object.object_id, payload));
+                        }
+                    }
+                    alias if alias == subscribe_ok.track_alias => {
+                        assert_eq!(
+                            subgroup_id,
+                            Some(0),
+                            "受信 SUBSCRIBE の timeline stream も Subgroup 0 に置かれること: label={label}"
+                        );
+                        let entry = peer_timeline_groups.entry(group_id).or_default();
+                        for (object, payload) in objects {
+                            entry.push((object.object_id, payload));
+                        }
+                    }
+                    other => panic!(
+                        "配信していない track alias の stream が届いた: alias={other}, label={label}"
+                    ),
+                }
+                if let Some((&group_id, _)) =
+                    peer_timeline_groups.iter().find(|(group_id, peer_objects)| {
+                        publish_timeline_groups
+                            .get(group_id)
+                            .is_some_and(|publish_objects| {
+                                let mut peer_sorted = (*peer_objects).clone();
+                                let mut publish_sorted = publish_objects.clone();
+                                peer_sorted.sort_by_key(|(object_id, _)| *object_id);
+                                publish_sorted.sort_by_key(|(object_id, _)| *object_id);
+                                !peer_sorted.is_empty() && peer_sorted == publish_sorted
+                            })
+                    })
+                {
+                    break group_id;
+                }
+            };
+            assert_ne!(
+                matched_group, first_group_id,
+                "Group の途中で受理した購読には次の Group から届くこと: label={label}"
+            );
+            let mut peer_timeline_objects = peer_timeline_groups
+                .get(&matched_group)
+                .expect("購読で受けた timeline Group があること")
+                .clone();
+            peer_timeline_objects.sort_by_key(|(object_id, _)| *object_id);
+            for (object_id, payload) in &peer_timeline_objects {
+                let timeline = decode_event_timeline(payload, MsfCompression::None)
+                    .expect("購読で受けた timeline payload を decode できること");
+                let records = Vec::<CmsfSapTypeRecord>::try_from(&timeline)
+                    .expect("購読で受けた timeline の record に変換できること");
+                assert_eq!(
+                    records.len(),
+                    1,
+                    "購読で受けた timeline Object も 1 record を持つこと: label={label}"
+                );
+                assert_eq!(
+                    (records[0].group_id, records[0].object_id),
+                    (matched_group, *object_id),
+                    "購読で受けた record の Location が timeline Object と一致すること: label={label}"
+                );
+                assert_eq!(
+                    records[0].sap_type,
+                    if *object_id == 0 { 1 } else { 0 },
+                    "購読で受けた record の SAP type が Object の位置と一致すること: label={label}"
+                );
+            }
+
+            // FETCH で最初の Group の timeline Object を取得し、PUBLISH と同じ bytes を
+            // 返すことを確認する
+            let fetch_request_id = peer
+                .next_request_id()
+                .expect("peer 側の Request ID を採番できること");
+            wait_for(peer.send_request_start(ControlMessage::Fetch(Fetch {
+                request_id: fetch_request_id,
+                track_namespace: namespace.clone(),
+                track_name: SAP_TIMELINE_TRACK_NAME.as_bytes().to_vec(),
+                parameters: location_filter_parameters(LocationFilter::AbsoluteRangeWithEnd {
+                    start: Location {
+                        group_id: first_group_id,
+                        object_id: 0,
+                    },
+                    end_group_delta: 0,
+                    end_object: 2,
+                }),
+            })))
+            .await
+            .expect("SAP Type timeline の FETCH を送信できること");
+            expect_request_ok(
+                wait_for(peer.recv_response(fetch_request_id))
+                    .await
+                    .expect("FETCH_OK を読めること"),
+            );
+            let mut fetched = None;
+            for _ in 0..32 {
+                let (bytes, end) = wait_for(peer.recv_uni_data_stream_end())
+                    .await
+                    .expect("FETCH 応答 stream を読めること");
+                if end != RequestStreamEnd::Fin {
+                    continue;
+                }
+                if let Some(entries) = match_fetch_stream(&bytes, fetch_request_id) {
+                    fetched = Some(entries);
+                    break;
+                }
+            }
+            let entries = fetched.expect("SAP Type timeline の FETCH 応答を受け取れること");
+            let fetched_payloads = entries
+                .iter()
+                .map(|(entry, payload)| match entry {
+                    DecodedFetchEntry::Object(_) => payload.clone(),
+                    other => panic!("FETCH 応答は Object だけであること: {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                fetched_payloads,
+                timeline_objects
+                    .iter()
+                    .map(|(_, payload)| payload.clone())
+                    .collect::<Vec<_>>(),
+                "FETCH が PUBLISH と同じ timeline Object を返すこと: label={label}"
+            );
+
+            let result = publisher.stop().await;
+            assert!(
+                result.is_ok(),
+                "publisher が正常終了すること: label={label}, result={result:?}"
+            );
+        }
+    })
+    .await;
+}
+
+/// SAP Type timeline track の request-scoped GOAWAY が side session へ PUBLISH を移し、
+/// 次の Group から timeline Object の配信を続けること
+///
+/// draft-ietf-moq-transport-23 §9.2 (GOAWAY): request stream の GOAWAY で指定 URI の
+/// session へ当該 PUBLISH だけを再発行する。timeline は Group の途中から再開できないため、
+/// 次の Group の先頭 Object から新しい session で送る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sap_timeline_request_migration_continues_on_side_session() {
+    run_with_timeout(async {
+        use shiguredo_moqt::msf::{CmsfSapTypeRecord, decode_event_timeline};
+
+        /// 入力 MP4 の映像トラックのタイムスケール
+        const MP4_TIMESCALE: u32 = 90_000;
+        /// 入力 MP4 の 1 サンプル分の尺
+        const SAMPLE_DURATION: u32 = 3_000;
+
+        // 5 sample で 2 Group になり、最初の Group は 3 Object である。MP4 入力は
+        // 周回し、移行後も次の Group が繰り返し届く
+        let samples: Vec<(bool, u32, &[u8])> = vec![
+            (true, SAMPLE_DURATION, AV1_CONFIG_OBUS),
+            (false, SAMPLE_DURATION, &[0x32, 0x00]),
+            (false, SAMPLE_DURATION, &[0x32, 0x01]),
+            (true, SAMPLE_DURATION, &[0x32, 0x02]),
+            (false, SAMPLE_DURATION, &[0x32, 0x03]),
+        ];
+        let fixture = TempMp4::new("cmaf-sap-migration");
+        write_mp4_fixture(fixture.path(), MP4_TIMESCALE, &samples);
+
+        let mut server_a = start_peer_server().await;
+        let url_a = format!("moqt://{}", server_a.local_addr());
+        let mut server_b = start_peer_server().await;
+        let url_b = format!("moqt://{}", server_b.local_addr());
+        let fixture_path = fixture
+            .path()
+            .to_str()
+            .expect("一時 MP4 のパスが UTF-8 であること");
+        let config = peer_config_for_url(
+            &url_a,
+            &[
+                "--input-mp4",
+                fixture_path,
+                "--packaging",
+                "cmaf",
+                "--sap-timeline",
+            ],
+        );
+        let publisher = RunningPublisher::start(config);
+        let mut peer_a = accept_publisher(&mut server_a).await;
+        let mut request_ids = accept_initial_publishes(
+            &mut peer_a,
+            &[
+                b"video".as_slice(),
+                SAP_TIMELINE_TRACK_NAME.as_bytes(),
+                MSF_CATALOG_TRACK_NAME,
+            ],
+        )
+        .await;
+        let sap_request_id = request_ids
+            .remove(SAP_TIMELINE_TRACK_NAME.as_bytes())
+            .expect("SAP Type timeline の request id があること");
+
+        // 移行前に最初の timeline Group を受け取り、旧 session が配信中であることを
+        // 確認してから GOAWAY を送る (video stream も読んで送信の詰まりを防ぐ)
+        let mut received_timeline = false;
+        for _ in 0..8 {
+            let (track_alias, _, _, objects) =
+                wait_for(recv_subgroup_with_payloads(&mut peer_a)).await;
+            if track_alias == SAP_TIMELINE_TRACK_ALIAS {
+                assert!(
+                    !objects.is_empty(),
+                    "移行前の timeline Group に Object があること"
+                );
+                received_timeline = true;
+                break;
+            }
+        }
+        assert!(
+            received_timeline,
+            "移行前に SAP Type timeline の stream が届くこと"
+        );
+
+        wait_for(peer_a.send_goaway_on_request_stream(sap_request_id, url_b.into_bytes(), 5_000))
+            .await
+            .expect("SAP Type timeline の request stream に GOAWAY を送れること");
+
+        // 新しい session で SAP Type timeline の PUBLISH が再発行される
+        let mut peer_b = accept_publisher(&mut server_b).await;
+        let (new_request_id, publish) = accept_publish(&mut peer_b).await;
+        assert_eq!(
+            publish.track_name,
+            SAP_TIMELINE_TRACK_NAME.as_bytes().to_vec(),
+            "新しい session へ SAP Type timeline の PUBLISH が移行すること"
+        );
+        assert_eq!(
+            publish.track_alias, SAP_TIMELINE_TRACK_ALIAS,
+            "移行しても同じ Track Alias を使うこと"
+        );
+        assert_ne!(
+            new_request_id, sap_request_id,
+            "再発行された PUBLISH は新しい request id を持つこと"
+        );
+        match wait_for(peer_a.recv_request_stream_message(sap_request_id))
+            .await
+            .expect("旧 request stream の後続メッセージを読めること")
+        {
+            RequestStreamRead::Message(ControlMessage::PublishDone(_)) => {}
+            other => panic!("旧 request に PUBLISH_DONE が届くこと: {other:?}"),
+        }
+
+        // 新しい session で次の Group の timeline Object が届く
+        let (track_alias, group_id, subgroup_id, objects) =
+            wait_for(recv_subgroup_with_payloads(&mut peer_b)).await;
+        assert_eq!(
+            track_alias, SAP_TIMELINE_TRACK_ALIAS,
+            "移行後も SAP Type timeline の Track Alias で届くこと"
+        );
+        assert_eq!(
+            subgroup_id,
+            Some(0),
+            "移行後の timeline stream も Subgroup 0 に置かれること"
+        );
+        assert!(
+            !objects.is_empty(),
+            "移行後の timeline Group に Object があること"
+        );
+        let (object, payload) = &objects[0];
+        assert_eq!(
+            object.object_id, 0,
+            "移行後の最初の timeline stream は Group の先頭 Object から始まること"
+        );
+        let timeline = decode_event_timeline(payload, MsfCompression::None)
+            .expect("移行後の timeline payload を decode できること");
+        let records = Vec::<CmsfSapTypeRecord>::try_from(&timeline)
+            .expect("移行後の timeline の record に変換できること");
+        assert_eq!(records.len(), 1, "先頭 Object は 1 record を持つこと");
+        assert_eq!(
+            (
+                records[0].group_id,
+                records[0].object_id,
+                records[0].sap_type
+            ),
+            (group_id, 0, 1),
+            "先頭 Object の record が移行後の Group と一致し SAP type 1 であること"
+        );
+
+        // 旧 session では映像の配信が続く
+        let mut video_continued = false;
+        for _ in 0..8 {
+            let (track_alias, _, _, objects) =
+                wait_for(recv_subgroup_with_payloads(&mut peer_a)).await;
+            if track_alias == VIDEO_TRACK_ALIAS && !objects.is_empty() {
+                video_continued = true;
+                break;
+            }
+        }
+        assert!(
+            video_continued,
+            "SAP Type timeline の移行後も旧 session で映像が続くこと"
+        );
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// `--packaging cmaf --clear-key` が保護された cmaf のカタログ・init segment・Object を
+/// 配信すること
+///
+/// `--input-mp4` パススルーの AV1 サンプルを ClearKey で暗号化する。カタログの
+/// `contentProtections` と `contentProtectionRefIDs`、inline init segment の PSSH と
+/// `encv` sample entry、各 Object の `senc` / `saiz` / `saio` を実 stream で確かめ、
+/// 受信した暗号文を moq-cenc で復号すると入力サンプルに戻ることを確かめる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_cmaf_packaging_with_clear_key_encrypts_catalog_init_and_objects() {
+    run_with_timeout(async {
+        use moq_cenc::cenc::{SampleEncryption, TrackEncryption};
+        use moq_cenc::key::ClearKey;
+
+        /// 入力 MP4 の映像トラックのタイムスケール
+        const MP4_TIMESCALE: u32 = 90_000;
+        /// 入力 MP4 の 1 サンプル分の尺
+        const SAMPLE_DURATION: u32 = 3_000;
+        /// ClearKey の KID
+        const KID: [u8; 16] = [0x42; 16];
+        /// ClearKey の鍵
+        const KEY: [u8; 16] = [0x24; 16];
+        /// CLI に渡す ClearKey
+        const CLEAR_KEY: &str =
+            "42424242-4242-4242-4242-424242424242:24242424242424242424242424242424";
+        /// ClearKey の PSSH box に載る Common SystemID
+        const COMMON_SYSTEM_ID: [u8; 16] = [
+            0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2,
+            0xfb, 0x4b,
+        ];
+
+        let mut encoder = crate::encoder::av1::Av1Encoder::new(64, 48, 30, 500, 30)
+            .expect("AV1 エンコーダを作成できること");
+        let keyframe = encoder
+            .encode(&crate::encoder::test_frame(64, 48), 0, true)
+            .expect("キーフレームをエンコードできること")
+            .into_iter()
+            .next()
+            .expect("キーフレームが出力されること");
+        let inter = encoder
+            .encode(&crate::encoder::test_frame(64, 48), 33_333, false)
+            .expect("inter frame をエンコードできること")
+            .into_iter()
+            .next()
+            .expect("inter frame が出力されること");
+        let config_obus = keyframe
+            .video_config
+            .as_ref()
+            .expect("キーフレームが Sequence Header を持つこと");
+        let samples: Vec<(bool, u32, &[u8])> = vec![
+            (true, SAMPLE_DURATION, keyframe.data.as_slice()),
+            (false, SAMPLE_DURATION, inter.data.as_slice()),
+        ];
+        let fixture = TempMp4::new("cmaf-encryption");
+        write_av1_mp4_fixture(fixture.path(), config_obus, MP4_TIMESCALE, &samples);
+
+        for (stream_mapping, expected_metadata) in [
+            ("group", "streamMapping=group"),
+            ("object", "streamMapping=object"),
+        ] {
+            let mut server = start_peer_server().await;
+            let url = format!("moqt://{}", server.local_addr());
+            let fixture_path = fixture
+                .path()
+                .to_str()
+                .expect("一時 MP4 のパスが UTF-8 であること");
+            let config = peer_config_for_url(
+                &url,
+                &[
+                    "--input-mp4",
+                    fixture_path,
+                    "--packaging",
+                    "cmaf",
+                    "--stream-mapping",
+                    stream_mapping,
+                    "--clear-key",
+                    CLEAR_KEY,
+                ],
+            );
+            assert_eq!(config.packaging, Packaging::Cmaf, "cmaf で配信すること");
+            assert_eq!(
+                config.stream_mapping,
+                if stream_mapping == "object" {
+                    StreamMapping::Object
+                } else {
+                    StreamMapping::Group
+                },
+                "streamMapping が設定に反映されること: {stream_mapping}"
+            );
+            assert!(
+                config.clear_key.is_some(),
+                "ClearKey の暗号化設定が読み込まれること"
+            );
+            let publisher = RunningPublisher::start(config);
+            let mut peer = accept_publisher(&mut server).await;
+            accept_initial_publishes(&mut peer, &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME])
+                .await;
+
+            let mut catalog_json = None;
+            let mut video_objects = Vec::new();
+            while catalog_json.is_none() || video_objects.len() < samples.len() {
+                let (track_alias, group_id, subgroup_id, objects) =
+                    recv_subgroup_with_payloads(&mut peer).await;
+                match track_alias {
+                    CATALOG_TRACK_ALIAS => {
+                        assert_eq!(subgroup_id, Some(0), "カタログは Subgroup 0 に置かれること");
+                        assert_eq!(objects.len(), 1, "カタログは 1 Object であること");
+                        catalog_json = Some(objects[0].1.clone());
+                    }
+                    VIDEO_TRACK_ALIAS => {
+                        if stream_mapping == "object" {
+                            assert_eq!(
+                                objects.len(),
+                                1,
+                                "object モードでは 1 Subgroup に 1 Object だけが載ること"
+                            );
+                            assert_eq!(
+                                subgroup_id,
+                                Some(objects[0].0.object_id),
+                                "Subgroup ID が Object ID と等しいこと: object={}",
+                                objects[0].0.object_id
+                            );
+                        } else {
+                            assert_eq!(
+                                subgroup_id,
+                                Some(0),
+                                "group モードでは Subgroup 0 に置かれること"
+                            );
+                        }
+                        for (object, payload) in objects {
+                            video_objects.push((group_id, object, payload));
+                        }
+                    }
+                    other => panic!("配信していない track alias の stream が届いた: {other}"),
+                }
+            }
+            let catalog_json = catalog_json.expect("カタログの Object を受信できること");
+
+            let document = MsfCatalogDocument::decode(&catalog_json, MsfCompression::None)
+                .expect("cmaf のカタログを decode できること");
+            let MsfCatalogDocument::Full(catalog) = &document else {
+                panic!("publisher は完全カタログを送ること");
+            };
+            assert_eq!(
+                catalog.content_protections.len(),
+                1,
+                "映像 track の ClearKey entry を 1 つ持つこと"
+            );
+            let entry = &catalog.content_protections[0];
+            assert_eq!(
+                entry.scheme,
+                shiguredo_moqt::msf::CmsfScheme::Cenc,
+                "scheme が cenc であること"
+            );
+            assert_eq!(
+                entry.default_kids,
+                vec!["42424242-4242-4242-4242-424242424242".to_string()],
+                "KID が defaultKID に載ること"
+            );
+            assert_eq!(
+                entry.drm_system.system_id, "e2719d58-a985-b3c9-781a-b030af78d30e",
+                "systemID が DASH-IF Clear Key の値であること"
+            );
+            assert!(
+                entry.drm_system.pssh.is_some(),
+                "ClearKey の pssh がカタログに載ること"
+            );
+            let track = &catalog.tracks[0];
+            assert_eq!(
+                track.packaging,
+                MsfPackaging::Cmaf,
+                "cmaf packaging であること"
+            );
+            assert_eq!(
+                track.packaging_metadata.as_deref(),
+                Some(expected_metadata),
+                "選択した streamMapping を通知すること: {stream_mapping}"
+            );
+            assert_eq!(
+                track.content_protection_ref_ids,
+                Some(vec!["cp-0".to_string()]),
+                "映像 track が ClearKey entry を参照すること"
+            );
+
+            let init_segment = cmaf_init_segment_from_catalog(&catalog_json);
+            let mut demuxer = shiguredo_mp4::demux::Fmp4SegmentDemuxer::new();
+            demuxer
+                .handle_init_segment(&init_segment)
+                .expect("catalog の init segment を demux できること");
+            assert!(
+                demuxer
+                    .pssh_boxes()
+                    .iter()
+                    .any(|pssh| pssh.system_id == COMMON_SYSTEM_ID),
+                "init segment に Common SystemID の ClearKey PSSH が載ること"
+            );
+
+            assert_eq!(
+                video_objects.len(),
+                samples.len(),
+                "最初の Group に全サンプルが載ること: mapping={stream_mapping}"
+            );
+            let first_group_id = video_objects
+                .first()
+                .map(|(group_id, _, _)| *group_id)
+                .expect("映像 Object があること");
+            assert!(
+                video_objects
+                    .iter()
+                    .all(|(group_id, _, _)| *group_id == first_group_id),
+                "Group 内の全 Object が同じ Group ID に載ること: mapping={stream_mapping}"
+            );
+            video_objects.sort_by_key(|(_, object, _)| object.object_id);
+            let track_encryption =
+                TrackEncryption::cenc(KID, 8).expect("8 バイト IV の tenc を作れること");
+            let key = ClearKey::new(KID, KEY);
+            for (index, ((_, object, payload), (keyframe, _, expected_data))) in
+                video_objects.iter().zip(samples.iter()).enumerate()
+            {
+                assert_eq!(
+                    object.object_id, index as u64,
+                    "Object ID が Group 内で 0 から 1 ずつ増えること"
+                );
+                assert!(
+                    object.properties_bytes.is_none(),
+                    "cmaf の Object は Properties Length を載せないこと: object={index}"
+                );
+                let demuxed = demuxer
+                    .handle_media_segment(payload)
+                    .expect("cmaf の Object を demux できること");
+                assert_eq!(
+                    demuxed.len(),
+                    1,
+                    "1 Object = 1 sample であること: object={index}"
+                );
+                let sample = &demuxed[0];
+                assert_eq!(
+                    sample.timestamp,
+                    u64::from(SAMPLE_DURATION) * index as u64,
+                    "tfdt が入力サンプルの PTS であること: object={index}"
+                );
+                assert_eq!(
+                    sample.duration, SAMPLE_DURATION,
+                    "duration が入力サンプルの尺であること: object={index}"
+                );
+                assert_eq!(
+                    sample.keyframe, *keyframe,
+                    "keyframe が入力サンプルと一致すること: object={index}"
+                );
+                if index == 0 {
+                    assert!(
+                        matches!(sample.sample_entry, Some(SampleEntry::Encv(_))),
+                        "init segment の sample entry が encv であること"
+                    );
+                }
+                let encryption_info = sample
+                    .encryption_info
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("object={index}: demux で SAI を取り出せること"));
+                let start = usize::try_from(sample.data_offset).unwrap_or_else(|e| {
+                    panic!("object={index}: data_offset が usize に収まること: {e}")
+                });
+                let ciphertext = &payload[start..start + sample.data_size];
+                let decrypted = moq_cenc::cenc::decrypt_sample(
+                    &key,
+                    &track_encryption,
+                    &SampleEncryption {
+                        iv: encryption_info.iv.clone(),
+                        subsamples: encryption_info.subsamples.clone(),
+                    },
+                    ciphertext,
+                )
+                .unwrap_or_else(|e| panic!("object={index}: 暗号文を復号できること: {e}"));
+                assert_eq!(
+                    decrypted.as_slice(),
+                    *expected_data,
+                    "復号すると入力サンプルに戻ること: object={index}"
+                );
+            }
+
+            let result = publisher.stop().await;
+            assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+        }
     })
     .await;
 }

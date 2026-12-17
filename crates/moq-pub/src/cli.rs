@@ -5,6 +5,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use base64ct::{Base64, Encoding};
 use moq_cenc::key::ClearKey;
 use shiguredo_moqt::message::common::TrackNamespace;
 use shiguredo_moqt::moqt_uri::{ServerUrl, parse_url};
@@ -16,7 +17,7 @@ use tokio_moq::multipath::{
     parse_explicit_paths, parse_interface_names,
 };
 
-use crate::pipeline::AUDIO_TRACK_NAME;
+use crate::pipeline::{AUDIO_TRACK_NAME, SAP_TIMELINE_TRACK_NAME};
 
 /// 映像コーデック種別
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,10 +253,31 @@ pub struct Config {
     /// 映像 track に適用する。値はカタログとして全購読者に配信されるため、認証トークン
     /// などを含む URL を指定しないこと。ログとエラーメッセージには値を出さない。
     pub drm_cert_url: Option<String>,
-    /// ClearKey で LOCMAF を暗号化する鍵 (`--clear-key`)
+    /// ClearKey で LOCMAF / cmaf を暗号化する鍵 (`--clear-key`)
     ///
     /// 開発用途に限る。鍵は argv に残るため、ログとエラーメッセージには出さない。
     pub clear_key: Option<ClearKey>,
+    /// cmaf の Event Message box の `scheme_id_uri` (`--emsg-scheme-uri`)
+    ///
+    /// 指定したときだけ cmaf 映像のキーフレーム Object に Event Message box を載せ、
+    /// カタログの映像 track の `emsg` に宣言する。
+    pub emsg_scheme_uri: Option<String>,
+    /// Event Message box の `value` (`--emsg-value`)
+    ///
+    /// `--emsg-scheme-uri` 指定時だけ指定できる。省略時は box の value を空文字列にし、
+    /// カタログの `emsg` の value を `None` (任意の value に一致) にする。
+    pub emsg_value: Option<String>,
+    /// Event Message box の `message_data` (`--emsg-data-base64` を decode した値)
+    ///
+    /// 省略時は空。Base64 の解釈は CLI で行い、不正な値はログとエラーメッセージに出さずに
+    /// 拒否する。
+    pub emsg_data: Vec<u8>,
+    /// cmaf 映像の SAP Type timeline track を発行するか (`--sap-timeline`)
+    ///
+    /// 指定すると cmaf 映像と同じ namespace に `packaging: "eventtimeline"`、
+    /// `eventType: "org.ietf.moq.cmsf.sap"`、`depends: [映像 track 名]` の track を追加し、
+    /// 映像の各 Object に対応する SAP Type timeline Object を配信する。
+    pub sap_timeline: bool,
     /// loc / cmaf packaging の Object を MOQT Stream へ割り当てるモード
     ///
     /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) と
@@ -803,6 +825,13 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         .take(&mut args)
         .is_present();
 
+    let sap_timeline: bool = noargs::flag("sap-timeline")
+        .doc(
+            "Publish a SAP Type timeline track for the cmaf video track (requires --packaging cmaf)",
+        )
+        .take(&mut args)
+        .is_present();
+
     let audio_device_id: Option<String> = noargs::opt("audio-device-id")
         .ty("ID")
         .doc("Audio input device ID")
@@ -973,9 +1002,9 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
     let clear_key_value: Option<String> = noargs::opt("clear-key")
         .ty("KID:KEY")
         .doc(
-            "Encrypt the published LOCMAF tracks with ClearKey. KID and KEY are 32 hexadecimal \
-             digits separated by ':' (a hyphenated KID is also accepted). Requires \
-             --packaging locmaf. Development use only: the key is visible in the process list \
+            "Encrypt the published LOCMAF or CMAF tracks with ClearKey. KID and KEY are 32 \
+             hexadecimal digits separated by ':' (a hyphenated KID is also accepted). Requires \
+             --packaging locmaf or cmaf. Development use only: the key is visible in the process list \
              and is never written to the logs",
         )
         .take(&mut args)
@@ -990,6 +1019,41 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
             )
         })?),
         None => None,
+    };
+
+    let emsg_scheme_uri: Option<String> = noargs::opt("emsg-scheme-uri")
+        .ty("URI")
+        .doc(
+            "Declare and emit a cmaf Event Message box (emsg) on each video keyframe \
+             Object. Requires --packaging cmaf with a video track; cannot be used with \
+             --input-cmaf or --input-cmaf-audio",
+        )
+        .take(&mut args)
+        .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
+    let emsg_value: Option<String> = noargs::opt("emsg-value")
+        .ty("VALUE")
+        .doc(
+            "Value carried in the emsg box and declared in the catalog emsg field. \
+             Requires --emsg-scheme-uri; when omitted the box value is empty and the \
+             catalog value is omitted",
+        )
+        .take(&mut args)
+        .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
+    let emsg_data_base64: Option<String> = noargs::opt("emsg-data-base64")
+        .ty("BASE64")
+        .doc(
+            "Base64-encoded message_data for the emsg box. Requires --emsg-scheme-uri; \
+             defaults to empty",
+        )
+        .take(&mut args)
+        .present_and_then(|o| Ok::<_, std::convert::Infallible>(o.value().to_string()))?;
+    let emsg_data_provided = emsg_data_base64.is_some();
+    // base64ct のエラーは入力値を含み得るため、値そのものをエラーメッセージへ出さない
+    let emsg_data = match emsg_data_base64 {
+        Some(value) => Base64::decode_vec(&value).map_err(|_| {
+            noargs::Error::other(&args, "--emsg-data-base64 must be Base64 encoded")
+        })?,
+        None => Vec::new(),
     };
 
     let drm_cert_url: Option<String> = noargs::opt("drm-cert-url")
@@ -1116,25 +1180,33 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
                 ),
             ));
         }
+        if video_enabled && sap_timeline && track_name == SAP_TIMELINE_TRACK_NAME {
+            return Err(noargs::Error::other(
+                &args,
+                format!(
+                    "--track-name must not be {SAP_TIMELINE_TRACK_NAME} while --sap-timeline is enabled"
+                ),
+            ));
+        }
         if input_mp4.is_some() && input_mp4_reencode.is_some() {
             return Err(noargs::Error::other(
                 &args,
                 "--input-mp4 and --input-mp4-reencode cannot be used together",
             ));
         }
-        // --input-cmaf 系は入力が既に CMAF なので、組み立て直す LOCMAF の暗号化とは併用できない。
-        // `--packaging` 自体も併用できないため、`--packaging locmaf` を案内すると行き止まりになる
+        // --input-cmaf 系は入力が既に CMAF なので、組み立て直す LOCMAF / cmaf の暗号化とは
+        // 併用できない。`--packaging` 自体も併用できないため、packaging を案内すると行き止まりになる
         if clear_key.is_some() && (input_cmaf.is_some() || input_cmaf_audio.is_some()) {
             return Err(noargs::Error::other(
                 &args,
                 "--clear-key cannot be used with --input-cmaf or --input-cmaf-audio (the input is already packaged)",
             ));
         }
-        // --clear-key はライブ LOCMAF の暗号化にだけ使う
-        if clear_key.is_some() && packaging != Packaging::Locmaf {
+        // --clear-key はライブ LOCMAF / cmaf の暗号化に使う
+        if clear_key.is_some() && !matches!(packaging, Packaging::Locmaf | Packaging::Cmaf) {
             return Err(noargs::Error::other(
                 &args,
-                "--clear-key requires --packaging locmaf",
+                "--clear-key requires --packaging locmaf or cmaf",
             ));
         }
         if clear_key.is_some() && (drm_system.is_some() || drm_cert_url.is_some()) {
@@ -1156,6 +1228,71 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
             return Err(noargs::Error::other(
                 &args,
                 "--clear-key does not support VP8 video; specify --video-codec av1, h264, h265, or vp9, or use --no-video",
+            ));
+        }
+        // Event Message box は cmaf の映像キーフレーム Object に載せる。入力が既に
+        // パッケージされている LOCMAF 入力や、cmaf 以外の packaging、映像を配信しない
+        // 設定では生成先が無いため受け付けない
+        if emsg_scheme_uri.is_some() {
+            if input_cmaf.is_some() || input_cmaf_audio.is_some() {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--emsg-scheme-uri cannot be used with --input-cmaf or --input-cmaf-audio (the input is already packaged)",
+                ));
+            }
+            if packaging != Packaging::Cmaf {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--emsg-scheme-uri requires --packaging cmaf",
+                ));
+            }
+            if !video_enabled {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--emsg-scheme-uri cannot be used with --no-video",
+                ));
+            }
+        }
+        if emsg_scheme_uri.is_none() && (emsg_value.is_some() || emsg_data_provided) {
+            return Err(noargs::Error::other(
+                &args,
+                "--emsg-value and --emsg-data-base64 require --emsg-scheme-uri",
+            ));
+        }
+        // SAP Type timeline は cmaf 映像の Group / Object 境界に対応する track として
+        // 組み立てる。入力が既にパッケージされている LOCMAF 入力、cmaf 以外の packaging、
+        // 映像を配信しない設定では対象が無いため受け付けない
+        if sap_timeline {
+            if input_cmaf.is_some() || input_cmaf_audio.is_some() {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--sap-timeline cannot be used with --input-cmaf or --input-cmaf-audio (the input is already packaged)",
+                ));
+            }
+            if packaging != Packaging::Cmaf {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--sap-timeline requires --packaging cmaf",
+                ));
+            }
+            if !video_enabled {
+                return Err(noargs::Error::other(
+                    &args,
+                    "--sap-timeline cannot be used with --no-video",
+                ));
+            }
+        }
+        // NUL は emsg box の NUL 終端文字列に書けないため、最初の chunk で失敗する前に拒否する
+        if emsg_scheme_uri
+            .as_deref()
+            .is_some_and(|value| value.as_bytes().contains(&0))
+            || emsg_value
+                .as_deref()
+                .is_some_and(|value| value.as_bytes().contains(&0))
+        {
+            return Err(noargs::Error::other(
+                &args,
+                "--emsg-scheme-uri and --emsg-value must not contain a NUL byte",
             ));
         }
         // DRM のオプションは保護された CMAF track に配線する。映像 (--input-cmaf) と
@@ -1496,6 +1633,10 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         drm_la_url,
         drm_cert_url,
         clear_key,
+        emsg_scheme_uri,
+        emsg_value,
+        emsg_data,
+        sap_timeline,
         stream_mapping,
         packaging,
     }))
@@ -2750,18 +2891,59 @@ mod tests {
     /// テスト用の ClearKey
     const CLEAR_KEY: &str = "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
 
-    /// `--clear-key` は `--packaging locmaf` と併用したときだけ有効になること
+    /// `--clear-key` は `--packaging locmaf` または `--packaging cmaf` と併用したときだけ有効になること
     #[test]
-    fn clear_key_requires_locmaf() {
+    fn clear_key_requires_locmaf_or_cmaf() {
         let mut args = BASE_ARGS.to_vec();
         args.extend_from_slice(&["--clear-key", CLEAR_KEY]);
         let Err(error) = parse_args(&args) else {
-            panic!("--packaging locmaf が無い --clear-key はエラーになること");
+            panic!("packaging 指定の無い --clear-key はエラーになること");
         };
         assert!(
-            format!("{error:?}").contains("requires --packaging locmaf"),
-            "locmaf が必要であることが分かること: {error:?}"
+            format!("{error:?}").contains("requires --packaging locmaf or cmaf"),
+            "locmaf または cmaf が必要であることが分かること: {error:?}"
         );
+
+        for (packaging, expected) in [("locmaf", Packaging::Locmaf), ("cmaf", Packaging::Cmaf)] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&[
+                "--packaging",
+                packaging,
+                "--no-video",
+                "--clear-key",
+                CLEAR_KEY,
+            ]);
+            let config = parse_args(&args)
+                .unwrap_or_else(|e| {
+                    panic!("--packaging {packaging} で --clear-key を受理すること: {e:?}")
+                })
+                .expect("設定が返ること");
+            assert!(
+                config.clear_key.is_some(),
+                "{packaging} で ClearKey が設定されること"
+            );
+            assert_eq!(
+                config.packaging, expected,
+                "{packaging} が設定に反映されること"
+            );
+        }
+
+        // 既にパッケージ済みの CMAF 入力には --clear-key を併用できない
+        for input in [
+            &["--input-cmaf", "input.mp4"][..],
+            &["--input-cmaf-audio", "audio.mp4"][..],
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(input);
+            args.extend_from_slice(&["--clear-key", CLEAR_KEY]);
+            let Err(error) = parse_args(&args) else {
+                panic!("--input-cmaf 系と --clear-key は併用できないこと: {args:?}");
+            };
+            assert!(
+                format!("{error:?}").contains("--input-cmaf"),
+                "既にパッケージ済みの入力であることが分かること: {error:?}"
+            );
+        }
     }
 
     /// `--clear-key` が KID と鍵にパースされること
@@ -2796,44 +2978,52 @@ mod tests {
     /// 行っていないため、VP8 は映像の CENC の対象外である。
     #[test]
     fn clear_key_rejects_unsupported_video_codec() {
-        let mut args = BASE_ARGS.to_vec();
-        args.extend_from_slice(&[
-            "--packaging",
-            "locmaf",
-            "--video-codec",
-            "vp8",
-            "--clear-key",
-            CLEAR_KEY,
-        ]);
-        let Err(error) = parse_args(&args) else {
-            panic!("VP8 と --clear-key の併用はエラーになること");
-        };
-        assert!(
-            format!("{error:?}").contains("does not support VP8"),
-            "対応コーデックが分かること: {error:?}"
-        );
+        for packaging in ["locmaf", "cmaf"] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&[
+                "--packaging",
+                packaging,
+                "--video-codec",
+                "vp8",
+                "--clear-key",
+                CLEAR_KEY,
+            ]);
+            let Err(error) = parse_args(&args) else {
+                panic!("VP8 と --clear-key の併用はエラーになること: {packaging}");
+            };
+            assert!(
+                format!("{error:?}").contains("does not support VP8"),
+                "対応コーデックが分かること: {error:?}"
+            );
+        }
     }
 
     /// `--clear-key` が H.264 / H.265 / AV1 / VP9 を受け付けること
     #[test]
     fn clear_key_accepts_supported_video_codecs() {
-        for codec in ["av1", "h264", "h265", "vp9"] {
-            let mut args = BASE_ARGS.to_vec();
-            args.extend_from_slice(&[
-                "--packaging",
-                "locmaf",
-                "--video-codec",
-                codec,
-                "--clear-key",
-                CLEAR_KEY,
-            ]);
-            let config = parse_args(&args)
-                .unwrap_or_else(|e| panic!("--video-codec {codec} を受け付けること: {e:?}"))
-                .expect("設定が返ること");
-            assert!(
-                config.clear_key.is_some(),
-                "--video-codec {codec} で ClearKey が設定されること"
-            );
+        for packaging in ["locmaf", "cmaf"] {
+            for codec in ["av1", "h264", "h265", "vp9"] {
+                let mut args = BASE_ARGS.to_vec();
+                args.extend_from_slice(&[
+                    "--packaging",
+                    packaging,
+                    "--video-codec",
+                    codec,
+                    "--clear-key",
+                    CLEAR_KEY,
+                ]);
+                let config = parse_args(&args)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "--packaging {packaging} --video-codec {codec} を受け付けること: {e:?}"
+                        )
+                    })
+                    .expect("設定が返ること");
+                assert!(
+                    config.clear_key.is_some(),
+                    "--packaging {packaging} --video-codec {codec} で ClearKey が設定されること"
+                );
+            }
         }
     }
 
@@ -2841,24 +3031,29 @@ mod tests {
     /// 拒否しないこと
     #[test]
     fn clear_key_accepts_mp4_passthrough_without_video_codec() {
-        let mut args = BASE_ARGS.to_vec();
-        args.extend_from_slice(&[
-            "--packaging",
-            "locmaf",
-            "--input-mp4",
-            "input.mp4",
-            "--clear-key",
-            CLEAR_KEY,
-        ]);
-        let config = parse_args(&args)
-            .expect("オプションの解析に成功すること")
-            .expect("設定が返ること");
-        assert_eq!(
-            config.input_mp4.as_deref(),
-            Some("input.mp4"),
-            "MP4 パススルーの入力が設定されること"
-        );
-        assert!(config.clear_key.is_some(), "ClearKey が設定されること");
+        for packaging in ["locmaf", "cmaf"] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&[
+                "--packaging",
+                packaging,
+                "--input-mp4",
+                "input.mp4",
+                "--clear-key",
+                CLEAR_KEY,
+            ]);
+            let config = parse_args(&args)
+                .expect("オプションの解析に成功すること")
+                .expect("設定が返ること");
+            assert_eq!(
+                config.input_mp4.as_deref(),
+                Some("input.mp4"),
+                "MP4 パススルーの入力が設定されること: {packaging}"
+            );
+            assert!(
+                config.clear_key.is_some(),
+                "ClearKey が設定されること: {packaging}"
+            );
+        }
     }
 
     /// `--clear-key` のエラーメッセージに鍵の値が含まれないこと
@@ -2920,6 +3115,323 @@ mod tests {
             config.drm_la_url.as_deref(),
             Some("https://example.com/clearkey"),
             "laURL が設定されること"
+        );
+    }
+
+    /// `--emsg-scheme-uri` と付随オプションが cmaf の映像 track で設定されること
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.7.5 (Event messages): cmaf の映像 track のキーフレーム
+    /// Object に Event Message box を載せる設定を CLI から渡せる。`--emsg-data-base64` は
+    /// Base64 を decode したバイト列を保持する。
+    #[test]
+    fn emsg_options_are_accepted_for_cmaf_video() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--packaging",
+            "cmaf",
+            "--emsg-scheme-uri",
+            "urn:example:emsg",
+            "--emsg-value",
+            "event-1",
+            "--emsg-data-base64",
+            "AQIDBA==",
+        ]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(config.packaging, Packaging::Cmaf, "cmaf であること");
+        assert_eq!(
+            config.emsg_scheme_uri.as_deref(),
+            Some("urn:example:emsg"),
+            "schemeIdUri が設定されること"
+        );
+        assert_eq!(
+            config.emsg_value.as_deref(),
+            Some("event-1"),
+            "value が設定されること"
+        );
+        assert_eq!(
+            config.emsg_data,
+            vec![1, 2, 3, 4],
+            "message_data が Base64 から decode されること"
+        );
+        assert!(config.video_enabled, "映像を配信すること");
+
+        // --emsg-value / --emsg-data-base64 を省略できる
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--input-mp4",
+            "input.mp4",
+            "--packaging",
+            "cmaf",
+            "--emsg-scheme-uri",
+            "urn:example:emsg",
+        ]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(
+            config.emsg_value, None,
+            "value を省略した場合は設定されないこと"
+        );
+        assert!(
+            config.emsg_data.is_empty(),
+            "data を省略した場合は空であること"
+        );
+
+        // --clear-key との併用も許可する
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--packaging",
+            "cmaf",
+            "--emsg-scheme-uri",
+            "urn:example:emsg",
+            "--clear-key",
+            CLEAR_KEY,
+        ]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert!(
+            config.emsg_scheme_uri.is_some() && config.clear_key.is_some(),
+            "Event Message と ClearKey を併用できること"
+        );
+    }
+
+    /// `--emsg-scheme-uri` を cmaf の映像 track 以外で指定するとエラーになること
+    #[test]
+    fn emsg_scheme_uri_rejects_unsupported_packaging_and_inputs() {
+        // packaging 未指定 (loc) と loc / locmaf は拒否する
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--emsg-scheme-uri", "urn:example:emsg"]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--packaging cmaf の無い --emsg-scheme-uri はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("requires --packaging cmaf"),
+            "cmaf が必要であることが分かること: {error:?}"
+        );
+        for packaging in ["loc", "locmaf"] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&[
+                "--packaging",
+                packaging,
+                "--emsg-scheme-uri",
+                "urn:example:emsg",
+            ]);
+            let Err(error) = parse_args(&args) else {
+                panic!("--packaging {packaging} の --emsg-scheme-uri はエラーになること");
+            };
+            assert!(
+                format!("{error:?}").contains("requires --packaging cmaf"),
+                "{packaging} では cmaf が必要であることが分かること: {error:?}"
+            );
+        }
+
+        // 映像を配信しない設定では Event Message を載せる Object が無い
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--packaging",
+            "cmaf",
+            "--no-video",
+            "--emsg-scheme-uri",
+            "urn:example:emsg",
+        ]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--no-video と --emsg-scheme-uri は併用できないこと");
+        };
+        assert!(
+            format!("{error:?}").contains("cannot be used with --no-video"),
+            "--no-video と併用できないことが分かること: {error:?}"
+        );
+
+        // 既にパッケージされた入力は cmaf として組み立て直せない
+        for input in [
+            &["--input-cmaf", "input.mp4"][..],
+            &["--input-cmaf-audio", "audio.mp4"][..],
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(input);
+            args.extend_from_slice(&["--emsg-scheme-uri", "urn:example:emsg"]);
+            let Err(error) = parse_args(&args) else {
+                panic!("--input-cmaf 系と --emsg-scheme-uri は併用できないこと: {args:?}");
+            };
+            assert!(
+                format!("{error:?}").contains("--input-cmaf"),
+                "既にパッケージ済みの入力であることが分かること: {error:?}"
+            );
+        }
+    }
+
+    /// `--sap-timeline` が cmaf の映像 track と他のオプションと併用できること
+    ///
+    /// SAP Type timeline は cmaf 映像の Group / Object 境界に対応する track として
+    /// 発行する。Event Message の宣言、ClearKey 暗号化、streamMapping の指定と併用できる。
+    #[test]
+    fn sap_timeline_is_accepted_for_cmaf_video() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--input-mp4",
+            "input.mp4",
+            "--packaging",
+            "cmaf",
+            "--sap-timeline",
+            "--emsg-scheme-uri",
+            "urn:example:emsg",
+            "--stream-mapping",
+            "object",
+            "--clear-key",
+            CLEAR_KEY,
+        ]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert!(config.sap_timeline, "SAP Type timeline が有効になること");
+        assert_eq!(config.packaging, Packaging::Cmaf, "cmaf であること");
+        assert_eq!(
+            config.stream_mapping,
+            StreamMapping::Object,
+            "object mapping と併用できること"
+        );
+        assert!(
+            config.emsg_scheme_uri.is_some(),
+            "Event Message と併用できること"
+        );
+        assert!(
+            config.clear_key.is_some(),
+            "ClearKey 暗号化と併用できること"
+        );
+    }
+
+    /// `--sap-timeline` を cmaf の映像 track 以外で指定するとエラーになること
+    #[test]
+    fn sap_timeline_rejects_unsupported_packaging_and_inputs() {
+        // packaging 未指定 (loc) と loc / locmaf は拒否する
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--sap-timeline"]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--packaging cmaf の無い --sap-timeline はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("requires --packaging cmaf"),
+            "cmaf が必要であることが分かること: {error:?}"
+        );
+        for packaging in ["loc", "locmaf"] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--packaging", packaging, "--sap-timeline"]);
+            let Err(error) = parse_args(&args) else {
+                panic!("--packaging {packaging} の --sap-timeline はエラーになること");
+            };
+            assert!(
+                format!("{error:?}").contains("requires --packaging cmaf"),
+                "{packaging} では cmaf が必要であることが分かること: {error:?}"
+            );
+        }
+
+        // 映像を配信しない設定では timeline を作る media Object が無い
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--packaging", "cmaf", "--no-video", "--sap-timeline"]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--no-video と --sap-timeline は併用できないこと");
+        };
+        assert!(
+            format!("{error:?}").contains("cannot be used with --no-video"),
+            "--no-video と併用できないことが分かること: {error:?}"
+        );
+
+        // 既にパッケージされた入力は cmaf として組み立て直せない
+        for input in [
+            &["--input-cmaf", "input.mp4"][..],
+            &["--input-cmaf-audio", "audio.mp4"][..],
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(input);
+            args.extend_from_slice(&["--sap-timeline"]);
+            let Err(error) = parse_args(&args) else {
+                panic!("--input-cmaf 系と --sap-timeline は併用できないこと: {args:?}");
+            };
+            assert!(
+                format!("{error:?}").contains("--input-cmaf"),
+                "既にパッケージ済みの入力であることが分かること: {error:?}"
+            );
+        }
+    }
+
+    /// `--track-name` が SAP Type timeline の固定トラック名と衝突するとエラーになること
+    #[test]
+    fn sap_timeline_track_name_must_not_collide() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--packaging",
+            "cmaf",
+            "--sap-timeline",
+            "--track-name",
+            "sap-timeline",
+        ]);
+        let Err(error) = parse_args(&args) else {
+            panic!("--track-name と SAP Type timeline 名の衝突はエラーになること");
+        };
+        assert!(
+            format!("{error:?}").contains("must not be sap-timeline"),
+            "衝突するトラック名であることが分かること: {error:?}"
+        );
+
+        // --sap-timeline を指定しなければ同じ --track-name を拒否しない
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&["--packaging", "cmaf", "--track-name", "sap-timeline"]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(
+            config.track_name, "sap-timeline",
+            "SAP Type timeline を発行しないときは映像のトラック名として使えること"
+        );
+    }
+
+    /// `--emsg-value` と `--emsg-data-base64` は `--emsg-scheme-uri` が必須であること
+    #[test]
+    fn emsg_value_and_data_require_scheme_uri() {
+        for option in [
+            &["--emsg-value", "event-1"][..],
+            &["--emsg-data-base64", "AQID"][..],
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--packaging", "cmaf"]);
+            args.extend_from_slice(option);
+            let Err(error) = parse_args(&args) else {
+                panic!("--emsg-scheme-uri の無い {option:?} はエラーになること");
+            };
+            assert!(
+                format!("{error:?}").contains("require --emsg-scheme-uri"),
+                "schemeIdUri が必要であることが分かること: {error:?}"
+            );
+        }
+    }
+
+    /// `--emsg-data-base64` の不正値はエラーにし、値そのものを出さないこと
+    #[test]
+    fn emsg_data_base64_rejects_an_invalid_value_without_echoing_it() {
+        let value = "SECRET-INVALID-BASE64!!!";
+        let mut args = BASE_ARGS.to_vec();
+        args.extend_from_slice(&[
+            "--packaging",
+            "cmaf",
+            "--emsg-scheme-uri",
+            "urn:example:emsg",
+            "--emsg-data-base64",
+            value,
+        ]);
+        let Err(error) = parse_args(&args) else {
+            panic!("不正な --emsg-data-base64 はエラーになること");
+        };
+        let text = format!("{error:?}");
+        assert!(
+            text.contains("must be Base64 encoded"),
+            "Base64 として不正であることが分かること: {text}"
+        );
+        assert!(
+            !text.contains(value),
+            "エラーメッセージに値が含まれないこと: {text}"
         );
     }
 

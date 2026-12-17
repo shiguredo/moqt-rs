@@ -19,10 +19,14 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::locmaf::test_support::{
+    SAMPLE_DURATION, TIMESCALE, build_init_and_multi_sample_chunks, opus_sample_entry,
+    vp8_sample_entry,
+};
 use shiguredo_moqt::message::Subscribe;
 use shiguredo_moqt::message_parameter::PARAM_SUBSCRIBE_TRACKS_ID;
 use shiguredo_moqt::stream::encoder::{FetchObjectInput, FetchStreamEncoder};
-use shiguredo_moqt::track_properties::TrackProperties;
+use shiguredo_moqt::track_properties::{TrackProperties, TrackProperty, TrackPropertyValue};
 use tokio_moq::Transport;
 use tokio_moq::moqt_client::MoqtClient;
 use tokio_moq::peer_harness::{RequestStreamRead, TestPeer, TestPeerServer};
@@ -96,6 +100,18 @@ fn audio_catalog_json() -> Vec<u8> {
 fn video_and_audio_catalog_json(width: u64, height: u64) -> Vec<u8> {
     format!(
         r#"{{"version":"draft-02","tracks":[{{"name":"video","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":{width},"height":{height},"framerate":30}},{{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1"}}]}}"#
+    )
+    .into_bytes()
+}
+
+/// 映像と SAP Type timeline を持つ独立した MSF カタログの JSON
+///
+/// SAP Type timeline は `packaging` を `eventtimeline`、`eventType` を
+/// `org.ietf.moq.cmsf.sap`、`depends` に対象の映像 track 名 1 要素を持つ
+/// (draft-ietf-moq-cmsf-02 §3.8.2 (SAP Type timeline catalog requirements))。
+fn video_and_sap_timeline_catalog_json(width: u64, height: u64) -> Vec<u8> {
+    format!(
+        r#"{{"version":"draft-02","tracks":[{{"name":"video","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":{width},"height":{height},"framerate":30}},{{"name":"sap-timeline","packaging":"eventtimeline","isLive":true,"eventType":"org.ietf.moq.cmsf.sap","depends":["video"]}}]}}"#
     )
     .into_bytes()
 }
@@ -208,6 +224,17 @@ async fn accept_subscription(
     alias: u64,
     ok_parameters: MessageParameters,
 ) -> Subscribe {
+    accept_subscription_with_track_properties(peer, alias, ok_parameters, TrackProperties::new())
+        .await
+}
+
+/// peer が client の SUBSCRIBE を受理し、Track Property 付きの SUBSCRIBE_OK を返す
+async fn accept_subscription_with_track_properties(
+    peer: &mut TestPeer,
+    alias: u64,
+    ok_parameters: MessageParameters,
+    track_properties: TrackProperties,
+) -> Subscribe {
     let message = peer
         .recv_request_start()
         .await
@@ -215,15 +242,20 @@ async fn accept_subscription(
     let ControlMessage::Subscribe(subscribe) = message else {
         panic!("SUBSCRIBE が request stream の先頭に届くこと: {message:?}");
     };
-    peer.send_subscribe_ok(
-        subscribe.request_id,
-        alias,
-        ok_parameters,
-        TrackProperties::new(),
-    )
-    .await
-    .expect("SUBSCRIBE_OK を送れること");
+    peer.send_subscribe_ok(subscribe.request_id, alias, ok_parameters, track_properties)
+        .await
+        .expect("SUBSCRIBE_OK を送れること");
     subscribe
+}
+
+/// 指定した Track Property 1 つだけを持つ Track Properties を作る
+fn track_properties_with_bytes(prop_type: u64, bytes: Vec<u8>) -> TrackProperties {
+    let mut properties = TrackProperties::new();
+    properties.push(TrackProperty {
+        prop_type,
+        value: TrackPropertyValue::Bytes(bytes),
+    });
+    properties
 }
 
 /// client が受理した data stream を読み始められる状態にする
@@ -447,6 +479,18 @@ async fn send_catalog_subgroup_stream(
         .expect("subgroup stream を FIN できること");
 }
 
+/// SAP Type timeline Object を 1 本の subgroup stream にまとめて送る
+///
+/// timeline Object は Properties を持たない Object の列であるため、catalog と同じ
+/// subgroup stream の形式で送る。呼び出し側は同じ Group の Object を Object ID 順に並べる。
+async fn send_sap_timeline_subgroup_stream(
+    peer: &mut TestPeer,
+    track_alias: u64,
+    objects: &[(Location, Vec<u8>)],
+) {
+    send_catalog_subgroup_stream(peer, track_alias, objects).await;
+}
+
 /// 音声 Object 1 つを subgroup stream で送る
 ///
 /// 音声は 1 Object = 1 Group = 1 Subgroup stream で届く (draft-ietf-moq-loc-05 §4.1)。
@@ -563,6 +607,55 @@ async fn send_video_object_subgroup_stream(
         .finish()
         .await
         .expect("映像の subgroup stream を FIN できること");
+}
+
+/// CMAF Object 1 つを 1 本の subgroup stream で送る
+///
+/// cmaf packaging の Object は moof + mdat そのものであり、Properties を持たない。
+/// `object_mode` が真なら Subgroup ID を Object ID にした独立した Subgroup で送る。
+async fn send_cmaf_object_subgroup_stream(
+    peer: &mut TestPeer,
+    track_alias: u64,
+    group_id: u64,
+    object_id: u64,
+    payload: &[u8],
+    object_mode: bool,
+) {
+    let header = SubgroupHeader {
+        track_alias,
+        group_id,
+        subgroup_id: if object_mode {
+            SubgroupIdMode::FirstObjectId
+        } else {
+            SubgroupIdMode::Zero
+        },
+        publisher_priority: Some(128),
+        has_properties: false,
+        end_of_group: false,
+        first_object: true,
+    };
+    let object = SubgroupObject {
+        object_id_delta: object_id,
+        payload_length: payload.len() as u64,
+        status: None,
+    };
+    let mut buf = header.encode();
+    object
+        .encode(false, None, &mut buf)
+        .expect("cmaf の Subgroup Object を encode できること");
+    buf.extend_from_slice(payload);
+    let mut stream = peer
+        .open_uni_send_stream()
+        .await
+        .expect("cmaf の subgroup stream を開けること");
+    stream
+        .send(Bytes::from(buf))
+        .await
+        .expect("cmaf の subgroup stream を送れること");
+    stream
+        .finish()
+        .await
+        .expect("cmaf の subgroup stream を FIN できること");
 }
 
 /// 音声 Object を 1 本の subgroup stream にまとめて送る
@@ -1000,6 +1093,24 @@ fn drain_audio(audio_rx: &SharedAudioReceiver) -> Vec<DecodedAudioFrame> {
         frames.push(frame);
     }
     frames
+}
+
+/// 録画した MP4 ファイルから sample の track 種別を読み出す
+fn recorded_track_kinds(path: &std::path::Path) -> Vec<shiguredo_mp4::TrackKind> {
+    let bytes = std::fs::read(path).expect("録画した MP4 を読めること");
+    let mut demuxer = shiguredo_mp4::demux::Mp4FileDemuxer::new();
+    while let Some(required) = demuxer.required_input() {
+        let position = required.position as usize;
+        demuxer.handle_input(shiguredo_mp4::demux::Input {
+            position: required.position,
+            data: &bytes[position..],
+        });
+    }
+    let mut kinds = Vec::new();
+    while let Some(sample) = demuxer.next_sample().expect("MP4 の sample を読めること") {
+        kinds.push(sample.track.kind);
+    }
+    kinds
 }
 
 /// `receive_catalog` が fill fetch stream の独立カタログと delta を適用すること
@@ -1570,6 +1681,7 @@ async fn resubscribe_tracks_establishes_catalog_video_and_audio() {
                 namespace: test_track_namespace(),
                 track_name: b"audio".to_vec(),
             }),
+            sap_timeline: None,
             rendezvous_timeout_ms: 10_000,
         };
         let last_locations = LastReceivedLocations {
@@ -1582,6 +1694,7 @@ async fn resubscribe_tracks_establishes_catalog_video_and_audio() {
                 group_id: 7,
                 object_id: 0,
             }),
+            sap_timeline: None,
         };
         // SUBSCRIBE_OK の LARGEST_OBJECT を (6, 3) にして、直近 4 Group の FETCH を
         // 発行させる。映像の再開位置は最後に受信した (5, 2)
@@ -3060,6 +3173,702 @@ async fn recv_request_start_reports_an_automatically_rejected_request() {
         assert!(
             error.to_string().contains("rejected by the session"),
             "自動拒否が分かるエラーであること: {error}"
+        );
+    })
+    .await;
+}
+
+/// cmaf の track-property initData を SUBSCRIBE_OK の Track Property から取得して
+/// 映像・音声を再生・録画できること
+///
+/// draft-ietf-moq-cmsf-02 §3.1 (Initialization data): cmaf の `initRef` が `track-property` を
+/// 指す場合、CMAF Header は video なら VIDEO_CONFIG (0x0D)、audio なら AUDIO_CONFIG (0x0F) の
+/// Track Property で届く。カタログには inline init を置かず、SUBSCRIBE_OK の Track Property
+/// だけで初期化して、復号と録画の両方が動くことを確かめる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_subscribes_to_track_property_cmaf_tracks_and_records() {
+    run_with_timeout(async {
+        let mut server = TestPeerServer::start()
+            .await
+            .expect("テスト用サーバーを起動できること");
+        let keyframe = encode_vp8_keyframe(64, 48);
+        let (video_init, video_chunks) = build_init_and_multi_sample_chunks(
+            shiguredo_mp4::TrackKind::Video,
+            &vp8_sample_entry(),
+            &[&[(true, keyframe.as_slice())]],
+        );
+        let audio_packet = encode_opus_silence(48_000, 1);
+        let (audio_init, audio_chunks) = build_init_and_multi_sample_chunks(
+            shiguredo_mp4::TrackKind::Audio,
+            &opus_sample_entry(),
+            &[&[(true, audio_packet.as_slice())]],
+        );
+        let path = std::env::temp_dir().join(format!(
+            "moq-sub-peer-track-property-{}.mp4",
+            std::process::id()
+        ));
+        std::fs::remove_file(&path).ok();
+        let mut config = test_audio_config(server.local_addr());
+        config.mp4 = Some(path.to_string_lossy().into_owned());
+        let pipeline = RunningPipeline::start_with_config(config);
+        let catalog_json = br#"{"version":"draft-02","tracks":[{"name":"video","packaging":"cmaf","isLive":true,"role":"video","codec":"vp8","bitrate":500000,"width":64,"height":48,"framerate":30,"initRef":"init-video"},{"name":"audio","packaging":"cmaf","isLive":true,"role":"audio","codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1","initRef":"init-audio"}],"initDataList":[{"id":"init-video","type":"track-property","data":"0x0D"},{"id":"init-audio","type":"track-property","data":"0x0F"}]}"#
+            .to_vec();
+        // 録画器は映像の最初のキーフレームより前に届いた音声を破棄するため、テストが映像
+        // フレームを受け取ってから音声 Object を送る
+        let (video_seen_tx, video_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            let mut peer = server
+                .accept()
+                .await
+                .expect("client の接続を受理できること");
+            peer.establish().await.expect("SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                catalog.request_id,
+                &[(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    catalog_json,
+                )],
+            )
+            .await;
+
+            let video = accept_subscription_with_track_properties(
+                &mut peer,
+                8,
+                MessageParameters::new(),
+                track_properties_with_bytes(PROP_VIDEO_CONFIG, video_init),
+            )
+            .await;
+            assert_eq!(
+                video.track_name,
+                b"video".to_vec(),
+                "catalog の映像 track を購読すること"
+            );
+            let update = peer
+                .recv_request_stream_message(video.request_id)
+                .await
+                .expect("映像の REQUEST_UPDATE を読めること");
+            assert!(
+                matches!(update, RequestStreamRead::Message(_)),
+                "映像の request stream に REQUEST_UPDATE が届くこと: {update:?}"
+            );
+
+            let audio = accept_subscription_with_track_properties(
+                &mut peer,
+                9,
+                MessageParameters::new(),
+                track_properties_with_bytes(PROP_AUDIO_CONFIG, audio_init),
+            )
+            .await;
+            assert_eq!(
+                audio.track_name,
+                b"audio".to_vec(),
+                "catalog の音声 track を購読すること"
+            );
+
+            send_cmaf_object_subgroup_stream(&mut peer, 8, 0, 0, &video_chunks[0], false).await;
+            video_seen_rx
+                .await
+                .expect("テストが映像フレームを受け取ること");
+            send_cmaf_object_subgroup_stream(&mut peer, 9, 0, 0, &audio_chunks[0], false).await;
+            peer.recv_close_code()
+                .await
+                .expect("shutdown の CONNECTION_CLOSE を観測できること")
+        });
+
+        let video_frame = pipeline.next_video().await;
+        assert!(
+            video_frame.decoded_us > 0,
+            "Track Property の CMAF Header から映像を復号すること"
+        );
+        video_seen_tx
+            .send(())
+            .expect("peer が映像フレームの到着を待っていること");
+        let audio_frame = pipeline.next_audio().await;
+        assert_eq!(
+            audio_frame.sample_rate, 48_000,
+            "Track Property の CMAF Header から音声を復号すること"
+        );
+        pipeline.finish().await.expect("run が正常終了すること");
+        let kinds = recorded_track_kinds(&path);
+        assert!(
+            kinds.contains(&shiguredo_mp4::TrackKind::Video),
+            "録画に映像 track が含まれること: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&shiguredo_mp4::TrackKind::Audio),
+            "録画に音声 track が含まれること: {kinds:?}"
+        );
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            peer.await.expect("peer のタスクが panic しないこと"),
+            0,
+            "shutdown は NO_ERROR (0) で接続を閉じること"
+        );
+    })
+    .await;
+}
+
+/// cmaf 音声の object モードで Subgroup の到着順が入れ替わっても Object ID 順に
+/// デコード・送出・録画すること
+///
+/// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): object モードでは 1 Object が Object ID と
+/// 等しい Subgroup ID の独立した Subgroup で届く。Object 1 を Object 0 より先に届け、
+/// 並べ替えてから同じ復号器へ渡すことを実エンコーダ / デコーダで確かめる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_reorders_object_mode_cmaf_audio_subgroups_and_records() {
+    run_with_timeout(async {
+        let mut server = TestPeerServer::start()
+            .await
+            .expect("テスト用サーバーを起動できること");
+        let packet = encode_opus_silence(48_000, 1);
+        let (init, chunks) = build_init_and_multi_sample_chunks(
+            shiguredo_mp4::TrackKind::Audio,
+            &opus_sample_entry(),
+            &[
+                &[(true, packet.as_slice())],
+                &[(true, packet.as_slice())],
+            ],
+        );
+        let path = std::env::temp_dir().join(format!(
+            "moq-sub-peer-audio-object-mode-{}.mp4",
+            std::process::id()
+        ));
+        std::fs::remove_file(&path).ok();
+        let mut config = test_audio_config(server.local_addr());
+        config.video_enabled = false;
+        config.mp4 = Some(path.to_string_lossy().into_owned());
+        let pipeline = RunningPipeline::start_with_config(config);
+        let catalog_json = format!(
+            r#"{{"version":"draft-02","tracks":[{{"name":"audio","packaging":"cmaf","isLive":true,"role":"audio","codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1","initRef":"init","packagingMetadata":"streamMapping=object"}}],"initDataList":[{{"id":"init","type":"inline","data":"{}"}}]}}"#,
+            Base64::encode_string(&init)
+        )
+        .into_bytes();
+        let peer = tokio::spawn(async move {
+            let mut peer = server
+                .accept()
+                .await
+                .expect("client の接続を受理できること");
+            peer.establish().await.expect("SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                catalog.request_id,
+                &[(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    catalog_json,
+                )],
+            )
+            .await;
+            let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            assert_eq!(
+                audio.track_name,
+                b"audio".to_vec(),
+                "catalog の音声 track を購読すること"
+            );
+            // Object 1 を先に送り、Object 0 を後に送る
+            send_cmaf_object_subgroup_stream(&mut peer, 9, 4, 1, &chunks[1], true).await;
+            send_cmaf_object_subgroup_stream(&mut peer, 9, 4, 0, &chunks[0], true).await;
+            peer.recv_close_code()
+                .await
+                .expect("shutdown の CONNECTION_CLOSE を観測できること")
+        });
+
+        let first = pipeline.next_audio().await;
+        assert_eq!(
+            first.location,
+            Some(Location {
+                group_id: 4,
+                object_id: 0,
+            }),
+            "到着が遅れた Object 0 を先に配送すること"
+        );
+        assert_eq!(first.pts_us, 0, "Object 0 の PTS が 0 であること");
+        let second = pipeline.next_audio().await;
+        assert_eq!(
+            second.location,
+            Some(Location {
+                group_id: 4,
+                object_id: 1,
+            }),
+            "Object 1 を Object 0 の後に配送すること"
+        );
+        assert_eq!(
+            second.pts_us,
+            i64::from(SAMPLE_DURATION) * 1_000_000 / i64::from(TIMESCALE),
+            "Object 1 の PTS が sample の DTS から決まること"
+        );
+        pipeline.finish().await.expect("run が正常終了すること");
+        assert_eq!(
+            recorded_track_kinds(&path),
+            vec![
+                shiguredo_mp4::TrackKind::Audio,
+                shiguredo_mp4::TrackKind::Audio,
+            ],
+            "録画も Object ID 順に 2 sample を書くこと"
+        );
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            peer.await.expect("peer のタスクが panic しないこと"),
+            0,
+            "shutdown は NO_ERROR (0) で接続を閉じること"
+        );
+    })
+    .await;
+}
+
+/// Track Property の CMAF Header が欠落した cmaf track を平文として扱わず、次の候補へ
+/// フォールバックすること
+///
+/// draft-ietf-moq-cmsf-02 §3.1: cmaf の track-property initRef は SUBSCRIBE_OK の Track Property
+/// から CMAF Header を得る。Track Property が欠落した場合は購読をキャンセルして次の候補を
+/// 選び、欠落した track の Object を平文として復号しない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_falls_back_when_track_property_init_is_missing() {
+    run_with_timeout(async {
+        let mut server = TestPeerServer::start()
+            .await
+            .expect("テスト用サーバーを起動できること");
+        let keyframe = encode_vp8_keyframe(64, 48);
+        let (inline_init, chunks) = build_init_and_multi_sample_chunks(
+            shiguredo_mp4::TrackKind::Video,
+            &vp8_sample_entry(),
+            &[&[(true, keyframe.as_slice())]],
+        );
+        let catalog_json = format!(
+            r#"{{"version":"draft-02","tracks":[{{"name":"video-track-property","packaging":"cmaf","isLive":true,"role":"video","codec":"vp8","bitrate":500000,"width":64,"height":48,"framerate":30,"initRef":"init-track-property"}},{{"name":"video-inline","packaging":"cmaf","isLive":true,"role":"video","codec":"vp8","bitrate":500000,"width":64,"height":48,"framerate":30,"initRef":"init-inline"}}],"initDataList":[{{"id":"init-track-property","type":"track-property","data":"0x0D"}},{{"id":"init-inline","type":"inline","data":"{}"}}]}}"#,
+            Base64::encode_string(&inline_init)
+        )
+        .into_bytes();
+        let pipeline = RunningPipeline::start(server.local_addr());
+        let peer = tokio::spawn(async move {
+            let mut peer = server
+                .accept()
+                .await
+                .expect("client の接続を受理できること");
+            peer.establish().await.expect("SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                catalog.request_id,
+                &[(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    catalog_json,
+                )],
+            )
+            .await;
+            // 1 本目の track-property の購読には Track Property を付けずに SUBSCRIBE_OK を返す
+            let first = accept_subscription(&mut peer, 8, MessageParameters::new()).await;
+            assert_eq!(
+                first.track_name,
+                b"video-track-property".to_vec(),
+                "最初は track-property の track を購読すること"
+            );
+            // 次の候補へフォールバックする
+            let second = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            assert_eq!(
+                second.track_name,
+                b"video-inline".to_vec(),
+                "Track Property が無い track の次に inline の track を購読すること"
+            );
+            let update = peer
+                .recv_request_stream_message(second.request_id)
+                .await
+                .expect("映像の REQUEST_UPDATE を読めること");
+            assert!(
+                matches!(update, RequestStreamRead::Message(_)),
+                "フォールバック後の映像 request stream に REQUEST_UPDATE が届くこと: {update:?}"
+            );
+            send_cmaf_object_subgroup_stream(&mut peer, 9, 0, 0, &chunks[0], false).await;
+            peer.recv_close_code()
+                .await
+                .expect("shutdown の CONNECTION_CLOSE を観測できること")
+        });
+
+        let frame = pipeline.next_video().await;
+        assert!(
+            frame.decoded_us > 0,
+            "フォールバックした inline の cmaf track を復号すること"
+        );
+        pipeline.finish().await.expect("run が正常終了すること");
+        assert_eq!(
+            peer.await.expect("peer のタスクが panic しないこと"),
+            0,
+            "shutdown は NO_ERROR (0) で接続を閉じること"
+        );
+    })
+    .await;
+}
+
+/// SAP Type timeline track を購読し、timeline Object を受信・適用すること
+///
+/// カタログに映像と SAP Type timeline track を載せた publisher を用意し、moq-sub が
+/// 映像に対応する timeline track を SUBSCRIBE して、独立 timeline (Object ID 0) と
+/// incremental update (Object ID 1) を順に適用できることをログで確認する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_subscribes_to_the_sap_timeline_and_applies_timeline_objects() {
+    run_with_timeout(async {
+        let mut logs = subscribe_run_logs();
+        let mut server = TestPeerServer::start()
+            .await
+            .expect("テスト用サーバーを起動できること");
+        let pipeline = RunningPipeline::start(server.local_addr());
+        // SAP timeline の Track Property に MSF_COMPRESSION=gzip を載せ、payload も gzip で送る
+        let independent_timeline = shiguredo_moqt::msf::MsfEventTimeline::decode(
+            br#"[{"L":[0,0],"data":[1,0]},{"L":[0,1],"data":[3,1000]}]"#,
+        )
+        .expect("独立 timeline のテストデータを decode できること");
+        let incremental_timeline =
+            shiguredo_moqt::msf::MsfEventTimeline::decode(br#"[{"L":[1,0],"data":[1,2000]}]"#)
+                .expect("incremental timeline のテストデータを decode できること");
+        let independent =
+            shiguredo_moqt::msf::encode_event_timeline(&independent_timeline, MsfCompression::Gzip)
+                .expect("独立 timeline を gzip にできること");
+        let incremental =
+            shiguredo_moqt::msf::encode_event_timeline(&incremental_timeline, MsfCompression::Gzip)
+                .expect("incremental timeline を gzip にできること");
+        let peer = tokio::spawn(async move {
+            let mut peer = server
+                .accept()
+                .await
+                .expect("client の接続を受理できること");
+            peer.establish().await.expect("SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                catalog.request_id,
+                &[(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    video_and_sap_timeline_catalog_json(16, 16),
+                )],
+            )
+            .await;
+            let video = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            assert_eq!(
+                video.track_name,
+                b"video".to_vec(),
+                "選択した映像 track を購読すること"
+            );
+            let mut sap_properties = TrackProperties::new();
+            sap_properties.push(TrackProperty {
+                prop_type: shiguredo_moqt::track_properties::PROP_MSF_COMPRESSION,
+                value: TrackPropertyValue::VarInt(MsfCompression::Gzip.value()),
+            });
+            let sap = accept_subscription_with_track_properties(
+                &mut peer,
+                10,
+                MessageParameters::new(),
+                sap_properties,
+            )
+            .await;
+            assert_eq!(
+                sap.track_name,
+                b"sap-timeline".to_vec(),
+                "映像に対応する SAP Type timeline track を購読すること"
+            );
+            assert!(
+                sap.parameters
+                    .location_filter_typed()
+                    .expect("SAP timeline 購読の LOCATION_FILTER を読めること")
+                    .is_none(),
+                "起動時の SAP timeline 購読に位置フィルタを載せないこと"
+            );
+            assert_eq!(
+                rendezvous_timeout_of(&sap.parameters),
+                Some(10_000),
+                "SAP timeline 購読に RENDEZVOUS_TIMEOUT を載せること"
+            );
+            send_sap_timeline_subgroup_stream(
+                &mut peer,
+                10,
+                &[
+                    (
+                        Location {
+                            group_id: 100,
+                            object_id: 0,
+                        },
+                        independent,
+                    ),
+                    (
+                        Location {
+                            group_id: 100,
+                            object_id: 1,
+                        },
+                        incremental,
+                    ),
+                ],
+            )
+            .await;
+            peer.recv_close_code()
+                .await
+                .expect("shutdown の CONNECTION_CLOSE を観測できること")
+        });
+
+        wait_for_log(
+            &mut logs,
+            "Subscribed to the SAP type timeline track: namespace=moq.2dexample, name=sap-timeline",
+        )
+        .await;
+        wait_for_log(
+            &mut logs,
+            "Applied the independent SAP type timeline: group_id=100, object_id=0, records=2",
+        )
+        .await;
+        wait_for_log(
+            &mut logs,
+            "Applied the incremental SAP type timeline: group_id=100, object_id=1, records=3",
+        )
+        .await;
+        pipeline.finish().await.expect("run が正常終了すること");
+        assert_eq!(
+            peer.await.expect("peer のタスクが panic しないこと"),
+            0,
+            "shutdown は NO_ERROR (0) で接続を閉じること"
+        );
+    })
+    .await;
+}
+
+/// session 移行後も SAP Type timeline を再購読し、保持した状態へ適用すること
+///
+/// 移行先の SAP timeline 購読は旧 session で最後に受信した timeline Object の位置を
+/// Location Filter の Absolute Start にし、受信済みの record は移行後も保持する。
+/// 移行先で届いた incremental update が既存 record の後ろへ追加されることを確認する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_migrates_the_sap_timeline_and_keeps_its_records() {
+    run_with_timeout(async {
+        let mut logs = subscribe_run_logs();
+        let mut server1 = TestPeerServer::start()
+            .await
+            .expect("移行元のサーバーを起動できること");
+        let mut server2 = TestPeerServer::start()
+            .await
+            .expect("移行先のサーバーを起動できること");
+        let peer2_uri = new_session_uri(server2.local_addr());
+        let pipeline = RunningPipeline::start(server1.local_addr());
+        let independent =
+            br#"[{"L":[987650,0],"data":[1,0]},{"L":[987650,1],"data":[3,1000]}]"#.to_vec();
+        let incremental = br#"[{"L":[987651,0],"data":[1,2000]}]"#.to_vec();
+        // 移行を始める指示 (旧 session の timeline 適用をテストが観測してから送る)
+        let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
+        // 移行先の peer をテストの終了まで保持する指示
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let peer2 = tokio::spawn(async move {
+            let mut peer = server2
+                .accept()
+                .await
+                .expect("移行先の接続を受理できること");
+            peer.establish()
+                .await
+                .expect("移行先で SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 21, MessageParameters::new()).await;
+            assert!(
+                catalog.parameters.fill_parameters().is_some(),
+                "移行先の catalog 購読に FILL_PARAMETERS が載ること"
+            );
+            let video = accept_subscription(&mut peer, 22, MessageParameters::new()).await;
+            assert_eq!(
+                video.track_name,
+                b"video".to_vec(),
+                "移行先でも映像 track を購読すること"
+            );
+            let sap = accept_subscription(&mut peer, 23, MessageParameters::new()).await;
+            assert_eq!(
+                sap.track_name,
+                b"sap-timeline".to_vec(),
+                "移行先でも SAP Type timeline track を購読すること"
+            );
+            assert_eq!(
+                sap.parameters
+                    .location_filter_typed()
+                    .expect("SAP timeline 購読の LOCATION_FILTER を読めること"),
+                Some(LocationFilter::AbsoluteStart {
+                    start: Location {
+                        group_id: 424_242,
+                        object_id: 0,
+                    },
+                }),
+                "移行先の SAP timeline 購読は最後に受信した位置から始めること"
+            );
+            send_sap_timeline_subgroup_stream(
+                &mut peer,
+                23,
+                &[(
+                    Location {
+                        group_id: 424_242,
+                        object_id: 1,
+                    },
+                    incremental,
+                )],
+            )
+            .await;
+            release_rx.await.expect("テストから終了指示が届くこと");
+            peer.recv_close_code()
+                .await
+                .expect("shutdown の CONNECTION_CLOSE を観測できること")
+        });
+
+        let peer1 = tokio::spawn(async move {
+            let mut peer = server1
+                .accept()
+                .await
+                .expect("移行元の接続を受理できること");
+            peer.establish()
+                .await
+                .expect("移行元で SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                catalog.request_id,
+                &[(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    video_and_sap_timeline_catalog_json(16, 16),
+                )],
+            )
+            .await;
+            let _video = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            let sap = accept_subscription(&mut peer, 10, MessageParameters::new()).await;
+            assert_eq!(
+                sap.track_name,
+                b"sap-timeline".to_vec(),
+                "移行元で SAP Type timeline track を購読すること"
+            );
+            send_sap_timeline_subgroup_stream(
+                &mut peer,
+                10,
+                &[(
+                    Location {
+                        group_id: 424_242,
+                        object_id: 0,
+                    },
+                    independent,
+                )],
+            )
+            .await;
+            proceed_rx
+                .await
+                .expect("テストから GOAWAY の指示が届くこと");
+            peer.send_goaway(peer2_uri, 5000)
+                .await
+                .expect("移行先を指す GOAWAY を送れること");
+            peer.recv_close_code()
+                .await
+                .expect("旧 session の終了コードを観測できること")
+        });
+
+        wait_for_log(
+            &mut logs,
+            "Applied the independent SAP type timeline: group_id=424242, object_id=0, records=2",
+        )
+        .await;
+        proceed_tx.send(()).expect("GOAWAY を指示できること");
+        wait_for_log(
+            &mut logs,
+            "Applied the incremental SAP type timeline: group_id=424242, object_id=1, records=3",
+        )
+        .await;
+        // 旧 session の close は run の移行後処理が行うため、shutdown で打ち切られる前に
+        // 待つ。待ってから shutdown することで旧 session が NO_ERROR で閉じることを確認できる
+        assert_eq!(
+            tokio::time::timeout(EVENT_WAIT_TIMEOUT, peer1)
+                .await
+                .expect("旧 session の close が上限時間内に完了すること")
+                .expect("peer1 のタスクが panic しないこと"),
+            0,
+            "旧 session は NO_ERROR (0) で閉じること"
+        );
+        pipeline.finish().await.expect("run が正常終了すること");
+        release_tx.send(()).expect("peer2 を終了できること");
+        assert_eq!(
+            peer2.await.expect("peer2 のタスクが panic しないこと"),
+            0,
+            "移行先の session は shutdown で NO_ERROR (0) で閉じること"
+        );
+    })
+    .await;
+}
+
+/// SAP Type timeline の購読に失敗しても映像の再生を止めないこと
+///
+/// Track Property の MSF_COMPRESSION が未サポート値の場合、moq-sub は SAP timeline の
+/// 購読だけをキャンセルし、映像の購読と pipeline を継続する。SAP timeline は映像の補助
+/// 情報であり、購読できなくても media の再生を止めない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_continues_when_the_sap_timeline_track_property_is_invalid() {
+    run_with_timeout(async {
+        let mut logs = subscribe_run_logs();
+        let mut server = TestPeerServer::start()
+            .await
+            .expect("テスト用サーバーを起動できること");
+        let pipeline = RunningPipeline::start(server.local_addr());
+        let peer = tokio::spawn(async move {
+            let mut peer = server
+                .accept()
+                .await
+                .expect("client の接続を受理できること");
+            peer.establish().await.expect("SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                catalog.request_id,
+                &[(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    video_and_sap_timeline_catalog_json(16, 16),
+                )],
+            )
+            .await;
+            let _video = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            let mut sap_properties = TrackProperties::new();
+            sap_properties.push(TrackProperty {
+                prop_type: shiguredo_moqt::track_properties::PROP_MSF_COMPRESSION,
+                // 2 以上は未サポート値 (draft-ietf-moq-msf-02 §12.1.1)
+                value: TrackPropertyValue::VarInt(2),
+            });
+            let _sap = accept_subscription_with_track_properties(
+                &mut peer,
+                10,
+                MessageParameters::new(),
+                sap_properties,
+            )
+            .await;
+            peer.recv_close_code()
+                .await
+                .expect("shutdown の CONNECTION_CLOSE を観測できること")
+        });
+
+        wait_for_log(
+            &mut logs,
+            "Not subscribing to the SAP type timeline track \"sap-timeline\": its MSF_COMPRESSION track property is invalid",
+        )
+        .await;
+        pipeline
+            .finish()
+            .await
+            .expect("SAP timeline の購読失敗後も run が正常終了すること");
+        assert_eq!(
+            peer.await.expect("peer のタスクが panic しないこと"),
+            0,
+            "shutdown は NO_ERROR (0) で接続を閉じること"
         );
     })
     .await;

@@ -74,7 +74,7 @@ impl LocmafWriter {
 ///
 /// - `iv` を空にせず、長さ (`per_sample_iv_size`) を `tenc.default_per_sample_iv_size` と
 ///   一致させる。ライブ LOCMAF は [`crate::pipeline`] の
-///   `LIVE_LOCMAF_PER_SAMPLE_IV_SIZE` (8 バイト) で固定する
+///   `LIVE_CLEARKEY_PER_SAMPLE_IV_SIZE` (8 バイト) で固定する
 /// - subsample の clear と protected の合計をサンプルサイズと一致させる。この検査は暗号化を
 ///   行う `moq-cenc` の `encrypt_sample` が行うため、ここでは行わない
 ///

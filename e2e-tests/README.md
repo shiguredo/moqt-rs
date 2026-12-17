@@ -5,7 +5,7 @@
 
 `moq-pub` と `moq-sub` の lib API を使い、publisher と subscriber のパイプラインを同一プロセス内で起動します。バイナリを起動してログを照合する方法は取らず、判定はチャネルで受け取るフレームと MP4 の実体で行います。
 
-16 個のテストがあります。
+18 個のテストがあります。
 
 - `publish_and_subscribe_roundtrip`：映像を subgroup stream で配信し、購読側でデコードして MP4 へ保存するまでを検証する
 - `publish_and_subscribe_audio_datagram_roundtrip`：音声を datagram で配信し (`moq-pub` の既定 (音声は datagram 配送))、購読側でデコードして MP4 へ保存するまでを検証する
@@ -18,6 +18,8 @@
 - `publish_and_subscribe_protected_locmaf_audio_roundtrip`：CENC で保護された LOCMAF の音声を配信し、購読側で fragmented MP4 へ `senc` / `saiz` / `saio` / `tenc` / `pssh` を引き継いで保存するまでを検証する (保護 track は再生しない)
 - `publish_and_subscribe_locmaf_av_roundtrip`：`--input-cmaf` と `--input-cmaf-audio` を併用し、LOCMAF packaging の映像と音声を 1 つのカタログで配信して、購読側で両方を再生・録画できることを検証する
 - `publish_and_subscribe_cmaf_roundtrip`：`--packaging cmaf` で cmaf packaging の映像と音声を配信し、購読側で Object の `moof` + `mdat` を分割して復号し、MP4 へ保存するまでを検証する
+- `publish_and_subscribe_cmaf_clearkey_roundtrip`：ライブ入力の cmaf 映像 (VP9) と音声 (Opus) を `--packaging cmaf --clear-key` で暗号化して配信し、購読側が `--clear-key` で復号して両方をデコードできること、保護された cmaf が fragmented MP4 に録画され sample entry (`Encv` / `Enca`)、PSSH、sample の暗号化情報を保持することを検証する
+- `publish_and_subscribe_cmaf_sap_timeline_roundtrip`：`--packaging cmaf --sap-timeline` で SAP Type timeline 付きの catalog を配信し、購読側が timeline track を自動購読しつつ映像と音声をデコードし MP4 へ保存できることを検証する。timeline track の `packaging=eventtimeline`、`eventType=org.ietf.moq.cmsf.sap`、`depends=[video]`、`isLive=true` を確かめる
 - `publish_and_subscribe_clearkey_with_pssh_roundtrip`：ClearKey の `pssh` を持つ保護された LOCMAF の映像を
   `--drm-la-url` 付きで配信し、catalog track を購読して `contentProtections` (カタログの `systemID` は
   `e2719d58-a985-b3c9-781a-b030af78d30e`、入力 PSSH は Common SystemID
@@ -31,19 +33,22 @@
 `publish_and_subscribe_locmaf_roundtrip` / `publish_and_subscribe_locmaf_audio_roundtrip` /
 `publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip` /
 `publish_and_subscribe_live_locmaf_clearkey_video_roundtrip` /
-`publish_and_subscribe_locmaf_av_roundtrip` / `publish_and_subscribe_cmaf_roundtrip` は時刻が
-メディア時刻 (MediaTime) で壁時計に対応しないため、端末間遅延の p95 は検証しません。
+`publish_and_subscribe_locmaf_av_roundtrip` / `publish_and_subscribe_cmaf_roundtrip` /
+`publish_and_subscribe_cmaf_clearkey_roundtrip` / `publish_and_subscribe_cmaf_sap_timeline_roundtrip` は
+端末間遅延の p95 を検証しません (時刻がメディア時刻のテストと、復号・再生の継続だけを確認するテストを含みます)。
 CMSF の DRM の 6 テストはこれらに加えて、catalog track を購読して `MsfCatalogDocument` の
 `contentProtections` を入力の `pssh` / `tenc` と比べ、録画した MP4 の `sinf` の `schm` と `schi.tenc` が
 入力と一致することを検証します。ClearKey のテストでは、カタログの `drmSystem.systemID` が
 `e2719d58-a985-b3c9-781a-b030af78d30e` であり、PSSH box の system ID は Common SystemID
 `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` であることを区別して検証します。
+`publish_and_subscribe_cmaf_clearkey_roundtrip` は映像と音声を復号してデコードできることと、
+保護された cmaf が fragmented MP4 に録画されることを検証します。
 
 1. publisher のパイプラインが SETUP と PUBLISH を完了する
 2. subscriber のパイプラインが catalog を取得して SUBSCRIBE を完了する (最初のフレームが publisher の生成するパラメータでデコードできること)
 3. subscriber がデコード済みのフレームを継続して受け取る (5 秒間で映像は 30 フレーム以上、音声は 50 フレーム以上。配信の終了間際まで届き、音声は PTS が 1 秒以上進むこと。冗長化した音声のテストでは、さらに PTS が厳密に進むこと = 同じ Object を 2 回鳴らさないこと)
 4. subscriber がデコードしたフレームの端末間遅延 (publisher の capture からデコード完了まで) の p95 が 1 秒以下である (映像と音声のそれぞれ)
-5. subscriber が書き出した MP4 が 0 バイトより大きい
+5. subscriber が書き出した MP4 が 0 バイトより大きい (保護された cmaf も fragmented MP4 に録画される)
 6. どちらのパイプラインも shutdown で正常終了する
 
 ライブ LOCMAF の ClearKey の 2 テストは 5 に加えて、録画した fragmented MP4 を
@@ -80,10 +85,12 @@ Track Namespace は実行ごとに一意な値を使うため、同じ MoQ リ�
 
 ```console
 $ MOQT_E2E_URL=moqt://<HOST>/ cargo test -p e2e-tests -- --ignored
-running 16 tests
+running 18 tests
 test publish_and_subscribe_audio_datagram_roundtrip ... ok
 test publish_and_subscribe_audio_redundancy_roundtrip ... ok
+test publish_and_subscribe_cmaf_clearkey_roundtrip ... ok
 test publish_and_subscribe_cmaf_roundtrip ... ok
+test publish_and_subscribe_cmaf_sap_timeline_roundtrip ... ok
 test publish_and_subscribe_clearkey_with_pssh_roundtrip ... ok
 test publish_and_subscribe_clearkey_without_pssh_roundtrip ... ok
 test publish_and_subscribe_fairplay_with_pssh_roundtrip ... ok
@@ -106,10 +113,12 @@ test publish_and_subscribe_widevine_roundtrip ... ok
 
 ```console
 $ MOQT_E2E_INSECURE=1 MOQT_E2E_URL=moqt://<HOST>/ cargo test -p e2e-tests -- --ignored
-running 16 tests
+running 18 tests
 test publish_and_subscribe_audio_datagram_roundtrip ... ok
 test publish_and_subscribe_audio_redundancy_roundtrip ... ok
+test publish_and_subscribe_cmaf_clearkey_roundtrip ... ok
 test publish_and_subscribe_cmaf_roundtrip ... ok
+test publish_and_subscribe_cmaf_sap_timeline_roundtrip ... ok
 test publish_and_subscribe_clearkey_with_pssh_roundtrip ... ok
 test publish_and_subscribe_clearkey_without_pssh_roundtrip ... ok
 test publish_and_subscribe_fairplay_with_pssh_roundtrip ... ok
@@ -149,7 +158,7 @@ QMux 経路 (`qmux`) は対象外です。これらのテストは実リレー�
 
 `.github/workflows/e2e-test.yml` がこのテストを実行します。接続先は `secrets.TEST_MOQT_URI`、
 トランスポートは `vars.TEST_MOQT_TRANSPORT` から渡し、`secrets.TEST_MOQT_URI` が未設定の
-場合は relay を必要とする 16 テストを実行しません (fork からの PR など)。relay を必要としない
+場合は relay を必要とする 18 テストを実行しません (fork からの PR など)。relay を必要としない
 テストと fmt / clippy は secret の有無にかかわらず実行します。relay が自己署名証明書を使う
 場合は `vars.TEST_MOQT_INSECURE` に `1` を設定します。公開 CA の証明書を使う場合は設定しません
 (未設定のままにします)。

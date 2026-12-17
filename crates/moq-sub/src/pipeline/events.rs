@@ -48,6 +48,7 @@ pub(super) fn spawn_pending_streams(state: &mut PipelineState) {
         last_received_locations,
         video,
         audio,
+        sap_timeline_state,
         ..
     } = state;
     // 空いた枠のぶんだけ待機中の stream を処理へ回す。permit は使った分だけ
@@ -102,6 +103,7 @@ pub(super) fn spawn_pending_streams(state: &mut PipelineState) {
                 recorder: recorder_sender.clone(),
                 video: video.clone(),
                 audio: audio.clone(),
+                sap_timeline_state: std::sync::Arc::clone(sap_timeline_state),
             },
         );
     }
@@ -362,7 +364,7 @@ pub(super) async fn dispatch_subscribe_migration(
         SideSessionCommand::Reissue {
             kind,
             old_request_id: request_id,
-            plan: resubscribe_plan.clone(),
+            plan: Box::new(resubscribe_plan.clone()),
             last_locations,
             deadline,
         },
@@ -452,6 +454,9 @@ pub(super) fn apply_reissued_kind(
         video_alias,
         audio_request_id,
         audio_alias,
+        sap_timeline_request_id,
+        sap_timeline_alias,
+        sap_timeline_state,
         video_delivery_order,
         audio_delivery_order,
         last_received_locations,
@@ -507,6 +512,21 @@ pub(super) fn apply_reissued_kind(
                 .expect("audio delivery order の lock が poison されていないこと")
                 .set_boundary(last_locations.get(TrackKind::Audio));
         }
+        TrackKind::SapTimeline => {
+            *sap_timeline_request_id = Some(subscription.request_id);
+            *sap_timeline_alias = Some(new_alias);
+            // 同じ session で購読を張り直した場合も、購読の状態と受信済みの SAP record は
+            // 引き継ぎ、Track Property の MSF_COMPRESSION だけを更新する
+            match catalog_track_compression(&subscription.track_properties) {
+                Ok(compression) => sap_timeline_state
+                    .lock()
+                    .expect("SAP timeline state lock must not be poisoned")
+                    .set_compression(compression),
+                Err(e) => tracing::warn!(
+                    "Failed to read MSF_COMPRESSION for the re-issued SAP type timeline subscription; keeping the previous compression: {e}"
+                ),
+            }
+        }
         TrackKind::Discard => {
             // `reissue_request` は PUBLISH 起点の
             // 購読を再発行しないため到達しない。
@@ -532,6 +552,7 @@ pub(super) async fn apply_reissued_subscription(
             catalog_alias,
             video_alias,
             audio_alias,
+            sap_timeline_alias,
             ignored_publish_requests,
             ..
         } = state;
@@ -541,7 +562,8 @@ pub(super) async fn apply_reissued_subscription(
             TrackKind::Catalog => *catalog_alias,
             TrackKind::Video => *video_alias,
             TrackKind::Audio => *audio_alias,
-            // 再発行は catalog / 映像 / 音声だけを
+            TrackKind::SapTimeline => *sap_timeline_alias,
+            // 再発行は catalog / 映像 / 音声 / SAP timeline を
             // 対象とするため通常は到達しない
             TrackKind::Discard => ignored_publish_requests.get(&request_id).copied(),
         };
@@ -818,6 +840,7 @@ pub(super) async fn handle_request_goaway(
         fetch_requests,
         video_request_id,
         audio_request_id,
+        sap_timeline_request_id,
         ignored_publish_requests,
         catalog_request_id,
         migration_in_progress,
@@ -846,6 +869,7 @@ pub(super) async fn handle_request_goaway(
         *catalog_request_id,
         *video_request_id,
         *audio_request_id,
+        *sap_timeline_request_id,
         fetch_requests,
     ) else {
         tracing::warn!(
@@ -985,6 +1009,7 @@ pub(super) fn malformed_track_subscription_kind(
     catalog_request_id: Option<u64>,
     video_request_id: Option<u64>,
     audio_request_id: Option<u64>,
+    sap_timeline_request_id: Option<u64>,
 ) -> Option<TrackKind> {
     if request_kind != RequestKind::Subscribe {
         return None;
@@ -994,6 +1019,7 @@ pub(super) fn malformed_track_subscription_kind(
         catalog_request_id,
         video_request_id,
         audio_request_id,
+        sap_timeline_request_id,
     )
 }
 
@@ -1032,6 +1058,7 @@ pub(super) fn handle_malformed_track_terminated(
         state.catalog_request_id,
         state.video_request_id,
         state.audio_request_id,
+        state.sap_timeline_request_id,
     ) else {
         // 既に終端した request。PUBLISH_DONE などで状態から外れた後に届いた場合は
         // 何もしない。
@@ -1058,6 +1085,10 @@ pub(super) fn handle_malformed_track_terminated(
             state.audio_request_id = None;
             state.audio_alias = None;
         }
+        TrackKind::SapTimeline => {
+            state.sap_timeline_request_id = None;
+            state.sap_timeline_alias = None;
+        }
         TrackKind::Discard => {}
     }
     Ok(record_ended_track(
@@ -1083,6 +1114,7 @@ pub(super) async fn handle_publish_done_received(
         publish_done_pending,
         video_request_id,
         audio_request_id,
+        sap_timeline_request_id,
         ignored_publish_requests,
         catalog_request_id,
         ..
@@ -1117,6 +1149,7 @@ pub(super) async fn handle_publish_done_received(
         *catalog_request_id,
         *video_request_id,
         *audio_request_id,
+        *sap_timeline_request_id,
     ) {
         Some(kind) => {
             // 終了待ちの request を Session の cleanup_ready の
@@ -1191,12 +1224,27 @@ pub(super) async fn handle_request_ok_received(
     let PipelineState {
         catalog_request_id,
         catalog_compression,
+        sap_timeline_request_id,
+        sap_timeline_state,
         ..
     } = state;
     // catalog 購読の SUBSCRIBE_OK が MSF_COMPRESSION を運んだ場合、
     // catalog の data stream を正しくデコードするために保持する。
     if *catalog_request_id == Some(request_id) {
         *catalog_compression = catalog_track_compression(&track_properties)?;
+    }
+    // SAP Type timeline の購読でも MSF_COMPRESSION を更新する。不正な値でも media の
+    // 再生は止めず、英語の警告を出して以前の圧縮方式を維持する
+    if *sap_timeline_request_id == Some(request_id) {
+        match catalog_track_compression(&track_properties) {
+            Ok(compression) => sap_timeline_state
+                .lock()
+                .expect("SAP timeline state lock must not be poisoned")
+                .set_compression(compression),
+            Err(e) => tracing::warn!(
+                "Ignoring an invalid MSF_COMPRESSION track property for the SAP type timeline subscription: request_id={request_id}, {e}"
+            ),
+        }
     }
     Ok(false)
 }
@@ -1699,6 +1747,7 @@ pub(super) async fn reset_migrated_stream_state(state: &mut PipelineState) {
         pending_subgroups,
         video_decode_order,
         object_mode_video,
+        audio,
         group_switch,
         audio_catch_up,
         ..
@@ -1728,6 +1777,13 @@ pub(super) async fn reset_migrated_stream_state(state: &mut PipelineState) {
     // object モードの並べ替えも捨てる。復号器は同じコーデックを
     // 続けて復号できるため残す
     object_mode_video.reset().await;
+    // cmaf 音声の object モードの並べ替えも捨てる。保留中の音声は配送せず、
+    // 移行後の購読で取り直す
+    if let Some(setup) = audio.as_ref()
+        && let Some(object_mode) = setup.audio_object_mode()
+    {
+        object_mode.reset().await;
+    }
     // Group の切り替え gate も初期化する。旧 session の stream task は
     // abort しても await 点でしか止まらず、drain の打ち切り後も動き得る
     // ため、世代を進めて旧い task の begin_stream / end_stream /
@@ -1737,6 +1793,9 @@ pub(super) async fn reset_migrated_stream_state(state: &mut PipelineState) {
         .lock()
         .expect("audio catch up の lock が poison されていないこと")
         .reset();
+    // SAP Type timeline の受信状態は移行先でも引き継ぐ。購読は最後に受信した Location から
+    // 張り直し、重複した Object は apply_object が無視する。Group の途中で移行した場合は
+    // 次の独立 timeline までは旧 session の record を使い続けられる。
 }
 
 /// 移行先の購読境界を、旧 session で最後に受信した位置へ更新する
@@ -1813,6 +1872,9 @@ pub(super) fn build_migrated_datagram_map(
     }
     if let Some(ref sub) = resubscribed.audio {
         map.insert(sub.track_alias, TrackKind::Audio);
+    }
+    if let Some(ref sub) = resubscribed.sap_timeline {
+        map.insert(sub.track_alias, TrackKind::SapTimeline);
     }
     std::sync::Arc::new(map.clone())
 }
@@ -1929,6 +1991,9 @@ pub(super) fn apply_migrated_session_state(
         audio_request_id,
         video_alias,
         audio_alias,
+        sap_timeline_request_id,
+        sap_timeline_alias,
+        sap_timeline_state,
         catalog_request_id,
         catalog_alias,
         wt_session_state_rx,
@@ -1943,6 +2008,22 @@ pub(super) fn apply_migrated_session_state(
     *video_alias = resubscribed.video.as_ref().map(|sub| sub.track_alias);
     *audio_request_id = resubscribed.audio.as_ref().map(|sub| sub.request_id);
     *audio_alias = resubscribed.audio.as_ref().map(|sub| sub.track_alias);
+    *sap_timeline_request_id = resubscribed.sap_timeline.as_ref().map(|sub| sub.request_id);
+    *sap_timeline_alias = resubscribed
+        .sap_timeline
+        .as_ref()
+        .map(|sub| sub.track_alias);
+    if let Some(ref sub) = resubscribed.sap_timeline {
+        match catalog_track_compression(&sub.track_properties) {
+            Ok(compression) => sap_timeline_state
+                .lock()
+                .expect("SAP timeline state lock must not be poisoned")
+                .set_compression(compression),
+            Err(e) => tracing::warn!(
+                "Failed to read MSF_COMPRESSION for the migrated SAP type timeline subscription; keeping the previous compression: {e}"
+            ),
+        }
+    }
     // メディア FETCH の対応表を移行先のものへ差し替える。Request ID は
     // session ごとに払い出されるため、旧 session の表で移行先の FETCH 応答
     // stream を振り分けることはできない
@@ -1957,6 +2038,9 @@ pub(super) fn apply_migrated_session_state(
         active_requests.insert(sub.request_id);
     }
     if let Some(ref sub) = resubscribed.audio {
+        active_requests.insert(sub.request_id);
+    }
+    if let Some(ref sub) = resubscribed.sap_timeline {
         active_requests.insert(sub.request_id);
     }
     // 移行先で張り直した media track は再開したため、移行待ちをクリアする
@@ -2125,6 +2209,8 @@ pub(super) async fn detach_migrated_subscription(
         audio_request_id,
         video_alias,
         audio_alias,
+        sap_timeline_request_id,
+        sap_timeline_alias,
         catalog_request_id,
         catalog_alias,
         ..
@@ -2143,7 +2229,8 @@ pub(super) async fn detach_migrated_subscription(
         TrackKind::Catalog => catalog_alias.take(),
         TrackKind::Video => video_alias.take(),
         TrackKind::Audio => audio_alias.take(),
-        // 移行は catalog / 映像 / 音声だけを対象とするため
+        TrackKind::SapTimeline => sap_timeline_alias.take(),
+        // 移行は catalog / 映像 / 音声 / SAP timeline を対象とするため
         // 到達しない
         TrackKind::Discard => None,
     };
@@ -2162,6 +2249,7 @@ pub(super) async fn detach_migrated_subscription(
         TrackKind::Catalog => *catalog_request_id = None,
         TrackKind::Video => *video_request_id = None,
         TrackKind::Audio => *audio_request_id = None,
+        TrackKind::SapTimeline => *sap_timeline_request_id = None,
         TrackKind::Discard => {}
     }
     active_requests.remove(&old_request_id);
@@ -2283,13 +2371,22 @@ pub(super) async fn handle_side_session_failed(
     old_request_id: u64,
     reason: String,
 ) -> LoopFlow {
+    let url_display = side_session_url_display(&url);
+    // SAP Type timeline は映像の補助情報であり、移行に失敗しても映像 / 音声の再生は
+    // 止めない。旧購読の alias と request を整理し、SAP timeline なしで処理を続ける
+    if request == MigratedRequest::Subscribe(TrackKind::SapTimeline) {
+        tracing::warn!(
+            "Failed to migrate the SAP type timeline request to a new session; continuing without it: url={url_display}, request_id={old_request_id}: {reason}"
+        );
+        let _ = detach_migrated_subscription(state, TrackKind::SapTimeline, old_request_id).await;
+        return LoopFlow::Continue;
+    }
     let PipelineState {
         client,
         fetch_targets,
         fetch_requests,
         ..
     } = state;
-    let url_display = side_session_url_display(&url);
     match request {
         MigratedRequest::Subscribe(kind) => {
             // 期限切れ・接続失敗・再発行失敗である。control GOAWAY の移行
@@ -2763,6 +2860,7 @@ pub(super) fn detach_ended_subscription(
         fetch_targets,
         video_alias,
         audio_alias,
+        sap_timeline_alias,
         ignored_publish_requests,
         catalog_alias,
         session_generation,
@@ -2774,6 +2872,7 @@ pub(super) fn detach_ended_subscription(
         TrackKind::Catalog => *catalog_alias,
         TrackKind::Video => *video_alias,
         TrackKind::Audio => *audio_alias,
+        TrackKind::SapTimeline => *sap_timeline_alias,
         TrackKind::Discard => ignored_publish_requests.get(&request_id).copied(),
     };
     // track_map と datagram 受信タスクの alias 表の両方から該当 alias を
@@ -2800,7 +2899,7 @@ pub(super) fn detach_ended_subscription(
             // 対応表から外す
             lock_fetch_targets(fetch_targets).remove(&request_id);
         }
-        TrackKind::Video | TrackKind::Audio => {}
+        TrackKind::Video | TrackKind::Audio | TrackKind::SapTimeline => {}
         TrackKind::Discard => {
             // 映像・音声の終了判定には使わない。後続の PUBLISH_DONE を
             // 別の購読として扱わないよう、対応表から外す
@@ -2851,7 +2950,7 @@ pub(super) fn record_ended_track(
                 disposition,
             );
         }
-        TrackKind::Video | TrackKind::Audio => match disposition {
+        TrackKind::Video | TrackKind::Audio | TrackKind::SapTimeline => match disposition {
             PublishDoneKind::TrackEnded | PublishDoneKind::Error => {
                 permanently_ended_tracks.insert(kind);
                 tracing::info!(
@@ -3003,6 +3102,7 @@ pub(super) async fn stop_subscriptions(state: &mut PipelineState) {
         video_request_id,
         audio_request_id,
         catalog_request_id,
+        sap_timeline_request_id,
         termination_rx,
         peer_ended,
         session_terminated,
@@ -3038,6 +3138,7 @@ pub(super) async fn stop_subscriptions(state: &mut PipelineState) {
             *video_request_id,
             *audio_request_id,
             *catalog_request_id,
+            *sap_timeline_request_id,
             active_requests,
         ) {
             if let Err(e) = client.stop_sending(rid).await {

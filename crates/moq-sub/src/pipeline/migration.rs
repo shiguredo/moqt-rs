@@ -13,6 +13,7 @@ pub(super) fn goaway_request_kind(
     catalog_request_id: Option<u64>,
     video_request_id: Option<u64>,
     audio_request_id: Option<u64>,
+    sap_timeline_request_id: Option<u64>,
 ) -> Option<TrackKind> {
     // catalog が既に恒久終了 (`catalog_request_id = None`) の場合は照合しない
     // (移行先で media の request id が 0 から採番され、旧 session の catalog request id
@@ -26,6 +27,9 @@ pub(super) fn goaway_request_kind(
     if audio_request_id == Some(request_id) {
         return Some(TrackKind::Audio);
     }
+    if sap_timeline_request_id == Some(request_id) {
+        return Some(TrackKind::SapTimeline);
+    }
     None
 }
 
@@ -36,7 +40,7 @@ pub(super) fn goaway_request_kind(
 /// [`FetchRequestTarget`] の対応表で判定する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GoawayRequestTarget {
-    /// SUBSCRIBE 系の request (catalog / 映像 / 音声)
+    /// SUBSCRIBE 系の request (catalog / 映像 / 音声 / SAP timeline)
     Subscribe(TrackKind),
     /// メディア FETCH の request
     Fetch,
@@ -51,6 +55,7 @@ pub(super) fn goaway_request_target(
     catalog_request_id: Option<u64>,
     video_request_id: Option<u64>,
     audio_request_id: Option<u64>,
+    sap_timeline_request_id: Option<u64>,
     fetch_requests: &HashMap<u64, FetchRequestTarget>,
 ) -> Option<GoawayRequestTarget> {
     if let Some(kind) = goaway_request_kind(
@@ -58,6 +63,7 @@ pub(super) fn goaway_request_target(
         catalog_request_id,
         video_request_id,
         audio_request_id,
+        sap_timeline_request_id,
     ) {
         return Some(GoawayRequestTarget::Subscribe(kind));
     }
@@ -564,6 +570,23 @@ pub(super) async fn reissue_request(
                 )
                 .await?
         }
+        TrackKind::SapTimeline => {
+            let Some(target) = plan.sap_timeline.as_ref() else {
+                return Err(Error::Other(
+                    "the SAP type timeline subscription is not configured".to_string(),
+                ));
+            };
+            client
+                .subscribe_track_with_parameters(
+                    target.namespace.clone(),
+                    target.track_name.clone(),
+                    with_rendezvous_timeout(
+                        audio_subscribe_parameters(last_locations.get(TrackKind::SapTimeline)),
+                        plan.rendezvous_timeout_ms,
+                    ),
+                )
+                .await?
+        }
         // PUBLISH 起点の購読は publisher が開始したものであり、自側からは再発行できない
         TrackKind::Discard => {
             return Err(Error::Other(
@@ -686,7 +709,7 @@ pub(super) enum RequestMigrationEvent {
 /// main ループは購読と FETCH で状態の更新方法が異なるため、成功イベントでも区別する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MigratedRequest {
-    /// SUBSCRIBE 系の要求 (catalog / 映像 / 音声)
+    /// SUBSCRIBE 系の要求 (catalog / 映像 / 音声 / SAP timeline)
     Subscribe(TrackKind),
     /// メディア FETCH の要求
     Fetch,
@@ -704,7 +727,7 @@ pub(super) enum SideSessionCommand {
         /// 旧 session の request の Request ID (終端は main ループが行う)
         old_request_id: u64,
         /// 再発行する購読の指定
-        plan: ResubscribePlan,
+        plan: Box<ResubscribePlan>,
         /// 再購読の Location Filter に使う、track ごとの最後の Location
         last_locations: LastReceivedLocations,
         /// この要求の移行期限 (GOAWAY の Timeout から作る)
@@ -865,6 +888,8 @@ pub(super) struct RequestMigrationShared {
     pub(super) video: Option<MediaTrackSetup>,
     /// 購読した音声 track の packaging と CMAF Header の情報
     pub(super) audio: Option<MediaTrackSetup>,
+    /// SAP Type timeline の受信状態
+    pub(super) sap_timeline_state: std::sync::Arc<std::sync::Mutex<SapTimelineState>>,
     /// data stream の同時処理枠 (main ループと共有する)
     pub(super) stream_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
@@ -956,6 +981,7 @@ pub(super) fn build_side_session_shared(state: &PipelineState) -> RequestMigrati
         audio_catch_up,
         audio_delivery_order,
         last_received_locations,
+        sap_timeline_state,
         audio_config_validated_generation,
         video,
         audio,
@@ -982,6 +1008,7 @@ pub(super) fn build_side_session_shared(state: &PipelineState) -> RequestMigrati
         audio_catch_up: std::sync::Arc::clone(audio_catch_up),
         audio_delivery_order: std::sync::Arc::clone(audio_delivery_order),
         last_received_locations: std::sync::Arc::clone(last_received_locations),
+        sap_timeline_state: std::sync::Arc::clone(sap_timeline_state),
         audio_config_validated_generation: std::sync::Arc::clone(audio_config_validated_generation),
         generation: 0,
         pending_subgroups: std::sync::Arc::clone(pending_subgroups),
@@ -1116,6 +1143,18 @@ pub(super) async fn drain_failed_side_session_commands(
     }
 }
 
+/// side session で再発行した要求を反映する状態
+pub(super) struct SideSessionReissueState<'a> {
+    /// 再発行した購読の Track Alias を足す表
+    pub(super) track_map: &'a mut HashMap<u64, TrackKind>,
+    /// 再発行した購読の Request ID を足す表
+    pub(super) subscription_requests: &'a mut HashMap<u64, TrackKind>,
+    /// 再発行に伴う FETCH の配送先
+    pub(super) fetch_targets: &'a SharedFetchTargets,
+    /// SAP Type timeline の受信状態 (Track Property の MSF_COMPRESSION 更新に使う)
+    pub(super) sap_timeline_state: &'a std::sync::Arc<std::sync::Mutex<SapTimelineState>>,
+}
+
 /// side session で 1 件の再発行要求を処理する
 ///
 /// 成功したら `Migrated` を、失敗したら `Failed` を main ループへ送る。1 件の要求の失敗は
@@ -1127,9 +1166,7 @@ pub(super) async fn reissue_on_side_session(
     events: &tokio::sync::mpsc::Sender<RequestMigrationEvent>,
     url: &str,
     command: &SideSessionCommand,
-    track_map: &mut HashMap<u64, TrackKind>,
-    subscription_requests: &mut HashMap<u64, TrackKind>,
-    fetch_targets: &SharedFetchTargets,
+    state: &mut SideSessionReissueState<'_>,
 ) -> bool {
     let url_display = side_session_url_display(url);
     let remaining = command.deadline().remaining();
@@ -1177,11 +1214,27 @@ pub(super) async fn reissue_on_side_session(
             };
             // 再発行した購読の Track Alias は peer が決めるため、受信中の stream と以後の
             // data stream の両方で解決できるよう、この side session の表へ足す
-            track_map.insert(reissued.subscription.track_alias, *kind);
-            subscription_requests.insert(reissued.subscription.request_id, *kind);
+            state
+                .track_map
+                .insert(reissued.subscription.track_alias, *kind);
+            state
+                .subscription_requests
+                .insert(reissued.subscription.request_id, *kind);
+            if *kind == TrackKind::SapTimeline {
+                match catalog_track_compression(&reissued.subscription.track_properties) {
+                    Ok(compression) => state
+                        .sap_timeline_state
+                        .lock()
+                        .expect("SAP timeline state lock must not be poisoned")
+                        .set_compression(compression),
+                    Err(e) => tracing::warn!(
+                        "Failed to read MSF_COMPRESSION for the re-issued SAP type timeline subscription on the side session; keeping the previous compression: {e}"
+                    ),
+                }
+            }
             // 再発行に伴って発行した FETCH (catalog の fill と映像の直近 Group) の応答を
             // この side session で配送できるよう、Request ID を対応表へ足す
-            lock_fetch_targets(fetch_targets).extend(reissued.fetch_targets);
+            lock_fetch_targets(state.fetch_targets).extend(reissued.fetch_targets);
             tracing::info!(
                 "Re-issued the request on the request migration side session: url={url_display}, \
                  kind={kind:?}, old_request_id={old_request_id}, new_request_id={}, \
@@ -1221,7 +1274,8 @@ pub(super) async fn reissue_on_side_session(
                 Ok(Ok(new_request_id)) => {
                     // 応答 data stream を配送できるよう、新しい Request ID をこの side
                     // session の対応表へ足す
-                    lock_fetch_targets(fetch_targets).insert(new_request_id, FetchTarget::Video);
+                    lock_fetch_targets(state.fetch_targets)
+                        .insert(new_request_id, FetchTarget::Video);
                     tracing::info!(
                         "Re-issued the media FETCH on the request migration side session: \
                          url={url_display}, old_request_id={old_request_id}, \
@@ -1350,17 +1404,17 @@ pub(super) async fn run_side_session(
     // FETCH 応答の配送先。ReissueFetch のたびに新しい Request ID を足す
     let fetch_targets: SharedFetchTargets =
         std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
-    if !reissue_on_side_session(
-        &mut client,
-        &events,
-        &url,
-        &request.initial,
-        &mut track_map,
-        &mut subscription_requests,
-        &fetch_targets,
-    )
-    .await
-    {
+    let sap_timeline_state = std::sync::Arc::clone(&shared.sap_timeline_state);
+    let reissued = {
+        let mut state = SideSessionReissueState {
+            track_map: &mut track_map,
+            subscription_requests: &mut subscription_requests,
+            fetch_targets: &fetch_targets,
+            sap_timeline_state: &sap_timeline_state,
+        };
+        reissue_on_side_session(&mut client, &events, &url, &request.initial, &mut state).await
+    };
+    if !reissued {
         // main ループが先に終了した。side session はこのタスクの終了で閉じる
         return;
     }
@@ -1418,6 +1472,8 @@ pub(super) async fn run_side_session(
     let mut unsupported_aliases: HashSet<u64> = HashSet::new();
     // LOCMAF の track の datagram を 1 回だけ記録するための alias
     let mut locmaf_aliases: HashSet<u64> = HashSet::new();
+    // cmaf 音声の object モードで無視した datagram を 1 回だけ記録するための alias
+    let mut cmaf_audio_object_mode_aliases: HashSet<u64> = HashSet::new();
     // cmaf の音声 Object を demux する受信状態。side session ごとに demuxer を clone し、
     // main ループの datagram タスクと同じ規則で sample を取り出す
     let mut cmaf_audio = shared
@@ -1479,6 +1535,7 @@ pub(super) async fn run_side_session(
                     recorder: shared.recorder.clone(),
                     video: shared.video.clone(),
                     audio: shared.audio.clone(),
+                    sap_timeline_state: std::sync::Arc::clone(&shared.sap_timeline_state),
                 },
             );
         }
@@ -1505,17 +1562,16 @@ pub(super) async fn run_side_session(
         };
         match step {
             SideSessionStep::Command(Some(command)) => {
-                if !reissue_on_side_session(
-                    &mut client,
-                    &events,
-                    &url,
-                    &command,
-                    &mut track_map,
-                    &mut subscription_requests,
-                    &fetch_targets,
-                )
-                .await
-                {
+                let reissued = {
+                    let mut state = SideSessionReissueState {
+                        track_map: &mut track_map,
+                        subscription_requests: &mut subscription_requests,
+                        fetch_targets: &fetch_targets,
+                        sap_timeline_state: &sap_timeline_state,
+                    };
+                    reissue_on_side_session(&mut client, &events, &url, &command, &mut state).await
+                };
+                if !reissued {
                     // main ループが先に終了した。side session はこのタスクの終了で閉じる
                     end_reason = "the main loop stopped receiving side session events".to_string();
                     break 'receive;
@@ -1659,6 +1715,10 @@ pub(super) async fn run_side_session(
                             &track_map,
                             shared.video.as_ref().map(|setup| setup.packaging),
                             shared.audio.as_ref().map(|setup| setup.packaging),
+                            shared
+                                .audio
+                                .as_ref()
+                                .is_some_and(MediaTrackSetup::is_audio_object_mode),
                         ) {
                             DatagramAction::DeliverAudio { datagram, payload } => {
                                 // 音声の配送経路は main ループの datagram タスクと同じ状態を
@@ -1798,6 +1858,13 @@ pub(super) async fn run_side_session(
                                         "the cmaf audio delivery requested the session to stop"
                                             .to_string();
                                     break 'receive;
+                                }
+                            }
+                            DatagramAction::CmafAudioObjectMode { track_alias } => {
+                                if cmaf_audio_object_mode_aliases.insert(track_alias) {
+                                    tracing::warn!(
+                                        "Ignoring a cmaf audio object delivered as a datagram on the request migration side session while streamMapping=object (alias={track_alias})"
+                                    );
                                 }
                             }
                             DatagramAction::Ignore => {}

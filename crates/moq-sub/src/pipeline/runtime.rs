@@ -27,10 +27,23 @@ pub(super) struct CatalogSession {
     pub(super) video_info: Option<VideoTrackInfo>,
     /// catalog から解決したオーディオトラック情報
     pub(super) audio_info: Option<AudioTrackInfo>,
+    /// 選択した映像 track に対応する SAP Type timeline track (購読しない場合は `None`)
+    pub(super) sap_timeline: Option<SapTimelineInfo>,
     /// 映像トラックを購読するか
     pub(super) subscribe_video: bool,
     /// 音声トラックを購読するか
     pub(super) subscribe_audio: bool,
+    /// 選択した映像 track の targetLatency の材料
+    pub(super) video_latency: Option<SubscribedTrackLatency>,
+    /// 選択した音声 track の targetLatency の材料
+    pub(super) audio_latency: Option<SubscribedTrackLatency>,
+    /// カタログの `targetLatency` をプレイヤーへ渡すセル
+    ///
+    /// Track Property からの初期化失敗で別の候補へ切り替えたとき、
+    /// `targetLatency` を再計算して反映するために保持する。
+    pub(super) target_latency_ms: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    /// 映像トラックを購読しているかをプレイヤーへ渡すセル
+    pub(super) video_subscribed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 現在受信前提の購読の request id
     pub(super) active_requests: HashSet<u64>,
     /// PUBLISH_DONE の終端待ち
@@ -206,6 +219,7 @@ pub(super) async fn subscribe_catalog(
         audio: audio_info,
         video_latency,
         audio_latency,
+        sap_timeline,
     } = resolve_initial_catalog(
         &mut recv_acceptor,
         &data_plane,
@@ -218,6 +232,15 @@ pub(super) async fn subscribe_catalog(
     log_catalog_tracks(&video_info, &audio_info);
     let (subscribe_video, subscribe_audio) =
         select_subscription_targets(config, &video_info, &audio_info, video_subscribed)?;
+    // 映像を購読しない構成では、対応する SAP Type timeline も購読しない
+    let sap_timeline = if subscribe_video { sap_timeline } else { None };
+    if let Some(sap) = &sap_timeline {
+        tracing::info!(
+            "Catalog SAP type timeline track: namespace={}, name={}",
+            serialize_namespace(&sap.namespace),
+            sap.track_name,
+        );
+    }
     apply_catalog_target_latency(
         &catalog_state,
         target_latency_ms,
@@ -238,8 +261,13 @@ pub(super) async fn subscribe_catalog(
         catalog_state,
         video_info,
         audio_info,
+        sap_timeline,
         subscribe_video,
         subscribe_audio,
+        video_latency,
+        audio_latency,
+        target_latency_ms: std::sync::Arc::clone(target_latency_ms),
+        video_subscribed: std::sync::Arc::clone(video_subscribed),
         active_requests,
         publish_done_pending,
         permanently_ended_tracks,
@@ -423,12 +451,46 @@ pub(super) async fn connect_and_subscribe_catalog(
 ///
 /// カタログが示す映像 / 音声トラックを購読し、MP4 録画とデコーダを準備する。その後、
 /// stream task と datagram 受信タスクが使うチャネルと共有状態を作り、[`PipelineState`] を返す。
+/// 映像トラックの購読結果
+pub(super) enum VideoSubscribeOutcome {
+    /// 購読を確立した
+    Subscribed {
+        /// SUBSCRIBE_OK の Track Property 0x0D で運ばれた LOC の Video Config
+        track_video_config: Option<Vec<u8>>,
+    },
+    /// Track Property からの初期化に失敗したため購読をキャンセルした
+    Unusable {
+        /// 購読を試した track 名 (次の候補を選ぶときに除外する)
+        track_name: String,
+    },
+}
+
+/// 音声トラックの購読結果
+pub(super) enum AudioSubscribeOutcome {
+    /// 購読を確立した
+    Subscribed {
+        /// 音声のサンプルレートとチャンネル数
+        params: (u32, u8),
+    },
+    /// Track Property からの初期化に失敗したため購読をキャンセルした
+    Unusable {
+        /// 購読を試した track 名 (次の候補を選ぶときに除外する)
+        track_name: String,
+    },
+}
+
 /// 映像トラックの購読に使う main ループ側の状態
 pub(super) struct SubscribeVideoContext<'a> {
     /// 現在の session を駆動するクライアント
     pub(super) client: &'a mut MoqtClient,
     /// catalog から解決した映像トラック情報
-    pub(super) video_info: &'a Option<VideoTrackInfo>,
+    ///
+    /// Track Property から CMAF Header を取得する track は、購読の確立後にこの値を更新する。
+    pub(super) video_info: &'a mut Option<VideoTrackInfo>,
+    /// 適用済みのカタログ状態 (Track Property から CMAF Header を解決するときに使う)
+    pub(super) catalog_state: &'a MsfCatalogReceiver,
+    /// 復号に使う ClearKey
+    pub(super) clear_keys: &'a [ClearKey],
     /// パイプラインの設定
     pub(super) config: &'a Config,
     /// Track Alias から track 種別を引く表
@@ -453,17 +515,45 @@ pub(super) struct SubscribeVideoContext<'a> {
     pub(super) recording_requested: bool,
 }
 
+/// 初期化データを解決できなかった購読をキャンセルする
+///
+/// 購読は既に確立しているため、alias を [`TrackKind::Discard`] にして、届き始めた
+/// data stream を読み捨てる。request は STOP_SENDING で閉じる。購読を確立したが採用
+/// しなかった track は、平文として配送経路へ流さない。
+async fn cancel_unusable_subscription(
+    client: &mut MoqtClient,
+    track_map: &mut HashMap<u64, TrackKind>,
+    track_alias: u64,
+    request_id: u64,
+    track_name: &str,
+) {
+    track_map.insert(track_alias, TrackKind::Discard);
+    if let Err(e) = client.stop_sending(request_id).await {
+        tracing::warn!(
+            "Failed to cancel a media subscription after rejecting its initialization data: track={:?}, request_id={}, {e}",
+            track_name,
+            request_id
+        );
+    }
+}
+
 /// 映像トラックを購読し、直近の Group の FETCH と復号器の確認を行う
 ///
 /// 購読より前に publish された Group は購読では届かないため、SUBSCRIBE_OK の Largest Object を
 /// 基準に直近の Group を FETCH で要求する。再生する場合は復号器を 1 つ作って利用可能か
 /// 確認する (録画のみの場合は復号器が無くても録画を続ける)。
+///
+/// cmaf の track-property の initRef を指す track は、SUBSCRIBE_OK の Track Property から
+/// CMAF Header を取得して保護を判定する。欠落・不正・保護判定で購読不可になった場合は
+/// 購読をキャンセルし、[`VideoSubscribeOutcome::Unusable`] を返す。
 pub(super) async fn subscribe_video_track(
     context: SubscribeVideoContext<'_>,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<VideoSubscribeOutcome> {
     let SubscribeVideoContext {
         client,
         video_info,
+        catalog_state,
+        clear_keys,
         config,
         track_map,
         active_requests,
@@ -477,11 +567,21 @@ pub(super) async fn subscribe_video_track(
         recording_requested,
     } = context;
 
-    let v = video_info.as_ref().expect("video_info is Some");
+    let (namespace, track_name, codec, deferred_init) = {
+        let Some(v) = video_info.as_ref() else {
+            return Err(Error::Other("video_info is None".to_string()));
+        };
+        (
+            v.namespace.clone(),
+            v.track_name.clone(),
+            v.codec.clone(),
+            v.deferred_init.clone(),
+        )
+    };
     let video_sub = client
         .subscribe_track_with_parameters(
-            v.namespace.clone(),
-            v.track_name.as_bytes().to_vec(),
+            namespace.clone(),
+            track_name.as_bytes().to_vec(),
             // 起動時は前の session が無いため Location Filter を載せない
             with_rendezvous_timeout(
                 video_subscribe_parameters(None),
@@ -489,6 +589,126 @@ pub(super) async fn subscribe_video_track(
             ),
         )
         .await?;
+    let track_video_config = if let Some(deferred) = deferred_init.as_ref() {
+        // cmaf の track-property の initRef は、SUBSCRIBE_OK の Track Property (video は
+        // VIDEO_CONFIG 0x0D) が CMAF Header (ftyp + moov) を運ぶ
+        // (draft-ietf-moq-cmsf-02 §3.1 (Initialization data))。
+        let Some(catalog) = catalog_state.catalog() else {
+            tracing::warn!(
+                "Not subscribing to the cmaf video track {:?}: the catalog is not available",
+                track_name
+            );
+            cancel_unusable_subscription(
+                client,
+                track_map,
+                video_sub.track_alias,
+                video_sub.request_id,
+                &track_name,
+            )
+            .await;
+            return Ok(VideoSubscribeOutcome::Unusable {
+                track_name: track_name.clone(),
+            });
+        };
+        let property_bytes = video_sub
+            .track_properties
+            .find_bytes(deferred.property_type);
+        let Some(resolved) = resolve_deferred_cmaf_init(
+            deferred,
+            property_bytes,
+            catalog,
+            TrackRole::Video,
+            &codec,
+            clear_keys,
+        ) else {
+            cancel_unusable_subscription(
+                client,
+                track_map,
+                video_sub.track_alias,
+                video_sub.request_id,
+                &track_name,
+            )
+            .await;
+            return Ok(VideoSubscribeOutcome::Unusable {
+                track_name: track_name.clone(),
+            });
+        };
+        let init_resolution = resolved
+            .init
+            .as_ref()
+            .and_then(|init| init.sample_entry().video_resolution());
+        let current = video_info
+            .as_ref()
+            .expect("video_info is Some while resolving its init");
+        let width = if deferred.track.width.is_some() {
+            current.width
+        } else {
+            match init_resolution {
+                Some((width, _)) => u32::from(width),
+                None => {
+                    tracing::warn!(
+                        "Not subscribing to the cmaf video track {:?}: the CMAF Header has no video resolution and the catalog does not declare width",
+                        track_name
+                    );
+                    cancel_unusable_subscription(
+                        client,
+                        track_map,
+                        video_sub.track_alias,
+                        video_sub.request_id,
+                        &track_name,
+                    )
+                    .await;
+                    return Ok(VideoSubscribeOutcome::Unusable {
+                        track_name: track_name.clone(),
+                    });
+                }
+            }
+        };
+        let height = if deferred.track.height.is_some() {
+            current.height
+        } else {
+            match init_resolution {
+                Some((_, height)) => u32::from(height),
+                None => {
+                    tracing::warn!(
+                        "Not subscribing to the cmaf video track {:?}: the CMAF Header has no video resolution and the catalog does not declare height",
+                        track_name
+                    );
+                    cancel_unusable_subscription(
+                        client,
+                        track_map,
+                        video_sub.track_alias,
+                        video_sub.request_id,
+                        &track_name,
+                    )
+                    .await;
+                    return Ok(VideoSubscribeOutcome::Unusable {
+                        track_name: track_name.clone(),
+                    });
+                }
+            }
+        };
+        let v = video_info
+            .as_mut()
+            .expect("video_info is Some while updating its init");
+        v.width = width;
+        v.height = height;
+        v.init = resolved.init;
+        v.protected = resolved.protection.protected;
+        v.decryption = resolved.protection.decryption;
+        v.deferred_init = None;
+        // 0x0D は cmaf では CMAF Header そのものであり、LOC の Video Config フォールバック
+        // ではない。cmaf の Object 配送に LOC の Video Config を混ぜない
+        None
+    } else {
+        // LOC の Video Config は Object Property だけでなく Track Property でも通知され得る。
+        // Shaka Player と同じく、Object Property が無い場合のフォールバックとして保持する
+        // (draft-ietf-moq-msf-02 §12.2 (Initialization Data))。
+        video_sub
+            .track_properties
+            .find_bytes(PROP_VIDEO_CONFIG)
+            .map(<[u8]>::to_vec)
+    };
     tracing::info!(
         "Subscribed to video track: alias={}, request_id={}",
         video_sub.track_alias,
@@ -499,13 +719,6 @@ pub(super) async fn subscribe_video_track(
     *video_request_id = Some(video_sub.request_id);
     active_requests.insert(video_sub.request_id);
     *video_largest_object = video_sub.largest_object;
-    // LOC の Video Config は Object Property だけでなく Track Property でも通知され得る。
-    // Shaka Player と同じく、Object Property が無い場合のフォールバックとして保持する
-    // (draft-ietf-moq-msf-02 §12.2 (Initialization Data))。
-    let track_video_config = video_sub
-        .track_properties
-        .find_bytes(PROP_VIDEO_CONFIG)
-        .map(<[u8]>::to_vec);
 
     // REQUEST_UPDATE で video subscription の subscriber priority を変更するサンプル
     //
@@ -532,8 +745,8 @@ pub(super) async fn subscribe_video_track(
     if let Some((request_id, request)) = fetch_recent_video_groups(
         client,
         &SubscribeTarget {
-            namespace: v.namespace.clone(),
-            track_name: v.track_name.as_bytes().to_vec(),
+            namespace,
+            track_name: track_name.as_bytes().to_vec(),
         },
         video_sub.largest_object,
     )
@@ -543,6 +756,9 @@ pub(super) async fn subscribe_video_track(
         fetch_requests.insert(request_id, request);
     }
 
+    let v = video_info
+        .as_ref()
+        .expect("video_info is Some after a successful subscription");
     // ビデオデコーダの初期化確認 (再生を行わない場合はデコードしないため省略する)。
     // 録画中はデコーダが使えなくても録画を続けるため、警告に留める。
     //
@@ -563,7 +779,7 @@ pub(super) async fn subscribe_video_track(
         }
     }
     *video_codec = Some(v.codec.clone());
-    Ok(track_video_config)
+    Ok(VideoSubscribeOutcome::Subscribed { track_video_config })
 }
 
 /// 音声トラックの購読に使う main ループ側の状態
@@ -571,7 +787,13 @@ pub(super) struct SubscribeAudioContext<'a> {
     /// 現在の session を駆動するクライアント
     pub(super) client: &'a mut MoqtClient,
     /// catalog から解決した音声トラック情報
-    pub(super) audio_info: &'a Option<AudioTrackInfo>,
+    ///
+    /// Track Property から CMAF Header を取得する track は、購読の確立後にこの値を更新する。
+    pub(super) audio_info: &'a mut Option<AudioTrackInfo>,
+    /// 適用済みのカタログ状態 (Track Property から CMAF Header を解決するときに使う)
+    pub(super) catalog_state: &'a MsfCatalogReceiver,
+    /// 復号に使う ClearKey
+    pub(super) clear_keys: &'a [ClearKey],
     /// パイプラインの設定
     pub(super) config: &'a Config,
     /// Track Alias から track 種別を引く表
@@ -587,12 +809,19 @@ pub(super) struct SubscribeAudioContext<'a> {
 }
 
 /// 音声トラックを購読し、catalog の channelConfig をサンプルレートとチャンネル数へ解決する
+///
+/// cmaf の track-property の initRef を指す track は、SUBSCRIBE_OK の Track Property
+/// (audio は AUDIO_CONFIG 0x0F) から CMAF Header を取得して保護を判定する。欠落・不正・
+/// 保護判定で購読不可になった場合は購読をキャンセルし、
+/// [`AudioSubscribeOutcome::Unusable`] を返す。
 pub(super) async fn subscribe_audio_track(
     context: SubscribeAudioContext<'_>,
-) -> Result<Option<(u32, u8)>> {
+) -> Result<AudioSubscribeOutcome> {
     let SubscribeAudioContext {
         client,
         audio_info,
+        catalog_state,
+        clear_keys,
         config,
         track_map,
         active_requests,
@@ -601,11 +830,23 @@ pub(super) async fn subscribe_audio_track(
         audio_largest_object,
     } = context;
 
-    let a = audio_info.as_ref().expect("audio_info is Some");
+    let (namespace, track_name, codec, samplerate, channel_config, deferred_init) = {
+        let Some(a) = audio_info.as_ref() else {
+            return Err(Error::Other("audio_info is None".to_string()));
+        };
+        (
+            a.namespace.clone(),
+            a.track_name.clone(),
+            a.codec.clone(),
+            a.samplerate,
+            a.channel_config.clone(),
+            a.deferred_init.clone(),
+        )
+    };
     let audio_sub = client
         .subscribe_track_with_parameters(
-            a.namespace.clone(),
-            a.track_name.as_bytes().to_vec(),
+            namespace,
+            track_name.as_bytes().to_vec(),
             // 起動時は前の session が無く、パイプラインが載せるパラメータは無い
             with_rendezvous_timeout(
                 audio_subscribe_parameters(None),
@@ -613,6 +854,64 @@ pub(super) async fn subscribe_audio_track(
             ),
         )
         .await?;
+    if let Some(deferred) = deferred_init.as_ref() {
+        // cmaf の track-property の initRef は、SUBSCRIBE_OK の Track Property (audio は
+        // AUDIO_CONFIG 0x0F) が CMAF Header (ftyp + moov) を運ぶ
+        // (draft-ietf-moq-cmsf-02 §3.1 (Initialization data))。
+        let Some(catalog) = catalog_state.catalog() else {
+            tracing::warn!(
+                "Not subscribing to the cmaf audio track {:?}: the catalog is not available",
+                track_name
+            );
+            cancel_unusable_subscription(
+                client,
+                track_map,
+                audio_sub.track_alias,
+                audio_sub.request_id,
+                &track_name,
+            )
+            .await;
+            return Ok(AudioSubscribeOutcome::Unusable {
+                track_name: track_name.clone(),
+            });
+        };
+        let property_bytes = audio_sub
+            .track_properties
+            .find_bytes(deferred.property_type);
+        let Some(resolved) = resolve_deferred_cmaf_init(
+            deferred,
+            property_bytes,
+            catalog,
+            TrackRole::Audio,
+            &codec,
+            clear_keys,
+        ) else {
+            cancel_unusable_subscription(
+                client,
+                track_map,
+                audio_sub.track_alias,
+                audio_sub.request_id,
+                &track_name,
+            )
+            .await;
+            return Ok(AudioSubscribeOutcome::Unusable {
+                track_name: track_name.clone(),
+            });
+        };
+        let a = audio_info
+            .as_mut()
+            .expect("audio_info is Some while updating its init");
+        a.init = resolved.init;
+        a.protected = resolved.protection.protected;
+        a.decryption = resolved.protection.decryption;
+        a.deferred_init = None;
+        validate_audio_init_against_catalog(
+            &a.codec,
+            a.samplerate,
+            &a.channel_config,
+            a.init.as_deref(),
+        );
+    }
     tracing::info!(
         "Subscribed to audio track: alias={}, request_id={}",
         audio_sub.track_alias,
@@ -624,7 +923,7 @@ pub(super) async fn subscribe_audio_track(
     active_requests.insert(audio_sub.request_id);
     *audio_largest_object = audio_sub.largest_object;
 
-    let channels = match a.channel_config.as_str() {
+    let channels = match channel_config.as_str() {
         "1" => 1u8,
         "2" => 2u8,
         other => {
@@ -633,7 +932,9 @@ pub(super) async fn subscribe_audio_track(
             )));
         }
     };
-    Ok(Some((a.samplerate, channels)))
+    Ok(AudioSubscribeOutcome::Subscribed {
+        params: (samplerate, channels),
+    })
 }
 
 /// 録音器とデコーダの準備に使う入力
@@ -740,32 +1041,23 @@ pub(super) fn start_media_recorder(
     let fragmented = config.mp4.is_some() && (video_protected || audio_protected);
     let mut pssh_boxes = Vec::new();
     if fragmented {
-        // fragmented 経路に載せられるのは LOCMAF の track だけである。loc packaging の
-        // track は chunk 単位の sample 列と CMAF Header の sample entry を持たず、cmaf の
-        // track は Object が CMAF chunk そのもので per-sample の暗号化情報を持たないため、
-        // どちらも録画対象から外す
+        // loc packaging の track は chunk 単位の sample 列と CMAF Header の sample entry を
+        // 持たないため、fragmented 経路の録画対象から外す。locmaf と cmaf はどちらも
+        // CMAF Header の sample entry と per-sample の暗号化情報を持つため録画できる
         let mut excluded = Vec::new();
         if let Some(video) = video_info.as_ref()
             && video_setup.is_some()
+            && video.init.is_none()
         {
-            if video.init.is_none() {
-                excluded.push(format!("{} (not LOCMAF)", video.track_name));
-                video_setup = None;
-            } else if matches!(video.packaging, MsfPackaging::Cmaf) {
-                excluded.push(format!("{} (cmaf)", video.track_name));
-                video_setup = None;
-            }
+            excluded.push(format!("{} (not LOCMAF or cmaf)", video.track_name));
+            video_setup = None;
         }
         if let Some(audio) = audio_info.as_ref()
             && audio_setup.is_some()
+            && audio.init.is_none()
         {
-            if audio.init.is_none() {
-                excluded.push(format!("{} (not LOCMAF)", audio.track_name));
-                audio_setup = None;
-            } else if matches!(audio.packaging, MsfPackaging::Cmaf) {
-                excluded.push(format!("{} (cmaf)", audio.track_name));
-                audio_setup = None;
-            }
+            excluded.push(format!("{} (not LOCMAF or cmaf)", audio.track_name));
+            audio_setup = None;
         }
         if !excluded.is_empty() {
             tracing::warn!(
@@ -934,6 +1226,8 @@ pub(super) struct ChannelSetupInputs<'a> {
     pub(super) video: Option<MediaTrackSetup>,
     /// 購読した音声 track の packaging と CMAF Header の情報 (未購読なら `None`)
     pub(super) audio: Option<MediaTrackSetup>,
+    /// SAP Type timeline の受信状態 (stream task と main ループで共有する)
+    pub(super) sap_timeline_state: std::sync::Arc<std::sync::Mutex<SapTimelineState>>,
 }
 
 /// 受信ループと stream task が使うチャネル・共有状態
@@ -1026,6 +1320,8 @@ pub(super) struct StreamChannels {
     pub(super) video: Option<MediaTrackSetup>,
     /// 購読した音声 track の packaging と CMAF Header の情報
     pub(super) audio: Option<MediaTrackSetup>,
+    /// SAP Type timeline の受信状態
+    pub(super) sap_timeline_state: std::sync::Arc<std::sync::Mutex<SapTimelineState>>,
 }
 
 /// 受信ループの実行状態とチャネル
@@ -1127,6 +1423,7 @@ pub(super) fn prepare_stream_channels(inputs: ChannelSetupInputs<'_>) -> StreamC
         audio_codec,
         video,
         audio,
+        sap_timeline_state,
         ..
     } = inputs;
     StreamChannels {
@@ -1174,6 +1471,7 @@ pub(super) fn prepare_stream_channels(inputs: ChannelSetupInputs<'_>) -> StreamC
         audio_codec,
         video,
         audio,
+        sap_timeline_state,
     }
 }
 
@@ -1353,6 +1651,10 @@ pub(super) fn spawn_datagram_receiver(
                 audio_params: inputs.audio_params,
                 video_packaging: inputs.video.as_ref().map(|setup| setup.packaging),
                 audio_packaging: inputs.audio.as_ref().map(|setup| setup.packaging),
+                audio_object_mode: inputs
+                    .audio
+                    .as_ref()
+                    .is_some_and(MediaTrackSetup::is_audio_object_mode),
                 cmaf_audio: inputs
                     .audio
                     .as_ref()
@@ -1446,6 +1748,12 @@ pub(super) struct MediaSubscriptionState {
     pub(super) video_alias: Option<u64>,
     /// 音声購読の track alias
     pub(super) audio_alias: Option<u64>,
+    /// SAP Type timeline 購読の request id
+    pub(super) sap_timeline_request_id: Option<u64>,
+    /// SAP Type timeline 購読の track alias
+    pub(super) sap_timeline_alias: Option<u64>,
+    /// SAP Type timeline の受信状態 (stream task と main ループで共有する)
+    pub(super) sap_timeline_state: std::sync::Arc<std::sync::Mutex<SapTimelineState>>,
     /// 音声の購読境界 (SUBSCRIBE_OK の Largest Object)
     pub(super) audio_largest_object: Option<Location>,
     /// 映像の購読境界 (SUBSCRIBE_OK の Largest Object)
@@ -1497,7 +1805,7 @@ pub(super) async fn prepare_runtime(
     inputs: RuntimeSetup<'_>,
 ) -> Result<PipelineState> {
     let recording_requested = inputs.config.mp4.is_some();
-    let mut media = prepare_media_state(&session, inputs.playback);
+    let mut media = prepare_media_state(&session);
     subscribe_media_tracks(
         &mut session,
         inputs.config,
@@ -1535,6 +1843,7 @@ pub(super) async fn prepare_runtime(
         video_largest_object: media.video_largest_object,
         video: media.video.clone(),
         audio: media.audio.clone(),
+        sap_timeline_state: std::sync::Arc::clone(&media.sap_timeline_state),
     });
     Ok(build_pipeline_state(
         session,
@@ -1547,10 +1856,7 @@ pub(super) async fn prepare_runtime(
 }
 
 /// 映像・音声の購読で更新する状態を初期化する
-pub(super) fn prepare_media_state(
-    session: &CatalogSession,
-    playback: bool,
-) -> MediaSubscriptionState {
+pub(super) fn prepare_media_state(session: &CatalogSession) -> MediaSubscriptionState {
     let mut track_map: HashMap<u64, TrackKind> = HashMap::new();
     // カタログの購読は TrackKind::Catalog として登録し、届いた Object は main ループが適用する
     track_map.insert(session.catalog_sub.track_alias, TrackKind::Catalog);
@@ -1580,6 +1886,11 @@ pub(super) fn prepare_media_state(
     // peer が SUBSCRIBE_OK で決める track alias は移行で変わりうるため、現在の値を保持する
     let video_alias: Option<u64> = None;
     let audio_alias: Option<u64> = None;
+    let sap_timeline_request_id: Option<u64> = None;
+    let sap_timeline_alias: Option<u64> = None;
+    // SAP Type timeline の受信状態。timeline Object は複数の Subgroup stream で並行に
+    // 届くため、stream task 間で 1 つの状態を共有する
+    let sap_timeline_state = std::sync::Arc::new(std::sync::Mutex::new(SapTimelineState::new()));
     // 音声の購読境界 (SUBSCRIBE_OK の Largest Object)。境界以下は購読より前に publish された
     // 音声であり、Audio Config の検証だけを行い、送出も録画も復号もしない
     let audio_largest_object: Option<Location> = None;
@@ -1622,33 +1933,13 @@ pub(super) fn prepare_media_state(
                 audio.decryption.clone(),
             )
         });
-    // object モードの並べ替えと復号器の共有状態は購読で 1 つ持つ。Group モードでは
-    // 並べ替えも復号器の共有もしない (既存の stream ごとの復号を変えない)
+    // object モードの並べ替えと復号器は、Track Property から初期化データを解決した
+    // 購読の確立後に組み立てる。ここでは購読前の仮の状態だけを置く
     let object_mode_video = std::sync::Arc::new(ObjectModeVideo::new(
-        session
-            .video_info
-            .as_ref()
-            .filter(|_| session.subscribe_video)
-            .map(|video| video.stream_mapping)
-            .unwrap_or(StreamMapping::Group),
-        playback,
-        session
-            .video_info
-            .as_ref()
-            .filter(|_| session.subscribe_video)
-            .map(|video| video.codec.as_str()),
-        video
-            .as_ref()
-            .filter(|setup| setup.is_cmaf())
-            .map(|setup| ObjectModeCmaf {
-                track: setup.init.clone().expect("cmaf track has init state"),
-                unsupported: setup
-                    .unsupported
-                    .clone()
-                    .expect("cmaf track has unsupported state"),
-                prft: setup.prft.clone().expect("cmaf track has prft state"),
-                decryption: setup.decryption.clone(),
-            }),
+        StreamMapping::Group,
+        false,
+        None,
+        None,
     ));
     MediaSubscriptionState {
         track_map,
@@ -1659,6 +1950,9 @@ pub(super) fn prepare_media_state(
         audio_request_id,
         video_alias,
         audio_alias,
+        sap_timeline_request_id,
+        sap_timeline_alias,
+        sap_timeline_state,
         audio_largest_object,
         video_largest_object,
         video_decode_order,
@@ -1671,7 +1965,218 @@ pub(super) fn prepare_media_state(
     }
 }
 
-/// 映像と音声のトラックを購読する
+/// 購読した映像 track の状態から object モードの並べ替えと復号器を組み立てる
+///
+/// object モードと Group モードの切替、および cmaf の初期化データを購読後に解決した
+/// 結果を反映するため、購読の確立後に呼ぶ。
+fn build_object_mode_video(
+    playback: bool,
+    video_info: Option<&VideoTrackInfo>,
+    setup: Option<&MediaTrackSetup>,
+) -> std::sync::Arc<ObjectModeVideo> {
+    let mapping = video_info.map_or(StreamMapping::Group, |video| video.stream_mapping);
+    let codec = video_info.map(|video| video.codec.as_str());
+    let cmaf = setup.filter(|setup| setup.is_cmaf()).and_then(|setup| {
+        Some(ObjectModeCmaf {
+            track: setup.init.clone()?,
+            unsupported: setup.unsupported.clone()?,
+            prft: setup.prft.clone()?,
+            decryption: setup.decryption.clone(),
+        })
+    });
+    std::sync::Arc::new(ObjectModeVideo::new(mapping, playback, codec, cmaf))
+}
+
+/// 購読の確定後に、映像 / 音声の track 状態と object モードの状態を組み立て直す
+///
+/// Track Property から CMAF Header を解決した結果と、候補のフォールバックで変わった
+/// `video_info` / `audio_info` を `MediaSubscriptionState` へ反映する。
+fn rebuild_media_track_setups(
+    session: &CatalogSession,
+    media: &mut MediaSubscriptionState,
+    playback: bool,
+    track_video_config: Option<Vec<u8>>,
+) {
+    media.video = session
+        .video_info
+        .as_ref()
+        .filter(|_| session.subscribe_video)
+        .map(|video| {
+            let mut setup = MediaTrackSetup::new(
+                video.packaging,
+                video.init.clone(),
+                video.decryption.clone(),
+            );
+            setup.track_video_config = track_video_config;
+            setup
+        });
+    media.audio = session
+        .audio_info
+        .as_ref()
+        .filter(|_| session.subscribe_audio)
+        .map(|audio| {
+            MediaTrackSetup::new(
+                audio.packaging,
+                audio.init.clone(),
+                audio.decryption.clone(),
+            )
+            .with_audio_object_mode(
+                audio.packaging == MsfPackaging::Cmaf
+                    && audio.stream_mapping == StreamMapping::Object,
+            )
+        });
+    media.video_codec = session
+        .video_info
+        .as_ref()
+        .filter(|_| session.subscribe_video)
+        .map(|video| video.codec.clone());
+    media.audio_codec = session
+        .audio_info
+        .as_ref()
+        .filter(|_| session.subscribe_audio)
+        .map(|audio| audio.codec.clone());
+    media.object_mode_video = build_object_mode_video(
+        playback,
+        session
+            .video_info
+            .as_ref()
+            .filter(|_| session.subscribe_video),
+        media.video.as_ref(),
+    );
+}
+
+/// 使えなかった映像 track を除いて次の映像候補を選ぶ
+fn next_video_candidate(
+    session: &CatalogSession,
+    config: &Config,
+    excluded: &HashSet<String>,
+) -> Option<(VideoTrackInfo, Option<SubscribedTrackLatency>)> {
+    let catalog = session.catalog_state.catalog()?;
+    let (info, latency) = select_video_info_excluding(
+        catalog,
+        &session.catalog_namespace_for_migration,
+        &config.clear_keys,
+        excluded,
+    );
+    info.map(|info| (info, latency))
+}
+
+/// 使えなかった音声 track を除いて次の音声候補を選ぶ
+fn next_audio_candidate(
+    session: &CatalogSession,
+    config: &Config,
+    excluded: &HashSet<String>,
+) -> Option<(AudioTrackInfo, Option<SubscribedTrackLatency>)> {
+    let catalog = session.catalog_state.catalog()?;
+    let (info, latency) = select_audio_info_excluding(
+        catalog,
+        &session.catalog_namespace_for_migration,
+        &config.clear_keys,
+        excluded,
+    );
+    info.map(|info| (info, latency))
+}
+
+/// SAP Type timeline の購読に使う状態
+struct SubscribeSapTimelineContext<'a> {
+    /// 現在の session を駆動するクライアント
+    client: &'a mut MoqtClient,
+    /// 購読する SAP Type timeline track の情報
+    info: &'a SapTimelineInfo,
+    /// パイプラインの設定
+    config: &'a Config,
+    /// Track Alias から track 種別を引く表
+    track_map: &'a mut HashMap<u64, TrackKind>,
+    /// 現在受信前提の購読の request id
+    active_requests: &'a mut HashSet<u64>,
+    /// SAP Type timeline 購読の request id
+    request_id: &'a mut Option<u64>,
+    /// SAP Type timeline 購読の track alias
+    alias: &'a mut Option<u64>,
+    /// SAP Type timeline の受信状態
+    state: &'a std::sync::Arc<std::sync::Mutex<SapTimelineState>>,
+}
+
+/// SAP Type timeline track を購読し、Track Property から圧縮方式を解決する
+///
+/// SAP Type timeline は映像の補助情報であり、購読できなくても映像 / 音声の再生は止めない。
+/// 購読に失敗した場合や `MSF_COMPRESSION` が不正な場合は警告を出して `false` を返し、
+/// 呼び出し側は SAP timeline なしで処理を続ける。`MSF_EVENT_TIMELINE_HEADER` は
+/// この example では使わないため読まない (draft-ietf-moq-cmsf-02 §3.8.1)。
+async fn subscribe_sap_timeline_track(context: SubscribeSapTimelineContext<'_>) -> bool {
+    let SubscribeSapTimelineContext {
+        client,
+        info,
+        config,
+        track_map,
+        active_requests,
+        request_id,
+        alias,
+        state,
+    } = context;
+    let sub = match client
+        .subscribe_track_with_parameters(
+            info.namespace.clone(),
+            info.track_name.as_bytes().to_vec(),
+            with_rendezvous_timeout(
+                audio_subscribe_parameters(None),
+                config.rendezvous_timeout_ms,
+            ),
+        )
+        .await
+    {
+        Ok(sub) => sub,
+        Err(e) => {
+            tracing::warn!(
+                "Failed to subscribe to the SAP type timeline track {:?}; continuing without it: {e}",
+                info.track_name
+            );
+            return false;
+        }
+    };
+    // Event Timeline の payload は Track Property の MSF_COMPRESSION で圧縮されている
+    // (draft-ietf-moq-msf-02 §8.4)。未サポートの値なら購読をキャンセルする。
+    let compression = match catalog_track_compression(&sub.track_properties) {
+        Ok(compression) => compression,
+        Err(e) => {
+            tracing::warn!(
+                "Not subscribing to the SAP type timeline track {:?}: its MSF_COMPRESSION track property is invalid: {e}",
+                info.track_name
+            );
+            track_map.insert(sub.track_alias, TrackKind::Discard);
+            if let Err(e) = client.stop_sending(sub.request_id).await {
+                tracing::warn!(
+                    "Failed to cancel the SAP type timeline subscription: track={:?}, request_id={}, {e}",
+                    info.track_name,
+                    sub.request_id
+                );
+            }
+            return false;
+        }
+    };
+    *request_id = Some(sub.request_id);
+    *alias = Some(sub.track_alias);
+    track_map.insert(sub.track_alias, TrackKind::SapTimeline);
+    active_requests.insert(sub.request_id);
+    state
+        .lock()
+        .expect("SAP timeline state lock must not be poisoned")
+        .set_compression(compression);
+    tracing::info!(
+        "Subscribed to the SAP type timeline track: namespace={}, name={}, alias={}, request_id={}, compression={compression:?}",
+        serialize_namespace(&info.namespace),
+        info.track_name,
+        sub.track_alias,
+        sub.request_id,
+    );
+    true
+}
+
+/// 映像と音声、および対応する SAP Type timeline のトラックを購読する
+///
+/// Track Property から CMAF Header を取得する cmaf の track は、購読の確立後に初期化
+/// データと保護を解決する。解決できなかった場合はその track の購読をキャンセルし、同じ
+/// カタログの次の候補へ進む。
 pub(super) async fn subscribe_media_tracks(
     session: &mut CatalogSession,
     config: &Config,
@@ -1679,40 +2184,151 @@ pub(super) async fn subscribe_media_tracks(
     recording_requested: bool,
     media: &mut MediaSubscriptionState,
 ) -> Result<()> {
+    let mut track_video_config: Option<Vec<u8>> = None;
+    let mut audio_params: Option<(u32, u8)> = None;
+    let mut selection_changed = false;
     if session.subscribe_video {
-        let track_video_config = subscribe_video_track(SubscribeVideoContext {
-            client: &mut session.client,
-            video_info: &session.video_info,
-            config,
-            track_map: &mut media.track_map,
-            active_requests: &mut session.active_requests,
-            fetch_targets: &media.fetch_targets,
-            fetch_requests: &mut media.fetch_requests,
-            video_request_id: &mut media.video_request_id,
-            video_alias: &mut media.video_alias,
-            video_largest_object: &mut media.video_largest_object,
-            video_codec: &mut media.video_codec,
-            playback,
-            recording_requested,
-        })
-        .await?;
-        if let Some(setup) = media.video.as_mut() {
-            setup.track_video_config = track_video_config;
+        let mut excluded: HashSet<String> = HashSet::new();
+        loop {
+            let outcome = subscribe_video_track(SubscribeVideoContext {
+                client: &mut session.client,
+                video_info: &mut session.video_info,
+                catalog_state: &session.catalog_state,
+                clear_keys: &config.clear_keys,
+                config,
+                track_map: &mut media.track_map,
+                active_requests: &mut session.active_requests,
+                fetch_targets: &media.fetch_targets,
+                fetch_requests: &mut media.fetch_requests,
+                video_request_id: &mut media.video_request_id,
+                video_alias: &mut media.video_alias,
+                video_largest_object: &mut media.video_largest_object,
+                video_codec: &mut media.video_codec,
+                playback,
+                recording_requested,
+            })
+            .await?;
+            match outcome {
+                VideoSubscribeOutcome::Subscribed {
+                    track_video_config: bytes,
+                } => {
+                    track_video_config = bytes;
+                    break;
+                }
+                VideoSubscribeOutcome::Unusable { track_name } => {
+                    excluded.insert(track_name);
+                    if let Some((info, latency)) = next_video_candidate(session, config, &excluded)
+                    {
+                        session.video_info = Some(info);
+                        session.video_latency = latency;
+                        selection_changed = true;
+                        continue;
+                    }
+                    session.video_info = None;
+                    session.subscribe_video = false;
+                    session.video_latency = None;
+                    selection_changed = true;
+                    break;
+                }
+            }
         }
     }
     if session.subscribe_audio {
-        media.audio_params = subscribe_audio_track(SubscribeAudioContext {
+        let mut excluded: HashSet<String> = HashSet::new();
+        loop {
+            let outcome = subscribe_audio_track(SubscribeAudioContext {
+                client: &mut session.client,
+                audio_info: &mut session.audio_info,
+                catalog_state: &session.catalog_state,
+                clear_keys: &config.clear_keys,
+                config,
+                track_map: &mut media.track_map,
+                active_requests: &mut session.active_requests,
+                audio_request_id: &mut media.audio_request_id,
+                audio_alias: &mut media.audio_alias,
+                audio_largest_object: &mut media.audio_largest_object,
+            })
+            .await?;
+            match outcome {
+                AudioSubscribeOutcome::Subscribed { params } => {
+                    audio_params = Some(params);
+                    break;
+                }
+                AudioSubscribeOutcome::Unusable { track_name } => {
+                    excluded.insert(track_name);
+                    if let Some((info, latency)) = next_audio_candidate(session, config, &excluded)
+                    {
+                        session.audio_info = Some(info);
+                        session.audio_latency = latency;
+                        selection_changed = true;
+                        continue;
+                    }
+                    session.audio_info = None;
+                    session.subscribe_audio = false;
+                    session.audio_latency = None;
+                    selection_changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    // SAP Type timeline は、初期選択から映像 track が別候補へ切り替わった場合に備えて
+    // 最終的に確定した映像 track から選び直す。映像を購読していない場合は購読しない。
+    let sap_timeline = if session.subscribe_video {
+        session.catalog_state.catalog().and_then(|catalog| {
+            select_sap_timeline_for_video(
+                catalog,
+                session.video_info.as_ref(),
+                &session.catalog_namespace_for_migration,
+            )
+        })
+    } else {
+        None
+    };
+    session.sap_timeline = sap_timeline;
+    if let Some(info) = session.sap_timeline.clone() {
+        let subscribed = subscribe_sap_timeline_track(SubscribeSapTimelineContext {
             client: &mut session.client,
-            audio_info: &session.audio_info,
+            info: &info,
             config,
             track_map: &mut media.track_map,
             active_requests: &mut session.active_requests,
-            audio_request_id: &mut media.audio_request_id,
-            audio_alias: &mut media.audio_alias,
-            audio_largest_object: &mut media.audio_largest_object,
+            request_id: &mut media.sap_timeline_request_id,
+            alias: &mut media.sap_timeline_alias,
+            state: &media.sap_timeline_state,
         })
-        .await?;
+        .await;
+        if !subscribed {
+            // 購読できなかった SAP timeline を移行計画に残さない
+            session.sap_timeline = None;
+        }
     }
+    if !session.subscribe_video && !session.subscribe_audio {
+        return Err(Error::Other(
+            "no usable tracks found in catalog (expected av01/avc1/hvc1/hev1/opus/mp4a)"
+                .to_string(),
+        ));
+    }
+    if selection_changed {
+        apply_catalog_target_latency(
+            &session.catalog_state,
+            &session.target_latency_ms,
+            session.video_latency,
+            session.audio_latency,
+            session.subscribe_video,
+            session.subscribe_audio,
+        );
+        session
+            .video_subscribed
+            .store(session.subscribe_video, Ordering::Relaxed);
+        if !session.subscribe_video && session.subscribe_audio {
+            tracing::info!(
+                "Subscribing to the audio track only after rejecting the video track initialization; the audio playout uses the audio-only arrival delay floor"
+            );
+        }
+    }
+    media.audio_params = audio_params;
+    rebuild_media_track_setups(session, media, playback, track_video_config);
     Ok(())
 }
 
@@ -1740,6 +2356,11 @@ pub(super) async fn prepare_track_subscriptions(
     }
     if session.subscribe_audio
         && let Some(info) = &session.audio_info
+    {
+        subscribed_tracks.push((info.namespace.clone(), info.track_name.as_bytes().to_vec()));
+    }
+    if session.subscribe_video
+        && let Some(info) = &session.sap_timeline
     {
         subscribed_tracks.push((info.namespace.clone(), info.track_name.as_bytes().to_vec()));
     }
@@ -1809,6 +2430,10 @@ pub(super) fn prepare_catalog_subscription(
                 namespace: info.namespace.clone(),
                 track_name: info.track_name.as_bytes().to_vec(),
             }),
+        sap_timeline: session.sap_timeline.as_ref().map(|info| SubscribeTarget {
+            namespace: info.namespace.clone(),
+            track_name: info.track_name.as_bytes().to_vec(),
+        }),
         rendezvous_timeout_ms: config.rendezvous_timeout_ms,
     };
     // 現在の catalog 購読の request id と alias。恒久終了後に session 移行で張り直さない
@@ -1870,6 +2495,8 @@ pub(super) fn build_pipeline_state(
         audio_request_id: media.audio_request_id,
         video_alias: media.video_alias,
         audio_alias: media.audio_alias,
+        sap_timeline_request_id: media.sap_timeline_request_id,
+        sap_timeline_alias: media.sap_timeline_alias,
         video_decode_order: media.video_decode_order,
         group_switch: media.group_switch,
         object_mode_video: media.object_mode_video,
@@ -1877,6 +2504,7 @@ pub(super) fn build_pipeline_state(
         audio_codec: channels.audio_codec,
         video: channels.video,
         audio: channels.audio,
+        sap_timeline_state: channels.sap_timeline_state,
         subscribed_tracks: subscriptions.subscribed_tracks,
         tracks_request_id: subscriptions.tracks_request_id,
         ignored_publish_requests: subscriptions.ignored_publish_requests,

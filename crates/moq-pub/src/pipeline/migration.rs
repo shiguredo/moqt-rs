@@ -14,6 +14,7 @@ pub(super) fn resolve_goaway_republish_kind(
         request_id,
         *context.video_request_id,
         *context.audio_request_id,
+        *context.sap_timeline_request_id,
         *context.catalog_request_id,
         context
             .video_publish_target
@@ -21,6 +22,10 @@ pub(super) fn resolve_goaway_republish_kind(
             .map(|target| target.old_request_id),
         context
             .audio_publish_target
+            .as_ref()
+            .map(|target| target.old_request_id),
+        context
+            .sap_timeline_publish_target
             .as_ref()
             .map(|target| target.old_request_id),
         context
@@ -32,6 +37,7 @@ pub(super) fn resolve_goaway_republish_kind(
         kind,
         context.video_publish_target.is_some(),
         context.audio_publish_target.is_some(),
+        context.sap_timeline_publish_target.is_some(),
         context.catalog_publish_target.is_some(),
     ) {
         tracing::info!(
@@ -64,9 +70,11 @@ pub(super) async fn apply_republished_request(
         kind,
         context.video_request_id,
         context.audio_request_id,
+        context.sap_timeline_request_id,
         context.catalog_request_id,
         context.current_video_writer,
         context.current_audio_writer,
+        context.current_sap_timeline_writer,
         context.locmaf_audio_group_state,
         context.gop_tracker,
     )
@@ -109,6 +117,7 @@ pub(super) async fn apply_republished_request(
             *context.audio_config_sent = false;
         }
         Ok(PublishTrack::Video) => {}
+        Ok(PublishTrack::SapTimeline) => {}
         Ok(PublishTrack::Unknown) => {}
         Err(e) => {
             tracing::warn!("Failed to re-issue the request after a request-scoped GOAWAY: {e}");
@@ -157,6 +166,7 @@ pub(super) fn resolve_goaway_migration_kind(
         request_id,
         *context.video_request_id,
         *context.audio_request_id,
+        *context.sap_timeline_request_id,
         *context.catalog_request_id,
         context
             .video_publish_target
@@ -164,6 +174,10 @@ pub(super) fn resolve_goaway_migration_kind(
             .map(|target| target.old_request_id),
         context
             .audio_publish_target
+            .as_ref()
+            .map(|target| target.old_request_id),
+        context
+            .sap_timeline_publish_target
             .as_ref()
             .map(|target| target.old_request_id),
         context
@@ -181,6 +195,7 @@ pub(super) fn resolve_goaway_migration_kind(
         kind,
         context.video_publish_target.is_some(),
         context.audio_publish_target.is_some(),
+        context.sap_timeline_publish_target.is_some(),
         context.catalog_publish_target.is_some(),
     ) {
         tracing::info!(
@@ -359,6 +374,7 @@ pub(super) struct MigrationResultContext<'a> {
     pub(super) catalog: &'a mut CatalogState,
     pub(super) current_video_writer: &'a mut Option<SubgroupWriter>,
     pub(super) current_audio_writer: &'a mut Option<SubgroupWriter>,
+    pub(super) current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
     pub(super) locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     pub(super) peer_subscriptions: &'a mut Vec<PeerSubscription>,
     pub(super) gop_tracker: &'a mut GopTracker,
@@ -370,12 +386,14 @@ pub(super) struct MigrationResultContext<'a> {
     pub(super) migrating_tracks: &'a mut Vec<PublishTrack>,
     pub(super) video_publish_target: &'a mut Option<PublishTarget>,
     pub(super) audio_publish_target: &'a mut Option<PublishTarget>,
+    pub(super) sap_timeline_publish_target: &'a mut Option<PublishTarget>,
     pub(super) catalog_publish_target: &'a mut Option<PublishTarget>,
     pub(super) old_session_closers: &'a mut Vec<tokio::task::JoinHandle<()>>,
     pub(super) wt_session_state_rx: &'a mut Option<tokio::sync::watch::Receiver<WtSessionState>>,
     pub(super) catalog_request_id: &'a mut u64,
     pub(super) audio_request_id: &'a mut Option<u64>,
     pub(super) video_request_id: &'a mut Option<u64>,
+    pub(super) sap_timeline_request_id: &'a mut Option<u64>,
     pub(super) data_plane: &'a mut DataPlaneHandle,
     pub(super) client: &'a mut MoqtClient,
     pub(super) migration_rx: &'a mut Option<
@@ -396,6 +414,7 @@ pub(super) async fn handle_migration_outcome(
         catalog: &mut *state.catalog,
         current_video_writer: &mut *state.current_video_writer,
         current_audio_writer: &mut *state.current_audio_writer,
+        current_sap_timeline_writer: &mut *state.current_sap_timeline_writer,
         locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
         peer_subscriptions: &mut *state.peer_subscriptions,
         gop_tracker: &mut *state.gop_tracker,
@@ -407,12 +426,14 @@ pub(super) async fn handle_migration_outcome(
         migrating_tracks: &mut *state.migrating_tracks,
         video_publish_target: &mut *state.video_publish_target,
         audio_publish_target: &mut *state.audio_publish_target,
+        sap_timeline_publish_target: &mut *state.sap_timeline_publish_target,
         catalog_publish_target: &mut *state.catalog_publish_target,
         old_session_closers: &mut *state.old_session_closers,
         wt_session_state_rx: &mut *state.wt_session_state_rx,
         catalog_request_id: &mut *state.catalog_request_id,
         audio_request_id: &mut *state.audio_request_id,
         video_request_id: &mut *state.video_request_id,
+        sap_timeline_request_id: &mut *state.sap_timeline_request_id,
         data_plane: &mut *state.data_plane,
         client: &mut *state.client,
         migration_rx: &mut *state.migration_rx,
@@ -451,6 +472,8 @@ pub(super) struct MigratedTracks {
     pub(super) video: bool,
     /// 音声 track の PUBLISH を先に終端したか
     pub(super) audio: bool,
+    /// SAP Type timeline track の PUBLISH を先に終端したか
+    pub(super) sap_timeline: bool,
     /// catalog track の PUBLISH を先に終端したか
     pub(super) catalog: bool,
 }
@@ -501,6 +524,21 @@ pub(super) async fn finish_old_session_before_migration(
             state.reset();
         }
     }
+    // SAP Type timeline も Group の間、subgroup stream を開いたままにするため終端する
+    if let Some(writer) = context.current_sap_timeline_writer.take() {
+        let start_location = context.sap_timeline_request_id.and_then(|request_id| {
+            publish_start_location(
+                context.client,
+                context.sap_timeline_publish_target.as_ref(),
+                request_id,
+            )
+        });
+        if let Err(e) = writer.finish(start_location).await {
+            tracing::debug!(
+                "Failed to finish the outgoing SAP Type timeline subgroup stream during migration: {e}"
+            );
+        }
+    }
     // request 単位移行の side session が残っていれば止める。session 全体の移行はすべての
     // track を新しい session で張り直すため、同じ track が 2 つの session から送られない
     // ようにする
@@ -521,11 +559,13 @@ pub(super) async fn finish_old_session_before_migration(
     let migrated_tracks = MigratedTracks {
         video: context.video_publish_target.is_some(),
         audio: context.audio_publish_target.is_some(),
+        sap_timeline: context.sap_timeline_publish_target.is_some(),
         catalog: context.catalog_publish_target.is_some(),
     };
     // request 単位移行の送出先を戻す。以降は新しい session の handle / data plane を使う
     *context.video_publish_target = None;
     *context.audio_publish_target = None;
+    *context.sap_timeline_publish_target = None;
     *context.catalog_publish_target = None;
     context.migrating_tracks.clear();
     migrated_tracks
@@ -539,6 +579,8 @@ pub(super) struct OldSession {
     pub(super) video_request_id: Option<u64>,
     /// 旧 session の音声 PUBLISH の request id
     pub(super) audio_request_id: Option<u64>,
+    /// 旧 session の SAP Type timeline PUBLISH の request id
+    pub(super) sap_timeline_request_id: Option<u64>,
     /// 旧 session の catalog PUBLISH の request id
     pub(super) catalog_request_id: u64,
     /// request 単位移行で旧 session の PUBLISH を既に終端した track
@@ -560,6 +602,7 @@ pub(super) fn replace_with_migrated_session(
         data_plane: new_data_plane,
         video_request_id: new_video_request_id,
         audio_request_id: new_audio_request_id,
+        sap_timeline_request_id: new_sap_timeline_request_id,
         catalog_request_id: new_catalog_request_id,
     } = session;
     // 旧 session の終了 (PUBLISH_DONE と NO_ERROR の close) は main ループを止めないよう
@@ -567,6 +610,8 @@ pub(super) fn replace_with_migrated_session(
     let old_client = std::mem::replace(context.client, new_client);
     let old_video_request_id = std::mem::replace(context.video_request_id, new_video_request_id);
     let old_audio_request_id = std::mem::replace(context.audio_request_id, new_audio_request_id);
+    let old_sap_timeline_request_id =
+        std::mem::replace(context.sap_timeline_request_id, new_sap_timeline_request_id);
     let old_catalog_request_id =
         std::mem::replace(context.catalog_request_id, new_catalog_request_id);
     // 移行先の cat が変わると catalog の track の authInfo を載せ替える必要がある
@@ -577,7 +622,11 @@ pub(super) fn replace_with_migrated_session(
     if context.catalog.publication.can_republish()
         && cat_tokens_changed(&context.config.url.cat_tokens, &url.cat_tokens)
     {
-        match context.catalog.context.json(&url.cat_tokens) {
+        match context.catalog.context.json_with_emsg_and_sap_timeline(
+            &url.cat_tokens,
+            catalog_emsg_params(context.config),
+            context.config.sap_timeline,
+        ) {
             Ok(rebuilt) => {
                 if let Some(published) = context.catalog.publication.published.as_mut() {
                     published.json = rebuilt;
@@ -608,6 +657,7 @@ pub(super) fn replace_with_migrated_session(
         client: old_client,
         video_request_id: old_video_request_id,
         audio_request_id: old_audio_request_id,
+        sap_timeline_request_id: old_sap_timeline_request_id,
         catalog_request_id: old_catalog_request_id,
         migrated_tracks,
     }
@@ -657,6 +707,11 @@ pub(super) async fn finish_old_session_after_replacement(
             None
         } else {
             old_session.audio_request_id
+        },
+        if old_session.migrated_tracks.sap_timeline {
+            None
+        } else {
+            old_session.sap_timeline_request_id
         },
         if old_session.migrated_tracks.catalog {
             None
@@ -755,6 +810,8 @@ pub(super) enum PublishTrack {
     Video,
     /// 音声トラック
     Audio,
+    /// SAP Type timeline トラック
+    SapTimeline,
     /// MSF カタログトラック
     Catalog,
     /// この publisher の PUBLISH ではない (配信していない track など)
@@ -775,12 +832,15 @@ pub(super) fn publish_track_for_request(
     request_id: u64,
     video_request_id: Option<u64>,
     audio_request_id: Option<u64>,
+    sap_timeline_request_id: Option<u64>,
     catalog_request_id: u64,
 ) -> PublishTrack {
     if video_request_id == Some(request_id) {
         PublishTrack::Video
     } else if audio_request_id == Some(request_id) {
         PublishTrack::Audio
+    } else if sap_timeline_request_id == Some(request_id) {
+        PublishTrack::SapTimeline
     } else if catalog_request_id == request_id {
         PublishTrack::Catalog
     } else {
@@ -797,19 +857,26 @@ pub(super) fn publish_track_for_request(
 /// 照合する。side session の request id は session ごとに 0 から採番されるため、未移行の
 /// track の request id と数値が一致しうる。この区別をしないと、未移行の track の GOAWAY
 /// を移行済みの別 track のものと取り違える。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "main session の request id と side session へ移行した track の旧 request id を track ごとに照合するため"
+)]
 pub(super) fn publish_track_for_main_goaway(
     request_id: u64,
     video_request_id: Option<u64>,
     audio_request_id: Option<u64>,
+    sap_timeline_request_id: Option<u64>,
     catalog_request_id: u64,
     video_old_request_id: Option<u64>,
     audio_old_request_id: Option<u64>,
+    sap_timeline_old_request_id: Option<u64>,
     catalog_old_request_id: Option<u64>,
 ) -> PublishTrack {
     publish_track_for_request(
         request_id,
         video_old_request_id.or(video_request_id),
         audio_old_request_id.or(audio_request_id),
+        sap_timeline_old_request_id.or(sap_timeline_request_id),
         catalog_old_request_id.unwrap_or(catalog_request_id),
     )
 }
@@ -822,6 +889,7 @@ pub(super) fn track_alias(kind: PublishTrack) -> Option<u64> {
     match kind {
         PublishTrack::Video => Some(VIDEO_TRACK_ALIAS),
         PublishTrack::Audio => Some(AUDIO_TRACK_ALIAS),
+        PublishTrack::SapTimeline => Some(SAP_TIMELINE_TRACK_ALIAS),
         PublishTrack::Catalog => Some(CATALOG_TRACK_ALIAS),
         PublishTrack::Unknown => None,
     }
@@ -837,11 +905,13 @@ pub(super) fn track_migrated(
     kind: PublishTrack,
     video_migrated: bool,
     audio_migrated: bool,
+    sap_timeline_migrated: bool,
     catalog_migrated: bool,
 ) -> bool {
     match kind {
         PublishTrack::Video => video_migrated,
         PublishTrack::Audio => audio_migrated,
+        PublishTrack::SapTimeline => sap_timeline_migrated,
         PublishTrack::Catalog => catalog_migrated,
         PublishTrack::Unknown => false,
     }
@@ -994,6 +1064,7 @@ pub(super) fn spawn_old_session_close(
     old_client: MoqtClient,
     video_request_id: Option<u64>,
     audio_request_id: Option<u64>,
+    sap_timeline_request_id: Option<u64>,
     catalog_request_id: Option<u64>,
     peer_request_ids: Vec<u64>,
 ) -> tokio::task::JoinHandle<()> {
@@ -1002,6 +1073,7 @@ pub(super) fn spawn_old_session_close(
             old_client,
             video_request_id,
             audio_request_id,
+            sap_timeline_request_id,
             catalog_request_id,
             peer_request_ids,
         )
@@ -1020,6 +1092,7 @@ pub(super) async fn shutdown_old_session(
     mut client: MoqtClient,
     video_request_id: Option<u64>,
     audio_request_id: Option<u64>,
+    sap_timeline_request_id: Option<u64>,
     catalog_request_id: Option<u64>,
     peer_request_ids: Vec<u64>,
 ) {
@@ -1030,6 +1103,7 @@ pub(super) async fn shutdown_old_session(
     let mut pairs: Vec<(&str, Option<u64>)> = vec![
         ("video", video_request_id),
         ("audio", audio_request_id),
+        ("sap timeline", sap_timeline_request_id),
         ("catalog", catalog_request_id),
     ];
     for request_id in peer_request_ids {
@@ -1116,9 +1190,11 @@ pub(super) async fn republish_request_on_current_session(
     kind: PublishTrack,
     video_request_id: &mut Option<u64>,
     audio_request_id: &mut Option<u64>,
+    sap_timeline_request_id: &mut Option<u64>,
     catalog_request_id: &mut u64,
     current_video_writer: &mut Option<SubgroupWriter>,
     current_audio_writer: &mut Option<SubgroupWriter>,
+    current_sap_timeline_writer: &mut Option<SubgroupWriter>,
     locmaf_audio_group_state: &mut Option<LocmafGroupState>,
     gop_tracker: &mut GopTracker,
 ) -> Result<PublishTrack> {
@@ -1166,6 +1242,24 @@ pub(super) async fn republish_request_on_current_session(
             let previous_request_id = audio_request_id.replace(new_request_id);
             if let Some(previous_request_id) = previous_request_id {
                 send_publish_done_best_effort(client, previous_request_id, "audio").await;
+            }
+        }
+        PublishTrack::SapTimeline => {
+            let new_request_id = publish_sap_timeline_track(client, config, namespace).await?;
+            // 旧 request の subgroup stream を先に閉じる。open 中の stream が残っていると
+            // PUBLISH_DONE が拒否される (§9.9)。次の Group の先頭 Object から開き直す
+            if let Some(writer) = current_sap_timeline_writer.take() {
+                let start_location = (*sap_timeline_request_id)
+                    .and_then(|rid| client.subscription_filter_start(rid));
+                if let Err(e) = writer.finish(start_location).await {
+                    tracing::debug!(
+                        "Failed to finish the outgoing SAP Type timeline subgroup stream after a request-scoped GOAWAY: {e}"
+                    );
+                }
+            }
+            let previous_request_id = sap_timeline_request_id.replace(new_request_id);
+            if let Some(previous_request_id) = previous_request_id {
+                send_publish_done_best_effort(client, previous_request_id, "sap timeline").await;
             }
         }
         PublishTrack::Catalog => {

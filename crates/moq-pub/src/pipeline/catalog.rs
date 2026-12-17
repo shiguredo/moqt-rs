@@ -132,17 +132,77 @@ impl CatalogContext {
     ///
     /// 移行先の `cat` が変わったとき、この関数で authInfo を載せ替える。
     /// 送信は行わない (送信は [`crate::catalog::send_catalog`] / [`republish_catalog_at_group`])。
+    #[cfg(test)]
     pub(super) fn json(&self, cat_tokens: &[Vec<u8>]) -> Result<Vec<u8>> {
+        self.json_with_emsg(cat_tokens, None)
+    }
+
+    /// Event Message の宣言を載せたカタログ JSON を組み立てる
+    ///
+    /// cmaf の映像 track に `emsg` を宣言するときは、設定から作った
+    /// [`CatalogEmsgParams`] を渡す。宣言する `emsg` が無いときは `emsg` に `None` を渡す。
+    pub(super) fn json_with_emsg(
+        &self,
+        cat_tokens: &[Vec<u8>],
+        emsg: Option<CatalogEmsgParams<'_>>,
+    ) -> Result<Vec<u8>> {
         let (video, audio) = self.track_params();
-        build_catalog_json(
+        build_catalog_json_with_emsg(
             video.as_ref(),
             audio.as_ref(),
             self.sync,
             cat_tokens,
             &self.content_protections,
+            emsg,
         )
         .map_err(Error::from)
     }
+
+    /// `emsg` と SAP Type timeline track を含むカタログ JSON を組み立てる
+    ///
+    /// `sap_timeline` が真のとき、映像 track に依存する SAP Type timeline track を
+    /// `tracks` に追加する。cmaf 映像の Group / Object 境界を配信する track として
+    /// 組み立てる。
+    pub(super) fn json_with_emsg_and_sap_timeline(
+        &self,
+        cat_tokens: &[Vec<u8>],
+        emsg: Option<CatalogEmsgParams<'_>>,
+        sap_timeline: bool,
+    ) -> Result<Vec<u8>> {
+        if !sap_timeline {
+            return self.json_with_emsg(cat_tokens, emsg);
+        }
+        let (video, audio) = self.track_params();
+        let depends = [MsfDependency::TrackName(self.track_name.clone())];
+        let event_timelines = [EventTimelineTrackParams {
+            track_name: SAP_TIMELINE_TRACK_NAME,
+            namespace: &self.namespace_text,
+            event_type: CMSF_SAP_TYPE_EVENT_TYPE,
+            depends: &depends,
+            is_live: true,
+        }];
+        build_catalog_json_with_event_timelines_and_emsg(
+            video.as_ref(),
+            audio.as_ref(),
+            &event_timelines,
+            self.sync,
+            cat_tokens,
+            &self.content_protections,
+            emsg,
+        )
+        .map_err(Error::from)
+    }
+}
+
+/// カタログの映像 track に載せる Event Message の宣言を設定から作る
+///
+/// `--emsg-scheme-uri` が指定されているときだけ [`CatalogEmsgParams`] を返す。
+/// `--emsg-value` が無ければ `value` は `None` になり、任意の value に一致する宣言になる。
+pub(super) fn catalog_emsg_params(config: &Config) -> Option<CatalogEmsgParams<'_>> {
+    Some(CatalogEmsgParams {
+        scheme_id_uri: config.emsg_scheme_uri.as_deref()?,
+        value: config.emsg_value.as_deref(),
+    })
 }
 
 /// 送信できる状態のカタログ
@@ -569,7 +629,7 @@ pub(super) struct CatalogTracks {
     pub(super) content_protections: Vec<CmsfContentProtection>,
 }
 
-/// ライブ LOCMAF の 1 track 分の ClearKey の Content Protection を組み立てる
+/// ライブ LOCMAF / cmaf の 1 track 分の ClearKey の Content Protection を組み立てる
 ///
 /// `ref_id_prefix` は映像が `cp-`、音声が `cp-audio-` である。1 つのカタログに両方を並べても
 /// `refID` が衝突しないよう、track ごとに変える (draft-ietf-moq-cmsf-02 §5.2.2)。
@@ -754,9 +814,9 @@ pub(super) fn prepare_catalog_tracks(
             audio.audio_config_in_objects = false;
         }
     }
-    // ライブ LOCMAF の ClearKey は、暗号化する track の Content Protection を起動時に
+    // ライブ LOCMAF / cmaf の ClearKey は、暗号化する track の Content Protection を起動時に
     // 組み立てられる。pssh と tenc は sample entry に依存しない。暗号化の設定は packaging が
-    // LOCMAF のときだけ組み立てられる ([`live_encryption`])
+    // LOCMAF または cmaf のときだけ組み立てられる ([`live_encryption`])
     if let Some(encryption) = live_encryption(config)? {
         let mut content_protections = Vec::new();
         if tracks.video.is_some() {

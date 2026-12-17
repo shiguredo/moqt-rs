@@ -273,10 +273,12 @@ pub(super) async fn serve_fill_fetch_stream(
         }
         Some(track) => {
             // SUBSCRIBE は配信中の track だけを受理しているが、namespace の一致も含めて
-            // published_track で改めて照合する。映像 / 音声以外は MediaCache に
-            // 対応する保持が無いため reset する (§3.4.1)
+            // published_track で改めて照合する。映像 / 音声 / SAP Type timeline 以外は
+            // MediaCache に対応する保持が無いため reset する (§3.4.1)
             match published_track(config, &config.namespace, &track) {
-                Some(PublishedTrack::Video | PublishedTrack::Audio) => {
+                Some(
+                    PublishedTrack::Video | PublishedTrack::Audio | PublishedTrack::SapTimeline,
+                ) => {
                     serve_media_fill_fetch(client, config, media_cache, request, &track).await;
                 }
                 _ => {

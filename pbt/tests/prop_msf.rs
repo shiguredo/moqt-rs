@@ -400,10 +400,27 @@ fn sample_content_protection(
     } else {
         None
     };
+    let authz_url = if noprop::sample_bool(ctx) {
+        Some(CmsfDrmUrl {
+            url: "https://example.com/authz".to_string(),
+            kind: if noprop::sample_bool(ctx) {
+                Some("OAuth2".to_string())
+            } else {
+                None
+            },
+        })
+    } else {
+        None
+    };
     let pssh = if noprop::sample_bool(ctx) {
         Some("AAEC".to_string())
     } else {
         None
+    };
+    let robustness = match noprop::sample_usize_in(ctx, 0..=2) {
+        0 => None,
+        1 => Some(String::new()),
+        _ => Some("HW_SECURE_ALL".to_string()),
     };
     CmsfContentProtection {
         ref_id: format!("cp-{index}"),
@@ -421,7 +438,9 @@ fn sample_content_protection(
             system_id,
             la_url,
             cert_url,
+            authz_url,
             pssh,
+            robustness,
         },
     }
 }

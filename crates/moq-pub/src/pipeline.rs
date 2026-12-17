@@ -46,10 +46,16 @@ use shiguredo_moqt::{
     message::common::Location,
     message::common::TrackNamespace,
     message_parameter::{LocationFilter, LocationFilterContext, MessageParameters},
+    msf::CMSF_SAP_TYPE_EVENT_TYPE,
     msf::CmsfContentProtection,
+    msf::CmsfSapTypeRecord,
     msf::MSF_CATALOG_TRACK_NAME,
+    msf::MsfCompression,
+    msf::MsfDependency,
+    msf::MsfEventTimeline,
     msf::MsfPackaging,
     msf::StreamMapping,
+    msf::encode_event_timeline,
     msf::serialize_catalog_namespace,
     name::serialize_namespace,
     session::types::DataStreamId,
@@ -67,14 +73,17 @@ use moq_cenc::key::ClearKey;
 use moq_cenc::nal::{self, NalCodec};
 #[cfg(test)]
 use shiguredo_moqt::moqt_uri::parse_url;
+#[cfg(test)]
+use shiguredo_moqt::msf::catalog_builder::build_catalog_json;
 use shiguredo_moqt::msf::catalog_builder::{
-    AudioTrackParams, CATALOG_PUBLISHER_PRIORITY, CatalogSyncParams, VideoTrackParams,
-    build_catalog_json,
+    AudioTrackParams, CATALOG_PUBLISHER_PRIORITY, CatalogEmsgParams, CatalogSyncParams,
+    EventTimelineTrackParams, VideoTrackParams, build_catalog_json_with_emsg,
+    build_catalog_json_with_event_timelines_and_emsg,
 };
 use shiguredo_moqt::msf::group::{
     GopTracker, accepts_new_group_request, catalog_max_duration_ms, keyframe_interval_frames,
 };
-use shiguredo_mp4::boxes::{PsshBox, SampleEntry, Subsample};
+use shiguredo_mp4::boxes::{PsshBox, SampleEncryptionInfo, SampleEntry, Subsample};
 use shiguredo_video_device::VideoFrameOwned;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -126,6 +135,7 @@ mod fetch;
 mod migration;
 mod peer;
 mod request_migration;
+mod sap_timeline;
 mod session;
 mod setup;
 mod timing;
@@ -141,6 +151,7 @@ use fetch::*;
 use migration::*;
 use peer::*;
 use request_migration::*;
+use sap_timeline::*;
 use session::*;
 use setup::*;
 use timing::*;
@@ -203,6 +214,9 @@ const VIDEO_TRACK_ALIAS: u64 = 1;
 /// 音声トラックの Track Alias
 const AUDIO_TRACK_ALIAS: u64 = 2;
 
+/// SAP Type timeline トラックの Track Alias
+const SAP_TIMELINE_TRACK_ALIAS: u64 = 3;
+
 /// デフォルトの Publisher Priority
 const DEFAULT_PUBLISHER_PRIORITY: u8 = 128;
 
@@ -223,6 +237,9 @@ const AUDIO_CHANNEL_CONFIG: &str = "1";
 
 /// 音声トラック名
 pub(crate) const AUDIO_TRACK_NAME: &str = "audio";
+
+/// SAP Type timeline トラック名
+pub(crate) const SAP_TIMELINE_TRACK_NAME: &str = "sap-timeline";
 
 /// カタログのレンダーグループ
 ///
@@ -273,10 +290,10 @@ const REQUEST_MIGRATION_EVENT_CHANNEL_SIZE: usize = 32;
 
 /// URL ごとに共有する side session へ送るコマンドのチャネル容量
 ///
-/// 移行できる track は映像 / 音声 / カタログの 3 本だけであり、同時に溜まるコマンドも
-/// その本数に収まる。session の確立中に 2 本目以降のコマンドが届いても捨てないよう、
-/// 全 track 分を格納できる容量にする。
-const REQUEST_MIGRATION_COMMAND_CHANNEL_SIZE: usize = 4;
+/// 移行できる track は映像 / 音声 / SAP Type timeline / カタログの 4 本だけであり、
+/// 同時に溜まるコマンドもその本数に収まる。session の確立中に 2 本目以降のコマンドが
+/// 届いても捨てないよう、全 track 分を格納できる容量にする。
+const REQUEST_MIGRATION_COMMAND_CHANNEL_SIZE: usize = 5;
 
 /// 移行の PUBLISH 失敗後に接続からやり直すときの初回待ち時間
 const MIGRATION_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
@@ -314,6 +331,8 @@ struct PublisherPipelineState<'a> {
     current_video_writer: &'a mut Option<SubgroupWriter>,
     locmaf_group_state: &'a mut Option<LocmafGroupState>,
     current_audio_writer: &'a mut Option<SubgroupWriter>,
+    /// 開いている SAP Type timeline の Subgroup writer
+    current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     locmaf_audio_grouping: &'a mut LocmafAudioGrouping,
     video_object_id: &'a mut u64,
@@ -344,6 +363,7 @@ struct PublisherPipelineState<'a> {
     migrating_tracks: &'a mut Vec<PublishTrack>,
     video_publish_target: &'a mut Option<PublishTarget>,
     audio_publish_target: &'a mut Option<PublishTarget>,
+    sap_timeline_publish_target: &'a mut Option<PublishTarget>,
     catalog_publish_target: &'a mut Option<PublishTarget>,
     old_session_closers: &'a mut Vec<tokio::task::JoinHandle<()>>,
     migration_limiter: &'a mut MigrationLimiter,
@@ -351,6 +371,7 @@ struct PublisherPipelineState<'a> {
     catalog_request_id: &'a mut u64,
     audio_request_id: &'a mut Option<u64>,
     video_request_id: &'a mut Option<u64>,
+    sap_timeline_request_id: &'a mut Option<u64>,
     data_plane: &'a mut DataPlaneHandle,
     client: &'a mut MoqtClient,
     audio_config_sent: &'a mut bool,
@@ -374,6 +395,7 @@ struct NextEventContext<'a> {
     started_video_group_id: &'a mut Option<u64>,
     current_video_writer: &'a mut Option<SubgroupWriter>,
     current_audio_writer: &'a mut Option<SubgroupWriter>,
+    current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     next_peer_alias: &'a mut u64,
@@ -387,11 +409,13 @@ struct NextEventContext<'a> {
     migrating_tracks: &'a mut Vec<PublishTrack>,
     video_publish_target: &'a mut Option<PublishTarget>,
     audio_publish_target: &'a mut Option<PublishTarget>,
+    sap_timeline_publish_target: &'a mut Option<PublishTarget>,
     catalog_publish_target: &'a mut Option<PublishTarget>,
     migration_limiter: &'a mut MigrationLimiter,
     catalog_request_id: &'a mut u64,
     audio_request_id: &'a mut Option<u64>,
     video_request_id: &'a mut Option<u64>,
+    sap_timeline_request_id: &'a mut Option<u64>,
     data_plane: &'a mut DataPlaneHandle,
     client: &'a mut MoqtClient,
     migration_rx: &'a mut Option<
@@ -416,6 +440,9 @@ pub async fn run(
 ) -> Result<()> {
     // `--clear-key` と packaging / コーデックの整合は、ファイルを開く前に確かめる
     validate_clear_key_config(&config)?;
+    // `--sap-timeline` は cmaf 映像の Object 境界に対応する track を作るため、入力と
+    // packaging / 映像の有無の整合もここで確かめる
+    validate_sap_timeline_config(&config)?;
     // MP4 / CMAF パススルーは接続前にファイルを読み込んで検証する
     // (不正な入力を relay の接続可否に依存せず報告するため)
     let inputs = prepare_inputs(&mut config)?;

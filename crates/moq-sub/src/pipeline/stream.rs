@@ -535,6 +535,10 @@ pub(super) async fn handle_subgroup_stream(
         Some(TrackKind::Catalog) => {
             handle_subgroup_catalog_stream(stream, stream_id, &header, &mut sg_decoder, ctx).await
         }
+        Some(TrackKind::SapTimeline) => {
+            handle_subgroup_sap_timeline_stream(stream, stream_id, &header, &mut sg_decoder, ctx)
+                .await
+        }
         Some(TrackKind::Discard) => {
             // SUBSCRIBE_TRACKS の結果として受理した購読である。Session への header 登録と
             // stream の会計は済んでいるため、Object を読み捨てて会計だけ閉じる
@@ -805,11 +809,6 @@ pub(super) async fn handle_subgroup_audio_stream(
         let _ = drain_registered_stream_to_end(stream, &ctx.data_plane, stream_id).await;
         return;
     };
-    // 再生を行わない場合はロックを取らずに録画だけを行う
-    let mut decoder = match ctx.audio_decoder.as_ref() {
-        Some(decoder) => Some(decoder.lock().await),
-        None => None,
-    };
     // Audio Config の中身はコーデック依存 (draft-ietf-moq-loc-05 §2.3.3.1 (Audio Config))
     // のため、catalog の codec に応じて OpusHead / AudioSpecificConfig として解釈する。
     // 再生のデコーダは catalog のサンプルレートとチャンネル数だけで構成できるため、
@@ -838,6 +837,36 @@ pub(super) async fn handle_subgroup_audio_stream(
         delivery: &delivery,
         last_received_locations: &ctx.last_received_locations,
         audio: ctx.audio.clone(),
+    };
+    // cmaf 音声の object モードでは、Group 内の複数 Subgroup stream を Object ID 順に
+    // 並べ替えてから配送する。並べ替えと配送の直列化は購読で共有する AudioObjectMode が
+    // 行うため、ここでは復号器を先にロックしない。
+    if ctx
+        .audio
+        .as_ref()
+        .is_some_and(MediaTrackSetup::is_audio_object_mode)
+    {
+        let objects = decode_audio_object_mode_stream(
+            stream,
+            &ctx.data_plane,
+            stream_id,
+            sg_decoder,
+            ctx.audio_decoder.as_ref(),
+            &audio_context,
+        )
+        .await;
+        tracing::debug!(
+            "Stream #{}: audio group {} complete ({} objects)",
+            ctx.stream_num,
+            header.group_id,
+            objects,
+        );
+        return;
+    }
+    // 再生を行わない場合はロックを取らずに録画だけを行う
+    let mut decoder = match ctx.audio_decoder.as_ref() {
+        Some(decoder) => Some(decoder.lock().await),
+        None => None,
     };
     let chunks = decode_audio_stream(
         stream,
@@ -900,6 +929,169 @@ pub(super) async fn handle_subgroup_catalog_stream(
             // になって forget_subscription と GOAWAY drain が進まない
             // (fill fetch の失敗経路と同じ扱い)
             let _ = ctx.data_plane.send_data_stream_stop_sending(stream_id);
+        }
+    }
+}
+
+/// Subgroup stream で届く SAP Type timeline Object を処理する
+///
+/// timeline Object の payload は Event Timeline の JSON であり、Track Property の
+/// `MSF_COMPRESSION` に従って圧縮されている (draft-ietf-moq-msf-02 §8.4)。解析・検証に
+/// 失敗しても media の再生は止めず、英語の警告を出して次の Object へ進む。
+/// `MSF_EVENT_TIMELINE_HEADER` Track Property はこの example では使わないため読まない
+/// (draft-ietf-moq-cmsf-02 §3.8.1)。
+pub(super) async fn handle_subgroup_sap_timeline_stream(
+    stream: &mut transport::RecvStream,
+    stream_id: DataStreamId,
+    header: &SubgroupHeader,
+    sg_decoder: &mut SubgroupStreamDecoder,
+    ctx: &StreamTaskContext,
+) {
+    loop {
+        let object = match sg_decoder.try_decode_object() {
+            Ok(Some(object)) => object,
+            Ok(None) => {
+                match receive_registered_stream_data(stream, &ctx.data_plane, stream_id).await {
+                    Ok(Some(data)) => {
+                        sg_decoder.push(&data);
+                        continue;
+                    }
+                    Ok(None) => return,
+                    Err(e) => {
+                        log_failure(
+                            format_args!(
+                                "Stream #{}: failed to read SAP type timeline stream: {e}",
+                                ctx.stream_num
+                            ),
+                            is_transport_session_end(&e),
+                        );
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                request_session_termination_for_decode_error(&ctx.termination_tx, &e);
+                tracing::warn!(
+                    "Stream #{}: failed to decode a SAP type timeline object header: {e}",
+                    ctx.stream_num
+                );
+                let _ = drain_registered_stream_to_end(stream, &ctx.data_plane, stream_id).await;
+                return;
+            }
+        };
+        let accepted = match ctx.data_plane.recv_subgroup_object(stream_id, &object) {
+            Ok(TrackDataAcceptance::Accepted) => true,
+            Ok(
+                TrackDataAcceptance::UnknownTrackAlias
+                | TrackDataAcceptance::FilteredOut
+                | TrackDataAcceptance::Discarded,
+            ) => false,
+            Err(e) => {
+                tracing::warn!(
+                    "Stream #{}: failed to register a SAP type timeline object: {e}",
+                    ctx.stream_num
+                );
+                let _ = ctx.data_plane.send_data_stream_stop_sending(stream_id);
+                return;
+            }
+        };
+        if object.payload_length == 0 {
+            continue;
+        }
+        // 配送しない Object でも payload は wire 上に存在するため読み出して消費する
+        let payload = match read_sap_timeline_payload(stream, ctx, stream_id, sg_decoder).await {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(
+                    "Stream #{}: failed to read a SAP type timeline payload: {e}",
+                    ctx.stream_num
+                );
+                let _ = ctx.data_plane.send_data_stream_stop_sending(stream_id);
+                return;
+            }
+        };
+        if !accepted {
+            continue;
+        }
+        let location = Location {
+            group_id: header.group_id,
+            object_id: object.object_id,
+        };
+        // 移行後の再購読の Location Filter に使うため、適用結果に関わらず受信位置を記録する
+        record_last_location(
+            &ctx.last_received_locations,
+            TrackKind::SapTimeline,
+            location,
+        );
+        let (outcome, records) = {
+            let mut state = ctx
+                .sap_timeline_state
+                .lock()
+                .expect("SAP timeline state lock must not be poisoned");
+            let outcome = state.apply_object(location, &payload);
+            (outcome, state.records().len())
+        };
+        match outcome {
+            Ok(CmsfSapTypeTimelineOutcome::Replaced) => {
+                tracing::info!(
+                    "Applied the independent SAP type timeline: group_id={}, object_id={}, records={records}",
+                    location.group_id,
+                    location.object_id,
+                );
+            }
+            Ok(CmsfSapTypeTimelineOutcome::IncrementalApplied) => {
+                tracing::info!(
+                    "Applied the incremental SAP type timeline: group_id={}, object_id={}, records={records}",
+                    location.group_id,
+                    location.object_id,
+                );
+            }
+            Ok(CmsfSapTypeTimelineOutcome::Ignored(reason)) => {
+                tracing::debug!(
+                    "Ignored a SAP type timeline object: group_id={}, object_id={}, reason={reason}",
+                    location.group_id,
+                    location.object_id,
+                );
+            }
+            Err(e) => {
+                // timeline の解析・検証失敗は media の再生を止めない
+                tracing::warn!(
+                    "Ignoring an invalid SAP type timeline object: group_id={}, object_id={}, {e}",
+                    location.group_id,
+                    location.object_id,
+                );
+            }
+        }
+    }
+}
+
+/// SAP Type timeline の Subgroup stream から次の Object の payload を読み出す
+///
+/// stream の終端では `None` を返す。FIN が Object の途中で届いた場合は既存の media 経路と
+/// 同じく警告を残して `None` にする。
+async fn read_sap_timeline_payload(
+    stream: &mut transport::RecvStream,
+    ctx: &StreamTaskContext,
+    stream_id: DataStreamId,
+    sg_decoder: &mut SubgroupStreamDecoder,
+) -> Result<Option<Vec<u8>>> {
+    loop {
+        if let Some(payload) = sg_decoder.try_read_payload() {
+            return Ok(Some(payload));
+        }
+        match receive_registered_stream_data_outcome(stream, &ctx.data_plane, stream_id).await? {
+            RegisteredStreamData::Data(data) => sg_decoder.push(&data),
+            RegisteredStreamData::End(end) => {
+                report_mid_object_fin_if_needed(
+                    &ctx.data_plane,
+                    stream_id,
+                    &end,
+                    &sg_decoder.finish(),
+                );
+                return Ok(None);
+            }
+            RegisteredStreamData::StoppedBySession => return Ok(None),
         }
     }
 }

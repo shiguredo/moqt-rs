@@ -3,16 +3,18 @@
 //! AV1 / H.264 / H.265 / Opus のデコード処理と、設定レコード (avcC / hvcC) のパースで
 //! 使う共通ヘルパを提供する。codec 選択とアプリ固有のフレーム表現は各 example 側に置く。
 //!
-//! iso BMFF の box 補助として、Producer Reference Time Box (`prft`) の組み立てと解析、
-//! flags の判定、NTP 形式との時刻の変換、`prft` の対応による sample の時刻の換算を提供する。
-//! moq-codec は `shiguredo_mp4` に依存しないため、box header (size と type) を含む完全な
-//! バイト列を自前で扱う。moq-pub は組み立てたバイト列を CMAF chunk の moof の前に置き、
-//! moq-sub は分割した `prft` の box のバイト列をそのまま解析に渡す。
+//! iso BMFF の box 補助として、Event Message Box (`emsg`) の組み立てと解析、
+//! Producer Reference Time Box (`prft`) の組み立てと解析、flags の判定、NTP 形式との時刻の変換、
+//! `prft` の対応による sample の時刻の換算を提供する。moq-codec は `shiguredo_mp4` に
+//! 依存しないため、box header (size と type) を含む完全なバイト列を自前で扱う。
+//! moq-pub は組み立てたバイト列を CMAF chunk の moof の前に置き、moq-sub は分割した
+//! `emsg` / `prft` の box のバイト列をそのまま解析に渡す。
 //!
 //! H.264 / H.265 は Apple Video Toolbox を使うため macOS 限定である
 //! (`shiguredo_video_toolbox` も macOS 限定の依存にしている)。
 
 pub mod av1;
+pub mod emsg;
 pub mod error;
 #[cfg(target_os = "macos")]
 pub mod h264;

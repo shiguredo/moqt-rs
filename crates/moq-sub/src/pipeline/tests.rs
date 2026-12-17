@@ -225,32 +225,37 @@ fn last_received_locations_keep_the_maximum_per_track() {
 #[test]
 fn goaway_request_kind_matches_the_request_id() {
     assert_eq!(
-        goaway_request_kind(1, Some(1), Some(2), Some(3)),
+        goaway_request_kind(1, Some(1), Some(2), Some(3), Some(4)),
         Some(TrackKind::Catalog),
         "catalog の Request ID を判定できること"
     );
     assert_eq!(
-        goaway_request_kind(2, Some(1), Some(2), Some(3)),
+        goaway_request_kind(2, Some(1), Some(2), Some(3), Some(4)),
         Some(TrackKind::Video),
         "映像の Request ID を判定できること"
     );
     assert_eq!(
-        goaway_request_kind(3, Some(1), Some(2), Some(3)),
+        goaway_request_kind(3, Some(1), Some(2), Some(3), Some(4)),
         Some(TrackKind::Audio),
         "音声の Request ID を判定できること"
     );
     assert_eq!(
-        goaway_request_kind(4, Some(1), Some(2), Some(3)),
+        goaway_request_kind(4, Some(1), Some(2), Some(3), Some(4)),
+        Some(TrackKind::SapTimeline),
+        "SAP Type timeline の Request ID を判定できること"
+    );
+    assert_eq!(
+        goaway_request_kind(5, Some(1), Some(2), Some(3), Some(4)),
         None,
         "未知の Request ID は判定できないこと"
     );
     assert_eq!(
-        goaway_request_kind(2, Some(1), None, None),
+        goaway_request_kind(2, Some(1), None, None, None),
         None,
         "購読していない track の Request ID は判定できないこと"
     );
     assert_eq!(
-        goaway_request_kind(0, None, Some(0), None),
+        goaway_request_kind(0, None, Some(0), None, Some(4)),
         Some(TrackKind::Video),
         "catalog が恒久終了している場合は照合対象から外すこと (移行先で media request id 0 との衝突を防ぐ)"
     );
@@ -263,17 +268,38 @@ fn goaway_request_kind_matches_the_request_id() {
 #[test]
 fn malformed_track_subscription_kind_matches_only_subscriptions() {
     assert_eq!(
-        malformed_track_subscription_kind(2, RequestKind::Subscribe, Some(1), Some(2), Some(3)),
+        malformed_track_subscription_kind(
+            2,
+            RequestKind::Subscribe,
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4)
+        ),
         Some(TrackKind::Video),
         "購読の Request ID を判定できること"
     );
     assert_eq!(
-        malformed_track_subscription_kind(4, RequestKind::Fetch, Some(1), Some(2), Some(3)),
+        malformed_track_subscription_kind(
+            4,
+            RequestKind::Fetch,
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4)
+        ),
         None,
         "FETCH は恒久終了の対象にしないこと"
     );
     assert_eq!(
-        malformed_track_subscription_kind(9, RequestKind::Subscribe, Some(1), Some(2), Some(3)),
+        malformed_track_subscription_kind(
+            9,
+            RequestKind::Subscribe,
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4)
+        ),
         None,
         "既に状態から外れた Request ID は対象にしないこと"
     );
@@ -296,22 +322,22 @@ fn goaway_request_target_matches_fetches() {
     let mut fetch_requests = HashMap::new();
     fetch_requests.insert(9, fetch_request);
     assert_eq!(
-        goaway_request_target(1, Some(1), Some(2), Some(3), &fetch_requests),
+        goaway_request_target(1, Some(1), Some(2), Some(3), Some(4), &fetch_requests),
         Some(GoawayRequestTarget::Subscribe(TrackKind::Catalog)),
         "購読の Request ID を購読として判定すること"
     );
     assert_eq!(
-        goaway_request_target(9, Some(1), Some(2), Some(3), &fetch_requests),
+        goaway_request_target(9, Some(1), Some(2), Some(3), Some(4), &fetch_requests),
         Some(GoawayRequestTarget::Fetch),
         "FETCH の Request ID を FETCH として判定すること"
     );
     assert_eq!(
-        goaway_request_target(4, Some(1), Some(2), Some(3), &fetch_requests),
+        goaway_request_target(5, Some(1), Some(2), Some(3), Some(4), &fetch_requests),
         None,
         "どちらの対応表にも無い Request ID は判定できないこと"
     );
     assert_eq!(
-        goaway_request_target(2, Some(1), Some(2), Some(3), &fetch_requests),
+        goaway_request_target(2, Some(1), Some(2), Some(3), Some(4), &fetch_requests),
         Some(GoawayRequestTarget::Subscribe(TrackKind::Video)),
         "購読と FETCH の両方に一致する場合は購読を優先すること"
     );
@@ -2089,22 +2115,35 @@ fn stop_sending_targets_follow_active_requests() {
 
     // active な request id (audio 5 / catalog 3) だけが対象になる。video 2 は active
     // から外れている (PUBLISH_DONE を受けた購読)
-    let targets = stop_sending_targets(Some(2), Some(5), Some(3), &active_requests);
+    let targets = stop_sending_targets(Some(2), Some(5), Some(3), None, &active_requests);
     assert_eq!(
         targets,
         vec![(TrackKind::Audio, 5), (TrackKind::Catalog, 3)],
         "active な購読だけを送信対象とすること"
     );
 
+    // SAP Type timeline の active な購読も送信対象に含める
+    active_requests.insert(7);
+    let targets = stop_sending_targets(Some(2), Some(5), Some(3), Some(7), &active_requests);
+    assert_eq!(
+        targets,
+        vec![
+            (TrackKind::Audio, 5),
+            (TrackKind::Catalog, 3),
+            (TrackKind::SapTimeline, 7)
+        ],
+        "SAP Type timeline の active な購読も送信対象とすること"
+    );
+
     // 全部の request id が active でなければ対象は空である (送らない)
     let empty: HashSet<u64> = HashSet::new();
     assert!(
-        stop_sending_targets(Some(2), Some(5), Some(3), &empty).is_empty(),
+        stop_sending_targets(Some(2), Some(5), Some(3), Some(7), &empty).is_empty(),
         "active でない購読は対象外とすること"
     );
 
-    // video / audio を購読していない場合 (request id が None) は対象に含まれない
-    let targets = stop_sending_targets(None, None, Some(3), &active_requests);
+    // video / audio / SAP timeline を購読していない場合 (request id が None) は対象に含まれない
+    let targets = stop_sending_targets(None, None, Some(3), None, &active_requests);
     assert_eq!(
         targets,
         vec![(TrackKind::Catalog, 3)],
@@ -2154,6 +2193,20 @@ fn all_media_tracks_ended_requires_both_media_tracks_without_migration() {
         "catalog の状態は media の終了判定に影響しないこと"
     );
 
+    // SAP Type timeline の終了と移行待ちは media の判定に影響しない
+    let mut ended_with_sap = ended.clone();
+    ended_with_sap.insert(TrackKind::SapTimeline);
+    assert!(
+        all_media_tracks_ended(true, true, &ended_with_sap, &none),
+        "SAP Type timeline が終了しても media の終了判定は変わらないこと"
+    );
+    let mut sap_pending = HashSet::new();
+    sap_pending.insert(TrackKind::SapTimeline);
+    assert!(
+        all_media_tracks_ended(true, true, &ended, &sap_pending),
+        "SAP Type timeline の移行待ちは media の終了を止めないこと"
+    );
+
     // 購読していない track は終了済みとして扱う (音声だけの購読)
     let mut audio_only = HashSet::new();
     audio_only.insert(TrackKind::Audio);
@@ -2178,6 +2231,7 @@ fn plan_for_migration_follows_pending_dispositions() {
             track_name: b"video".to_vec(),
         }),
         audio: None,
+        sap_timeline: None,
         rendezvous_timeout_ms: 10_000,
     };
 
@@ -2807,7 +2861,7 @@ async fn audio_datagram_object_is_decoded_into_a_frame() {
     let mut track_map = HashMap::new();
     track_map.insert(AUDIO_ALIAS, TrackKind::Audio);
     let DatagramAction::DeliverAudio { datagram, payload } =
-        plan_datagram(&raw, &track_map, None, None)
+        plan_datagram(&raw, &track_map, None, None, false)
     else {
         panic!("音声トラックの datagram は配送対象になること");
     };
@@ -2906,7 +2960,7 @@ fn plan_datagram_ignores_objects_without_media() {
     let status_only = object_datagram_wire(AUDIO_ALIAS, 0, 0, None, &[], Some(0x0));
     assert!(
         matches!(
-            plan_datagram(&status_only, &track_map, None, None),
+            plan_datagram(&status_only, &track_map, None, None, false),
             DatagramAction::Ignore
         ),
         "Object Status のみの Object は配送しないこと"
@@ -2918,7 +2972,7 @@ fn plan_datagram_ignores_objects_without_media() {
         object_datagram_wire(AUDIO_ALIAS + 1, 0, 0, Some(&properties), b"payload", None);
     assert!(
         matches!(
-            plan_datagram(&unknown_alias, &track_map, None, None),
+            plan_datagram(&unknown_alias, &track_map, None, None, false),
             DatagramAction::Ignore
         ),
         "未知の alias は配送しないこと"
@@ -2940,7 +2994,7 @@ fn plan_datagram_reports_tracks_this_subscriber_does_not_handle() {
         let raw = object_datagram_wire(alias, 0, 0, Some(&properties), b"payload", None);
         assert!(
             matches!(
-                plan_datagram(&raw, &track_map, None, None),
+                plan_datagram(&raw, &track_map, None, None, false),
                 DatagramAction::Unsupported { track_alias } if track_alias == alias
             ),
             "映像 / カタログの datagram は非対応として報告すること: alias={alias}"
@@ -4304,7 +4358,8 @@ fn audio_object_location_comes_from_each_paths_group_and_object_id() {
     );
     let mut track_map = HashMap::new();
     track_map.insert(AUDIO_ALIAS, TrackKind::Audio);
-    let DatagramAction::DeliverAudio { datagram, .. } = plan_datagram(&raw, &track_map, None, None)
+    let DatagramAction::DeliverAudio { datagram, .. } =
+        plan_datagram(&raw, &track_map, None, None, false)
     else {
         panic!("音声トラックの datagram は配送対象になること");
     };
@@ -4551,6 +4606,7 @@ mod video_delivery_boundary_tests {
                 catalog: None,
                 video: None,
                 audio: None,
+                sap_timeline: None,
             }));
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let object_mode_video =
@@ -4676,6 +4732,7 @@ mod video_delivery_boundary_tests {
                 catalog: None,
                 video: None,
                 audio: None,
+                sap_timeline: None,
             }));
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let object_mode_video =
@@ -5838,8 +5895,8 @@ mod locmaf_delivery_tests {
     use super::*;
     use crate::locmaf::test_support::{
         SAMPLE_DURATION, TEST_CODEC, TIMESCALE, build_init_and_chunks,
-        build_init_and_chunks_with_kind, build_track, full_object_payload, locmaf_payloads,
-        opus_sample_entry,
+        build_init_and_chunks_with_kind, build_init_and_multi_sample_chunks, build_track,
+        full_object_payload, locmaf_payloads, opus_sample_entry, vp8_sample_entry,
     };
     use crate::locmaf::{LocmafGroupReceiver, LocmafUnsupportedTrack};
     use shiguredo_moqt::msf::selection::select_track;
@@ -6010,21 +6067,43 @@ mod locmaf_delivery_tests {
         );
     }
 
-    /// cmaf の音声 track で streamMapping=object は購読対象から外すこと
+    /// cmaf の音声 track は streamMapping=object を購読対象として受理すること
     ///
     /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) は subscriber に両方の mapping の
-    /// 対応を要求するが、moq-sub の音声配送経路は object モードの到着順の入れ替わりを
-    /// 回復する並べ替えを持たない。誤って再生せず、明示的に購読対象から外す。
+    /// 対応を要求する。object モードの音声 Object は Group 内の複数 Subgroup を
+    /// Object ID 順に並べ替えて配送する。
     #[test]
-    fn cmaf_audio_object_stream_mapping_is_rejected() {
+    fn cmaf_audio_object_stream_mapping_is_accepted() {
+        let (init, _) = build_init_and_chunks_with_kind(
+            shiguredo_mp4::TrackKind::Audio,
+            &opus_sample_entry(),
+            &[(true, KEYFRAME)],
+        );
+        let mut catalog = MsfCatalog::new();
+        catalog.init_data_list.push(MsfInitData {
+            id: "init".to_string(),
+            kind: MsfInitDataKind::Inline,
+            data: Base64::encode_string(&init),
+        });
         let mut track = MsfTrack::new("audio".to_string(), MsfPackaging::Cmaf, true);
+        track.codec = Some("opus".to_string());
+        track.role = Some("audio".to_string());
+        track.bitrate = Some(64_000);
+        track.samplerate = Some(48_000);
+        track.channel_config = Some("1".to_string());
+        track.init_ref = Some("init".to_string());
         track.packaging_metadata = Some("streamMapping=object".to_string());
-        let error = extract_audio_info_for_test(&track, &test_namespace("moq-example"))
-            .err()
-            .expect("cmaf の音声 object mapping は購読対象から外すこと");
+        let info = extract_audio_info(&track, &test_namespace("moq-example"), &catalog, &[])
+            .expect("cmaf の音声 object mapping を受理すること")
+            .expect("initRef が inline なので購読対象に残ること");
+        assert_eq!(
+            info.stream_mapping,
+            StreamMapping::Object,
+            "cmaf の音声 streamMapping=object を object モードとして読むこと"
+        );
         assert!(
-            error.to_string().contains("streamMapping=object"),
-            "未対応の mapping として分かること: {error}"
+            info.init.is_some(),
+            "CMAF Header を inline の initData から取り出すこと"
         );
     }
 
@@ -6422,7 +6501,7 @@ mod locmaf_delivery_tests {
         track_map.insert(42, TrackKind::Audio);
         assert!(
             matches!(
-                plan_datagram(&raw, &track_map, None, Some(MsfPackaging::Locmaf)),
+                plan_datagram(&raw, &track_map, None, Some(MsfPackaging::Locmaf), false),
                 DatagramAction::Locmaf { track_alias: 42 }
             ),
             "LOCMAF の音声 track の datagram を破棄すること"
@@ -6430,7 +6509,7 @@ mod locmaf_delivery_tests {
         // loc packaging の音声 track は従来どおり配送する
         assert!(
             matches!(
-                plan_datagram(&raw, &track_map, None, None),
+                plan_datagram(&raw, &track_map, None, None, false),
                 DatagramAction::DeliverAudio { .. }
             ),
             "平文の loc packaging の購読挙動を変えないこと"
@@ -6441,14 +6520,15 @@ mod locmaf_delivery_tests {
         track_map.insert(7, TrackKind::Video);
         assert!(
             matches!(
-                plan_datagram(&raw, &track_map, Some(MsfPackaging::Locmaf), None),
+                plan_datagram(&raw, &track_map, Some(MsfPackaging::Locmaf), None, false),
                 DatagramAction::Locmaf { track_alias: 7 }
             ),
             "LOCMAF の映像 track の datagram を破棄すること"
         );
     }
 
-    /// cmaf の音声 datagram は cmaf の前段へ流し、映像は扱わないこと
+    /// cmaf の音声 datagram は group mapping では cmaf の前段へ流し、object mapping では
+    /// 無視し、映像は扱わないこと
     ///
     /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) は cmaf Object の datagram 配送を
     /// 定義していないが、本実装は互換のため音声を subgroup stream と同じ経路へ流す。
@@ -6460,10 +6540,17 @@ mod locmaf_delivery_tests {
         track_map.insert(42, TrackKind::Audio);
         assert!(
             matches!(
-                plan_datagram(&raw, &track_map, None, Some(MsfPackaging::Cmaf)),
+                plan_datagram(&raw, &track_map, None, Some(MsfPackaging::Cmaf), false),
                 DatagramAction::CmafAudio { .. }
             ),
             "cmaf の音声 datagram を cmaf の前段へ流すこと"
+        );
+        assert!(
+            matches!(
+                plan_datagram(&raw, &track_map, None, Some(MsfPackaging::Cmaf), true),
+                DatagramAction::CmafAudioObjectMode { track_alias: 42 }
+            ),
+            "cmaf 音声の object mapping は datagram を Subgroup stream の並べ替えに混ぜずに無視すること"
         );
 
         let raw = super::object_datagram_wire(7, 1, 0, None, b"payload", None);
@@ -6471,7 +6558,7 @@ mod locmaf_delivery_tests {
         track_map.insert(7, TrackKind::Video);
         assert!(
             matches!(
-                plan_datagram(&raw, &track_map, Some(MsfPackaging::Cmaf), None),
+                plan_datagram(&raw, &track_map, Some(MsfPackaging::Cmaf), None, false),
                 DatagramAction::Unsupported { track_alias: 7 }
             ),
             "cmaf の映像 datagram は扱わないこと"
@@ -6560,6 +6647,144 @@ mod locmaf_delivery_tests {
             "書式違反としてセッション終了を依頼しないこと"
         );
     }
+
+    /// cmaf の track-property initData は購読まで初期化を保留すること
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.1 (Initialization data): cmaf の `initRef` が
+    /// `track-property` を指す場合、CMAF Header は SUBSCRIBE_OK の Track Property で届く。
+    /// カタログの時点では CMAF Header が無いため、`extract_video_info` は初期化を保留し、
+    /// 購読後に解決する。Track Property が欠落・不正なら平文として扱わず購読対象から外す。
+    #[test]
+    fn cmaf_track_property_video_init_is_resolved_after_subscription() {
+        let (init, _) = build_init_and_multi_sample_chunks(
+            shiguredo_mp4::TrackKind::Video,
+            &vp8_sample_entry(),
+            &[&[(true, KEYFRAME)]],
+        );
+        let mut catalog = MsfCatalog::new();
+        catalog.init_data_list.push(MsfInitData {
+            id: "init".to_string(),
+            kind: MsfInitDataKind::TrackProperty,
+            data: "0x0D".to_string(),
+        });
+        let mut track = MsfTrack::new("video".to_string(), MsfPackaging::Cmaf, true);
+        track.codec = Some(TEST_CODEC.to_string());
+        track.role = Some("video".to_string());
+        track.bitrate = Some(500_000);
+        track.framerate = Some(30.0);
+        track.init_ref = Some("init".to_string());
+        let info = extract_video_info(&track, &test_namespace("moq-example"), &catalog, &[])
+            .expect("track-property の cmaf を受理すること")
+            .expect("initRef が track-property でも購読候補に残ること");
+        assert!(info.init.is_none(), "購読前は CMAF Header を持たないこと");
+        assert!(
+            info.deferred_init.is_some(),
+            "購読後に Track Property から初期化すること"
+        );
+        assert_eq!(info.width, 0, "catalog に無い幅は解決後に埋めること");
+        assert_eq!(info.height, 0, "catalog に無い高さは解決後に埋めること");
+
+        let deferred = info
+            .deferred_init
+            .as_ref()
+            .expect("deferred_init を持つこと");
+        let resolved = resolve_deferred_cmaf_init(
+            deferred,
+            Some(&init),
+            &catalog,
+            TrackRole::Video,
+            TEST_CODEC,
+            &[],
+        )
+        .expect("Track Property の CMAF Header を解決できること");
+        assert!(
+            resolved.init.is_some(),
+            "CMAF Header から track の情報を作ること"
+        );
+        assert!(
+            !resolved.protection.protected,
+            "保護されていない cmaf として扱うこと"
+        );
+        assert!(
+            resolve_deferred_cmaf_init(
+                deferred,
+                None,
+                &catalog,
+                TrackRole::Video,
+                TEST_CODEC,
+                &[],
+            )
+            .is_none(),
+            "Track Property が欠落した track は平文として扱わず購読対象から外すこと"
+        );
+        assert!(
+            resolve_deferred_cmaf_init(
+                deferred,
+                Some(b"not a cmaf header"),
+                &catalog,
+                TrackRole::Video,
+                TEST_CODEC,
+                &[],
+            )
+            .is_none(),
+            "Track Property が不正な track は平文として扱わず購読対象から外すこと"
+        );
+    }
+
+    /// cmaf の音声でも track-property initData を購読後に解決すること
+    #[test]
+    fn cmaf_track_property_audio_init_is_resolved_after_subscription() {
+        let (init, _) = build_init_and_multi_sample_chunks(
+            shiguredo_mp4::TrackKind::Audio,
+            &opus_sample_entry(),
+            &[&[(true, b"opus")]],
+        );
+        let mut catalog = MsfCatalog::new();
+        catalog.init_data_list.push(MsfInitData {
+            id: "init".to_string(),
+            kind: MsfInitDataKind::TrackProperty,
+            data: "0x0F".to_string(),
+        });
+        let mut track = MsfTrack::new("audio".to_string(), MsfPackaging::Cmaf, true);
+        track.codec = Some("opus".to_string());
+        track.role = Some("audio".to_string());
+        track.bitrate = Some(64_000);
+        track.samplerate = Some(48_000);
+        track.channel_config = Some("1".to_string());
+        track.init_ref = Some("init".to_string());
+        track.packaging_metadata = Some("streamMapping=object".to_string());
+        let info = extract_audio_info(&track, &test_namespace("moq-example"), &catalog, &[])
+            .expect("音声の track-property の cmaf を受理すること")
+            .expect("initRef が track-property でも購読候補に残ること");
+        assert!(info.init.is_none(), "購読前は CMAF Header を持たないこと");
+        assert_eq!(
+            info.stream_mapping,
+            StreamMapping::Object,
+            "音声の object mapping を保持すること"
+        );
+        let deferred = info
+            .deferred_init
+            .as_ref()
+            .expect("deferred_init を持つこと");
+        let resolved = resolve_deferred_cmaf_init(
+            deferred,
+            Some(&init),
+            &catalog,
+            TrackRole::Audio,
+            "opus",
+            &[],
+        )
+        .expect("音声の Track Property の CMAF Header を解決できること");
+        assert!(
+            resolved.init.is_some(),
+            "音声の CMAF Header から track の情報を作ること"
+        );
+        assert!(
+            resolve_deferred_cmaf_init(deferred, None, &catalog, TrackRole::Audio, "opus", &[],)
+                .is_none(),
+            "音声でも Track Property が欠落したら購読対象から外すこと"
+        );
+    }
 }
 
 mod cmaf_delivery_tests {
@@ -6575,11 +6800,78 @@ mod cmaf_delivery_tests {
     use crate::locmaf::{
         CmafObjectReceiver, CmafPrftState, LocmafUnsupportedTrack, decode_cmaf_init_segment,
     };
+    use moq_codec::emsg::{EventMessage, EventMessagePresentationTime};
     use shiguredo_moqt::msf::selection::select_track;
     use shiguredo_moqt::msf::{MsfInitData, MsfInitDataKind, MsfPackaging};
+    use tracing::instrument::WithSubscriber;
 
     /// テスト用の映像 sample データ (キーフレーム)
     const KEYFRAME: &[u8] = b"keyframe";
+
+    /// テストで Event Message のログを受け取る writer
+    struct CapturedLogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("テストのログバッファの lock が poison されていないこと")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// テストで Event Message のログを受け取る MakeWriter
+    struct CapturedLogMakeWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogMakeWriter {
+        type Writer = CapturedLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CapturedLogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    /// future の実行中に出たログを集める
+    ///
+    /// テストは multi-thread runtime で動くため、thread-local の subscriber ではなく
+    /// `WithSubscriber` で future の poll に subscriber を付ける。集めたログは配送経路が
+    /// Event Message をどの順序で出したかの確認に使う。
+    async fn capture_logs<F: std::future::Future>(future: F) -> (F::Output, String) {
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CapturedLogMakeWriter(Arc::clone(&buffer)))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let output = future.with_subscriber(subscriber).await;
+        let bytes = buffer
+            .lock()
+            .expect("テストのログバッファの lock が poison されていないこと")
+            .clone();
+        let text = String::from_utf8(bytes).expect("テストのログが UTF-8 であること");
+        (output, text)
+    }
+
+    /// テスト用の Event Message Box (`emsg`) を組み立てる
+    fn event_message_box(scheme_id_uri: &str, message_data: &[u8]) -> Vec<u8> {
+        EventMessage {
+            flags: 0,
+            scheme_id_uri: scheme_id_uri.to_string(),
+            value: "value".to_string(),
+            timescale: TIMESCALE,
+            presentation_time: EventMessagePresentationTime::Absolute(1_000),
+            event_duration: 2_000,
+            id: 7,
+            message_data: message_data.to_vec(),
+        }
+        .encode_box()
+        .expect("テスト用の emsg を組み立てられること")
+    }
 
     /// テスト用: MP4 を読み戻し、(track 種別, timestamp, payload, sample entry 名) を返す
     ///
@@ -6786,6 +7078,7 @@ mod cmaf_delivery_tests {
     /// draft-ietf-moq-cmsf-02 §3: cmaf の track は initRef の inline entry から CMAF Header を
     /// 得る。1 Object に複数の sample が載るため、sample ごとに復号し、録画器には sample
     /// entry を init segment から渡す。実エンコーダの出力、実デコーダ、実録画器を使う。
+    /// Event Message Box を付けた Object では、配送が確定した後に info ログを出す。
     #[tokio::test(flavor = "multi_thread")]
     async fn cmaf_video_track_is_selected_decoded_and_recorded() {
         let (keyframe, inter) = super::video_delivery_boundary_tests::encode_vp8_frames();
@@ -6862,13 +7155,15 @@ mod cmaf_delivery_tests {
         let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
         let mut video_decoder =
             decoder::build_video_decoder(TEST_CODEC).expect("VP8 デコーダを生成できること");
-        let result = deliver_cmaf_video_object(
+        let mut payload = event_message_box("urn:example:video-group", b"secret-video-data");
+        payload.extend_from_slice(&chunks[0]);
+        let (result, logs) = capture_logs(deliver_cmaf_video_object(
             Location {
                 group_id: 1,
                 object_id: 0,
             },
             None,
-            &chunks[0],
+            &payload,
             CmafVideoReceiver {
                 receiver: &mut receiver,
                 unsupported: &unsupported,
@@ -6877,12 +7172,24 @@ mod cmaf_delivery_tests {
             },
             Some(&mut video_decoder),
             &delivery,
-        )
+        ))
         .await;
         assert_eq!(
             result,
             VideoDelivery::Delivered(2),
             "1 Object の 2 sample から 2 フレームを復号すること"
+        );
+        assert!(
+            logs.contains("track=video")
+                && logs.contains("group_id=1")
+                && logs.contains("object_id=0")
+                && logs.contains("scheme_id_uri=\"urn:example:video-group\"")
+                && logs.contains("message_data_len=17"),
+            "配送した映像 Object の Event Message をログに出すこと: {logs}"
+        );
+        assert!(
+            !logs.contains("secret-video-data"),
+            "Event Message の message_data の内容をログに出さないこと"
         );
 
         let frames: Vec<DecodedVideoFrame> = frame_rx.try_iter().collect();
@@ -6931,10 +7238,89 @@ mod cmaf_delivery_tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// 購読境界以下の cmaf 映像では Event Message をログに出さないこと
+    ///
+    /// 購読境界以下の Object は復号するが表示経路へは送らない。Event Message のログも
+    /// 配送対象として確定した Object だけで出し、境界以下では出さない。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cmaf_video_events_are_not_logged_before_the_subscription_boundary() {
+        let (keyframe, _) = super::video_delivery_boundary_tests::encode_vp8_frames();
+        let (init, chunks) = build_init_and_multi_sample_chunks(
+            shiguredo_mp4::TrackKind::Video,
+            &vp8_sample_entry(),
+            &[&[(true, keyframe.as_slice())]],
+        );
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を decode できること"),
+        );
+        let (frame_tx, _frame_rx) = std::sync::mpsc::channel();
+        let display_backlog = std::sync::atomic::AtomicI64::new(0);
+        let sink = FrameSink {
+            frame_tx: &frame_tx,
+            display_backlog: &display_backlog,
+        };
+        let decode_order = Arc::new(tokio::sync::Mutex::new(VideoDecodeOrder::new()));
+        let location = Location {
+            group_id: 1,
+            object_id: 0,
+        };
+        let delivery_order = Arc::new(std::sync::Mutex::new(VideoDeliveryOrder::new(Some(
+            location,
+        ))));
+        let last_received_locations = Arc::new(std::sync::Mutex::new(LastReceivedLocations {
+            catalog: None,
+            video: None,
+            audio: None,
+            sap_timeline: None,
+        }));
+        let (termination_tx, _termination_rx) = tokio::sync::mpsc::channel(1);
+        let delivery = VideoObjectDelivery {
+            video_decode_order: &decode_order,
+            video_delivery_order: &delivery_order,
+            sink: &sink,
+            recorder: None,
+            last_received_locations: &last_received_locations,
+            termination_tx: &termination_tx,
+            track_video_config: None,
+        };
+        let unsupported = LocmafUnsupportedTrack::new();
+        let prft = CmafPrftState::new();
+        let mut receiver = CmafObjectReceiver::new(track);
+        let mut decoder =
+            decoder::build_video_decoder(TEST_CODEC).expect("VP8 デコーダを生成できること");
+        let mut payload = event_message_box("urn:example:boundary-event", b"secret-boundary-data");
+        payload.extend_from_slice(&chunks[0]);
+        let (result, logs) = capture_logs(deliver_cmaf_video_object(
+            location,
+            None,
+            &payload,
+            CmafVideoReceiver {
+                receiver: &mut receiver,
+                unsupported: &unsupported,
+                prft: &prft,
+                decryption: None,
+            },
+            Some(&mut decoder),
+            &delivery,
+        ))
+        .await;
+        assert_eq!(
+            result,
+            VideoDelivery::Delivered(0),
+            "購読境界以下の映像は送出しないこと"
+        );
+        assert!(
+            !logs.contains("urn:example:boundary-event"),
+            "購読境界以下の Event Message をログに出さないこと"
+        );
+    }
+
     /// cmaf の音声 Object を sample 単位で復号・録画すること
     ///
     /// 音声も Object 単位で 1 回 admit し、sample ごとに復号・送出・録画する。sample entry は
-    /// init segment の Opus entry をそのまま使う。
+    /// init segment の Opus entry をそのまま使う。Event Message Box を付けた Object では、
+    /// 配送を確定した後に 1 イベント 1 回の info ログを出し、重複した Object では出さない。
     #[tokio::test(flavor = "multi_thread")]
     async fn cmaf_audio_object_is_decoded_and_recorded() {
         let opus_frame = super::encode_opus_silence(48_000, 1);
@@ -6991,9 +7377,11 @@ mod cmaf_delivery_tests {
             group_id: 1,
             object_id: 0,
         };
-        let ok = deliver_cmaf_audio_object(
+        let mut payload = event_message_box("urn:example:audio-event", b"secret-audio-data");
+        payload.extend_from_slice(&chunks[0]);
+        let (ok, logs) = capture_logs(deliver_cmaf_audio_object(
             location,
-            &chunks[0],
+            &payload,
             CmafAudioReceiver {
                 receiver: &mut receiver,
                 unsupported: Some(&unsupported),
@@ -7002,9 +7390,46 @@ mod cmaf_delivery_tests {
             },
             &delivery,
             Some(&mut decoder),
-        )
+        ))
         .await;
         assert!(ok, "音声の配送を継続すること");
+        assert!(
+            logs.contains("track=audio")
+                && logs.contains("group_id=1")
+                && logs.contains("object_id=0")
+                && logs.contains("scheme_id_uri=\"urn:example:audio-event\"")
+                && logs.contains("value=\"value\"")
+                && logs.contains("timescale=90000")
+                && logs.contains("presentation_time_kind=absolute")
+                && logs.contains("presentation_time=1000")
+                && logs.contains("id=7")
+                && logs.contains("message_data_len=17"),
+            "配送した音声 Object の Event Message をログに出すこと: {logs}"
+        );
+        assert!(
+            !logs.contains("secret-audio-data"),
+            "Event Message の message_data の内容をログに出さないこと"
+        );
+        // 同じ位置の Object を重複として配送しても、イベントを二度ログへ出さない
+        let mut duplicate_receiver = CmafObjectReceiver::new(Arc::clone(&track));
+        let (duplicate_ok, duplicate_logs) = capture_logs(deliver_cmaf_audio_object(
+            location,
+            &payload,
+            CmafAudioReceiver {
+                receiver: &mut duplicate_receiver,
+                unsupported: Some(&unsupported),
+                prft: &prft,
+                decryption: None,
+            },
+            &delivery,
+            Some(&mut decoder),
+        ))
+        .await;
+        assert!(duplicate_ok, "重複した音声 Object でも配送を継続すること");
+        assert!(
+            !duplicate_logs.contains("urn:example:audio-event"),
+            "重複した音声 Object の Event Message をログへ出さないこと"
+        );
         assert!(
             !unsupported.is_marked(),
             "composition time offset が 0 なので対応外にしないこと"
@@ -7421,6 +7846,7 @@ mod cmaf_delivery_tests {
     /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): object モードでは 1 Group の各 Object が
     /// Object ID と等しい Subgroup ID の独立した Subgroup で届く。到着順が入れ替わっても
     /// Object ID 順に並べ替え、cmaf の Object を demux して sample 単位で同じ復号器へ流す。
+    /// 保留中の Object の Event Message は配送前にログへ出さず、配送時は Object ID 順に出す。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cmaf_object_mode_reorders_objects_and_shares_one_decoder() {
         let (keyframe, inter) = super::video_delivery_boundary_tests::encode_vp8_frames();
@@ -7429,6 +7855,12 @@ mod cmaf_delivery_tests {
             &vp8_sample_entry(),
             &[&[(true, keyframe.as_slice())], &[(false, inter.as_slice())]],
         );
+        let mut object_0_payload =
+            event_message_box("urn:example:object-0", b"secret-object-0-data");
+        object_0_payload.extend_from_slice(&chunks[0]);
+        let mut object_1_payload =
+            event_message_box("urn:example:object-1", b"secret-object-1-data");
+        object_1_payload.extend_from_slice(&chunks[1]);
         let track = Arc::new(
             decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
                 .expect("CMAF Header を decode できること"),
@@ -7456,6 +7888,7 @@ mod cmaf_delivery_tests {
             catalog: None,
             video: None,
             audio: None,
+            sap_timeline: None,
         }));
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
         let delivery = VideoObjectDelivery {
@@ -7470,19 +7903,18 @@ mod cmaf_delivery_tests {
         let group_id = 3;
 
         // Object 1 (delta) を先に届ける。Object 0 のキーフレームを待つ。
-        let result = object_mode_video
-            .deliver_object(
-                ObjectModeVideoObject {
-                    group_id,
-                    object_id: 1,
-                    properties_bytes: None,
-                    payload: chunks[1].clone(),
-                    received_at_us: crate::wall_clock_us() + 10_000_000,
-                    cmaf_segments: None,
-                },
-                &delivery,
-            )
-            .await;
+        let (result, logs_before_object_0) = capture_logs(object_mode_video.deliver_object(
+            ObjectModeVideoObject {
+                group_id,
+                object_id: 1,
+                properties_bytes: None,
+                payload: object_1_payload,
+                received_at_us: crate::wall_clock_us() + 10_000_000,
+                cmaf_segments: None,
+            },
+            &delivery,
+        ))
+        .await;
         assert_eq!(
             result,
             VideoDelivery::Delivered(0),
@@ -7492,25 +7924,43 @@ mod cmaf_delivery_tests {
             frame_rx.try_recv().is_err(),
             "保留中の Object を先に復号しないこと"
         );
+        assert!(
+            !logs_before_object_0.contains("urn:example:object-1"),
+            "保留中の Object の Event Message を配送前にログへ出さないこと"
+        );
 
         // Object 0 (keyframe) が届くと、Object 0 → 1 の順に同じ復号器で復号する
-        let result = object_mode_video
-            .deliver_object(
-                ObjectModeVideoObject {
-                    group_id,
-                    object_id: 0,
-                    properties_bytes: None,
-                    payload: chunks[0].clone(),
-                    received_at_us: crate::wall_clock_us(),
-                    cmaf_segments: None,
-                },
-                &delivery,
-            )
-            .await;
+        let (result, logs_after_object_0) = capture_logs(object_mode_video.deliver_object(
+            ObjectModeVideoObject {
+                group_id,
+                object_id: 0,
+                properties_bytes: None,
+                payload: object_0_payload,
+                received_at_us: crate::wall_clock_us(),
+                cmaf_segments: None,
+            },
+            &delivery,
+        ))
+        .await;
         assert_eq!(
             result,
             VideoDelivery::Delivered(2),
             "キーフレームが揃ったら Object ID 順に 2 フレームを復号すること"
+        );
+        let object_0_position = logs_after_object_0
+            .find("urn:example:object-0")
+            .expect("Object 0 の Event Message がログに出ること");
+        let object_1_position = logs_after_object_0
+            .find("urn:example:object-1")
+            .expect("Object 1 の Event Message がログに出ること");
+        assert!(
+            object_0_position < object_1_position,
+            "Event Message が Object ID 順にログへ出ること"
+        );
+        assert!(
+            !logs_after_object_0.contains("secret-object-0-data")
+                && !logs_after_object_0.contains("secret-object-1-data"),
+            "message_data の内容をログに出さないこと"
         );
         let frames: Vec<DecodedVideoFrame> = frame_rx.try_iter().collect();
         assert_eq!(
@@ -7615,6 +8065,8 @@ mod protected_locmaf_tests {
                 la_url: None,
                 cert_url: None,
                 pssh: None,
+                authz_url: None,
+                robustness: None,
             },
         }
     }
@@ -7678,6 +8130,7 @@ mod protected_locmaf_tests {
             init,
             protected,
             decryption,
+            deferred_init: None,
         }
     }
 
@@ -7699,9 +8152,11 @@ mod protected_locmaf_tests {
             samplerate: 48_000,
             channel_config: "1".to_string(),
             packaging: MsfPackaging::Locmaf,
+            stream_mapping: StreamMapping::Group,
             init,
             protected,
             decryption,
+            deferred_init: None,
         }
     }
 
@@ -8628,26 +9083,24 @@ mod protected_locmaf_tests {
         );
         std::fs::remove_file(&path).ok();
     }
-    /// 保護された locmaf と cmaf が混在する録画では cmaf を録画対象から外すこと
+    /// 保護された cmaf の映像と音声を fragmented MP4 に録画できること
     ///
-    /// cmaf の Object は CMAF chunk そのものであり、fragmented MP4 の経路に載せる
-    /// per-sample の暗号化情報を持たない。保護された track を含む録画は fragmented MP4 に
-    /// なるため、その場合は cmaf の track を録画対象から外し、英語の警告を 1 回出す。
+    /// cmaf の Object も demux 後の sample 列と per-sample の暗号化情報を持つため、
+    /// LOCMAF と同じ fragmented MP4 の経路で録画できる。録画したサンプルは復号せず、
+    /// 暗号化情報を保持したまま書く。
     #[test]
-    fn fragmented_recording_excludes_cmaf_tracks() {
-        let (audio_init, _) = protected_audio_init();
+    fn fragmented_recording_includes_cmaf_tracks() {
+        let (video_init, video_infos) = protected_video_init();
+        let cmaf_video = Arc::new(
+            crate::locmaf::decode_cmaf_init_segment(&video_init, TrackRole::Video, TEST_CODEC)
+                .expect("保護された映像の CMAF Header を解析できること"),
+        );
+        let (audio_init, audio_infos) = protected_audio_init();
         let protected_audio = Arc::new(
             crate::locmaf::decode_cmaf_init_segment(&audio_init, TrackRole::Audio, "opus")
                 .expect("保護された音声の CMAF Header を解析できること"),
         );
-        // 平文の cmaf 映像は init segment の sample entry を持つが、保護された音声がある
-        // ため録画は fragmented MP4 になる。fragmented 経路には載せられないため外れる
-        let (video_init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
-        let cmaf_video = Arc::new(
-            crate::locmaf::decode_cmaf_init_segment(&video_init, TrackRole::Video, TEST_CODEC)
-                .expect("cmaf の CMAF Header を解析できること"),
-        );
-        let mut video = video_info(Some(cmaf_video), false);
+        let mut video = video_info(Some(cmaf_video), true);
         video.packaging = MsfPackaging::Cmaf;
         let path = output_path("cmaf-mixed");
         std::fs::remove_file(&path).ok();
@@ -8664,6 +9117,17 @@ mod protected_locmaf_tests {
         let sender = sender.expect("送り口があること");
         assert!(sender.is_fragmented(), "fragmented MP4 で書くこと");
         sender.fragmented_chunk(
+            TrackId::Video,
+            TIMESCALE,
+            vec![FragmentedSample {
+                timestamp: 0,
+                duration: SAMPLE_DURATION,
+                keyframe: true,
+                data: b"video".to_vec(),
+                encryption_info: Some(video_infos[0].clone()),
+            }],
+        );
+        sender.fragmented_chunk(
             TrackId::Audio,
             AUDIO_TIMESCALE,
             vec![FragmentedSample {
@@ -8671,7 +9135,7 @@ mod protected_locmaf_tests {
                 duration: AUDIO_DURATION,
                 keyframe: true,
                 data: b"audio".to_vec(),
-                encryption_info: Some(encrypted_info(vec![2; 8], Vec::new())),
+                encryption_info: Some(audio_infos[0].clone()),
             }],
         );
         recorder
@@ -8681,8 +9145,20 @@ mod protected_locmaf_tests {
         let recorded = read_fmp4_file(&path);
         assert_eq!(
             recorded.tracks,
-            vec![TrackKind::Audio],
-            "fragmented 経路に載せられない cmaf の映像を録画対象から外すこと"
+            vec![TrackKind::Video, TrackKind::Audio],
+            "fragmented MP4 に cmaf の映像と音声の両方を載せること"
+        );
+        assert_eq!(
+            recorded.samples.len(),
+            2,
+            "cmaf の映像と音声の sample をそれぞれ録画すること"
+        );
+        assert!(
+            recorded
+                .samples
+                .iter()
+                .all(|sample| sample.encryption_info.is_some()),
+            "保護された cmaf の sample は暗号化情報を保持すること"
         );
         std::fs::remove_file(&path).ok();
     }
@@ -9400,6 +9876,373 @@ mod clearkey_locmaf_tests {
                 .expect("保護されていない sample はそのまま扱うこと")
                 .is_none(),
             "復号しない sample はそのままデコーダへ渡すこと"
+        );
+    }
+
+    /// cmaf の track-property init でも保護の判定を購読後に正しく行うこと
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.1 (Initialization data): track-property の CMAF Header は
+    /// SUBSCRIBE_OK の Track Property で届くため、保護の判定も購読後に行う。鍵がある保護
+    /// track は復号できると判定し、鍵の無い保護 track と `encryptionScheme` を持つ track は
+    /// 平文として扱わず購読対象から外す。
+    #[test]
+    fn cmaf_track_property_protection_is_resolved_after_subscription() {
+        let (init, _) = protected_video_init();
+        let mut catalog = MsfCatalog::new();
+        catalog.init_data_list.push(MsfInitData {
+            id: "init".to_string(),
+            kind: MsfInitDataKind::TrackProperty,
+            data: "0x0D".to_string(),
+        });
+        catalog.content_protections = vec![protection_entry(CmsfScheme::Cenc, CLEAR_KEY_SYSTEM_ID)];
+        let mut track = video_track();
+        track.packaging = MsfPackaging::Cmaf;
+        track.packaging_metadata = None;
+        track.content_protection_ref_ids = Some(vec!["drm".to_string()]);
+        let info = extract_video_info(
+            &track,
+            &test_namespace("moq-example"),
+            &catalog,
+            &[test_clear_key()],
+        )
+        .expect("track-property の保護 cmaf を受理すること")
+        .expect("initRef が track-property でも購読候補に残ること");
+        assert!(
+            info.deferred_init.is_some(),
+            "購読後に Track Property から初期化すること"
+        );
+        let deferred = info
+            .deferred_init
+            .as_ref()
+            .expect("deferred_init を持つこと");
+        let resolved = resolve_deferred_cmaf_init(
+            deferred,
+            Some(&init),
+            &catalog,
+            TrackRole::Video,
+            TEST_CODEC,
+            &[test_clear_key()],
+        )
+        .expect("保護された cmaf を鍵で解決できること");
+        assert!(
+            resolved.protection.protected,
+            "保護された cmaf と判定すること"
+        );
+        assert!(
+            resolved.protection.decryption.is_some(),
+            "一致する ClearKey があれば復号できること"
+        );
+        assert!(
+            resolve_deferred_cmaf_init(
+                deferred,
+                Some(&init),
+                &catalog,
+                TrackRole::Video,
+                TEST_CODEC,
+                &[],
+            )
+            .is_none(),
+            "鍵の無い保護 cmaf は購読対象から外すこと"
+        );
+
+        let mut object_encrypted = track;
+        object_encrypted.encryption_scheme = Some("moq-secure-objects".to_string());
+        let info = extract_video_info(
+            &object_encrypted,
+            &test_namespace("moq-example"),
+            &catalog,
+            &[test_clear_key()],
+        )
+        .expect("encryptionScheme を持つ track-property cmaf を受理すること")
+        .expect("initRef が track-property でも購読候補に残ること");
+        let deferred = info
+            .deferred_init
+            .as_ref()
+            .expect("deferred_init を持つこと");
+        assert!(
+            resolve_deferred_cmaf_init(
+                deferred,
+                Some(&init),
+                &catalog,
+                TrackRole::Video,
+                TEST_CODEC,
+                &[test_clear_key()],
+            )
+            .is_none(),
+            "encryptionScheme を持つ track は平文として扱わず購読対象から外すこと"
+        );
+    }
+}
+
+/// SAP Type timeline track の選択と受信状態のテスト
+mod sap_timeline_tests {
+    use super::*;
+    use shiguredo_moqt::msf::{
+        CmsfSapTypeTimelineOutcome, MsfDependency, MsfEventTimeline, encode_event_timeline,
+    };
+
+    /// package=eventtimeline、eventType=org.ietf.moq.cmsf.sap、depends=[video] の track を作る
+    fn sap_catalog_track(name: &str) -> MsfTrack {
+        let mut track = MsfTrack::new(name.to_string(), MsfPackaging::EventTimeline, true);
+        track.event_type = Some("org.ietf.moq.cmsf.sap".to_string());
+        track.depends = vec![MsfDependency::TrackName("video".to_string())];
+        track
+    }
+
+    /// 選択した映像 track に対応する SAP Type timeline track を選ぶこと
+    #[test]
+    fn selects_the_sap_timeline_for_the_selected_video() {
+        let mut video = track_with_namespace("av01.0.04M.08", None);
+        video.name = "video".to_string();
+        video.width = Some(1920);
+        video.height = Some(1080);
+        let mut timeline = sap_catalog_track("sap-timeline");
+        timeline.namespace = Some("moq-example/timeline".to_string());
+        let mut catalog = MsfCatalog::new();
+        catalog.tracks.push(video.clone());
+        catalog.tracks.push(timeline);
+
+        let info = extract_video_info_for_test(&video, &test_namespace("moq-example"))
+            .expect("映像 track の情報を取り出せること");
+        let selected =
+            select_sap_timeline_for_video(&catalog, Some(&info), &test_namespace("moq-example"))
+                .expect("選択した映像 track に対応する SAP timeline を選ぶこと");
+        assert_eq!(selected.track_name, "sap-timeline");
+        assert_eq!(
+            selected.namespace,
+            test_namespace("moq-example/timeline"),
+            "timeline track が宣言した namespace を購読に使うこと"
+        );
+        assert!(
+            select_sap_timeline_for_video(&catalog, None, &test_namespace("moq-example")).is_none(),
+            "映像 track を選択していない場合は SAP timeline を購読しないこと"
+        );
+    }
+
+    /// eventType、depends、packaging の不一致や track 不在では SAP timeline を選ばないこと
+    #[test]
+    fn rejects_sap_timeline_tracks_with_mismatched_event_type_depends_or_packaging() {
+        let namespace = test_namespace("moq-example");
+        let mut other_event = sap_catalog_track("other-event");
+        other_event.event_type = Some("com.example.cue".to_string());
+        let mut other_depends = sap_catalog_track("other-depends");
+        other_depends.depends = vec![MsfDependency::TrackName("audio".to_string())];
+        let mut two_depends = sap_catalog_track("two-depends");
+        two_depends.depends = vec![
+            MsfDependency::TrackName("video".to_string()),
+            MsfDependency::TrackName("audio".to_string()),
+        ];
+        let mut wrong_packaging = sap_catalog_track("wrong-packaging");
+        wrong_packaging.packaging = MsfPackaging::MediaTimeline;
+        let mut catalog = MsfCatalog::new();
+        for track in [other_event, other_depends, two_depends, wrong_packaging] {
+            catalog.tracks.push(track);
+        }
+        assert!(
+            select_sap_timeline_info(&catalog, "video", &namespace).is_none(),
+            "条件を満たす SAP timeline だけを選ぶこと"
+        );
+        assert!(
+            select_sap_timeline_info(&MsfCatalog::new(), "video", &namespace).is_none(),
+            "SAP timeline track が無いカタログでは選ばないこと"
+        );
+
+        let mut catalog = MsfCatalog::new();
+        catalog.tracks.push(sap_catalog_track("sap-timeline"));
+        assert!(
+            select_sap_timeline_info(&catalog, "other-media", &namespace).is_none(),
+            "depends の media track 名と一致しない場合は選ばないこと"
+        );
+        assert!(
+            select_sap_timeline_info(&catalog, "video", &namespace).is_some(),
+            "一致する SAP timeline を選ぶこと"
+        );
+    }
+
+    /// 独立 timeline と incremental update を順に適用し、record 列を保持すること
+    #[test]
+    fn applies_independent_and_incremental_sap_timelines() {
+        let mut state = SapTimelineState::new();
+        let independent = br#"[{"L":[0,0],"data":[1,0]},{"L":[0,1],"data":[3,1000]}]"#;
+        let incremental = br#"[{"L":[1,0],"data":[1,2000]}]"#;
+
+        assert_eq!(
+            state
+                .apply_object(
+                    Location {
+                        group_id: 10,
+                        object_id: 0,
+                    },
+                    independent,
+                )
+                .expect("独立 timeline を適用できること"),
+            CmsfSapTypeTimelineOutcome::Replaced,
+            "Object ID 0 は独立 timeline として扱うこと"
+        );
+        assert_eq!(
+            state.records().len(),
+            2,
+            "独立 timeline の 2 record を保持すること"
+        );
+        assert_eq!(state.records()[0].sap_type, 1);
+        assert_eq!(state.records()[1].time_ms, 1000);
+
+        assert_eq!(
+            state
+                .apply_object(
+                    Location {
+                        group_id: 10,
+                        object_id: 1,
+                    },
+                    incremental,
+                )
+                .expect("incremental update を適用できること"),
+            CmsfSapTypeTimelineOutcome::IncrementalApplied,
+            "Object ID 1 以上は incremental update として扱うこと"
+        );
+        assert_eq!(
+            state.records().len(),
+            3,
+            "incremental の record を追加すること"
+        );
+        assert_eq!(state.records()[2].group_id, 1);
+        assert_eq!(state.records()[2].time_ms, 2000);
+    }
+
+    /// 重複・逆順の Object と不正 payload は状態を変更しないこと
+    #[test]
+    fn ignores_duplicate_or_out_of_order_objects_and_keeps_state_on_errors() {
+        let mut state = SapTimelineState::new();
+        let independent = br#"[{"L":[0,0],"data":[1,0]}]"#;
+        state
+            .apply_object(
+                Location {
+                    group_id: 10,
+                    object_id: 0,
+                },
+                independent,
+            )
+            .expect("独立 timeline を適用できること");
+        let records = state.records().to_vec();
+
+        assert!(
+            matches!(
+                state.apply_object(
+                    Location {
+                        group_id: 10,
+                        object_id: 0,
+                    },
+                    independent,
+                ),
+                Ok(CmsfSapTypeTimelineOutcome::Ignored(_))
+            ),
+            "同じ Location の timeline Object は重複として無視すること"
+        );
+        assert!(
+            matches!(
+                state.apply_object(
+                    Location {
+                        group_id: 9,
+                        object_id: 0,
+                    },
+                    independent,
+                ),
+                Ok(CmsfSapTypeTimelineOutcome::Ignored(_))
+            ),
+            "適用済みの最新 Group より前の timeline Object は無視すること"
+        );
+        assert_eq!(
+            state.records(),
+            records.as_slice(),
+            "無視した Object は record 列を変更しないこと"
+        );
+
+        assert!(
+            state
+                .apply_object(
+                    Location {
+                        group_id: 11,
+                        object_id: 0,
+                    },
+                    b"not json",
+                )
+                .is_err(),
+            "JSON として不正な payload はエラーにすること"
+        );
+        assert!(
+            state
+                .apply_object(
+                    Location {
+                        group_id: 11,
+                        object_id: 0,
+                    },
+                    br#"[{"L":[0,0],"data":[9,0]}]"#,
+                )
+                .is_err(),
+            "SAP type が範囲外の record はエラーにすること"
+        );
+        assert_eq!(
+            state.records(),
+            records.as_slice(),
+            "解析・検証に失敗した Object は record 列を変更しないこと"
+        );
+
+        let replaced = state
+            .apply_object(
+                Location {
+                    group_id: 11,
+                    object_id: 0,
+                },
+                br#"[{"L":[5,0],"data":[1,5000]}]"#,
+            )
+            .expect("新しい Group の独立 timeline を適用できること");
+        assert_eq!(
+            replaced,
+            CmsfSapTypeTimelineOutcome::Replaced,
+            "新しい Group の Object ID 0 は record 列を置き換えること"
+        );
+        assert_eq!(state.records().len(), 1);
+        assert_eq!(state.records()[0].group_id, 5);
+    }
+
+    /// MSF_COMPRESSION に従って payload を decode すること
+    #[test]
+    fn decodes_sap_timeline_payload_with_track_property_compression() {
+        let timeline = MsfEventTimeline::decode(br#"[{"L":[0,0],"data":[1,0]}]"#)
+            .expect("テスト用の SAP timeline を decode できること");
+        let compressed =
+            encode_event_timeline(&timeline, MsfCompression::Gzip).expect("gzip にできること");
+        let mut state = SapTimelineState::new();
+        state.set_compression(Some(MsfCompression::Gzip));
+        assert_eq!(
+            state
+                .apply_object(
+                    Location {
+                        group_id: 10,
+                        object_id: 0,
+                    },
+                    &compressed,
+                )
+                .expect("gzip の timeline を適用できること"),
+            CmsfSapTypeTimelineOutcome::Replaced
+        );
+        state.set_compression(None);
+        assert!(
+            state
+                .apply_object(
+                    Location {
+                        group_id: 10,
+                        object_id: 1,
+                    },
+                    &compressed,
+                )
+                .is_err(),
+            "MSF_COMPRESSION が無い場合は gzip の payload を受理しないこと"
+        );
+        assert_eq!(
+            state.records().len(),
+            1,
+            "失敗した適用は record を変更しないこと"
         );
     }
 }

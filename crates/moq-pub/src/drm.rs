@@ -217,7 +217,9 @@ pub(crate) fn build_content_protections(
                 // laURL は下で 1 つのシステムにだけ載せる
                 la_url: None,
                 cert_url,
+                authz_url: None,
                 pssh: Some(pssh_base64(pssh_box)?),
+                robustness: None,
             },
         });
     }
@@ -241,7 +243,9 @@ pub(crate) fn build_content_protections(
                 system_id: uuid_string(&FAIRPLAY_SYSTEM_ID),
                 la_url: None,
                 cert_url: options.cert_url.map(drm_url),
+                authz_url: None,
                 pssh: None,
+                robustness: None,
             },
         });
     }
@@ -309,7 +313,9 @@ fn build_content_protection_without_pssh(
                 // laURL は assign_la_url で載せる
                 la_url: None,
                 cert_url: None,
+                authz_url: None,
                 pssh: Some(pssh_base64(&pssh_box)?),
+                robustness: None,
             },
         });
     }
@@ -323,7 +329,9 @@ fn build_content_protection_without_pssh(
                 system_id: uuid_string(&FAIRPLAY_SYSTEM_ID),
                 la_url: None,
                 cert_url: Some(drm_url(url)),
+                authz_url: None,
                 pssh: None,
+                robustness: None,
             },
         });
     }

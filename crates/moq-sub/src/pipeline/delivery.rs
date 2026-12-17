@@ -1,6 +1,7 @@
 //! 受信側の配送状態と音声配送 (配送順と購読境界の判定は library の `msf::delivery_order`)
 
 use super::*;
+use moq_codec::emsg::{EventMessage, EventMessagePresentationTime};
 
 /// デコード済み映像フレームの送り先
 pub(super) struct FrameSink<'a> {
@@ -41,6 +42,37 @@ pub(super) fn log_audio_delivery_counters(
         current.before_boundary_objects,
     );
     *previous = current;
+}
+
+/// cmaf の Event Message Box (`emsg`) の内容を 1 イベント 1 回 info ログへ出す
+///
+/// `message_data` の内容はログに出さず、長さだけを出す。`scheme_id_uri` と `value` は
+/// 制御文字を含み得るため Debug 表記で出す。Track 種別は `"video"` または `"audio"` を
+/// 渡す。Group ID と Object ID はイベントを運んだ media Object の位置である。
+pub(super) fn log_cmaf_event_messages(
+    track_kind: &str,
+    location: Location,
+    event_messages: &[EventMessage],
+) {
+    for message in event_messages {
+        let (presentation_time_kind, presentation_time) = match message.presentation_time {
+            EventMessagePresentationTime::Delta(delta) => ("delta", u64::from(delta)),
+            EventMessagePresentationTime::Absolute(time) => ("absolute", time),
+        };
+        tracing::info!(
+            "Received a cmaf event message (track={}, group_id={}, object_id={}, scheme_id_uri={:?}, value={:?}, timescale={}, presentation_time_kind={}, presentation_time={}, id={}, message_data_len={})",
+            track_kind,
+            location.group_id,
+            location.object_id,
+            message.scheme_id_uri,
+            message.value,
+            message.timescale,
+            presentation_time_kind,
+            presentation_time,
+            message.id,
+            message.message_data.len(),
+        );
+    }
 }
 
 /// datagram で届いた音声 Object の位置
@@ -416,6 +448,32 @@ impl AudioDelivery<'_> {
         decoder: Option<&mut AudioDecoder>,
         decryption: Option<&CencDecryption>,
     ) -> bool {
+        self.deliver_locmaf_object_with_events(
+            location,
+            samples,
+            &[],
+            timescale,
+            decoder,
+            decryption,
+        )
+        .await
+    }
+
+    /// Event Message のログも行う [`Self::deliver_locmaf_object`]
+    ///
+    /// cmaf の音声 Object は Event Message Box (`emsg`) を運ぶことがある。重複や購読境界
+    /// 以下として落とした Object ではログを出さず、受け付けた Object についてだけ
+    /// [`log_cmaf_event_messages`] を呼ぶ。LOCMAF の音声は `emsg` を運ばないため、空の
+    /// slice を渡す。
+    pub(super) async fn deliver_locmaf_object_with_events(
+        &self,
+        location: Location,
+        samples: &[LocmafSample],
+        event_messages: &[EventMessage],
+        timescale: u32,
+        decoder: Option<&mut AudioDecoder>,
+        decryption: Option<&CencDecryption>,
+    ) -> bool {
         let (duplicate, before_boundary, boundary) = {
             let mut delivery_order = self
                 .delivery_order
@@ -442,12 +500,15 @@ impl AudioDelivery<'_> {
         }
         // 復号に失敗した track は以後の sample を復号しない (録画だけを続ける)
         if decryption.is_some_and(CencDecryption::is_failed) {
+            log_cmaf_event_messages("audio", location, event_messages);
             return true;
         }
         let Some(decoder) = decoder else {
+            log_cmaf_event_messages("audio", location, event_messages);
             return true;
         };
         let Some(first) = samples.first() else {
+            log_cmaf_event_messages("audio", location, event_messages);
             return true;
         };
         // prft で壁時計の時刻が付いた sample は、換算した時刻を PTS として使う
@@ -472,6 +533,7 @@ impl AudioDelivery<'_> {
             return true;
         }
 
+        log_cmaf_event_messages("audio", location, event_messages);
         // 到着は Object 単位の時刻を使い、複数 sample の Object では同じ値を使う
         let object_arrival_us = crate::wall_clock_us();
         for sample in samples {

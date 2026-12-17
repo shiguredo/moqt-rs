@@ -23,8 +23,8 @@ use crate::error::MessageError;
 use crate::locmaf::LOCMAF_VERSION;
 use crate::message::common::TrackNamespace;
 use crate::msf::{
-    MsfCatalog, MsfInitDataKind, MsfPackaging, MsfTrack, is_audio_codec, is_video_codec,
-    parse_catalog_namespace,
+    CMSF_SAP_TYPE_EVENT_TYPE, MsfCatalog, MsfDependency, MsfInitDataKind, MsfPackaging, MsfTrack,
+    is_audio_codec, is_video_codec, parse_catalog_namespace,
 };
 use alloc::format;
 
@@ -236,6 +236,52 @@ pub fn select_track<'a>(
     supported: impl Fn(&str) -> bool + 'a,
 ) -> Option<&'a MsfTrack> {
     select_track_candidates(catalog, role, supported).next()
+}
+
+/// 指定の eventType と media track 名に対応する event timeline track を選ぶ
+///
+/// draft-ietf-moq-msf-02 §8 (Event Timeline track) / §8.3 (Event Timeline Catalog
+/// requirements): event timeline track は `packaging` を `eventtimeline` にし、`eventType` で
+/// data の構造を宣言する。timeline が media track の Object を参照する場合、その media track は
+/// `depends` に列挙する。CMSF-02 §3.8.2 (SAP Type timeline catalog requirements) は
+/// SAP Type timeline について、`eventType` を [`CMSF_SAP_TYPE_EVENT_TYPE`] にし、`depends` に
+/// 対象 media track 名ちょうど 1 要素を持たなければならないと定める。
+///
+/// この関数は `catalog.tracks` だけを走査する。`publishTracks` は catalog の publisher が
+/// 逆方向に購読したい track であり、subscriber が受信する track ではないため対象にしない。
+/// 既存の [`select_track`] / [`select_track_candidates`] も `tracks` だけを使う。
+///
+/// 条件を満たす track が複数ある場合は catalog の順で最初のものを返す。`depends` は track 名だけを
+/// 持ち namespace を含まないため、同じ名前の track が複数 namespace にある場合の対応付けは
+/// 呼び出し側が行う。返した track の namespace の解決は [`resolve_track_namespace`] を使う。
+pub fn select_event_timeline_track<'a>(
+    catalog: &'a MsfCatalog,
+    event_type: &str,
+    media_track_name: &str,
+) -> Option<&'a MsfTrack> {
+    catalog.tracks.iter().find(|track| {
+        matches!(track.packaging, MsfPackaging::EventTimeline)
+            && track.event_type.as_deref() == Some(event_type)
+            && matches!(
+                track.depends.as_slice(),
+                [MsfDependency::TrackName(name)] if name.as_str() == media_track_name
+            )
+    })
+}
+
+/// SAP Type timeline track を対象 media track 名から選ぶ
+///
+/// [`select_event_timeline_track`] に [`CMSF_SAP_TYPE_EVENT_TYPE`] を渡す。SAP Type timeline
+/// track は `packaging == EventTimeline`、`eventType == CMSF_SAP_TYPE_EVENT_TYPE`、
+/// `depends == [MsfDependency::TrackName(media_track_name)]` を満たす必要がある
+/// (draft-ietf-moq-cmsf-02 §3.8.2 (SAP Type timeline catalog requirements))。
+///
+/// `catalog.tracks` だけを対象にし、条件を満たす最初の track を返す。
+pub fn select_sap_type_timeline_track<'a>(
+    catalog: &'a MsfCatalog,
+    media_track_name: &str,
+) -> Option<&'a MsfTrack> {
+    select_event_timeline_track(catalog, CMSF_SAP_TYPE_EVENT_TYPE, media_track_name)
 }
 
 /// カタログの track から、購読する track の `targetLatency` (ミリ秒) を求める
@@ -692,6 +738,133 @@ mod tests {
         assert_eq!(
             catalog_target_latency_ms(&catalog.tracks, &subscribed),
             Some(300)
+        );
+    }
+
+    /// テスト用の event timeline track を作る
+    fn event_timeline_track(name: &str, event_type: &str, depends: Vec<MsfDependency>) -> MsfTrack {
+        let mut track = track(name, MsfPackaging::EventTimeline, None, None);
+        track.event_type = Some(event_type.to_string());
+        track.depends = depends;
+        track
+    }
+
+    /// media track 名から SAP Type timeline track を選べること
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.8.2 (SAP Type timeline catalog requirements): SAP Type
+    /// timeline track は `packaging == EventTimeline`、`eventType == CMSF_SAP_TYPE_EVENT_TYPE`、
+    /// `depends == [MsfDependency::TrackName(media_track_name)]` を満たさなければならない。
+    #[test]
+    fn selection_finds_the_sap_type_timeline_for_a_media_track() {
+        let mut catalog = MsfCatalog::new();
+        catalog.tracks.push(track(
+            "video",
+            MsfPackaging::Loc,
+            Some("video"),
+            Some("av01.0.08M.08"),
+        ));
+        catalog.tracks.push(event_timeline_track(
+            "sap",
+            CMSF_SAP_TYPE_EVENT_TYPE,
+            vec![MsfDependency::TrackName("video".to_string())],
+        ));
+        catalog.tracks.push(event_timeline_track(
+            "telemetry",
+            "com.example.telemetry",
+            vec![MsfDependency::TrackName("video".to_string())],
+        ));
+
+        assert_eq!(
+            select_sap_type_timeline_track(&catalog, "video").map(|track| track.name.as_str()),
+            Some("sap"),
+            "SAP Type timeline track を選ぶこと"
+        );
+        assert_eq!(
+            select_event_timeline_track(&catalog, CMSF_SAP_TYPE_EVENT_TYPE, "video")
+                .map(|track| track.name.as_str()),
+            Some("sap"),
+            "eventType と media track 名の指定で SAP Type timeline track を選ぶこと"
+        );
+        assert_eq!(
+            select_event_timeline_track(&catalog, "com.example.telemetry", "video")
+                .map(|track| track.name.as_str()),
+            Some("telemetry"),
+            "SAP 以外の event timeline track も eventType と media track 名で選べること"
+        );
+        assert!(
+            select_sap_type_timeline_track(&catalog, "audio").is_none(),
+            "対象 media track 名が一致しない SAP Type timeline track を選ばないこと"
+        );
+    }
+
+    /// SAP Type timeline track の条件を 1 つでも満たさない track を選ばないこと
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.8.2 (SAP Type timeline catalog requirements): packaging、
+    /// eventType、depends の media track 名 1 要素のすべてを満たす必要がある。`publishTracks`
+    /// は catalog の publisher が逆方向に購読したい track であり、subscriber が選ぶ対象ではない。
+    #[test]
+    fn selection_rejects_sap_type_timeline_tracks_that_do_not_match() {
+        let mut catalog = MsfCatalog::new();
+        catalog.tracks.push(track(
+            "video",
+            MsfPackaging::Loc,
+            Some("video"),
+            Some("av01.0.08M.08"),
+        ));
+        catalog.tracks.push(event_timeline_track(
+            "wrong-event-type",
+            "com.example.other",
+            vec![MsfDependency::TrackName("video".to_string())],
+        ));
+        catalog.tracks.push(event_timeline_track(
+            "other-depends",
+            CMSF_SAP_TYPE_EVENT_TYPE,
+            vec![MsfDependency::TrackName("audio".to_string())],
+        ));
+        catalog.tracks.push(event_timeline_track(
+            "render-group-depends",
+            CMSF_SAP_TYPE_EVENT_TYPE,
+            vec![MsfDependency::RenderGroup(1)],
+        ));
+        catalog.tracks.push(event_timeline_track(
+            "no-depends",
+            CMSF_SAP_TYPE_EVENT_TYPE,
+            Vec::new(),
+        ));
+
+        // packaging が eventtimeline でない track は SAP Type timeline として選ばない
+        let mut loc_packaging = track("loc-packaging", MsfPackaging::Loc, None, None);
+        loc_packaging.event_type = Some(CMSF_SAP_TYPE_EVENT_TYPE.to_string());
+        loc_packaging.depends = vec![MsfDependency::TrackName("video".to_string())];
+        catalog.tracks.push(loc_packaging);
+        let mut media_timeline_packaging = track(
+            "media-timeline-packaging",
+            MsfPackaging::MediaTimeline,
+            None,
+            None,
+        );
+        media_timeline_packaging.event_type = Some(CMSF_SAP_TYPE_EVENT_TYPE.to_string());
+        media_timeline_packaging.depends = vec![MsfDependency::TrackName("video".to_string())];
+        catalog.tracks.push(media_timeline_packaging);
+
+        assert!(
+            select_sap_type_timeline_track(&catalog, "video").is_none(),
+            "SAP Type timeline の条件を満たさない track を選ばないこと"
+        );
+        assert!(
+            select_event_timeline_track(&catalog, CMSF_SAP_TYPE_EVENT_TYPE, "video").is_none(),
+            "event timeline の条件を満たさない track を選ばないこと"
+        );
+
+        let mut publish_only = MsfCatalog::new();
+        publish_only.publish_tracks.push(event_timeline_track(
+            "sap",
+            CMSF_SAP_TYPE_EVENT_TYPE,
+            vec![MsfDependency::TrackName("video".to_string())],
+        ));
+        assert!(
+            select_sap_type_timeline_track(&publish_only, "video").is_none(),
+            "publishTracks だけにある track を選ばないこと"
         );
     }
 }

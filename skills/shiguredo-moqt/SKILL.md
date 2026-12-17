@@ -1235,9 +1235,14 @@ use shiguredo_moqt::msf::{
 ```
 
 - `CmsfContentProtection { ref_id, default_kids, scheme, drm_system }` (`refID` / `defaultKID` / `scheme` / `drmSystem`、すべて必須)
-- `CmsfDrmSystem { system_id, la_url, cert_url, pssh }` (`systemID` は必須、`laURL` / `certURL` / `pssh` は任意)
+- `CmsfDrmSystem { system_id, la_url, cert_url, authz_url, pssh, robustness }` (`systemID` は必須、それ以外は任意)。
+  `authzURL` は `CmsfDrmUrl`、`robustness` は任意の文字列 (空文字列も受理する) である。
+  値の検証は `laURL` / `certURL` / `authzURL` の `url` が空文字列でないこと、`pssh` が Base64 であること、
+  FairPlay の `certURL` 必須など。`Debug` は URL と `pssh` の値を秘匿する
 - `CmsfDrmUrl { url, kind }` (`url` は必須、JSON key `type` に対応する `kind` は任意)
-- `CmsfEmsg { scheme_id_uri, value }` (`schemeIdUri` は必須、`value` は任意)
+- `CmsfEmsg { scheme_id_uri, value }` (`schemeIdUri` は必須、`value` は任意)。
+  `CmsfEmsg::matches(scheme_id_uri, value)` は `scheme_id_uri` の完全一致で判定し、`value: None` は任意の値、
+  `Some("")` は空の値だけ、それ以外は完全一致で照合する
 - `CmsfScheme` の variant は `Cenc` / `Cbcs` (`cenc` / `cbcs`)。`CmsfScheme::as_str() -> &'static str` は JSON に書く値を返す
 - `CMSF_FAIRPLAY_SYSTEM_ID` は FairPlay Streaming の `systemID`
 - `CMSF_CLEARKEY_SYSTEM_ID` はカタログの ClearKey の `systemID` (`e2719d58-a985-b3c9-781a-b030af78d30e`)、`CMSF_COMMON_SYSTEM_ID` は ClearKey の PSSH box に載せる W3C Common SystemID (`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`)。2 つは別物である (§5.4)
@@ -1255,6 +1260,23 @@ use shiguredo_moqt::msf::{
 最も早い presentation time である。`Vec<CmsfSapTypeRecord>::try_from(&MsfEventTimeline)` と
 `MsfEventTimeline::try_from(&[CmsfSapTypeRecord])` で双方向に変換し、どちらも違反は `InvalidCatalog` にする。
 eventType が `org.ietf.moq.cmsf.sap` の track は `depends` に対象 media track 名ちょうど 1 要素を MUST で持つ (§3.8.2)。
+
+SAP Type timeline の逐次適用状態として `CmsfSapTypeTimeline` がある。`apply_independent` / `apply_incremental` は
+payload だけを適用し、`apply_object` は timeline track の Object Location から適用する。`apply_object` は Object ID 0 を
+independent、2 番目以降を incremental として扱い、適用済みの最新 Group より前の Object と重複・逆順の Object は
+`CmsfSapTypeTimelineOutcome::Ignored` にする。成功時は `Replaced` / `IncrementalApplied` を返す。`records` / `get` / `to_timeline` で現在の record 列を読める。
+`accessibleWindowTime` による record の除外は行わない。
+
+Event Message box (`emsg`) の codec は example 共有クレート `moq-codec` の `moq_codec::emsg` にある。
+`EventMessage` と `EventMessagePresentationTime` (`Delta` が version 0、`Absolute` が version 1) を持ち、
+`encode_box` / `decode_box` で完全な box を扱う。moq-pub は cmaf 映像のキーフレーム Object に Event Message box を
+生成し、moq-sub は cmaf Object の `moof` より前の box を解析して `tracing::info!` でログに出す。
+moq-sub は cmaf の track-property initData、音声の `streamMapping=object` にも対応する。
+moq-pub は `--sap-timeline` で cmaf 映像に対応する SAP Type timeline track (`sap-timeline`) を追加し、各 media Object と
+同じ Group ID / Object ID で independent timeline (Object ID 0) または incremental update (Object ID 1 以降) を送る。
+moq-sub は映像 track 選択後に `select_sap_type_timeline_track` で対応する track を探して自動購読し、Track Property の
+`MSF_COMPRESSION` に従って `decode_event_timeline` で decode した timeline を `CmsfSapTypeTimeline::apply_object` へ
+適用する。record は保持するが再生には使わず、公開 API やイベントチャネルは追加していない。
 
 ### Timeline
 
@@ -1302,7 +1324,9 @@ publisher が送るカタログを組み立てる。`VideoTrackParams` / `AudioT
 
 ```rust
 use shiguredo_moqt::msf::catalog_builder::{
-    AudioTrackParams, CatalogSyncParams, VideoTrackParams, build_catalog_json,
+    AudioTrackParams, CatalogEmsgParams, CatalogSyncParams, EventTimelineTrackParams, VideoTrackParams,
+    build_catalog_json, build_catalog_json_with_emsg, build_catalog_json_with_event_timelines,
+    build_catalog_json_with_event_timelines_and_emsg,
 };
 use shiguredo_moqt::msf::CmsfContentProtection;
 
@@ -1315,6 +1339,12 @@ fn build_catalog_json(
 ) -> Result<Vec<u8>, MessageError>
 ```
 
+`build_catalog_json` の引数は変えずに、cmaf 映像 track の `emsg` を設定する
+`build_catalog_json_with_emsg` (`CatalogEmsgParams { scheme_id_uri, value }`) と、event timeline track を追加する
+`build_catalog_json_with_event_timelines` (`EventTimelineTrackParams`) がある。両方を同時に設定する
+`build_catalog_json_with_event_timelines_and_emsg` もあり、`video`、`audio`、`event_timelines`、`sync`、`cat_tokens`、
+`content_protections`、`emsg: Option<CatalogEmsgParams<'_>>` を順に受け取る。SAP Type timeline track は
+`event_type` に `CMSF_SAP_TYPE_EVENT_TYPE`、`depends` に対象 media track 名 1 要素を渡す。
 `CATALOG_PUBLISHER_PRIORITY` (media の既定値 128 より高い 64) も公開する。
 
 ### カタログの受信状態 (`msf::receiver`)
@@ -1353,13 +1383,17 @@ impl MsfCatalogReceiver {
 ```rust
 use shiguredo_moqt::msf::selection::{
     SubscribedTrackLatency, TrackRole, catalog_target_latency_ms, resolve_track_namespace,
-    select_track,
+    select_event_timeline_track, select_sap_type_timeline_track, select_track,
 };
 
 fn resolve_track_namespace(track: &MsfTrack, inherited: &TrackNamespace)
     -> Result<TrackNamespace, MessageError>
 fn select_track<'a>(catalog: &'a MsfCatalog, role: TrackRole,
     supported: impl Fn(&str) -> bool) -> Option<&'a MsfTrack>
+fn select_event_timeline_track<'a>(catalog: &'a MsfCatalog,
+    event_type: &str, media_track_name: &str) -> Option<&'a MsfTrack>
+fn select_sap_type_timeline_track<'a>(catalog: &'a MsfCatalog,
+    media_track_name: &str) -> Option<&'a MsfTrack>
 fn catalog_target_latency_ms(tracks: &[MsfTrack],
     subscribed: &[SubscribedTrackLatency]) -> Option<i64>
 ```
@@ -1367,9 +1401,14 @@ fn catalog_target_latency_ms(tracks: &[MsfTrack],
 `select_track` は loc / locmaf / cmaf の packaging と予約 role を満たし、codec が種別に合い、`supported` が
 真を返す最初の track を返す。locmaf の track は `LOCMAF_VERSION` と一致する version を持ち、`initRef` が
 `inline` の `initDataList` entry を指す場合だけ候補になる。cmaf の track は initRef の解決と CMAF Header の
-前提検査を呼び出し側が行い、`contentProtectionRefIDs` を持つ保護された cmaf も候補に含める。復号の可否と
-`encryptionScheme` の有無は呼び出し側が判定する (draft-ietf-moq-cmsf-02 §3.1 / §5.1 / §5.2.2)。`supported` は
-利用側のデコーダが扱える codec かを表す述語である。
+前提検査を呼び出し側が行い、`contentProtectionRefIDs` を持つ保護された cmaf も候補に含める。inline は
+`initDataList`、track-property は SUBSCRIBE_OK の Track Property から CMAF Header を解決する (moq-sub は
+track-property を購読後に解決する)。復号の可否と `encryptionScheme` の有無は呼び出し側が判定する
+(draft-ietf-moq-cmsf-02 §3.1 / §5.1 / §5.2.2)。`supported` は利用側のデコーダが扱える codec かを表す述語である。
+
+`select_event_timeline_track` は `packaging == EventTimeline`、指定の `eventType`、`depends` に指定の media track 名
+1 要素を持つ track を `tracks` から選ぶ。`select_sap_type_timeline_track` は eventType に
+`CMSF_SAP_TYPE_EVENT_TYPE` を渡す wrapper である。どちらも `publishTracks` は対象にしない。
 
 ### Group の境界と Group ID (`msf::group`)
 
@@ -1409,6 +1448,9 @@ use shiguredo_moqt::msf::variant::{
 ```
 
 publisher 側は §4.3 の packaging を検証し、subscriber 側は §6.3 の switch point で購読先を切り替える。実際の SUBSCRIBE / UNSUBSCRIBE と decoder の再初期化は利用側が行う。
+`validate_multi_variant_packaging` は cmaf の `keyframeSpacing` が 1 以上であることと、各 Group の Object 数が
+`keyframeSpacing` と一致することを入力メタデータから検証する。altGroup 内の Object の media duration 一致は
+入力メタデータにも catalog にも値が無いため検証しない。
 
 ## LOCMAF (`locmaf`)
 

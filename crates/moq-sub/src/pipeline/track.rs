@@ -115,6 +115,20 @@ pub(super) fn decryption_enabled(protected: bool, decryption: Option<&CencDecryp
     !protected || decryption.is_some_and(|decryption| !decryption.is_failed())
 }
 
+/// SUBSCRIBE_OK の Track Property から取得する cmaf の初期化データ
+///
+/// draft-ietf-moq-cmsf-02 §3.1 (Initialization data): cmaf の track は `initRef` で
+/// `track-property` を指すことができ、video role は VIDEO_CONFIG (0x0D)、audio role は
+/// AUDIO_CONFIG (0x0F) の Track Property の値として CMAF Header (ftyp + moov) が届く。
+/// カタログの時点では CMAF Header が無いため、購読の確立後に解決する。
+#[derive(Clone)]
+pub(super) struct DeferredCmafInit {
+    /// 取得する Track Property の type
+    pub(super) property_type: u64,
+    /// 保護の判定に使うカタログの元 track
+    pub(super) track: MsfTrack,
+}
+
 /// カタログから取得したビデオトラック情報
 pub(super) struct VideoTrackInfo {
     /// 購読に使う namespace
@@ -153,12 +167,19 @@ pub(super) struct VideoTrackInfo {
     /// 鍵があり、`cenc` で、`tenc.default_KID` に対応する鍵が渡されている場合だけ `Some`
     /// になる。`None` の保護された track は購読と録画だけを行う。
     pub(super) decryption: Option<Arc<CencDecryption>>,
+    /// Track Property から CMAF Header を取得する予定 (track-property の cmaf だけ `Some`)
+    ///
+    /// `Some` の間は `init` / `protected` / `decryption` が未確定であり、購読の確定後に
+    /// Track Property から解決してこの field を `None` にする。未解決の値を平文として
+    /// 扱わないこと。
+    pub(super) deferred_init: Option<DeferredCmafInit>,
 }
 
 impl VideoTrackInfo {
     /// 復号して再生できるか
     pub(super) fn decodable(&self) -> bool {
-        decryption_enabled(self.protected, self.decryption.as_deref())
+        self.deferred_init.is_none()
+            && decryption_enabled(self.protected, self.decryption.as_deref())
     }
 }
 
@@ -172,18 +193,99 @@ pub(super) struct AudioTrackInfo {
     pub(super) channel_config: String,
     /// 購読する track の packaging
     pub(super) packaging: MsfPackaging,
+    /// 音声トラックの stream mapping
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): cmaf の音声 track は `group` / `object`
+    /// を取る。キーが無い場合は `group` である。`object` では 1 Object が Object ID と等しい
+    /// Subgroup ID の独立した Subgroup で届くため、購読で 1 つの並べ替え状態へ流す。
+    pub(super) stream_mapping: StreamMapping,
     /// CMAF Header (ftyp + moov) から作った track の情報 (loc packaging の track は `None`)
     pub(super) init: Option<Arc<CmafTrack>>,
     /// CENC で保護された track か (規則は [`VideoTrackInfo::protected`] と同じ)
     pub(super) protected: bool,
     /// 保護された track を復号して再生する設定 (規則は [`VideoTrackInfo::decryption`] と同じ)
     pub(super) decryption: Option<Arc<CencDecryption>>,
+    /// Track Property から CMAF Header を取得する予定 (track-property の cmaf だけ `Some`)
+    pub(super) deferred_init: Option<DeferredCmafInit>,
 }
 
 impl AudioTrackInfo {
     /// 復号して再生できるか
     pub(super) fn decodable(&self) -> bool {
-        decryption_enabled(self.protected, self.decryption.as_deref())
+        self.deferred_init.is_none()
+            && decryption_enabled(self.protected, self.decryption.as_deref())
+    }
+}
+
+/// カタログから選んだ SAP Type timeline track の情報
+///
+/// draft-ietf-moq-cmsf-02 §3.8 (Event Timelines) / §3.8.1 (SAP Type timeline): SAP Type
+/// timeline は `packaging` が `eventtimeline`、`eventType` が
+/// [`CMSF_SAP_TYPE_EVENT_TYPE`] の Event Timeline track であり、`depends` に対象の media
+/// track 名をちょうど 1 要素持つ。選んだ映像 track に対応する timeline がある場合だけ購読する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SapTimelineInfo {
+    /// 購読に使う namespace (解決の規則は [`VideoTrackInfo::namespace`] と同じ)
+    pub(super) namespace: TrackNamespace,
+    /// track 名
+    pub(super) track_name: String,
+}
+
+/// SAP Type timeline track の受信状態
+///
+/// Event Timeline Object の payload を `MSF_COMPRESSION` Track Property に従って decode し、
+/// [`CmsfSapTypeTimeline::apply_object`] で record を適用する。timeline Object 自身の
+/// Location (購読している timeline track の Group ID / Object ID) を使うため、複数の
+/// Subgroup stream が並行に届いても重複・逆順を判定できる。共有状態として
+/// `Arc<Mutex<...>>` で stream task と main ループへ配る。
+///
+/// 適用は await をまたがない短い同期処理であり、stream task ごとに別の状態を持つと
+/// timeline Object の到着順と適用順がずれるため、チャネルではなく `std::sync::Mutex` で
+/// 保護する。ロックは decode と record の適用の間だけ保持する。
+///
+/// 現在は record の保持とログまでを行い、再生には使わない。
+#[derive(Debug, Default)]
+pub(super) struct SapTimelineState {
+    /// SAP timeline track の `MSF_COMPRESSION` (Track Property が無い場合は非圧縮)
+    compression: Option<MsfCompression>,
+    /// 受信して適用した SAP Type timeline の状態
+    timeline: CmsfSapTypeTimeline,
+}
+
+impl SapTimelineState {
+    /// 空の受信状態を作る
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Track Property から解決した圧縮方式を設定する
+    ///
+    /// 移行先で張り直した購読の Track Property が変わった場合に更新する。未設定 (`None`) は
+    /// `MSF_COMPRESSION` が無いことを表し、非圧縮として扱う。
+    pub(super) fn set_compression(&mut self, compression: Option<MsfCompression>) {
+        self.compression = compression;
+    }
+
+    /// 1 つの timeline Object を decode して現在の状態へ適用する
+    ///
+    /// `location` は timeline track 自身の Group ID / Object ID である。Object の payload を
+    /// `MSF_COMPRESSION` に従って decode し、[`CmsfSapTypeTimeline::apply_object`] へ渡す。
+    /// Object ID 0 は independent timeline、1 以上は incremental update として扱われる。
+    /// 古い Group、重複、逆順の Object は `Ignored` として返る。
+    /// 最初の Object が Object ID 0 でない場合 (Group の途中参加など) は、既存の record が
+    /// 無ければ library の `apply_object` が incremental update として適用する。
+    pub(super) fn apply_object(
+        &mut self,
+        location: Location,
+        payload: &[u8],
+    ) -> Result<CmsfSapTypeTimelineOutcome> {
+        let timeline = decode_event_timeline(payload, self.compression.unwrap_or_default())?;
+        Ok(self.timeline.apply_object(location, &timeline)?)
+    }
+
+    /// 現在保持している SAP record 列を Location 順で返す
+    pub(super) fn records(&self) -> &[CmsfSapTypeRecord] {
+        self.timeline.records()
     }
 }
 
@@ -221,6 +323,11 @@ pub(super) struct MediaTrackSetup {
     /// Object Property と Track Property の両方を読み、Object Property を優先する
     /// (draft-ietf-moq-msf-02 §12.2 (Initialization Data))。
     pub(super) track_video_config: Option<Vec<u8>>,
+    /// cmaf 音声の `streamMapping=object` の並べ替え状態 (購読で 1 つ共有する)
+    ///
+    /// `object` の音声 Object は複数の Subgroup stream で届くため、Group 内の到着順を
+    /// Object ID 順に並べ替える状態を購読で 1 つ持つ。`group` モードでは `None`。
+    pub(super) audio_object_mode: Option<Arc<AudioObjectMode>>,
 }
 
 impl MediaTrackSetup {
@@ -245,7 +352,24 @@ impl MediaTrackSetup {
             prft,
             decryption,
             track_video_config: None,
+            audio_object_mode: None,
         }
+    }
+
+    /// cmaf 音声の object モードを有効にする
+    pub(super) fn with_audio_object_mode(mut self, enabled: bool) -> Self {
+        self.audio_object_mode = enabled.then(|| Arc::new(AudioObjectMode::new()));
+        self
+    }
+
+    /// cmaf 音声の object モードか
+    pub(super) fn is_audio_object_mode(&self) -> bool {
+        self.audio_object_mode.is_some()
+    }
+
+    /// cmaf 音声の object モードの並べ替え状態 (object モードのときだけ `Some`)
+    pub(super) fn audio_object_mode(&self) -> Option<&Arc<AudioObjectMode>> {
+        self.audio_object_mode.as_ref()
     }
 
     /// LOCMAF packaging か

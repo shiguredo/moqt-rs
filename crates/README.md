@@ -5,8 +5,11 @@ draft-ietf-moq-transport-23、draft-ietf-moq-loc-05、draft-ietf-moq-msf-02、dr
 moq-pub と moq-sub は draft-einarsson-moq-locmaf-02 の LOCMAF packaging にも準拠しています。
 moq-pub は draft-ietf-moq-cmsf-02 の cmaf packaging を配信でき、moq-sub は cmaf packaging の
 track を購読・再生・録画できます。moq-pub は cmaf の映像 track で streamMapping (group / object) を選べ、
-moq-sub は cmaf 映像の group / object を受信します。cmaf の CMAF Header は inline の
-initDataList entry で運びます。
+cmaf の ClearKey 暗号化配信と、映像キーフレーム Object への Event Message box 生成にも対応します。
+moq-sub は cmaf 映像・音声の group / object、inline と track-property の initData、Event Message box の
+解析ログに対応します。cmaf の CMAF Header は inline または track-property で運びます。
+moq-pub は `--sap-timeline` で cmaf 映像の SAP Type timeline track を追加でき、moq-sub は映像 track に
+対応する SAP Type timeline track を自動購読します。
 
 - [moq-pub](moq-pub/README.md)：catalog / audio / video track を PUBLISH する publisher
 - [moq-sub](moq-sub/README.md)：catalog と audio / video を SUBSCRIBE して再生する subscriber

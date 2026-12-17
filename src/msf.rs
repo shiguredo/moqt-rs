@@ -14,7 +14,9 @@ use base64ct::{Base64, Encoding};
 
 use crate::error::MessageError;
 use crate::loc::{PROP_AUDIO_CONFIG, PROP_VIDEO_CONFIG};
-use crate::message::common::{MAX_TRACK_NAME_LENGTH, TrackNamespace, validate_full_track_name};
+use crate::message::common::{
+    Location, MAX_TRACK_NAME_LENGTH, TrackNamespace, validate_full_track_name,
+};
 use alloc::{
     format,
     string::{String, ToString},
@@ -2217,6 +2219,28 @@ pub struct CmsfEmsg {
     pub value: Option<String>,
 }
 
+impl CmsfEmsg {
+    /// Event Message box の `scheme_id_uri` と `value` がこの宣言に一致するか判定する
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages):
+    /// - `scheme_id_uri` は完全一致で比較する
+    /// - `value` が無い宣言 (`None`) は、同じ `scheme_id_uri` を持つ任意の `value` に一致する
+    /// - `value` が `Some("")` の宣言は、Event Message box の `value` が空のときだけ一致する
+    /// - それ以外の `value` は完全一致で比較する
+    ///
+    /// この宣言は subscriber への hint であり、一致しない Event Message box も track に
+    /// 現れ得る (§3.7.5.1)。
+    pub fn matches(&self, scheme_id_uri: &str, value: &str) -> bool {
+        if self.scheme_id_uri != scheme_id_uri {
+            return false;
+        }
+        match self.value.as_deref() {
+            None => true,
+            Some(declared) => declared == value,
+        }
+    }
+}
+
 impl DisplayJson for CmsfEmsg {
     fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> core::fmt::Result {
         f.object(|f| {
@@ -2308,8 +2332,9 @@ impl DisplayJson for CmsfDrmUrl {
 
 /// Content Protection の DRM システム記述 (draft-ietf-moq-cmsf-02 §5.2.1.4 (DRM System))
 ///
-/// `Debug` は `pssh` の値を伏せ、バイト長だけを表示する。PSSH は DRM 固有の初期化データ
-/// であり、値をログに残す必要がないためである。
+/// `Debug` は `CmsfDrmUrl` が持つ URL の値を伏せ、`pssh` もバイト長だけを表示する。URL は
+/// 認証トークンを含み得るためで、PSSH は DRM 固有の初期化データであり、値をログに残す
+/// 必要がないためである。
 #[derive(Clone, PartialEq, Eq)]
 pub struct CmsfDrmSystem {
     /// DRM システム ID (UUID 文字列)
@@ -2318,8 +2343,15 @@ pub struct CmsfDrmSystem {
     pub la_url: Option<CmsfDrmUrl>,
     /// 証明書サーバーの URL
     pub cert_url: Option<CmsfDrmUrl>,
+    /// 認可サーバーの URL
+    pub authz_url: Option<CmsfDrmUrl>,
     /// Base64 の PSSH box
     pub pssh: Option<String>,
+    /// DRM システムが要求する最小の robustness level
+    ///
+    /// 値の解釈は DRM システムごとに異なり、CMSF は文字列であること以外の制約を定めない
+    /// (draft-ietf-moq-cmsf-02 §5.2.1.4.6 (Robustness))。
+    pub robustness: Option<String>,
 }
 
 impl core::fmt::Debug for CmsfDrmSystem {
@@ -2329,13 +2361,17 @@ impl core::fmt::Debug for CmsfDrmSystem {
             system_id,
             la_url,
             cert_url,
+            authz_url,
             pssh,
+            robustness,
         } = self;
         f.debug_struct("CmsfDrmSystem")
             .field("system_id", system_id)
             .field("la_url", la_url)
             .field("cert_url", cert_url)
+            .field("authz_url", authz_url)
             .field("pssh", &pssh.as_ref().map(String::len))
+            .field("robustness", robustness)
             .finish()
     }
 }
@@ -2350,8 +2386,14 @@ impl DisplayJson for CmsfDrmSystem {
             if let Some(ref v) = self.cert_url {
                 f.member("certURL", v)?;
             }
+            if let Some(ref v) = self.authz_url {
+                f.member("authzURL", v)?;
+            }
             if let Some(ref v) = self.pssh {
                 f.member("pssh", v.as_str())?;
+            }
+            if let Some(ref v) = self.robustness {
+                f.member("robustness", v.as_str())?;
             }
             Ok(())
         })
@@ -3216,6 +3258,9 @@ impl MsfCatalog {
         // draft-ietf-moq-msf-02 §5.2.14 (Initialization reference): 適用後の tracks /
         // publishTracks の initRef が initDataList の id を指すこと。
         validate_init_refs(&self.tracks, &self.publish_tracks, &self.init_data_list)?;
+        // draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): delta は root の
+        // contentProtections を持てないため、基底カタログの entry を適用後に再検証する。
+        validate_content_protections(&self.content_protections)?;
         // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs):
         // delta で追加した track の参照も、基底カタログの entry に対して解決できること。
         validate_content_protection_refs(
@@ -3924,6 +3969,223 @@ impl TryFrom<&[CmsfSapTypeRecord]> for MsfEventTimeline {
     }
 }
 
+/// SAP Type timeline の Object を逐次適用した結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmsfSapTypeTimelineOutcome {
+    /// Object ID 0 の independent timeline を適用して record 列を置き換えた
+    Replaced,
+    /// Object ID 1 以降の incremental update を適用して record を追加した
+    IncrementalApplied,
+    /// 適用済みの Object または古い timeline Group の Object のため適用しなかった
+    ///
+    /// 文字列は英語のログ用の理由である。
+    Ignored(&'static str),
+}
+
+/// SAP Type timeline の逐次適用状態
+///
+/// draft-ietf-moq-cmsf-02 §3.8.3 (SAP Type timeline updating) は、publisher が
+/// timeline track の各 Group の先頭 Object に independent timeline を置く SHOULD と、
+/// 2 番目以降の Object に incremental update を置いてもよい MAY を定める。independent は
+/// その時点でアクセス可能なすべての record を含み、incremental は直前の Object から追加された
+/// record だけを含む。本状態はこの 2 種類の payload を順に適用し、購読者が利用できる現在の
+/// record 列を保持する。
+///
+/// record 列は `(group_id, object_id)` の昇順に並べて保持する。MSF-02 §8.2 (Event Timeline
+/// data format) も CMSF-02 §3.8.1 (SAP Type timeline) も JSON 配列の record 順を MUST に
+/// していないため、payload の並び順は検証せず、状態の順序を Location 順に正規化する。
+///
+/// 1 つの payload 内に同じ Location の record が複数ある場合は `InvalidCatalog` にする。
+/// 1 media Object について SAP type と media presentation time は 1 つに定まるべきであり、
+/// 同じ Location に複数の record があるとどちらを使うかが一意に決まらないためである。
+/// incremental update の record は、既存のどの record よりも後の Location でなければならない。
+/// §3.8.3 の「直前の Object から追加された record」を、既存の record を更新せず末尾に追加する
+/// ものとして扱う。既存と同じ Location もこの規則で拒否される。
+///
+/// independent timeline は状態を置き換える。空配列はアクセス可能な record がまだ無い
+/// スナップショットとして受理し、状態を空にする (§3.8.3 は空配列を禁止しない)。
+/// incremental update の空配列は追加する record が無い更新として受理し、状態を変えない。
+///
+/// `apply_independent` / `apply_incremental` は payload だけを適用する。timeline track
+/// 自身の Object の重複・逆順を判定するには Object の Location が要るため、受信した Object を
+/// 順に適用するときは [`CmsfSapTypeTimeline::apply_object`] を使う。
+///
+/// accessibleWindowTime による record の除外 (CMSF-02 §3.8.3) は、media track のカタログと
+/// timeline track のカタログを突き合わせる呼び出し側の責務である。この状態は受け取った record
+/// を窓で絞らず保持する。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CmsfSapTypeTimeline {
+    /// 現在の record 列 (Location の昇順)
+    records: Vec<CmsfSapTypeRecord>,
+    /// 適用済みの最新 timeline Group ID
+    latest_group: Option<u64>,
+    /// 最後に適用した timeline track 自身の Location
+    last_applied: Option<Location>,
+}
+
+impl CmsfSapTypeTimeline {
+    /// 空の状態を作る
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 現在の record 列を Location の昇順で返す
+    pub fn records(&self) -> &[CmsfSapTypeRecord] {
+        &self.records
+    }
+
+    /// 指定の Location の record を返す
+    pub fn get(&self, group_id: u64, object_id: u64) -> Option<&CmsfSapTypeRecord> {
+        self.records
+            .binary_search_by_key(&(group_id, object_id), |record| {
+                (record.group_id, record.object_id)
+            })
+            .ok()
+            .map(|index| &self.records[index])
+    }
+
+    /// 保持している record の数を返す
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// record を 1 つも保持していないか
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// independent timeline を適用し、record 列を置き換える
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.8.3 (SAP Type timeline updating): independent timeline は
+    /// その時点でアクセス可能なすべての record を含むスナップショットである。既存の状態は
+    /// payload の内容で完全に置き換え、空配列なら状態を空にする。
+    ///
+    /// # Errors
+    ///
+    /// - timeline が SAP Type timeline の record として不正: `InvalidCatalog`
+    /// - payload 内に同じ Location の record がある: `InvalidCatalog`
+    ///
+    /// 失敗時は状態を変更しない。
+    pub fn apply_independent(&mut self, timeline: &MsfEventTimeline) -> Result<(), MessageError> {
+        let mut records = Vec::<CmsfSapTypeRecord>::try_from(timeline)?;
+        records.sort_by_key(|record| (record.group_id, record.object_id));
+        validate_unique_sap_type_locations(&records)?;
+        self.records = records;
+        Ok(())
+    }
+
+    /// incremental update を適用し、record を追加する
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.8.3 (SAP Type timeline updating): incremental update は
+    /// 直前の Object から追加された record だけを含む。payload の record は既存のどの record
+    /// よりも後の Location でなければならず、既存と同じ Location や既存の最大 Location 以下は
+    /// `InvalidCatalog` にする。空配列は追加する record が無い更新として受理し、状態を
+    /// 変えない。
+    ///
+    /// # Errors
+    ///
+    /// - timeline が SAP Type timeline の record として不正: `InvalidCatalog`
+    /// - payload 内に同じ Location の record がある: `InvalidCatalog`
+    /// - payload の record が既存の最大 Location 以下: `InvalidCatalog`
+    ///
+    /// 失敗時は状態を変更しない。
+    pub fn apply_incremental(&mut self, timeline: &MsfEventTimeline) -> Result<(), MessageError> {
+        let mut records = Vec::<CmsfSapTypeRecord>::try_from(timeline)?;
+        records.sort_by_key(|record| (record.group_id, record.object_id));
+        validate_unique_sap_type_locations(&records)?;
+        for record in &records {
+            if self.get(record.group_id, record.object_id).is_some() {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "SAP type timeline has duplicate Location [{}, {}]",
+                    record.group_id, record.object_id
+                )));
+            }
+        }
+        if let Some(first) = records.first()
+            && let Some(last) = self.records.last()
+        {
+            let first_location = (first.group_id, first.object_id);
+            let last_location = (last.group_id, last.object_id);
+            if first_location <= last_location {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "SAP type timeline incremental update has Location [{}, {}] which is not after the existing maximum Location [{}, {}]",
+                    first.group_id, first.object_id, last.group_id, last.object_id
+                )));
+            }
+        }
+        self.records.extend(records);
+        Ok(())
+    }
+
+    /// timeline track の 1 Object を受信したときの Location から適用する
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.8.3 (SAP Type timeline updating): timeline track の Group の
+    /// 先頭 Object (Object ID 0) は independent timeline であり、2 番目以降の Object (Object ID
+    /// 1 以上) は incremental update である。`MsfCatalogReceiver` と同じく、適用済みの最新
+    /// Group より前の timeline Group と、最後に適用した Object と同じかそれより前の Location は
+    /// payload を読む前に `Ignored` にする。FETCH 応答と購読の両方で同じ timeline Object が
+    /// 届いても二重に適用しないためである。
+    ///
+    /// # Errors
+    ///
+    /// payload が SAP Type timeline として不正で [`CmsfSapTypeTimeline::apply_independent`] または
+    /// [`CmsfSapTypeTimeline::apply_incremental`] が失敗した場合。失敗時は record 列と適用済み
+    /// Location のどちらも変更しない。
+    pub fn apply_object(
+        &mut self,
+        timeline_location: Location,
+        timeline: &MsfEventTimeline,
+    ) -> Result<CmsfSapTypeTimelineOutcome, MessageError> {
+        if let Some(latest) = self.latest_group
+            && timeline_location.group_id < latest
+        {
+            return Ok(CmsfSapTypeTimelineOutcome::Ignored(
+                "SAP timeline object precedes the latest group",
+            ));
+        }
+        if let Some(last) = self.last_applied
+            && timeline_location <= last
+        {
+            return Ok(CmsfSapTypeTimelineOutcome::Ignored(
+                "duplicate or out-of-order SAP timeline object",
+            ));
+        }
+        let outcome = if timeline_location.object_id == 0 {
+            self.apply_independent(timeline)?;
+            CmsfSapTypeTimelineOutcome::Replaced
+        } else {
+            self.apply_incremental(timeline)?;
+            CmsfSapTypeTimelineOutcome::IncrementalApplied
+        };
+        self.latest_group = Some(timeline_location.group_id);
+        self.last_applied = Some(timeline_location);
+        Ok(outcome)
+    }
+
+    /// 保持している record を Location の昇順の timeline に戻す
+    ///
+    /// # Errors
+    ///
+    /// record は適用時に検証済みであるため、この状態から作られる限り失敗しない。
+    /// `MsfEventTimeline::try_from` の検証をそのまま通すため `Result` を返す。
+    pub fn to_timeline(&self) -> Result<MsfEventTimeline, MessageError> {
+        MsfEventTimeline::try_from(self.records.as_slice())
+    }
+}
+
+/// Location 順に並べた SAP Type timeline の record に重複がないことを検証する
+fn validate_unique_sap_type_locations(records: &[CmsfSapTypeRecord]) -> Result<(), MessageError> {
+    for pair in records.windows(2) {
+        if (pair[0].group_id, pair[0].object_id) == (pair[1].group_id, pair[1].object_id) {
+            return Err(MessageError::InvalidCatalog(format!(
+                "SAP type timeline has duplicate Location [{}, {}]",
+                pair[0].group_id, pair[0].object_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 // ─── 内部デコード・検証ヘルパー ────────────────────────────────────────────────────
 
 /// 同一グループ内で宣言された targetLatency が一致することを検証する
@@ -4567,6 +4829,15 @@ fn validate_alt_group_accessible_window_time(
 /// loc の track は対象外とし、cmaf 以外の packaging の track は streamMapping を
 /// 解釈しない。tracks と publishTracks は §5.2.45 の accessibleWindowTime と同じく
 /// 合わせて 1 つの altGroup として扱う。
+///
+/// cmaf の multi-variant switching (§3.6) の制約はここでは検証しない。仕様が
+/// `keyframeSpacing` を必須とするのは、altGroup 内で keyframe 間隔の異なる複数 track を
+/// 配信する publisher であり、カタログだけでは multi-variant switching を使うかどうかを
+/// 判定できない。そのため altGroup の存在だけで `keyframeSpacing` を必須にしない。
+/// `keyframeSpacing` が Group 内の Object 数と一致すること、altGroup 内の全 Object の
+/// media duration が同じであることは、カタログに Group 内の Object 数や Object の media
+/// duration が現れないため検証できない。publisher 側の入力メタデータから検証できるものは
+/// [`crate::msf::variant::validate_multi_variant_packaging`] が扱う。
 fn validate_alt_group_stream_mapping(
     tracks: &[MsfTrack],
     publish_tracks: &[MsfTrack],
@@ -6162,12 +6433,19 @@ fn decode_cmsf_drm_system(
         Some(v) => Some(decode_cmsf_drm_url(v)?),
         None => None,
     };
+    let authz_url = match val.to_member("authzURL")?.optional() {
+        Some(v) => Some(decode_cmsf_drm_url(v)?),
+        None => None,
+    };
     let pssh: Option<String> = val.to_member("pssh")?.map(|v| v.try_into())?;
+    let robustness: Option<String> = val.to_member("robustness")?.map(|v| v.try_into())?;
     Ok(CmsfDrmSystem {
         system_id,
         la_url,
         cert_url,
+        authz_url,
         pssh,
+        robustness,
     })
 }
 
@@ -6310,8 +6588,10 @@ fn validate_cmsf_sap_timeline_track(track: &MsfTrack) -> Result<(), MessageError
 /// Content Protection エントリ列を検証する (draft-ietf-moq-cmsf-02 §5.2.1)
 ///
 /// draft-ietf-moq-cmsf-02 §5.2.1.3 (Scheme) の許容値、§5.2.1.2 (Default KIDs) の必須と
-/// UUID 表記、§5.2.1.4.1 (System ID) の UUID 表記、§5.2.1.4.5 (PSSH) の Base64、
-/// §5.2.1.4.3 (Certificate URL) の FairPlay での必須を検証する。
+/// UUID 表記、§5.2.1.4.1 (System ID) の UUID 表記、§5.2.1.4.2〜§5.2.1.4.4 の URL の
+/// 空文字列禁止、§5.2.1.4.5 (PSSH) の Base64、§5.2.1.4.3 (Certificate URL) の FairPlay での
+/// 必須を検証する。§5.2.1.4.6 (Robustness) は DRM 固有の文字列であり、値の制約がないため
+/// 検証しない。
 fn validate_content_protections(entries: &[CmsfContentProtection]) -> Result<(), MessageError> {
     let mut seen: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
     for entry in entries {
@@ -6340,6 +6620,9 @@ fn validate_content_protections(entries: &[CmsfContentProtection]) -> Result<(),
             validate_drm_url(v)?;
         }
         if let Some(ref v) = entry.drm_system.cert_url {
+            validate_drm_url(v)?;
+        }
+        if let Some(ref v) = entry.drm_system.authz_url {
             validate_drm_url(v)?;
         }
         if let Some(ref pssh) = entry.drm_system.pssh {

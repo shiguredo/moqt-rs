@@ -44,6 +44,8 @@ pub(super) enum PublishedTrack {
     Video,
     /// 音声 track ([`AUDIO_TRACK_NAME`])
     Audio,
+    /// SAP Type timeline track ([`SAP_TIMELINE_TRACK_NAME`])
+    SapTimeline,
     /// MSF カタログ track ([`MSF_CATALOG_TRACK_NAME`])
     Catalog,
 }
@@ -53,8 +55,9 @@ pub(super) enum PublishedTrack {
 /// draft-ietf-moq-transport-23 §2.4.1 (Track Naming): Track は Track Namespace と Track Name から
 /// なる Full Track Name で識別され、各フィールドはバイト単位で比較する。namespace が
 /// `config.namespace` と完全一致しない要求は、track 名が同じでも別の track であるため `None` を
-/// 返す。配信していない映像 / 音声も `None` になる。catalog は映像・音声の有無に関係なく常に
-/// PUBLISH するため、namespace が一致すれば `Some(Catalog)` を返す。
+/// 返す。配信していない映像 / 音声 / SAP Type timeline も `None` になる。catalog は
+/// 映像・音声の有無に関係なく常に PUBLISH するため、namespace が一致すれば
+/// `Some(Catalog)` を返す。
 ///
 /// `--track-name` は catalog / audio (音声を配信する場合) と重ならないことを CLI が保証するため、
 /// 判定の順序で結果は変わらない。この節番号はドラフト由来であり将来変更される可能性がある。
@@ -70,6 +73,8 @@ pub(super) fn published_track(
         Some(PublishedTrack::Video)
     } else if config.audio_enabled && name == AUDIO_TRACK_NAME.as_bytes() {
         Some(PublishedTrack::Audio)
+    } else if config.sap_timeline && name == SAP_TIMELINE_TRACK_NAME.as_bytes() {
+        Some(PublishedTrack::SapTimeline)
     } else if name == MSF_CATALOG_TRACK_NAME {
         Some(PublishedTrack::Catalog)
     } else {
@@ -81,7 +86,7 @@ pub(super) fn published_track(
 ///
 /// relay は subscriber の SUBSCRIBE / FETCH を publisher 側 session の新しい
 /// request stream として転送する (draft-ietf-moq-transport-23 §6.3 (Session initialization))。
-/// 本 publisher は video / audio / catalog の SUBSCRIBE に SUBSCRIBE_OK を返し
+/// 本 publisher は video / audio / SAP Type timeline / catalog の SUBSCRIBE に SUBSCRIBE_OK を返し
 /// (以後の Object は継続して送信中の subgroup stream で届く)、catalog とメディア (映像 /
 /// 音声) の FETCH には要求された range を判定したうえで FETCH_OK と FETCH 応答ストリームを返す。
 /// 未知の track と未対応の要求種別は REQUEST_ERROR で拒否する

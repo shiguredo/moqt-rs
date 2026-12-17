@@ -585,6 +585,11 @@ pub(super) struct PublisherLoopState {
     /// (draft-einarsson-moq-locmaf-02 §3)、group の境界で開き直す。LOC packaging の音声は
     /// Object ごとに開いて閉じるため、この値を使わない。
     pub(super) current_audio_writer: Option<SubgroupWriter>,
+    /// 開いている SAP Type timeline の Subgroup writer
+    ///
+    /// timeline は 1 Group の全 Object を単一の Subgroup (Subgroup ID 0) に載せるため、
+    /// Group の間は開いたままにする。
+    pub(super) current_sap_timeline_writer: Option<SubgroupWriter>,
     /// LOCMAF の音声 track の in-group 参照状態 (`--input-cmaf-audio` を使わない場合は `None`)
     pub(super) locmaf_audio_group_state: Option<LocmafGroupState>,
     /// LOCMAF の音声 Group の境界を決める状態
@@ -599,7 +604,7 @@ pub(super) struct PublisherLoopState {
     pub(super) video_object_id: u64,
     /// 受信 SUBSCRIBE で確立した購読の送出状態 (draft-ietf-moq-transport-23 §3.1)
     ///
-    /// Track Alias は PUBLISH の固定値 (0 / 1 / 2) の次から採番する。
+    /// Track Alias は PUBLISH の固定値 (0 / 1 / 2 / 3) の次から採番する。
     pub(super) peer_subscriptions: Vec<PeerSubscription>,
     /// 受信 SUBSCRIBE の Track Alias の次の値
     pub(super) next_peer_alias: u64,
@@ -692,6 +697,8 @@ pub(super) struct PublisherLoopState {
     pub(super) video_publish_target: Option<PublishTarget>,
     /// request 単位移行で side session へ PUBLISH を移した音声 track の送出先
     pub(super) audio_publish_target: Option<PublishTarget>,
+    /// request 単位移行で side session へ PUBLISH を移した SAP Type timeline track の送出先
+    pub(super) sap_timeline_publish_target: Option<PublishTarget>,
     /// request 単位移行で side session へ PUBLISH を移した catalog track の送出先
     pub(super) catalog_publish_target: Option<PublishTarget>,
     /// 移行後に旧 session を終了するタスク (run の終了時に打ち切る)
@@ -729,10 +736,13 @@ impl PublisherLoopState {
     /// `locmaf_track_defaults` / `locmaf_audio_track_defaults` は CMAF 入力を配信するときの
     /// 再構成既定値である。`--input-cmaf` / `--input-cmaf-audio` を使わない場合は `None` に
     /// なり、それぞれの LOCMAF の状態を持たない。
+    /// `sap_timeline` が真のとき、受信 SUBSCRIBE の Track Alias の採番で SAP Type timeline の
+    /// PUBLISH 用の固定値を避ける。
     pub(super) fn new(
         client: &MoqtClient,
         gop_duration_ms: u32,
         cache_duration_ms: u64,
+        sap_timeline: bool,
         locmaf_track_defaults: Option<LocmafTrackDefaults>,
         locmaf_audio_track_defaults: Option<LocmafTrackDefaults>,
     ) -> Result<Self> {
@@ -752,11 +762,16 @@ impl PublisherLoopState {
             current_video_writer: None,
             locmaf_group_state: locmaf_track_defaults.map(LocmafGroupState::new),
             current_audio_writer: None,
+            current_sap_timeline_writer: None,
             locmaf_audio_group_state: locmaf_audio_track_defaults.map(LocmafGroupState::new),
             locmaf_audio_grouping: LocmafAudioGrouping::new(),
             video_object_id: 0,
             peer_subscriptions: Vec::new(),
-            next_peer_alias: AUDIO_TRACK_ALIAS + 1,
+            next_peer_alias: if sap_timeline {
+                SAP_TIMELINE_TRACK_ALIAS + 1
+            } else {
+                AUDIO_TRACK_ALIAS + 1
+            },
             gop_tracker: GopTracker::new(gop_duration_ms),
             session_ended: false,
             audio_pcm_buf: Vec::new(),
@@ -783,6 +798,7 @@ impl PublisherLoopState {
             migrating_tracks: Vec::new(),
             video_publish_target: None,
             audio_publish_target: None,
+            sap_timeline_publish_target: None,
             catalog_publish_target: None,
             old_session_closers: Vec::new(),
             migration_limiter: MigrationLimiter::new(
@@ -841,6 +857,7 @@ impl PublisherSetup {
             &connected.session.client,
             config.gop_duration_ms,
             config.cache_duration_ms,
+            config.sap_timeline,
             locmaf_track_defaults,
             locmaf_audio_track_defaults,
         )?;
@@ -902,6 +919,7 @@ impl PublisherSetup {
             current_video_writer: &mut self.loop_state.current_video_writer,
             locmaf_group_state: &mut self.loop_state.locmaf_group_state,
             current_audio_writer: &mut self.loop_state.current_audio_writer,
+            current_sap_timeline_writer: &mut self.loop_state.current_sap_timeline_writer,
             locmaf_audio_group_state: &mut self.loop_state.locmaf_audio_group_state,
             locmaf_audio_grouping: &mut self.loop_state.locmaf_audio_grouping,
             video_object_id: &mut self.loop_state.video_object_id,
@@ -931,6 +949,7 @@ impl PublisherSetup {
             migrating_tracks: &mut self.loop_state.migrating_tracks,
             video_publish_target: &mut self.loop_state.video_publish_target,
             audio_publish_target: &mut self.loop_state.audio_publish_target,
+            sap_timeline_publish_target: &mut self.loop_state.sap_timeline_publish_target,
             catalog_publish_target: &mut self.loop_state.catalog_publish_target,
             old_session_closers: &mut self.loop_state.old_session_closers,
             migration_limiter: &mut self.loop_state.migration_limiter,
@@ -939,6 +958,7 @@ impl PublisherSetup {
             data_plane: &mut self.connected.session.data_plane,
             video_request_id: &mut self.connected.session.video_request_id,
             audio_request_id: &mut self.connected.session.audio_request_id,
+            sap_timeline_request_id: &mut self.connected.session.sap_timeline_request_id,
             catalog_request_id: &mut self.connected.session.catalog_request_id,
         }
     }
@@ -954,12 +974,15 @@ impl PublisherSetup {
             cmaf_audio_source: &mut self.input_tasks.cmaf_audio_source,
             current_video_writer: &mut self.loop_state.current_video_writer,
             current_audio_writer: &mut self.loop_state.current_audio_writer,
+            current_sap_timeline_writer: &mut self.loop_state.current_sap_timeline_writer,
             video_request_id: self.connected.session.video_request_id,
             client: &mut self.connected.session.client,
             video_publish_target: &self.loop_state.video_publish_target,
             session_ended: self.loop_state.session_ended,
             audio_request_id: self.connected.session.audio_request_id,
             audio_publish_target: &self.loop_state.audio_publish_target,
+            sap_timeline_request_id: self.connected.session.sap_timeline_request_id,
+            sap_timeline_publish_target: &self.loop_state.sap_timeline_publish_target,
             catalog_publish_target: &self.loop_state.catalog_publish_target,
             catalog_request_id: self.connected.session.catalog_request_id,
             peer_subscriptions: &mut self.loop_state.peer_subscriptions,
@@ -971,7 +994,7 @@ impl PublisherSetup {
 
 /// `--clear-key` と他の設定の整合を検査する
 ///
-/// `--clear-key` はライブ入力から組み立てる LOCMAF だけを暗号化する。CLI でも同じ検査を
+/// `--clear-key` はライブ入力から組み立てる LOCMAF と cmaf を暗号化する。CLI でも同じ検査を
 /// するが、[`Config`] を直接組み立てる利用者もいるため、パイプラインでも検査する。
 ///
 /// 映像の subsample 暗号化に対応するコーデックの gate はここに集約する。
@@ -980,18 +1003,18 @@ impl PublisherSetup {
 ///
 /// # Errors
 ///
-/// packaging が LOCMAF でない、またはエンコーダ経路で映像の subsample 暗号化に対応しない
+/// packaging が LOCMAF / cmaf でない、またはエンコーダ経路で映像の subsample 暗号化に対応しない
 /// コーデックを選んだ場合にエラーになる。
 pub(super) fn validate_clear_key_config(config: &Config) -> Result<()> {
     if config.clear_key.is_none() {
         return Ok(());
     }
-    if config.packaging != Packaging::Locmaf {
+    if !matches!(config.packaging, Packaging::Locmaf | Packaging::Cmaf) {
         // `--input-cmaf` / `--input-cmaf-audio` は入力の暗号化をそのまま配信するため、
-        // `--packaging locmaf` を足しても `--clear-key` とは併用できない。追加の指定で
-        // 解決できると誤解させないよう、メッセージで示す
+        // packaging を足しても `--clear-key` とは併用できない。追加の指定で解決できると
+        // 誤解させないよう、メッセージで示す
         return Err(Error::Other(
-            "--clear-key encrypts the live LOCMAF output and requires locmaf packaging; it cannot be used with --input-cmaf or --input-cmaf-audio, which pass the input encryption through"
+            "--clear-key encrypts the live LOCMAF or CMAF output and requires locmaf or cmaf packaging; it cannot be used with --input-cmaf or --input-cmaf-audio, which pass the input encryption through"
                 .to_string(),
         ));
     }
@@ -1006,6 +1029,45 @@ pub(super) fn validate_clear_key_config(config: &Config) -> Result<()> {
             "--clear-key does not support VP8 video; specify --video-codec av1, h264, h265, or vp9, or use --no-video"
                 .to_string(),
         ));
+    }
+    Ok(())
+}
+
+/// `--sap-timeline` と他の設定の整合を検査する
+///
+/// CLI でも同じ検査をするが、[`Config`] を直接組み立てる利用者もいるためパイプラインでも
+/// 検査する。SAP Type timeline は cmaf 映像の Group / Object 境界に対応する track として
+/// 組み立てるため、既にパッケージされた入力や cmaf 以外の packaging、映像を配信しない
+/// 設定では作らない。
+///
+/// # Errors
+///
+/// `--input-cmaf` / `--input-cmaf-audio` との併用、cmaf 以外の packaging、映像無効、
+/// 映像 track 名との衝突のいずれかに該当する場合にエラーになる。
+pub(super) fn validate_sap_timeline_config(config: &Config) -> Result<()> {
+    if !config.sap_timeline {
+        return Ok(());
+    }
+    if config.input_cmaf.is_some() || config.input_cmaf_audio.is_some() {
+        return Err(Error::Other(
+            "--sap-timeline cannot be used with --input-cmaf or --input-cmaf-audio (the input is already packaged)"
+                .to_string(),
+        ));
+    }
+    if config.packaging != Packaging::Cmaf {
+        return Err(Error::Other(
+            "--sap-timeline requires --packaging cmaf".to_string(),
+        ));
+    }
+    if !config.video_enabled {
+        return Err(Error::Other(
+            "--sap-timeline cannot be used with --no-video".to_string(),
+        ));
+    }
+    if config.track_name == SAP_TIMELINE_TRACK_NAME {
+        return Err(Error::Other(format!(
+            "--track-name must not be {SAP_TIMELINE_TRACK_NAME} while --sap-timeline is enabled"
+        )));
     }
     Ok(())
 }

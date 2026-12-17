@@ -32,14 +32,17 @@
     cmaf は `packagingMetadata` に `streamMapping` を定義し、`object` のときはキーの明示が MUST である (§3.7.3)。moq-pub は cmaf の映像 track に選択した mapping を常に明示し、音声 track は既定の `group` として省略する。
     object モードは 1 Object を 1 Subgroup に載せ、Subgroup ID を Object ID と等しくする (§3.5)。subscriber は Group 内の複数 Subgroup の到着順の入れ替わりを `video_object_reorder` で回復して同じ復号器へ流す。
     キーフレームと連続する delta は待たず、欠けは最初に保留した Object の受信から 20 ms (32 個 / 4 MiB) までだけ待ち、間に合わなければ次のキーフレームから再開する。
-    映像の FETCH 応答もライブと同じ復号器で復号し、FETCH で渡した位置からライブを続ける。cmaf の音声の object mapping は moq-sub が未対応であり、警告して次の候補へ進む。
+    映像の FETCH 応答もライブと同じ復号器で復号し、FETCH で渡した位置からライブを続ける。cmaf の音声も
+    `group` / `object` の両方を moq-sub が受信し、object では Object ID 順に並べ替えて配送する。
   - `keyframeSpacing` は keyframe 間隔を保持する (§5.2.46)。cmaf では 1 Group 内の MOQT Object 数を表し、
     各 Group はちょうどその数の Object を持ち、altGroup 内の全 Object の media duration は同じでなければ
     ならない (§3.6)。multi-variant switching の publisher 検証 API は
-    `msf::variant::validate_multi_variant_packaging` にあり、全 variant の keyframeSpacing、共有開始 Group ID、
-    Group ID の +1、Group 先頭のキーフレームと 1 Group 1 キーフレームを検証する。Object 境界の time-alignment は
-    複数 variant encoder が未実装のため対象外であり、cmaf の Object 数と duration の制約は catalog の検証では
-    扱わない
+    `msf::variant::validate_multi_variant_packaging` にあり、全 variant の keyframeSpacing (> 0)、共有開始 Group ID、
+    Group ID の +1、Group 先頭のキーフレームと 1 Group 1 キーフレーム、各 Group の Object 数が
+    keyframeSpacing と一致することを検証する。Object 境界の time-alignment は複数 variant encoder が未実装のため
+    対象外であり、altGroup 内の全 Object の media duration の一致は `VariantObject` も catalog も media duration を
+    持たないため検証しない。catalog 単体から multi-variant switching の利用有無は判定できないため、catalog の
+    検証では keyframeSpacing を必須にしない
   - `accessibleWindowTime` は DVR ウィンドウを wallclock ms で表す (§5.2.45)。同じ altGroup の track は、すべて値を持たないか、すべて同じ値を持つこと。isLive による例外はない。timeline の trim と subscriber の取得制約は timeline 経路の実装に依存するため未実装である
   - `depends` は track name (JSON String) または renderGroup (JSON Number) の配列 (§5.2.15)。String は依存元以外の
     track にちょうど 1 つ、Number はカタログ内の renderGroup に一致しなければならず、未解決、同名複数、自己参照を
@@ -121,7 +124,10 @@ CMSF カタログを参照する URL は MSF の `msf` fragment を使う (§4)�
   - 完全カタログの decode / encode と、delta 適用後のいずれでも検証する。delta update 単体は基底カタログの initDataList を持たないため、参照の解決と type の判定はできない。initRef の欠如も、delta の add は継承しない完全な track であるにもかかわらず、この段階では検証せず delta 適用後に検出する
   - 複数の track が同じ initDataList entry を参照してよい。CMAF Header が track の寿命の間変わらないことと、publisher が MSF-02 §12.2 の Track property を送ることはカタログから検証できない
   - init segment の中身 (ftyp / moov) はコアでは検証しない。コアの `shiguredo_moqt` は ISO BMFF に依存していないためである
-  - moq-pub は cmaf の映像 / 音声 track の CMAF Header を inline の initDataList entry で運ぶ。moq-sub は cmaf の track のうち initRef が inline の entry を指すものだけを購読し、track-property を指す track は英語の警告を残して次の候補へ進む
+  - moq-pub は cmaf の映像 / 音声 track の CMAF Header を inline の initDataList entry で運ぶ。moq-sub は
+    inline に加えて track-property も購読でき、track-property では SUBSCRIBE_OK の Track Property
+    (video は 0x0D、audio は 0x0F) から CMAF Header を取得する。Track Property の欠落・不正、CMAF Header の
+    不正、保護判定や解像度補完の失敗時は英語の警告を残して購読をキャンセルし、同じ catalog の次の候補へ進む
 - streamMapping (§3.5 / §3.7.3)
   - `packagingMetadata` の `streamMapping` キーは `group` / `object` を取り、キーが無い場合は `group` とする。`object` のときはキーを明示しなければならない
   - `MsfTrack::stream_mapping()` は `loc` と `cmaf` で `Some` を返し、キーが無ければ `Some(Group)`、`group` / `object` 以外は `InvalidCatalog` にする。それ以外の packaging では `Ok(None)` を返す
@@ -129,13 +135,29 @@ CMSF カタログを参照する URL は MSF の `msf` fragment を使う (§4)�
   - group では 1 Group の全 Object を 1 Subgroup (Subgroup 0 が SHOULD) に載せる。object では 1 Object を 1 Subgroup に載せ、Subgroup ID を Object ID と一致させる
   - 購読者は両方の mapping をサポートしなければならない。同じ内容を両方の mapping で提供する publisher は、mapping ごとに別の altGroup を使う。この版は cmaf Object の datagram 配送を定義しない
   - moq-pub は cmaf の映像 track で `--stream-mapping group|object` を選び、カタログの `packagingMetadata` に常に `streamMapping=...` を明示する。cmaf の音声 track は常に group で送り、`packagingMetadata` を載せない。object モードの cmaf 映像は PUBLISH と受信 SUBSCRIBE の両方で 1 Object = 1 Subgroup (Subgroup ID = Object ID) とする
-  - moq-sub は cmaf の映像で group / object の両方を受信する。object では Group 内の Subgroup の到着順を並べ替えて 1 つの復号器へ流す。cmaf の音声の object mapping は未対応であり、英語の警告を残して次の候補へ進む
+  - moq-sub は cmaf の映像で group / object の両方を受信する。object では Group 内の Subgroup の到着順を
+    並べ替えて 1 つの復号器へ流す。cmaf の音声も group / object の両方を受信し、object では Object ID 順に
+    並べ替えて配送する。途中参加で Object 0 が無い場合は 20 ms の期限後に届いている Object を Object ID 順に流す
 - emsg (§3.7.5)
   - `MsfTrack` と `MsfCloneTrack` に `emsg: Option<Vec<CmsfEmsg>>` を持ち、JSON のキーは `emsg`。`CmsfEmsg` は `schemeIdUri` (必須) と `value` (任意) を持つ
   - cmaf の track だけが持てる。cmaf 以外の track の `emsg` は decode では未知フィールドとして捨て、encode では拒否する
   - 空配列、同じ `schemeIdUri` と `value` を持つ entry の重複、`value` 無しの entry と同じ `schemeIdUri` を持つ別 entry の併用を拒否する。これは hint であり網羅リストではない (§3.7.5.1)
   - clone / update は継承を解決したうえで同じ規則を適用する
-  - moq-pub は `emsg` を出力せず、Event Message box も生成しない。moq-sub は Event Message box を解析せず、`emsg` を track 選択に使わない
+  - `CmsfEmsg::matches(scheme_id_uri, value)` は `scheme_id_uri` を完全一致で比較し、`value` が `None` の宣言は
+    任意の値、`Some("")` は空の値だけ、それ以外は完全一致で照合する (§3.7.5.1)
+  - Event Message box の codec は `moq-codec` の `moq_codec::emsg` にある。`EventMessage` と
+    `EventMessagePresentationTime` (`Delta` が version 0、`Absolute` が version 1) を持ち、`encode_box` で完全な
+    box を組み立て、`decode_box` で先頭の 1 個を解析する
+  - moq-pub は `--emsg-scheme-uri` 指定時に cmaf 映像のキーフレーム Object へ Event Message box を 1 つ生成し、
+    カタログの映像 track に `emsg` を宣言する。`--emsg-value` / `--emsg-data-base64` を省略すると box の
+    `value` と `message_data` は空、catalog の `value` は省略する。version 1、絶対時刻 (track の timescale)、
+    `event_duration` 0、`flags` 0、`id` は 0 から単調増加とする
+  - moq-sub は cmaf Object の `moof` より前の Event Message box を出現順に解析し、実際に配送する Object に
+    ついてだけ `tracing::info!` で英語ログを出す。不正な box は警告して読み飛ばし、media の復号・録画・
+    時刻付けは続ける。`message_data` は長さだけを出す。公開 API のイベントチャネルは未実装であり、カタログの
+    `emsg` による絞り込みもしない
+  - `msf::catalog_builder::build_catalog_json_with_emsg` は `CatalogEmsgParams` で cmaf 映像 track の `emsg` を
+    設定する入口であり、既存の `build_catalog_json` のシグネチャは変えない
 - SAP starting type (§3.7.4)
   - `MsfTrack` と `MsfCloneTrack` に `max_grp_sap_starting_type` / `max_obj_sap_starting_type` (`Option<u64>`) を持つ。JSON のキーは `maxGrpSapStartingType` / `maxObjSapStartingType`
   - 値域は CMSF が定めないため、本実装が §3.4 の MUST (Group は SAP type 1 か 2 で始まる) から決める。`maxGrpSapStartingType` は 1〜2、`maxObjSapStartingType` は 1 以上とする。上限は課さない。SAP type の値域を定める ISO/IEC 14496-12 は `refs/` に無く、根拠のない上限を設けると他の publisher のカタログを丸ごと拒否してしまうためである。§3.8.1 の「0,1,2 or 3」は SAP Type timeline の data の値域であり、このフィールドの値域ではない
@@ -150,21 +172,25 @@ CMSF カタログを参照する URL は MSF の `msf` fragment を使う (§4)�
 
 ### Content Protection (§5)
 
-CENC の signaling を型として扱う。signaling に加えて、ライブ LOCMAF の ClearKey / CENC による暗号化 (moq-pub) と復号 (moq-sub)、保護された cmaf の ClearKey 復号 (moq-sub) を実装済みである。詳細は [docs/drm.md](drm.md) を参照する。
+CENC の signaling を型として扱う。signaling に加えて、ライブ LOCMAF / cmaf の ClearKey / CENC による暗号化
+(moq-pub) と復号 (moq-sub)、保護された cmaf の ClearKey 復号 (moq-sub) を実装済みである。`--input-cmaf` /
+`--input-cmaf-audio` は入力の暗号化をそのまま配信するパススルーであり、配信側での再暗号化は行わない。
+詳細は [docs/drm.md](drm.md) を参照する。
 
 - `MsfCatalog` に `content_protections: Vec<CmsfContentProtection>` を持つ。JSON のキーは `contentProtections`。空のときは出力しない
 - `CmsfContentProtection` は `ref_id` (`refID`) / `default_kids` (`defaultKID`) / `scheme` / `drm_system` (`drmSystem`) を持つ
   - `scheme` は `CmsfScheme` (`Cenc` / `Cbcs`)。CMSF-02 §5.2.1.3 Table 10 の許容値は `cenc` / `cbcs` だけであり、`cbc1` / `cens` は拒否する
   - `defaultKID` は 1 要素以上を要求する (実装判断。要素が無い entry は既定の鍵を 1 つも示さず意味を持たないためである)
   - `refID` はカタログ内で一意でなければならない
-- `CmsfDrmSystem` は `system_id` (`systemID`) / `la_url` (`laURL`) / `cert_url` (`certURL`) / `pssh` を持つ。
-  `laURL` / `certURL` は `CmsfDrmUrl { url, kind }` で、JSON key `type` は Rust の予約語のためフィールド名を
-  `kind` にしている (`MsfInitData` と同じ)。`authzURL` (§5.2.1.4.4) と `robustness` (§5.2.1.4.6) は CMSF-02 で
-  key 名が定義されたが、`CmsfDrmSystem` に持たないため未知 key として扱う
+- `CmsfDrmSystem` は `system_id` (`systemID`) / `la_url` (`laURL`) / `cert_url` (`certURL`) / `authz_url`
+  (`authzURL`) / `pssh` / `robustness` を持つ。`laURL` / `certURL` / `authzURL` は `CmsfDrmUrl { url, kind }` で、
+  JSON key `type` は Rust の予約語のためフィールド名を `kind` にしている (`MsfInitData` と同じ)。
+  `robustness` (§5.2.1.4.6) は DRM システム固有の文字列であり、空文字列を含め値の制約を課さない
 - 値の検証 (decode と完全カタログの encode の両方)
   - `defaultKID` の各要素と `systemID` は `8-4-4-4-12` の 16 進表記であること。大文字小文字は問わない
   - `pssh` は Base64 として decode できること
-  - `refID` と `drmSystem` の `url` は空文字列でないこと (実装判断。空の ID は識別子として意味を持たず、空の URL は取得先を示さないためである)
+  - `refID` と `drmSystem` の `URL` (`laURL` / `certURL` / `authzURL`) は空文字列でないこと (実装判断。空の ID は
+    識別子として意味を持たず、空の URL は取得先を示さないためである)
   - §5.2.1.4.3 の「サーバー証明書を要する DRM (e.g., FairPlay Streaming) では `certURL` が REQUIRED」は、仕様が名指しする FairPlay (`CMSF_FAIRPLAY_SYSTEM_ID`) だけを検査する。他の DRM が証明書を要するかはカタログから判定できない
 - `MsfTrack` と `MsfCloneTrack` に `content_protection_ref_ids: Option<Vec<String>>` (`contentProtectionRefIDs`) を持つ (§5.2.2)
   - key があること自体が Common Encryption で暗号化されていることを表すため、キーなしと空配列を区別する
@@ -176,21 +202,28 @@ CENC の signaling を型として扱う。signaling に加えて、ライブ LO
   - 対象は `tracks` / `publishTracks`、delta の add、packaging を cmaf / locmaf と明示した clone / update、packaging を省略した clone / update である
   - packaging を省略した断片も断片の時点で拒否する。この key は本実装が理解する root field であり、MSF-02 §5 の MUST ignore とは衝突しない。継承の解決後まで key の存在を保持するには公開型にフィールドを足す必要があり、その用途がないためである
   - packaging を明示して cmaf / locmaf 以外とした track では、他の CMSF フィールドと同じく未知フィールドとして無視する
-- delta update の root に `contentProtections` があるカタログは拒否する。§5.2.1 はこれを root field とし、MSF-02 §5.3 は delta update に他の Root Catalog fields を含めることを禁じている
-- `Debug` は `laURL` / `certURL` の `url` と `pssh` の値を伏せ、バイト長だけを表示する。URL は認証トークンを含み得るためで、`connectionURI` / `trackBaseKey` / `authInfo` と同じ扱いである
+- delta update の root に `contentProtections` があるカタログは拒否する。§5.2.1 はこれを root field とし、MSF-02 §5.3 は delta update に他の Root Catalog fields を含めることを禁じている。delta は root の `contentProtections` を持てないため、適用後のカタログは基底カタログの `contentProtections` を `validate_after_delta` で再検証する
+- `Debug` は `laURL` / `certURL` / `authzURL` の `url` と `pssh` の値を伏せ、バイト長だけを表示する。URL は認証トークンを含み得るためで、`connectionURI` / `trackBaseKey` / `authInfo` と同じ扱いである
 
 #### moq-sub の受信側の判断
 
 ライブラリは CENC の signaling を型として扱い、保護された track の購読可否は購読側が決める。moq-sub は次の判断をする。
 
-- 保護された LOCMAF と cmaf の track を購読候補に含める。カタログの `contentProtectionRefIDs` と CMAF Header の `tenc.default_is_protected` の両方が保護を示す track だけを購読し、片方だけが保護を示す track と、`scheme` が `schm.scheme_type` と一致しない track は購読対象から外して英語の警告を 1 回出す。`scheme` の許容値は §5.2.1.3 の `cenc` / `cbcs` だけである
+- 保護された LOCMAF と cmaf の track を購読候補に含める。カタログの `contentProtectionRefIDs` と CMAF Header の
+  `tenc.default_is_protected` の両方が保護を示す track だけを購読し、片方だけが保護を示す track と、
+  `scheme` が `schm.scheme_type` と一致しない track は購読対象から外して英語の警告を 1 回出す。`scheme` の
+  許容値は §5.2.1.3 の `cenc` / `cbcs` だけである。initRef が track-property を指す cmaf の track は、
+  購読の確立後に Track Property の CMAF Header を解析して同じ保護判定を行う
 - LOCMAF と cmaf の track で `encryptionScheme` がある場合は、object-level 暗号化を解除できないため購読対象から外して英語の警告を 1 回出す。平文として扱うのは `encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけである (§5.1)
-- 保護された track は、`--clear-key` で一致する KID の鍵が渡されたときだけ復号して再生する。鍵が無い場合、LOCMAF はデコーダを生成せず、フレームも送出せず、購読と `--mp4` 録画だけを行い、cmaf は再生も録画もできないため次の候補へ進む
+- 保護された track は、`--clear-key` で一致する KID の鍵が渡されたときだけ復号して再生する。鍵が無い場合、LOCMAF はデコーダを生成せず、フレームも送出せず、購読と `--mp4` 録画だけを行い、cmaf は再生も録画もできないため購読せず次の候補へ進む
 - ClearKey の判定は、カタログの `contentProtections` の `drmSystem.systemID` が `CMSF_CLEARKEY_SYSTEM_ID` (`e2719d58-a985-b3c9-781a-b030af78d30e`) であることで行う。PSSH box の Common SystemID (`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) は ClearKey の判定に使わない (§5.4)
 - CMAF Header の `pssh` の systemID が Common SystemID の場合は、カタログの `contentProtections` に同じ値が無くても警告しない。Common SystemID は特定の DRM システムの ID ではなく、任意の DRM システムが共通形式の PSSH を運ぶために使う (§5.4)
 - 復号するときは、`senc` / `saiz` / `saio` から得た per-sample の `iv` / `subsamples` を使って復号してからデコーダへ渡す。`--mp4` 録画は復号せず、暗号化情報を fragmented MP4 の moof にそのまま書き、`tenc` と sample entry (`Encv` / `Enca`) は CMAF Header の stsd をそのまま使う
 - `pssh` は CMAF Header のものだけを init segment に引き継ぐ。複数 track がある場合は box の bytes が同一のものだけを除いた和集合にする。カタログの `pssh` は Base64 文字列であり init segment の box と同一とは限らないため使わない
-- 録画する track に保護されたものが含まれる場合だけ fragmented MP4 にし、含まれない場合は非 fragmented MP4 の経路を変えない。fragmented MP4 に載せられるのは LOCMAF の track だけであり、`loc` または `cmaf` packaging の track が混ざる場合はその track を録画対象から外す
+- 録画する track に保護されたものが含まれる場合だけ fragmented MP4 にし、含まれない場合は非 fragmented MP4 の
+  経路を変えない。fragmented MP4 に載せられるのは CMAF Header の sample entry と per-sample の暗号化情報を
+  持つ LOCMAF と cmaf の track であり、`loc` packaging の track は録画対象から外す。保護された cmaf の
+  track も sample entry (`Encv` / `Enca`)、PSSH、sample の暗号化情報を保持して fragmented MP4 に録画される
 
 #### moq-pub の送信側の判断
 
@@ -214,6 +247,11 @@ publisher は保護された CMAF 映像 / 音声 track の `contentProtections`
 - 映像と音声のどちらも保護されていない入力に DRM のオプション (`--drm-system` / `--drm-la-url` / `--drm-cert-url`) を指定した場合は、警告を 1 回出して無視する。§5.2.2 により暗号化されていない track に `contentProtectionRefIDs` を載せない。`--drm-cert-url` は映像 track にだけ適用するため、映像 track が保護されていなければ音声 track が保護されていても警告して無視する
 - 音声 (`--input-cmaf-audio`) の保護 track も同じ規則で扱う。`enca` は `sinf` の `schm` と `schi.tenc` を持ち、`tenc.default_is_protected` が 1 であることを要求する。内側のコーデックは `sinf.frma` が示す `Opus` / `mp4a` に限る
 - 映像と音声の両方が保護されている場合、root の `contentProtections` は両方の entry を連結したものになる。各 track は自分の entry だけを参照する。同じ DRM システムなら `--drm-la-url` を両方の entry に載せられるが、`--drm-system` を指定せずに 2 つ以上の ClearKey / Widevine のシステムが並ぶ場合は英語のエラーにする (FairPlay はシステム数に数えない)
+- `--packaging locmaf` または `--packaging cmaf` と `--clear-key` を指定すると、live capture、`--input-mp4`、
+  `--input-mp4-reencode` のサンプルを配信側で CENC 暗号化する。cmaf の chunk は `senc` / `saiz` / `saio` を
+  `moof` の `traf` に持ち、sample entry を `encv` / `enca` に置き換え、init segment に ClearKey の PSSH を入れる。
+  カタログには ClearKey の `contentProtections` と track の `contentProtectionRefIDs` を載せる
+- cmaf の暗号化は `--stream-mapping group` / `object` の両方で動作する。`--input-cmaf` / `--input-cmaf-audio` は既にパッケージ済みの入力をパススルーするため `--clear-key` と併用できない。暗号化できるのは ClearKey だけで、映像は VP8 を除く H.264 / H.265 / AV1 / VP9、音声は full-sample 暗号化である
 
 ### SAP Type timeline (§3.8)
 
@@ -232,7 +270,45 @@ SAP Type timeline は Event Timeline の特別な形で、各 Object の SAP typ
 - eventType が `org.ietf.moq.cmsf.sap` の track は `depends` に対象 media track 名ちょうど 1 要素を MUST で持ち、ライブラリは完全カタログと depends を明示した clone / update の断片で検証する (§3.8.2)
 - 圧縮された payload は `decode_event_timeline` で展開してから `MsfEventTimeline` に渡す。変換は timeline 単位で行い、バイト列からの decode は既存の関数に任せる
 - publisher は各 Group の最初の Object に独立した timeline を置く SHOULD がある。2 番目以降の Object に増分更新を置いてもよい (MAY)。media track に `accessibleWindowTime` がある場合、窓の外の Object の record を含めない SHOULD がある (§3.8.3)
-- moq-pub / moq-sub による SAP Type timeline track の発行と購読は実装しない。§3.8.1 の `MSF_EVENT_TIMELINE_HEADER` を送出しない / 無視する規則と、§3.8.3 の更新規則も実装しない
+- 逐次適用の状態型 `CmsfSapTypeTimeline` を持つ。`apply_independent` / `apply_incremental` は payload だけを適用し、
+  `apply_object` は timeline track の Object Location から適用する。`apply_object` は Object ID 0 を independent、
+  2 番目以降を incremental として扱い、適用済みの最新 Group より前の Object と重複・逆順の Object は
+  `CmsfSapTypeTimelineOutcome::Ignored` にし、成功時は `Replaced` / `IncrementalApplied` を返す。incremental の
+  record は既存の最大 Location より後でなければならない。失敗時は record 列と適用済み Location を変更しない。
+  `accessibleWindowTime` による record の除外は呼び出し側の責務である
+- `msf::selection::select_event_timeline_track` は eventType と対象 media track 名から event timeline track を選び、
+  `select_sap_type_timeline_track` は SAP Type timeline 用の wrapper である。`msf::catalog_builder::EventTimelineTrackParams` と
+  `build_catalog_json_with_event_timelines` は event timeline track を含むカタログを組み立てる。SAP Type timeline では
+  `event_type` に `CMSF_SAP_TYPE_EVENT_TYPE`、`depends` に対象 media track 名 1 要素を渡す
+- `MSF_EVENT_TIMELINE_HEADER` Track property の accessor はあるが、ライブラリは header の内容を解釈しない。
+  moq-pub も header を設定せず、moq-sub も読まない
+- moq-pub は `--sap-timeline` で cmaf 映像の SAP Type timeline track を発行する。`--packaging cmaf` かつ映像有効時だけ
+  受理し、`--input-cmaf` / `--input-cmaf-audio`、loc / locmaf、`--no-video` ではエラーになる。固定 track 名
+  `sap-timeline` (映像 track 名が `sap-timeline` の場合は衝突エラー)、Track Alias 3 を使う。カタログには
+  `packaging=eventtimeline`、`eventType=CMSF_SAP_TYPE_EVENT_TYPE`、`depends=[映像 track 名]`、`isLive=true` の
+  track を追加する。映像・音声・カタログと合わせて 4 track になる (音声無効時は 3 track)。`--emsg-*`、`--clear-key`、
+  `--stream-mapping group` / `object` と併用でき、カタログは
+  `build_catalog_json_with_event_timelines_and_emsg` で emsg と同時に組み立てる
+- moq-pub は cmaf 映像の各 Object と同じ Group ID / Object ID で timeline Object を 1 つ生成する。Object ID 0 は
+  independent timeline (record 1 件)、Object ID 1 以降は incremental update (record 1 件) であり、record は Group
+  先頭 Object が SAP type 1、それ以降が SAP type 0、`time_ms` は Object の timestamp を track の timescale から
+  ミリ秒へ floor 換算した値である。timeline Object は Subgroup ID 0 の 1 本の stream で送り、PUBLISH、受信 SUBSCRIBE、
+  FETCH、FILL fetch、media_cache、shutdown、PUBLISH_DONE、GOAWAY migration (session / request) の経路に載せる。
+  Track Properties は `MAX_CACHE_DURATION` を告知する。timeline track は暗号化対象外であり、`--clear-key` は映像・
+  音声の cmaf Object だけを暗号化する
+- moq-pub の SAP Type timeline は Group の途中で stream を開き直さない。GOAWAY migration 後は次の Group の先頭から
+  再開する。session 全体の GOAWAY migration は配管を実装しているが SAP timeline 固有の session migration の実 stream
+  テストは無く、request 単位の GOAWAY migration は実 stream テストで確認している
+- moq-sub は映像 track を選んだあと、その track 名を `depends` に持つ SAP Type timeline track を
+  `select_sap_type_timeline_track` で探して namespace を解決し、自動で SUBSCRIBE する。映像 track を選ばない場合は
+  購読しない。timeline Object は Track Property の `MSF_COMPRESSION` に従って `decode_event_timeline` で decode し、
+  `CmsfSapTypeTimeline::apply_object` で適用する。成功時は `tracing::info!`、解析・検証失敗は警告、古い Group・重複・
+  逆順は debug ログを出す。record 列は `SapTimelineState` に保持するが再生には使わず、公開 API やイベントチャネルは
+  追加していない。`MSF_EVENT_TIMELINE_HEADER` は読まず、SAP timeline の datagram は無視し、明示 FETCH も発行しない
+- moq-sub は timeline の購読に失敗しても、または `MSF_COMPRESSION` が不正でも、警告を出して SAP timeline なしで
+  映像 / 音声の再生を続ける。移行時は record を保持したまま最後に受信した Location から再購読し、incremental を
+  追加する。独立 timeline を受け取っていない空状態でも Object ID 1 以上の incremental を適用し、途中参加では購読前の
+  timeline を取得しない
 
 ### cmaf packaging の配信 (§3.1 / §3.2 / §3.3 / §3.4 / §3.5 / §3.6 / §3.7.2 / §3.7.3 / §3.7.5)
 
@@ -247,7 +323,21 @@ moq-pub は `--packaging cmaf` で cmaf packaging の track を配信する。
   載せない。映像 track は `packagingMetadata` に `streamMapping` を明示し、音声 track は既定の group として
   `packagingMetadata` を載せない (§3.5 / §3.7.3)。
 - `--stream-mapping` で `group` / `object` を選べる (既定は group)。`--packaging cmaf` と併用でき、object モードでは PUBLISH と受信 SUBSCRIBE の両方で 1 Object = 1 Subgroup (Subgroup ID = Object ID) として送る。音声は常に group で、datagram を使わず subgroup で送る。
-- `emsg` フィールドは出力せず、Event Message box も生成しない (§3.7.5)。multi-variant track switching は実装しない (§3.6)。
+- `--clear-key` を指定すると cmaf の映像 / 音声を ClearKey で暗号化して配信する。対象は live capture、
+  `--input-mp4`、`--input-mp4-reencode` であり、`--input-cmaf` / `--input-cmaf-audio` はパススルーのため
+  併用できない。cmaf chunk の `traf` に `senc` / `saiz` / `saio` を出力し、sample entry を `encv` / `enca`、
+  init segment に ClearKey の PSSH、カタログに `contentProtections` と `contentProtectionRefIDs` を載せる。
+  `--stream-mapping group` / `object` の両方で動作する
+- `--emsg-scheme-uri` を指定すると、cmaf 映像のキーフレーム Object に Event Message box を 1 つ生成し、
+  カタログの映像 track に `emsg` を宣言する (§3.7.5)。`--emsg-value` は省略でき、その場合 box の `value` は
+  空、カタログの `value` は省略して任意の value に一致する宣言になる。`--emsg-data-base64` は `message_data` に
+  なり、省略時は空である。box は version 1、絶対時刻 (track の timescale)、`event_duration` 0、`flags` 0、
+  `id` は track 内で 0 から単調増加とする。chunk 内の順序は `emsg` → `prft` (live capture のみ) → `moof` →
+  `mdat` である。`--emsg-scheme-uri` は `--input-cmaf` / `--input-cmaf-audio`、cmaf 以外の packaging、
+  `--no-video` では指定できない
+- `--sap-timeline` を指定すると、cmaf 映像の各 Object に対応する SAP Type timeline track を追加して配信する。
+  詳細と制限は「SAP Type timeline」節を参照する
+- multi-variant track switching は moq-pub / moq-sub が実装しない (§3.6)。`keyframeSpacing` は `msf::variant::validate_multi_variant_packaging` が正値と Group 内の Object 数一致を検証するが、altGroup 内の Object の media duration 一致は検証しない
 - tfdt は live capture では capture の Unix epoch マイクロ秒 (timescale 1,000,000)、`--input-mp4` / `--input-mp4-reencode` では入力 track のメディア時刻 (入力 track の timescale) とする。track ごとに tfdt を逆行させない。live capture の chunk は tfdt を `media_time` とした `prft` を `moof` の前に置く (「prft による壁時計の時刻」を参照)。
 - カタログは、配信する track の最初の sample が揃うまで送らない。初期化に必要な sample entry がその時点で決まるためである。それまでの sample は保持し、保持量が上限を超えたらメディアを公開せずにエラーにする。
 - カタログの確定前に届いた SUBSCRIBE は処理し、メディアの FETCH には INVALID_RANGE を返す (MoQT-23 §3.2)。確定後も、完全カタログの初回送出が完了するまではメディアの Object を採番・送出しない。
@@ -262,12 +352,26 @@ moq-sub は cmaf packaging の映像 / 音声 track を購読し、デコード�
 - group mapping では 1 Group = 1 Subgroup (Subgroup 0) を受信する。group mapping で 1 Group を複数の Subgroup に
   分ける publisher には対応しない。moq-sub の group 経路は stream ごとに復号器を作るため、Subgroup をまたぐ参照が
   切れる。object mapping の映像では 1 Object = 1 Subgroup (Subgroup ID = Object ID) を受信し、Group 内の Subgroup の
-  到着順を並べ替えて 1 つの復号器へ流す (§3.5)。cmaf の音声の object mapping には対応せず、英語の警告を残して
-  次の候補へ進む。
-- initData は inline の entry だけから CMAF Header を取り出す。initRef が track-property を指す cmaf の track は英語の警告を残して次の候補へ進む。CMSF-02 §3.1 は track-property も許すが、moq-sub の CMAF Header 取得経路は inline だけに対応する。
+  到着順を並べ替えて 1 つの復号器へ流す (§3.5)。cmaf の音声も group / object の両方を受信し、object では
+  Group 内の Subgroup の到着順を Object ID 順に並べ替えて音声を配送する。途中参加で Object 0 が無い場合は、
+  届いた Object を 20 ms の期限まで保留してから Object ID 順に流す。Group が切り替わったときは旧 Group の保留を
+  先に流し、重複・stale の Object は破棄する。
+- initData は inline の entry と track-property の entry の両方から CMAF Header を取り出す。track-property では
+  購読の確立後に SUBSCRIBE_OK の Track Property (video は 0x0D、audio は 0x0F) から CMAF Header を取得し、
+  保護判定 (`contentProtectionRefIDs` / `tenc` / `encryptionScheme`) と解像度の補完を行う。Track Property の
+  欠落・不正、CMAF Header の不正、保護判定や解像度補完の失敗時は購読をキャンセルし、英語の警告を残して同じ
+  カタログの次の候補へ進む。inline の cmaf は従来どおりカタログの initDataList から解決する
 - 表示時刻は、`prft` を読んでいない track では sample の DTS を init segment の `mdhd` の timescale でマイクロ秒に換算したメディア時刻とする。catalog の `timescale` は使わない。`prft` を読んだ track では `prft` の対応で壁時計へ換算する (「prft による壁時計の時刻」を参照)。
 - composition time offset (B フレーム) は対応範囲外である。0 でない sample を検出したら、その track を対応外にして以後の Object を破棄する。B フレームは CMSF の違反ではないため、session は閉じない。
 - `streamMapping` は cmaf でも解釈し、`group` / `object` の両方を受信する。キーが無い場合は group とする (§3.5 / §3.7.3)。
+- cmaf Object の `moof` より前の Event Message box (`emsg`) を `moq_codec::emsg` で解析し、出現順に保持する。
+  1 つの組に複数の `emsg` を置ける。不正な box は警告して読み飛ばし、media の復号・録画・時刻付けは続ける。
+  実際に配送する Object についてだけ `tracing::info!` で英語ログを出し、購読境界以下・重複・stale・復号順で
+  skip した Object では出さない。対象は group / object モードの映像、group / object / datagram の音声、
+  映像の FETCH 応答である。ログには track、Group ID、Object ID、`scheme_id_uri`、`value`、`timescale`、
+  presentation time の種別 (`delta` / `absolute`) と値、`id`、`message_data_len` を含め、`message_data` の内容は
+  出さない。公開 API のイベントチャネルは未実装であり、受信イベントはログでのみ観測できる。カタログの
+  `emsg` によるイベントの絞り込みもしない
 - `contentProtectionRefIDs` を持つ cmaf の track も購読候補にする。`--clear-key` に `tenc.default_KID` と一致する
   KID の鍵があり、scheme が `cenc` のときだけ sample を復号して再生する。ClearKey の判定はカタログの
   `contentProtections` の systemID が `CMSF_CLEARKEY_SYSTEM_ID` (`e2719d58-a985-b3c9-781a-b030af78d30e`) である
@@ -275,7 +379,12 @@ moq-sub は cmaf packaging の映像 / 音声 track を購読し、デコード�
   cmaf は再生も録画もできないため次の候補へ進む。保護された locmaf の track は鍵が無くても暗号化されたまま録画
   できるため候補に残す (§5.2.2 / §5.3)。
 - LOCMAF と cmaf の track で `encryptionScheme` がある場合は、object-level 暗号化を解除できないため購読対象から外して英語の警告を 1 回出す。平文として扱うのは `encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけである (§5.1)。
-- CMSF-02 §3.5 はこの版で cmaf Object の datagram 配送を定義しない。moq-sub は cmaf の音声について subgroup stream と datagram の両方を受信する。映像の datagram には対応しない。
+- CMSF-02 §3.5 はこの版で cmaf Object の datagram 配送を定義しない。moq-sub は group mapping の cmaf 音声に
+  ついて subgroup stream と datagram の両方を受信する。object mapping の cmaf 音声では、datagram を Subgroup
+  stream の並べ替えに混ぜないため無視し、英語の警告を alias ごとに 1 回出す。映像の datagram には対応しない
+- 保護された cmaf の track も fragmented MP4 に録画される。sample entry (`Encv` / `Enca`)、PSSH、
+  sample の暗号化情報を保持する。cmaf の録画は保護 track を含む場合 fragmented MP4、含まない場合
+  非 fragmented MP4 になる
 
 ### prft による壁時計の時刻 (§3.3 / ISO/IEC 14496-12 §8.16.5)
 
@@ -291,16 +400,23 @@ cmaf の `tfdt` は media time であり、それ自体には壁時計の情報�
 
 ### 実装しない CMSF の項目
 
-- `authzURL` (§5.2.1.4.4 Authorization URL) と `robustness` (§5.2.1.4.6 Robustness) は CMSF-02 で JSON key 名が定義されたが、`CmsfDrmSystem` に持たず実装しない。decode では未知 key として無視する
 - ClearKey (§5.4) の `laURL` は SHOULD である。サーバーが EME ClearKey を実装しているかはカタログから判定できないため検証しない
-- ClearKey (§5.4) の version 1 の PSSH は、PSSH box の version を読むのに ISO BMFF の解析が要るため検証しない
+- ClearKey (§5.4) の version 1 の PSSH は、PSSH box の version を読むのに ISO BMFF の解析が要るためコアでは検証しない。moq-pub は ClearKey の PSSH を version 1 で生成する
 - §5.3 の protection scheme specific data (CMAF Header に `sinf` / `schm` / `schi` / `tenc` を含める MUST) は、CMAF Header が inline / track-property のどちらで運ばれても、コアでは同じ理由で検証しない。moq-sub の受信側は CMAF Header を解析して検証する
-- SAP Type timeline (§3.8) は record 変換と `depends` の catalog 要件まで実装するが、moq-pub / moq-sub は track を発行・購読しない。§3.8.1 の `MSF_EVENT_TIMELINE_HEADER` の規則と、§3.8.3 の独立 timeline / 増分更新 / `accessibleWindowTime` の窓の規則は実装しない
-- `emsg` (§3.7.5) はカタログの track フィールドとして型と検証を実装するが、moq-pub は Event Message box を生成せず `emsg` を出さない。moq-sub は Event Message box を解析せず、`emsg` を track 選択に使わない
-- multi-variant track switching (§3.6) は `msf::variant` の検証と switch point 判定があるが、moq-pub / moq-sub は multi-variant の配信・切替を実装しない。`keyframeSpacing` が Group 内の Object 数であること、各 Group がちょうどその数の Object を持つこと、altGroup 内の全 Object の media duration が同じことは catalog から検証しない
-- cmaf の initRef が track-property を指す track はコアのカタログ検証を通るが、moq-pub は CMAF Header を inline で送り、moq-sub も inline だけを読む。moq-sub は track-property を指す cmaf の track を購読せず、次の候補へ進む
-- cmaf の音声の `streamMapping=object` は moq-sub が未対応であり、次の候補へ進む
-- cmaf / locmaf の track で `encryptionScheme` がある場合は、moq-sub が object-level 暗号化を解除できないため購読対象から外す。平文として扱うのは `encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけである (§5.1)
+- SAP Type timeline (§3.8) は moq-pub の `--sap-timeline` による発行と moq-sub による自動購読まで実装するが、受信した
+  record は再生・表示に使わず、公開 API やイベントチャネルへも出さない。`MSF_EVENT_TIMELINE_HEADER` の内容は
+  ライブラリが解釈せず、`accessibleWindowTime` の窓による record 除外も呼び出し側の責務のままである
+- `emsg` (§3.7.5) はカタログの track フィールド、`CmsfEmsg::matches`、Event Message box の codec を実装する。
+  moq-pub は cmaf 映像のキーフレーム Object にだけ Event Message box を生成し、音声の Object や任意のイベントには
+  対応しない。moq-sub は受信した Event Message box をログに出すだけで、利用者向けのイベントチャネル API を
+  持たない
+- multi-variant track switching (§3.6) は `msf::variant` の検証と switch point 判定があるが、moq-pub / moq-sub は
+  multi-variant の配信・切替を実装しない。`validate_multi_variant_packaging` は `keyframeSpacing` > 0 と各 Group の
+  Object 数 = `keyframeSpacing` を入力メタデータから検証する。altGroup 内の全 Object の media duration 一致は、
+  入力メタデータにも catalog にも Object の media duration が無いため検証しない
+- cmaf / locmaf の track で `encryptionScheme` がある場合は、moq-sub が object-level 暗号化を解除できないため
+  購読対象から外す。平文として扱うのは `encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけである
+  (§5.1)。moq-pub は `encryptionScheme` を出力せず、ClearKey による Common Encryption だけに対応する
 - ClearKey は試験と開発の用途に限り、商用の content protection には使わない (§8)
 
 ### ライブラリが検証しない CMSF の規則
@@ -312,8 +428,9 @@ cmaf の `tfdt` は media time であり、それ自体には壁時計の情報�
 - §3.3 の Object Packaging：Object が moof と mdat を持ち、単一 track であること
 - §3.4 の Group Packaging：Group が SAP type 1 か 2 で始まり、Group 境界が CMAF Fragment 境界に揃うこと
 - §3.5 の group mapping で Subgroup 0 に置く SHOULD、object mapping で Subgroup ID を Object ID と一致させること、mapping ごとに altGroup を分けること
-- §3.6 の keyframeSpacing と Group 内 Object 数の一致、altGroup 内の Object の media duration の一致
-- §3.8.1 の T_SAP の値の正しさ、§3.8.3 の timeline の更新規則
+- §3.6 の altGroup 内の Object の media duration の一致 (Object 数と `keyframeSpacing` の一致は `validate_multi_variant_packaging` が入力メタデータから検証する)
+- §3.8.1 の T_SAP の値の正しさ、§3.8.3 の更新規則のうち `accessibleWindowTime` の窓による record 除外
+  (更新規則の逐次適用は `CmsfSapTypeTimeline` が担い、moq-sub が受信時に適用する)
 - §5.1 の `encryptionScheme` が Common Encryption の signaling に使われていないこと
 
 ## LOCMAF
@@ -442,4 +559,4 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 ## 未対応
 
 - §9 / §10 (Log / Metrics track)：payload codec (`msf::log` / `msf::metrics`) は実装済み。publishTracks への配置、role の MUST ペア検証、example への統合は未実装
-- §4.4 (Content protection and encryption)：catalog の signaling と、ライブ LOCMAF の ClearKey / CENC による暗号化と復号、保護された cmaf の ClearKey 復号を実装済みである。未実装なのは `cbcs`、VP8 の暗号化、cmaf の暗号化、ブラウザ EME、ライセンスサーバーである
+- §4.4 (Content protection and encryption)：catalog の signaling と、ライブ LOCMAF / cmaf の ClearKey / CENC による暗号化 (moq-pub) と復号 (moq-sub) を実装済みである。moq-pub の cmaf 暗号化は ClearKey 限定で、映像は VP8 を除く H.264 / H.265 / AV1 / VP9、音声は full-sample である。未実装なのは `cbcs`、VP8 の暗号化、ブラウザ EME、ライセンスサーバーである

@@ -13,10 +13,12 @@ use super::*;
 pub(super) fn reset_targets_open_subgroup(
     current_video_writer: Option<&SubgroupWriter>,
     current_audio_writer: Option<&SubgroupWriter>,
+    current_sap_timeline_writer: Option<&SubgroupWriter>,
     stream_id: DataStreamId,
 ) -> bool {
     current_video_writer.is_some_and(|writer| writer.stream_id() == stream_id)
         || current_audio_writer.is_some_and(|writer| writer.stream_id() == stream_id)
+        || current_sap_timeline_writer.is_some_and(|writer| writer.stream_id() == stream_id)
 }
 
 /// Session が指示した data stream の reset を I/O 層として実施する
@@ -32,6 +34,7 @@ pub(super) fn reset_targets_open_subgroup(
 pub(super) async fn reset_open_subgroup_stream(
     current_video_writer: &mut Option<SubgroupWriter>,
     current_audio_writer: &mut Option<SubgroupWriter>,
+    current_sap_timeline_writer: &mut Option<SubgroupWriter>,
     stream_id: DataStreamId,
     error_code: u64,
     reliable_size: Option<u64>,
@@ -43,6 +46,7 @@ pub(super) async fn reset_open_subgroup_stream(
     let applies = reset_targets_open_subgroup(
         current_video_writer.as_ref(),
         current_audio_writer.as_ref(),
+        current_sap_timeline_writer.as_ref(),
         stream_id,
     );
     if !applies {
@@ -57,8 +61,13 @@ pub(super) async fn reset_open_subgroup_stream(
         .is_some_and(|writer| writer.stream_id() == stream_id)
     {
         current_video_writer.take()
-    } else {
+    } else if current_audio_writer
+        .as_ref()
+        .is_some_and(|writer| writer.stream_id() == stream_id)
+    {
         current_audio_writer.take()
+    } else {
+        current_sap_timeline_writer.take()
     }
     .expect("applies is true only when an open subgroup stream matches");
     match writer
@@ -398,6 +407,7 @@ pub(super) async fn handle_publisher_session_event(
             reset_open_subgroup_stream(
                 context.current_video_writer,
                 context.current_audio_writer,
+                context.current_sap_timeline_writer,
                 stream_id,
                 error_code,
                 reliable_size,
@@ -443,6 +453,7 @@ pub(super) async fn handle_notable_event(
         started_video_group_id: &mut *state.started_video_group_id,
         current_video_writer: &mut *state.current_video_writer,
         current_audio_writer: &mut *state.current_audio_writer,
+        current_sap_timeline_writer: &mut *state.current_sap_timeline_writer,
         locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
         peer_subscriptions: &mut *state.peer_subscriptions,
         next_peer_alias: &mut *state.next_peer_alias,
@@ -456,11 +467,13 @@ pub(super) async fn handle_notable_event(
         migrating_tracks: &mut *state.migrating_tracks,
         video_publish_target: &mut *state.video_publish_target,
         audio_publish_target: &mut *state.audio_publish_target,
+        sap_timeline_publish_target: &mut *state.sap_timeline_publish_target,
         catalog_publish_target: &mut *state.catalog_publish_target,
         migration_limiter: &mut *state.migration_limiter,
         catalog_request_id: &mut *state.catalog_request_id,
         audio_request_id: &mut *state.audio_request_id,
         video_request_id: &mut *state.video_request_id,
+        sap_timeline_request_id: &mut *state.sap_timeline_request_id,
         data_plane: &mut *state.data_plane,
         client: &mut *state.client,
         migration_rx: &mut *state.migration_rx,

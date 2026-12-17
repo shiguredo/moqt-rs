@@ -7,6 +7,7 @@ pub(super) struct RequestMigrationContext<'a> {
     pub(super) catalog: &'a mut CatalogState,
     pub(super) current_video_writer: &'a mut Option<SubgroupWriter>,
     pub(super) current_audio_writer: &'a mut Option<SubgroupWriter>,
+    pub(super) current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
     pub(super) locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     pub(super) peer_subscriptions: &'a mut Vec<PeerSubscription>,
     pub(super) gop_tracker: &'a mut GopTracker,
@@ -15,10 +16,12 @@ pub(super) struct RequestMigrationContext<'a> {
     pub(super) migrating_tracks: &'a mut Vec<PublishTrack>,
     pub(super) video_publish_target: &'a mut Option<PublishTarget>,
     pub(super) audio_publish_target: &'a mut Option<PublishTarget>,
+    pub(super) sap_timeline_publish_target: &'a mut Option<PublishTarget>,
     pub(super) catalog_publish_target: &'a mut Option<PublishTarget>,
     pub(super) catalog_request_id: &'a mut u64,
     pub(super) audio_request_id: &'a mut Option<u64>,
     pub(super) video_request_id: &'a mut Option<u64>,
+    pub(super) sap_timeline_request_id: &'a mut Option<u64>,
     pub(super) data_plane: &'a mut DataPlaneHandle,
     pub(super) client: &'a mut MoqtClient,
     pub(super) audio_config_sent: &'a mut bool,
@@ -34,6 +37,7 @@ pub(super) async fn handle_request_migration_event(
         catalog: &mut *state.catalog,
         current_video_writer: &mut *state.current_video_writer,
         current_audio_writer: &mut *state.current_audio_writer,
+        current_sap_timeline_writer: &mut *state.current_sap_timeline_writer,
         locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
         peer_subscriptions: &mut *state.peer_subscriptions,
         gop_tracker: &mut *state.gop_tracker,
@@ -42,10 +46,12 @@ pub(super) async fn handle_request_migration_event(
         migrating_tracks: &mut *state.migrating_tracks,
         video_publish_target: &mut *state.video_publish_target,
         audio_publish_target: &mut *state.audio_publish_target,
+        sap_timeline_publish_target: &mut *state.sap_timeline_publish_target,
         catalog_publish_target: &mut *state.catalog_publish_target,
         catalog_request_id: &mut *state.catalog_request_id,
         audio_request_id: &mut *state.audio_request_id,
         video_request_id: &mut *state.video_request_id,
+        sap_timeline_request_id: &mut *state.sap_timeline_request_id,
         data_plane: &mut *state.data_plane,
         client: &mut *state.client,
         audio_config_sent: &mut *state.audio_config_sent,
@@ -142,6 +148,16 @@ pub(super) async fn handle_migrated_request(
         PublishTrack::Audio => {
             handle_migrated_audio(context, old_request_id, new_request_id, handle, data_plane)
                 .await;
+        }
+        PublishTrack::SapTimeline => {
+            handle_migrated_sap_timeline(
+                context,
+                old_request_id,
+                new_request_id,
+                handle,
+                data_plane,
+            )
+            .await;
         }
         PublishTrack::Catalog => {
             handle_migrated_catalog(context, old_request_id, new_request_id, handle, data_plane)
@@ -267,6 +283,35 @@ pub(super) async fn handle_migrated_catalog(
             );
         }
     }
+}
+
+/// SAP Type timeline track の PUBLISH を side session へ移す
+pub(super) async fn handle_migrated_sap_timeline(
+    context: &mut RequestMigrationContext<'_>,
+    old_request_id: u64,
+    new_request_id: u64,
+    migrated_handle: StreamHandle,
+    migrated_data_plane: DataPlaneHandle,
+) {
+    // open 中の subgroup stream が残っていると PUBLISH_DONE が拒否されるため (§9.9)、
+    // 先に writer を終端する。timeline は次の Group の先頭 Object から開き直す
+    if let Some(writer) = context.current_sap_timeline_writer.take() {
+        let start_location = context
+            .sap_timeline_request_id
+            .and_then(|request_id| context.client.subscription_filter_start(request_id));
+        if let Err(e) = writer.finish(start_location).await {
+            tracing::debug!(
+                "Failed to finish the outgoing SAP Type timeline subgroup stream after a request migration: {e}"
+            );
+        }
+    }
+    send_publish_done_best_effort(context.client, old_request_id, "sap timeline").await;
+    *context.sap_timeline_request_id = Some(new_request_id);
+    *context.sap_timeline_publish_target = Some(PublishTarget {
+        old_request_id,
+        handle: migrated_handle,
+        data_plane: migrated_data_plane,
+    });
 }
 
 /// side session が終了したときの処理
@@ -653,6 +698,9 @@ pub(super) async fn reissue_publish_on_side_session(
             }
             PublishTrack::Audio => {
                 publish_audio_track(client, &request.config, &request.namespace).await
+            }
+            PublishTrack::SapTimeline => {
+                publish_sap_timeline_track(client, &request.config, &request.namespace).await
             }
             PublishTrack::Catalog => publish_catalog_track(client, &request.namespace).await,
             // 移行の対象は PUBLISH した track だけである。main ループは Unknown を

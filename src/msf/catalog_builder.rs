@@ -22,8 +22,9 @@ use crate::error::MessageError;
 use crate::loc::{PROP_AUDIO_CONFIG, PROP_VIDEO_CONFIG};
 use crate::locmaf::LOCMAF_VERSION;
 use crate::msf::{
-    CmsfContentProtection, MSF_VERSION, MsfAuthInfo, MsfCatalog, MsfCatalogDocument,
-    MsfCompression, MsfInitData, MsfInitDataKind, MsfPackaging, MsfTrack, StreamMapping,
+    CmsfContentProtection, CmsfEmsg, MSF_VERSION, MsfAuthInfo, MsfCatalog, MsfCatalogDocument,
+    MsfCompression, MsfDependency, MsfInitData, MsfInitDataKind, MsfPackaging, MsfTrack,
+    StreamMapping,
 };
 use base64ct::{Base64, Encoding};
 
@@ -149,6 +150,56 @@ pub struct AudioTrackParams<'a> {
     pub content_protection_ref_ids: Option<Vec<String>>,
 }
 
+/// cmaf の映像 track に載せる Event Message の宣言
+///
+/// draft-ietf-moq-cmsf-02 §3.7.5 (Event messages): cmaf の track は `emsg` に
+/// `schemeIdUri` と任意の `value` を持つ entry を宣言し、track が運び得る Event Message
+/// box の `scheme_id_uri` と `value` を購読者へ示す。この builder は映像 track に 1 entry
+/// だけを載せる。
+#[derive(Debug, Clone, Copy)]
+pub struct CatalogEmsgParams<'a> {
+    /// Event Message box の `scheme_id_uri` と照合する `schemeIdUri`
+    pub scheme_id_uri: &'a str,
+    /// Event Message box の `value` と照合する `value`
+    ///
+    /// `None` は任意の `value` に一致する entry としてカタログに書かれる。
+    pub value: Option<&'a str>,
+}
+
+/// イベントタイムライン track の catalog 情報
+///
+/// draft-ietf-moq-msf-02 §8.3 (Event Timeline Catalog requirements): event timeline track は
+/// `packaging` を `eventtimeline` にし、`eventType` で data の構造を宣言する。timeline が
+/// media track を参照する場合は `depends` にその track を列挙する。
+///
+/// draft-ietf-moq-cmsf-02 §3.8.2 (SAP Type timeline catalog requirements): SAP Type timeline
+/// track は `eventType` を `CMSF_SAP_TYPE_EVENT_TYPE` にし、`depends` に対象 media track 名
+/// ちょうど 1 要素を持たなければならない。この場合は `event_type` に
+/// `CMSF_SAP_TYPE_EVENT_TYPE` を、`depends` に `[MsfDependency::TrackName(media_track_name)]`
+/// を渡す。
+///
+/// event timeline track には codec / role / initRef を載せない。`targetLatency` と
+/// `renderGroup` もこの構造体からは設定しない。
+pub struct EventTimelineTrackParams<'a> {
+    /// イベントタイムライン track の名前
+    pub track_name: &'a str,
+    /// イベントタイムライン track の namespace
+    pub namespace: &'a str,
+    /// イベントの type と data の構造を示す `eventType`
+    pub event_type: &'a str,
+    /// timeline が参照する track の依存関係
+    ///
+    /// SAP Type timeline では対象 media track 名 1 要素だけを渡す。event timeline の
+    /// `depends` は media timeline を参照する場合に必要であり (MSF-02 §8.3)、
+    /// 参照しない event timeline では空でもよい。
+    pub depends: &'a [MsfDependency],
+    /// live 配信の track か
+    ///
+    /// `MsfTrack::is_live` にそのまま使う。SAP Type timeline を VOD 用に作る場合は `false` に
+    /// できる。
+    pub is_live: bool,
+}
+
 /// publisher が音声・映像の両トラックへ共通で載せる同期用のメタデータ
 ///
 /// 音声と映像を同じ時間軸で再生するため、両トラックへ同じ値を載せる。
@@ -205,6 +256,44 @@ fn build_catalog(
     auth_info: Option<&[MsfAuthInfo]>,
     content_protections: &[CmsfContentProtection],
 ) -> Result<MsfCatalogDocument, MessageError> {
+    build_catalog_with_event_timelines_and_emsg(
+        video,
+        audio,
+        &[],
+        sync,
+        auth_info,
+        content_protections,
+        None,
+    )
+}
+
+/// video / audio / event timeline のパラメータから MSF カタログを構築する
+///
+/// event timeline track は video / audio の後に `tracks` へ追加する。video / audio も
+/// event timeline も 1 つも指定されない場合はエラーを返す。
+///
+/// `auth_info` は track 単位のフィールドのため、event timeline track を含む全ての track に
+/// 同じ値を載せる (draft-ietf-moq-msf-02 §5.2.42 (Authorization Info))。
+/// event timeline track の catalog 要件は MSF-02 §8.3 (Event Timeline Catalog requirements) と
+/// CMSF-02 §3.8.2 (SAP Type timeline catalog requirements) が定める。builder は
+/// `packaging` を `eventtimeline` にし、codec / role / initRef を載せずに track を組み立て、
+/// 最終的な検証は `MsfCatalogDocument::encode` が行う。
+/// `emsg` を指定したときは cmaf の映像 track にだけ `emsg` の宣言を載せる。cmaf 以外の
+/// 映像 track または映像 track の無いカタログではエラーを返す。
+fn build_catalog_with_event_timelines_and_emsg(
+    video: Option<&VideoTrackParams<'_>>,
+    audio: Option<&AudioTrackParams<'_>>,
+    event_timelines: &[EventTimelineTrackParams<'_>],
+    sync: CatalogSyncParams,
+    auth_info: Option<&[MsfAuthInfo]>,
+    content_protections: &[CmsfContentProtection],
+    emsg: Option<CatalogEmsgParams<'_>>,
+) -> Result<MsfCatalogDocument, MessageError> {
+    if emsg.is_some() && video.is_none() {
+        return Err(MessageError::InvalidCatalog(
+            "emsg requires a video track".to_string(),
+        ));
+    }
     let mut tracks = Vec::new();
     // draft-ietf-moq-msf-02 §12.2 (Initialization properties): 初期化データを Object property で
     // 送る track は、type `object-property` の initDataList entry を指す initRef を持たなければ
@@ -213,6 +302,12 @@ fn build_catalog(
     let mut init_data_list = Vec::new();
 
     if let Some(v) = video {
+        if emsg.is_some() && !matches!(v.packaging, MsfPackaging::Cmaf) {
+            return Err(MessageError::InvalidCatalog(format!(
+                "track '{}' MUST use packaging 'cmaf' when emsg is declared",
+                v.track_name
+            )));
+        }
         let mut track = MsfTrack::new(v.track_name.to_string(), v.packaging, true);
         track.namespace = Some(v.namespace.to_string());
         // draft-ietf-moq-msf-02 §5.2.7 (Track role) Table 10 の予約 role を載せる。
@@ -286,6 +381,12 @@ fn build_catalog(
                 })?;
                 track.init_ref = Some(VIDEO_INIT_DATA_ID.to_string());
                 init_data_list.push(inline_init_data(VIDEO_INIT_DATA_ID, init_segment));
+                if let Some(emsg) = emsg {
+                    track.emsg = Some(vec![CmsfEmsg {
+                        scheme_id_uri: emsg.scheme_id_uri.to_string(),
+                        value: emsg.value.map(str::to_string),
+                    }]);
+                }
             }
             other => {
                 return Err(MessageError::InvalidCatalog(format!(
@@ -359,6 +460,19 @@ fn build_catalog(
         tracks.push(track);
     }
 
+    for event_timeline in event_timelines {
+        let mut track = MsfTrack::new(
+            event_timeline.track_name.to_string(),
+            MsfPackaging::EventTimeline,
+            event_timeline.is_live,
+        );
+        track.namespace = Some(event_timeline.namespace.to_string());
+        track.event_type = Some(event_timeline.event_type.to_string());
+        track.depends = event_timeline.depends.to_vec();
+        track.auth_info = auth_info.map(|infos| infos.to_vec());
+        tracks.push(track);
+    }
+
     if tracks.is_empty() {
         return Err(MessageError::InvalidCatalog(
             "catalog must contain at least one track".to_string(),
@@ -409,6 +523,8 @@ fn inline_init_data(id: &str, init_segment: &[u8]) -> MsfInitData {
 /// (draft-ietf-moq-msf-02 §5.2.42 (Authorization Info) / §5.2.43 (Token Delivery via URI))。
 /// `content_protections` はカタログ root に載せる Content Protection であり、保護された
 /// track を持つ配信だけが空でない値を持つ (draft-ietf-moq-cmsf-02 §5.2.1)。
+/// event timeline track を含めない場合はこの関数を使う。含める場合は
+/// [`build_catalog_json_with_event_timelines`] を使う。
 /// 送信は行わない (送信は呼び出し側が担う)。
 /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
 /// draft-ietf-moq-msf-02 §5 (Catalog)
@@ -430,6 +546,102 @@ pub fn build_catalog_json(
     catalog.encode(MsfCompression::None)
 }
 
+/// 映像 track の cmaf に Event Message の宣言を載せた MSF カタログの JSON を組み立てる
+///
+/// 既存の [`build_catalog_json`] の引数を変えずに映像 track の `emsg` を設定する入口である。
+/// `emsg` を指定するときは `video` が cmaf packaging でなければならず、音声 track には
+/// `emsg` を載せない。`value` が `None` の entry は任意の value に一致する宣言として
+/// カタログに書かれる。
+///
+/// draft-ietf-moq-cmsf-02 §3.7.5 (Event messages)
+pub fn build_catalog_json_with_emsg(
+    video: Option<&VideoTrackParams<'_>>,
+    audio: Option<&AudioTrackParams<'_>>,
+    sync: CatalogSyncParams,
+    cat_tokens: &[Vec<u8>],
+    content_protections: &[CmsfContentProtection],
+    emsg: Option<CatalogEmsgParams<'_>>,
+) -> Result<Vec<u8>, MessageError> {
+    let auth_info = auth_info_for_cat_tokens(cat_tokens);
+    let catalog = build_catalog_with_event_timelines_and_emsg(
+        video,
+        audio,
+        &[],
+        sync,
+        auth_info.as_deref(),
+        content_protections,
+        emsg,
+    )?;
+    catalog.encode(MsfCompression::None)
+}
+
+/// event timeline track を含む MSF カタログの JSON を組み立てる
+///
+/// 既存の [`build_catalog_json`] の引数を変えずに event timeline track を追加するための入口で
+/// ある。`event_timelines` は video / audio の後に `tracks` へ追加する。SAP Type timeline
+/// track を作る場合は、[`EventTimelineTrackParams`] の `event_type` に
+/// `CMSF_SAP_TYPE_EVENT_TYPE` を、`depends` に `[MsfDependency::TrackName(media_track_name)]`
+/// を渡し、`MsfCatalogDocument::encode` が `validate_cmsf_sap_timeline_track` の要件を検証する。
+///
+/// track の authInfo は `cat_tokens` から作るため、GOAWAY 移行で移行先の `cat` が変わったときは
+/// 新しいトークンで呼び直す (draft-ietf-moq-msf-02 §5.2.42 (Authorization Info) /
+/// §5.2.43 (Token Delivery via URI))。`content_protections` はカタログ root に載せる
+/// Content Protection であり、event timeline track には `contentProtectionRefIDs` を載せない。
+/// 送信は行わない (送信は呼び出し側が担う)。
+/// draft-ietf-moq-msf-02 §5 (Catalog) / §8.3 (Event Timeline Catalog requirements)、
+/// draft-ietf-moq-cmsf-02 §3.8.2 (SAP Type timeline catalog requirements)
+pub fn build_catalog_json_with_event_timelines(
+    video: Option<&VideoTrackParams<'_>>,
+    audio: Option<&AudioTrackParams<'_>>,
+    event_timelines: &[EventTimelineTrackParams<'_>],
+    sync: CatalogSyncParams,
+    cat_tokens: &[Vec<u8>],
+    content_protections: &[CmsfContentProtection],
+) -> Result<Vec<u8>, MessageError> {
+    let auth_info = auth_info_for_cat_tokens(cat_tokens);
+    let catalog = build_catalog_with_event_timelines_and_emsg(
+        video,
+        audio,
+        event_timelines,
+        sync,
+        auth_info.as_deref(),
+        content_protections,
+        None,
+    )?;
+    catalog.encode(MsfCompression::None)
+}
+
+/// event timeline track と `emsg` の両方を含む MSF カタログの JSON を組み立てる
+///
+/// 既存の [`build_catalog_json`] / [`build_catalog_json_with_emsg`] /
+/// [`build_catalog_json_with_event_timelines`] のシグネチャを変えずに、event timeline
+/// track と cmaf 映像 track の `emsg` 宣言を同時に指定する入口である。
+///
+/// draft-ietf-moq-msf-02 §5 (Catalog) / §8.3 (Event Timeline Catalog requirements)、
+/// draft-ietf-moq-cmsf-02 §3.7.5 (Event messages) / §3.8.2 (SAP Type timeline catalog
+/// requirements)
+pub fn build_catalog_json_with_event_timelines_and_emsg(
+    video: Option<&VideoTrackParams<'_>>,
+    audio: Option<&AudioTrackParams<'_>>,
+    event_timelines: &[EventTimelineTrackParams<'_>],
+    sync: CatalogSyncParams,
+    cat_tokens: &[Vec<u8>],
+    content_protections: &[CmsfContentProtection],
+    emsg: Option<CatalogEmsgParams<'_>>,
+) -> Result<Vec<u8>, MessageError> {
+    let auth_info = auth_info_for_cat_tokens(cat_tokens);
+    let catalog = build_catalog_with_event_timelines_and_emsg(
+        video,
+        audio,
+        event_timelines,
+        sync,
+        auth_info.as_deref(),
+        content_protections,
+        emsg,
+    )?;
+    catalog.encode(MsfCompression::None)
+}
+
 /// カタログトラックの publisher priority
 ///
 /// draft-ietf-moq-msf-02 Appendix A.1.3: カタログトラックは記述する track より高い
@@ -440,7 +652,7 @@ pub const CATALOG_PUBLISHER_PRIORITY: u8 = 64;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::msf::{CmsfDrmSystem, CmsfScheme};
+    use crate::msf::{CmsfDrmSystem, CmsfEmsg, CmsfScheme};
     use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1580,7 +1792,9 @@ mod tests {
                     system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".to_string(),
                     la_url: None,
                     cert_url: None,
+                    authz_url: None,
                     pssh: Some(widevine_pssh.clone()),
+                    robustness: None,
                 },
             },
             CmsfContentProtection {
@@ -1591,7 +1805,9 @@ mod tests {
                     system_id: "9a04f079-9840-4286-ab92-e65be0885f95".to_string(),
                     la_url: None,
                     cert_url: None,
+                    authz_url: None,
                     pssh: Some(widevine_pssh.clone()),
+                    robustness: None,
                 },
             },
         ];
@@ -1689,7 +1905,9 @@ mod tests {
                     system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".to_string(),
                     la_url: None,
                     cert_url: None,
+                    authz_url: None,
                     pssh: Some(pssh.clone()),
+                    robustness: None,
                 },
             },
             CmsfContentProtection {
@@ -1700,7 +1918,9 @@ mod tests {
                     system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".to_string(),
                     la_url: None,
                     cert_url: None,
+                    authz_url: None,
                     pssh: Some(pssh.clone()),
+                    robustness: None,
                 },
             },
         ];
@@ -1787,5 +2007,151 @@ mod tests {
         decoded
             .encode(MsfCompression::None)
             .expect("decode したカタログを再び encode できること");
+    }
+
+    /// cmaf の映像 track にだけ emsg を宣言すること
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.7.5 (Event messages): `emsg` は cmaf の track が運び得る
+    /// Event Message box の `schemeIdUri` と `value` を宣言する。builder は映像 track に
+    /// 1 entry だけを載せ、音声 track には載せない。`value` を省略した宣言は任意の value に
+    /// 一致する。cmaf 以外の映像 track や映像 track の無いカタログには載せられない。
+    #[test]
+    fn video_emsg_is_declared_only_for_cmaf() {
+        let cmaf_video = VideoTrackParams {
+            track_name: "video",
+            packaging: MsfPackaging::Cmaf,
+            init_segment: Some(b"cmaf-init"),
+            namespace: "ns",
+            codec: TEST_AV1_CATALOG_CODEC_STRING,
+            width: 1920,
+            height: 1080,
+            fps: Some(30),
+            bitrate: 5_000,
+            max_group_duration_ms: None,
+            stream_mapping: StreamMapping::Group,
+            video_config_in_objects: false,
+            content_protection_ref_ids: None,
+        };
+        let loc_video = VideoTrackParams {
+            track_name: "video",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
+            namespace: "ns",
+            codec: TEST_AV1_CATALOG_CODEC_STRING,
+            width: 1920,
+            height: 1080,
+            fps: Some(30),
+            bitrate: 5_000,
+            max_group_duration_ms: None,
+            stream_mapping: StreamMapping::Group,
+            video_config_in_objects: true,
+            content_protection_ref_ids: None,
+        };
+        let audio = AudioTrackParams {
+            track_name: "audio",
+            packaging: MsfPackaging::Loc,
+            init_segment: None,
+            namespace: "ns",
+            codec: TEST_OPUS_CATALOG_CODEC_STRING,
+            samplerate: 48_000,
+            channel_config: "2",
+            audio_config_in_objects: true,
+            content_protection_ref_ids: None,
+            bitrate: 128,
+        };
+
+        // value を指定した emsg が映像 track にだけ載り、音声 track には載らない
+        let json = build_catalog_json_with_emsg(
+            Some(&cmaf_video),
+            Some(&audio),
+            TEST_SYNC,
+            &[],
+            &[],
+            Some(CatalogEmsgParams {
+                scheme_id_uri: "urn:example:emsg",
+                value: Some("event-1"),
+            }),
+        )
+        .expect("cmaf の映像 track に emsg を載せたカタログを構築できること");
+        let decoded = MsfCatalogDocument::decode(&json, MsfCompression::None)
+            .expect("encode したカタログを decode できること");
+        let MsfCatalogDocument::Full(catalog) = decoded else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        assert_eq!(
+            catalog.tracks[0].emsg,
+            Some(vec![CmsfEmsg {
+                scheme_id_uri: "urn:example:emsg".to_string(),
+                value: Some("event-1".to_string()),
+            }]),
+            "映像 track に emsg の宣言が載ること"
+        );
+        assert_eq!(
+            catalog.tracks[1].emsg, None,
+            "音声 track に emsg の宣言を載せないこと"
+        );
+
+        // value を省略した宣言は任意の value に一致する entry になる
+        let json = build_catalog_json_with_emsg(
+            Some(&cmaf_video),
+            None,
+            TEST_SYNC,
+            &[],
+            &[],
+            Some(CatalogEmsgParams {
+                scheme_id_uri: "urn:example:emsg",
+                value: None,
+            }),
+        )
+        .expect("value の無い emsg を載せたカタログを構築できること");
+        let decoded = MsfCatalogDocument::decode(&json, MsfCompression::None)
+            .expect("encode したカタログを decode できること");
+        let MsfCatalogDocument::Full(catalog) = decoded else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        assert_eq!(
+            catalog.tracks[0].emsg,
+            Some(vec![CmsfEmsg {
+                scheme_id_uri: "urn:example:emsg".to_string(),
+                value: None,
+            }]),
+            "value の無い emsg の宣言が往復で保たれること"
+        );
+
+        // cmaf 以外の映像 track には emsg を載せられない
+        let error = build_catalog_json_with_emsg(
+            Some(&loc_video),
+            None,
+            TEST_SYNC,
+            &[],
+            &[],
+            Some(CatalogEmsgParams {
+                scheme_id_uri: "urn:example:emsg",
+                value: None,
+            }),
+        )
+        .expect_err("cmaf 以外の映像 track の emsg はエラーになること");
+        assert!(
+            format!("{error}").contains("emsg"),
+            "emsg を載せられない理由が分かること: {error}"
+        );
+
+        // 映像 track が無いカタログには emsg を載せられない
+        let error = build_catalog_json_with_emsg(
+            None,
+            Some(&audio),
+            TEST_SYNC,
+            &[],
+            &[],
+            Some(CatalogEmsgParams {
+                scheme_id_uri: "urn:example:emsg",
+                value: None,
+            }),
+        )
+        .expect_err("映像 track の無いカタログの emsg はエラーになること");
+        assert!(
+            format!("{error}").contains("video track"),
+            "映像 track が必要であることが分かること: {error}"
+        );
     }
 }

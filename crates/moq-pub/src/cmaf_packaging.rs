@@ -31,12 +31,13 @@ use shiguredo_mp4::bitstream::vp9::{
     parse_frame_header as parse_vp9_frame_header,
 };
 use shiguredo_mp4::boxes::{
-    AvccBox, HvccBox, MdatBox, MfhdBox, MoofBox, SampleEncryptionInfo, SampleEntry, TfdtBox,
-    TfhdBox, TrafBox, TrunBox, TrunSample, TrunSamples,
+    AvccBox, HvccBox, MdatBox, MfhdBox, MoofBox, SaioBox, SaizBox, SampleEncryptionInfo,
+    SampleEntry, SencBox, SencSample, TfdtBox, TfhdBox, TrafBox, TrunBox, TrunSample, TrunSamples,
+    UnknownBox,
 };
 use shiguredo_mp4::descriptors::EsDescriptor;
 use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Sample, SegmentMuxerOptions};
-use shiguredo_mp4::{Decode, Encode, SampleFlags, TrackKind};
+use shiguredo_mp4::{BoxHeader, Decode, Encode, SampleFlags, TrackKind};
 
 use crate::cli::{AudioCodec, VideoCodec};
 use crate::error::{Error, Result};
@@ -89,7 +90,7 @@ pub(crate) fn audio_sample_duration(
 /// 学習させ、[`Fmp4SegmentMuxer::init_segment_bytes`] で init segment を得る。このとき返る
 /// media segment は使わない。
 ///
-/// `pssh_boxes` が空なら pssh を載せない。保護された LOCMAF の init segment は、`moov` に
+/// `pssh_boxes` が空なら pssh を載せない。保護された LOCMAF / cmaf の init segment は、`moov` に
 /// ClearKey の pssh を持つ。
 ///
 /// `SegmentMuxerOptions::cmaf` は指定しない。CMAF 本体 (ISO/IEC 23000-19) が一次資料に
@@ -488,6 +489,9 @@ impl ChunkWriter {
 
     /// 1 sample 分の chunk を組み立て、`timestamp` から決まる実際の tfdt とともに返す
     ///
+    /// 暗号化しない chunk を組み立てるときに使う。暗号化する場合は
+    /// [`ChunkWriter::write_with_encryption`] を使う。
+    ///
     /// # Errors
     ///
     /// payload が `u32` に収まらない、moof の `data_offset` が `i32` に収まらない、
@@ -499,6 +503,66 @@ impl ChunkWriter {
         keyframe: bool,
         timestamp: u64,
     ) -> Result<(Vec<u8>, u64)> {
+        self.write_with_encryption(payload, duration, keyframe, timestamp, None)
+    }
+
+    /// 1 sample 分の chunk を暗号化情報付きで組み立て、実際の tfdt とともに返す
+    ///
+    /// `encryption` が `Some` のとき、ISO/IEC 23001-7:2023 7.2.1 の `senc` と、
+    /// その SAI の長さを示す `saiz`、moof 先頭から SAI 先頭までの位置を示す `saio` を
+    /// traf に書き込む。`tfhd.default_base_is_moof` を立てているため、`saio` の offset は
+    /// moof 先頭からのバイト数になる。`saio` は version 0 の 32 bit で書く。
+    ///
+    /// `encryption` の `kid` と `constant_iv` は `senc` だけでは表現できないため、
+    /// 指定された場合はエラーにする。ライブ LOCMAF / cmaf の暗号化はどちらも
+    /// `tenc` の既定 KID と per-sample IV を使う。
+    ///
+    /// Event Message box も同時に載せる場合は
+    /// [`ChunkWriter::write_with_encryption_and_emsg`] を使う。
+    ///
+    /// # Errors
+    ///
+    /// payload が `u32` に収まらない、moof の `data_offset` が `i32` に収まらない、
+    /// sequence_number が枯渇した、SAI の長さが `saiz` の 1 バイトに収まらない、
+    /// 暗号化情報が `senc` の範囲外、または box の encode に失敗した場合にエラーになる。
+    pub(crate) fn write_with_encryption(
+        &mut self,
+        payload: &[u8],
+        duration: u32,
+        keyframe: bool,
+        timestamp: u64,
+        encryption: Option<&SampleEncryptionInfo>,
+    ) -> Result<(Vec<u8>, u64)> {
+        self.write_with_encryption_and_emsg(
+            payload, duration, keyframe, timestamp, encryption, None,
+        )
+    }
+
+    /// 1 sample 分の chunk を Event Message box と暗号化情報付きで組み立てる
+    ///
+    /// `emsg` が `Some` のとき、chunk の先頭に完全な Event Message box を置き、その後に
+    /// `prft` (live capture のみ)、`moof`、`mdat` の順に並べる。`emsg` が `None` のときは
+    /// 従来どおり `prft` (live capture のみ) を先頭にする。`emsg` は `moof` の外側に
+    /// 置くため、`trun.data_offset` と暗号化時の `saio` の offset は `emsg` の有無で
+    /// 変わらない。
+    ///
+    /// # Errors
+    ///
+    /// [`ChunkWriter::write_with_encryption`] と同じ条件でエラーになる。
+    pub(crate) fn write_with_encryption_and_emsg(
+        &mut self,
+        payload: &[u8],
+        duration: u32,
+        keyframe: bool,
+        timestamp: u64,
+        encryption: Option<&SampleEncryptionInfo>,
+        emsg: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, u64)> {
+        if encryption.is_some_and(|info| info.kid.is_some() || info.constant_iv.is_some()) {
+            return Err(Error::Other(
+                "CMAF chunk encryption does not support per-sample KID or constant IV".to_string(),
+            ));
+        }
         let tfdt = match self.last_tfdt {
             Some(last) if timestamp <= last => {
                 let aligned = last
@@ -542,7 +606,18 @@ impl ChunkWriter {
         };
         // moof のサイズは data_offset の値に依存しない (固定長フィールド) ため、
         // 仮の data_offset (0) で 1 度 encode してから実際の値を入れる
-        let placeholder = build_moof(self.track_id, sequence_number, tfdt, 0, sample.clone())?;
+        let placeholder_encryption_boxes = match encryption {
+            Some(info) => build_cmaf_encryption_boxes(info, 0)?,
+            None => Vec::new(),
+        };
+        let placeholder = build_moof(
+            self.track_id,
+            sequence_number,
+            tfdt,
+            0,
+            sample.clone(),
+            placeholder_encryption_boxes,
+        )?;
         let moof_size = placeholder
             .encode_to_vec()
             .map_err(|e| Error::Other(format!("failed to encode the CMAF moof: {e}")))?
@@ -554,11 +629,36 @@ impl ChunkWriter {
         let data_offset = i32::try_from(data_offset).map_err(|_| {
             Error::Other("the CMAF data_offset does not fit in the trun field".to_string())
         })?;
-        let moof = build_moof(self.track_id, sequence_number, tfdt, data_offset, sample)?;
+        let encryption_boxes = match encryption {
+            Some(info) => {
+                // saio の offset は、moof 先頭から senc 内の最初の SAI 先頭までの距離である。
+                // saio の値は固定長フィールドなので、仮の moof から求めた値に置き換えても
+                // moof のサイズは変わらない
+                let saio_offset = senc_sai_offset(&placeholder)?;
+                build_cmaf_encryption_boxes(info, saio_offset)?
+            }
+            None => Vec::new(),
+        };
+        let moof = build_moof(
+            self.track_id,
+            sequence_number,
+            tfdt,
+            data_offset,
+            sample,
+            encryption_boxes,
+        )?;
         let moof = moof
             .encode_to_vec()
             .map_err(|e| Error::Other(format!("failed to encode the CMAF moof: {e}")))?;
+        if moof.len() != moof_size {
+            return Err(Error::Other(
+                "the CMAF moof size changed between the placeholder and final encode".to_string(),
+            ));
+        }
         let mut chunk = Vec::new();
+        if let Some(emsg) = emsg {
+            chunk.extend_from_slice(emsg);
+        }
         if let Some(prft) = prft {
             chunk.extend_from_slice(&prft.encode());
         }
@@ -581,13 +681,177 @@ pub(crate) fn sample_flags(keyframe: bool) -> SampleFlags {
     SampleFlags::from_fields(0, if keyframe { 2 } else { 1 }, 0, 0, 0, !keyframe, 0)
 }
 
-/// moof (mfhd + 1 traf (tfhd / tfdt / trun)) を組み立てる
+/// 1 sample 分の CENC の SAI を `senc` / `saiz` / `saio` の box 列にする
+///
+/// `saio` の offset は moof 先頭から `senc` 内の最初の SAI 先頭までのバイト数である
+/// (ISO/IEC 14496-12:2022 8.8.14 / ISO/IEC 23001-7:2023 7.2.1)。1 chunk に 1 sample を
+/// 載せるため、`senc` は 1 sample 分だけを持つ。
+fn build_cmaf_encryption_boxes(
+    encryption: &SampleEncryptionInfo,
+    saio_offset: u32,
+) -> Result<Vec<UnknownBox>> {
+    let senc_box = SencBox {
+        samples: vec![SencSample::from(encryption)],
+    };
+    let subsample_encryption = senc_box
+        .samples
+        .iter()
+        .any(|sample| !sample.subsamples.is_empty());
+    let sample_count = u32::try_from(senc_box.samples.len())
+        .map_err(|_| Error::Other("the CMAF senc sample count exceeds u32::MAX".to_string()))?;
+    let mut sample_info_sizes = Vec::new();
+    for sample in &senc_box.samples {
+        let size = sample_aux_info_size(sample, subsample_encryption)?;
+        sample_info_sizes.push(u8::try_from(size).map_err(|_| {
+            Error::Other("the CMAF sample auxiliary information size exceeds u8::MAX".to_string())
+        })?);
+    }
+    let saiz_box = SaizBox {
+        // 省略時はトラックの保護スキームの 4CC が既定値になる
+        aux_info_type: None,
+        aux_info_type_parameter: 0,
+        default_sample_info_size: 0,
+        sample_count,
+        sample_info_sizes,
+    };
+    let saio_box = SaioBox {
+        version: 0,
+        aux_info_type: None,
+        aux_info_type_parameter: 0,
+        offsets: vec![u64::from(saio_offset)],
+    };
+    Ok(vec![
+        encode_cmaf_box(
+            senc_box
+                .encode_to_vec()
+                .map_err(|e| Error::Other(format!("failed to encode the CMAF senc: {e}")))?,
+        )?,
+        encode_cmaf_box(
+            saiz_box
+                .encode_to_vec()
+                .map_err(|e| Error::Other(format!("failed to encode the CMAF saiz: {e}")))?,
+        )?,
+        encode_cmaf_box(
+            saio_box
+                .encode_to_vec()
+                .map_err(|e| Error::Other(format!("failed to encode the CMAF saio: {e}")))?,
+        )?,
+    ])
+}
+
+/// `senc` の 1 sample 分の SAI の長さを求める
+///
+/// `senc` の flags の subsample 暗号化が立つときは、subsample を持たない sample にも
+/// `subsample_count` の 2 バイトが入り、subsample ごとに clear / protected の長さ 6 バイトが
+/// 続く。`SencBox::aux_info_size` と同じ計算をこのクレート側で行う。
+fn sample_aux_info_size(sample: &SencSample, subsample_encryption: bool) -> Result<usize> {
+    let mut size = sample.iv.len();
+    if subsample_encryption {
+        size = size
+            .checked_add(2)
+            .ok_or_else(|| Error::Other("the CMAF saiz size overflowed".to_string()))?;
+        size = 6usize
+            .checked_mul(sample.subsamples.len())
+            .and_then(|subsample_size| size.checked_add(subsample_size))
+            .ok_or_else(|| Error::Other("the CMAF saiz size overflowed".to_string()))?;
+    }
+    Ok(size)
+}
+
+/// エンコードした box を `traf` の `unknown_boxes` に載せる形へ写す
+fn encode_cmaf_box(box_bytes: Vec<u8>) -> Result<UnknownBox> {
+    let (unknown_box, size) = UnknownBox::decode(&box_bytes)
+        .map_err(|e| Error::Other(format!("failed to decode a CMAF encryption box: {e}")))?;
+    if size != box_bytes.len() {
+        return Err(Error::Other(
+            "the CMAF encryption box bytes contain more than one box".to_string(),
+        ));
+    }
+    Ok(unknown_box)
+}
+
+/// moof 先頭から `senc` の最初の SAI 先頭までのバイト数を求める
+///
+/// `senc` のヘッダーは box header 8 バイト + FullBox header 4 バイト + sample_count 4 バイト
+/// であり、SAI はその直後から始まる。`tfhd.default_base_is_moof` を立てているため、`saio` の
+/// offset は moof 先頭からのバイト数になる。
+fn senc_sai_offset(moof: &MoofBox) -> Result<u32> {
+    let mfhd_size = moof
+        .mfhd_box
+        .encode_to_vec()
+        .map_err(|e| Error::Other(format!("failed to encode the CMAF mfhd: {e}")))?
+        .len();
+    let mut traf_start = BoxHeader::MIN_SIZE
+        .checked_add(mfhd_size)
+        .ok_or_else(|| Error::Other("the CMAF moof offset overflowed".to_string()))?;
+    for traf in &moof.traf_boxes {
+        let mut child_start = traf_start
+            .checked_add(BoxHeader::MIN_SIZE)
+            .ok_or_else(|| Error::Other("the CMAF moof offset overflowed".to_string()))?;
+        child_start = add_box_size(
+            child_start,
+            traf.tfhd_box
+                .encode_to_vec()
+                .map_err(|e| Error::Other(format!("failed to encode the CMAF tfhd: {e}")))?
+                .len(),
+        )?;
+        if let Some(tfdt) = &traf.tfdt_box {
+            child_start = add_box_size(
+                child_start,
+                tfdt.encode_to_vec()
+                    .map_err(|e| Error::Other(format!("failed to encode the CMAF tfdt: {e}")))?
+                    .len(),
+            )?;
+        }
+        for trun in &traf.trun_boxes {
+            child_start = add_box_size(
+                child_start,
+                trun.encode_to_vec()
+                    .map_err(|e| Error::Other(format!("failed to encode the CMAF trun: {e}")))?
+                    .len(),
+            )?;
+        }
+        for unknown_box in &traf.unknown_boxes {
+            if unknown_box.box_type == SencBox::TYPE {
+                let offset = child_start
+                    .checked_add(16)
+                    .ok_or_else(|| Error::Other("the CMAF saio offset overflowed".to_string()))?;
+                return u32::try_from(offset).map_err(|_| {
+                    Error::Other("the CMAF saio offset exceeds u32::MAX".to_string())
+                });
+            }
+            child_start = add_box_size(
+                child_start,
+                unknown_box
+                    .encode_to_vec()
+                    .map_err(|e| {
+                        Error::Other(format!("failed to encode a CMAF encryption box: {e}"))
+                    })?
+                    .len(),
+            )?;
+        }
+        traf_start = child_start;
+    }
+    Err(Error::Other(
+        "the CMAF moof has no senc box for the sample encryption information".to_string(),
+    ))
+}
+
+/// moof 内のオフセットに box の長さを加える
+fn add_box_size(offset: usize, box_size: usize) -> Result<usize> {
+    offset
+        .checked_add(box_size)
+        .ok_or_else(|| Error::Other("the CMAF moof offset overflowed".to_string()))
+}
+
+/// moof (mfhd + 1 traf (tfhd / tfdt / trun / 暗号化 box)) を組み立てる
 fn build_moof(
     track_id: u32,
     sequence_number: u32,
     tfdt: u64,
     data_offset: i32,
     sample: TrunSample,
+    encryption_boxes: Vec<UnknownBox>,
 ) -> Result<MoofBox> {
     Ok(MoofBox {
         mfhd_box: MfhdBox { sequence_number },
@@ -614,7 +878,7 @@ fn build_moof(
                 first_sample_flags: None,
                 samples: TrunSamples::PerSample(vec![sample]),
             }],
-            unknown_boxes: Vec::new(),
+            unknown_boxes: encryption_boxes,
         }],
         unknown_boxes: Vec::new(),
     })
@@ -651,6 +915,7 @@ fn mdat_header(payload_len: usize) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    use moq_codec::emsg::{EventMessage, EventMessagePresentationTime};
     use moq_codec::prft::{is_live_capture_flags, ntp_timestamp_to_unix_us};
     use shiguredo_mp4::demux::Fmp4SegmentDemuxer;
 
@@ -786,6 +1051,245 @@ mod tests {
         (&chunk[size..], Some(prft))
     }
 
+    /// chunk の先頭が emsg なら解析し、emsg を除いた残りの box 列とともに返す
+    fn split_leading_emsg(chunk: &[u8]) -> (&[u8], Option<EventMessage>) {
+        if chunk.get(4..8) != Some(b"emsg".as_slice()) {
+            return (chunk, None);
+        }
+        let (emsg, size) = EventMessage::decode_box(chunk).expect("emsg を解析できること");
+        (&chunk[size..], Some(emsg))
+    }
+
+    /// Event Message box が chunk の先頭に置かれ、prft / moof / mdat の順と offset が保たれること
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.7.5 (Event messages): cmaf の Event Message box は chunk の
+    /// 先頭に置く。`trun.data_offset` は moof 先頭からのバイト数であり、emsg を前に足しても
+    /// 変わらない。emsg の無い chunk は従来どおり prft から始まる。
+    #[test]
+    fn cmaf_chunk_with_emsg_places_box_before_prft_and_moof() {
+        let payload = [0x10, 0x20, 0x30];
+        let timestamp = 1_700_000_000_000_000;
+        let event = EventMessage {
+            flags: 0,
+            scheme_id_uri: "urn:example:emsg".to_string(),
+            value: "event-value".to_string(),
+            timescale: 1_000_000,
+            presentation_time: EventMessagePresentationTime::Absolute(timestamp),
+            event_duration: 0,
+            id: 7,
+            message_data: b"event-data".to_vec(),
+        };
+        let emsg_bytes = event.encode_box().expect("emsg を encode できること");
+        let mut writer = ChunkWriter::new(CMAF_TRACK_ID, true);
+        let (chunk, tfdt) = writer
+            .write_with_encryption_and_emsg(
+                &payload,
+                33_333,
+                true,
+                timestamp,
+                None,
+                Some(&emsg_bytes),
+            )
+            .expect("emsg 付き chunk を構築できること");
+        assert_eq!(tfdt, timestamp, "tfdt が timestamp であること");
+
+        let (rest, parsed_emsg) = split_leading_emsg(&chunk);
+        assert_eq!(
+            parsed_emsg,
+            Some(event),
+            "chunk の先頭に emsg が置かれること"
+        );
+        let (chunk_body, prft) = split_leading_prft(rest);
+        let prft = prft.expect("live capture の chunk は emsg の後に prft を持つこと");
+        assert_eq!(
+            prft.media_time, tfdt,
+            "prft の media_time が tfdt と一致すること"
+        );
+        assert_eq!(
+            chunk_body.get(4..8),
+            Some(b"moof".as_slice()),
+            "prft の後に moof が続くこと"
+        );
+
+        let (moof, moof_size) = MoofBox::decode(chunk_body).expect("moof を decode できること");
+        let traf = &moof.traf_boxes[0];
+        let trun = &traf.trun_boxes[0];
+        let mdat_header_size = mdat_header(payload.len()).expect("mdat header").len();
+        assert_eq!(
+            usize::try_from(trun.data_offset.expect("data_offset が書かれること"))
+                .expect("data_offset は正"),
+            moof_size + mdat_header_size,
+            "trun.data_offset が moof 先頭から mdat payload を指すこと"
+        );
+
+        let init = init_segment_with_pssh(&video_entry(VideoCodec::Vp8), 1_000_000, Vec::new())
+            .expect("init segment を構築できること");
+        let mut demuxer = Fmp4SegmentDemuxer::new();
+        demuxer
+            .handle_init_segment(&init)
+            .expect("init segment を demux できること");
+        // emsg は moof の外側にあるため、demuxer に渡すのは moof 以降の bytes にする
+        let samples = demuxer
+            .handle_media_segment(chunk_body)
+            .expect("chunk を demux できること");
+        assert_eq!(samples.len(), 1, "1 sample の chunk であること");
+        assert_eq!(samples[0].timestamp, tfdt, "tfdt が一致すること");
+        let data_offset = usize::try_from(samples[0].data_offset).expect("data_offset が usize");
+        let moof_start = chunk.len() - chunk_body.len();
+        assert_eq!(
+            &chunk[moof_start + data_offset..moof_start + data_offset + payload.len()],
+            &payload,
+            "moof 以降の data_offset が chunk 内の payload を指すこと"
+        );
+
+        // emsg を渡さない chunk は従来どおり prft から始まる
+        let mut plain = ChunkWriter::new(CMAF_TRACK_ID, true);
+        let (plain_chunk, _) = plain
+            .write_with_encryption_and_emsg(&payload, 33_333, true, 1_000, None, None)
+            .expect("emsg 無しの chunk を構築できること");
+        assert_eq!(
+            plain_chunk.get(4..8),
+            Some(b"prft".as_slice()),
+            "emsg が無ければ prft が先頭であること"
+        );
+        assert!(
+            split_leading_emsg(&plain_chunk).1.is_none(),
+            "emsg を付けないこと"
+        );
+    }
+
+    /// emsg と暗号化を両方載せた chunk でも senc / saio の offset が正しいこと
+    ///
+    /// emsg は moof の外側に置くため、`saio` が指す moof 内の SAI の位置は変わらない。
+    /// demux で取り出した暗号化情報と、復号した sample が元の平文に戻ることを確かめる。
+    #[test]
+    fn cmaf_chunk_with_emsg_and_encryption_keeps_offsets() {
+        use moq_cenc::cenc::{SampleEncryption, TrackEncryption};
+        use moq_cenc::key::ClearKey;
+
+        const KID: [u8; 16] = [0x42; 16];
+        const KEY: [u8; 16] = [0x24; 16];
+        let plaintext = vec![0x01, 0x02, 0x03, 0x04, 0x05];
+        let clear_entry = audio_entry(AudioCodec::Opus);
+        let track = TrackEncryption::cenc(KID, 8).expect("tenc を作れること");
+        let protected = moq_cenc::mp4::protect_sample_entry(&clear_entry, &track)
+            .expect("sample entry を保護できること");
+        let init =
+            init_segment_with_pssh(&protected, 48_000, vec![moq_cenc::mp4::clear_key_pssh(KID)])
+                .expect("init segment を構築できること");
+        let mut demuxer = Fmp4SegmentDemuxer::new();
+        demuxer
+            .handle_init_segment(&init)
+            .expect("init segment を demux できること");
+
+        let iv = vec![0x5A; 8];
+        let key = ClearKey::new(KID, KEY);
+        let sample = SampleEncryption {
+            iv: iv.clone(),
+            subsamples: Vec::new(),
+        };
+        let ciphertext = moq_cenc::cenc::encrypt_sample(&key, &track, &sample, &plaintext)
+            .expect("sample を暗号化できること");
+        let encryption_info = SampleEncryptionInfo {
+            iv: iv.clone(),
+            subsamples: Vec::new(),
+            kid: None,
+            constant_iv: None,
+        };
+        let event = EventMessage {
+            flags: 0,
+            scheme_id_uri: "urn:example:emsg".to_string(),
+            value: "event-value".to_string(),
+            timescale: 48_000,
+            presentation_time: EventMessagePresentationTime::Absolute(90_000),
+            event_duration: 0,
+            id: 0,
+            message_data: vec![0xAA, 0xBB],
+        };
+        let emsg_bytes = event.encode_box().expect("emsg を encode できること");
+        let mut writer = ChunkWriter::new(CMAF_TRACK_ID, true);
+        let (chunk, tfdt) = writer
+            .write_with_encryption_and_emsg(
+                &ciphertext,
+                3_000,
+                true,
+                90_000,
+                Some(&encryption_info),
+                Some(&emsg_bytes),
+            )
+            .expect("emsg と暗号化付き chunk を構築できること");
+
+        let (rest, parsed_emsg) = split_leading_emsg(&chunk);
+        assert_eq!(
+            parsed_emsg,
+            Some(event),
+            "chunk の先頭に emsg が置かれること"
+        );
+        let (chunk_body, prft) = split_leading_prft(rest);
+        assert!(prft.is_some(), "emsg の後に prft が続くこと");
+        let (moof, moof_size) = MoofBox::decode(chunk_body).expect("moof を decode できること");
+        let traf = &moof.traf_boxes[0];
+        let senc_type_offset = chunk_body[..moof_size]
+            .windows(4)
+            .position(|window| window == b"senc")
+            .expect("moof に senc があること");
+        let saio_unknown = traf
+            .unknown_boxes
+            .iter()
+            .find(|unknown| unknown.box_type == SaioBox::TYPE)
+            .expect("saio を持つこと");
+        let saio_bytes = saio_unknown
+            .encode_to_vec()
+            .expect("saio を encode できること");
+        let (saio, _) = SaioBox::decode(&saio_bytes).expect("saio を decode できること");
+        assert_eq!(
+            saio.offsets,
+            vec![u64::try_from(senc_type_offset + 12).expect("saio offset が u64 に収まること")],
+            "saio が moof 内の SAI 先頭を指すこと"
+        );
+        let trun = &traf.trun_boxes[0];
+        let mdat_header_size = mdat_header(ciphertext.len()).expect("mdat header").len();
+        assert_eq!(
+            usize::try_from(trun.data_offset.expect("data_offset が書かれること"))
+                .expect("data_offset は正"),
+            moof_size + mdat_header_size,
+            "trun.data_offset が emsg の追加後も moof 基準で正しいこと"
+        );
+
+        let moof_start = chunk.len() - chunk_body.len();
+        let samples = demuxer
+            .handle_media_segment(chunk_body)
+            .expect("chunk を demux できること");
+        assert_eq!(samples.len(), 1, "1 sample の chunk であること");
+        assert_eq!(samples[0].timestamp, tfdt, "tfdt が一致すること");
+        let data_offset = usize::try_from(samples[0].data_offset).expect("data_offset が usize");
+        let sample_data =
+            &chunk[moof_start + data_offset..moof_start + data_offset + ciphertext.len()];
+        assert_eq!(
+            sample_data,
+            ciphertext.as_slice(),
+            "payload が暗号文であること"
+        );
+        let demuxed_encryption = samples[0]
+            .encryption_info
+            .as_ref()
+            .expect("SAI を取り出せること");
+        let decrypted = moq_cenc::cenc::decrypt_sample(
+            &key,
+            &track,
+            &SampleEncryption {
+                iv: demuxed_encryption.iv.clone(),
+                subsamples: demuxed_encryption.subsamples.clone(),
+            },
+            sample_data,
+        )
+        .expect("復号できること");
+        assert_eq!(
+            decrypted, plaintext,
+            "emsg 付きでも復号すると平文に戻ること"
+        );
+    }
+
     /// init segment と 1 sample の chunk を組み立て、demuxer で往復できること
     ///
     /// 送信側が決めた tfdt / duration / keyframe / payload が、demux した sample と一致する
@@ -896,6 +1400,189 @@ mod tests {
             tfdt_box.base_media_decode_time, tfdt,
             "tfdt が timestamp であること"
         );
+    }
+
+    /// 暗号化した CMAF chunk が `senc` / `saiz` / `saio` と暗号化 sample を持つこと
+    ///
+    /// ISO/IEC 23001-7:2023 7.2.1 の `senc`、ISO/IEC 14496-12:2022 8.7.8 の `saiz`、
+    /// 8.8.14 の `saio` を traf に置く。`saio` の offset が moof 先頭から `senc` の最初の
+    /// SAI 先頭までのバイト数と一致すること、demux で SAI を取り出して復号すると元の
+    /// sample に戻ることを確かめる。映像は subsample 暗号化、音声は full-sample 暗号化である。
+    #[test]
+    fn cmaf_chunk_with_encryption_round_trips() {
+        use moq_cenc::cenc::{SampleEncryption, TrackEncryption};
+        use moq_cenc::key::ClearKey;
+        use shiguredo_mp4::boxes::Subsample;
+
+        const KID: [u8; 16] = [0x42; 16];
+        const KEY: [u8; 16] = [0x24; 16];
+        let cases = [
+            (
+                "H.264 の subsample 暗号化",
+                video_entry(VideoCodec::H264),
+                vec![0x00, 0x00, 0x00, 0x04, 0x65, 0x11, 0x22, 0x33],
+                vec![Subsample {
+                    bytes_of_clear_data: 4,
+                    bytes_of_protected_data: 4,
+                }],
+            ),
+            (
+                "Opus の full-sample 暗号化",
+                audio_entry(AudioCodec::Opus),
+                vec![0x01, 0x02, 0x03, 0x04, 0x05],
+                Vec::new(),
+            ),
+        ];
+        for (case, clear_entry, plaintext, subsamples) in cases {
+            let track = TrackEncryption::cenc(KID, 8)
+                .unwrap_or_else(|e| panic!("{case}: 8 バイト IV の tenc を作れること: {e}"));
+            let protected = moq_cenc::mp4::protect_sample_entry(&clear_entry, &track)
+                .unwrap_or_else(|e| panic!("{case}: sample entry を保護できること: {e}"));
+            let init = init_segment_with_pssh(
+                &protected,
+                90_000,
+                vec![moq_cenc::mp4::clear_key_pssh(KID)],
+            )
+            .unwrap_or_else(|e| panic!("{case}: init segment を構築できること: {e}"));
+            let mut demuxer = Fmp4SegmentDemuxer::new();
+            demuxer
+                .handle_init_segment(&init)
+                .unwrap_or_else(|e| panic!("{case}: init segment を demux できること: {e}"));
+
+            let iv = vec![0x5A; 8];
+            let key = ClearKey::new(KID, KEY);
+            let sample = SampleEncryption {
+                iv: iv.clone(),
+                subsamples: subsamples.clone(),
+            };
+            let ciphertext = moq_cenc::cenc::encrypt_sample(&key, &track, &sample, &plaintext)
+                .unwrap_or_else(|e| panic!("{case}: sample を暗号化できること: {e}"));
+            let encryption_info = SampleEncryptionInfo {
+                iv: iv.clone(),
+                subsamples: subsamples.clone(),
+                kid: None,
+                constant_iv: None,
+            };
+            let mut writer = ChunkWriter::new(CMAF_TRACK_ID, false);
+            let (chunk, tfdt) = writer
+                .write_with_encryption(&ciphertext, 3_000, true, 90_000, Some(&encryption_info))
+                .unwrap_or_else(|e| panic!("{case}: 暗号化した chunk を構築できること: {e}"));
+
+            let (moof, moof_size) = MoofBox::decode(&chunk)
+                .unwrap_or_else(|e| panic!("{case}: moof を decode できること: {e}"));
+            let traf = &moof.traf_boxes[0];
+            let senc_unknown = traf
+                .unknown_boxes
+                .iter()
+                .find(|unknown| unknown.box_type == SencBox::TYPE)
+                .unwrap_or_else(|| panic!("{case}: senc を持つこと"));
+            let senc_bytes = senc_unknown
+                .encode_to_vec()
+                .unwrap_or_else(|e| panic!("{case}: senc を encode できること: {e}"));
+            let (senc, _) = SencBox::decode_with_iv_size(&senc_bytes, 8)
+                .unwrap_or_else(|e| panic!("{case}: senc を decode できること: {e}"));
+            assert_eq!(
+                senc.samples.len(),
+                1,
+                "{case}: 1 sample 分の senc であること"
+            );
+            assert_eq!(senc.samples[0].iv, iv, "{case}: IV が一致すること");
+            assert_eq!(
+                senc.samples[0].subsamples, subsamples,
+                "{case}: subsample の範囲が一致すること"
+            );
+
+            let saiz_unknown = traf
+                .unknown_boxes
+                .iter()
+                .find(|unknown| unknown.box_type == SaizBox::TYPE)
+                .unwrap_or_else(|| panic!("{case}: saiz を持つこと"));
+            let saiz_bytes = saiz_unknown
+                .encode_to_vec()
+                .unwrap_or_else(|e| panic!("{case}: saiz を encode できること: {e}"));
+            let (saiz, _) = SaizBox::decode(&saiz_bytes)
+                .unwrap_or_else(|e| panic!("{case}: saiz を decode できること: {e}"));
+            let expected_sai_size = iv.len()
+                + if subsamples.is_empty() {
+                    0
+                } else {
+                    2 + 6 * subsamples.len()
+                };
+            assert_eq!(
+                saiz.sample_count, 1,
+                "{case}: 1 sample 分の saiz であること"
+            );
+            assert_eq!(
+                saiz.sample_info_sizes,
+                vec![
+                    u8::try_from(expected_sai_size)
+                        .unwrap_or_else(|e| panic!("{case}: SAI 長が u8 に収まること: {e}"))
+                ],
+                "{case}: SAI の長さが saiz と一致すること"
+            );
+
+            let saio_unknown = traf
+                .unknown_boxes
+                .iter()
+                .find(|unknown| unknown.box_type == SaioBox::TYPE)
+                .unwrap_or_else(|| panic!("{case}: saio を持つこと"));
+            let saio_bytes = saio_unknown
+                .encode_to_vec()
+                .unwrap_or_else(|e| panic!("{case}: saio を encode できること: {e}"));
+            let (saio, _) = SaioBox::decode(&saio_bytes)
+                .unwrap_or_else(|e| panic!("{case}: saio を decode できること: {e}"));
+            let senc_type_offset = chunk[..moof_size]
+                .windows(4)
+                .position(|window| window == b"senc")
+                .unwrap_or_else(|| panic!("{case}: moof に senc があること"));
+            assert_eq!(
+                saio.offsets,
+                vec![
+                    u64::try_from(senc_type_offset + 12)
+                        .unwrap_or_else(|e| panic!("{case}: saio offset が u64 に収まること: {e}"))
+                ],
+                "{case}: saio の offset が senc の最初の SAI 先頭を指すこと"
+            );
+
+            let samples = demuxer
+                .handle_media_segment(&chunk)
+                .unwrap_or_else(|e| panic!("{case}: chunk を demux できること: {e}"));
+            assert_eq!(samples.len(), 1, "{case}: 1 sample の chunk であること");
+            assert_eq!(samples[0].timestamp, tfdt, "{case}: tfdt が一致すること");
+            let demuxed_encryption = samples[0]
+                .encryption_info
+                .as_ref()
+                .unwrap_or_else(|| panic!("{case}: demux で SAI を取り出せること"));
+            assert_eq!(
+                demuxed_encryption.iv, iv,
+                "{case}: demux した IV が一致すること"
+            );
+            assert_eq!(
+                demuxed_encryption.subsamples, subsamples,
+                "{case}: demux した subsample が一致すること"
+            );
+            let start = usize::try_from(samples[0].data_offset)
+                .unwrap_or_else(|e| panic!("{case}: data_offset が usize に収まること: {e}"));
+            let sample_data = &chunk[start..start + samples[0].data_size];
+            assert_eq!(
+                sample_data, ciphertext,
+                "{case}: payload が暗号文であること"
+            );
+            let decrypted = moq_cenc::cenc::decrypt_sample(
+                &key,
+                &track,
+                &SampleEncryption {
+                    iv: demuxed_encryption.iv.clone(),
+                    subsamples: demuxed_encryption.subsamples.clone(),
+                },
+                sample_data,
+            )
+            .unwrap_or_else(|e| panic!("{case}: 復号できること: {e}"));
+            assert_eq!(
+                decrypted, plaintext,
+                "{case}: 復号すると元の sample に戻ること"
+            );
+        }
     }
 
     /// 保護された sample entry から init segment を構築できること

@@ -13,11 +13,17 @@ catalog の packaging が `locmaf` の映像 / 音声トラックも購読でき
 chunk に戻して sample 単位で再生と `--mp4` 録画に載せる。
 
 catalog の packaging が `cmaf` の映像 / 音声トラックも購読できる。cmaf の track は
-`initRef` の inline な `initDataList` entry から CMAF Header を受け取り、Object を
-`moof` + `mdat` の組に分割して sample 単位で再生と `--mp4` 録画に載せる。CMSF-02 §3.1 は
-`track-property` の initData も許すが、moq-sub は inline だけに対応する。cmaf の映像は
-`streamMapping` の `group` / `object` の両方を受信し、object では Group 内の Subgroup を
-並べ替えて再生する。cmaf の音声の object mapping には未対応である。
+`initRef` が inline の entry なら `initDataList` から、track-property の entry なら
+SUBSCRIBE_OK の Track Property (video は 0x0D、audio は 0x0F) から CMAF Header を受け取り、
+Object を `moof` + `mdat` の組に分割して sample 単位で再生と `--mp4` 録画に載せる。
+track-property は購読の確立後に保護判定と解像度の補完を行い、使えない場合は購読を
+キャンセルして次の候補へ進む。cmaf の映像 / 音声は `streamMapping` の `group` / `object` を
+両方受信し、object では Group 内の Subgroup を Object ID 順に並べ替えて配送する。
+cmaf の音声の object mapping では datagram を無視し、group mapping の datagram は互換受信する。
+Event Message box (`emsg`) も解析してログに出す。
+
+映像 track を購読すると、その track 名を `depends` に持つ SAP Type timeline track があれば自動で
+購読する。SAP Type timeline の record は保持してログに出すが、再生には使わない。
 
 CENC で保護された LOCMAF と cmaf の track も購読できる。`--clear-key` で `tenc.default_KID`
 に一致する KID の鍵を渡すと、sample を復号して再生する。ClearKey の判定はカタログの
@@ -25,8 +31,9 @@ CENC で保護された LOCMAF と cmaf の track も購読できる。`--clear-
 PSSH の Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` では行わない。鍵が無い cmaf は再生も録画も
 できないため次の候補へ進み、鍵が無い LOCMAF は再生せず暗号化された sample のまま
 fragmented MP4 に録画する。鍵がある場合も録画は暗号化されたままである。保護された track を
-含む `--mp4` 録画は fragmented MP4 になり、その経路は cmaf の track を扱えないため cmaf を
-録画対象から外す。`encryptionScheme` がある track は object-level 暗号化を解除できないため
+含む `--mp4` 録画は fragmented MP4 になり、LOCMAF と cmaf の track を録画する。保護された
+cmaf も sample entry (`Encv` / `Enca`)、PSSH、sample の暗号化情報を保持して録画される。
+`encryptionScheme` がある track は object-level 暗号化を解除できないため
 購読対象から外す (CMSF-02 §5.1)。
 
 catalog の track は packaging と role と codec が一致する候補を順に試し、初期化データや
@@ -162,7 +169,7 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --re
 | `--no-audio` | | 音声トラックの購読を無効化する |
 | `--audio-output-device` | `default` | 音声の出力先。`none` はスピーカーへ出力せず受信とデコードだけを続ける (`default` と `none` のみ対応) |
 | `--audio-min-delay-ms` | `50` | 音声の待ち時間の下限 (0〜100 ms)。到着の揺らぎと実出力の先行量から決まる自動予算の下限になる |
-| `--mp4` | | 受信した音声 / 映像を MP4 へ保存する (再エンコードせずに mux する。loc の映像は VP8 / VP9 / AV1 / H.264 / H.265、音声は Opus / AAC-LC。locmaf / cmaf は CMAF Header の sample entry を使う。保護 track を含む録画は fragmented MP4 になり、その経路では cmaf を録画対象から外す。既存ファイルは上書きする) |
+| `--mp4` | | 受信した音声 / 映像を MP4 へ保存する (再エンコードせずに mux する。loc の映像は VP8 / VP9 / AV1 / H.264 / H.265、音声は Opus / AAC-LC。locmaf / cmaf は CMAF Header の sample entry を使う。保護 track を含む録画は fragmented MP4 になり、LOCMAF と cmaf の track を録画する。既存ファイルは上書きする) |
 | `--clear-key` | | CENC で保護された LOCMAF と cmaf の track を復号する鍵を `KID:KEY` で指定する。繰り返し指定でき、同じ KID の重複はエラーになる。KID は `tenc.default_KID` と照合する。`cenc` だけに対応し、`cbcs` の保護 track は復号しない。鍵はログとエラーメッセージに出さない。開発用途に限る (鍵は argv に残る) |
 | `--no-play` | | 再生を行わない (SDL を初期化せず、デコードもしない) |
 | `--subscribe-tracks` | | namespace prefix の SUBSCRIBE_TRACKS を送り、publisher からの PUBLISH を受理する。受信した Object は再生に使わず読み捨てる (catalog からの購読は変わらない) |
@@ -201,14 +208,14 @@ QMux 経路 (`--transport qmux`) は experimental である。QMux は TCP + TLS
 
 ## SUBSCRIBE_TRACKS (namespace 単位の購読)
 
-`--subscribe-tracks` を指定すると、catalog / 映像 / 音声の購読を確立したあとに、`--namespace` の
-Track Namespace Prefix で SUBSCRIBE_TRACKS (`0x51`) を送る (draft-ietf-moq-transport-23 §3.6 /
-§9.17)。既定では送らない。
+`--subscribe-tracks` を指定すると、catalog / 映像 / 音声 / SAP Type timeline (購読する場合) の
+購読を確立したあとに、`--namespace` の Track Namespace Prefix で SUBSCRIBE_TRACKS (`0x51`) を送る
+(draft-ietf-moq-transport-23 §3.6 / §9.17)。既定では送らない。
 
 - publisher は prefix に一致する track を `SUBSCRIBE_TRACKS_ID` (`0x36`) 付きの PUBLISH で返す。
   moq-sub は一致する PUBLISH を PUBLISH_OK で受理する
-- 受信した PUBLISH 購読の Object は再生・録画に使わず読み捨てる。catalog が示す映像・音声の
-  再生経路は SUBSCRIBE のまま変えない
+- 受信した PUBLISH 購読の Object は再生・録画に使わず読み捨てる。catalog が示す映像・音声・
+  SAP Type timeline の再生経路は SUBSCRIBE のまま変えない
 - 既に SUBSCRIBE している Full Track Name の PUBLISH も受理して Object を捨てる。ただし
   PUBLISH の Track Alias が既存の購読と衝突する場合は、data stream を alias だけで区別できない
   ため `UNINTERESTED` で拒否する
@@ -224,6 +231,15 @@ SUBSCRIBE_TRACKS に対応しない publisher は `REQUEST_ERROR` を返すた�
 catalog の映像 / 音声 track は、packaging と role と codec の条件を満たす候補をカタログ順に
 試す。初期化データの取得や CMAF Header の検査に失敗した track は警告を残して次の候補へ
 進み、1 本の track の失敗で起動全体を失敗させない。
+
+cmaf の track-property initData は、候補選択の時点では CMAF Header を解決できない。購読を
+確立して SUBSCRIBE_OK の Track Property を受け取った後に CMAF Header を解析し、保護判定と
+catalog に無い解像度の補完を行う。Track Property の欠落・不正、CMAF Header の不正、保護判定や
+解像度補完の失敗時は購読をキャンセルし、英語の警告を残して同じ catalog の次の候補へ進む。
+
+映像 track を選ぶと、その track 名を `depends` に持つ SAP Type timeline track を
+`select_sap_type_timeline_track` で探し、namespace を解決して自動で SUBSCRIBE する。
+購読や `MSF_COMPRESSION` の解釈に失敗しても警告を残し、SAP timeline なしで映像 / 音声の再生を続ける。
 
 保護された track の扱いは packaging で異なる。LOCMAF は鍵が無くても暗号化されたまま録画
 できるため候補に残すが、cmaf は鍵が無いと再生も録画もできないため次の候補へ進む。
@@ -311,6 +327,7 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
 
 - フィルタを通過しなかった Object とキャンセル済み subscription の Object、Object Status のみの Object は再生しない
 - 映像とカタログの datagram には対応しない (LOC の映像は 1 group = 1 unidirectional stream で配送される。同 §4.2)。届いた場合はトラックごとに警告を 1 回出す
+- cmaf の音声は group mapping では datagram も受信するが、`streamMapping=object` では Subgroup stream の並べ替えに混ぜないため無視し、alias ごとに警告を 1 回出す
 - LOC Properties の書式違反は subgroup stream と同じくセッション終了の対象になる (draft-ietf-moq-transport-23 §8.3)
 
 仕様上の扱いは draft-ietf-moq-transport-23 §2.1 (Objects) と §11.2.1 (Object Datagram) を参照すること。
@@ -380,8 +397,9 @@ loc packaging の音声は Opus と AAC-LC (`mp4a.40.2`) を録画する。bare 
 - `pssh` は録画する track の CMAF Header のものを init segment に引き継ぐ。複数 track が
   ある場合は box の bytes が同一のものだけを除いた和集合にする。カタログの `pssh` は
   Base64 文字列であり init segment の box と同一とは限らないため使わない
-- fragmented MP4 の録画対象は LOCMAF の track に限る。録画する track に `loc` packaging の
-  track が混ざる場合は、その track を録画対象から外して英語の警告を 1 回出す
+- fragmented MP4 の録画対象は LOCMAF と cmaf の track である。録画する track に `loc`
+  packaging の track が混ざる場合は、その track を録画対象から外して英語の警告を 1 回出す。
+  保護された cmaf も LOCMAF と同じ経路で録画される
 
 録画のファイルは、録画する全 track の最初の chunk が届いてから作られる (届かないまま保持した chunk が上限に達した場合は、欠落した track を持つ録画を作らずに失敗する)。A/V の開始時刻は
 既存の非 fragmented MP4 の経路と同じ規則で、基準時刻より遅れて始まる track の最初の sample の
@@ -392,17 +410,27 @@ loc packaging の音声は Opus と AAC-LC (`mp4a.40.2`) を録画する。bare 
 `cmaf` packaging の track は、CMAF でパッケージしたメディアを MSF のカタログ・タイムライン・
 ABR の枠組みで運ぶ (draft-ietf-moq-cmsf-02)。moq-sub は次の規則で購読・再生・録画する。
 
-- `initRef` が inline の `initDataList` entry を指す track だけを購読する。inline 以外を指す
-  track (CMSF-02 §3.1 で許される `track-property` を含む) と、init segment の前提 (moov の trak が 1 つ、trex が 1 つで track_ID が一致、stsd の
-  entry が 1 つで扱える種類、catalog の codec と一致、avcC / hvcC にパラメータセットがある)
-  を満たさない track は英語の警告を残して次の候補へ進む。ただし保護された `Encv` の
-  `avcC` / `hvcC` は必須にしない (locmaf packaging と同じ扱い)
+- `initRef` は inline と track-property の両方を購読できる。inline は `initDataList` entry から
+  CMAF Header を取り出す。track-property は購読の確立後に SUBSCRIBE_OK の Track Property
+  (video は VIDEO_CONFIG 0x0D、audio は AUDIO_CONFIG 0x0F) から CMAF Header を取り出し、
+  保護判定 (`contentProtectionRefIDs` / `tenc` / `encryptionScheme`) と catalog に無い解像度の
+  補完を行う。Track Property の欠落・不正、CMAF Header の不正、保護判定や解像度補完の失敗時は
+  購読をキャンセルし、英語の警告を残して次の候補へ進む。init segment の前提 (moov の trak が
+  1 つ、trex が 1 つで track_ID が一致、stsd の entry が 1 つで扱える種類、catalog の codec と
+  一致、avcC / hvcC にパラメータセットがある) を満たさない track も英語の警告を残して次の
+  候補へ進む。ただし保護された `Encv` の `avcC` / `hvcC` は必須にしない (locmaf packaging と
+  同じ扱い)
 - `contentProtectionRefIDs` を持つ cmaf の track も購読する。`--clear-key` に
   `tenc.default_KID` と一致する KID の鍵があり、scheme が `cenc` のときだけ sample を復号して
   再生する。鍵が無い、または `cbcs` の track は再生も録画もできないため次の候補へ進む
-  (§5.2.2 / §5.3)。復号する場合も録画は暗号化された sample のままであり、下記の fragmented
-  MP4 の制約により cmaf は録画対象から外れる。ClearKey の判定はカタログの `systemID` (`e2719d58-a985-b3c9-781a-b030af78d30e`) で行い、PSSH の Common SystemID では行わない (§5.4)
-- cmaf の `streamMapping` は `group` / `object` を解釈し、キーが無ければ group とする (§3.5 / §3.7.3)。映像は両方を受信し、object では 1 Object = 1 Subgroup (Subgroup ID = Object ID) として Group 内の到着順を並べ替えて 1 つの復号器へ流す。音声の object mapping は未対応で、英語の警告を残して次の候補へ進む
+  (§5.2.2 / §5.3)。鍵があり復号できる場合、保護された cmaf は fragmented MP4 に録画され、
+  sample entry (`Encv` / `Enca`)、PSSH、sample の暗号化情報を保持する。ClearKey の判定はカタログの `systemID`
+  (`e2719d58-a985-b3c9-781a-b030af78d30e`) で行い、PSSH の Common SystemID では行わない (§5.4)
+- cmaf の `streamMapping` は `group` / `object` を解釈し、キーが無ければ group とする (§3.5 / §3.7.3)。
+  映像は両方を受信し、object では 1 Object = 1 Subgroup (Subgroup ID = Object ID) として Group 内の到着順を
+  並べ替えて 1 つの復号器へ流す。音声も両方を受信し、object では Object ID 順に並べ替えて配送する。
+  途中参加で Object 0 が無い場合は 20 ms の期限後に届いている Object を順に流し、Group が切り替わったときは
+  旧 Group の保留を先に流す。重複・stale の Object は破棄する
 - cmaf の track で `encryptionScheme` がある場合は object-level 暗号化を解除できないため購読対象から外し、英語の警告を 1 回出す。平文として扱うのは `encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけである (§5.1)
 - Object の payload をトップレベルの box の境界で分割し、`moof` + `mdat` の組ごとに
   `Fmp4SegmentDemuxer` で sample を取り出す。1 Object に複数の CMAF Chunk を載せる publisher
@@ -417,17 +445,50 @@ ABR の枠組みで運ぶ (draft-ietf-moq-cmsf-02)。moq-sub は次の規則で�
   メディア時刻として扱う。キーフレームは demux した sample の値を使う
 - composition time offset (B フレーム) は対応範囲外であり、0 でない sample を検出したらその
   track を対応外にして以後の Object を破棄する。session は閉じない
-- 音声は subgroup stream と datagram の両方を受信し、同じ再生・録画経路へ流す。CMSF-02 §3.5 は
-  この版で cmaf Object の datagram 配送を定義しないが、moq-sub は cmaf の音声の datagram も扱う。映像の datagram には対応しない
-- `emsg` は購読処理に使わず、Event Message box も解析しない (§3.7.5)
+- 音声は group mapping では subgroup stream と datagram の両方を受信し、同じ再生・録画経路へ流す。CMSF-02 §3.5 は
+  この版で cmaf Object の datagram 配送を定義しないが、moq-sub は group mapping の cmaf 音声の datagram も互換のために扱う。object mapping の cmaf 音声の datagram は Subgroup stream の並べ替えに混ぜないため無視し、alias ごとに警告を 1 回出す。映像の datagram には対応しない
+- cmaf Object の `moof` より前の Event Message box (`emsg`) を `moq_codec::emsg` で解析し、出現順に保持する。
+  不正な box は警告して読み飛ばし、media の復号・録画・時刻付けは続ける。実際に配送する Object についてだけ
+  `tracing::info!` で英語ログを出し、購読境界以下・重複・stale・復号順で skip した Object では出さない。
+  対象は group / object モードの映像、group / object / datagram の音声、映像の FETCH 応答である。
+  ログには track、Group ID、Object ID、`scheme_id_uri`、`value`、`timescale`、presentation time の種別と値、
+  `id`、`message_data_len` を含め、`message_data` の内容は出さない。公開 API のイベントチャネルは未実装であり、
+  受信イベントはログでのみ観測できる。カタログの `emsg` による絞り込みもしない
 
 `--mp4` 録画では、demux した sample を書き、init segment の stsd の sample entry をそのまま
 使う。そのため cmaf の track は init segment が持つ sample entry の codec (AV1 / H.264 / H.265 /
 VP8 / VP9 / Opus / AAC-LC) をそのまま録画できる。
 
 - 保護 track を含まない cmaf の録画は非 fragmented MP4 になる
-- 保護された cmaf や保護された locmaf を含む録画では、cmaf を fragmented MP4 の経路に
-  載せないため録画対象から外し、英語の警告を 1 回出す
+- 保護された cmaf や保護された locmaf を含む録画は fragmented MP4 になり、cmaf と locmaf の
+  track を録画する。保護された cmaf の track も sample entry (`Encv` / `Enca`)、PSSH、sample の
+  暗号化情報を保持して録画される
+
+## SAP Type timeline
+
+moq-sub は、選択した映像 track の名前を `depends` に持つ `eventType=org.ietf.moq.cmsf.sap` の
+eventtimeline track を `select_sap_type_timeline_track` で探し、namespace を解決して自動で
+SUBSCRIBE する。映像 track を購読しない場合は SAP timeline も購読しない。
+
+- `TrackKind::SapTimeline` として扱い、request id / track alias / active requests / resubscribe /
+  PUBLISH_DONE / GOAWAY migration / shutdown の会計に載せる。SAP timeline の終了や移行待ちは
+  映像 / 音声の終了判定には含めない
+- timeline Object は Subgroup stream で届くものとして扱い、Track Property の `MSF_COMPRESSION` に
+  従って `decode_event_timeline` で decode し、`CmsfSapTypeTimeline::apply_object` で適用する。
+  Object ID 0 は independent timeline、Object ID 1 以降は incremental update として扱う
+- 適用結果は record 列を `SapTimelineState` に保持するが、再生・表示には使わない。公開 API や
+  イベントチャネルは追加しておらず、record はログで観測する
+- 購読の失敗、`MSF_COMPRESSION` の不正、namespace の解決失敗では英語の警告を残し、SAP timeline
+  なしで映像 / 音声の再生を続ける
+- session 移行時は record を保持したまま、最後に受信した Location から SAP timeline を再購読して
+  incremental を追加する。移行先で購読を張り直せなかった場合も警告を残し、SAP timeline なしで
+  再生を続ける
+- `MSF_EVENT_TIMELINE_HEADER` Track Property は読まない。SAP timeline の datagram は無視し、明示
+  FETCH も発行しない
+- 独立 timeline を受け取っていない空状態でも Object ID 1 以上の incremental を適用する
+  (ライブラリの既存仕様)。途中参加では購読前の timeline を取得しない
+- ログは、購読成功と独立 / incremental timeline の適用が `tracing::info!`、古い Group・重複・逆順が
+  `tracing::debug!`、解析・検証失敗が `tracing::warn!` である
 
 ## ログ
 
@@ -447,5 +508,15 @@ VP8 / VP9 / Opus / AAC-LC) をそのまま録画できる。
   - `decode_to_schedule=(p50=... p95=... max=...)`: 前回のログ以降に予約処理へ渡した音の、復号完了から引き渡しまでの待ち時間の分布。標本がなければ `none`
   - `decoded_queue_dropped_overflow` / `decoded_queue_dropped_expired`: キューの上限超過 / 待ち時間超過で捨てたチャンク数の累計。予約時の上限超過を数える `missed_backlog` とは別に集計する
   - `decoded_queue_dropped_ms`: 上限超過と待ち時間超過で捨てた PCM の長さの累計 (ms)
+- `Received a cmaf event message:` 行: cmaf Object が運んだ Event Message box (`emsg`) の内容。実際に配送する
+  Object についてだけ出し、購読境界以下・重複・stale・復号順で skip した Object では出さない。`track`、
+  `group_id`、`object_id`、`scheme_id_uri`、`value`、`timescale`、`presentation_time_kind` (`delta` / `absolute`)、
+  `presentation_time`、`id`、`message_data_len` を含み、`message_data` の内容は出さない
+- SAP Type timeline のログ
+  - `Subscribed to the SAP type timeline track:` 行 (`info`): 購読した SAP Type timeline の namespace、track 名、alias、request id、`MSF_COMPRESSION`
+  - `Applied the independent SAP type timeline:` / `Applied the incremental SAP type timeline:` 行 (`info`): 適用した timeline Object の `group_id`、`object_id`、保持している record 数
+  - `Ignored a SAP type timeline object:` 行 (`debug`): 古い Group・重複・逆順で適用しなかった timeline Object と理由
+  - `Ignoring an invalid SAP type timeline object:` 行 (`warn`): 解析・検証に失敗した timeline Object
+  - `Failed to subscribe to the SAP type timeline track` / `Not subscribing to the SAP type timeline track` 行 (`warn`): 購読失敗、`MSF_COMPRESSION` 不正、namespace 解決失敗。SAP timeline なしで再生を続ける
 - 映像を選ぶ目標は、その提示時刻に鳴る音声の媒体位置 (欠落中の補間の位置を含む) で、表示周期の半分と 20 ms の小さい方まで補正する。catalog の `targetLatency` があるとき、音声と映像の基準を共有していないとき、音声の出力が止まっているときは補正しない
 - 映像の分布 (`enqueue_to_render` / `presentation_residual`) は、表示や同期の判定には使わない。計測値としてだけ出す

@@ -39,6 +39,59 @@ fn namespace(fields: &[&str]) -> TrackNamespace {
     .expect("テスト用の namespace を作れること")
 }
 
+/// cmaf の Event Message box が version 1 の絶対時刻と track 内で単調増加する id を持つこと
+///
+/// draft-ietf-moq-cmsf-02 §3.7.5 (Event messages): `--emsg-value` の省略時は box の
+/// `value` を空文字列にし、`message_data` は CLI の Base64 を decode した値を使う。
+/// `id` は track 内で 0 から単調増加し、`presentation_time` は Object の timestamp を
+/// track の timescale で表した絶対時刻 (version 1) にする。
+#[test]
+fn cmaf_emsg_state_emits_monotonic_ids_and_absolute_times() {
+    let mut state = CmafEmsgState {
+        scheme_id_uri: "urn:example:emsg".to_string(),
+        value: None,
+        message_data: vec![0x01, 0x02],
+        next_id: 0,
+    };
+    let first_bytes = state
+        .encode_next(90_000, 90_000)
+        .expect("1 つ目の Event Message box を組み立てられること");
+    let (first, _) = moq_codec::emsg::EventMessage::decode_box(&first_bytes)
+        .expect("1 つ目の Event Message box を decode できること");
+    assert_eq!(first.version(), 1, "version 1 の絶対時刻であること");
+    assert_eq!(first.flags, 0, "flags が 0 であること");
+    assert_eq!(first.scheme_id_uri, "urn:example:emsg");
+    assert_eq!(first.value, "", "value を省略した場合は空文字列にすること");
+    assert_eq!(
+        first.timescale, 90_000,
+        "timescale が track のものであること"
+    );
+    assert_eq!(
+        first.presentation_time,
+        moq_codec::emsg::EventMessagePresentationTime::Absolute(90_000),
+        "presentation_time が Object の timestamp の絶対時刻であること"
+    );
+    assert_eq!(first.event_duration, 0, "event_duration が 0 であること");
+    assert_eq!(first.id, 0, "最初の id が 0 であること");
+    assert_eq!(
+        first.message_data,
+        vec![0x01, 0x02],
+        "message_data が CLI の値であること"
+    );
+
+    let second_bytes = state
+        .encode_next(180_000, 90_000)
+        .expect("2 つ目の Event Message box を組み立てられること");
+    let (second, _) = moq_codec::emsg::EventMessage::decode_box(&second_bytes)
+        .expect("2 つ目の Event Message box を decode できること");
+    assert_eq!(second.id, 1, "id が 0 から単調増加すること");
+    assert_eq!(
+        second.presentation_time,
+        moq_codec::emsg::EventMessagePresentationTime::Absolute(180_000),
+        "2 つ目の presentation_time も Object の timestamp であること"
+    );
+}
+
 /// cmaf の chunk に prft を付けるのは live capture だけであること
 ///
 /// live capture の cmaf の tfdt だけが Unix epoch マイクロ秒であり、prft で壁時計を
@@ -311,11 +364,11 @@ fn assert_video_encryption_round_trips(
 fn test_live_encryption() -> LiveEncryption {
     const KID: [u8; 16] = [0x42; 16];
     const KEY: [u8; 16] = [0x24; 16];
-    let track = TrackEncryption::cenc(KID, LIVE_LOCMAF_PER_SAMPLE_IV_SIZE)
+    let track = TrackEncryption::cenc(KID, LIVE_CLEARKEY_PER_SAMPLE_IV_SIZE)
         .expect("8 バイト IV の cenc を作れること");
     LiveEncryption {
         key: ClearKey::new(KID, KEY),
-        tenc: locmaf_tenc_defaults(&track),
+        tenc: live_tenc_defaults(&track),
         track,
         pssh: moq_cenc::mp4::clear_key_pssh(KID),
     }
@@ -343,6 +396,7 @@ fn test_video_track(entry: SampleEntry, encryption: &LiveEncryption) -> CmafVide
         duration: 3_000,
         writer: DeferredTrackWriter::Locmaf(LocmafWriter::new()),
         subsample,
+        emsg: None,
     }
 }
 
@@ -835,6 +889,109 @@ fn live_locmaf_audio_encryption_round_trips() {
     assert_eq!(decrypted, data, "復号すると元のサンプルに戻ること");
 }
 
+/// ライブ cmaf の音声暗号化が chunk と復号で往復すること
+///
+/// `--packaging cmaf --clear-key` の音声 track は `enca` の sample entry と Common SystemID の
+/// PSSH を持ち、chunk の moof に `senc` / `saiz` / `saio` を載せる。音声は full-sample
+/// 暗号化であり、demux した SAI で復号すると元の sample に戻ることを確かめる。
+#[test]
+fn live_cmaf_audio_encryption_round_trips() {
+    use crate::cli::AudioCodec;
+
+    const CLEAR_KEY: &str = "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
+    const COMMON_SYSTEM_ID: [u8; 16] = [
+        0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb,
+        0x4b,
+    ];
+    let config = config_with(&[
+        "--packaging",
+        "cmaf",
+        "--no-video",
+        "--clear-key",
+        CLEAR_KEY,
+    ]);
+    let encryption = live_encryption(&config)
+        .expect("ClearKey の暗号化設定を組み立てられること")
+        .expect("ClearKey が設定されること");
+    let encoder =
+        AudioEncoder::new(AudioCodec::Opus, 48_000, 1, 64).expect("Opus エンコーダを作れること");
+    let audio_config = encoder
+        .audio_config(48_000, 1)
+        .expect("Opus の設定を組み立てられること");
+    let audio = PreparedAudioEncoder {
+        encoder: Some(encoder),
+        samples_per_frame: Some(960),
+        timescale: None,
+        config_bytes: Some(audio_config),
+    };
+    let track = new_cmaf_audio_track(&config, &audio, Some(&encryption))
+        .expect("cmaf の音声 track を組み立てられること");
+    assert!(
+        matches!(track.sample_entry, SampleEntry::Enca(_)),
+        "音声の sample entry が enca に置き換わること"
+    );
+    let init = cmaf_packaging::init_segment_with_pssh(
+        &track.sample_entry,
+        track.timescale,
+        live_encryption_pssh_boxes(Some(&encryption)),
+    )
+    .expect("cmaf の init segment を組み立てられること");
+    let mut demuxer = shiguredo_mp4::demux::Fmp4SegmentDemuxer::new();
+    demuxer
+        .handle_init_segment(&init)
+        .expect("cmaf の init segment を demux できること");
+    assert!(
+        demuxer
+            .pssh_boxes()
+            .iter()
+            .any(|pssh| pssh.system_id == COMMON_SYSTEM_ID),
+        "init segment に ClearKey の Common SystemID の PSSH が載ること"
+    );
+
+    let mut cmaf = Some(CmafPublishState {
+        packaging: Packaging::Cmaf,
+        gate: CmafCatalogGate::new(false, true),
+        buffer: CmafMediaBuffer::default(),
+        video: None,
+        audio: Some(track),
+        encryption: Some(encryption),
+    });
+    let data = [0x01, 0x02, 0x03, 0x04, 0x05];
+    let chunk = build_cmaf_audio_chunk(&mut cmaf, &data, 960)
+        .expect("暗号化した cmaf 音声 chunk を組み立てられること");
+    let samples = demuxer
+        .handle_media_segment(&chunk)
+        .expect("cmaf 音声 chunk を demux できること");
+    assert_eq!(samples.len(), 1, "1 sample の chunk であること");
+    let encryption_info = samples[0]
+        .encryption_info
+        .as_ref()
+        .expect("demux で音声の SAI を取り出せること");
+    assert!(
+        encryption_info.subsamples.is_empty(),
+        "音声は full-sample 暗号化であること"
+    );
+    let start = usize::try_from(samples[0].data_offset).expect("data_offset が usize に収まること");
+    let sample_data = &chunk[start..start + samples[0].data_size];
+    assert_ne!(sample_data, &data, "暗号文が平文と異なること");
+    let cmaf = cmaf.as_ref().expect("cmaf の配信状態があること");
+    let encryption = cmaf
+        .encryption
+        .as_ref()
+        .expect("ClearKey の暗号化設定があること");
+    let decrypted = cenc::decrypt_sample(
+        &encryption.key,
+        &encryption.track,
+        &SampleEncryption {
+            iv: encryption_info.iv.clone(),
+            subsamples: encryption_info.subsamples.clone(),
+        },
+        sample_data,
+    )
+    .expect("音声サンプルを復号できること");
+    assert_eq!(decrypted, data, "復号すると元のサンプルに戻ること");
+}
+
 /// テスト用に、LOCMAF の音声 track だけを持つ配信状態を作る
 fn test_locmaf_audio_publish_state(encryption: Option<LiveEncryption>) -> CmafPublishState {
     use crate::cli::AudioCodec;
@@ -929,7 +1086,7 @@ fn the_final_audio_chunk_becomes_a_locmaf_object() {
         .as_ref()
         .expect("暗号化する track は cenc を持つこと");
     assert_eq!(
-        cenc.per_sample_iv_size, LIVE_LOCMAF_PER_SAMPLE_IV_SIZE,
+        cenc.per_sample_iv_size, LIVE_CLEARKEY_PER_SAMPLE_IV_SIZE,
         "per-sample IV が live LOCMAF の 8 バイトであること"
     );
     assert!(
@@ -942,7 +1099,7 @@ fn the_final_audio_chunk_becomes_a_locmaf_object() {
     );
     assert_eq!(
         cenc.initialization_vectors.len(),
-        usize::from(LIVE_LOCMAF_PER_SAMPLE_IV_SIZE),
+        usize::from(LIVE_CLEARKEY_PER_SAMPLE_IV_SIZE),
         "IV が cenc に載ること"
     );
 }
@@ -1257,10 +1414,10 @@ fn record_audio_object_sent_skips_media_timestamps() {
 
 /// `Config` を直接組み立てても `--clear-key` と packaging の整合を検査すること
 ///
-/// CLI は `--clear-key` に `--packaging locmaf` を要求するが、[`Config`] は公開 API でも
-/// あるため、pipeline でも同じ条件を検査する。
+/// CLI は `--clear-key` に `--packaging locmaf` または `--packaging cmaf` を要求するが、
+/// [`Config`] は公開 API でもあるため、pipeline でも同じ条件を検査する。
 #[test]
-fn validate_clear_key_config_rejects_non_locmaf_packaging() {
+fn validate_clear_key_config_accepts_locmaf_and_cmaf() {
     const CLEAR_KEY: &str = "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
     let mut config = config_with(&[
         "--packaging",
@@ -1269,38 +1426,99 @@ fn validate_clear_key_config_rejects_non_locmaf_packaging() {
         "--clear-key",
         CLEAR_KEY,
     ]);
-    assert!(
-        validate_clear_key_config(&config).is_ok(),
-        "locmaf のときは通ること"
-    );
-    for packaging in [Packaging::Loc, Packaging::Cmaf] {
+    for packaging in [Packaging::Locmaf, Packaging::Cmaf] {
         config.packaging = packaging;
-        let error = validate_clear_key_config(&config)
-            .expect_err("locmaf 以外の packaging では拒否されること");
         assert!(
-            format!("{error}").contains("locmaf"),
-            "packaging の誤りが分かるエラーであること: {error}"
+            validate_clear_key_config(&config).is_ok(),
+            "{packaging:?} のときは通ること"
         );
     }
+    config.packaging = Packaging::Loc;
+    let error = validate_clear_key_config(&config)
+        .expect_err("locmaf / cmaf 以外の packaging では拒否されること");
+    assert!(
+        format!("{error}").contains("locmaf or cmaf"),
+        "packaging の誤りが分かるエラーであること: {error}"
+    );
 
     // エンコーダ経路の VP8 も、暗号化を有効にした時点で拒否する
-    let mut config = config_with(&["--packaging", "locmaf", "--clear-key", CLEAR_KEY]);
-    config.video_codec = VideoCodec::Vp8;
-    let error = validate_clear_key_config(&config)
-        .expect_err("VP8 の映像を暗号化しようとしたら拒否されること");
+    for packaging in [Packaging::Locmaf, Packaging::Cmaf] {
+        let mut config = config_with(&["--packaging", "locmaf", "--clear-key", CLEAR_KEY]);
+        config.packaging = packaging;
+        config.video_codec = VideoCodec::Vp8;
+        let error = validate_clear_key_config(&config)
+            .expect_err("VP8 の映像を暗号化しようとしたら拒否されること");
+        assert!(
+            format!("{error}").contains("VP8"),
+            "コーデックの誤りが分かるエラーであること: {error}"
+        );
+    }
+}
+
+/// `Config` を直接組み立てても `--sap-timeline` の整合を検査すること
+///
+/// CLI は cmaf 映像のときだけ `--sap-timeline` を受け付けるが、[`Config`] は公開 API でも
+/// あるため、pipeline でも同じ条件を検査する。
+#[test]
+fn validate_sap_timeline_config_checks_cmaf_video() {
+    let config = config_with(&["--packaging", "cmaf", "--sap-timeline"]);
     assert!(
-        format!("{error}").contains("VP8"),
-        "コーデックの誤りが分かるエラーであること: {error}"
+        validate_sap_timeline_config(&config).is_ok(),
+        "cmaf 映像の --sap-timeline は通ること"
+    );
+
+    let mut invalid = config.clone();
+    invalid.packaging = Packaging::Loc;
+    let error = validate_sap_timeline_config(&invalid)
+        .expect_err("cmaf 以外の packaging では拒否されること");
+    assert!(
+        format!("{error}").contains("requires --packaging cmaf"),
+        "packaging の誤りが分かるエラーであること: {error}"
+    );
+
+    let mut invalid = config.clone();
+    invalid.video_enabled = false;
+    let error =
+        validate_sap_timeline_config(&invalid).expect_err("映像を配信しない設定では拒否されること");
+    assert!(
+        format!("{error}").contains("cannot be used with --no-video"),
+        "映像が無いことが分かるエラーであること: {error}"
+    );
+
+    let mut invalid = config.clone();
+    invalid.track_name = SAP_TIMELINE_TRACK_NAME.to_string();
+    let error =
+        validate_sap_timeline_config(&invalid).expect_err("映像 track 名との衝突は拒否されること");
+    assert!(
+        format!("{error}").contains("must not be sap-timeline"),
+        "トラック名の衝突が分かるエラーであること: {error}"
+    );
+
+    let mut invalid = config.clone();
+    invalid.input_cmaf = Some("input.mp4".to_string());
+    let error = validate_sap_timeline_config(&invalid)
+        .expect_err("既にパッケージされた入力では拒否されること");
+    assert!(
+        format!("{error}").contains("--input-cmaf"),
+        "入力が既にパッケージ済みであることが分かるエラーであること: {error}"
+    );
+
+    let mut disabled = config;
+    disabled.sap_timeline = false;
+    disabled.packaging = Packaging::Loc;
+    assert!(
+        validate_sap_timeline_config(&disabled).is_ok(),
+        "--sap-timeline が無効なら他の設定を検査しないこと"
     );
 }
 
-/// LOCMAF 以外の packaging では ClearKey の暗号化設定を組み立てないこと
+/// LOCMAF / cmaf 以外の packaging では ClearKey の暗号化設定を組み立てないこと
 ///
 /// 暗号化の設定を組み立ててしまうと、カタログだけが Content Protection を宣言し、
 /// サンプルは平文のまま配信される。カタログの組み立てはこの結果を使うため、ここで
 /// `None` になることを確かめる。
 #[test]
-fn live_encryption_is_disabled_outside_locmaf_packaging() {
+fn live_encryption_is_enabled_for_locmaf_and_cmaf() {
     const CLEAR_KEY: &str = "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
     let mut config = config_with(&[
         "--packaging",
@@ -1309,18 +1527,21 @@ fn live_encryption_is_disabled_outside_locmaf_packaging() {
         "--clear-key",
         CLEAR_KEY,
     ]);
-    assert!(
-        live_encryption(&config)
-            .expect("暗号化の設定を組み立てられること")
-            .is_some(),
-        "locmaf では暗号化の設定を組み立てること"
-    );
-    config.packaging = Packaging::Cmaf;
+    for packaging in [Packaging::Locmaf, Packaging::Cmaf] {
+        config.packaging = packaging;
+        assert!(
+            live_encryption(&config)
+                .expect("暗号化の設定を組み立てられること")
+                .is_some(),
+            "{packaging:?} では暗号化の設定を組み立てること"
+        );
+    }
+    config.packaging = Packaging::Loc;
     assert!(
         live_encryption(&config)
             .expect("暗号化の設定を組み立てられること")
             .is_none(),
-        "cmaf では暗号化の設定を組み立てないこと"
+        "loc では暗号化の設定を組み立てないこと"
     );
 }
 
@@ -1394,21 +1615,37 @@ fn record_cmaf_video_sample_entry_rejects_an_unsupported_entry() {
     );
 }
 
-/// ライブ LOCMAF の ClearKey がカタログの Content Protection に載ること
+/// 対応するコーデックのエンコーダ出力では、cmaf の映像 sample entry を暗号化して
+/// subsample 状態を持つこと
+///
+/// `--packaging cmaf --clear-key` のライブ capture / 再エンコード経路では、最初の
+/// キーフレームで sample entry を組み立てて `encv` に置き換える。同時に subsample の
+/// 組み立て状態を用意し、後続の sample を CENC で暗号化できるようにする。
 #[test]
-fn prepare_catalog_tracks_adds_clearkey_content_protection() {
-    use shiguredo_moqt::msf::CmsfScheme;
-
-    use crate::cli::AudioCodec;
+fn record_cmaf_video_sample_entry_protects_a_supported_encoder_frame() {
+    use crate::encoder::vpx::{VpxCodec, VpxEncoder};
 
     const CLEAR_KEY: &str = "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
     let config = config_with(&[
         "--packaging",
-        "locmaf",
-        "--no-video",
+        "cmaf",
+        "--video-codec",
+        "vp9",
+        "--no-audio",
         "--clear-key",
         CLEAR_KEY,
     ]);
+    let encryption = live_encryption(&config)
+        .expect("ClearKey の暗号化設定を組み立てられること")
+        .expect("ClearKey が設定されること");
+    let mut encoder = VpxEncoder::new(VpxCodec::Vp9, 64, 48, 30, 500, 30)
+        .expect("VP9 エンコーダを作成できること");
+    let frame = encoder
+        .encode(&crate::encoder::test_frame(64, 48), 0, true)
+        .expect("VP9 のキーフレームをエンコードできること")
+        .into_iter()
+        .next()
+        .expect("キーフレームが出力されること");
     let inputs = PreparedInputs {
         mp4_reader: None,
         reencode_reader: None,
@@ -1416,60 +1653,123 @@ fn prepare_catalog_tracks_adds_clearkey_content_protection() {
         cmaf_audio_reader: None,
     };
     let video = PreparedVideoEncoder {
-        encoder: None,
+        encoder: Some(encoder::VideoEncoder::Vp9(encoder)),
         timescale: None,
         reencode_timescale: None,
-        encode_width: 0,
-        encode_height: 0,
-        encode_fps: 0,
+        encode_width: 64,
+        encode_height: 48,
+        encode_fps: 30,
     };
-    let encoder =
-        AudioEncoder::new(AudioCodec::Opus, 48_000, 1, 64).expect("Opus エンコーダを作れること");
-    let audio = PreparedAudioEncoder {
-        encoder: Some(encoder),
-        samples_per_frame: Some(960),
-        timescale: None,
-        config_bytes: Some(Vec::new()),
+    let track = new_cmaf_video_track(&config, &inputs, &video, Some(&encryption))
+        .expect("cmaf の映像 track を組み立てられること");
+    let mut cmaf = CmafPublishState {
+        packaging: Packaging::Cmaf,
+        gate: CmafCatalogGate::new(true, false),
+        buffer: CmafMediaBuffer::default(),
+        video: Some(track),
+        audio: None,
+        encryption: Some(encryption),
     };
+    record_cmaf_video_sample_entry(&mut cmaf, &frame)
+        .expect("対応する sample entry を暗号化できること");
+    let track = cmaf.video.as_ref().expect("映像 track があること");
+    assert!(
+        matches!(track.sample_entry.as_ref(), Some(SampleEntry::Encv(_))),
+        "sample entry が encv に置き換わること"
+    );
+    assert!(
+        matches!(track.subsample.as_ref(), Some(VideoSubsampleState::Vp9(_))),
+        "VP9 の subsample 組み立て状態を持つこと"
+    );
+}
 
-    let tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
-        .expect("カタログのトラックを組み立てられること");
-    assert_eq!(
-        tracks.content_protections.len(),
-        1,
-        "音声 track の ClearKey entry を 1 つ持つこと"
-    );
-    let entry = &tracks.content_protections[0];
-    assert_eq!(entry.ref_id, "cp-audio-0", "音声 track の refID であること");
-    assert_eq!(
-        entry.default_kids,
-        vec!["01234567-89ab-cdef-0123-456789abcdef".to_string()],
-        "KID が defaultKID に載ること"
-    );
-    assert_eq!(entry.scheme, CmsfScheme::Cenc, "scheme が cenc であること");
-    assert_eq!(
-        entry.drm_system.system_id, "e2719d58-a985-b3c9-781a-b030af78d30e",
-        "systemID が DASH-IF Clear Key の値であること"
-    );
-    assert!(
-        entry.drm_system.pssh.is_some(),
-        "ClearKey の pssh が載ること"
-    );
-    let catalog_audio = tracks.audio.as_ref().expect("音声トラックを載せること");
-    assert_eq!(
-        catalog_audio.packaging,
-        MsfPackaging::Locmaf,
-        "LOCMAF packaging であること"
-    );
-    assert_eq!(
-        catalog_audio.content_protection_ref_ids,
-        Some(vec!["cp-audio-0".to_string()]),
-        "音声 track が ClearKey entry を参照すること"
-    );
-    assert!(
-        catalog_audio.init_segment.is_none(),
-        "init segment はカタログ確定時に設定すること"
-    );
+/// ライブ LOCMAF / cmaf の ClearKey がカタログの Content Protection に載ること
+#[test]
+fn prepare_catalog_tracks_adds_clearkey_content_protection() {
+    use shiguredo_moqt::msf::CmsfScheme;
+
+    use crate::cli::AudioCodec;
+
+    const CLEAR_KEY: &str = "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
+    for (packaging, msf_packaging) in [
+        ("locmaf", MsfPackaging::Locmaf),
+        ("cmaf", MsfPackaging::Cmaf),
+    ] {
+        let config = config_with(&[
+            "--packaging",
+            packaging,
+            "--no-video",
+            "--clear-key",
+            CLEAR_KEY,
+        ]);
+        let inputs = PreparedInputs {
+            mp4_reader: None,
+            reencode_reader: None,
+            cmaf_reader: None,
+            cmaf_audio_reader: None,
+        };
+        let video = PreparedVideoEncoder {
+            encoder: None,
+            timescale: None,
+            reencode_timescale: None,
+            encode_width: 0,
+            encode_height: 0,
+            encode_fps: 0,
+        };
+        let encoder = AudioEncoder::new(AudioCodec::Opus, 48_000, 1, 64)
+            .expect("Opus エンコーダを作れること");
+        let audio = PreparedAudioEncoder {
+            encoder: Some(encoder),
+            samples_per_frame: Some(960),
+            timescale: None,
+            config_bytes: Some(Vec::new()),
+        };
+
+        let tracks = prepare_catalog_tracks(&config, &inputs, &video, &audio)
+            .expect("カタログのトラックを組み立てられること");
+        assert_eq!(
+            tracks.content_protections.len(),
+            1,
+            "音声 track の ClearKey entry を 1 つ持つこと: {packaging}"
+        );
+        let entry = &tracks.content_protections[0];
+        assert_eq!(
+            entry.ref_id, "cp-audio-0",
+            "音声 track の refID であること: {packaging}"
+        );
+        assert_eq!(
+            entry.default_kids,
+            vec!["01234567-89ab-cdef-0123-456789abcdef".to_string()],
+            "KID が defaultKID に載ること: {packaging}"
+        );
+        assert_eq!(
+            entry.scheme,
+            CmsfScheme::Cenc,
+            "scheme が cenc であること: {packaging}"
+        );
+        assert_eq!(
+            entry.drm_system.system_id, "e2719d58-a985-b3c9-781a-b030af78d30e",
+            "systemID が DASH-IF Clear Key の値であること: {packaging}"
+        );
+        assert!(
+            entry.drm_system.pssh.is_some(),
+            "ClearKey の pssh が載ること: {packaging}"
+        );
+        let catalog_audio = tracks.audio.as_ref().expect("音声トラックを載せること");
+        assert_eq!(
+            catalog_audio.packaging, msf_packaging,
+            "{packaging} の packaging であること"
+        );
+        assert_eq!(
+            catalog_audio.content_protection_ref_ids,
+            Some(vec!["cp-audio-0".to_string()]),
+            "音声 track が ClearKey entry を参照すること: {packaging}"
+        );
+        assert!(
+            catalog_audio.init_segment.is_none(),
+            "init segment はカタログ確定時に設定すること: {packaging}"
+        );
+    }
 }
 
 /// 受信した SUBSCRIBE / FETCH の Full Track Name の照合を固定する
@@ -1504,6 +1804,17 @@ mod published_track_tests {
             published_track(&config, &own, b"unknown"),
             None,
             "配信していない track 名は None であること"
+        );
+        assert_eq!(
+            published_track(&config, &own, SAP_TIMELINE_TRACK_NAME.as_bytes()),
+            None,
+            "--sap-timeline を指定しないときは timeline track を配信しないこと"
+        );
+        let timeline_config = config_with(&["--packaging", "cmaf", "--sap-timeline"]);
+        assert_eq!(
+            published_track(&timeline_config, &own, SAP_TIMELINE_TRACK_NAME.as_bytes()),
+            Some(PublishedTrack::SapTimeline),
+            "SAP Type timeline track は SapTimeline であること"
         );
     }
 
@@ -1667,25 +1978,35 @@ mod publish_track_tests {
     fn main_goaway_resolves_tracks_from_the_old_request_ids() {
         // 映像だけ移行済み (旧 id 2、side session の id は 0)
         assert_eq!(
-            publish_track_for_main_goaway(2, Some(0), Some(1), 3, Some(2), None, None),
+            publish_track_for_main_goaway(2, Some(0), Some(1), None, 3, Some(2), None, None, None,),
             PublishTrack::Video,
             "移行済みの映像は移行前の request id で解決すること"
         );
         // 未移行の音声は main session の現在の id で解決する
         assert_eq!(
-            publish_track_for_main_goaway(1, Some(0), Some(1), 3, Some(2), None, None),
+            publish_track_for_main_goaway(1, Some(0), Some(1), None, 3, Some(2), None, None, None,),
             PublishTrack::Audio,
             "未移行の音声は現在の request id で解決すること"
         );
         // 全 track 移行済みでも旧 id で解決する
         assert_eq!(
-            publish_track_for_main_goaway(3, Some(0), Some(1), 2, Some(4), Some(5), Some(3)),
+            publish_track_for_main_goaway(
+                3,
+                Some(0),
+                Some(1),
+                None,
+                2,
+                Some(4),
+                Some(5),
+                None,
+                Some(3),
+            ),
             PublishTrack::Catalog,
             "移行済みのカタログは移行前の request id で解決すること"
         );
         // 旧 id と現在の id が数値で衝突しても、移行済みの track を優先する
         assert_eq!(
-            publish_track_for_main_goaway(2, Some(2), Some(1), 3, Some(2), None, None),
+            publish_track_for_main_goaway(2, Some(2), Some(1), None, 3, Some(2), None, None, None,),
             PublishTrack::Video,
             "旧 id と現在の id が衝突しても移行前の id を優先すること"
         );
@@ -1695,19 +2016,24 @@ mod publish_track_tests {
     #[test]
     fn publish_track_for_request_maps_each_request_id() {
         assert_eq!(
-            publish_track_for_request(10, Some(10), Some(11), 12),
+            publish_track_for_request(10, Some(10), Some(11), None, 12),
             PublishTrack::Video,
             "映像の request id は映像として引くこと"
         );
         assert_eq!(
-            publish_track_for_request(11, Some(10), Some(11), 12),
+            publish_track_for_request(11, Some(10), Some(11), None, 12),
             PublishTrack::Audio,
             "音声の request id は音声として引くこと"
         );
         assert_eq!(
-            publish_track_for_request(12, Some(10), Some(11), 12),
+            publish_track_for_request(12, Some(10), Some(11), Some(13), 12),
             PublishTrack::Catalog,
             "カタログの request id はカタログとして引くこと"
+        );
+        assert_eq!(
+            publish_track_for_request(13, Some(10), Some(11), Some(13), 12),
+            PublishTrack::SapTimeline,
+            "SAP Type timeline の request id は SAP Type timeline として引くこと"
         );
     }
 
@@ -1718,12 +2044,12 @@ mod publish_track_tests {
     #[test]
     fn publish_track_for_request_reports_unknown_for_other_requests() {
         assert_eq!(
-            publish_track_for_request(9, Some(10), None, 12),
+            publish_track_for_request(9, Some(10), None, None, 12),
             PublishTrack::Unknown,
             "どの PUBLISH の id でもない request は Unknown にすること"
         );
         assert_eq!(
-            publish_track_for_request(11, Some(10), None, 12),
+            publish_track_for_request(11, Some(10), None, None, 12),
             PublishTrack::Unknown,
             "音声を配信しないときは音声の id と一致しないこと"
         );
@@ -1746,6 +2072,11 @@ mod publish_track_tests {
             "音声は音声用の alias であること"
         );
         assert_eq!(
+            track_alias(PublishTrack::SapTimeline),
+            Some(SAP_TIMELINE_TRACK_ALIAS),
+            "SAP Type timeline は SAP Type timeline 用の alias であること"
+        );
+        assert_eq!(
             track_alias(PublishTrack::Catalog),
             Some(CATALOG_TRACK_ALIAS),
             "カタログはカタログ用の alias であること"
@@ -1764,23 +2095,27 @@ mod publish_track_tests {
     #[test]
     fn track_migrated_only_reports_the_migrated_track() {
         assert!(
-            track_migrated(PublishTrack::Video, true, false, false),
+            track_migrated(PublishTrack::Video, true, false, false, false),
             "映像が移行済みなら映像を移行済みと判定すること"
         );
         assert!(
-            track_migrated(PublishTrack::Audio, false, true, false),
+            track_migrated(PublishTrack::Audio, false, true, false, false),
             "音声が移行済みなら音声を移行済みと判定すること"
         );
         assert!(
-            track_migrated(PublishTrack::Catalog, false, false, true),
+            track_migrated(PublishTrack::SapTimeline, false, false, true, false),
+            "SAP Type timeline が移行済みなら SAP Type timeline を移行済みと判定すること"
+        );
+        assert!(
+            track_migrated(PublishTrack::Catalog, false, false, false, true),
             "カタログが移行済みならカタログを移行済みと判定すること"
         );
         assert!(
-            !track_migrated(PublishTrack::Video, false, true, true),
+            !track_migrated(PublishTrack::Video, false, true, true, true),
             "映像が移行していなければ他の track の移行に影響されないこと"
         );
         assert!(
-            !track_migrated(PublishTrack::Unknown, true, true, true),
+            !track_migrated(PublishTrack::Unknown, true, true, true, true),
             "Unknown は移行済みと判定しないこと"
         );
     }
@@ -1890,7 +2225,9 @@ mod side_session_key_tests {
 /// draft-ietf-moq-msf-02 §5.2.42 (Authorization Info): 移行先 URL の `cat` が変わると
 /// catalog の track に載せる authInfo も変わる。
 mod catalog_rebuild_tests {
-    use shiguredo_moqt::msf::{CmsfDrmSystem, CmsfScheme, MsfCatalogDocument, MsfCompression};
+    use shiguredo_moqt::msf::{
+        CmsfDrmSystem, CmsfEmsg, CmsfScheme, MsfCatalogDocument, MsfCompression,
+    };
 
     use super::*;
 
@@ -1944,6 +2281,173 @@ mod catalog_rebuild_tests {
         assert!(
             !text.contains("publisher-token"),
             "配信者のトークンそのものはカタログに載せないこと: {text}"
+        );
+    }
+
+    /// `--emsg-scheme-uri` の設定がカタログの映像 track にだけ emsg を載せること
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.7.5 (Event messages): catalog の `emsg` は cmaf の track に
+    /// 載せる。moq-pub は映像 track にだけ宣言し、音声 track には載せない。
+    #[test]
+    fn catalog_context_json_with_emsg_declares_video_emsg_only() {
+        let config = config_with(&[
+            "--packaging",
+            "cmaf",
+            "--emsg-scheme-uri",
+            "urn:example:emsg",
+            "--emsg-value",
+            "event-1",
+        ]);
+        let context = CatalogContext {
+            namespace_text: "moq-example".to_string(),
+            track_name: "video".to_string(),
+            sync: CatalogSyncParams {
+                render_group: CATALOG_RENDER_GROUP,
+                target_latency_ms: 200,
+            },
+            video: Some(CatalogVideoTrack {
+                packaging: MsfPackaging::Cmaf,
+                init_segment: Some(vec![0x00]),
+                codec: "av01.0.08M.08".to_string(),
+                width: 64,
+                height: 48,
+                fps: Some(30),
+                bitrate: 200,
+                max_group_duration_ms: None,
+                stream_mapping: StreamMapping::Group,
+                video_config_in_objects: false,
+                content_protection_ref_ids: None,
+            }),
+            audio: Some(CatalogAudioTrack {
+                packaging: MsfPackaging::Loc,
+                init_segment: None,
+                codec: "opus".to_string(),
+                samplerate: AUDIO_SAMPLE_RATE,
+                channel_config: AUDIO_CHANNEL_CONFIG.to_string(),
+                audio_config_in_objects: true,
+                content_protection_ref_ids: None,
+                bitrate: 64,
+            }),
+            content_protections: Vec::new(),
+        };
+        let json = context
+            .json_with_emsg(&[], catalog_emsg_params(&config))
+            .expect("emsg 付きのカタログを組み立てられること");
+        let decoded = MsfCatalogDocument::decode(&json, MsfCompression::None)
+            .expect("encode したカタログを decode できること");
+        let MsfCatalogDocument::Full(catalog) = decoded else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        let video = catalog
+            .tracks
+            .iter()
+            .find(|track| track.role.as_deref() == Some("video"))
+            .expect("映像 track を持つこと");
+        assert_eq!(
+            video.emsg,
+            Some(vec![CmsfEmsg {
+                scheme_id_uri: "urn:example:emsg".to_string(),
+                value: Some("event-1".to_string()),
+            }]),
+            "映像 track に emsg の宣言が載ること"
+        );
+        let audio = catalog
+            .tracks
+            .iter()
+            .find(|track| track.role.as_deref() == Some("audio"))
+            .expect("音声 track を持つこと");
+        assert_eq!(audio.emsg, None, "音声 track に emsg の宣言を載せないこと");
+    }
+
+    /// SAP Type timeline track と映像の `emsg` を同時にカタログへ載せること
+    ///
+    /// draft-ietf-moq-msf-02 §8.3 / draft-ietf-moq-cmsf-02 §3.8.2: SAP Type timeline track は
+    /// `packaging` を `eventtimeline`、`eventType` を `CMSF_SAP_TYPE_EVENT_TYPE`、`depends` を
+    /// 映像 track 名にして、映像 track の `emsg` 宣言と並べて載せる。
+    #[test]
+    fn catalog_context_json_with_emsg_and_sap_timeline_declares_both_tracks() {
+        let config = config_with(&[
+            "--packaging",
+            "cmaf",
+            "--sap-timeline",
+            "--emsg-scheme-uri",
+            "urn:example:emsg",
+        ]);
+        let context = CatalogContext {
+            namespace_text: "moq-example".to_string(),
+            track_name: "video".to_string(),
+            sync: CatalogSyncParams {
+                render_group: CATALOG_RENDER_GROUP,
+                target_latency_ms: 200,
+            },
+            video: Some(CatalogVideoTrack {
+                packaging: MsfPackaging::Cmaf,
+                init_segment: Some(vec![0x00]),
+                codec: "av01.0.08M.08".to_string(),
+                width: 64,
+                height: 48,
+                fps: Some(30),
+                bitrate: 200,
+                max_group_duration_ms: None,
+                stream_mapping: StreamMapping::Group,
+                video_config_in_objects: false,
+                content_protection_ref_ids: None,
+            }),
+            audio: None,
+            content_protections: Vec::new(),
+        };
+        let json = context
+            .json_with_emsg_and_sap_timeline(&[], catalog_emsg_params(&config), config.sap_timeline)
+            .expect("SAP Type timeline と emsg を同時に載せたカタログを組み立てられること");
+        let decoded = MsfCatalogDocument::decode(&json, MsfCompression::None)
+            .expect("encode したカタログを decode できること");
+        let MsfCatalogDocument::Full(catalog) = decoded else {
+            panic!("publisher は Full カタログを送ること");
+        };
+        assert_eq!(
+            catalog.tracks.len(),
+            2,
+            "映像と SAP Type timeline の 2 track を持つこと"
+        );
+
+        let video = &catalog.tracks[0];
+        assert_eq!(
+            video.emsg,
+            Some(vec![CmsfEmsg {
+                scheme_id_uri: "urn:example:emsg".to_string(),
+                value: None,
+            }]),
+            "映像 track の emsg 宣言を維持すること"
+        );
+
+        let timeline = &catalog.tracks[1];
+        assert_eq!(timeline.name, SAP_TIMELINE_TRACK_NAME);
+        assert_eq!(timeline.packaging, MsfPackaging::EventTimeline);
+        assert_eq!(
+            timeline.event_type.as_deref(),
+            Some(shiguredo_moqt::msf::CMSF_SAP_TYPE_EVENT_TYPE),
+            "eventType が SAP Type timeline であること"
+        );
+        assert_eq!(
+            timeline.depends,
+            vec![shiguredo_moqt::msf::MsfDependency::TrackName(
+                "video".to_string()
+            )],
+            "depends が映像 track 名であること"
+        );
+        assert!(timeline.is_live, "live 配信の track であること");
+        assert_eq!(timeline.namespace.as_deref(), Some("moq-example"));
+        assert_eq!(
+            timeline.role, None,
+            "event timeline track に role を載せないこと"
+        );
+        assert_eq!(
+            timeline.codec, None,
+            "event timeline track に codec を載せないこと"
+        );
+        assert_eq!(
+            timeline.init_ref, None,
+            "event timeline track に initRef を載せないこと"
         );
     }
 
@@ -2290,7 +2794,9 @@ mod catalog_rebuild_tests {
                 system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".to_string(),
                 la_url: None,
                 cert_url: None,
+                authz_url: None,
                 pssh: Some("AAAAEHBzc2g=".to_string()),
+                robustness: None,
             },
         }];
         let context = CatalogContext {
@@ -3326,7 +3832,7 @@ fn audio_send_shows_the_queue_until_completion() {
 fn reset_targets_open_subgroup_without_open_stream() {
     let stream_id = DataStreamId(7);
     assert!(
-        !reset_targets_open_subgroup(None, None, stream_id),
+        !reset_targets_open_subgroup(None, None, None, stream_id),
         "open 中の stream が無ければ通知しないこと"
     );
 }
@@ -3557,12 +4063,16 @@ fn subscribe_ok_properties_announce_dynamic_groups_for_the_video_track() {
             .is_none(),
         "MP4 パススルーでは告知しないこと"
     );
-    for track in [PublishedTrack::Audio, PublishedTrack::Catalog] {
+    for track in [
+        PublishedTrack::Audio,
+        PublishedTrack::SapTimeline,
+        PublishedTrack::Catalog,
+    ] {
         assert!(
             subscribe_ok_properties(track, false, DEFAULT_CACHE_DURATION_MS)
                 .dynamic_groups()
                 .is_none(),
-            "音声とカタログには DYNAMIC_GROUPS を載せないこと: {track:?}"
+            "音声 / SAP Type timeline / カタログには DYNAMIC_GROUPS を載せないこと: {track:?}"
         );
     }
     assert_eq!(
@@ -4096,6 +4606,34 @@ fn media_time_to_micros_converts_media_time() {
         media_time_to_micros(u64::MAX, 1),
         u64::MAX,
         "桁あふれは飽和させること"
+    );
+}
+
+/// SAP Type timeline の時刻換算がミリ秒 floor になり、範囲外を拒否すること
+#[test]
+fn sap_timeline_time_ms_converts_and_checks_range() {
+    assert_eq!(
+        sap_timeline_time_ms(90_000, 90_000).expect("1 秒を換算できること"),
+        1_000,
+        "1 秒が 1000 ms になること"
+    );
+    assert_eq!(
+        sap_timeline_time_ms(3_000, 90_000).expect("端数を切り捨てできること"),
+        33,
+        "3000 / 90000 秒が 33 ms に floor されること"
+    );
+    assert_eq!(
+        sap_timeline_time_ms(6_000, 90_000).expect("端数を切り捨てできること"),
+        66,
+        "6000 / 90000 秒が 66 ms に floor されること"
+    );
+    assert!(
+        sap_timeline_time_ms(0, 0).is_err(),
+        "timescale 0 を拒否すること"
+    );
+    assert!(
+        sap_timeline_time_ms(u64::MAX, 1).is_err(),
+        "i64::MAX を超える時刻を拒否すること"
     );
 }
 

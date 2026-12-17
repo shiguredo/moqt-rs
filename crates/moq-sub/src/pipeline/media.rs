@@ -1,6 +1,8 @@
 //! メディア Object の配送、sample 復号、受信 Object の検証
 
 use super::*;
+use moq_codec::emsg::EventMessage;
+use std::collections::BTreeMap;
 
 /// 単調増加するマイクロ秒時刻
 ///
@@ -322,6 +324,9 @@ fn parse_object_mode_cmaf_object(
 }
 
 /// object モードの cmaf Object を sample 単位の配送経路へ流す
+///
+/// 組ごとに保持している Event Message も取り出し、[`deliver_video_samples`] へ渡す。
+/// ログは並べ替え後の配送順で、Object の配送が確定した後に出す。
 async fn deliver_cmaf_object_mode_samples(
     cmaf: &ObjectModeCmaf,
     location: Location,
@@ -334,14 +339,17 @@ async fn deliver_cmaf_object_mode_samples(
         return VideoDelivery::Delivered(0);
     }
     cmaf.prft.apply(&mut segments, cmaf.track.timescale());
-    let samples: Vec<LocmafSample> = segments
-        .into_iter()
-        .flat_map(|segment| segment.samples)
-        .collect();
+    let mut event_messages = Vec::new();
+    let mut samples = Vec::new();
+    for segment in segments {
+        event_messages.extend(segment.event_messages);
+        samples.extend(segment.samples);
+    }
     deliver_video_samples(
         location,
         properties_bytes,
         &samples,
+        &event_messages,
         CmafVideoTrack {
             track: cmaf.track.as_ref(),
             decryption: cmaf.decryption.as_deref(),
@@ -664,6 +672,405 @@ impl ObjectModeVideo {
             }
         }
         VideoDelivery::Delivered(frames)
+    }
+}
+
+/// cmaf 音声の `streamMapping=object` で受信した Object の並べ替え状態
+///
+/// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): `object` モードでは 1 Group の各 Object が
+/// Object ID と等しい Subgroup ID の独立した Subgroup で届く。音声 Object は互いに参照せず
+/// 独立して復号できるため、映像のキーフレーム待ちではなく、短い期限の中で Object ID 順に
+/// 並べ替え、届いた Object を順に配送する。Group の途中から購読して最初の Object が
+/// Object 0 でない場合は、欠けた Object を一定時間だけ待ち、揃わなければ届いている Object を
+/// Object ID 順に流して再生を止めない。購読 (音声 track) ごとに 1 つを持ち、複数の
+/// Subgroup stream task で共有する。
+pub(super) struct AudioObjectMode {
+    /// 並べ替えの状態
+    state: tokio::sync::Mutex<AudioObjectReorderBuffer>,
+}
+
+impl std::fmt::Debug for AudioObjectMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioObjectMode").finish_non_exhaustive()
+    }
+}
+
+impl AudioObjectMode {
+    /// 何も受信していない状態を作る
+    pub(super) fn new() -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(AudioObjectReorderBuffer::new()),
+        }
+    }
+
+    /// session 移行の直前に並べ替えの状態を捨てる
+    ///
+    /// 旧 session の Object を新しい購読へ持ち越すと、新しい Group の Object を古いとして
+    /// 捨ててしまう。保留中の Object は配送せずに捨て、最後に配送した位置はそのまま残す。
+    pub(super) async fn reset(&self) {
+        self.state.lock().await.reset();
+    }
+
+    /// 受信した音声 Object を並べ替え、配送してよい Object を順に流す
+    ///
+    /// 並べ替えと配送を同じロックで直列化する。複数の Subgroup stream task が同時に
+    /// 到着しても、Object ID 順に 1 つの復号器へ流れる。戻り値は配送を継続してよいか
+    /// (`false` は送出先が閉じたことを表す)。
+    pub(super) async fn push_and_deliver(
+        &self,
+        object: AudioObjectModeObject,
+        context: AudioObjectDelivery<'_>,
+    ) -> bool {
+        let mut state = self.state.lock().await;
+        let result = state.push(object, crate::wall_clock_us());
+        for dropped in result.dropped {
+            record_last_location(
+                context.last_received_locations,
+                TrackKind::Audio,
+                Location {
+                    group_id: dropped.group_id,
+                    object_id: dropped.object_id,
+                },
+            );
+            tracing::debug!(
+                "Dropping a stale or duplicated object mode audio object (group={}, object={})",
+                dropped.group_id,
+                dropped.object_id,
+            );
+        }
+        if result.ready.is_empty() {
+            return true;
+        }
+        let Some(track) = context.setup.init() else {
+            return true;
+        };
+        // 復号器は購読で 1 つを共有する。並べ替えのロックを保持したまま取得し、配送の順序を
+        // 保つ。確保の順序は常に並べ替え → 復号器であり、逆順の経路は無い。
+        let mut decoder = match context.audio_decoder {
+            Some(decoder) => Some(decoder.lock().await),
+            None => None,
+        };
+        let prft = context
+            .setup
+            .prft()
+            .map(|state| state.as_ref())
+            .expect("the cmaf audio track carries the prft state");
+        for object in result.ready {
+            let location = Location {
+                group_id: object.group_id,
+                object_id: object.object_id,
+            };
+            record_last_location(context.last_received_locations, TrackKind::Audio, location);
+            // cmaf の Object は互いに独立であり、Object ごとに demux できる
+            // (draft-ietf-moq-cmsf-02 §3.3 (Object Packaging))。
+            let mut receiver = CmafObjectReceiver::new(std::sync::Arc::clone(track));
+            let delivered = deliver_cmaf_audio_object(
+                location,
+                &object.payload,
+                CmafAudioReceiver {
+                    receiver: &mut receiver,
+                    unsupported: context.setup.unsupported.as_deref(),
+                    prft,
+                    decryption: context.setup.decryption(),
+                },
+                context.delivery,
+                decoder.as_deref_mut(),
+            )
+            .await;
+            if !delivered {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// object モードの音声 Object
+pub(super) struct AudioObjectModeObject {
+    /// Object の Group ID
+    pub(super) group_id: u64,
+    /// Group 内の Object ID
+    pub(super) object_id: u64,
+    /// cmaf の Object payload (moof + mdat の列)
+    pub(super) payload: Vec<u8>,
+    /// Object を受信した時刻 (受信側の壁時計、Unix epoch マイクロ秒)
+    pub(super) received_at_us: i64,
+}
+
+/// audio Object を配送するときに使う購読の状態
+pub(super) struct AudioObjectDelivery<'a> {
+    /// 購読した音声 track の packaging と CMAF Header の情報
+    pub(super) setup: &'a MediaTrackSetup,
+    /// 音声 Object の配送経路
+    pub(super) delivery: &'a AudioDelivery<'a>,
+    /// 購読で共有する音声デコーダ
+    pub(super) audio_decoder: Option<&'a std::sync::Arc<tokio::sync::Mutex<AudioDecoder>>>,
+    /// track ごとに最後に受信した Object の位置
+    pub(super) last_received_locations: &'a std::sync::Arc<std::sync::Mutex<LastReceivedLocations>>,
+}
+
+/// 音声 Object の並べ替え結果
+struct AudioObjectReorderResult {
+    /// 配送してよい Object (配送順)
+    ready: Vec<AudioObjectModeObject>,
+    /// 配送せずに捨てた Object
+    dropped: Vec<DroppedAudioObject>,
+}
+
+struct DroppedAudioObject {
+    group_id: u64,
+    object_id: u64,
+}
+
+/// 音声 Object の並べ替えバッファ
+///
+/// 映像の [`VideoObjectReorderBuffer`] と違い、音声 Object はすべて独立して復号できる。
+/// そのため欠けた Object を待つ期限までに揃わなかった保留は、参照不明として捨てず、
+/// 届いている Object を Object ID 順に流す。Group が切り替わったときも旧 Group の保留を
+/// 捨てずに先に流し、そのあとで新しい Group を始める。
+struct AudioObjectReorderBuffer {
+    /// 現在の Group。まだ何も受信していなければ `None`
+    group_id: Option<u64>,
+    /// 現在の Group で最後に配送した Object ID。まだ配送していなければ `None`
+    last_released_id: Option<u64>,
+    /// 保留中の Object (現在の Group のもの、Object ID 順)
+    pending: BTreeMap<u64, PendingAudioObject>,
+    /// 保留中の Object の payload 長の和
+    pending_bytes: usize,
+    /// 保留の期限 (受信側の壁時計、Unix epoch マイクロ秒)
+    deadline_us: Option<i64>,
+}
+
+struct PendingAudioObject {
+    bytes: usize,
+    value: AudioObjectModeObject,
+}
+
+/// 欠けた Object を待つ期限 (マイクロ秒)
+const AUDIO_OBJECT_REORDER_MAX_WAIT_US: i64 = 20_000;
+/// 保留する Object 数の上限
+const AUDIO_OBJECT_REORDER_MAX_PENDING: usize = 32;
+/// 保留する payload の上限 (bytes)
+const AUDIO_OBJECT_REORDER_MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+
+impl AudioObjectReorderBuffer {
+    fn new() -> Self {
+        Self {
+            group_id: None,
+            last_released_id: None,
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+            deadline_us: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.group_id = None;
+        self.last_released_id = None;
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.deadline_us = None;
+    }
+
+    fn push(&mut self, object: AudioObjectModeObject, now_us: i64) -> AudioObjectReorderResult {
+        let mut result = AudioObjectReorderResult {
+            ready: Vec::new(),
+            dropped: Vec::new(),
+        };
+        self.expire(now_us, &mut result);
+        let group_id = object.group_id;
+        let object_id = object.object_id;
+        if let Some(current_group) = self.group_id {
+            if group_id < current_group {
+                result.dropped.push(DroppedAudioObject {
+                    group_id,
+                    object_id,
+                });
+                return result;
+            }
+            if group_id > current_group {
+                // 旧 Group はもう増えないため、保留を Object ID 順に流してから切り替える
+                self.flush_pending(&mut result);
+                self.group_id = Some(group_id);
+                self.last_released_id = None;
+                self.deadline_us = None;
+            }
+        } else {
+            self.group_id = Some(group_id);
+        }
+        if self.last_released_id.is_some_and(|last| object_id <= last)
+            || self.pending.contains_key(&object_id)
+        {
+            result.dropped.push(DroppedAudioObject {
+                group_id,
+                object_id,
+            });
+            return result;
+        }
+        let ready_now = match self.last_released_id {
+            Some(last) => object_id == last.saturating_add(1),
+            // 購読開始直後は Object 0 だけを Group の先頭として待たずに流す。Object 0 が無い
+            // 途中参加では、届いた Object を期限まで保留してから Object ID 順に流す
+            None => object_id == 0,
+        };
+        if ready_now {
+            self.last_released_id = Some(object_id);
+            result.ready.push(object);
+            self.drain_contiguous(&mut result);
+            return result;
+        }
+        let bytes = object.payload.len();
+        let deadline_us = object
+            .received_at_us
+            .saturating_add(AUDIO_OBJECT_REORDER_MAX_WAIT_US);
+        self.pending.insert(
+            object_id,
+            PendingAudioObject {
+                bytes,
+                value: object,
+            },
+        );
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        self.deadline_us = Some(
+            self.deadline_us
+                .map_or(deadline_us, |current| current.min(deadline_us)),
+        );
+        if self.pending.len() > AUDIO_OBJECT_REORDER_MAX_PENDING
+            || self.pending_bytes > AUDIO_OBJECT_REORDER_MAX_PENDING_BYTES
+        {
+            // 上限を超えたら、届いている Object を Object ID 順に流して詰まりを解消する
+            self.flush_pending(&mut result);
+        }
+        result
+    }
+
+    fn expire(&mut self, now_us: i64, result: &mut AudioObjectReorderResult) {
+        if self
+            .deadline_us
+            .is_some_and(|deadline_us| now_us >= deadline_us)
+        {
+            self.flush_pending(result);
+        }
+    }
+
+    fn flush_pending(&mut self, result: &mut AudioObjectReorderResult) {
+        let pending = core::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        self.deadline_us = None;
+        for (object_id, entry) in pending {
+            self.last_released_id = Some(object_id);
+            result.ready.push(entry.value);
+        }
+    }
+
+    fn drain_contiguous(&mut self, result: &mut AudioObjectReorderResult) {
+        while let Some(last) = self.last_released_id {
+            let next = last.saturating_add(1);
+            let Some(entry) = self.pending.remove(&next) else {
+                break;
+            };
+            self.pending_bytes = self.pending_bytes.saturating_sub(entry.bytes);
+            self.last_released_id = Some(next);
+            result.ready.push(entry.value);
+        }
+        if self.pending.is_empty() {
+            self.deadline_us = None;
+        }
+    }
+}
+
+/// object モードの 1 本の Subgroup ストリームから音声 Object を取り出して配送する
+///
+/// Subgroup ストリームの Object はすべて同じ Group に属する
+/// (draft-ietf-moq-transport-23 §2.2 (Subgroups))。publisher は `object` モードで 1 Object を
+/// 1 Subgroup に載せるが、この関数は 1 本に複数の Object が載る場合も受け付ける。
+/// 並べ替えと配送の直列化は [`AudioObjectMode`] が担う。
+pub(super) async fn decode_audio_object_mode_stream(
+    stream: &mut transport::RecvStream,
+    data_plane: &DataPlaneHandle,
+    stream_id: DataStreamId,
+    sg_decoder: &mut SubgroupStreamDecoder,
+    audio_decoder: Option<&std::sync::Arc<tokio::sync::Mutex<AudioDecoder>>>,
+    context: &AudioSubgroupContext<'_>,
+) -> u64 {
+    let header = context.header;
+    let Some(setup) = context
+        .audio
+        .as_ref()
+        .filter(|setup| setup.is_audio_object_mode())
+    else {
+        return 0;
+    };
+    let Some(object_mode) = setup.audio_object_mode() else {
+        return 0;
+    };
+    let mut objects: u64 = 0;
+    loop {
+        let (object, deliver) = match read_subgroup_object(
+            stream,
+            data_plane,
+            stream_id,
+            sg_decoder,
+            context.delivery.termination_tx,
+        )
+        .await
+        {
+            SubgroupObjectRead::Object { object, deliver } => (object, deliver),
+            SubgroupObjectRead::Ended => return objects,
+            SubgroupObjectRead::DecodeFailed(e) => {
+                tracing::warn!("Failed to decode audio object: {e}");
+                return objects;
+            }
+            SubgroupObjectRead::RegisterFailed(e) => {
+                tracing::warn!("Failed to register audio object: {e}");
+                return objects;
+            }
+            SubgroupObjectRead::ReadFailed(e) => {
+                log_failure(
+                    format_args!("Failed to read audio object: {e}"),
+                    is_transport_session_end(&e),
+                );
+                return objects;
+            }
+        };
+        if object.payload_length == 0 {
+            continue;
+        }
+        let payload = match read_subgroup_payload(stream, data_plane, stream_id, sg_decoder).await {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return objects,
+            Err(e) => {
+                log_failure(
+                    format_args!("Failed to read audio payload: {e}"),
+                    is_transport_session_end(&e),
+                );
+                return objects;
+            }
+        };
+        if !deliver {
+            continue;
+        }
+        let object = AudioObjectModeObject {
+            group_id: header.group_id,
+            object_id: object.object_id,
+            payload,
+            received_at_us: crate::wall_clock_us(),
+        };
+        if !object_mode
+            .push_and_deliver(
+                object,
+                AudioObjectDelivery {
+                    setup,
+                    delivery: context.delivery,
+                    audio_decoder,
+                    last_received_locations: context.last_received_locations,
+                },
+            )
+            .await
+        {
+            return objects;
+        }
+        objects += 1;
     }
 }
 
@@ -1202,6 +1609,7 @@ pub(super) async fn deliver_locmaf_video_object(
         location,
         properties_bytes,
         &samples,
+        &[],
         CmafVideoTrack { track, decryption },
         video_decoder,
         delivery,
@@ -1214,6 +1622,8 @@ pub(super) async fn deliver_locmaf_video_object(
 /// draft-ietf-moq-cmsf-02 §3.3: cmaf の Object payload は CMAF chunk (moof + mdat) の列で
 /// ある。分割と検証は [`parse_cmaf_object`] が行い、得た sample の配送は LOCMAF と同じ
 /// [`deliver_video_samples`] に任せる。
+///
+/// Object が運んだ Event Message は、Object の配送が確定した後に info ログへ出す。
 ///
 /// composition time offset が 0 でない sample を検出したら、その track を対応外にして
 /// [`RecorderSender::abandon_video`] で録画器へ伝える (session は閉じない)。
@@ -1256,19 +1666,49 @@ pub(super) async fn deliver_cmaf_video_object(
     // 組の順に prft の対応を適用する。同じ Object の中でも組ごとに壁時計の時刻とメディア
     // 時刻が分かれ得るため、換算した時刻は sample ごとに持たせる
     prft.apply(&mut segments, track.timescale());
-    let samples: Vec<LocmafSample> = segments
-        .into_iter()
-        .flat_map(|segment| segment.samples)
-        .collect();
+    let mut event_messages = Vec::new();
+    let mut samples = Vec::new();
+    for segment in segments {
+        event_messages.extend(segment.event_messages);
+        samples.extend(segment.samples);
+    }
     deliver_video_samples(
         location,
         properties_bytes,
         &samples,
+        &event_messages,
         CmafVideoTrack { track, decryption },
         video_decoder,
         delivery,
     )
     .await
+}
+
+/// 映像の Event Message を、購読境界以下でなければログに出す
+///
+/// [`deliver_video_samples`] は復号器が無い経路と復号失敗の経路で境界判定を省略するため、
+/// それらの経路でも境界以下の Object でイベントを出さないよう、累計を進めずに境界だけを
+/// 読んで判定する。イベントが無い LOCMAF の経路ではロックを取らない。
+fn log_cmaf_video_event_messages(
+    location: Location,
+    event_messages: &[EventMessage],
+    delivery: &VideoObjectDelivery<'_>,
+) {
+    if event_messages.is_empty() {
+        return;
+    }
+    let before_boundary = {
+        let order = delivery
+            .video_delivery_order
+            .lock()
+            .expect("video delivery order lock is not poisoned");
+        order
+            .boundary()
+            .is_some_and(|boundary| location <= boundary)
+    };
+    if !before_boundary {
+        log_cmaf_event_messages("video", location, event_messages);
+    }
 }
 
 /// 1 Object 分の sample 列を映像の配送経路へ流す
@@ -1284,10 +1724,13 @@ pub(super) async fn deliver_cmaf_video_object(
 ///   Properties から読む (§10.9 (Prior Object ID Gap)。無ければ 0)
 /// - 保護された sample は復号してからデコーダへ渡す ([`CencDecryption`] を参照)。
 ///   録画には暗号化された sample をそのまま渡す
+/// - `event_messages` は Object が配送対象として確定した後に info ログへ出す。復号順の
+///   判定で skip した Object と購読境界以下の Object では出さない
 pub(super) async fn deliver_video_samples(
     location: Location,
     properties_bytes: Option<&[u8]>,
     samples: &[LocmafSample],
+    event_messages: &[EventMessage],
     track: CmafVideoTrack<'_>,
     video_decoder: Option<&mut decoder::VideoDecoder>,
     delivery: &VideoObjectDelivery<'_>,
@@ -1296,6 +1739,7 @@ pub(super) async fn deliver_video_samples(
     let group_id = location.group_id;
     let object_id = location.object_id;
     if samples.is_empty() {
+        log_cmaf_video_event_messages(location, event_messages, delivery);
         return VideoDelivery::Delivered(0);
     }
 
@@ -1306,10 +1750,12 @@ pub(super) async fn deliver_video_samples(
     }
     // 復号に失敗した track は以後の sample を復号しない (録画だけを続ける)
     if decryption.is_some_and(CencDecryption::is_failed) {
+        log_cmaf_video_event_messages(location, event_messages, delivery);
         return VideoDelivery::Delivered(0);
     }
     // 再生しない指定と、表示待ちの超過でデコードをスキップする場合は復号器が無い
     let Some(video_decoder) = video_decoder else {
+        log_cmaf_video_event_messages(location, event_messages, delivery);
         return VideoDelivery::Delivered(0);
     };
 
@@ -1345,6 +1791,7 @@ pub(super) async fn deliver_video_samples(
     let Some(decoded_samples) =
         decode_video_samples(samples, timescale, video_config, video_decoder, decryption)
     else {
+        log_cmaf_video_event_messages(location, event_messages, delivery);
         return VideoDelivery::Delivered(0);
     };
     let (before_boundary, boundary) = {
@@ -1367,6 +1814,8 @@ pub(super) async fn deliver_video_samples(
         );
         return VideoDelivery::Delivered(0);
     }
+    // ここまでで配送対象として確定したので、Object が運んだ Event Message をログに出す
+    log_cmaf_event_messages("video", location, event_messages);
     let mut frames = 0;
     for sample in decoded_samples {
         frames += send_decoded_frames(
@@ -1438,7 +1887,9 @@ pub(super) fn decode_video_samples(
 ///
 /// draft-ietf-moq-cmsf-02 §3.3: cmaf の音声 Object も moof + mdat の列である。分割と検証は
 /// [`parse_cmaf_object`] が行い、重複と購読境界の判定 (Object 単位)、復号・送出・録画
-/// (sample 単位) は LOCMAF と同じ [`AudioDelivery::deliver_locmaf_object`] に任せる。
+/// (sample 単位) は LOCMAF と同じ [`AudioDelivery::deliver_locmaf_object_with_events`] に
+/// 任せる。Object が運んだ Event Message は、重複・購読境界以下・陳腐化として落とさなかった
+/// Object についてだけ info ログへ出す。
 ///
 /// 戻り値は呼び出し側が処理を継続してよいかどうかである (`false` は送出先が閉じたことを
 /// 表す)。
@@ -1480,12 +1931,21 @@ pub(super) async fn deliver_cmaf_audio_object(
     // 組の順に prft の対応を適用する。prft のない組は、その時点で保持している対応で換算する
     prft.apply(&mut segments, track.timescale());
     let timescale = track.track_defaults().timescale;
-    let samples: Vec<LocmafSample> = segments
-        .into_iter()
-        .flat_map(|segment| segment.samples)
-        .collect();
+    let mut event_messages = Vec::new();
+    let mut samples = Vec::new();
+    for segment in segments {
+        event_messages.extend(segment.event_messages);
+        samples.extend(segment.samples);
+    }
     delivery
-        .deliver_locmaf_object(location, &samples, timescale, decoder, decryption)
+        .deliver_locmaf_object_with_events(
+            location,
+            &samples,
+            &event_messages,
+            timescale,
+            decoder,
+            decryption,
+        )
         .await
 }
 
@@ -1932,6 +2392,15 @@ pub(super) enum DatagramAction<'a> {
         /// 圧縮された音声 payload (datagram 全体のうち header より後ろ)
         payload: &'a [u8],
     },
+    /// cmaf packaging の音声 track が `streamMapping=object` のときの Object
+    ///
+    /// `object` モードの音声は Subgroup stream を Object ID 順に並べ替えて配送するため、
+    /// datagram は同じ並べ替えに混ぜずに無視する。CMSF-02 §3.5 (Stream mapping) もこの版で
+    /// cmaf Object の datagram 配送を定義していない。
+    CmafAudioObjectMode {
+        /// 対象トラックの alias (警告を 1 回に絞るために使う)
+        track_alias: u64,
+    },
     /// メディアとして扱わない Object (Object Status のみ、未知の alias、wire の書式違反)
     Ignore,
 }
@@ -1955,6 +2424,7 @@ pub(super) fn plan_datagram<'a>(
     track_map: &HashMap<u64, TrackKind>,
     video_packaging: Option<MsfPackaging>,
     audio_packaging: Option<MsfPackaging>,
+    audio_object_mode: bool,
 ) -> DatagramAction<'a> {
     // Session が同じバイト列を検証済みであるため、ここでの decode 失敗は実装の不整合を表す。
     // メディアを黙って落とさないよう警告する
@@ -1973,9 +2443,15 @@ pub(super) fn plan_datagram<'a>(
             }
         }
         Some(TrackKind::Audio) if matches!(audio_packaging, Some(MsfPackaging::Cmaf)) => {
-            DatagramAction::CmafAudio {
-                datagram,
-                payload: &raw[header_len..],
+            if audio_object_mode {
+                DatagramAction::CmafAudioObjectMode {
+                    track_alias: datagram.track_alias,
+                }
+            } else {
+                DatagramAction::CmafAudio {
+                    datagram,
+                    payload: &raw[header_len..],
+                }
             }
         }
         Some(TrackKind::Video) if matches!(video_packaging, Some(MsfPackaging::Locmaf)) => {
@@ -1990,6 +2466,9 @@ pub(super) fn plan_datagram<'a>(
         Some(TrackKind::Video | TrackKind::Catalog) => DatagramAction::Unsupported {
             track_alias: datagram.track_alias,
         },
+        // SAP Type timeline の Object は Subgroup stream で届くものとして扱い、
+        // datagram は使わない
+        Some(TrackKind::SapTimeline) => DatagramAction::Ignore,
         // SUBSCRIBE_TRACKS 由来の購読は再生・録画に使わない
         Some(TrackKind::Discard) => DatagramAction::Ignore,
         // 未知の alias は Session が Accepted にしないため到達しない
@@ -2199,5 +2678,90 @@ pub(super) async fn decode_audio_stream(
             return chunks;
         }
         chunks += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(group_id: u64, object_id: u64, received_at_us: i64) -> AudioObjectModeObject {
+        AudioObjectModeObject {
+            group_id,
+            object_id,
+            payload: vec![0],
+            received_at_us,
+        }
+    }
+
+    fn ready_ids(result: AudioObjectReorderResult) -> Vec<(u64, u64)> {
+        result
+            .ready
+            .into_iter()
+            .map(|object| (object.group_id, object.object_id))
+            .collect()
+    }
+
+    /// 途中参加して最初の Object が Object 0 でない場合、期限までは保留し、期限後に
+    /// 届いている Object を Object ID 順に流すこと
+    #[test]
+    fn audio_object_reorder_flushes_mid_group_pending_after_deadline() {
+        let mut buffer = AudioObjectReorderBuffer::new();
+        assert!(
+            ready_ids(buffer.push(object(1, 2, 1_000), 1_000)).is_empty(),
+            "Object 0 が無い間は保留すること"
+        );
+        assert!(
+            ready_ids(buffer.push(object(1, 3, 2_000), 2_000)).is_empty(),
+            "期限前の Object も保留すること"
+        );
+        let ready = ready_ids(buffer.push(object(1, 4, 30_000), 30_000));
+        assert_eq!(
+            ready,
+            vec![(1, 2), (1, 3), (1, 4)],
+            "期限を過ぎたら保留を含めて Object ID 順に流すこと"
+        );
+    }
+
+    /// Object 1 の後に Object 0 が届いたら Object 0 → Object 1 の順に流すこと
+    #[test]
+    fn audio_object_reorder_orders_out_of_order_objects() {
+        let mut buffer = AudioObjectReorderBuffer::new();
+        assert!(ready_ids(buffer.push(object(1, 1, 0), 0)).is_empty());
+        assert_eq!(
+            ready_ids(buffer.push(object(1, 0, 1_000), 1_000)),
+            vec![(1, 0), (1, 1)],
+            "Object 0 が揃ったら保留中の Object 1 も続けて流すこと"
+        );
+    }
+
+    /// Group が切り替わったら旧 Group の保留を先に流し、その後で新しい Group を始めること
+    #[test]
+    fn audio_object_reorder_flushes_old_group_before_new_group() {
+        let mut buffer = AudioObjectReorderBuffer::new();
+        assert!(ready_ids(buffer.push(object(1, 1, 0), 0)).is_empty());
+        assert_eq!(
+            ready_ids(buffer.push(object(2, 0, 1_000), 1_000)),
+            vec![(1, 1), (2, 0)],
+            "旧 Group の保留を配送してから新しい Group の Object 0 を流すこと"
+        );
+    }
+
+    /// 同じ位置の Object を重複して受信したら 1 回だけ配送すること
+    #[test]
+    fn audio_object_reorder_drops_duplicates() {
+        let mut buffer = AudioObjectReorderBuffer::new();
+        assert_eq!(ready_ids(buffer.push(object(1, 0, 0), 0)), vec![(1, 0)]);
+        let result = buffer.push(object(1, 0, 1_000), 1_000);
+        assert!(result.ready.is_empty(), "重複を配送しないこと");
+        assert_eq!(
+            result
+                .dropped
+                .iter()
+                .map(|object| object.object_id)
+                .collect::<Vec<_>>(),
+            vec![0],
+            "重複を捨てたと記録すること"
+        );
     }
 }

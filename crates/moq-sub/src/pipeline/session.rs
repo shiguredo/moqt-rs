@@ -52,6 +52,7 @@ pub(super) fn stop_sending_targets(
     video_request_id: Option<u64>,
     audio_request_id: Option<u64>,
     catalog_request_id: Option<u64>,
+    sap_timeline_request_id: Option<u64>,
     active_requests: &HashSet<u64>,
 ) -> Vec<(TrackKind, u64)> {
     let mut targets = Vec::new();
@@ -70,6 +71,11 @@ pub(super) fn stop_sending_targets(
     {
         targets.push((TrackKind::Catalog, rid));
     }
+    if let Some(rid) = sap_timeline_request_id
+        && active_requests.contains(&rid)
+    {
+        targets.push((TrackKind::SapTimeline, rid));
+    }
     targets
 }
 
@@ -81,7 +87,8 @@ pub(super) fn stop_sending_targets(
 /// `migration_pending_tracks` に載っていても、この判定には影響しない。
 ///
 /// 購読していない track (`subscribe_video` / `subscribe_audio` が偽) は、終了を待たずに
-/// 終了済みとして扱う。
+/// 終了済みとして扱う。SAP Type timeline は映像の補助情報であり、その終了や移行待ちは
+/// media の終了判定に含めない。
 pub(super) fn all_media_tracks_ended(
     subscribe_video: bool,
     subscribe_audio: bool,
@@ -384,6 +391,8 @@ pub(super) struct StreamTaskContext {
     pub(super) video: Option<MediaTrackSetup>,
     /// 購読した音声 track の packaging と CMAF Header の情報 (未購読なら `None`)
     pub(super) audio: Option<MediaTrackSetup>,
+    /// SAP Type timeline の受信状態 (stream task 間で共有する)
+    pub(super) sap_timeline_state: std::sync::Arc<std::sync::Mutex<SapTimelineState>>,
 }
 
 /// 受け入れた data stream の処理タスクを起動する。
@@ -419,6 +428,13 @@ pub(super) enum TrackKind {
     /// 読み出した Object を main ループへ渡し、`MsfCatalogReceiver` を所有する main ループが
     /// MSF の配置規則で適用する。
     Catalog,
+    /// SAP Type timeline track
+    ///
+    /// 映像 track に対応する Event Timeline track であり、選択した映像 track の `depends` と
+    /// `eventType` が一致する場合だけ購読する。timeline Object は data stream で受け取り、
+    /// [`SapTimelineState`] へ適用する。SAP timeline の終了は映像 / 音声の再生終了を意味
+    /// しないため、`all_media_tracks_ended` の判定には含めない。
+    SapTimeline,
     /// SUBSCRIBE_TRACKS の結果として受理した PUBLISH の購読
     ///
     /// この example は catalog が示す映像・音声だけを再生するため、namespace prefix の
@@ -439,6 +455,8 @@ pub(super) struct ResubscribePlan {
     pub(super) video: Option<SubscribeTarget>,
     /// 音声トラック (購読する場合)
     pub(super) audio: Option<SubscribeTarget>,
+    /// SAP Type timeline トラック (購読する場合)
+    pub(super) sap_timeline: Option<SubscribeTarget>,
     /// 張り直す SUBSCRIBE に載せる RENDEZVOUS_TIMEOUT (ミリ秒)
     ///
     /// publisher が一時的に居なくなった場合に relay が購読を保持する時間である。
@@ -480,6 +498,8 @@ pub(super) struct Resubscribed {
     pub(super) video: Option<SubscribeResult>,
     /// 音声の購読 (購読する場合)
     pub(super) audio: Option<SubscribeResult>,
+    /// SAP Type timeline の購読 (購読する場合)
+    pub(super) sap_timeline: Option<SubscribeResult>,
     /// 移行先で発行した FETCH の対応表 (Request ID → 配送先)
     ///
     /// Request ID は session ごとに払い出されるため、旧 session の対応表は移行先では
@@ -555,6 +575,11 @@ pub(super) fn plan_for_migration(
             None
         } else {
             base.audio.clone()
+        },
+        sap_timeline: if exclude_kinds.contains(&TrackKind::SapTimeline) {
+            None
+        } else {
+            base.sap_timeline.clone()
         },
         rendezvous_timeout_ms: base.rendezvous_timeout_ms,
     };
@@ -695,6 +720,8 @@ pub(super) struct LastReceivedLocations {
     pub(super) video: Option<Location>,
     /// 音声 track で最後に受信した Object の Location
     pub(super) audio: Option<Location>,
+    /// SAP Type timeline track で最後に受信した Object の Location
+    pub(super) sap_timeline: Option<Location>,
 }
 
 impl LastReceivedLocations {
@@ -704,6 +731,7 @@ impl LastReceivedLocations {
             TrackKind::Catalog => self.catalog,
             TrackKind::Video => self.video,
             TrackKind::Audio => self.audio,
+            TrackKind::SapTimeline => self.sap_timeline,
             // SUBSCRIBE_TRACKS 由来の購読は再開位置を使わない
             TrackKind::Discard => None,
         }
@@ -717,6 +745,7 @@ impl LastReceivedLocations {
             TrackKind::Catalog => &mut self.catalog,
             TrackKind::Video => &mut self.video,
             TrackKind::Audio => &mut self.audio,
+            TrackKind::SapTimeline => &mut self.sap_timeline,
             // 購読の再開に使わない track は位置を記録しない
             TrackKind::Discard => return,
         };
@@ -750,9 +779,9 @@ pub(super) fn record_last_location(
 /// 映像だけ、購読のあとに直近 Group の FETCH を発行する (起動時と同じ手順)。音声の明示
 /// FETCH は発行しない。
 ///
-/// `last_locations` は前の session で最後に受信した Object の位置である。映像と音声は
-/// これを Location Filter の Absolute Start (0x02) として SUBSCRIBE に載せ、移行中に
-/// publish された Object を取得し直す (draft-ietf-moq-transport-23 §3.3.1 / §9.19.9。
+/// `last_locations` は前の session で最後に受信した Object の位置である。映像 / 音声 /
+/// SAP Type timeline はこれを Location Filter の Absolute Start (0x02) として SUBSCRIBE に
+/// 載せ、移行中に publish された Object を取得し直す (draft-ietf-moq-transport-23 §3.3.1 / §9.19.9。
 /// draft 由来の仕様であり将来変更されうる)。位置が分からない場合 (まだ 1 つも配送して
 /// いない) はフィルタを載せず、起動時と同じ「購読後の live のみ」になる。
 ///
@@ -870,10 +899,46 @@ pub(super) async fn resubscribe_tracks(
         None => None,
     };
 
+    // SAP Type timeline は映像の補助情報であり、移行先で購読を張り直せなくても
+    // 映像 / 音声の再生は止めない。失敗は警告に留めて購読なしで移行を続ける。
+    let sap_timeline = match &plan.sap_timeline {
+        Some(target) => {
+            match client
+                .subscribe_track_with_parameters(
+                    target.namespace.clone(),
+                    target.track_name.clone(),
+                    with_rendezvous_timeout(
+                        audio_subscribe_parameters(last_locations.get(TrackKind::SapTimeline)),
+                        plan.rendezvous_timeout_ms,
+                    ),
+                )
+                .await
+            {
+                Ok(sub) => {
+                    tracing::info!(
+                        "Resubscribed to the SAP type timeline track: alias={}, request_id={}, filter_start={:?}",
+                        sub.track_alias,
+                        sub.request_id,
+                        last_locations.get(TrackKind::SapTimeline),
+                    );
+                    Some(sub)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to resubscribe to the SAP type timeline track; continuing without it: {e}"
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
     Ok(Resubscribed {
         catalog,
         video,
         audio,
+        sap_timeline,
         fetch_targets,
         fetch_requests,
     })
@@ -887,7 +952,7 @@ pub(super) fn fetch_target_of(kind: TrackKind) -> Option<FetchTarget> {
     match kind {
         TrackKind::Video => Some(FetchTarget::Video),
         TrackKind::Catalog => Some(FetchTarget::Catalog),
-        TrackKind::Audio | TrackKind::Discard => None,
+        TrackKind::Audio | TrackKind::SapTimeline | TrackKind::Discard => None,
     }
 }
 

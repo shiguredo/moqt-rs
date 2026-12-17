@@ -73,7 +73,8 @@ pub(super) fn video_passthrough(config: &Config) -> bool {
 /// 映像トラックには PUBLISH と同じ `DYNAMIC_GROUPS=1` を載せる。購読者はこの値で publisher が
 /// 動的 Group に対応しているかを知り (draft-ietf-moq-transport-23 §3.5.1)、REQUEST_UPDATE で
 /// `NEW_GROUP_REQUEST` を送れるようになる (§9.19.19 の MUST NOT)。音声トラックには
-/// `MAX_CACHE_DURATION` だけを載せ、カタログには何も載せない。
+/// `MAX_CACHE_DURATION` だけを載せ、SAP Type timeline には同じ `MAX_CACHE_DURATION` を、
+/// カタログには何も載せない。
 pub(super) fn subscribe_ok_properties(
     track: PublishedTrack,
     video_passthrough: bool,
@@ -82,6 +83,7 @@ pub(super) fn subscribe_ok_properties(
     match track {
         PublishedTrack::Video => video_publish_properties(video_passthrough, cache_duration_ms),
         PublishedTrack::Audio => cache_duration_properties(cache_duration_ms),
+        PublishedTrack::SapTimeline => cache_duration_properties(cache_duration_ms),
         PublishedTrack::Catalog => TrackProperties::new(),
     }
 }

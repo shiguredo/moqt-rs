@@ -121,25 +121,7 @@ pub(super) async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()
     // cmaf は 1 sample を 1 chunk として組み立て、Properties を載せない。フェードの chunk も
     // 同じ音声 track の組み立て状態 (sequence_number と直前の tfdt) の続きから組む
     let (payload, properties) = if config.packaging == Packaging::Cmaf {
-        let cmaf = cmaf
-            .as_mut()
-            .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
-        let track = cmaf
-            .audio
-            .as_mut()
-            .ok_or_else(|| Error::Other("CMAF audio track is not configured".to_string()))?;
-        let duration = track.duration;
-        let (payload, _) = match &mut track.writer {
-            DeferredTrackWriter::Cmaf(writer) => {
-                writer.write(&encoded, duration, true, timestamp)?
-            }
-            // LOCMAF の音声は 1 sample = 1 Object であり、この経路を通らない
-            DeferredTrackWriter::Locmaf(_) => {
-                return Err(Error::Other(
-                    "the LOCMAF audio track must be flushed through the LOCMAF path".to_string(),
-                ));
-            }
-        };
+        let payload = build_cmaf_audio_chunk(cmaf, &encoded, timestamp)?;
         (payload, LocProperties::new())
     } else {
         let audio_config = if *audio_config_sent {
@@ -980,6 +962,57 @@ impl AudioDecodeTimeline {
     }
 }
 
+/// cmaf の音声 1 sample を chunk に組み立てる
+///
+/// `--clear-key` が設定されている場合は full-sample で暗号化し、chunk の moof に
+/// `senc` / `saiz` / `saio` を載せる。
+///
+/// # Errors
+///
+/// cmaf の配信状態か音声 track が無い、または track の writer が cmaf 用でない場合に
+/// エラーになる。
+pub(super) fn build_cmaf_audio_chunk(
+    cmaf: &mut Option<CmafPublishState>,
+    encoded: &[u8],
+    timestamp: u64,
+) -> Result<Vec<u8>> {
+    let cmaf = cmaf
+        .as_mut()
+        .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
+    let encryption = cmaf.encryption.as_ref();
+    let (payload, encryption_info) = match encryption {
+        Some(encryption) => {
+            let (payload, info) = encrypt_cmaf_sample(encryption, encoded, Vec::new())?;
+            (Cow::Owned(payload), Some(info))
+        }
+        None => (Cow::Borrowed(encoded), None),
+    };
+    let track = cmaf
+        .audio
+        .as_mut()
+        .ok_or_else(|| Error::Other("CMAF audio track is not configured".to_string()))?;
+    let duration = track.duration;
+    let (payload, _) = match &mut track.writer {
+        DeferredTrackWriter::Cmaf(writer) => match encryption_info.as_ref() {
+            Some(encryption_info) => writer.write_with_encryption(
+                &payload,
+                duration,
+                true,
+                timestamp,
+                Some(encryption_info),
+            )?,
+            None => writer.write(&payload, duration, true, timestamp)?,
+        },
+        // LOCMAF の音声は 1 sample = 1 Object であり、この経路を通らない
+        DeferredTrackWriter::Locmaf(_) => {
+            return Err(Error::Other(
+                "CMAF packaging is not initialized for the audio track".to_string(),
+            ));
+        }
+    };
+    Ok(payload)
+}
+
 /// LOCMAF の音声 1 サンプルを、暗号化して chunk に組み立てる
 ///
 /// 音声は full-sample 暗号化なので subsample を渡さない。ライブ入力の通常の音声と、
@@ -1242,25 +1275,10 @@ pub(super) async fn deliver_audio_chunk(
     // cmaf は 1 sample を 1 chunk として組み立て、Properties を載せない。chunk のバイト列は
     // ここで 1 回だけ組み立て、PUBLISH / 受信 SUBSCRIBE / media_cache で同じものを使う
     let (payload, properties) = if config.packaging == Packaging::Cmaf {
-        let cmaf = cmaf
-            .as_mut()
-            .ok_or_else(|| Error::Other("CMAF publishing state is not initialized".to_string()))?;
-        let track = cmaf
-            .audio
-            .as_mut()
-            .ok_or_else(|| Error::Other("CMAF audio track is not configured".to_string()))?;
-        let duration = track.duration;
-        let (payload, _) = match &mut track.writer {
-            DeferredTrackWriter::Cmaf(writer) => {
-                writer.write(encoded, duration, true, timestamp)?
-            }
-            DeferredTrackWriter::Locmaf(_) => {
-                return Err(Error::Other(
-                    "CMAF packaging is not initialized for the audio track".to_string(),
-                ));
-            }
-        };
-        (Cow::Owned(payload), LocProperties::new())
+        (
+            Cow::Owned(build_cmaf_audio_chunk(cmaf, encoded, timestamp)?),
+            LocProperties::new(),
+        )
     } else {
         let audio_config = if *audio_config_sent {
             None

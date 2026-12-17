@@ -406,6 +406,73 @@ fn start_cmaf_publisher(url: &str, transport: &str, namespace: &str) -> Publishe
     spawn_publisher(config)
 }
 
+/// cmaf packaging に SAP Type timeline track を追加して配信する publisher を起動する
+///
+/// `--sap-timeline` は cmaf 映像の各 Object と同じ Group ID / Object ID で SAP Type timeline
+/// Object を送り、カタログに `packaging=eventtimeline`、`eventType=org.ietf.moq.cmsf.sap`、
+/// `depends=[映像 track 名]` の track を追加する (draft-ietf-moq-cmsf-02 §3.8)。
+fn start_cmaf_sap_timeline_publisher(url: &str, transport: &str, namespace: &str) -> Publisher {
+    let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    let mut args = vec![
+        "--url",
+        url.as_str(),
+        "--transport",
+        transport,
+        "--fake-capture-device",
+        "--packaging",
+        "cmaf",
+        "--sap-timeline",
+    ];
+    // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
+    if e2e_insecure() {
+        args.push("--insecure");
+    }
+    let config = moq_pub::cli::parse_args(&args)
+        .expect("publisher のオプションを解釈できること")
+        .expect("publisher の設定が返ること");
+    assert!(
+        config.sap_timeline,
+        "publisher の設定で SAP Type timeline が有効になること"
+    );
+    spawn_publisher(config)
+}
+
+/// ライブ入力の cmaf packaging を ClearKey で暗号化して配信する publisher を起動する
+///
+/// 疑似キャプチャの映像を VP9 でエンコードし、cmaf の映像 track は subsample 暗号化、
+/// 音声 track は full-sample 暗号化で送る。鍵は開発用の固定値であり、E2E テストの中だけで
+/// 使う。
+fn start_cmaf_clearkey_publisher(
+    url: &str,
+    transport: &str,
+    namespace: &str,
+    clear_key: &str,
+) -> Publisher {
+    let url = msf_url(url, namespace, MSF_TRACK_NAME);
+    let mut args = vec![
+        "--url",
+        url.as_str(),
+        "--transport",
+        transport,
+        "--fake-capture-device",
+        "--video-codec",
+        "vp9",
+        "--packaging",
+        "cmaf",
+        "--clear-key",
+        clear_key,
+    ];
+    // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
+    if e2e_insecure() {
+        args.push("--insecure");
+    }
+    let config = moq_pub::cli::parse_args(&args)
+        .expect("publisher のオプションを解釈できること")
+        .expect("publisher の設定が返ること");
+
+    spawn_publisher(config)
+}
+
 /// ライブ入力の LOCMAF 音声を ClearKey で暗号化して配信する publisher を起動する
 ///
 /// 映像キャプチャと映像エンコーダは開かない。音声は疑似キャプチャの 20 ms フレームを Opus で
@@ -3174,6 +3241,333 @@ async fn publish_and_subscribe_cmaf_roundtrip() {
         mp4_size > 0,
         "cmaf の映像と音声が MP4 に保存されていること: {mp4_size} バイト"
     );
+}
+
+/// relay を介した cmaf packaging の SAP Type timeline 付き配信の往復を検証する
+///
+/// publisher は `--packaging cmaf --sap-timeline` で映像・音声と SAP Type timeline track を
+/// 配信する。catalog に timeline track が `packaging=eventtimeline`、
+/// `eventType=org.ietf.moq.cmsf.sap`、`depends=[video]`、`isLive=true` で載り、subscriber が
+/// timeline track を含む catalog で映像・音声をデコードして MP4 に保存できることを確かめる。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_cmaf_sap_timeline_roundtrip() {
+    use shiguredo_moqt::msf::{CMSF_SAP_TYPE_EVENT_TYPE, MsfDependency, MsfPackaging};
+
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("cmaf-sap-timeline");
+    let dir = WorkDir::new("cmaf-sap-timeline");
+    let mp4_path = dir.path().join("subscriber-cmaf-sap-timeline.mp4");
+
+    // 1. publisher を起動して、SAP Type timeline track を含む cmaf の PUBLISH を完了させる
+    let mut publisher = start_cmaf_sap_timeline_publisher(&url, &transport, &namespace);
+
+    // 2. subscriber を起動し、catalog から cmaf の映像と音声を選んで購読させる。
+    //    映像 track に対応する SAP Type timeline track も自動で購読される
+    let subscriber = start_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Both,
+    )
+    .await;
+    assert_eq!(
+        subscriber.first_frame_size,
+        Some(VIDEO_SIZE),
+        "cmaf の映像の sample entry の解像度でデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_params,
+        Some((AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)),
+        "cmaf の音声をデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_timestamp_kind,
+        Some(TimestampKind::WallClock),
+        "live capture の cmaf の音声は prft の対応で換算した壁時計の時刻で届くこと"
+    );
+
+    // 3. catalog に SAP Type timeline track が載っていることを確かめる
+    let catalog = fetch_catalog(&url, &transport, &namespace).await;
+    let timeline = catalog
+        .tracks
+        .iter()
+        .find(|track| track.name == "sap-timeline")
+        .expect("catalog に SAP Type timeline track が含まれること");
+    assert_eq!(
+        timeline.packaging,
+        MsfPackaging::EventTimeline,
+        "SAP Type timeline の packaging が eventtimeline であること"
+    );
+    assert_eq!(
+        timeline.event_type.as_deref(),
+        Some(CMSF_SAP_TYPE_EVENT_TYPE),
+        "eventType が SAP Type timeline であること"
+    );
+    assert_eq!(
+        timeline.depends,
+        vec![MsfDependency::TrackName("video".to_string())],
+        "depends が映像 track 名であること"
+    );
+    assert!(timeline.is_live, "SAP Type timeline が live であること");
+    assert!(
+        catalog.tracks.iter().any(|track| track.name == "video"),
+        "catalog に映像 track が含まれること"
+    );
+    assert!(
+        catalog.tracks.iter().any(|track| track.name == "audio"),
+        "catalog に音声 track が含まれること"
+    );
+    assert_eq!(
+        catalog.tracks.len(),
+        3,
+        "catalog に映像・音声・SAP Type timeline の 3 track が載ること"
+    );
+
+    // 4. 映像と音声を受け取り続ける
+    let mut video_frames: u64 = 1;
+    let mut audio_frames: u64 = 1;
+    let mut last_received = Instant::now();
+    let deadline = Instant::now() + STREAM_DURATION;
+    while Instant::now() < deadline {
+        if tokio::task::block_in_place(|| {
+            subscriber.frames.recv_timeout(Duration::from_millis(200))
+        })
+        .is_ok()
+        {
+            video_frames += 1;
+            last_received = Instant::now();
+            subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+            for _ in subscriber.frames.try_iter() {
+                video_frames += 1;
+                last_received = Instant::now();
+                subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        if tokio::task::block_in_place(|| {
+            subscriber
+                .audio_frames
+                .recv_timeout(Duration::from_millis(200))
+        })
+        .is_ok()
+        {
+            audio_frames += 1;
+            last_received = Instant::now();
+            for _ in subscriber.audio_frames.try_iter() {
+                audio_frames += 1;
+                last_received = Instant::now();
+            }
+        }
+    }
+    assert!(
+        video_frames >= MIN_FRAMES,
+        "cmaf の映像フレームを継続して受信できること: received={video_frames}"
+    );
+    assert!(
+        audio_frames >= MIN_AUDIO_FRAMES,
+        "cmaf の音声フレームを継続して受信できること: received={audio_frames}"
+    );
+    assert!(
+        last_received.elapsed() < LAST_FRAME_TIMEOUT,
+        "配信の終了間際まで映像と音声が届くこと: 最後の受信から {:?} (video={video_frames}, audio={audio_frames}, publisher_finished={})",
+        last_received.elapsed(),
+        publisher.is_finished()
+    );
+
+    // 5. どちらも graceful shutdown で正常終了させてから録画を読む
+    subscriber.stop().await;
+    publisher.stop().await;
+    let mp4_size = std::fs::metadata(&mp4_path)
+        .expect("MP4 ファイルが作成されていること")
+        .len();
+    assert!(
+        mp4_size > 0,
+        "SAP Type timeline 付き cmaf の映像と音声が MP4 に保存されていること: {mp4_size} バイト"
+    );
+}
+
+/// relay を介した cmaf packaging の ClearKey 暗号化配信の往復を検証する
+///
+/// publisher は `--packaging cmaf --clear-key` で、映像を subsample 暗号化・音声を
+/// full-sample 暗号化した cmaf Object を配信する。subscriber は catalog の保護された cmaf
+/// track を `--clear-key` で復号し、映像と音声をデコードできることを確かめる。
+///
+/// 保護された cmaf は fragmented MP4 に録画され、sample entry (`Encv` / `Enca`)、PSSH、
+/// sample の暗号化情報を保持する。`--mp4` の出力を読み戻して確かめる。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_cmaf_clearkey_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("cmaf-clearkey");
+    let dir = WorkDir::new("cmaf-clearkey");
+    let mp4_path = dir.path().join("subscriber-cmaf-clearkey.mp4");
+    let clear_key = "01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff";
+
+    // 1. publisher を起動して、暗号化した cmaf の PUBLISH を完了させる
+    let mut publisher = start_cmaf_clearkey_publisher(&url, &transport, &namespace, clear_key);
+
+    // 2. subscriber を起動し、catalog の保護された cmaf track を鍵で復号させる
+    let subscriber = start_subscriber_inner(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher,
+        TestTrack::Both,
+        Some(clear_key),
+    )
+    .await;
+    assert_eq!(
+        subscriber.first_frame_size,
+        Some(VIDEO_SIZE),
+        "復号した cmaf の映像を catalog の解像度でデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_params,
+        Some((AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)),
+        "復号した cmaf の音声をデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_timestamp_kind,
+        Some(TimestampKind::WallClock),
+        "live capture の cmaf の音声は prft の対応で換算した壁時計の時刻で届くこと"
+    );
+
+    // 3. 復号した映像と音声を受け取り続ける
+    let mut video_frames: u64 = 1;
+    let mut audio_frames: u64 = 1;
+    let mut last_received = Instant::now();
+    let deadline = Instant::now() + STREAM_DURATION;
+    while Instant::now() < deadline {
+        if tokio::task::block_in_place(|| {
+            subscriber.frames.recv_timeout(Duration::from_millis(200))
+        })
+        .is_ok()
+        {
+            video_frames += 1;
+            last_received = Instant::now();
+            subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+            for _ in subscriber.frames.try_iter() {
+                video_frames += 1;
+                last_received = Instant::now();
+                subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        if tokio::task::block_in_place(|| {
+            subscriber
+                .audio_frames
+                .recv_timeout(Duration::from_millis(200))
+        })
+        .is_ok()
+        {
+            audio_frames += 1;
+            last_received = Instant::now();
+            for _ in subscriber.audio_frames.try_iter() {
+                audio_frames += 1;
+                last_received = Instant::now();
+            }
+        }
+    }
+    assert!(
+        video_frames >= MIN_FRAMES,
+        "復号した cmaf の映像フレームを継続して受信できること: received={video_frames}"
+    );
+    assert!(
+        audio_frames >= MIN_AUDIO_FRAMES,
+        "復号した cmaf の音声フレームを継続して受信できること: received={audio_frames}"
+    );
+    assert!(
+        last_received.elapsed() < LAST_FRAME_TIMEOUT,
+        "配信の終了間際まで映像と音声が届くこと: 最後の受信から {:?} (video={video_frames}, audio={audio_frames}, publisher_finished={})",
+        last_received.elapsed(),
+        publisher.is_finished()
+    );
+
+    // 4. どちらも graceful shutdown で正常終了する
+    subscriber.stop().await;
+    publisher.stop().await;
+
+    // 5. 保護された cmaf が fragmented MP4 に録画されている
+    //
+    // 映像と音声の両方が録画され、sample entry は `Encv` / `Enca`、init segment には
+    // ClearKey の PSSH、各 sample には暗号化情報が残る
+    let mp4_size = std::fs::metadata(&mp4_path)
+        .expect("録画した fragmented MP4 のファイルが作成されていること")
+        .len();
+    assert!(
+        mp4_size > 0,
+        "保護された cmaf が fragmented MP4 に録画されていること: {mp4_size} バイト"
+    );
+    let recorded = read_recorded_fmp4(&mp4_path);
+    assert!(
+        recorded.tracks.contains(&shiguredo_mp4::TrackKind::Video),
+        "録画した fragmented MP4 に cmaf の映像 track があること: {:?}",
+        recorded.tracks
+    );
+    assert!(
+        recorded.tracks.contains(&shiguredo_mp4::TrackKind::Audio),
+        "録画した fragmented MP4 に cmaf の音声 track があること: {:?}",
+        recorded.tracks
+    );
+    assert_eq!(
+        recorded.pssh_boxes.len(),
+        1,
+        "録画した fragmented MP4 に ClearKey の PSSH が 1 つあること: {:?}",
+        recorded.pssh_boxes
+    );
+    let pssh = &recorded.pssh_boxes[0];
+    assert_eq!(
+        pssh.system_id, CMSF_COMMON_SYSTEM_ID,
+        "PSSH の systemID が Common SystemID であること"
+    );
+    let (kid, _) = parse_clear_key(clear_key);
+    assert_eq!(
+        pssh.kids,
+        vec![kid],
+        "PSSH の KID リストが tenc.default_kid であること"
+    );
+    assert!(
+        !recorded.samples.is_empty(),
+        "録画した fragmented MP4 に cmaf の sample があること"
+    );
+    assert!(
+        recorded
+            .samples
+            .iter()
+            .all(|sample| sample.encryption_info.is_some()),
+        "録画した cmaf の sample が暗号化情報を持つこと"
+    );
+    for kind in [
+        shiguredo_mp4::TrackKind::Video,
+        shiguredo_mp4::TrackKind::Audio,
+    ] {
+        let sample = recorded
+            .samples
+            .iter()
+            .find(|sample| sample.kind == kind)
+            .expect("録画した cmaf の映像と音声の sample があること");
+        let entry = sample
+            .sample_entry
+            .as_ref()
+            .expect("録画した cmaf の sample が sample entry を持つこと");
+        match kind {
+            shiguredo_mp4::TrackKind::Video => assert!(
+                matches!(entry, shiguredo_mp4::boxes::SampleEntry::Encv(_)),
+                "録画した cmaf 映像の sample entry が Encv であること: {entry:?}"
+            ),
+            shiguredo_mp4::TrackKind::Audio => assert!(
+                matches!(entry, shiguredo_mp4::boxes::SampleEntry::Enca(_)),
+                "録画した cmaf 音声の sample entry が Enca であること: {entry:?}"
+            ),
+            other => panic!("録画した cmaf に映像と音声以外の track はないこと: {other:?}"),
+        }
+    }
 }
 
 /// relay を介した保護された LOCMAF packaging の映像の往復を検証する

@@ -7,7 +7,10 @@ MoQ リレーへ catalog / audio / video track を PUBLISH する publisher ク�
 AAC-LC は macOS の Audio Toolbox、H.264 / H.265 は macOS の Video Toolbox を使うため macOS 限定である。
 VP8 / VP9 は libvpx を使う (Windows は x86_64-pc-windows-msvc のみ対応する)。
 
-入力はカメラとマイクのほかに MP4 / fMP4 ファイルに対応し、`--input-mp4` は映像トラックを再エンコードせずに配信し、`--input-mp4-reencode` は音声 / 映像をデコードして再エンコードして配信し、`--input-cmaf` は fMP4 の映像トラックを、`--input-cmaf-audio` は fMP4 の音声トラックを LOCMAF packaging で配信する。
+入力はカメラとマイクのほかに MP4 / fMP4 ファイルに対応し、`--input-mp4` は映像トラックを再エンコードせずに配信し、
+`--input-mp4-reencode` は音声 / 映像をデコードして再エンコードして配信し、`--input-cmaf` は fMP4 の映像トラックを、
+`--input-cmaf-audio` は fMP4 の音声トラックを LOCMAF packaging で配信する。`--packaging cmaf` は cmaf packaging で配信し、
+`--clear-key` で ClearKey 暗号化、`--emsg-scheme-uri` で Event Message box の生成、`--sap-timeline` で SAP Type timeline track の追加ができる。
 
 publisher / subscriber の接続先となる MoQ リレーは別途用意する。
 `--url` の URL スキーム、`--transport`、`--namespace`、C4M 認可トークン、TLS 証明書の指定は publisher と subscriber で共通である。規則は [tokio-moq](../tokio-moq/README.md) を参照すること。
@@ -102,6 +105,16 @@ cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --pa
 # MP4 ファイルの映像トラックを cmaf packaging で配信する (tfdt は入力のメディア時刻)
 cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-mp4 input.mp4 --packaging cmaf
 
+# live capture を cmaf packaging で ClearKey 暗号化して配信する
+# 映像は subsample 暗号化、音声は full-sample 暗号化になる。鍵は開発用途に限る
+cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --packaging cmaf --clear-key 01234567-89ab-cdef-0123-456789abcdef:00112233445566778899aabbccddeeff
+
+# cmaf 映像の SAP Type timeline track を追加して配信する
+cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --packaging cmaf --sap-timeline
+
+# cmaf 映像のキーフレーム Object に Event Message box を載せ、カタログに emsg を宣言する
+cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --packaging cmaf --emsg-scheme-uri urn:example:emsg --emsg-value event-1 --emsg-data-base64 AQIDBA==
+
 # fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で配信する
 # 1 segment = 1 Group、1 chunk = 1 Object として配信し、音声は配信しない。
 # trak が 1 つの映像専用ファイルを受け付ける (音声 track を持つファイルは起動時にエラーになる)。
@@ -192,7 +205,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--bitrate` | `2000` | 映像ターゲットビットレート (kbps) |
 | `--gop-duration` | `2000` | 映像のキーフレーム間隔 (= Group 長) (ms)。Group はキーフレームで始まるため、キーフレーム間隔がそのまま Group 長になる。入力フレームの Timestamp の差分がこの値に達したらキーフレームを強制し、新しい Group を開始する。Group 長は境界のフレームやカデンスのずれで 1 フレーム前後する。カタログの `maxGopDuration` / `maxGroupDuration` にはこの値 + 1 フレーム分を載せ、入力のゆらぎ・フレーム落ち・エンコーダ出力の遅延があると実測はこれを超え得る |
 | `--namespace` | (省略時は `--url` の `msf` fragment) | Track Namespace (§8.8 表現。`-` が namespace フィールドの区切り) |
-| `--track-name` | `video` | Track Name |
+| `--track-name` | `video` | 映像 track の Track Name。音声 track を配信するときの `audio`、`catalog`、`--sap-timeline` 有効時の `sap-timeline` は指定できない |
 | `--fake-capture-device` | | 実デバイスの代わりに 440 Hz サイン波音声と raden 生成の疑似映像を使う |
 | `--input-mp4` | | MP4 ファイルの映像トラックを再エンコードせずに配信する (AV1 / H.264 / H.265。VP9 / VP8 の MP4 は読み込み時に拒否する。音声は配信せず、B フレームを含む MP4 は拒否する) |
 | `--input-mp4-reencode` | | MP4 ファイルの音声 / 映像をデコードして再エンコード配信する (音声は Opus のみ、映像は AV1 / H.264 / H.265。解像度 / フレームレートは MP4 から自動検出する) |
@@ -203,7 +216,11 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--drm-system` | | 入力 CMAF の DRM システム (`clearkey` / `widevine`)。`--input-cmaf` または `--input-cmaf-audio` が必須であり、`--clear-key` とは併用できない。Widevine は入力の `pssh` を必須とする |
 | `--drm-la-url` | | カタログの `drmSystem.laURL` に載せるライセンスサーバーの URL。`--input-cmaf` / `--input-cmaf-audio` / `--clear-key` のいずれかが必須である。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーには値を出さない。ClearKey と Widevine の entry にだけ載せ、適用先のシステムが 1 つに決まらない入力では `--drm-system` で 1 つを選ぶ (FairPlay は適用先にせず、システム数にも数えない) |
 | `--drm-cert-url` | | カタログの FairPlay の `drmSystem.certURL` に載せる証明書サーバーの URL。`--input-cmaf` が必須である (`--input-cmaf-audio` 単独では指定できない)。入力の FairPlay の `pssh` があればその Base64 を残し、無ければ `pssh` を持たない entry を作る。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーメッセージには値を出さない |
-| `--clear-key` | | ライブ LOCMAF を ClearKey で暗号化する `KID:KEY`。`--packaging locmaf` が必須で、`--drm-system` / `--drm-cert-url` とは併用不可、`--drm-la-url` とは併用可。映像はエンコーダ経路 (`--video-codec`) の H.264 / H.265 / AV1 / VP9 に対応する (VP8 は除く)。`--input-mp4` は入力の H.264 / H.265 / AV1 に限る。鍵はログとエラーに出さない (argv には残る) |
+| `--clear-key` | | ClearKey で LOCMAF / cmaf を暗号化する `KID:KEY`。`--packaging locmaf` または `cmaf` が必須で、`--input-cmaf` 系と `--drm-system` / `--drm-cert-url` とは併用不可、`--drm-la-url` とは併用可。cmaf は ClearKey 限定、映像は VP8 を除く H.264 / H.265 / AV1 / VP9、音声は full-sample。鍵はログとエラーに出さない (argv には残る) |
+| `--emsg-scheme-uri` | | cmaf 映像のキーフレーム Object に Event Message box (`emsg`) を 1 つ載せ、カタログの映像 track に `emsg` を宣言する URI。`--packaging cmaf` と映像有効が必須で、`--input-cmaf` / `--input-cmaf-audio` とは併用できない |
+| `--emsg-value` | (空文字列) | `emsg` の `value`。`--emsg-scheme-uri` が必須。省略時は box の `value` を空にし、カタログの `emsg` は `value` を省略して任意の値に一致する宣言にする |
+| `--emsg-data-base64` | (空) | `emsg` の `message_data` を Base64 で指定する。`--emsg-scheme-uri` が必須。省略時は空 |
+| `--sap-timeline` | | cmaf 映像の各 Object に対応する SAP Type timeline track (`sap-timeline`) を追加して配信する。`--packaging cmaf` と映像有効が必須で、`--input-cmaf` / `--input-cmaf-audio`、loc / locmaf、`--no-video` ではエラーになる |
 | `--video-codec` | `av1` | 映像コーデック (vp8 / vp9 / av1 / h264 / h265。h264 / h265 は macOS 限定) |
 | `--no-video` | | 映像トラックの送信を無効化する |
 | `--no-audio` | | 音声トラックの送信を無効化する |
@@ -231,14 +248,18 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 
 ## DRM (Content Protection)
 
-保護された LOCMAF の映像 track (`encv`) と音声 track (`enca`) は、CMAF Header の `pssh` と `tenc` から `contentProtections` を組み立ててカタログに載せ、track の `contentProtectionRefIDs` から参照する (draft-ietf-moq-cmsf-02 §5.2.1 / §5.2.2)。
+保護された入力 CMAF (LOCMAF / cmaf) の映像 track (`encv`) と音声 track (`enca`) は、CMAF Header の `pssh` と `tenc` から
+`contentProtections` を組み立ててカタログに載せ、track の `contentProtectionRefIDs` から参照する
+(draft-ietf-moq-cmsf-02 §5.2.1 / §5.2.2)。`--clear-key` で配信側が暗号化する場合も、同じ形式の
+`contentProtections` と `contentProtectionRefIDs` を組み立てる。`authzURL` と `robustness` はカタログ型では扱うが、
+moq-pub は設定しない。
 
 ClearKey のカタログ `drmSystem.systemID` は DASH-IF Clear Key の `e2719d58-a985-b3c9-781a-b030af78d30e`、
 PSSH box の system ID は Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` である
 (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4)。入力 PSSH の system ID が Common SystemID のときは、
 カタログの `systemID` を ClearKey の値に正規化する。
 
-`--input-cmaf` / `--input-cmaf-audio` のパススルー経路は、入力の暗号化をそのまま配信し、暗号化も復号も行わない。`--packaging locmaf` と `--clear-key` を指定したライブ入力だけは、この節の後半で述べるように配信側で CENC 暗号化する。映像の `refID` は `cp-{index}`、音声は `cp-audio-{index}` であり、1 つのカタログに並べても衝突しない。
+`--input-cmaf` / `--input-cmaf-audio` のパススルー経路は、入力の暗号化をそのまま配信し、暗号化も復号も行わない。`--packaging locmaf` または `--packaging cmaf` と `--clear-key` を指定した入力は、この節の後半で述べるように配信側で CENC 暗号化する。映像の `refID` は `cp-{index}`、音声は `cp-audio-{index}` であり、1 つのカタログに並べても衝突しない。
 
 - `pssh` は `moov` 内に置かれたものだけを使う。media segment のトップレベルや `moof` / `traf` 内の `pssh` は対象外であり、入力に含まれる場合は起動時にエラーになる
 - `pssh` ごとに 1 つの entry を作り、正規化後の system ID が同じ `pssh` が複数ある場合は先頭だけを使う
@@ -264,9 +285,9 @@ PSSH box の system ID は Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b
 - 映像と音声のどちらも保護されていない入力に DRM のオプション (`--drm-system` / `--drm-la-url` / `--drm-cert-url`) を指定した場合は、警告を 1 回出して無視する。暗号化されていない track に `contentProtectionRefIDs` を載せてはならないためである (draft-ietf-moq-cmsf-02 §5.2.2)
 - `--drm-cert-url` は映像 track にだけ適用する。映像 track が保護されていない場合は、音声 track が保護されていても証明書 URL を使う先が無いため、警告を出して無視する
 
-## ClearKey によるライブ LOCMAF の暗号化
+## ClearKey による LOCMAF / cmaf の暗号化
 
-`--packaging locmaf` と `--clear-key` を指定すると、ライブ入力のサンプルを LOCMAF の Object にする直前に CENC で暗号化する。暗号化は `crates/moq-cenc` が担う。
+`--packaging locmaf` または `--packaging cmaf` と `--clear-key` を指定すると、live capture、`--input-mp4`、`--input-mp4-reencode` のサンプルを配送直前に CENC で暗号化する。暗号化は `crates/moq-cenc` が担う。`--input-cmaf` / `--input-cmaf-audio` は入力が既にパッケージ済みのため、`--clear-key` では再暗号化しない。
 
 - 保護方式は `cenc` (AES-128-CTR、8 バイトの per-sample IV) である。`cbcs` は実装していない
 - 映像はコーデックごとの単位で subsample 暗号化する。H.264 / H.265 は NAL 長プレフィックス付きサンプルを扱い、NAL の長さプレフィックスと NAL 先頭 32 バイトを clear にし、残りを protected にする
@@ -275,6 +296,8 @@ PSSH box の system ID は Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b
 - sample entry は `encv` / `enca` に置き換え、`sinf` に `cenc` と `tenc` を入れる
 - カタログには ClearKey の `contentProtections` を載せ、`drmSystem.systemID` は `e2719d58-a985-b3c9-781a-b030af78d30e` とする。映像は `cp-`、音声は `cp-audio-` で始まる `refID` を `contentProtectionRefIDs` から参照する
 - init segment には ClearKey の version 1 `pssh` (Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) を入れ、カタログの inline の `initDataList` に載せる
+- cmaf では 1 sample を 1 CMAF chunk として送る。暗号化した sample を `mdat` に置き、`moof` の `traf` に `senc` / `saiz` / `saio` を出力する。live capture の chunk は `moof` の前に `prft` を付ける。`--stream-mapping group` / `object` の両方で動作する
+- cmaf の暗号化は ClearKey 限定である。映像は VP8 を除く H.264 / H.265 / AV1 / VP9、音声は Opus / AAC-LC の full-sample 暗号化に対応する
 - `--drm-la-url` を併用すると、ClearKey の entry の `laURL` にその URL を載せる
 - 鍵はログとエラーメッセージに出さない。ただし argv には残るため、開発用途に限る
 
@@ -284,7 +307,33 @@ PSSH box の system ID は Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b
 - `cbcs`
 - ブラウザの EME とライセンスサーバーからの鍵取得
 - `--input-cmaf` / `--input-cmaf-audio` の保護 track の復号 (パススルー専用)
+- `--input-cmaf` / `--input-cmaf-audio` の入力を `--clear-key` で再暗号化する経路
+- cmaf の Widevine / FairPlay による暗号化
 - LOC から CMAF へのゲートウェイ
+
+## Event Message box (`emsg`)
+
+`--emsg-scheme-uri` を指定すると、cmaf 映像のキーフレーム Object (Group 先頭の Object) に Event Message box を 1 つ生成し、カタログの映像 track の `emsg` に宣言する。Event Message box の codec は `moq_codec::emsg` にある。
+
+- `--emsg-value` は `emsg` の `value` であり、`--emsg-scheme-uri` を指定したときだけ指定できる。省略時は box の `value` を空文字列にし、カタログの `emsg` は `value` を省略して任意の value に一致する宣言にする
+- `--emsg-data-base64` は `message_data` を Base64 で指定する。`--emsg-scheme-uri` が必須で、省略時は空になる。Base64 として解釈できない値は値そのものをエラーメッセージに出さずに拒否する
+- box は version 1、`presentation_time` はその Object の timestamp を track の timescale で表した絶対時刻、`timescale` は track の timescale、`event_duration` と `flags` は 0 とする。`id` は track 内で 0 から単調増加する
+- chunk 内の順序は `emsg` → `prft` (live capture のみ) → `moof` → `mdat` である。`emsg` は `moof` の外側にあり、`trun.data_offset` と暗号化時の `saio` の offset は `emsg` の有無で変わらない
+- `--emsg-scheme-uri` は `--packaging cmaf` と映像トラックが有効なときだけ指定できる。`--input-cmaf` / `--input-cmaf-audio`、`loc` / `locmaf`、`--no-video` ではエラーになる。`--emsg-value` と `--emsg-data-base64` は `--emsg-scheme-uri` が無いとエラーになる
+- `--emsg-scheme-uri` と `--emsg-value` に NUL バイトは指定できない。`--emsg-scheme-uri` は `--clear-key` や `--stream-mapping group` / `object` と併用できる
+- 生成対象は cmaf 映像のキーフレーム Object だけであり、音声 track や任意のタイミングのイベントは生成しない
+
+## SAP Type timeline (`--sap-timeline`)
+
+`--sap-timeline` を指定すると、cmaf 映像の各 Object に対応する SAP Type timeline track を同じ namespace に追加して配信する。`--packaging cmaf` と映像トラックが有効なときだけ指定でき、`--input-cmaf` / `--input-cmaf-audio`、`loc` / `locmaf`、`--no-video` ではエラーになる。`--input-mp4`、`--input-mp4-reencode`、live capture で使える。
+
+- track 名は `sap-timeline` に固定し、Track Alias 3 を使う。映像 track 名が `sap-timeline` になると衝突するため、`--track-name sap-timeline` は `--sap-timeline` と併用できない
+- カタログに `packaging=eventtimeline`、`eventType=org.ietf.moq.cmsf.sap`、`depends=[映像 track 名]`、`isLive=true` の track を追加する。映像・音声・カタログと合わせて 4 track になる (音声無効時は 3 track)。`--emsg-*` と併用する場合は `build_catalog_json_with_event_timelines_and_emsg` で両方を載せる
+- cmaf 映像の各 Object と同じ Group ID / Object ID で timeline Object を 1 つ生成する。Object ID 0 は independent timeline (record 1 件)、Object ID 1 以降は incremental update (record 1 件) であり、record は Group 先頭 Object が SAP type 1、それ以降が SAP type 0、`time_ms` は Object の timestamp を track の timescale からミリ秒へ floor 換算した値である
+- timeline Object は Subgroup ID 0 の 1 本の stream で送り、PUBLISH、受信 SUBSCRIBE、FETCH、FILL fetch、media_cache、shutdown、PUBLISH_DONE、GOAWAY migration (session / request) の経路に載せる。Track Properties は `MAX_CACHE_DURATION` を告知する
+- timeline track は暗号化対象外であり、`--clear-key` は映像・音声の cmaf Object だけを暗号化する。`--stream-mapping group` / `object` と併用できる
+- timeline は Group の途中で stream を開き直さない。GOAWAY migration 後は次の Group の先頭から再開する。session 全体の GOAWAY migration の配管はあるが、SAP timeline 固有の session migration の実 stream テストは未追加である (request 単位の GOAWAY migration は実 stream テストで確認している)
+- `--sap-timeline` を指定しない場合、既存の映像・音声・カタログの 3 track の挙動は変わらない
 
 ## 注意事項
 
@@ -295,6 +344,9 @@ PSSH box の system ID は Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b
 - `--packaging cmaf` の制約
   - `--input-cmaf` / `--input-cmaf-audio` との併用はエラーになる。両方の入力は LOCMAF packaging に固定される
   - `--stream-mapping` は `group` (既定) / `object` を選べる。`object` では 1 Object = 1 Subgroup (Subgroup ID = Object ID) で送り、映像 track の `packagingMetadata` に `streamMapping=object` を明示する。`group` でも映像 track は `streamMapping=group` を明示し、音声 track は既定の group として省略する
+  - `--clear-key` は live capture / `--input-mp4` / `--input-mp4-reencode` で使える。`--input-cmaf` / `--input-cmaf-audio` は入力が既にパッケージ済みでパススルーになるため併用できない。`--drm-system` / `--drm-cert-url` とも併用できず、`--drm-la-url` とは併用できる。ClearKey 限定で、VP8 の映像は指定するとエラーになる
+  - `--emsg-scheme-uri` は映像トラックが有効なときだけ使える。`--emsg-value` と `--emsg-data-base64` は `--emsg-scheme-uri` が必須である。`--emsg-scheme-uri` と `--emsg-value` に NUL バイトは指定できない
+  - `--sap-timeline` は映像トラックが有効なときだけ使える。`--input-cmaf` / `--input-cmaf-audio` とは併用できない。映像 track 名が `sap-timeline` の場合はエラーになる
   - 音声は `--audio-subgroup` の指定がなくても subgroup で送る。`--datagram-max-size` と `--audio-redundancy` は警告ログを出して無視する
   - 映像は 1 GOP = 1 Group、1 sample = 1 Object であり、Group はキーフレームで始まる。音声は 1 sample = 1 Object = 1 Group である
   - カタログは、配信する track の最初の sample が揃うまで送らない。それまでの sample は保持し、保持量が上限を超えると英語のエラーで終了する
@@ -333,6 +385,8 @@ PSSH box の system ID は Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b
   - `--fps`
   - `--no-video`
   - `--clear-key` (入力の暗号化をそのまま配信するため、配信側では暗号化しない)
+  - `--emsg-scheme-uri` (入力が既にパッケージされているため、Event Message box を生成しない)
+  - `--sap-timeline` (入力が既にパッケージされているため、SAP Type timeline を生成しない)
   - `--stream-mapping` (LOCMAF は `streamMapping` を定義しない)
 - `--input-cmaf` と同時に指定すると無視されるオプション
   - `--device-id`
@@ -350,6 +404,8 @@ PSSH box の system ID は Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b
   - `--no-audio`
   - `--audio-codec` (codec は CMAF Header の sample entry から決まる)
   - `--clear-key` (入力の暗号化をそのまま配信するため、配信側では暗号化しない)
+  - `--emsg-scheme-uri` (入力が既にパッケージされているため、Event Message box を生成しない)
+  - `--sap-timeline` (入力が既にパッケージされているため、SAP Type timeline を生成しない)
   - `--stream-mapping` (LOCMAF は `streamMapping` を定義しない)
 - `--input-cmaf-audio` と同時に指定すると無視されるオプション
   - `--audio-bitrate`

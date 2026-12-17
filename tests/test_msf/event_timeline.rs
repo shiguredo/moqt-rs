@@ -1,5 +1,13 @@
 use super::*;
 
+use shiguredo_moqt::message::common::Location;
+use shiguredo_moqt::msf::catalog_builder::{
+    AudioTrackParams, CatalogEmsgParams, CatalogSyncParams, EventTimelineTrackParams,
+    VideoTrackParams, build_catalog_json_with_event_timelines,
+    build_catalog_json_with_event_timelines_and_emsg,
+};
+use shiguredo_moqt::msf::{CmsfSapTypeTimeline, CmsfSapTypeTimelineOutcome};
+
 #[test]
 fn empty() {
     let tl = MsfEventTimeline::new();
@@ -695,5 +703,714 @@ fn cmsf_sap_type_event_type_matches_the_specification() {
     assert_eq!(
         CMSF_SAP_TYPE_EVENT_TYPE, "org.ietf.moq.cmsf.sap",
         "eventType の定数が仕様の値と一致すること"
+    );
+}
+
+/// テスト用の SAP Type timeline を record の組から組み立てる
+fn sap_type_timeline(records: &[(u64, u64, u8, i64)]) -> MsfEventTimeline {
+    let records: Vec<CmsfSapTypeRecord> = records
+        .iter()
+        .map(
+            |&(group_id, object_id, sap_type, time_ms)| CmsfSapTypeRecord {
+                group_id,
+                object_id,
+                sap_type,
+                time_ms,
+            },
+        )
+        .collect();
+    MsfEventTimeline::try_from(records.as_slice())
+        .expect("テスト用の SAP Type timeline を組み立てられること")
+}
+
+/// SAP Type timeline の independent timeline が置き換え、incremental update が追加すること
+///
+/// draft-ietf-moq-cmsf-02 §3.8.3 (SAP Type timeline updating): independent timeline は
+/// その時点でアクセス可能な record のスナップショットであり、incremental update は直前の
+/// Object から追加された record だけを含む。MSF-02 §8.2 (Event Timeline data format) と
+/// CMSF-02 §3.8.1 (SAP Type timeline) は record の並び順を MUST にしていないため、状態は
+/// Location の昇順に正規化する。
+#[test]
+fn cmsf_sap_type_timeline_state_replaces_and_appends_records() {
+    let mut state = CmsfSapTypeTimeline::new();
+    assert!(state.is_empty(), "初期状態は空であること");
+    assert_eq!(state.len(), 0, "初期状態の record 数は 0 であること");
+
+    state
+        .apply_independent(&sap_type_timeline(&[
+            (1, 0, 2, 4000),
+            (0, 0, 2, 0),
+            (0, 60, 3, 2000),
+        ]))
+        .expect("independent timeline を適用できること");
+    let expected = [
+        CmsfSapTypeRecord {
+            group_id: 0,
+            object_id: 0,
+            sap_type: 2,
+            time_ms: 0,
+        },
+        CmsfSapTypeRecord {
+            group_id: 0,
+            object_id: 60,
+            sap_type: 3,
+            time_ms: 2000,
+        },
+        CmsfSapTypeRecord {
+            group_id: 1,
+            object_id: 0,
+            sap_type: 2,
+            time_ms: 4000,
+        },
+    ];
+    assert_eq!(
+        state.records(),
+        expected.as_slice(),
+        "independent timeline の record を Location 昇順に保持すること"
+    );
+    assert_eq!(
+        state.get(0, 60).map(|record| record.time_ms),
+        Some(2000),
+        "Location から record を引けること"
+    );
+    assert!(
+        state.get(0, 1).is_none(),
+        "存在しない Location の record は返さないこと"
+    );
+
+    state
+        .apply_incremental(&sap_type_timeline(&[(2, 0, 2, 6000), (1, 60, 1, 5000)]))
+        .expect("incremental update を適用できること");
+    assert_eq!(
+        state.len(),
+        5,
+        "incremental update の record を追加すること"
+    );
+    assert_eq!(
+        state
+            .records()
+            .iter()
+            .map(|record| (record.group_id, record.object_id))
+            .collect::<Vec<_>>(),
+        vec![(0, 0), (0, 60), (1, 0), (1, 60), (2, 0)],
+        "既存の record を保ったまま Location 昇順に追加すること"
+    );
+    assert_eq!(
+        state
+            .to_timeline()
+            .expect("保持している record を timeline に戻せること"),
+        sap_type_timeline(&[
+            (0, 0, 2, 0),
+            (0, 60, 3, 2000),
+            (1, 0, 2, 4000),
+            (1, 60, 1, 5000),
+            (2, 0, 2, 6000),
+        ]),
+        "保持している record 列と timeline が一致すること"
+    );
+
+    // §3.8.3 は空配列を禁止しない。incremental の空配列は追加する record がない更新であり、
+    // independent の空配列はアクセス可能な record がまだ無いスナップショットである
+    state
+        .apply_incremental(&sap_type_timeline(&[]))
+        .expect("空の incremental update は受理されること");
+    assert_eq!(
+        state.len(),
+        5,
+        "空の incremental update で state が変わらないこと"
+    );
+    state
+        .apply_independent(&sap_type_timeline(&[]))
+        .expect("空の independent timeline は受理されること");
+    assert!(
+        state.is_empty(),
+        "空の independent timeline で state が空になること"
+    );
+}
+
+/// 重複・逆順・不正な record を拒否し、失敗時に状態を変えないこと
+///
+/// draft-ietf-moq-cmsf-02 §3.8.3 (SAP Type timeline updating): incremental update は既存の
+/// record に追加する record だけを含む。1 media Object について record は 1 つだけなので、
+/// payload 内の重複 Location と既存の最大 Location 以下の record を拒否する。record の
+/// 検証には既存の `Vec<CmsfSapTypeRecord>::try_from(&MsfEventTimeline)` を使う。
+#[test]
+fn cmsf_sap_type_timeline_state_rejects_duplicate_and_older_records_atomically() {
+    let mut state = CmsfSapTypeTimeline::new();
+    state
+        .apply_independent(&sap_type_timeline(&[(0, 0, 2, 0), (0, 10, 2, 100)]))
+        .expect("initial independent timeline を適用できること");
+    let before = state.records().to_vec();
+
+    // 1 つの payload 内の重複 Location は拒否し、状態を変えない
+    let error = state
+        .apply_incremental(&sap_type_timeline(&[(0, 20, 2, 200), (0, 20, 2, 200)]))
+        .expect_err("incremental update 内の重複 Location を拒否すること");
+    assert!(
+        error.to_string().contains("duplicate Location"),
+        "重複 Location として分かること: {error}"
+    );
+    assert_eq!(
+        state.records(),
+        before.as_slice(),
+        "失敗時に状態を変えないこと"
+    );
+
+    // independent timeline 内の重複 Location も拒否し、既存の状態を残す
+    let error = state
+        .apply_independent(&sap_type_timeline(&[(0, 0, 2, 0), (0, 0, 2, 0)]))
+        .expect_err("independent timeline 内の重複 Location を拒否すること");
+    assert!(
+        error.to_string().contains("duplicate Location"),
+        "重複 Location として分かること: {error}"
+    );
+    assert_eq!(
+        state.records(),
+        before.as_slice(),
+        "失敗時に状態を変えないこと"
+    );
+
+    // 既存と同じ Location は重複として拒否する
+    let error = state
+        .apply_incremental(&sap_type_timeline(&[(0, 10, 2, 100)]))
+        .expect_err("既存と同じ Location を拒否すること");
+    assert!(
+        error.to_string().contains("duplicate Location"),
+        "重複 Location として分かること: {error}"
+    );
+    assert_eq!(
+        state.records(),
+        before.as_slice(),
+        "失敗時に状態を変えないこと"
+    );
+
+    // 既存の最大 Location より前の Location は追加できない
+    let error = state
+        .apply_incremental(&sap_type_timeline(&[(0, 5, 2, 50)]))
+        .expect_err("既存の最大 Location より前の Location を拒否すること");
+    assert!(
+        error.to_string().contains("not after"),
+        "既存の最大 Location より後でないとして分かること: {error}"
+    );
+    assert_eq!(
+        state.records(),
+        before.as_slice(),
+        "失敗時に状態を変えないこと"
+    );
+
+    // index が L でない entry は既存の record 検証で拒否し、状態を変えない
+    let invalid_index = MsfEventTimeline::decode(br#"[{"T":1000,"data":[2,0]}]"#)
+        .expect("JSON を decode できること");
+    let error = state
+        .apply_incremental(&invalid_index)
+        .expect_err("index が L でない entry を拒否すること");
+    assert!(
+        matches!(error, MessageError::InvalidCatalog(_)),
+        "InvalidCatalog であること"
+    );
+    assert_eq!(
+        state.records(),
+        before.as_slice(),
+        "失敗時に状態を変えないこと"
+    );
+
+    // Object ID 0 で SAP type 3 の record は既存の record 検証で拒否し、状態を変えない
+    let invalid_sap_type = MsfEventTimeline::decode(br#"[{"L":[1,0],"data":[3,0]}]"#)
+        .expect("JSON を decode できること");
+    let error = state
+        .apply_independent(&invalid_sap_type)
+        .expect_err("Group の先頭 Object の SAP type 3 を拒否すること");
+    assert!(
+        matches!(error, MessageError::InvalidCatalog(_)),
+        "InvalidCatalog であること"
+    );
+    assert_eq!(
+        state.records(),
+        before.as_slice(),
+        "失敗時に状態を変えないこと"
+    );
+}
+
+/// timeline track の Object Location から independent / incremental を切り替えること
+///
+/// draft-ietf-moq-cmsf-02 §3.8.3 (SAP Type timeline updating): Group の先頭 Object (Object ID 0)
+/// は independent timeline、2 番目以降の Object (Object ID 1 以上) は incremental update である。
+/// 適用済みの timeline Group より前の Object と、適用済みの Object と同じかそれより前の
+/// Location は `MsfCatalogReceiver` と同じく二重適用・逆戻りとして無視する。
+#[test]
+fn cmsf_sap_type_timeline_state_tracks_timeline_object_locations() {
+    let mut state = CmsfSapTypeTimeline::new();
+    let independent = sap_type_timeline(&[(0, 0, 2, 0)]);
+    let outcome = state
+        .apply_object(
+            Location {
+                group_id: 0,
+                object_id: 0,
+            },
+            &independent,
+        )
+        .expect("Object ID 0 の independent timeline を適用できること");
+    assert_eq!(
+        outcome,
+        CmsfSapTypeTimelineOutcome::Replaced,
+        "Object ID 0 は independent timeline として置き換えること"
+    );
+    assert_eq!(
+        state.len(),
+        1,
+        "independent timeline の record を保持すること"
+    );
+
+    let outcome = state
+        .apply_object(
+            Location {
+                group_id: 0,
+                object_id: 1,
+            },
+            &sap_type_timeline(&[(0, 10, 2, 100)]),
+        )
+        .expect("Object ID 1 の incremental update を適用できること");
+    assert_eq!(
+        outcome,
+        CmsfSapTypeTimelineOutcome::IncrementalApplied,
+        "Object ID 1 以降は incremental update として追加すること"
+    );
+    assert_eq!(
+        state.len(),
+        2,
+        "incremental update の record を追加すること"
+    );
+
+    // 重複・逆順の timeline Object は payload を検証する前に無視する。FETCH 応答と購読で
+    // 同じ Object が届いても、payload の record エラーとして扱わない
+    let invalid = MsfEventTimeline::decode(br#"[{"T":1000,"data":[2,0]}]"#)
+        .expect("JSON を decode できること");
+    let outcome = state
+        .apply_object(
+            Location {
+                group_id: 0,
+                object_id: 1,
+            },
+            &invalid,
+        )
+        .expect("重複した timeline Object は無視されること");
+    assert!(
+        matches!(outcome, CmsfSapTypeTimelineOutcome::Ignored(_)),
+        "重複した timeline Object を Ignored にすること"
+    );
+    assert_eq!(state.len(), 2, "無視した Object で状態を変えないこと");
+
+    let outcome = state
+        .apply_object(
+            Location {
+                group_id: 0,
+                object_id: 0,
+            },
+            &independent,
+        )
+        .expect("逆順の timeline Object は無視されること");
+    assert!(
+        matches!(outcome, CmsfSapTypeTimelineOutcome::Ignored(_)),
+        "逆順の timeline Object を Ignored にすること"
+    );
+
+    // 新しい Group の先頭 Object は independent timeline として前の Group の record を置き換える
+    let new_group = sap_type_timeline(&[(1, 0, 2, 4000)]);
+    let outcome = state
+        .apply_object(
+            Location {
+                group_id: 1,
+                object_id: 0,
+            },
+            &new_group,
+        )
+        .expect("新しい Group の independent timeline を適用できること");
+    assert_eq!(
+        outcome,
+        CmsfSapTypeTimelineOutcome::Replaced,
+        "新しい Group の Object ID 0 で置き換えること"
+    );
+    assert!(
+        state.get(0, 0).is_none(),
+        "independent timeline で前の Group の record が置き換わること"
+    );
+    assert_eq!(
+        state.get(1, 0).map(|record| record.time_ms),
+        Some(4000),
+        "新しい Group の record を保持すること"
+    );
+
+    // 古い timeline Group の Object は無視する
+    let outcome = state
+        .apply_object(
+            Location {
+                group_id: 0,
+                object_id: 100,
+            },
+            &independent,
+        )
+        .expect("古い Group の timeline Object は無視されること");
+    assert!(
+        matches!(outcome, CmsfSapTypeTimelineOutcome::Ignored(_)),
+        "古い Group の timeline Object を Ignored にすること"
+    );
+
+    // 空の incremental update は受理し、timeline Object の適用済み Location だけを進める
+    let outcome = state
+        .apply_object(
+            Location {
+                group_id: 1,
+                object_id: 1,
+            },
+            &sap_type_timeline(&[]),
+        )
+        .expect("空の incremental update は受理されること");
+    assert_eq!(
+        outcome,
+        CmsfSapTypeTimelineOutcome::IncrementalApplied,
+        "空の incremental update を受理すること"
+    );
+    assert_eq!(
+        state.len(),
+        1,
+        "空の incremental update で record が変わらないこと"
+    );
+
+    // 不正な payload の Object は Err にし、適用済み Location を進めない。同じ Location を
+    // 正しい payload で再送したときは適用できる
+    let error = state
+        .apply_object(
+            Location {
+                group_id: 1,
+                object_id: 2,
+            },
+            &invalid,
+        )
+        .expect_err("不正な timeline payload は Err になること");
+    assert!(
+        matches!(error, MessageError::InvalidCatalog(_)),
+        "InvalidCatalog であること"
+    );
+    let outcome = state
+        .apply_object(
+            Location {
+                group_id: 1,
+                object_id: 2,
+            },
+            &sap_type_timeline(&[(1, 10, 2, 5000)]),
+        )
+        .expect("同じ Location の正しい payload を適用できること");
+    assert_eq!(
+        outcome,
+        CmsfSapTypeTimelineOutcome::IncrementalApplied,
+        "失敗した Object の Location を進めないこと"
+    );
+    assert_eq!(state.len(), 2, "正しい payload の record を追加すること");
+
+    // 途中参加で Group の先頭 Object を取り逃した場合は、空の状態への incremental update を
+    // 受理してソートして保持する。後から同じ Group の Object 0 が届いても Location が
+    // 戻るため無視する
+    let mut mid_group_state = CmsfSapTypeTimeline::new();
+    let outcome = mid_group_state
+        .apply_object(
+            Location {
+                group_id: 5,
+                object_id: 2,
+            },
+            &sap_type_timeline(&[(5, 0, 2, 0)]),
+        )
+        .expect("途中参加の incremental update を受理できること");
+    assert_eq!(
+        outcome,
+        CmsfSapTypeTimelineOutcome::IncrementalApplied,
+        "空の状態でも incremental update を適用すること"
+    );
+    assert_eq!(mid_group_state.len(), 1, "受理した record を保持すること");
+    let outcome = mid_group_state
+        .apply_object(
+            Location {
+                group_id: 5,
+                object_id: 0,
+            },
+            &sap_type_timeline(&[(5, 0, 2, 0)]),
+        )
+        .expect("取り逃した Object 0 は逆順として無視されること");
+    assert!(
+        matches!(outcome, CmsfSapTypeTimelineOutcome::Ignored(_)),
+        "取り逃した independent Object を後から適用しないこと"
+    );
+}
+
+/// event timeline track をカタログへ追加し、encode / decode できること
+///
+/// draft-ietf-moq-msf-02 §8.3 (Event Timeline Catalog requirements): event timeline track は
+/// `packaging` が `eventtimeline` で `eventType` を持つ。draft-ietf-moq-cmsf-02 §3.8.2
+/// (SAP Type timeline catalog requirements): SAP Type timeline track は `eventType` が
+/// `org.ietf.moq.cmsf.sap` で、`depends` に対象 media track 名 1 要素を持つ。
+#[test]
+fn catalog_builder_adds_a_sap_type_timeline_track() {
+    let video = VideoTrackParams {
+        track_name: "video",
+        namespace: "ns",
+        packaging: MsfPackaging::Loc,
+        init_segment: None,
+        codec: "avc1.640028",
+        width: 1280,
+        height: 720,
+        fps: Some(30),
+        bitrate: 2000,
+        max_group_duration_ms: None,
+        stream_mapping: StreamMapping::Group,
+        video_config_in_objects: false,
+        content_protection_ref_ids: None,
+    };
+    let audio = AudioTrackParams {
+        track_name: "audio",
+        namespace: "ns",
+        packaging: MsfPackaging::Loc,
+        init_segment: None,
+        codec: "opus",
+        samplerate: 48_000,
+        channel_config: "2",
+        bitrate: 128,
+        audio_config_in_objects: false,
+        content_protection_ref_ids: None,
+    };
+    let depends = [MsfDependency::TrackName("video".to_string())];
+    let event = EventTimelineTrackParams {
+        track_name: "sap",
+        namespace: "ns",
+        event_type: CMSF_SAP_TYPE_EVENT_TYPE,
+        depends: &depends,
+        is_live: true,
+    };
+    let sync = CatalogSyncParams {
+        render_group: 1,
+        target_latency_ms: 200,
+    };
+    let encoded = build_catalog_json_with_event_timelines(
+        Some(&video),
+        Some(&audio),
+        &[event],
+        sync,
+        &[],
+        &[],
+    )
+    .expect("SAP Type timeline を含むカタログを組み立てられること");
+    let decoded = MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+        .expect("組み立てたカタログを decode できること");
+    let MsfCatalogDocument::Full(catalog) = decoded else {
+        panic!("catalog builder は Full カタログを作ること");
+    };
+    assert_eq!(
+        catalog
+            .tracks
+            .iter()
+            .map(|track| track.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["video", "audio", "sap"],
+        "event timeline track は media track の後に追加されること"
+    );
+    let sap = &catalog.tracks[2];
+    assert_eq!(
+        sap.packaging,
+        MsfPackaging::EventTimeline,
+        "SAP Type timeline の packaging が eventtimeline であること"
+    );
+    assert_eq!(
+        sap.event_type.as_deref(),
+        Some(CMSF_SAP_TYPE_EVENT_TYPE),
+        "SAP Type timeline の eventType が CMSF の値であること"
+    );
+    assert_eq!(
+        sap.depends,
+        vec![MsfDependency::TrackName("video".to_string())],
+        "SAP Type timeline の depends が対象 media track 名 1 要素であること"
+    );
+    assert!(sap.is_live, "is_live を引き継ぐこと");
+    assert_eq!(
+        sap.namespace.as_deref(),
+        Some("ns"),
+        "namespace を引き継ぐこと"
+    );
+    assert!(
+        sap.role.is_none(),
+        "SAP Type timeline track に role を載せないこと"
+    );
+    assert!(
+        sap.codec.is_none(),
+        "SAP Type timeline track に codec を載せないこと"
+    );
+    assert!(
+        sap.init_ref.is_none(),
+        "SAP Type timeline track に initRef を載せないこと"
+    );
+    assert!(
+        sap.content_protection_ref_ids.is_none(),
+        "SAP Type timeline track に contentProtectionRefIDs を載せないこと"
+    );
+
+    // 生成したカタログを再 encode しても検証を通ること
+    MsfCatalogDocument::Full(catalog)
+        .encode(MsfCompression::None)
+        .expect("組み立てたカタログを再 encode できること");
+}
+
+/// event timeline track と cmaf 映像の `emsg` を同時に組み立てられること
+///
+/// moq-pub の `--sap-timeline` と `--emsg-*` の併用が通る公開 API を固定する。
+#[test]
+fn catalog_builder_adds_a_sap_type_timeline_track_and_emsg_together() {
+    let video = VideoTrackParams {
+        track_name: "video",
+        namespace: "ns",
+        packaging: MsfPackaging::Cmaf,
+        init_segment: Some(&[0x00]),
+        codec: "av01.0.08M.08",
+        width: 1280,
+        height: 720,
+        fps: Some(30),
+        bitrate: 2000,
+        max_group_duration_ms: None,
+        stream_mapping: StreamMapping::Group,
+        video_config_in_objects: false,
+        content_protection_ref_ids: None,
+    };
+    let depends = [MsfDependency::TrackName("video".to_string())];
+    let event = EventTimelineTrackParams {
+        track_name: "sap",
+        namespace: "ns",
+        event_type: CMSF_SAP_TYPE_EVENT_TYPE,
+        depends: &depends,
+        is_live: true,
+    };
+    let sync = CatalogSyncParams {
+        render_group: 1,
+        target_latency_ms: 200,
+    };
+    let encoded = build_catalog_json_with_event_timelines_and_emsg(
+        Some(&video),
+        None,
+        &[event],
+        sync,
+        &[],
+        &[],
+        Some(CatalogEmsgParams {
+            scheme_id_uri: "urn:example:emsg",
+            value: Some("event-1"),
+        }),
+    )
+    .expect("event timeline と emsg を同時に含むカタログを組み立てられること");
+    let decoded = MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+        .expect("組み立てたカタログを decode できること");
+    let MsfCatalogDocument::Full(catalog) = decoded else {
+        panic!("catalog builder は Full カタログを作ること");
+    };
+    assert_eq!(
+        catalog
+            .tracks
+            .iter()
+            .map(|track| track.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["video", "sap"],
+        "event timeline track は映像 track の後に追加されること"
+    );
+    assert_eq!(
+        catalog.tracks[0].emsg,
+        Some(vec![CmsfEmsg {
+            scheme_id_uri: "urn:example:emsg".to_string(),
+            value: Some("event-1".to_string()),
+        }]),
+        "映像 track に emsg 宣言が載ること"
+    );
+    let sap = &catalog.tracks[1];
+    assert_eq!(sap.packaging, MsfPackaging::EventTimeline);
+    assert_eq!(sap.event_type.as_deref(), Some(CMSF_SAP_TYPE_EVENT_TYPE));
+    assert_eq!(
+        sap.depends,
+        vec![MsfDependency::TrackName("video".to_string())]
+    );
+    assert!(sap.is_live);
+}
+
+/// SAP Type timeline track の depends 要件を満たさないカタログを組み立てられないこと
+#[test]
+fn catalog_builder_rejects_a_sap_type_timeline_without_one_media_track_dependency() {
+    let video = VideoTrackParams {
+        track_name: "video",
+        namespace: "ns",
+        packaging: MsfPackaging::Loc,
+        init_segment: None,
+        codec: "avc1.640028",
+        width: 1280,
+        height: 720,
+        fps: Some(30),
+        bitrate: 2000,
+        max_group_duration_ms: None,
+        stream_mapping: StreamMapping::Group,
+        video_config_in_objects: false,
+        content_protection_ref_ids: None,
+    };
+    let depends: [MsfDependency; 0] = [];
+    let event = EventTimelineTrackParams {
+        track_name: "sap",
+        namespace: "ns",
+        event_type: CMSF_SAP_TYPE_EVENT_TYPE,
+        depends: &depends,
+        is_live: true,
+    };
+    let sync = CatalogSyncParams {
+        render_group: 1,
+        target_latency_ms: 200,
+    };
+    let error =
+        build_catalog_json_with_event_timelines(Some(&video), None, &[event], sync, &[], &[])
+            .expect_err("depends が空の SAP Type timeline を拒否すること");
+    assert!(
+        matches!(error, MessageError::InvalidCatalog(_)),
+        "InvalidCatalog であること"
+    );
+    assert!(
+        error.to_string().contains("depends"),
+        "depends の要件違反として分かること: {error}"
+    );
+}
+
+/// event timeline track だけのカタログを組み立てられること
+#[test]
+fn catalog_builder_allows_an_event_timeline_only_catalog() {
+    let depends: [MsfDependency; 0] = [];
+    let event = EventTimelineTrackParams {
+        track_name: "events",
+        namespace: "ns",
+        event_type: "com.example.events",
+        depends: &depends,
+        is_live: true,
+    };
+    let sync = CatalogSyncParams {
+        render_group: 1,
+        target_latency_ms: 200,
+    };
+    let encoded = build_catalog_json_with_event_timelines(None, None, &[event], sync, &[], &[])
+        .expect("event timeline track だけのカタログを組み立てられること");
+    let decoded = MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+        .expect("組み立てたカタログを decode できること");
+    let MsfCatalogDocument::Full(catalog) = decoded else {
+        panic!("catalog builder は Full カタログを作ること");
+    };
+    assert_eq!(
+        catalog.tracks.len(),
+        1,
+        "event timeline track を 1 つ持つこと"
+    );
+    assert_eq!(
+        catalog.tracks[0].packaging,
+        MsfPackaging::EventTimeline,
+        "packaging が eventtimeline であること"
+    );
+    assert_eq!(
+        catalog.tracks[0].event_type.as_deref(),
+        Some("com.example.events"),
+        "eventType を保持すること"
     );
 }

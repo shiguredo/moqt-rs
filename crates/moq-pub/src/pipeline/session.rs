@@ -4,7 +4,7 @@ use super::*;
 
 /// 確立済みの publisher session
 ///
-/// SETUP の交換と映像 / 音声 / カタログの PUBLISH まで終えた状態である。初回接続と GOAWAY 後の
+/// SETUP の交換と映像 / 音声 / SAP Type timeline / カタログの PUBLISH まで終えた状態である。初回接続と GOAWAY 後の
 /// 移行の双方がこの値を作り、main ループが 1 箇所で参照先を差し替える。
 pub(super) struct PublisherSession {
     /// MOQT クライアント
@@ -15,6 +15,8 @@ pub(super) struct PublisherSession {
     pub(super) video_request_id: Option<u64>,
     /// 音声 PUBLISH の request id (音声を配信しない場合は `None`)
     pub(super) audio_request_id: Option<u64>,
+    /// SAP Type timeline PUBLISH の request id (`--sap-timeline` が無効な場合は `None`)
+    pub(super) sap_timeline_request_id: Option<u64>,
     /// カタログ PUBLISH の request id
     pub(super) catalog_request_id: u64,
 }
@@ -89,6 +91,24 @@ pub(super) async fn publish_audio_track(
         .await?)
 }
 
+/// SAP Type timeline トラックの PUBLISH を発行し、request id を返す
+///
+/// タイムライン Object も FETCH で配るため、映像 / 音声と同じ時間窓を告知する。
+pub(super) async fn publish_sap_timeline_track(
+    client: &mut MoqtClient,
+    config: &Config,
+    namespace: &TrackNamespace,
+) -> Result<u64> {
+    Ok(client
+        .publish_track(
+            namespace.clone(),
+            SAP_TIMELINE_TRACK_NAME.as_bytes().to_vec(),
+            SAP_TIMELINE_TRACK_ALIAS,
+            cache_duration_properties(config.cache_duration_ms),
+        )
+        .await?)
+}
+
 /// カタログトラックの PUBLISH を発行し、request id を返す
 pub(super) async fn publish_catalog_track(
     client: &mut MoqtClient,
@@ -104,15 +124,16 @@ pub(super) async fn publish_catalog_track(
         .await?)
 }
 
-/// 映像 / 音声 / カタログの PUBLISH を発行する
+/// 映像 / 音声 / SAP Type timeline / カタログの PUBLISH を発行する
 ///
 /// 途中で失敗した場合に session を閉じられるよう、client は呼び出し側が所有したままにする。
-/// 戻り値は (映像 request id, 音声 request id, カタログ request id)。
+/// 戻り値は (映像 request id, 音声 request id, SAP Type timeline request id,
+/// カタログ request id)。
 pub(super) async fn publish_all_tracks(
     client: &mut MoqtClient,
     config: &Config,
     namespace: &TrackNamespace,
-) -> Result<(Option<u64>, Option<u64>, u64)> {
+) -> Result<(Option<u64>, Option<u64>, Option<u64>, u64)> {
     let video_request_id = if config.video_enabled {
         Some(publish_video_track(client, config, namespace).await?)
     } else {
@@ -123,8 +144,18 @@ pub(super) async fn publish_all_tracks(
     } else {
         None
     };
+    let sap_timeline_request_id = if config.sap_timeline {
+        Some(publish_sap_timeline_track(client, config, namespace).await?)
+    } else {
+        None
+    };
     let catalog_request_id = publish_catalog_track(client, namespace).await?;
-    Ok((video_request_id, audio_request_id, catalog_request_id))
+    Ok((
+        video_request_id,
+        audio_request_id,
+        sap_timeline_request_id,
+        catalog_request_id,
+    ))
 }
 
 /// 接続を確立し、映像 / 音声 / catalog の PUBLISH を張る
@@ -145,13 +176,16 @@ pub(super) async fn establish_publisher_session(
     // PUBLISH の途中で失敗した場合、確立済みの session を放置すると peer が timeout まで
     // 資源を保持するため、閉じてからエラーを返す
     match publish_all_tracks(&mut client, config, namespace).await {
-        Ok((video_request_id, audio_request_id, catalog_request_id)) => Ok(PublisherSession {
-            client,
-            data_plane,
-            video_request_id,
-            audio_request_id,
-            catalog_request_id,
-        }),
+        Ok((video_request_id, audio_request_id, sap_timeline_request_id, catalog_request_id)) => {
+            Ok(PublisherSession {
+                client,
+                data_plane,
+                video_request_id,
+                audio_request_id,
+                sap_timeline_request_id,
+                catalog_request_id,
+            })
+        }
         Err(e) => {
             close_session_after_failed_publish(&mut client).await;
             Err(e)
@@ -237,12 +271,18 @@ pub(super) async fn establish_publisher_session_with_retry(
         )
         .await;
         match published {
-            Ok(Ok((video_request_id, audio_request_id, catalog_request_id))) => {
+            Ok(Ok((
+                video_request_id,
+                audio_request_id,
+                sap_timeline_request_id,
+                catalog_request_id,
+            ))) => {
                 return Ok(PublisherSession {
                     client,
                     data_plane,
                     video_request_id,
                     audio_request_id,
+                    sap_timeline_request_id,
                     catalog_request_id,
                 });
             }
@@ -311,6 +351,8 @@ pub(super) struct PublishFinishContext<'a> {
     pub(super) current_video_writer: &'a mut Option<SubgroupWriter>,
     /// 開いている音声の Subgroup writer
     pub(super) current_audio_writer: &'a mut Option<SubgroupWriter>,
+    /// 開いている SAP Type timeline の Subgroup writer
+    pub(super) current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
     /// 映像 PUBLISH の request id
     pub(super) video_request_id: Option<u64>,
     /// 現在の session を駆動するクライアント
@@ -323,6 +365,10 @@ pub(super) struct PublishFinishContext<'a> {
     pub(super) audio_request_id: Option<u64>,
     /// 音声の PUBLISH 先
     pub(super) audio_publish_target: &'a Option<PublishTarget>,
+    /// SAP Type timeline の PUBLISH 先
+    pub(super) sap_timeline_publish_target: &'a Option<PublishTarget>,
+    /// SAP Type timeline PUBLISH の request id
+    pub(super) sap_timeline_request_id: Option<u64>,
     /// catalog の PUBLISH 先
     pub(super) catalog_publish_target: &'a Option<PublishTarget>,
     /// catalog PUBLISH の request id
@@ -386,11 +432,14 @@ pub(super) struct FinishStreamsContext<'a> {
     pub(super) video_publish_target: &'a Option<PublishTarget>,
     pub(super) audio_request_id: Option<u64>,
     pub(super) audio_publish_target: &'a Option<PublishTarget>,
+    pub(super) sap_timeline_request_id: Option<u64>,
+    pub(super) sap_timeline_publish_target: &'a Option<PublishTarget>,
     pub(super) catalog_publish_target: &'a Option<PublishTarget>,
     pub(super) catalog_request_id: u64,
     pub(super) session_ended: bool,
     pub(super) current_video_writer: &'a mut Option<SubgroupWriter>,
     pub(super) current_audio_writer: &'a mut Option<SubgroupWriter>,
+    pub(super) current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
 }
 
 /// 映像 writer を閉じ、各 track の PUBLISH_DONE を送る
@@ -401,11 +450,14 @@ pub(super) async fn finish_publish_streams(context: FinishStreamsContext<'_>) {
         video_publish_target,
         audio_request_id,
         audio_publish_target,
+        sap_timeline_request_id,
+        sap_timeline_publish_target,
         catalog_publish_target,
         catalog_request_id,
         session_ended,
         current_video_writer,
         current_audio_writer,
+        current_sap_timeline_writer,
     } = context;
     if let Some(writer) = current_video_writer.take() {
         // 終了時点で購読が消えていれば `None` (Location Filter 無し) と同じ扱いになり、
@@ -449,6 +501,21 @@ pub(super) async fn finish_publish_streams(context: FinishStreamsContext<'_>) {
             );
         }
     }
+    if let Some(writer) = current_sap_timeline_writer.take() {
+        // SAP Type timeline は Group の間、subgroup stream を開いたままにする。open 中の
+        // stream が残っていると PUBLISH_DONE が拒否されるため (§9.9)、映像と同じく閉じる
+        if let Err(e) = writer
+            .finish(sap_timeline_request_id.and_then(|rid| {
+                publish_start_location(client, sap_timeline_publish_target.as_ref(), rid)
+            }))
+            .await
+        {
+            log_failure(
+                format_args!("Failed to finish SAP Type timeline subgroup stream: {e}"),
+                cleanup_finish_is_expected(session_ended, &e),
+            );
+        }
+    }
 
     // PUBLISH_DONE を各 request に送信してストリームを閉じる。request 単位移行で side
     // session へ PUBLISH を移した track は、旧 session の PUBLISH を移行時に終端済みであり、
@@ -476,6 +543,17 @@ pub(super) async fn finish_publish_streams(context: FinishStreamsContext<'_>) {
             session_ended || is_connection_closed(&e),
         );
     }
+    if sap_timeline_publish_target.is_none()
+        && let Some(rid) = sap_timeline_request_id
+        && let Err(e) = client
+            .send_publish_done(rid, PUBLISH_DONE_GOING_AWAY, "")
+            .await
+    {
+        log_failure(
+            format_args!("Failed to send PUBLISH_DONE for SAP Type timeline: {e}"),
+            session_ended || is_connection_closed(&e),
+        );
+    }
     if catalog_publish_target.is_none()
         && let Err(e) = client
             .send_publish_done(catalog_request_id, PUBLISH_DONE_GOING_AWAY, "")
@@ -498,12 +576,15 @@ pub(super) async fn finish_publisher(context: PublishFinishContext<'_>) -> Resul
         cmaf_audio_source,
         current_video_writer,
         current_audio_writer,
+        current_sap_timeline_writer,
         video_request_id,
         client,
         video_publish_target,
         session_ended,
         audio_request_id,
         audio_publish_target,
+        sap_timeline_publish_target,
+        sap_timeline_request_id,
         catalog_publish_target,
         catalog_request_id,
         peer_subscriptions,
@@ -551,11 +632,14 @@ pub(super) async fn finish_publisher(context: PublishFinishContext<'_>) -> Resul
         video_publish_target,
         audio_request_id,
         audio_publish_target,
+        sap_timeline_request_id,
+        sap_timeline_publish_target,
         catalog_publish_target,
         catalog_request_id,
         session_ended,
         current_video_writer: &mut *current_video_writer,
         current_audio_writer: &mut *current_audio_writer,
+        current_sap_timeline_writer: &mut *current_sap_timeline_writer,
     })
     .await;
 

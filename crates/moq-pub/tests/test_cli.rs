@@ -62,6 +62,17 @@ fn help_prints_help_and_exits_successfully() {
             "--audio-redundancy の説明が表示されること ({flag}): {stdout}"
         );
         for option in [
+            "--emsg-scheme-uri",
+            "--emsg-value",
+            "--emsg-data-base64",
+            "--sap-timeline",
+        ] {
+            assert!(
+                stdout.contains(option),
+                "{option} の説明が表示されること ({flag}): {stdout}"
+            );
+        }
+        for option in [
             "--multipath-data-scheduler",
             "--multipath-redundant-paths",
             "--multipath-ack-path",

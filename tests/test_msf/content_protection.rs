@@ -60,7 +60,9 @@ fn content_protection(ref_id: &str, system_id: &str) -> CmsfContentProtection {
             system_id: system_id.to_string(),
             la_url: None,
             cert_url: None,
+            authz_url: None,
             pssh: None,
+            robustness: None,
         },
     }
 }
@@ -130,7 +132,8 @@ fn content_protection_json_uses_the_cmsf_key_names() {
 
 #[test]
 fn content_protection_entry_with_all_optional_fields_roundtrips() {
-    // draft-ietf-moq-cmsf-02 §5.2.1.4.2〜§5.2.1.4.5: laURL / certURL / pssh は Optional
+    // draft-ietf-moq-cmsf-02 §5.2.1.4.2〜§5.2.1.4.6: laURL / certURL / authzURL / pssh /
+    // robustness は Optional
     let mut entry = content_protection("cp-0", WIDEVINE);
     entry.default_kids = vec![KID_1.to_string(), KID_2.to_string()];
     entry.scheme = CmsfScheme::Cenc;
@@ -142,7 +145,12 @@ fn content_protection_entry_with_all_optional_fields_roundtrips() {
         url: "https://example.com/cert".to_string(),
         kind: None,
     });
+    entry.drm_system.authz_url = Some(CmsfDrmUrl {
+        url: "https://example.com/authz".to_string(),
+        kind: Some("OAuth2".to_string()),
+    });
     entry.drm_system.pssh = Some("AAEC".to_string());
+    entry.drm_system.robustness = Some("HW_SECURE_ALL".to_string());
     let mut catalog = MsfCatalog::new();
     catalog.tracks = vec![protected_cmaf_track("v", "i1", &["cp-0"])];
     catalog.init_data_list = vec![inline_entry("i1")];
@@ -151,10 +159,17 @@ fn content_protection_entry_with_all_optional_fields_roundtrips() {
     let encoded = doc
         .encode(MsfCompression::None)
         .expect("encode に成功すること");
+    let json = String::from_utf8(encoded.clone()).expect("UTF-8 であること");
+    for key in ["\"authzURL\"", "\"robustness\"", "\"OAuth2\""] {
+        assert!(
+            json.contains(key),
+            "Optional の authzURL / robustness を JSON に出力すること: {json}"
+        );
+    }
     assert_eq!(
         MsfCatalogDocument::decode(&encoded, MsfCompression::None).expect("decode に成功すること"),
         doc,
-        "Optional の URL と pssh が往復すること"
+        "Optional の URL と pssh と robustness が往復すること"
     );
 }
 
@@ -676,7 +691,12 @@ fn debug_output_hides_content_protection_urls_and_pssh() {
                 url: "https://secret.example.com/cert?token=def".to_string(),
                 kind: None,
             }),
+            authz_url: Some(CmsfDrmUrl {
+                url: "https://secret.example.com/authz?token=ghi".to_string(),
+                kind: Some("OAuth2".to_string()),
+            }),
             pssh: Some("ZGVhZGJlZWY=".to_string()),
+            robustness: Some("HW_SECURE_ALL".to_string()),
         },
     };
     let debug = format!("{entry:?}");
@@ -684,6 +704,7 @@ fn debug_output_hides_content_protection_urls_and_pssh() {
         "secret.example.com",
         "token=abc",
         "token=def",
+        "token=ghi",
         "ZGVhZGJlZWY=",
     ] {
         assert!(
@@ -737,7 +758,8 @@ fn cmsf_5_2_example_roundtrip() {
           "drmSystem": {
             "systemID": "9a04f079-9840-4286-ab92-e65be0885f95",
             "laURL": {"url": "https://playready-license.example.com/auth"},
-            "pssh": "AAACvnBzc2g="
+            "pssh": "AAACvnBzc2g=",
+            "robustness": "3000"
           }
         },
         {
@@ -809,6 +831,14 @@ fn cmsf_5_2_example_roundtrip() {
     assert!(
         catalog.content_protections[2].drm_system.pssh.is_none(),
         "§5.2 の FairPlay entry は pssh を持たないこと"
+    );
+    assert_eq!(
+        catalog.content_protections[1]
+            .drm_system
+            .robustness
+            .as_deref(),
+        Some("3000"),
+        "§5.2 の PlayReady entry は robustness を持つこと"
     );
     assert!(
         catalog.tracks[1].content_protection_ref_ids.is_none(),
@@ -986,26 +1016,103 @@ fn empty_ref_id_and_empty_drm_url_are_rejected() {
         "URL MUST NOT be empty",
         "空の laURL",
     );
+
+    // authzURL の空文字列も encode と decode の両方で拒否する
+    let mut entry = content_protection("cp-0", WIDEVINE);
+    entry.drm_system.authz_url = Some(CmsfDrmUrl {
+        url: String::new(),
+        kind: None,
+    });
+    let mut catalog = MsfCatalog::new();
+    catalog.content_protections = vec![entry];
+    assert_encode_invalid_contains(
+        MsfCatalogDocument::Full(catalog).encode(MsfCompression::None),
+        "URL MUST NOT be empty",
+        "空の authzURL",
+    );
+    assert_decode_invalid_contains(
+        r#"{"version":"draft-02","contentProtections":[
+            {"refID":"cp-0","defaultKID":["11111111-2222-3333-4444-555555555555"],
+             "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+               "authzURL":{"url":""}}}],
+            "tracks":[]}"#,
+        "URL MUST NOT be empty",
+        "空の authzURL (decode)",
+    );
 }
 
 #[test]
-fn unknown_drm_system_keys_are_ignored() {
-    // docs/msf.md の設計方針: Authorization URL と Robustness は実装しない。
-    // 未知 key として無視し、カタログを拒否しない (§5 の MUST ignore)
+fn drm_system_authz_url_and_robustness_are_parsed_and_unknown_keys_are_ignored() {
+    // draft-ietf-moq-cmsf-02 §5.2.1.4.4 (Authorization URL) / §5.2.1.4.6 (Robustness):
+    // authzURL は laURL / certURL と同じ URL object、robustness は任意の文字列である。
+    // authzURL / robustness を未知 key として捨てない。定義されていない key は引き続き
+    // 無視する (§5 の MUST ignore)。
     let json = r#"{"version":"draft-02","contentProtections":[
         {"refID":"cp-0","defaultKID":["11111111-2222-3333-4444-555555555555"],
          "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
-           "authorizationURL":{"url":"https://example.com/auth"},
-           "robustness":"HW_SECURE_ALL"}}],
+           "authzURL":{"url":"https://example.com/authz","type":"OAuth2"},
+           "robustness":"HW_SECURE_ALL",
+           "authorizationURL":{"url":"https://example.com/legacy"}}}],
         "tracks":[]}"#;
     let decoded = MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
-        .expect("未知 key を無視して decode できること");
+        .expect("authzURL / robustness と未知 key を持つカタログを decode できること");
     let MsfCatalogDocument::Full(catalog) = decoded else {
         panic!("Full カタログであること");
     };
+    let drm = &catalog.content_protections[0].drm_system;
     assert_eq!(
-        catalog.content_protections[0].drm_system.la_url, None,
-        "未知 key は laURL として解釈しないこと"
+        drm.authz_url,
+        Some(CmsfDrmUrl {
+            url: "https://example.com/authz".to_string(),
+            kind: Some("OAuth2".to_string()),
+        }),
+        "authzURL の url と type を保持すること"
+    );
+    assert_eq!(
+        drm.robustness.as_deref(),
+        Some("HW_SECURE_ALL"),
+        "robustness を保持すること"
+    );
+    assert_eq!(drm.la_url, None, "未知 key は laURL として解釈しないこと");
+    assert_eq!(
+        drm.cert_url, None,
+        "未知 key は certURL として解釈しないこと"
+    );
+
+    // robustness は DRM 固有の文字列であり、空文字列も値の制約なしに往復する
+    let mut entry = content_protection("cp-0", WIDEVINE);
+    entry.drm_system.robustness = Some(String::new());
+    let mut catalog = MsfCatalog::new();
+    catalog.content_protections = vec![entry];
+    let doc = MsfCatalogDocument::Full(catalog);
+    let encoded = doc
+        .encode(MsfCompression::None)
+        .expect("空文字列の robustness を encode できること");
+    assert_eq!(
+        MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+            .expect("空文字列の robustness を decode できること"),
+        doc,
+        "空文字列の robustness が往復すること"
+    );
+}
+
+#[test]
+fn cloned_catalog_preserves_authz_url_and_robustness() {
+    // draft-ietf-moq-cmsf-02 §5.2.1.4 (DRM System): authzURL と robustness を持つ
+    // カタログの複製でも値が失われないこと
+    let mut entry = content_protection("cp-0", WIDEVINE);
+    entry.drm_system.authz_url = Some(CmsfDrmUrl {
+        url: "https://example.com/authz".to_string(),
+        kind: Some("OAuth2".to_string()),
+    });
+    entry.drm_system.robustness = Some("HW_SECURE_ALL".to_string());
+    let mut catalog = MsfCatalog::new();
+    catalog.content_protections = vec![entry];
+    let doc = MsfCatalogDocument::Full(catalog);
+    assert_eq!(
+        doc.clone(),
+        doc,
+        "authzURL と robustness を持つカタログを clone しても値が保たれること"
     );
 }
 
@@ -1091,6 +1198,33 @@ fn delta_add_empty_ref_ids_is_rejected() {
         Err(MessageError::InvalidCatalog(message)) => assert!(
             message.contains("empty contentProtectionRefIDs"),
             "delta add の空配列を理由に拒否すること: {message}"
+        ),
+        other => panic!("InvalidCatalog を期待した: {other:?}"),
+    }
+}
+
+#[test]
+fn delta_apply_revalidates_content_protection_urls() {
+    // draft-ietf-moq-cmsf-02 §5.2.1: delta update は root の contentProtections を持てないが、
+    // 適用後の完全なカタログとして基底カタログの entry を再検証する。
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![MsfTrack::new("v".to_string(), MsfPackaging::Loc, true)];
+    let mut entry = content_protection("cp-0", WIDEVINE);
+    entry.drm_system.authz_url = Some(CmsfDrmUrl {
+        url: String::new(),
+        kind: None,
+    });
+    catalog.content_protections = vec![entry];
+    let delta = MsfDeltaUpdate {
+        generated_at: 1,
+        operations: vec![MsfDeltaOperation::Add {
+            tracks: vec![MsfTrack::new("w".to_string(), MsfPackaging::Loc, true)],
+        }],
+    };
+    match catalog.apply_delta(&delta, None) {
+        Err(MessageError::InvalidCatalog(message)) => assert!(
+            message.contains("URL MUST NOT be empty"),
+            "delta 適用後に空の authzURL を拒否すること: {message}"
         ),
         other => panic!("InvalidCatalog を期待した: {other:?}"),
     }

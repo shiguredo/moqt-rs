@@ -1,6 +1,7 @@
 //! CMAF / LOCMAF 入力の保持・暗号化・配信
 
 use super::*;
+use moq_codec::emsg::{EventMessage, EventMessagePresentationTime};
 
 /// cmaf / locmaf のカタログ確定までの保持量の上限 (sample 数)
 ///
@@ -149,44 +150,119 @@ pub(super) enum DeferredTrackWriter {
     Locmaf(LocmafWriter),
 }
 
-/// ライブ LOCMAF の暗号化に使う値
+/// ライブ LOCMAF / cmaf の暗号化に使う値
 pub(super) struct LiveEncryption {
     /// ClearKey の KID と鍵
     pub(super) key: ClearKey,
     /// tenc に写す値
     pub(super) track: TrackEncryption,
-    /// LOCMAF の track 既定値に写す tenc
+    /// LOCMAF の track 既定値とカタログの Content Protection に写す tenc
     pub(super) tenc: LocmafTencDefaults,
     /// init segment とカタログに載せる pssh
     pub(super) pssh: PsshBox,
 }
 
-/// ライブ LOCMAF の per-sample IV の長さ (bytes)
+/// ライブ LOCMAF / cmaf の per-sample IV の長さ (bytes)
 ///
 /// `tenc.default_Per_Sample_IV_Size` と、実際に暗号化で使う IV の長さを揃える。
-pub(super) const LIVE_LOCMAF_PER_SAMPLE_IV_SIZE: u8 = 8;
+pub(super) const LIVE_CLEARKEY_PER_SAMPLE_IV_SIZE: u8 = 8;
 
-/// ライブ LOCMAF の `schm.scheme_type`
+/// ライブ LOCMAF / cmaf の `schm.scheme_type`
 ///
-/// ライブ LOCMAF の暗号化は `cenc` だけを使う。
-pub(super) const LIVE_LOCMAF_SCHEME_TYPE: [u8; 4] = *b"cenc";
+/// ライブ LOCMAF / cmaf の暗号化は `cenc` だけを使う。
+pub(super) const LIVE_CLEARKEY_SCHEME_TYPE: [u8; 4] = *b"cenc";
 
 /// `TrackEncryption` から LOCMAF の track 既定値を導出する
 ///
 /// `tenc` と重複する値は、暗号化の設定と食い違わないよう [`TrackEncryption`] から導く。
 /// `default_is_protected` が真なのは、暗号化する track の sample entry を必ず保護するためで
 /// ある。`scheme_type` は対応する保護方式が `cenc` だけであるため
-/// [`LIVE_LOCMAF_SCHEME_TYPE`] で固定する。
-pub(super) fn locmaf_tenc_defaults(track: &TrackEncryption) -> LocmafTencDefaults {
+/// [`LIVE_CLEARKEY_SCHEME_TYPE`] で固定する。
+pub(super) fn live_tenc_defaults(track: &TrackEncryption) -> LocmafTencDefaults {
     LocmafTencDefaults {
         default_is_protected: true,
         default_per_sample_iv_size: track.per_sample_iv_size,
         default_constant_iv: Vec::new(),
         default_kid: track.kid,
-        scheme_type: LIVE_LOCMAF_SCHEME_TYPE,
+        scheme_type: LIVE_CLEARKEY_SCHEME_TYPE,
         default_crypt_byte_block: 0,
         default_skip_byte_block: 0,
     }
+}
+
+/// cmaf 映像の Event Message box を生成する状態
+///
+/// draft-ietf-moq-cmsf-02 §3.7.5 (Event messages): `--emsg-scheme-uri` が指定されたとき、
+/// cmaf 映像のキーフレーム Object (Group 先頭 Object) の chunk の先頭に Event Message box
+/// を 1 つ載せる。`id` は track 内で 0 から単調増加し、`presentation_time` はその Object の
+/// `timestamp` を track の timescale で表した絶対時刻 (version 1) にする。
+pub(super) struct CmafEmsgState {
+    /// Event Message box の `scheme_id_uri`
+    pub(super) scheme_id_uri: String,
+    /// Event Message box の `value` (省略時は空文字列)
+    pub(super) value: Option<String>,
+    /// Event Message box の `message_data`
+    pub(super) message_data: Vec<u8>,
+    /// 次に使う Event Message の `id`
+    pub(super) next_id: u32,
+}
+
+impl CmafEmsgState {
+    /// 次のキーフレーム用の Event Message box を 1 つ組み立てる
+    ///
+    /// `id` を払い出してから box を encode する。返す bytes は box header を含む完全な
+    /// `emsg` box であり、[`ChunkWriter`] が chunk の先頭に置く。
+    pub(super) fn encode_next(&mut self, timestamp: u64, timescale: u32) -> Result<Vec<u8>> {
+        let id = self.next_id;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| Error::Other("the Event Message id is exhausted".to_string()))?;
+        let event = EventMessage {
+            flags: 0,
+            scheme_id_uri: self.scheme_id_uri.clone(),
+            value: self.value.clone().unwrap_or_default(),
+            timescale,
+            presentation_time: EventMessagePresentationTime::Absolute(timestamp),
+            event_duration: 0,
+            id,
+            message_data: self.message_data.clone(),
+        };
+        event
+            .encode_box()
+            .map_err(|e| Error::Other(format!("failed to encode the Event Message box: {e}")))
+    }
+}
+
+/// 設定から cmaf 映像の Event Message の状態を作る
+///
+/// `--emsg-scheme-uri` が無ければ `None` を返す。Event Message は cmaf の映像 track に
+/// だけ載せるため、packaging が cmaf でない、または映像を配信しない設定ではエラーにする。
+fn new_cmaf_emsg_state(config: &Config) -> Result<Option<CmafEmsgState>> {
+    let Some(scheme_id_uri) = config.emsg_scheme_uri.as_ref() else {
+        return Ok(None);
+    };
+    if config.packaging != Packaging::Cmaf || !config.video_enabled {
+        return Err(Error::Other(
+            "--emsg-scheme-uri requires --packaging cmaf and an enabled video track".to_string(),
+        ));
+    }
+    if scheme_id_uri.as_bytes().contains(&0)
+        || config
+            .emsg_value
+            .as_deref()
+            .is_some_and(|value| value.as_bytes().contains(&0))
+    {
+        return Err(Error::Other(
+            "the Event Message scheme_id_uri and value must not contain a NUL byte".to_string(),
+        ));
+    }
+    Ok(Some(CmafEmsgState {
+        scheme_id_uri: scheme_id_uri.clone(),
+        value: config.emsg_value.clone(),
+        message_data: config.emsg_data.clone(),
+        next_id: 0,
+    }))
 }
 
 /// cmaf / locmaf の映像 track の組み立て状態
@@ -216,6 +292,8 @@ pub(super) struct CmafVideoTrack {
     /// gate ([`validate_clear_key_config`]) が暗号化するコーデックを限定しているため、
     /// 暗号化の経路で `None` になることはない。
     pub(super) subsample: Option<VideoSubsampleState>,
+    /// キーフレーム Object に載せる Event Message box の状態 (`--emsg-scheme-uri` 指定時のみ)
+    pub(super) emsg: Option<CmafEmsgState>,
 }
 
 /// 映像コーデックごとの subsample 組み立て状態
@@ -300,20 +378,20 @@ pub(super) struct CmafPublishState {
 
 /// ClearKey の暗号化設定を組み立てる
 ///
-/// `--clear-key` で暗号化するのはライブ入力から組み立てる LOCMAF だけである。packaging が
-/// LOCMAF でなければ `None` を返す。この判定は、カタログの Content Protection の付与と
-/// sample entry の保護の両方が同じ条件になるようにするためのものである。
+/// `--clear-key` で暗号化するのはライブ入力から組み立てる LOCMAF と cmaf である。
+/// packaging が LOCMAF / cmaf でなければ `None` を返す。この判定は、カタログの Content
+/// Protection の付与と sample entry の保護の両方が同じ条件になるようにするためのものである。
 pub(super) fn live_encryption(config: &Config) -> Result<Option<LiveEncryption>> {
-    if config.packaging != Packaging::Locmaf {
+    if !matches!(config.packaging, Packaging::Locmaf | Packaging::Cmaf) {
         return Ok(None);
     }
     let Some(key) = config.clear_key.as_ref() else {
         return Ok(None);
     };
     let kid = key.kid();
-    let track = TrackEncryption::cenc(kid, LIVE_LOCMAF_PER_SAMPLE_IV_SIZE)
+    let track = TrackEncryption::cenc(kid, LIVE_CLEARKEY_PER_SAMPLE_IV_SIZE)
         .map_err(|e| Error::Other(format!("failed to configure CENC: {e}")))?;
-    let tenc = locmaf_tenc_defaults(&track);
+    let tenc = live_tenc_defaults(&track);
     Ok(Some(LiveEncryption {
         key: key.clone(),
         track,
@@ -329,6 +407,35 @@ pub(super) fn protect_entry(
 ) -> Result<SampleEntry> {
     moq_cenc::mp4::protect_sample_entry(entry, &encryption.track)
         .map_err(|e| Error::Other(format!("failed to protect the sample entry: {e}")))
+}
+
+/// cmaf の 1 sample を ClearKey で暗号化し、CENC の SAI を返す
+///
+/// `subsamples` が空なら full-sample 暗号化、空でなければ subsample 暗号化になる。映像は
+/// [`VideoSubsampleState::subsamples`] が組み立てた並びを渡し、音声は空を渡す。
+/// `senc` に載せる SAI をそのまま [`SampleEncryptionInfo`] として返す。
+pub(super) fn encrypt_cmaf_sample(
+    encryption: &LiveEncryption,
+    data: &[u8],
+    subsamples: Vec<Subsample>,
+) -> Result<(Vec<u8>, SampleEncryptionInfo)> {
+    let iv = cenc::random_iv(usize::from(LIVE_CLEARKEY_PER_SAMPLE_IV_SIZE))
+        .map_err(|e| Error::Other(format!("failed to generate an IV: {e}")))?;
+    let sample = SampleEncryption {
+        iv: iv.clone(),
+        subsamples: subsamples.clone(),
+    };
+    let encrypted = cenc::encrypt_sample(&encryption.key, &encryption.track, &sample, data)
+        .map_err(|e| Error::Other(format!("failed to encrypt the cmaf sample: {e}")))?;
+    Ok((
+        encrypted,
+        SampleEncryptionInfo {
+            iv,
+            subsamples,
+            kid: None,
+            constant_iv: None,
+        },
+    ))
 }
 
 /// 平文の映像 sample entry から subsample の組み立て状態を作る
@@ -386,6 +493,9 @@ impl CmafPublishState {
         video: &PreparedVideoEncoder,
         audio: &PreparedAudioEncoder,
     ) -> Result<Option<Self>> {
+        // Event Message の設定は packaging に関係なく検証する。loc の設定や映像を配信しない
+        // 設定で `--emsg-scheme-uri` が指定されたまま進まないようにする
+        let _ = new_cmaf_emsg_state(config)?;
         if !is_deferred_packaging(config.packaging) {
             return Ok(None);
         }
@@ -423,6 +533,7 @@ pub(super) fn new_cmaf_video_track(
     video: &PreparedVideoEncoder,
     encryption: Option<&LiveEncryption>,
 ) -> Result<CmafVideoTrack> {
+    let emsg = new_cmaf_emsg_state(config)?;
     if let Some(reader) = inputs.mp4_reader.as_ref() {
         // `--input-mp4` のパススルーは元の MP4 の sample entry をそのまま使う
         let info = reader.info();
@@ -450,6 +561,7 @@ pub(super) fn new_cmaf_video_track(
                 _ => DeferredTrackWriter::Cmaf(ChunkWriter::new(CMAF_TRACK_ID, false)),
             },
             subsample,
+            emsg,
         });
     }
     if video.encoder.is_none() {
@@ -485,6 +597,7 @@ pub(super) fn new_cmaf_video_track(
         // エンコーダ経路の sample entry は最初のキーフレームが届くまで決まらない
         // ([`record_cmaf_video_sample_entry`] が設定する)
         subsample: None,
+        emsg,
     })
 }
 
@@ -609,9 +722,9 @@ pub(super) fn locmaf_track_defaults(
 
 /// init segment の `moov` に載せる pssh を返す
 ///
-/// `encryption` はライブ LOCMAF を暗号化するときだけ `Some` になる ([`live_encryption`])。
-/// 暗号化しない cmaf / 平文の LOCMAF は pssh を載せない。
-pub(super) fn locmaf_pssh_boxes(encryption: Option<&LiveEncryption>) -> Vec<PsshBox> {
+/// `encryption` はライブ LOCMAF / cmaf を暗号化するときだけ `Some` になる
+/// ([`live_encryption`])。暗号化しない cmaf / LOCMAF は pssh を載せない。
+pub(super) fn live_encryption_pssh_boxes(encryption: Option<&LiveEncryption>) -> Vec<PsshBox> {
     encryption
         .map(|encryption| vec![encryption.pssh.clone()])
         .unwrap_or_default()
@@ -661,7 +774,7 @@ pub(super) async fn finalize_cmaf_catalog(
             let init_segment = cmaf_packaging::init_segment_with_pssh(
                 entry,
                 track.timescale,
-                locmaf_pssh_boxes(cmaf.encryption.as_ref()),
+                live_encryption_pssh_boxes(cmaf.encryption.as_ref()),
             )?;
             let video = state
                 .catalog
@@ -682,7 +795,7 @@ pub(super) async fn finalize_cmaf_catalog(
             let init_segment = cmaf_packaging::init_segment_with_pssh(
                 &track.sample_entry,
                 track.timescale,
-                locmaf_pssh_boxes(cmaf.encryption.as_ref()),
+                live_encryption_pssh_boxes(cmaf.encryption.as_ref()),
             )?;
             let audio = state
                 .catalog
@@ -700,8 +813,12 @@ pub(super) async fn finalize_cmaf_catalog(
             }
         }
     }
-    // 2. その時点の cat_tokens でカタログ JSON を組み立てる
-    let catalog_json = state.catalog.context.json(&state.config.url.cat_tokens)?;
+    // 2. その時点の cat_tokens と Event Message の設定でカタログ JSON を組み立てる
+    let catalog_json = state.catalog.context.json_with_emsg_and_sap_timeline(
+        &state.config.url.cat_tokens,
+        catalog_emsg_params(state.config),
+        state.config.sap_timeline,
+    )?;
     // 3. 起動時と同じ規則で最初の Group ID を払い出す
     let catalog_group_id = group_id::allocate_initial_group_id()?;
     state
@@ -815,6 +932,9 @@ pub(super) async fn flush_cmaf_samples(state: &mut PublisherPipelineState<'_>) -
             media_cache: &mut *state.media_cache,
             video_publish_target: &mut *state.video_publish_target,
             video_request_id: &mut *state.video_request_id,
+            current_sap_timeline_writer: &mut *state.current_sap_timeline_writer,
+            sap_timeline_publish_target: &mut *state.sap_timeline_publish_target,
+            sap_timeline_request_id: &mut *state.sap_timeline_request_id,
             data_plane: &mut *state.data_plane,
             client: &mut *state.client,
         };

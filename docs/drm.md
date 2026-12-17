@@ -1,22 +1,23 @@
-# DRM (ClearKey) ライブ LOCMAF 設計
+# DRM (ClearKey) ライブ LOCMAF / cmaf 設計
 
 ## この文書の目的
 
 Sora の Media over QUIC 実装 (MoQ リレー) を介して、配信側で暗号化した音声と映像を送出し、受信側で復号して再生するまでの設計をまとめる。
 
-最初の対象は ClearKey とし、配信側はカメラ / マイク / 疑似キャプチャの入力をその場で LOCMAF にパッケージし、CENC で暗号化して送出する。
-MP4 ファイルを入力にするのではなく、通常の配信経路の中で暗号化する。
+最初の対象は ClearKey とし、配信側はカメラ / マイク / 疑似キャプチャの入力をその場で LOCMAF または cmaf にパッケージし、CENC で暗号化して送出する。
+MP4 ファイルを入力にする場合も、入力の暗号化をパススルーする経路とは別に、再エンコードまたはパススルーのサンプルを配信側で暗号化する。
 
 ## 結論
 
 - 配信側はライブ入力から LOCMAF を組み立て、その場で CENC 暗号化して送出する
-- CLI に `--packaging locmaf` を追加し、カメラ / 疑似キャプチャ / MP4 再エンコードの入力で使えるようにする
+- 同じ `--clear-key` で cmaf も配信側で暗号化できる。`--packaging cmaf` を指定し、live capture、`--input-mp4`、`--input-mp4-reencode` の入力を使う
+- `--input-cmaf` / `--input-cmaf-audio` は入力が既にパッケージ済みのため入力のパススルーだけを行い、`--clear-key` では再暗号化しない
 - 保護方式は `cenc` (AES-128-CTR) とする
 - 鍵方式は ClearKey とし、鍵は CLI の `--clear-key KID:KEY` で渡す
 - 音声は full-sample 暗号化、映像はコーデックごとの単位で subsample 暗号化する (H.264 / H.265 は NAL 単位、AV1 はタイル単位、VP9 はフレーム単位)
 - 映像の対応コーデックは H.264 / H.265 / AV1 / VP9 とする (VP8 は除く)
 - 暗号化と復号は新しい共有クレート `crates/moq-cenc` に置く
-- `moq-sub` は保護された LOCMAF と cmaf の track を復号して再生する (cmaf は `--clear-key` で復号できるときだけ再生し、鍵が無ければ次の購読候補へ進む)
+- `moq-sub` は保護された LOCMAF と cmaf の track を復号して再生する (cmaf は `--clear-key` で復号できるときだけ購読し、鍵が無ければ次の購読候補へ進む)
 - `--drm` は追加しない。既存の `--drm-system` は入力の保護方式を表すため、出力の暗号化と混ぜない
 
 ## 実装状況
@@ -24,9 +25,18 @@ MP4 ファイルを入力にするのではなく、通常の配信経路の中�
 - `crates/moq-cenc` は実装済みである。AES-128-CTR のサンプル暗号化と復号、8 / 16 バイト IV、subsample をまたぐ CTR、H.264 / H.265 の NAL subsample、AV1 のタイル境界、VP9 の superframe と uncompressed header の解析、ClearKey の `pssh` (Common SystemID)、`tenc`、`encv` / `enca` の組み立てを持つ。これらの処理のテストを持つ
 - `moq-pub` のライブ LOCMAF は実装済みである。`--packaging locmaf` と `--clear-key` を追加し、カメラ / 疑似キャプチャ / `--input-mp4` / `--input-mp4-reencode` から `LocmafChunk` を組み立てる
 - 映像は H.264 / H.265 / AV1 / VP9 の subsample、音声は full-sample で暗号化する。保護された sample entry と `pssh` を持つ init segment をカタログの inline の `initDataList` に載せ、`contentProtections` と `contentProtectionRefIDs` も組み立てる
+- `moq-pub` の cmaf 暗号化は実装済みである。`--packaging cmaf` と `--clear-key` を指定し、live capture /
+  `--input-mp4` / `--input-mp4-reencode` の映像を subsample、音声を full-sample で暗号化する。cmaf chunk の
+  `traf` に `senc` / `saiz` / `saio` を出力し、保護された sample entry と `pssh` を init segment に、
+  `contentProtections` と `contentProtectionRefIDs` をカタログに載せる。`--stream-mapping group` / `object` の
+  両方で動作する
 - `moq-sub` の保護 LOCMAF の復号は実装済みである。`--clear-key KID:KEY` を繰り返し指定でき、`tenc.default_KID` に一致する鍵で映像の subsample と音声の full-sample を復号して再生する。復号は codec に依存せず、`senc` の subsample map だけで動く。復号した sample は録画に使わず、録画は暗号化されたまま fragmented MP4 に書く
-- `moq-sub` の保護 cmaf の ClearKey 復号は実装済みである。鍵が一致する cmaf は sample を復号して再生し、鍵が無い cmaf は次の購読候補へ進む。ClearKey の判定はカタログの `drmSystem.systemID` (`e2719d58-a985-b3c9-781a-b030af78d30e`) で行い、PSSH の Common SystemID (`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) では行わない。moq-pub の cmaf 暗号化は未実装である
-- `cbcs`、VP8 の暗号化、cmaf の暗号化、ブラウザ EME、ライセンスサーバー、LOC から CMAF へのゲートウェイは未実装である
+- `moq-sub` の保護 cmaf の ClearKey 復号は実装済みである。鍵が一致する cmaf は sample を復号して再生し、
+  鍵が無い cmaf は次の購読候補へ進む。ClearKey の判定はカタログの `drmSystem.systemID`
+  (`e2719d58-a985-b3c9-781a-b030af78d30e`) で行い、PSSH の Common SystemID
+  (`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) では行わない。保護された cmaf も fragmented MP4 に録画され、
+  sample entry (`Encv` / `Enca`)、PSSH、sample の暗号化情報を保持する
+- `cbcs`、VP8 の暗号化、ブラウザ EME、ライセンスサーバー、LOC から CMAF へのゲートウェイは未実装である
 
 ## 全体像
 
@@ -393,7 +403,7 @@ CMAF Header の `pssh` の system ID が Common SystemID でも警告しない (
 
 録画には暗号化された `LocmafSample.data` をそのまま渡す。
 復号したデータで `LocmafSample` を書き換えない。
-`--mp4` の出力は従来どおり、CENC メタデータ付きの fragmented MP4 になる。
+`--mp4` の出力は従来どおり、CENC メタデータ付きの fragmented MP4 になる。保護された cmaf も同じ経路で録画され、sample entry (`Encv` / `Enca`)、PSSH、sample の暗号化情報を保持する。
 
 ### 映像のコーデック設定
 
@@ -450,18 +460,21 @@ CMAF Header の `pssh` の system ID が Common SystemID でも警告しない (
 
 ```text
 --packaging locmaf
+--packaging cmaf
 --clear-key <KID:KEY>
 ```
 
 - `--packaging locmaf` を追加する
-- `--packaging locmaf` はカメラ / 疑似キャプチャ / `--input-mp4` / `--input-mp4-reencode` の入力で使える
+- `--packaging locmaf` と `--packaging cmaf` はカメラ / 疑似キャプチャ / `--input-mp4` / `--input-mp4-reencode` の入力で使える
 - `--packaging locmaf` は `--input-cmaf` / `--input-cmaf-audio` と併用できない (これらの入力は既に LOCMAF である)
-- `--clear-key` は `--packaging locmaf` と併用したときだけ有効にする
+- `--packaging cmaf` も `--input-cmaf` / `--input-cmaf-audio` と併用できない。入力が既にパッケージ済みでパススルーになるため、配信側では再暗号化しない
+- `--clear-key` は `--packaging locmaf` または `--packaging cmaf` と併用したときだけ有効にする
 - `--clear-key` と `--drm-system` / `--drm-cert-url` は併用できない
 - `--clear-key` と `--drm-la-url` は併用できる
 - 入力の映像コーデックが VP8 の場合、`--clear-key` を指定するとエラーになる。AV1 / H.264 / H.265 / VP9 を受け付ける。`--input-mp4` の VP8 / VP9 は、`--clear-key` の有無に関わらず MP4 の読み込み時点で「対応していない映像コーデック」として拒否される
 - 音声は Opus / AAC-LC のどちらも 1 フレーム全体を protected にし、コーデックによる分岐や検証は無い
-- `--packaging locmaf` で `--clear-key` を指定しない場合は、従来どおり平文の LOCMAF を配信する
+- `--packaging locmaf` / `--packaging cmaf` で `--clear-key` を指定しない場合は、従来どおり平文の LOCMAF / cmaf を配信する
+- cmaf の暗号化 chunk は `senc` / `saiz` / `saio` を `moof` の `traf` に持ち、保護された sample entry と ClearKey の `pssh` を init segment に載せる
 
 使用例 (macOS で映像も暗号化する場合):
 
@@ -489,9 +502,11 @@ cargo run -p moq-pub -- \
 
 - 繰り返し指定できる
 - 同じ KID を重複して指定した場合はエラー
-- 鍵が一致しない保護 track は、従来どおり録画だけを行う
+- LOCMAF の鍵が一致しない保護 track は、従来どおり録画だけを行う
+- cmaf の保護 track は、鍵があり復号できる場合だけ購読して再生する。鍵が無い cmaf は次の購読候補へ進む
 - `cbcs` の track は復号しない
-- cmaf packaging の保護 track は今回の対象外とする
+- cmaf の保護 track も fragmented MP4 に録画される。保護 track を含む cmaf の録画は fragmented MP4、含まない場合は非 fragmented MP4 になる
+- track-property の initData を指す cmaf の track も、購読確立後に Track Property の CMAF Header を解析して保護を判定する
 
 使用例:
 
@@ -543,11 +558,18 @@ relay を介したライブ LOCMAF の ClearKey 往復を 2 本のテストで�
   - `--fake-capture-device --no-video --packaging locmaf` で Opus の音声を暗号化して配信する
   - `moq-sub --clear-key` で受信し、復号した音声フレームがデコードされることを確かめる
   - 録画した fragmented MP4 が `senc` / `tenc` / `pssh` を持ち、sample が受信した暗号文のままであることを確かめる
+- `publish_and_subscribe_cmaf_clearkey_roundtrip`
+  - `--fake-capture-device --packaging cmaf --clear-key` で VP9 の映像と Opus の音声を暗号化して配信する
+  - `moq-sub --clear-key` で受信し、復号した映像と音声がデコードされることを確かめる
+  - 保護された cmaf が fragmented MP4 に録画され、sample entry (`Encv` / `Enca`)、PSSH、sample の暗号化情報を保持することを確かめる
 
-E2E の CMSF DRM テストは、カタログの `drmSystem.systemID` が `e2719d58-a985-b3c9-781a-b030af78d30e`、PSSH の system ID が Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` であることを区別して検証する (§5.2.1.4.1 Table 12 / §5.4)。ライブ LOCMAF の ClearKey テストも、録画した init segment の PSSH が Common SystemID を持つことを確かめる。
+E2E の CMSF DRM テストは、カタログの `drmSystem.systemID` が `e2719d58-a985-b3c9-781a-b030af78d30e`、
+PSSH の system ID が Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` であることを区別して検証する
+(§5.2.1.4.1 Table 12 / §5.4)。ライブ LOCMAF の ClearKey テストも、録画した init segment の PSSH が
+Common SystemID を持つことを確かめる。cmaf の ClearKey テストは映像と音声の復号再生と、保護された cmaf が fragmented MP4 に録画されることを検証する。
 
-受信した暗号文のままであることは、鍵を渡さない subscriber を同時に起動して別の MP4 に録画させ、
-同じ per-sample IV を持つ sample の data が一致することで確かめる。
+ライブ LOCMAF の 2 テストでは、鍵を渡さない subscriber を同時に起動して別の MP4 に録画させ、
+同じ per-sample IV を持つ sample の data が一致することで、録画が受信した暗号文のままであることを確かめる。
 
 既存の保護 LOCMAF の 2 テスト (映像と音声) は、鍵を渡さない場合の「録画だけ」の挙動を引き続き検証する。
 
@@ -559,12 +581,13 @@ E2E の CMSF DRM テストは、カタログの `drmSystem.systemID` が `e2719d
 - VP8 の暗号化は未対応である。VP9 binding が VP8 の clear 範囲を定めておらず、参照実装も subsample 暗号化を行っていないためである。復号は `senc` の subsample map に従うため codec に依存せず、他の実装が暗号化した VP8 の track は復号できる
 - `cbcs` は未対応である
 - 音声は最初は 1 フレーム = 1 Group とする。delta header の圧縮効果は得られない
-- moq-pub の cmaf 暗号化は未対応である (moq-sub の保護 cmaf の ClearKey 復号は対応済み)
+- moq-pub の cmaf 暗号化は ClearKey 限定であり、映像は VP8 を除く H.264 / H.265 / AV1 / VP9、音声は full-sample 暗号化に対応する。Widevine / FairPlay での暗号化は未対応である
+- 保護された cmaf の track も fragmented MP4 に録画される。録画は復号前の暗号化された sample と暗号化情報を保持する
 - LOCMAF と cmaf の track で `encryptionScheme` がある場合は、moq-sub が object-level 暗号化を解除できないため購読対象から外す (CMSF-02 §5.1)
 - ブラウザの EME での再生は未検証である。init segment の sample entry の子 box 順、pssh の扱い、`laURL` の使い方を実機で確認する必要がある
 - ライセンスサーバーからの鍵取得は未対応である。今回は CLI で鍵を渡す
 - LOC から CMAF を作るゲートウェイは未実装である
-- `--input-cmaf` / `--input-cmaf-audio` の入力を暗号化する経路は今回の対象外である
+- `--input-cmaf` / `--input-cmaf-audio` の入力を配信側で再暗号化する経路は対象外である。保護された入力はパススルーし、平文の入力はパススルーのまま配信する
 - ライブ LOCMAF は `prft` を付けない。壁時計との対応は取らず、LOCMAF のメディア時刻だけを使う
 - 入力に `sgpd` / `sbgp` / `subs` がある場合の暗号化は対象外とする
 - `saiz` の補助情報が 255 バイトを超える subsample 数はエラーにする

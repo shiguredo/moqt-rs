@@ -9,7 +9,8 @@
 //!   `Fmp4SegmentDemuxer` で sample を取り出す (§7 / §9 / §15)
 //! - cmaf の Object payload を [`parse_cmaf_object`] で moof + mdat の組に分割し、
 //!   `Fmp4SegmentDemuxer` で sample を取り出す (CMSF-02 §3.3 / §3.4)。moof より前の
-//!   prft を解析し、media time と壁時計の対応を組ごとに返す (ISO/IEC 14496-12:2022 §8.16.5)
+//!   prft を解析し、media time と壁時計の対応を組ごとに返す (ISO/IEC 14496-12:2022 §8.16.5)。
+//!   moof より前の Event Message Box (`emsg`) も解析する (ISO/IEC 23009-1:2022)
 //! - prft の対応で sample の時刻を壁時計へ換算する ([`CmafPrftState`])
 //! - decode time をマイクロ秒へ換算する (§16)
 //! - CENC の per-sample 情報 (`senc`) と track の既定値 (`tenc`) を保護された track から
@@ -21,6 +22,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use moq_codec::emsg::EventMessage;
 use moq_codec::prft::{self, ProducerReferenceTime};
 use shiguredo_moqt::loc::audio_config::OpusHead;
 use shiguredo_moqt::locmaf::{
@@ -956,13 +958,18 @@ pub(crate) enum LocmafObjectOutcome {
     UnsupportedCompositionOffset,
 }
 
-/// cmaf の Object に含まれる 1 組の CMAF Chunk (moof + mdat) と、その前の prft の解析結果
+/// cmaf の Object に含まれる 1 組の CMAF Chunk (moof + mdat) と、その前の box の解析結果
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CmafObjectSegment {
     /// demux した sample 列
     pub(crate) samples: Vec<LocmafSample>,
     /// moof より前の prft の解析結果
     pub(crate) prft: CmafSegmentPrft,
+    /// moof より前の Event Message Box (`emsg`) の解析結果 (出現順)
+    ///
+    /// 不正な emsg は解析時に警告を残して取り除く。media の sample の復号・録画・時刻付け
+    /// には影響させない。
+    pub(crate) event_messages: Vec<EventMessage>,
 }
 
 /// 1 組の moof より前にあった prft の解析結果
@@ -1327,6 +1334,10 @@ impl CmafObjectReceiver {
 ///
 /// 戻り値の組ごとに、moof より前の prft の解析結果を [`CmafSegmentPrft`] として返す。
 /// 対応の参照も時刻の換算もしない (呼び出し側が [`CmafPrftState`] で行う)。
+///
+/// 戻り値の組ごとに、moof より前の Event Message Box (`emsg`) の解析結果も
+/// [`CmafObjectSegment::event_messages`] として返す。1 つの組に複数の emsg を置ける。
+/// 不正な emsg はその box だけ警告を残して読み飛ばし、media の受理と sample の復号は止めない。
 pub(crate) fn parse_cmaf_object(
     track: &CmafTrack,
     demuxer: &mut Fmp4SegmentDemuxer,
@@ -1365,6 +1376,9 @@ pub(crate) fn parse_cmaf_object(
         // prft は次の moof を参照する (ISO/IEC 14496-12:2022 §8.16.5.1)。moof より前の
         // box を走査し、この組の sample に対応づける
         let prft = parse_segment_prft(segment, moof_offset, track.track_id());
+        // emsg も moof より前の box が、この組のイベントを運ぶ。不正な box はその box だけ
+        // 読み飛ばし、media の受理と sample の復号は止めない
+        let event_messages = parse_segment_event_messages(segment, moof_offset);
         let demuxed = match demuxer.handle_media_segment(segment) {
             Ok(samples) => samples,
             Err(e) => {
@@ -1399,7 +1413,11 @@ pub(crate) fn parse_cmaf_object(
                 wall_clock_us: None,
             });
         }
-        segments_out.push(CmafObjectSegment { samples, prft });
+        segments_out.push(CmafObjectSegment {
+            samples,
+            prft,
+            event_messages,
+        });
     }
 
     // composition time offset (B フレーム) は本実装の対応範囲外である。0 でない sample を
@@ -1512,6 +1530,92 @@ fn parse_segment_prft(
         Some(reason) => CmafSegmentPrft::Invalid(reason),
         None => CmafSegmentPrft::None,
     }
+}
+
+/// 1 組の moof より前にある Event Message Box (`emsg`) を解析する
+///
+/// ISO/IEC 23009-1:2022 の Event Message Box を [`EventMessage::decode_box`] で解析し、
+/// 出現順に返す。1 つの組に複数の `emsg` を置ける。次の場合はその box を解析できず、
+/// 呼び出し側が英語の警告を残して media の受理を続ける。
+///
+/// - `emsg` の decode に失敗した (version 不正、NUL 終端や UTF-8 不正、固定フィールドの
+///   途中切れ、box size が FullBox header より小さいなど)
+/// - moof より前のトップレベル box の header や size が読めない
+///
+/// `emsg` の box の枠が正しく読める場合は、その box の decode に失敗しても警告を残して
+/// 次の box を読み続ける。トップレベル box の枠が壊れている場合 (header や size が不正、
+/// size が moof の位置を超える) は、後続の box も位置を決められないため走査を打ち切る。
+/// この場合は media 側の分割も同じ枠を使うため Object は従来どおり破棄される。
+fn parse_segment_event_messages(segment: &[u8], moof_offset: usize) -> Vec<EventMessage> {
+    let mut event_messages = Vec::new();
+    let mut offset = 0usize;
+    while offset < moof_offset {
+        let (header, header_len) = match BoxHeader::decode(&segment[offset..moof_offset]) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to read a top-level box before a cmaf moof box while looking for emsg boxes: {e}"
+                );
+                break;
+            }
+        };
+        let size = match usize::try_from(header.box_size.get()) {
+            Ok(size) => size,
+            Err(_) => {
+                tracing::warn!(
+                    "A top-level box size before a cmaf moof box exceeds usize::MAX while looking for emsg boxes"
+                );
+                break;
+            }
+        };
+        if size < header_len {
+            tracing::warn!(
+                "A top-level box size before a cmaf moof box is smaller than its box header while looking for emsg boxes (box_size={}, header_len={})",
+                size,
+                header_len
+            );
+            break;
+        }
+        let Some(end) = offset.checked_add(size) else {
+            tracing::warn!(
+                "A top-level box offset before a cmaf moof box overflows while looking for emsg boxes"
+            );
+            break;
+        };
+        if end > moof_offset {
+            tracing::warn!(
+                "A top-level box size before a cmaf moof box exceeds the moof offset while looking for emsg boxes (offset={}, box_size={}, moof_offset={})",
+                offset,
+                size,
+                moof_offset
+            );
+            break;
+        }
+        if header.box_type == BoxType::Normal(*b"emsg") {
+            match EventMessage::decode_box(&segment[offset..end]) {
+                Ok((message, consumed)) => {
+                    if consumed == size {
+                        event_messages.push(message);
+                    } else {
+                        tracing::warn!(
+                            "Discarding an emsg box whose decoded size does not match its box size (decoded={}, box_size={})",
+                            consumed,
+                            size
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Discarding a malformed emsg box in a cmaf object (offset={}, size={}): {e}",
+                        offset,
+                        size
+                    );
+                }
+            }
+        }
+        offset = end;
+    }
+    event_messages
 }
 
 /// cmaf の Object payload を moof + mdat の組ごとの範囲に分割する
@@ -3066,6 +3170,7 @@ mod cmaf_object_tests {
 
     use super::test_support::*;
     use super::*;
+    use moq_codec::emsg::EventMessagePresentationTime;
     use shiguredo_mp4::TrackKind;
     use shiguredo_mp4::boxes::MoovBox;
 
@@ -3083,6 +3188,26 @@ mod cmaf_object_tests {
             decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
                 .expect("テスト用の cmaf の track を組み立てられること"),
         )
+    }
+
+    /// テスト用の Event Message Box (`emsg`) を作る
+    fn event_message(
+        scheme_id_uri: &str,
+        value: &str,
+        id: u32,
+        presentation_time: EventMessagePresentationTime,
+        message_data: &[u8],
+    ) -> EventMessage {
+        EventMessage {
+            flags: 0,
+            scheme_id_uri: scheme_id_uri.to_string(),
+            value: value.to_string(),
+            timescale: TIMESCALE,
+            presentation_time,
+            event_duration: SAMPLE_DURATION,
+            id,
+            message_data: message_data.to_vec(),
+        }
     }
 
     /// 複数の CMAF Chunk を持つ Object を分割して demux できること
@@ -3181,6 +3306,149 @@ mod cmaf_object_tests {
                 .all(|sample| sample.wall_clock_us.is_none()),
             "分割と検証の関数は時刻の換算をしないこと"
         );
+    }
+
+    /// moof より前の emsg を組ごとに出現順で取り出すこと
+    ///
+    /// ISO/IEC 23009-1:2022 の Event Message Box は moof の前に置かれ、直後の CMAF Chunk の
+    /// イベントを運ぶ。1 つの組に複数の emsg を置け、複数の組がある Object ではそれぞれの
+    /// 組へ割り当てる。emsg が無い組は空のままにする。
+    #[test]
+    fn emsg_boxes_are_parsed_in_order_for_each_segment() {
+        let entry = vp8_sample_entry();
+        let (init, chunks) =
+            build_init_and_chunks_with_entry(&entry, &[(true, KEYFRAME), (false, DELTA)]);
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を解析できること"),
+        );
+        let first = event_message(
+            "urn:example:first",
+            "",
+            1,
+            EventMessagePresentationTime::Delta(1_500),
+            b"first-data",
+        );
+        let second = event_message(
+            "urn:example:second",
+            "value",
+            2,
+            EventMessagePresentationTime::Absolute(2_500),
+            b"second-data",
+        );
+        let third = event_message(
+            "urn:example:third",
+            "",
+            3,
+            EventMessagePresentationTime::Delta(3_500),
+            &[],
+        );
+        let mut payload = first
+            .encode_box()
+            .expect("1 つ目の emsg を組み立てられること");
+        payload.extend_from_slice(&chunks[0]);
+        payload.extend_from_slice(
+            &second
+                .encode_box()
+                .expect("2 つ目の emsg を組み立てられること"),
+        );
+        payload.extend_from_slice(
+            &third
+                .encode_box()
+                .expect("3 つ目の emsg を組み立てられること"),
+        );
+        payload.extend_from_slice(&chunks[1]);
+
+        let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+        let segments = expect_segments(receiver.accept_object(0, &payload));
+        assert_eq!(segments.len(), 2, "2 つの CMAF Chunk に分割すること");
+        assert_eq!(
+            segments[0].event_messages,
+            vec![first],
+            "1 つ目の組は直後の moof の emsg だけを持つこと"
+        );
+        assert_eq!(
+            segments[1].event_messages,
+            vec![second, third],
+            "2 つ目の組は 2 つの emsg を出現順に持つこと"
+        );
+        assert_eq!(segments[0].samples[0].data, KEYFRAME);
+        assert_eq!(segments[1].samples[0].data, DELTA);
+        assert_eq!(segments[0].prft, CmafSegmentPrft::None);
+        assert_eq!(segments[1].prft, CmafSegmentPrft::None);
+
+        // emsg が無い Object では event_messages は空のままである
+        let mut plain_receiver = CmafObjectReceiver::new(track);
+        let plain_segments = expect_segments(plain_receiver.accept_object(0, &chunks[0]));
+        assert!(
+            plain_segments[0].event_messages.is_empty(),
+            "emsg が無い組は event_messages を空にすること"
+        );
+    }
+
+    /// 不正な emsg をその box だけ読み飛ばし、media と他の emsg を壊さないこと
+    ///
+    /// version 不正など decode に失敗する emsg と、box size が FullBox header より小さい
+    /// emsg を正常な emsg の間に置いても、sample と後続の正常な emsg は残る。警告ログは出るが
+    /// Object は受理される。
+    #[test]
+    fn malformed_emsg_is_skipped_without_affecting_media_or_later_events() {
+        let entry = vp8_sample_entry();
+        let (init, chunks) = build_init_and_chunks_with_entry(&entry, &[(true, KEYFRAME)]);
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を解析できること"),
+        );
+        let first = event_message(
+            "urn:example:first",
+            "",
+            1,
+            EventMessagePresentationTime::Delta(1_500),
+            b"first-data",
+        );
+        let last = event_message(
+            "urn:example:last",
+            "value",
+            2,
+            EventMessagePresentationTime::Absolute(2_500),
+            b"last-data",
+        );
+        // version を 2 に壊した emsg (box の size と枠は正しい)
+        let mut invalid_version = event_message(
+            "urn:example:invalid",
+            "",
+            3,
+            EventMessagePresentationTime::Delta(0),
+            &[],
+        )
+        .encode_box()
+        .expect("壊す前の emsg を組み立てられること");
+        invalid_version[8] = 2;
+        // size を box header と同じ 8 バイトにした emsg (FullBox header より小さい)
+        let mut invalid_size = 8u32.to_be_bytes().to_vec();
+        invalid_size.extend_from_slice(b"emsg");
+
+        let mut payload = first
+            .encode_box()
+            .expect("1 つ目の emsg を組み立てられること");
+        payload.extend_from_slice(&invalid_version);
+        payload.extend_from_slice(&invalid_size);
+        payload.extend_from_slice(
+            &last
+                .encode_box()
+                .expect("2 つ目の emsg を組み立てられること"),
+        );
+        payload.extend_from_slice(&chunks[0]);
+
+        let mut receiver = CmafObjectReceiver::new(track);
+        let segments = expect_segments(receiver.accept_object(0, &payload));
+        assert_eq!(segments[0].event_messages, vec![first, last]);
+        assert_eq!(
+            segments[0].samples.len(),
+            1,
+            "不正な emsg で sample を失わないこと"
+        );
+        assert_eq!(segments[0].samples[0].data, KEYFRAME);
     }
 
     /// moof + mdat の組を持たない Object を破棄すること

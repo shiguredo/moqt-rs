@@ -17,7 +17,14 @@
 //! 開始 Group ID は catalog の track object には含まれないため、呼び出し側が
 //! [`VariantTrack`](crate::msf::variant::VariantTrack) として渡す (§4.3 は alternate group 内の全 track の開始
 //! Group ID が同一であることを MUST とする)。
+//!
+//! CMSF-02 §3.6 は cmaf の `keyframeSpacing` が Group 内の MOQT Object 数であることと、
+//! 各 Group がちょうどその数の Object を持つことを MUST とする。
+//! [`validate_multi_variant_packaging`] は入力メタデータの Group ごとの Object 数でこれを
+//! 検証する。altGroup 内の全 Object の media duration の一致は入力メタデータにもカタログにも
+//! 現れないため検証しない。
 
+use alloc::format;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -70,6 +77,9 @@ pub struct VariantObject {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantPackaging {
     /// カタログの `keyframeSpacing` (§5.2.46)
+    ///
+    /// cmaf では Group 内の MOQT Object 数であり、フレーム数ではない
+    /// (draft-ietf-moq-cmsf-02 §3.6 (Multi-variant track switching))。
     pub keyframe_spacing: Option<u64>,
     /// この variant の開始 Group ID
     pub start_group_id: u64,
@@ -79,16 +89,22 @@ pub struct VariantPackaging {
 
 /// multi-variant publisher の packaging を検証する
 ///
-/// §4.3 の MUST のうち、入力のメタデータだけで判定できる次を検証する。
+/// §4.3 の MUST と、cmaf packaging に適用される CMSF-02 §3.6 の MUST のうち、入力の
+/// メタデータだけで判定できる次を検証する。
 ///
-/// - 全 variant が `keyframeSpacing` を持つ
+/// - 全 variant が 1 以上の `keyframeSpacing` を持つ
 /// - 全 variant の開始 Group ID が同一
 /// - 各 variant の Group ID が開始 ID から 1 ずつ増える
 /// - 各 Group の先頭 Object がキーフレームで、キーフレームは 1 Group に 1 つだけ
+/// - 各 Group の Object 数が `keyframeSpacing` と一致する (CMSF-02 §3.6)
 ///
 /// Object 境界の time-alignment は variant ごとの encoder 出力に依存するため検証しない。
-/// また、§4.3 は keyframe 間隔が異なる場合の MUST であり、単一 variant や共通の catalog
-/// 検証には適用しない。
+/// altGroup 内の全 Object の media duration が同じであること (CMSF-02 §3.6) も検証しない。
+/// [`VariantObject`] は media duration を持たず、カタログにも Object ごとの media duration は
+/// 現れないためである。また、§4.3 は keyframe 間隔が異なる場合の MUST であり、単一 variant や
+/// 共通の catalog 検証には適用しない。catalog の検証では altGroup の存在だけを根拠に
+/// `keyframeSpacing` を必須にしない (multi-variant switching を使う publisher かどうかは
+/// catalog だけでは判定できない)。
 pub fn validate_multi_variant_packaging(variants: &[VariantPackaging]) -> Result<(), MessageError> {
     let Some(first) = variants.first() else {
         return Err(MessageError::InvalidCatalog(
@@ -101,6 +117,11 @@ pub fn validate_multi_variant_packaging(variants: &[VariantPackaging]) -> Result
                 "every variant MUST specify keyframeSpacing".to_string(),
             ));
         }
+        if variant.keyframe_spacing == Some(0) {
+            return Err(MessageError::InvalidCatalog(
+                "keyframeSpacing MUST be greater than 0".to_string(),
+            ));
+        }
         if variant.start_group_id != first.start_group_id {
             return Err(MessageError::InvalidCatalog(
                 "all variants in an alternate group MUST share the same start group ID".to_string(),
@@ -109,12 +130,22 @@ pub fn validate_multi_variant_packaging(variants: &[VariantPackaging]) -> Result
     }
 
     for variant in variants {
+        let spacing = variant
+            .keyframe_spacing
+            .expect("keyframeSpacing was checked above");
         let mut expected_group_id = variant.start_group_id;
         let mut current_group = None;
         let mut keyframes_in_group = 0_usize;
+        let mut objects_in_group = 0_u64;
         for object in &variant.objects {
             if current_group != Some(object.group_id) {
                 if let Some(previous) = current_group {
+                    if objects_in_group != spacing {
+                        return Err(MessageError::InvalidCatalog(format!(
+                            "each group MUST contain exactly keyframeSpacing objects \
+                             (group={previous}, keyframeSpacing={spacing}, objects={objects_in_group})"
+                        )));
+                    }
                     if object.group_id != previous + 1 {
                         return Err(MessageError::InvalidCatalog(
                             "group IDs in a variant MUST increase by 1".to_string(),
@@ -127,6 +158,7 @@ pub fn validate_multi_variant_packaging(variants: &[VariantPackaging]) -> Result
                 }
                 current_group = Some(object.group_id);
                 keyframes_in_group = 0;
+                objects_in_group = 0;
                 if !object.is_keyframe {
                     return Err(MessageError::InvalidCatalog(
                         "the first object of every group MUST be a keyframe".to_string(),
@@ -141,7 +173,16 @@ pub fn validate_multi_variant_packaging(variants: &[VariantPackaging]) -> Result
                     ));
                 }
             }
+            objects_in_group += 1;
             expected_group_id = object.group_id;
+        }
+        if let Some(group) = current_group
+            && objects_in_group != spacing
+        {
+            return Err(MessageError::InvalidCatalog(format!(
+                "each group MUST contain exactly keyframeSpacing objects \
+                 (group={group}, keyframeSpacing={spacing}, objects={objects_in_group})"
+            )));
         }
     }
     Ok(())
@@ -331,12 +372,13 @@ mod tests {
 
     fn valid_variant(start_group_id: u64) -> VariantPackaging {
         VariantPackaging {
-            keyframe_spacing: Some(30),
+            keyframe_spacing: Some(2),
             start_group_id,
             objects: vec![
                 object(start_group_id, 0, true),
                 object(start_group_id, 1, false),
                 object(start_group_id + 1, 0, true),
+                object(start_group_id + 1, 1, false),
             ],
         }
     }
@@ -388,11 +430,33 @@ mod tests {
     #[test]
     fn rejects_group_id_gap() {
         let variant = VariantPackaging {
-            keyframe_spacing: Some(30),
+            keyframe_spacing: Some(1),
             start_group_id: 100,
             objects: vec![object(100, 0, true), object(102, 0, true)],
         };
         assert!(validate_multi_variant_packaging(&[variant]).is_err());
+    }
+
+    #[test]
+    fn rejects_group_object_count_mismatch() {
+        let mut variant = valid_variant(100);
+        variant.keyframe_spacing = Some(3);
+        let error = validate_multi_variant_packaging(&[variant])
+            .expect_err("Group 内の Object 数が keyframeSpacing と異なること");
+        assert!(
+            error.to_string().contains("keyframeSpacing"),
+            "keyframeSpacing との不一致として分かること: {error}"
+        );
+    }
+
+    #[test]
+    fn rejects_zero_keyframe_spacing() {
+        let mut variant = valid_variant(100);
+        variant.keyframe_spacing = Some(0);
+        assert!(
+            validate_multi_variant_packaging(&[variant]).is_err(),
+            "keyframeSpacing 0 は Group の Object 数と一致しないこと"
+        );
     }
 
     fn variant<'a>(track: &'a MsfTrack, start_group_id: u64) -> VariantTrack<'a> {

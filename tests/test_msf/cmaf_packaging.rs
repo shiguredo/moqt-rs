@@ -1025,7 +1025,10 @@ fn cmaf_alt_group_tracks_must_use_same_stream_mapping() {
     MsfCatalogDocument::decode(json, shiguredo_moqt::msf::MsfCompression::None)
         .expect("altGroup 内で streamMapping が一致するカタログを受理すること");
 
-    // キーがない track 同士は既定の group として一致すること
+    // キーがない track 同士は既定の group として一致すること。また、cmaf の altGroup が
+    // 複数 track でも、multi-variant switching を使わない catalog は keyframeSpacing を
+    // 省略できる (CMSF-02 §3.6 は multi-variant switching を使う publisher にだけ
+    // keyframeSpacing を要求する)
     let json = br#"{
             "version": "draft-02",
             "tracks": [
@@ -1088,6 +1091,67 @@ fn cmaf_emsg_roundtrip() {
     let decoded = MsfCatalogDocument::decode(&encoded, shiguredo_moqt::msf::MsfCompression::None)
         .expect("encode した emsg 付きカタログを decode できること");
     assert_eq!(decoded, doc, "emsg を含む cmaf カタログが往復すること");
+}
+
+#[test]
+fn cmsf_emsg_matches_event_message_boxes() {
+    // draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): schemeIdUri は完全一致で、
+    // value が無い宣言は任意の value に一致する。Some("") は値が空の Event Message box だけに
+    // 一致し、通常の value は完全一致する。
+    let any_value = CmsfEmsg {
+        scheme_id_uri: "urn:example:any".to_string(),
+        value: None,
+    };
+    assert!(
+        any_value.matches("urn:example:any", "x"),
+        "value が無い宣言は任意の値に一致すること"
+    );
+    assert!(
+        any_value.matches("urn:example:any", ""),
+        "value が無い宣言は空の値にも一致すること"
+    );
+    assert!(
+        !any_value.matches("urn:example:other", "x"),
+        "schemeIdUri が異なる Event Message box に一致しないこと"
+    );
+    assert!(
+        !any_value.matches("URN:EXAMPLE:ANY", "x"),
+        "schemeIdUri は大文字小文字を区別して完全一致すること"
+    );
+
+    let empty = CmsfEmsg {
+        scheme_id_uri: "urn:example:empty".to_string(),
+        value: Some(String::new()),
+    };
+    assert!(
+        empty.matches("urn:example:empty", ""),
+        "Some(\"\") は値が空の Event Message box に一致すること"
+    );
+    assert!(
+        !empty.matches("urn:example:empty", "x"),
+        "Some(\"\") は値がある Event Message box に一致しないこと"
+    );
+
+    let exact = CmsfEmsg {
+        scheme_id_uri: "urn:example:ad".to_string(),
+        value: Some("v".to_string()),
+    };
+    assert!(
+        exact.matches("urn:example:ad", "v"),
+        "通常の value は完全一致すること"
+    );
+    assert!(
+        !exact.matches("urn:example:ad", "w"),
+        "通常の value は異なる値に一致しないこと"
+    );
+    assert!(
+        !exact.matches("urn:example:ad", ""),
+        "通常の value は空の値に一致しないこと"
+    );
+    assert!(
+        !exact.matches("urn:example:other", "v"),
+        "schemeIdUri が異なる Event Message box に一致しないこと"
+    );
 }
 
 #[test]

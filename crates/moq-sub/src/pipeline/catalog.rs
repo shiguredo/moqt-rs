@@ -14,6 +14,11 @@ pub(super) struct CatalogResolution {
     pub(super) video_latency: Option<SubscribedTrackLatency>,
     /// 解決した音声 track の targetLatency の決定に使う情報
     pub(super) audio_latency: Option<SubscribedTrackLatency>,
+    /// 選択した映像 track に対応する SAP Type timeline track
+    ///
+    /// 映像 track を選択できた場合だけ選ぶ。timeline track の namespace 解決に失敗した
+    /// 場合は警告を出して `None` にする (映像 / 音声の購読は止めない)。
+    pub(super) sap_timeline: Option<SapTimelineInfo>,
 }
 
 /// カタログが届くまで待つ上限
@@ -262,6 +267,9 @@ pub(super) async fn receive_catalog(
     // codec の文字列は draft-ietf-moq-msf-02 §5.2.19 (Codec) が定める RFC 6381 の表記である。
     // デコードできない codec を購読すると、録画中でも再生時にデコーダを生成できずに失敗する。
     let (audio, audio_latency) = select_audio_info(catalog, &catalog_namespace, clear_keys);
+    // SAP Type timeline は選択した映像 track に対応するものだけを選ぶ。映像 track が
+    // 選ばれていない場合は購読しない。
+    let sap_timeline = select_sap_timeline_for_video(catalog, video.as_ref(), &catalog_namespace);
     if video.is_none() && audio.is_none() {
         return Err(Error::Other(
             "no usable tracks found in catalog (expected av01/avc1/hvc1/hev1/opus/mp4a)"
@@ -274,7 +282,51 @@ pub(super) async fn receive_catalog(
         audio,
         video_latency,
         audio_latency,
+        sap_timeline,
     })
+}
+
+/// 選択した映像 track に対応する SAP Type timeline track をカタログから選ぶ
+///
+/// draft-ietf-moq-cmsf-02 §3.8.1 (SAP Type timeline): timeline track は `packaging` が
+/// `eventtimeline`、`eventType` が `CMSF_SAP_TYPE_EVENT_TYPE`、`depends` に対象の media
+/// track 名をちょうど 1 要素持つ。選択規則は
+/// [`select_sap_type_timeline_track`] が担い、ここでは namespace の解決と、解決できない
+/// track を警告付きで除外する処理を行う。timeline を購読できなくても映像 / 音声の再生は
+/// 止めない。
+pub(super) fn select_sap_timeline_info(
+    catalog: &MsfCatalog,
+    media_track_name: &str,
+    inherited_namespace: &TrackNamespace,
+) -> Option<SapTimelineInfo> {
+    let track = select_sap_type_timeline_track(catalog, media_track_name)?;
+    let namespace = match resolve_track_namespace(track, inherited_namespace) {
+        Ok(namespace) => namespace,
+        Err(e) => {
+            tracing::warn!(
+                "Not subscribing to the SAP type timeline track {:?}: failed to resolve its track namespace: {e}",
+                track.name
+            );
+            return None;
+        }
+    };
+    Some(SapTimelineInfo {
+        namespace,
+        track_name: track.name.clone(),
+    })
+}
+
+/// 選択した映像 track に対応する SAP Type timeline track を選ぶ
+///
+/// 映像 track が選択されていない場合は timeline を購読しない。呼び出し側は、選択した
+/// 映像 track が確定したあとにこの関数を呼ぶ。
+pub(super) fn select_sap_timeline_for_video(
+    catalog: &MsfCatalog,
+    video: Option<&VideoTrackInfo>,
+    inherited_namespace: &TrackNamespace,
+) -> Option<SapTimelineInfo> {
+    let video = video?;
+    select_sap_timeline_info(catalog, &video.track_name, inherited_namespace)
 }
 
 /// 破棄する fetch stream の会計を解放し、peer に STOP_SENDING を送出する
@@ -695,6 +747,19 @@ pub(super) fn select_video_info(
     inherited_namespace: &TrackNamespace,
     clear_keys: &[ClearKey],
 ) -> (Option<VideoTrackInfo>, Option<SubscribedTrackLatency>) {
+    select_video_info_excluding(catalog, inherited_namespace, clear_keys, &HashSet::new())
+}
+
+/// 映像の購読候補を、指定した track 名を除いて順に試す
+///
+/// Track Property から初期化データを取得する cmaf の購読で使えなかった候補を除いて
+/// 次の候補を選ぶときに使う。規則は [`select_video_info`] と同じである。
+pub(super) fn select_video_info_excluding(
+    catalog: &MsfCatalog,
+    inherited_namespace: &TrackNamespace,
+    clear_keys: &[ClearKey],
+    excluded: &HashSet<String>,
+) -> (Option<VideoTrackInfo>, Option<SubscribedTrackLatency>) {
     select_media_info(
         catalog,
         TrackRole::Video,
@@ -710,6 +775,7 @@ pub(super) fn select_video_info(
             }
             true
         },
+        excluded,
         "video",
     )
 }
@@ -723,6 +789,19 @@ pub(super) fn select_audio_info(
     catalog: &MsfCatalog,
     inherited_namespace: &TrackNamespace,
     clear_keys: &[ClearKey],
+) -> (Option<AudioTrackInfo>, Option<SubscribedTrackLatency>) {
+    select_audio_info_excluding(catalog, inherited_namespace, clear_keys, &HashSet::new())
+}
+
+/// 音声の購読候補を、指定した track 名を除いて順に試す
+///
+/// Track Property から初期化データを取得する cmaf の購読で使えなかった候補を除いて
+/// 次の候補を選ぶときに使う。規則は [`select_audio_info`] と同じである。
+pub(super) fn select_audio_info_excluding(
+    catalog: &MsfCatalog,
+    inherited_namespace: &TrackNamespace,
+    clear_keys: &[ClearKey],
+    excluded: &HashSet<String>,
 ) -> (Option<AudioTrackInfo>, Option<SubscribedTrackLatency>) {
     select_media_info(
         catalog,
@@ -749,6 +828,7 @@ pub(super) fn select_audio_info(
             }
             true
         },
+        excluded,
         "audio",
     )
 }
@@ -764,9 +844,13 @@ pub(super) fn select_media_info<T>(
     supported: impl Fn(&str) -> bool,
     mut resolve: impl FnMut(&MsfTrack) -> Result<Option<T>>,
     mut accept: impl FnMut(&MsfTrack, &T) -> bool,
+    excluded: &HashSet<String>,
     kind: &str,
 ) -> (Option<T>, Option<SubscribedTrackLatency>) {
     for track in select_track_candidates(catalog, role, supported) {
+        if excluded.contains(&track.name) {
+            continue;
+        }
         let latency = SubscribedTrackLatency {
             render_group: track.render_group,
             target_latency: track.target_latency,
@@ -799,41 +883,61 @@ pub(super) fn extract_video_info(
         .clone()
         .ok_or_else(|| Error::Other("catalog video track missing codec".to_string()))?;
     let fps = track.framerate.unwrap_or(30.0);
-    // locmaf / cmaf の track は initRef から CMAF Header を得る。取得できない locmaf は
-    // 購読対象から外し (draft-einarsson-moq-locmaf-02 §5 / §6)、cmaf はエラーを返して
-    // 呼び出し側が次の候補へ進む (draft-ietf-moq-cmsf-02 §3.1)
-    let Some(ResolvedMediaInit {
-        packaging,
-        init,
-        protection,
-    }) = resolve_media_init(track, catalog, TrackRole::Video, &codec, clear_keys)?
-    else {
-        return Ok(None);
+    // cmaf の track-property の initRef は、購読の確立後に SUBSCRIBE_OK の Track Property から
+    // CMAF Header を取得する。それ以外は従来どおりカタログの initData から解決する
+    // (draft-ietf-moq-cmsf-02 §3.1 (Initialization data))。
+    let deferred_init = deferred_cmaf_init(track, catalog, TrackRole::Video)?;
+    let (packaging, init, protection) = if deferred_init.is_some() {
+        (track.packaging, None, ResolvedProtection::unprotected())
+    } else {
+        // locmaf / cmaf の track は initRef から CMAF Header を得る。取得できない locmaf は
+        // 購読対象から外し (draft-einarsson-moq-locmaf-02 §5 / §6)、cmaf はエラーを返して
+        // 呼び出し側が次の候補へ進む (draft-ietf-moq-cmsf-02 §3.1)
+        let Some(ResolvedMediaInit {
+            packaging,
+            init,
+            protection,
+        }) = resolve_media_init(track, catalog, TrackRole::Video, &codec, clear_keys)?
+        else {
+            return Ok(None);
+        };
+        (packaging, init, protection)
     };
     // MSF-02 §5.2.27 / §5.2.28 (Width / Height) は SHOULD であり、catalog に無い track も
     // ある。cmaf / locmaf は CMAF Header の visual sample entry が解像度を持つため、catalog
-    // に無い分をそこから補う。両方に無い track だけをエラーにする。
+    // に無い分をそこから補う。track-property の cmaf は購読後に取得するので、ここでは
+    // 仮の 0 を入れておき、resolve 後に解像度を反映する。両方に無い track だけをエラーにする。
     let init_resolution = init
         .as_ref()
         .and_then(|track| track.sample_entry().video_resolution());
-    let width = track
-        .width
-        .or(init_resolution.map(|(width, _)| u64::from(width)))
-        .ok_or_else(|| {
-            Error::Other(
+    let width = match (
+        track.width,
+        init_resolution.map(|(width, _)| u64::from(width)),
+    ) {
+        (Some(width), _) => width,
+        (None, Some(width)) => width,
+        (None, None) if deferred_init.is_some() => 0,
+        (None, None) => {
+            return Err(Error::Other(
                 "video track missing width: not set in the catalog and not available from the init segment"
                     .to_string(),
-            )
-        })?;
-    let height = track
-        .height
-        .or(init_resolution.map(|(_, height)| u64::from(height)))
-        .ok_or_else(|| {
-            Error::Other(
+            ));
+        }
+    };
+    let height = match (
+        track.height,
+        init_resolution.map(|(_, height)| u64::from(height)),
+    ) {
+        (Some(height), _) => height,
+        (None, Some(height)) => height,
+        (None, None) if deferred_init.is_some() => 0,
+        (None, None) => {
+            return Err(Error::Other(
                 "video track missing height: not set in the catalog and not available from the init segment"
                     .to_string(),
-            )
-        })?;
+            ));
+        }
+    };
     let width = u32::try_from(width)
         .map_err(|_| Error::Other("catalog track width is out of u32 range".to_string()))?;
     let height = u32::try_from(height)
@@ -869,6 +973,7 @@ pub(super) fn extract_video_info(
         init,
         protected: protection.protected,
         decryption: protection.decryption,
+        deferred_init,
     }))
 }
 
@@ -878,22 +983,21 @@ pub(super) fn extract_audio_info(
     catalog: &MsfCatalog,
     clear_keys: &[ClearKey],
 ) -> Result<Option<AudioTrackInfo>> {
-    // cmaf の音声は group の stream mapping だけに対応する。object では Object ごとに
-    // 別の Subgroup で届き、現在の音声配送経路は到着順の入れ替わりを回復できないため、
-    // 誤って再生せず購読対象から外す。
-    if matches!(track.packaging, MsfPackaging::Cmaf)
-        && track.stream_mapping().map_err(|e| {
-            Error::Other(format!(
-                "catalog audio track {:?} has an invalid streamMapping: {e}",
-                track.name
-            ))
-        })? == Some(StreamMapping::Object)
-    {
-        return Err(Error::Other(format!(
-            "catalog audio track {:?} uses streamMapping=object, which this subscriber does not support yet",
-            track.name
-        )));
-    }
+    // cmaf の音声は group / object の両方の stream mapping に対応する。object では
+    // 1 Object が Object ID と等しい Subgroup ID の独立した Subgroup で届くため、購読で
+    // 共有する並べ替え状態へ流す (draft-ietf-moq-cmsf-02 §3.5 (Stream mapping))。
+    let stream_mapping = match track.packaging {
+        MsfPackaging::Cmaf => track
+            .stream_mapping()
+            .map_err(|e| {
+                Error::Other(format!(
+                    "catalog audio track {:?} has an invalid streamMapping: {e}",
+                    track.name
+                ))
+            })?
+            .unwrap_or(StreamMapping::Group),
+        _ => StreamMapping::Group,
+    };
     let codec = track
         .codec
         .clone()
@@ -908,30 +1012,28 @@ pub(super) fn extract_audio_info(
         .channel_config
         .clone()
         .ok_or_else(|| Error::Other("catalog audio track missing channelConfig".to_string()))?;
-    let Some(ResolvedMediaInit {
-        packaging,
-        init,
-        protection,
-    }) = resolve_media_init(track, catalog, TrackRole::Audio, &codec, clear_keys)?
-    else {
-        return Ok(None);
+    // cmaf の track-property の initRef は、購読の確立後に SUBSCRIBE_OK の Track Property から
+    // CMAF Header を取得する。それ以外は従来どおりカタログの initData から解決する
+    // (draft-ietf-moq-cmsf-02 §3.1 (Initialization data))。
+    let deferred_init = deferred_cmaf_init(track, catalog, TrackRole::Audio)?;
+    let (packaging, init, protection) = if deferred_init.is_some() {
+        (track.packaging, None, ResolvedProtection::unprotected())
+    } else {
+        let Some(ResolvedMediaInit {
+            packaging,
+            init,
+            protection,
+        }) = resolve_media_init(track, catalog, TrackRole::Audio, &codec, clear_keys)?
+        else {
+            return Ok(None);
+        };
+        (packaging, init, protection)
     };
     // locmaf / cmaf の Opus track は、catalog の samplerate / channelConfig と dOps から
-    // 作った OpusHead の整合を起動時に確かめる (LOC 経路の validate_audio_config と同じ規則)
-    if let Some(init) = init.as_ref()
-        && decoder::is_opus_codec(&codec)
-        && let Some(head) = init.opus_head()
-    {
-        let channels = match channel_config.as_str() {
-            "1" => Some(1u8),
-            "2" => Some(2u8),
-            _ => None,
-        };
-        if let Some(channels) = channels {
-            for warning in validate_audio_config(head, samplerate, channels) {
-                tracing::warn!("{warning}");
-            }
-        }
+    // 作った OpusHead の整合を確かめる (LOC 経路の validate_audio_config と同じ規則)。
+    // track-property の cmaf は購読後の resolve でも同じ検証を行う。
+    if deferred_init.is_none() {
+        validate_audio_init_against_catalog(&codec, samplerate, &channel_config, init.as_deref());
     }
     Ok(Some(AudioTrackInfo {
         namespace: resolve_track_namespace(track, inherited_namespace)?,
@@ -940,10 +1042,162 @@ pub(super) fn extract_audio_info(
         samplerate,
         channel_config,
         packaging,
+        stream_mapping,
         init,
         protected: protection.protected,
         decryption: protection.decryption,
+        deferred_init,
     }))
+}
+
+/// cmaf の track-property initData から購読後に CMAF Header を取得する予定を返す
+///
+/// `Ok(None)` は track-property を指していない (inline は従来の経路で解決する) ことを
+/// 表す。track-property を指す場合は role に対応する Track Property の type を返す。
+fn deferred_cmaf_init(
+    track: &MsfTrack,
+    catalog: &MsfCatalog,
+    role: TrackRole,
+) -> Result<Option<DeferredCmafInit>> {
+    if !matches!(track.packaging, MsfPackaging::Cmaf) {
+        return Ok(None);
+    }
+    let Some(init_ref) = track.init_ref.as_deref() else {
+        // initRef の欠如は従来の resolve がエラーにする
+        return Ok(None);
+    };
+    let Some(entry) = catalog
+        .init_data_list
+        .iter()
+        .find(|entry| entry.id == init_ref)
+    else {
+        // initRef の解決失敗は従来の resolve がエラーにする
+        return Ok(None);
+    };
+    if entry.kind != MsfInitDataKind::TrackProperty {
+        return Ok(None);
+    }
+    let expected = match track.role.as_deref() {
+        Some("video") if role == TrackRole::Video => PROP_VIDEO_CONFIG,
+        Some("audio") if role == TrackRole::Audio => PROP_AUDIO_CONFIG,
+        other => {
+            return Err(Error::Other(format!(
+                "the cmaf track {:?} with role {other:?} MUST use an inline initDataList entry, but {init_ref:?} is a track-property entry",
+                track.name
+            )));
+        }
+    };
+    let Some(property_type) = init_data_property_type(entry) else {
+        return Err(Error::Other(format!(
+            "the cmaf track {:?} references {init_ref:?} whose track-property data is not a valid property type",
+            track.name
+        )));
+    };
+    if property_type != expected {
+        return Err(Error::Other(format!(
+            "the cmaf track {:?} with role {:?} MUST reference the Track property type 0x{expected:02X}, but {init_ref:?} uses 0x{property_type:02X}",
+            track.name, track.role
+        )));
+    }
+    Ok(Some(DeferredCmafInit {
+        property_type,
+        track: track.clone(),
+    }))
+}
+
+/// track-property の initDataList entry の `data` から property type を読む
+///
+/// draft-ietf-moq-msf-02 §5.1.7 (Initialization Data List) の `0x` + 1〜16 桁の hex 表記で、
+/// 2^62 - 1 以下に限る。
+fn init_data_property_type(entry: &MsfInitData) -> Option<u64> {
+    let hex = entry.data.strip_prefix("0x")?;
+    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u64::from_str_radix(hex, 16).ok()?;
+    (value < (1_u64 << 62)).then_some(value)
+}
+
+/// Opus の CMAF Header が catalog の samplerate / channelConfig と整合するか確かめる
+///
+/// 再生のデコーダは catalog の値だけを使って構成するため、CMAF Header の dOps と
+/// catalog の値が食い違う場合は警告だけを出して購読を続ける (LOC 経路と同じ方針)。
+pub(super) fn validate_audio_init_against_catalog(
+    codec: &str,
+    samplerate: u32,
+    channel_config: &str,
+    init: Option<&CmafTrack>,
+) {
+    let Some(init) = init else {
+        return;
+    };
+    if !decoder::is_opus_codec(codec) {
+        return;
+    }
+    let Some(head) = init.opus_head() else {
+        return;
+    };
+    let channels = match channel_config {
+        "1" => Some(1u8),
+        "2" => Some(2u8),
+        _ => None,
+    };
+    if let Some(channels) = channels {
+        for warning in validate_audio_config(head, samplerate, channels) {
+            tracing::warn!("{warning}");
+        }
+    }
+}
+
+/// SUBSCRIBE_OK の Track Property から cmaf の CMAF Header を解決し、保護を判定する
+///
+/// `None` は購読対象から外すことを表す。Track Property の欠落・CMAF Header の不正・
+/// 保護判定で購読不可になった場合は、平文として扱わず理由を英語で警告して `None` を返す。
+/// 呼び出し側は購読をキャンセルして次の候補へ進む。
+pub(super) fn resolve_deferred_cmaf_init(
+    deferred: &DeferredCmafInit,
+    property_bytes: Option<&[u8]>,
+    catalog: &MsfCatalog,
+    role: TrackRole,
+    codec: &str,
+    clear_keys: &[ClearKey],
+) -> Option<ResolvedMediaInit> {
+    let kind = match role {
+        TrackRole::Video => "video",
+        TrackRole::Audio => "audio",
+    };
+    let Some(bytes) = property_bytes else {
+        tracing::warn!(
+            "Not subscribing to the cmaf {kind} track {:?}: SUBSCRIBE_OK did not include the required Track Property 0x{:02X}",
+            deferred.track.name,
+            deferred.property_type
+        );
+        return None;
+    };
+    let init = match locmaf::decode_cmaf_init_segment(bytes, role, codec) {
+        Ok(init) => Arc::new(init),
+        Err(e) => {
+            tracing::warn!(
+                "Not subscribing to the cmaf {kind} track {:?}: failed to decode the CMAF Header from Track Property 0x{:02X}: {e}",
+                deferred.track.name,
+                deferred.property_type
+            );
+            return None;
+        }
+    };
+    let protection = resolve_cmaf_protection(&deferred.track, catalog, &init, clear_keys)?;
+    if protection.protected && protection.decryption.is_none() {
+        tracing::warn!(
+            "Skipping the cmaf {kind} track {:?}: its protection cannot be decrypted with the configured ClearKeys",
+            deferred.track.name
+        );
+        return None;
+    }
+    Some(ResolvedMediaInit {
+        packaging: MsfPackaging::Cmaf,
+        init: Some(init),
+        protection,
+    })
 }
 
 /// 購読する track の packaging と CMAF Header の解決結果

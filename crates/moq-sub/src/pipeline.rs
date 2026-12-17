@@ -26,7 +26,7 @@ use shiguredo_moqt::locmaf::LOCMAF_VERSION;
 use shiguredo_moqt::moqt_uri::{ServerUrl, same_session_url};
 use shiguredo_moqt::msf::{CMSF_CLEARKEY_SYSTEM_ID, CMSF_COMMON_SYSTEM_ID};
 // LOC の Video Config プロパティ ID を Track Property から読むために使う。
-use shiguredo_moqt::loc::PROP_VIDEO_CONFIG;
+use shiguredo_moqt::loc::{PROP_AUDIO_CONFIG, PROP_VIDEO_CONFIG};
 // テストのフィクスチャ (URL のパース) だけで使う
 use shiguredo_moqt::loc::LocProperties;
 #[cfg(test)]
@@ -36,8 +36,7 @@ use shiguredo_moqt::moqt_uri::parse_url;
 use shiguredo_moqt::loc::TimestampKind;
 #[cfg(test)]
 use shiguredo_moqt::loc::{
-    LocPropertyValue, PROP_AUDIO_CONFIG, PROP_AUDIO_LEVEL, PROP_TIMESCALE, PROP_TIMESTAMP,
-    PROP_VIDEO_FRAME_MARKING,
+    LocPropertyValue, PROP_AUDIO_LEVEL, PROP_TIMESCALE, PROP_TIMESTAMP, PROP_VIDEO_FRAME_MARKING,
 };
 use shiguredo_moqt::message_parameter::{
     audio_subscribe_parameters, catalog_subscribe_parameters, fetch_range_parameters,
@@ -51,7 +50,7 @@ use shiguredo_moqt::msf::receiver::{
 };
 use shiguredo_moqt::msf::selection::{
     SubscribedTrackLatency, TrackRole, catalog_target_latency_ms, locmaf_init_ref_is_inline,
-    resolve_track_namespace, select_track_candidates,
+    resolve_track_namespace, select_sap_type_timeline_track, select_track_candidates,
 };
 use shiguredo_moqt::pending_subgroup_buffer::{
     DEFAULT_PENDING_SUBGROUP_BUFFER_OPTIONS, PendingNotifyReason, PendingSubgroupBuffer,
@@ -71,11 +70,12 @@ use shiguredo_moqt::video_object_reorder::{
 };
 use shiguredo_moqt::{
     message::ControlMessage, message::Publish, message::common::Location,
-    message::common::TrackNamespace, message_parameter::MessageParameters,
-    msf::MSF_CATALOG_TRACK_NAME, msf::MsfCatalog, msf::MsfCompression, msf::MsfInitDataKind,
-    msf::MsfPackaging, msf::MsfTrack, msf::StreamMapping, name::serialize_namespace,
-    name::serialize_track_name, session::types::DataStreamId, session::types::RequestKind,
-    session::types::SessionEvent, session::types::TerminationReason,
+    message::common::TrackNamespace, message_parameter::MessageParameters, msf::CmsfSapTypeRecord,
+    msf::CmsfSapTypeTimeline, msf::CmsfSapTypeTimelineOutcome, msf::MSF_CATALOG_TRACK_NAME,
+    msf::MsfCatalog, msf::MsfCompression, msf::MsfInitData, msf::MsfInitDataKind,
+    msf::MsfPackaging, msf::MsfTrack, msf::StreamMapping, msf::decode_event_timeline,
+    name::serialize_namespace, name::serialize_track_name, session::types::DataStreamId,
+    session::types::RequestKind, session::types::SessionEvent, session::types::TerminationReason,
     stream::decoder::DecodedFetchEntry, stream::decoder::DecodedSubgroupObject,
     stream::decoder::FetchStreamDecoder, stream::decoder::SubgroupStreamDecoder,
     stream::fetch::FetchHeader, track_properties::TrackProperties,
@@ -294,6 +294,10 @@ struct PipelineState {
     video_alias: Option<u64>,
     /// 音声購読の track alias
     audio_alias: Option<u64>,
+    /// SAP Type timeline 購読の request id
+    sap_timeline_request_id: Option<u64>,
+    /// SAP Type timeline 購読の track alias
+    sap_timeline_alias: Option<u64>,
     /// 映像の復号順の判定 (購読で 1 つ共有する)
     video_decode_order: std::sync::Arc<tokio::sync::Mutex<VideoDecodeOrder>>,
     /// Group の切り替え gate (購読で 1 つ共有する)
@@ -308,6 +312,8 @@ struct PipelineState {
     video: Option<MediaTrackSetup>,
     /// 購読した音声 track の packaging と CMAF Header の情報
     audio: Option<MediaTrackSetup>,
+    /// SAP Type timeline の受信状態
+    sap_timeline_state: std::sync::Arc<std::sync::Mutex<SapTimelineState>>,
     /// SUBSCRIBE_TRACKS で購読する track の一覧
     subscribed_tracks: Vec<(TrackNamespace, Vec<u8>)>,
     /// SUBSCRIBE_TRACKS の request id
