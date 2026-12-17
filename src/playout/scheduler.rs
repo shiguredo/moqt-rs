@@ -14,11 +14,28 @@
 //! マイクロ秒である。moqt-js は秒の浮動小数で計算するが、本実装はマイクロ秒の整数で計算し、
 //! 判定に影響しない 1 マイクロ秒未満の差だけを丸め誤差として許す。
 //!
-//! moqt-js の `src/playout/audioPlayout.ts` (HEAD `6f70370e`) に対応する。moqt-js は出力側の
+//! 時刻基準では、媒体が連続していて予約が途切れていない間は、目標が後ろへ動いても直前の音の
+//! 終端へつなぐ。目標は揺らぎの推定、出力の先行量、基準の遅れ、A/V 同期の補償で動く。動く
+//! たびに穴を空けると、欠けていない音に補間の継ぎ目が入り、数 ms の位相の飛びとして聞こえる。
+//! 足りない深さは時間伸長で戻す (NetEq の PreemptiveExpand と同じ考え方)。穴を空けるのは、
+//! 媒体が実際に欠けたときと、予約が尽きたときだけである。
+//!
+//! 到着が再生より遅い状態が続き、時刻基準の予定を過ぎて届いた音で予約が尽きることが
+//! [`AUDIO_PLAYOUT_STARVATION_US`] のうちに 2 回起きたら、供給不足として扱う。供給不足の間は、
+//! 伸縮の合わせ先を「到着 + 予算 ([`AudioPlayoutInput::delay_us`])」と時刻基準の予定の遅い方
+//! にする。合わせ先より浅い音は圧縮せず、時間伸長で深さを戻す。合わせ先を超えて溜まった分
+//! だけを圧縮する。供給不足の間にまた尽きたときは、次の音を 1 フレーム分
+//! ([`AUDIO_PLAYOUT_STARVATION_RESUME_US`]) だけ深く置く。予定を過ぎて届く音が
+//! [`AUDIO_PLAYOUT_STARVATION_US`] 無ければ解除する。1 回だけの遅着 (停止の後にまとめて
+//! 届く場合を含む) は供給不足にしない。この判定は確定した計画の時刻だけで状態を進め、
+//! 計画を作っただけでは [`AudioPlayoutScheduler::starvations`] を増やさない。
+//!
+//! moqt-js の `src/playout/audioPlayout.ts` (HEAD `2c4bd200`) に対応する。moqt-js は出力側の
 //! `AudioWorklet` が実際の欠落を検出して補間するため、計画に補間の予約位置を持たない。
 //! moqt-rs の出力 (`raw_player`) は FIFO であり、隙間を書き込みの前に材料化しないと後続が
 //! 早く鳴って出力が枯れる。そのため計画には、材料化に使う隙間の全長と、補間してよい長さと、
-//! 予約できなかった前置きの長さを moqt-rs 側の追加情報として持たせる。
+//! 予約できなかった前置きの長さを moqt-rs 側の追加情報として持たせる。この FIFO のための
+//! 追加情報と [`AudioPlayoutScheduler::note_underrun`] が moqt-js との違いである。
 //!
 //! TIMESTAMP が無い音と、時刻の候補を区別できなかった音
 //! ([`AudioPlayoutInput::timestamp_us`] が `None`) は、到着基準でいまの出力の末尾へつなぎ、
@@ -81,6 +98,20 @@ pub const AUDIO_PLAYOUT_STRETCH_MIN_US: i64 = 20_000;
 /// 参照)。
 pub(crate) const AUDIO_PLAYOUT_MAX_LATENESS_US: i64 = 500_000;
 
+/// 供給不足とみなす間隔 (マイクロ秒)
+///
+/// 予定を過ぎて届いた音で予約が尽きることが、この間隔のうちに 2 回起きたら供給不足とみなす。
+/// 予定を過ぎて届く音がこの長さ無ければ解除する。1 回だけの遅着 (停止の後にまとめて届く
+/// 場合を含む) は供給不足にしない。moqt-js の `AUDIO_PLAYOUT_STARVATION_SECONDS` に対応する。
+pub const AUDIO_PLAYOUT_STARVATION_US: i64 = 1_000_000;
+
+/// 供給不足の間に予約が尽きたとき、次の音を書ける最も早い位置より深く置く長さ (マイクロ秒)
+///
+/// Opus の 1 フレーム分 (20 ms) である。補間 1 回がこの分だけ長くなる代わりに、次に届く
+/// までの不足を覆える。時間伸長が成立しない音が続いても、届くたびに尽きることを防ぐ。
+/// moqt-js の `AUDIO_PLAYOUT_STARVATION_RESUME_SECONDS` に対応する。
+pub const AUDIO_PLAYOUT_STARVATION_RESUME_US: i64 = 20_000;
+
 /// 到着基準へ並べ直したとみなす、ずらす幅の下限 (マイクロ秒)
 ///
 /// 予約できる最も早い時刻へずらすだけのとき (出力のバッファが既に到着 + 再生の遅れより
@@ -95,6 +126,14 @@ pub(crate) const AUDIO_PLAYOUT_RESYNC_MIN_JUMP_US: i64 = 10_000;
 /// 0.5 ms は 48 kHz で 24 サンプルである。前の音の終わりが今より過去なら、過去への予約に
 /// なるため揃えない。moqt-js の `AUDIO_PLAYOUT_SNAP_SECONDS` に対応する。
 pub const AUDIO_PLAYOUT_SNAP_US: i64 = 500;
+
+/// 媒体が連続しているとみなす TIMESTAMP の差 (マイクロ秒)
+///
+/// 直前に確定した音の計画上の終端 TIMESTAMP と今回の TIMESTAMP の差がこの値以内なら、同じ
+/// 媒体が連続しているとみなして予約の終端へつなぐ。整数マイクロ秒への丸めだけを許す幅で
+/// あり、moqt-js の `AUDIO_PLAYOUT_CONTIGUOUS_MICROSECONDS` (1 マイクロ秒と 1 µs 未満の
+/// 丸め許容) を、整数マイクロ秒で同じ働きをする 1 マイクロ秒として表す。
+const AUDIO_PLAYOUT_CONTIGUOUS_US: i64 = 1;
 
 /// 補間する隙間の下限 (マイクロ秒)
 ///
@@ -144,7 +183,9 @@ pub struct AudioPlayoutInput {
     /// 共有の時間軸が学習した再生の遅れ (揺らぎから求めた音声の遅れ)
     ///
     /// 並べすぎの上限 ([`AUDIO_PLAYOUT_BACKLOG_US`] を足す相手) に使う。到着基準で鳴らす
-    /// ときの遅れは [`AudioPlayoutInput::arrival_delay_us`] を使う。
+    /// ときの遅れは [`AudioPlayoutInput::arrival_delay_us`] を使う。供給不足の間は、到着
+    /// ([`AudioPlayoutInput::arrival_us`]) にこの値を足した位置を「到着 + 予算」の深さとして
+    /// 伸縮の合わせ先と再開位置の上限に使う。
     pub delay_us: i64,
     /// 到着基準で鳴らすときの再生の遅れ (マイクロ秒)
     ///
@@ -258,33 +299,44 @@ pub enum AudioPlayoutDecision {
         basis: AudioPlayoutBasis,
         /// 波形の周期で詰めてよい長さ (マイクロ秒)。0 なら詰めない
         ///
-        /// 遅れと音の長さの半分とキューの余裕 (直前の音の終わり − (今 +
-        /// [`AUDIO_PLAYOUT_MIN_LEAD_US`])) の最小値であり、キューの余裕が 0 以下のときと、
-        /// 隙間を挟む到着基準の音では 0 である。実際に詰められるかは波形しだいであり、
+        /// 合わせ先からの遅れと音の長さの半分とキューの余裕 (直前の音の終わり − (今 +
+        /// [`AudioPlayoutConfig::min_lead_us`])) の最小値であり、遅れが不感帯未満のとき、
+        /// キューの余裕が 0 以下のとき、隙間を挟む到着基準の音では 0 である。合わせ先は
+        /// 時刻基準では予定の開始時刻、到着基準では到着 + 再生の遅れ、供給不足の間は
+        /// 「到着 + 予算」と予定の遅い方である。実際に詰められるかは波形しだいであり、
         /// 詰めた後に、実際に積んだ長さで [`AudioPlayoutScheduler::commit`] を呼ぶ。
         compress_us: i64,
         /// 到着基準の深さを戻すために伸長してよい長さ (マイクロ秒)。0 なら伸長しない
         ///
-        /// 到着基準で、予定が到着 + 再生の遅れより不感帯以上に前になっているときに要求する。
-        /// 実際に伸ばした後に、伸ばした長さで [`AudioPlayoutScheduler::commit`] を呼ぶ。
+        /// 到着基準では、予定が到着 + 再生の遅れより不感帯以上に前になっているときに要求
+        /// する。時刻基準では、媒体が連続していて目標が後ろへ動いた音と、供給不足の間の音
+        /// だけを対象にし、合わせ先が開始位置より不感帯以上に後ろにあるときに要求する。
+        /// 伸長してよい長さは音の長さと予約の上限までに抑える。実際に伸ばした後に、
+        /// 伸ばした長さで [`AudioPlayoutScheduler::commit`] を呼ぶ。
         expand_us: i64,
         /// 前の音の終わりから今回の開始までの隙間の全長 (マイクロ秒)。0 なら隙間が無い
         ///
         /// 下限でも上限でも切り捨てない。呼び出し側が隙間を必ず材料化する
         /// ([`crate::playout::gap::materialize`]) ために、材料化する長さそのものを返す。
+        /// moqt-js の `totalGapSeconds` に対応する。moqt-js の出力側 (`AudioWorklet`) は
+        /// 実際の欠落を検出して補間するため、予約器が返す隙間を材料化する長さとしてこの
+        /// 値を使わない。moqt-rs は FIFO へ積む前に隙間を材料化するため、この値と補間して
+        /// よい長さ ([`AudioPlayoutDecision::Play::conceal_us`]) を契約に含める。
         total_gap_us: i64,
         /// 隙間のうち、補間してよい長さ (マイクロ秒)。0 なら補間しない
         ///
         /// 予約できる最も早い時刻から今回の開始までを、上限
         /// ([`AUDIO_PLAYOUT_MAX_CONCEAL_US`]) で切った値である。moqt-rs の出力は FIFO
         /// であり、材料化するのは全長 ([`AudioPlayoutDecision::Play::total_gap_us`]) だが、
-        /// 続き音で埋めるのはこの長さまでにする。
+        /// 続き音で埋めるのはこの長さまでにする。隙間の判断と補間を出力側が持つ moqt-js
+        /// には対応する値が無く、moqt-rs 固有である。
         conceal_us: i64,
         /// 隙間のうち、予約できる最も早い時刻より前で補間できない長さ (マイクロ秒)
         ///
         /// 既に過去の分と、未来でも余裕に満たない分を含む。moqt-rs の出力は FIFO であり、
         /// 隙間は先頭から連続して材料化できるため、材料化の置き場所には使わない。計器に
-        /// 残すときだけ使う。
+        /// 残すときだけ使う。moqt-js は予約時に隙間を判定する経路を持たないため、この値も
+        /// moqt-rs 固有である。
         unrecoverable_gap_us: i64,
     },
     /// 並べる音が溜まりすぎている (再生が追いついていない) ため捨てる
@@ -321,6 +373,71 @@ impl Default for AudioPlayoutConfig {
 struct PlayoutAnchor {
     time_us: i64,
     timestamp_us: i64,
+    /// 直前に確定した音の媒体上の終端 (計画の TIMESTAMP + 計画の長さ)
+    ///
+    /// 次の音が続きかどうかの判定に使う。実際に出力へ積んだ長さではなく、計画の長さを
+    /// 足す。伸縮や押し直しで再生位置が動いても、媒体上の終端は計画の TIMESTAMP と長さで
+    /// 決まるためである。
+    end_timestamp_us: i64,
+}
+
+/// 1 つの音に対する供給不足の判定
+///
+/// 確定するまでは予約器の状態を変えず、確定したときにだけ状態と回数を進める。
+#[derive(Debug, Clone, Copy)]
+struct StarvationJudgement {
+    /// 時刻基準の予定を過ぎて届いた音か
+    late: bool,
+    /// 予定を過ぎて届き、予約も尽きていた音か
+    late_underrun: bool,
+    /// この音を供給不足の状態として並べるか
+    starving: bool,
+}
+
+/// 伸縮の量を決める入力 (すべてマイクロ秒)
+#[derive(Debug, Clone, Copy)]
+struct StretchInput {
+    /// 開始位置と合わせ先の差。正なら合わせ先より遅い
+    error_us: i64,
+    /// この差までは波形を加工しない
+    deadband_us: i64,
+    /// 加工する前の音の長さ
+    duration_us: i64,
+    /// 書ける最も早い位置より先に残っている予約の長さ。圧縮で削れる上限
+    slack_us: i64,
+    /// 伸長しても予約の上限を越えない長さ
+    room_us: i64,
+    /// 合わせ先より遅い音を圧縮してよいか
+    may_compress: bool,
+    /// 合わせ先より早い音を伸長してよいか
+    may_expand: bool,
+}
+
+/// 合わせ先との差から、圧縮と伸長の量を決める
+///
+/// 同じ誤差の符号で圧縮と伸長を排他的に選ぶ。圧縮は音の半分と予約の余裕まで、伸長は音の
+/// 長さと予約の上限までに抑える。浅いキューは、停止を挟まずに伸長で深さを戻す。moqt-js の
+/// `planStretch` に対応し、秒の浮動小数の比較をマイクロ秒の整数の比較に置き換える。
+fn plan_stretch(input: StretchInput) -> (i64, i64) {
+    let compress_us =
+        if input.may_compress && input.error_us >= input.deadband_us && input.slack_us > 0 {
+            input
+                .error_us
+                .min(input.duration_us / 2)
+                .min(input.slack_us)
+                .max(0)
+        } else {
+            0
+        };
+    // 伸長の判断は `-error` で行うが、`error_us == i64::MIN` でも溢れないように
+    // 飽和した符号反転を使う
+    let early_us = input.error_us.saturating_neg();
+    let expand_us = if input.may_expand && early_us > input.deadband_us {
+        early_us.min(input.duration_us).min(input.room_us)
+    } else {
+        0
+    };
+    (compress_us, expand_us)
 }
 
 /// 確定待ちの計画
@@ -342,6 +459,10 @@ struct PendingPlayout {
     target_us: i64,
     /// この計画で基準を取り直したか (確定したときだけ回数へ入れる)
     rebased: bool,
+    /// 計画を作った時刻。供給不足の判定は確定した計画の時刻だけで進める
+    now_us: i64,
+    /// この音に対する供給不足の判定。確定するまで予約器の状態は変えない
+    starvation: StarvationJudgement,
 }
 
 /// 音を鳴らす時刻を決める (音声トラックごとに 1 つ持つ)
@@ -352,6 +473,12 @@ struct PendingPlayout {
 ///
 /// moqt-rs の出力は FIFO であり、出力が枯れている間は前の音の終わりを今へ進める必要が
 /// ある。そのため moqt-js には無い [`AudioPlayoutScheduler::note_underrun`] を持つ。
+///
+/// 供給不足の判定と時刻基準の継続接続は moqt-js の `AudioPlayoutScheduler` と同じ規則を使う。
+/// 供給不足の判定は [`AudioPlayoutInput::now_us`] と [`AudioPlayoutInput::target_start_us`]、
+/// 直前の音の終わりで行い、確定した計画の時刻だけで状態を進める。moqt-rs では
+/// [`AudioPlayoutScheduler::note_underrun`] が枯れている間の終わりを今へ進めるため、
+/// 出力が枯れた後の音は継続接続にならず、遅着した音として供給不足の判定を受ける。
 pub struct AudioPlayoutScheduler {
     /// 設定
     config: AudioPlayoutConfig,
@@ -373,6 +500,14 @@ pub struct AudioPlayoutScheduler {
     concealed_us: i64,
     /// 出力側が補間を始めた回数
     conceal_count: u64,
+    /// 予定を過ぎて届いた音で予約が尽きた、最後の時刻
+    last_late_underrun_at_us: Option<i64>,
+    /// 予定を過ぎて届いた音を確定した、最後の時刻
+    last_late_at_us: Option<i64>,
+    /// 供給不足の状態にあるか
+    starving: bool,
+    /// 供給不足とみなした回数。続いている間は 1 回と数える
+    starvation_count: u64,
 }
 
 impl AudioPlayoutScheduler {
@@ -399,6 +534,10 @@ impl AudioPlayoutScheduler {
             expanded_us: 0,
             concealed_us: 0,
             conceal_count: 0,
+            last_late_underrun_at_us: None,
+            last_late_at_us: None,
+            starving: false,
+            starvation_count: 0,
         }
     }
 
@@ -423,6 +562,18 @@ impl AudioPlayoutScheduler {
     /// 足した値である。時間圧縮できるかどうかに関係なく、未加工の音の終端がこの
     /// 上限を超える音は捨てる。上限を「実際に詰めた後」ではなく「詰める前」で見るのは、
     /// 圧縮が成立しない波形でも保持量が増えすぎないようにするためである。
+    ///
+    /// 時刻基準では、直前の音の計画上の媒体終端と TIMESTAMP がずれの許容範囲
+    /// (`AUDIO_PLAYOUT_CONTIGUOUS_US`) に収まり、直前の音の終わりが今から積める最も
+    /// 早い時刻より先にある間は、媒体が連続しているとみなす。その間は目標が後ろへ動いても
+    /// 直前の音の終端へつなぎ、目標との差を時間伸長で戻す。目標から離れすぎた音を到着
+    /// 基準へ並べ直す判定は従来どおりで、並べ直した後の音は継続接続の対象にしない。
+    ///
+    /// 供給不足の判定は時刻基準で並べる音にだけ進める。予定を過ぎて届いた音で予約が
+    /// 尽きることが [`AUDIO_PLAYOUT_STARVATION_US`] のうちに続いたら供給不足とし、
+    /// 到着が再生に追い付くまで伸縮の合わせ先を「到着 + 予算」と予定の遅い方にして、
+    /// 尽きた直後の音を 1 フレーム分だけ深く置く。判定は計画に記録し、確定した音の時刻で
+    /// だけ状態と回数を進めるため、計画しただけの音は影響しない。
     pub fn schedule(&mut self, input: AudioPlayoutInput) -> AudioPlayoutPlan {
         // 前の計画は実行されなかったものとして失効させる。計画は実投入の確定後だけ進める
         self.pending = None;
@@ -457,6 +608,13 @@ impl AudioPlayoutScheduler {
                 .arrival_delay_us
                 .saturating_add(AUDIO_PLAYOUT_BACKLOG_US),
         };
+        // 時刻基準で並べない音は、供給不足の判定を進めも解除もしない。判定は現在の状態を
+        // 引き継ぎ、確定しても状態を変えない (late も late_underrun も偽のまま)
+        let mut starvation = StarvationJudgement {
+            late: false,
+            late_underrun: false,
+            starving: self.starving,
+        };
 
         let mut rebased = false;
         let desired_us = match basis {
@@ -464,6 +622,8 @@ impl AudioPlayoutScheduler {
                 let target_start_us = input
                     .target_start_us
                     .expect("the timestamp basis requires a target start");
+                // 並べ直す前の予定に対して、この音の供給不足を判定する
+                starvation = self.judge_starvation(input.now_us, target_start_us, previous_end_us);
                 // 共有時刻が大きく外れ、出力も途切れていた場合だけ到着の基準を取り直す
                 if earliest_us.saturating_sub(target_start_us) > AUDIO_PLAYOUT_MAX_LATENESS_US
                     && previous_end_us.is_none_or(|previous_end_us| previous_end_us <= input.now_us)
@@ -512,13 +672,44 @@ impl AudioPlayoutScheduler {
             rebased = true;
         }
 
+        // 欠けていない媒体の続きを、まだ鳴り終えていない予約の終端へ書ける状態。直前の音の
+        // 計画上の終端 TIMESTAMP との差が丸めの許容範囲なら、同じ媒体の続きとみなす
+        let continuous = basis == AudioPlayoutBasis::Timestamp
+            && previous_end_us.is_some_and(|previous_end_us| previous_end_us >= earliest_us)
+            && self.anchor.is_some_and(|anchor| {
+                input.timestamp_us.is_some_and(|timestamp_us| {
+                    timestamp_us
+                        .saturating_sub(anchor.end_timestamp_us)
+                        .saturating_abs()
+                        <= AUDIO_PLAYOUT_CONTIGUOUS_US
+                })
+            });
+        // 供給不足の間は、時刻基準の予定が過去にあっても到着から予算の深さを保つ
+        let protects_depth = basis == AudioPlayoutBasis::Timestamp && starvation.starving;
+        // 到着から予算の深さを保つ位置。供給不足の間は伸縮の合わせ先と再開位置の上限に使う
+        let depth_target_us = input.arrival_us.saturating_add(input.delay_us);
+        // 尽きることが続いている間は、深さ 0 から再開しない。予算の深さは超えないため、
+        // 予算が 1 フレーム分より浅いときは予算の位置で止める
+        let resume_at_us = (protects_depth && starvation.late_underrun).then(|| {
+            input
+                .now_us
+                .saturating_add(self.config.min_lead_us)
+                .saturating_add(AUDIO_PLAYOUT_STARVATION_RESUME_US)
+                .min(depth_target_us)
+        });
         // 予定が過去でも、今から積める最も早い時刻へずらして鳴らす。音は捨てない
         let mut start_at_us = desired_us.max(earliest_us);
+        if let Some(resume_at_us) = resume_at_us {
+            start_at_us = start_at_us.max(resume_at_us);
+        }
         // 前の音の終わりとの差が丸めの範囲なら、その終わりへ揃えて 1〜2 サンプルの無音を
-        // 作らない。前の音の終わりが今より過去なら、過去への予約になるため揃えない
+        // 作らない。前の音の終わりが今より過去なら、過去への予約になるため揃えない。
+        // 媒体が連続している音は、目標が後ろへ動いても終わりを今より過去にしない
+        // (継続接続は直前の音の終わりが今 + 最小の余裕より先にあるときだけ成立する)
         if let Some(previous_end_us) = previous_end_us
-            && previous_end_us >= input.now_us
-            && start_at_us.saturating_sub(previous_end_us) <= AUDIO_PLAYOUT_SNAP_US
+            && (continuous
+                || (previous_end_us >= input.now_us
+                    && start_at_us.saturating_sub(previous_end_us) <= AUDIO_PLAYOUT_SNAP_US))
         {
             start_at_us = previous_end_us;
         }
@@ -543,7 +734,13 @@ impl AudioPlayoutScheduler {
             AudioPlayoutBasis::Timestamp => desired_us,
             AudioPlayoutBasis::Arrival => arrival_target_us,
         };
-        let error_us = start_at_us.saturating_sub(target_us);
+        // 伸縮の合わせ先。供給不足の間は、時刻基準の予定が過去にあっても到着から予算の
+        // 深さを保つため、「到着 + 予算」と予定の遅い方にする
+        let stretch_target_us = if protects_depth {
+            target_us.max(depth_target_us)
+        } else {
+            target_us
+        };
         // キューの余裕 = 直前の音の終わり − (今 + 最小の余裕)。既に並べてある音のうち、
         // 予約できる最も早い時刻より先に置かれている分である。詰めるとこの音の終わりが
         // 早くなり、次に並べる音の下限がその分だけ前へ動く
@@ -559,31 +756,26 @@ impl AudioPlayoutScheduler {
             .stretch_min_us
             .unwrap_or(AUDIO_PLAYOUT_STRETCH_MIN_US)
             .max(0);
-        // 詰める量は「目標からの遅れ」「音の長さの半分」「キューの余裕」の最小値にする。
+        // 詰める量は「合わせ先からの遅れ」「音の長さの半分」「キューの余裕」の最小値にする。
         // 到着基準では、隙間を挟む音 (遅れて届いた音) は詰めない。隙間を埋める音と重なると
-        // 継ぎ目が崩れるためである
-        let compress_us = if error_us >= deadband_us
-            && slack_us > 0
-            && (basis == AudioPlayoutBasis::Timestamp || total_gap_us == 0)
-        {
-            error_us.min(duration_us / 2).min(slack_us).max(0)
-        } else {
-            0
-        };
-        // 浅いキューは停止を挟まずに伸ばす。同じ誤差の符号で圧縮と伸長を排他的に選ぶ。
-        // 伸ばせる量は、詰めすぎて上限を超えない範囲にする
-        let expand_us = if basis == AudioPlayoutBasis::Arrival && error_us < -deadband_us {
-            error_us.saturating_neg().min(duration_us).min(
-                input
-                    .now_us
-                    .saturating_add(limit_us)
-                    .saturating_sub(start_at_us)
-                    .saturating_sub(duration_us)
-                    .max(0),
-            )
-        } else {
-            0
-        };
+        // 継ぎ目が崩れるためである。浅いキューは停止を挟まずに伸ばし、同じ誤差の符号で
+        // 圧縮と伸長を排他的に選ぶ。伸ばせる量は、詰めすぎて上限を超えない範囲にする
+        let (compress_us, expand_us) = plan_stretch(StretchInput {
+            error_us: start_at_us.saturating_sub(stretch_target_us),
+            deadband_us,
+            duration_us,
+            slack_us,
+            room_us: input
+                .now_us
+                .saturating_add(limit_us)
+                .saturating_sub(start_at_us)
+                .saturating_sub(duration_us)
+                .max(0),
+            may_compress: basis == AudioPlayoutBasis::Timestamp || total_gap_us == 0,
+            // 時刻基準では、穴を空けずに終端へつないだ音と、供給不足の間の音だけが
+            // 合わせ先より早くなる
+            may_expand: basis == AudioPlayoutBasis::Arrival || continuous || protects_depth,
+        });
         let (total_gap_us, conceal_us, unrecoverable_gap_us) =
             self.concealment_of(input.now_us, previous_end_us, start_at_us, total_gap_us);
         let decision = AudioPlayoutDecision::Play {
@@ -604,8 +796,48 @@ impl AudioPlayoutScheduler {
             duration_us,
             target_us,
             rebased,
+            now_us: input.now_us,
+            starvation,
         });
         AudioPlayoutPlan { sequence, decision }
+    }
+
+    /// 時刻基準の予定に対して、この音を供給不足の状態として並べるかを判定する
+    ///
+    /// 遅着で予約が尽きることが [`AUDIO_PLAYOUT_STARVATION_US`] のうちに続いたら始める。
+    /// 予定を過ぎて届く音が続く間と、止んでから同じ長さの間は保つ。判定は現在の状態を
+    /// 読むだけで変えず、[`AudioPlayoutScheduler::commit`] で確定したときにだけ反映する。
+    fn judge_starvation(
+        &self,
+        now_us: i64,
+        desired_us: i64,
+        previous_end_us: Option<i64>,
+    ) -> StarvationJudgement {
+        let writable_us = now_us.saturating_add(self.config.min_lead_us);
+        let late = writable_us > desired_us;
+        // 予約の先行量が少し足りなくても、まだ鳴っている間は供給不足に数えない。遅着の
+        // 直後は書き込める最も早い時刻に並ぶため、描画量子の端数だけで再び尽きたと判定
+        // すると、不要な 1 フレーム分の待ちと伸長が入る。既に供給不足なら、小さな隙間も
+        // 繰り返さないよう先行量の不足時点で深さを戻す
+        let late_underrun = late
+            && previous_end_us.is_some_and(|previous_end_us| {
+                if self.starving {
+                    writable_us.saturating_sub(previous_end_us) > AUDIO_PLAYOUT_SNAP_US
+                } else {
+                    now_us >= previous_end_us
+                }
+            });
+        // 判定に使う時刻は確定した計画の時刻だけである (計画しただけの音では進まない)
+        let recent = |at_us: Option<i64>| {
+            at_us.is_some_and(|at_us| now_us.saturating_sub(at_us) <= AUDIO_PLAYOUT_STARVATION_US)
+        };
+        let starving = (late_underrun && recent(self.last_late_underrun_at_us))
+            || (self.starving && (late || recent(self.last_late_at_us)));
+        StarvationJudgement {
+            late,
+            late_underrun,
+            starving,
+        }
     }
 
     /// 計画を、実際に出力へ積んだ開始位置と長さで確定する
@@ -648,6 +880,9 @@ impl AudioPlayoutScheduler {
         self.anchor = pending.timestamp_us.map(|timestamp_us| PlayoutAnchor {
             time_us: last_end_us.saturating_sub(pending.duration_us),
             timestamp_us,
+            // 媒体上の終端は計画の TIMESTAMP と計画の長さで決まる。実際に積んだ長さを
+            // 足すと、伸縮した音の終端が媒体上でずれる
+            end_timestamp_us: timestamp_us.saturating_add(pending.duration_us),
         });
         self.compressed_us = self
             .compressed_us
@@ -659,6 +894,18 @@ impl AudioPlayoutScheduler {
         if pending.rebased {
             self.rebase_count = self.rebase_count.saturating_add(1);
         }
+        // 供給不足の状態と判定の時刻は、確定した計画の時刻だけで進める。計画しただけで
+        // 確定しなかった音は、状態も回数も変えない
+        if pending.starvation.late_underrun {
+            self.last_late_underrun_at_us = Some(pending.now_us);
+        }
+        if pending.starvation.late {
+            self.last_late_at_us = Some(pending.now_us);
+        }
+        if pending.starvation.starving && !self.starving {
+            self.starvation_count = self.starvation_count.saturating_add(1);
+        }
+        self.starving = pending.starvation.starving;
         Ok(AudioPlayoutPlay {
             arrival_us: pending.arrival_us,
             target_start_us: pending.target_start_us,
@@ -726,15 +973,25 @@ impl AudioPlayoutScheduler {
         self.lateness_us = 0;
     }
 
-    /// 基準と前の音の終わりと確定待ちの計画を消す (購読のやり直し)。累積統計は消さない
+    /// 基準と前の音の終わりと確定待ちの計画と供給不足の状態を消す (購読のやり直し)
+    ///
+    /// 累積統計は消さない。供給不足の状態と判定の時刻を消すため、やり直す前の遅着は
+    /// やり直した後の供給不足の判定に影響しない。供給不足とみなした回数
+    /// ([`AudioPlayoutScheduler::starvations`]) は累積統計として残る。
     pub fn reset(&mut self) {
         self.anchor = None;
         self.last_end_us = None;
         self.pending = None;
         self.lateness_us = 0;
+        self.last_late_underrun_at_us = None;
+        self.last_late_at_us = None;
+        self.starving = false;
     }
 
     /// 累積統計と現在の遅れを消す
+    ///
+    /// 供給不足の状態と判定の時刻は消さない。次に確定する音の判定へ引き継ぐ
+    /// (`moqt-js` に対応するメソッドは無く、moqt-rs 固有)。
     pub fn reset_stats(&mut self) {
         self.rebase_count = 0;
         self.drop_count = 0;
@@ -743,6 +1000,7 @@ impl AudioPlayoutScheduler {
         self.concealed_us = 0;
         self.conceal_count = 0;
         self.lateness_us = 0;
+        self.starvation_count = 0;
     }
 
     /// 基準を取り直した回数
@@ -791,6 +1049,18 @@ impl AudioPlayoutScheduler {
     /// 確定した音の開始位置と目標の差である。時刻基準と到着基準の両方で更新する。
     pub fn lateness_us(&self) -> i64 {
         self.lateness_us
+    }
+
+    /// 供給不足とみなした回数
+    ///
+    /// 続いている間は 1 回と数える。供給不足は時刻基準の予定を過ぎて届いた音で予約が
+    /// 尽きることが [`AUDIO_PLAYOUT_STARVATION_US`] のうちに 2 回起きたときに始まり、
+    /// 予定を過ぎて届く音が同じ長さ無ければ解除する。計画しただけでは増えず、確定した
+    /// 計画で状態が供給不足へ入ったときにだけ増える。
+    /// [`AudioPlayoutScheduler::reset_stats`] で消え、[`AudioPlayoutScheduler::reset`] では
+    /// 消えない。
+    pub fn starvations(&self) -> u64 {
+        self.starvation_count
     }
 
     /// 前の音の終わりと今回の開始の間から、隙間の全長と補間してよい長さを求める

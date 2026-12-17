@@ -11,6 +11,8 @@ mod catch_up;
 mod expansion;
 #[path = "test_playout/gap.rs"]
 mod gap;
+#[path = "test_playout/jitter_estimator.rs"]
+mod jitter_estimator;
 #[path = "test_playout/output_sync.rs"]
 mod output_sync;
 #[path = "test_playout/publish_catch_up.rs"]

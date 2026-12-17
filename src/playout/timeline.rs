@@ -14,11 +14,14 @@
 //! - 基準の遅れ: トラックごとの (復号の出力の時刻 − TIMESTAMP) の直近 10 秒の最小値。
 //!   受信側と送信側の時計のずれと、経路と復号の最小遅延を含む。遅れは到着ではなく
 //!   復号の出力の時刻で測る (表示できる時刻には復号の時間も含まれるため)
-//! - 表示の遅れ: トラックごとの jitter buffer の遅延
-//!   - 音声は直近 2 秒の到着の揺らぎの百分位と、直近 1 秒の実出力の先行量の p95 を
-//!     足し、設定した下限 ([`TimelineConfig::audio_min_delay_us`]、既定
-//!     [`TIMELINE_AUDIO_DELAY_FLOOR_US`]) 〜 [`TIMELINE_ARRIVAL_DELAY_US`] の自動予算に
-//!     する
+//! - 表示の遅れ: トラックごとの jitter buffer の遅延と、`targetLatency` を総遅延として
+//!   使うために必要な待ちの大きい方
+//!   - 音声は直近 2 秒の到着の揺らぎの百分位 (上限 [`TIMELINE_ARRIVAL_DELAY_US`]) と、
+//!     繰り返す遅着を約 30 秒覚える推定 (上限は表示の遅れの上限) の大きい方を、直近 1 秒
+//!     の実出力の先行量の p95 に足し、設定した下限 ([`TimelineConfig::audio_min_delay_us`]、
+//!     既定 [`TIMELINE_AUDIO_DELAY_FLOOR_US`]) とも比べた自動予算にする
+//!   - `targetLatency` は基準の遅れを差し引いた待ちとして加え、表示の遅れの上限で切る。
+//!     基準の遅れが負のときは TIMESTAMP からの相対の下限として扱う
 //!   - 映像は到着の揺らぎの百分位を使う。百分位は配信 fps から決め、表示時刻の後に
 //!     届くフレームが 1 秒に 1 枚までになる値
 //!     ([`playout_delay_percentile`]) と下限の大きい方である
@@ -56,6 +59,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use crate::playout::jitter_estimator::AudioJitterEstimator;
 use crate::playout::output_sync::{AudioOutputMediaPosition, AudioOutputSkew};
 use crate::playout::window::TimedWindow;
 
@@ -209,10 +213,12 @@ pub fn sync_compensation_limit_us(base_difference_us: i64, buffer_difference_us:
 /// | 50 ms | 50 ms | 45.6〜67.7 ms | 32〜65 ms | 0〜8 ms | 0 |
 /// | 30 ms | 30〜40 ms | 34.6〜56.8 ms | 496〜1143 ms | 0〜48 ms | 3 回中 1 回で 2 |
 ///
-/// 揺らぎの学習が下限を超えたときはそちらが使われる (実測では jitter 100〜140 ms のとき
-/// 適用中の目標は上限の 100 ms になり、下限の値は効かない)。下限は経路が静かなときに
-/// 遅延を積まないための値である。50 ms は時間圧縮を 60 秒で 65 ms 以下 (鳴らす音の
-/// 0.1 % 程度) に保ったまま 80 ms より 30 ms 低く、30 ms は圧縮が 1 桁増えるため採らない。
+/// 当時は直近 2 秒の揺らぎの百分位だけで予算を決めており、揺らぎの学習が下限を超えると
+/// そちらが使われた (実測では jitter 100〜140 ms のとき適用中の目標は上限の 100 ms に
+/// なり、下限の値は効かない)。現在は繰り返す遅着を約 30 秒覚える推定を別に持ち、その
+/// 推定と実出力の先行量の和は表示の遅れの上限まで使う。下限は経路が静かなときに遅延を
+/// 積まないための値である。50 ms は時間圧縮を 60 秒で 65 ms 以下 (鳴らす音の 0.1 % 程度) に
+/// 保ったまま 80 ms より 30 ms 低く、30 ms は圧縮が 1 桁増えるため採らない。
 pub const TIMELINE_AUDIO_DELAY_FLOOR_US: i64 = 50_000;
 
 /// 時間圧縮を始める遅れの下限 (マイクロ秒)
@@ -221,13 +227,13 @@ pub const TIMELINE_AUDIO_DELAY_FLOOR_US: i64 = 50_000;
 /// `compressionDeadbandSeconds` の 0.005 秒に対応する。
 pub const TIMELINE_MIN_COMPRESSION_DEADBAND_US: i64 = 5_000;
 
-/// 音声を到着基準で並べるときの再生の遅れの上限 (マイクロ秒)
+/// 音声の直近 2 秒の揺らぎと実出力の先行量の和の上限 (マイクロ秒)
 ///
-/// 学習した値は経路の揺らぎを吸収するために必要である。ただし上限を超える分は使わない。
-/// TIMESTAMP が壁時計からずれているトラックでは、ずれそのものを揺らぎとして学習して
-/// しまうためである。呼び出し側 (音声を鳴らす時刻を決めるとき) と時間軸 (映像を
-/// 合わせるとき) の両方が [`audio_arrival_delay_us`] を使う。値がずれると A/V の
-/// 合わせ先がずれる。
+/// 直近 2 秒の百分位は、経路の遅れの水準が上がった直後や TIMESTAMP の段差でも大きくなる。
+/// その分を無制限に予算へ入れないための上限である。繰り返す遅着は、この上限とは別に
+/// [`AudioJitterEstimator`] が約 30 秒の履歴から求め、表示の遅れの上限まで使う。
+/// 呼び出し側 (音声を鳴らす時刻を決めるとき) と時間軸 (映像を合わせるとき) の両方が
+/// [`audio_arrival_delay_us`] を使う。値がずれると A/V の合わせ先がずれる。
 pub const TIMELINE_ARRIVAL_DELAY_US: i64 = 100_000;
 
 /// 2 つのトラックの基準の差が、この幅を超えて動いたら時計がずれているとみなす (マイクロ秒)
@@ -385,8 +391,14 @@ pub enum UnsharedReason {
 /// 未観測の値は `None` とする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioPlayoutDelayStats {
-    /// 到着の揺らぎの百分位 (マイクロ秒)。未観測なら None
+    /// 直近 2 秒の到着の揺らぎの百分位 (マイクロ秒)。未観測なら None
     pub jitter_us: Option<i64>,
+    /// 繰り返す一時的な遅着から求めた、吸収すべき遅れ (マイクロ秒)。未観測なら None
+    ///
+    /// 500 ms の区間ごとの遅れの最大値を約 30 秒覚え、その 95 百分位を 10 ms 刻みへ
+    /// 切り上げた値である。10 ms 以下のときは切り上げず、1 ms 単位の値になる
+    /// ([`crate::playout::jitter_estimator::AudioJitterEstimator`])。
+    pub peak_jitter_us: Option<i64>,
     /// 今予約できる最早位置の先行量の p95 (マイクロ秒)。有効な出力時計が未観測なら None
     pub output_lead_us: Option<i64>,
     /// 自動予算 (マイクロ秒)。catalog の明示下限と同期の補償は別に扱う
@@ -396,8 +408,9 @@ pub struct AudioPlayoutDelayStats {
 /// トラックごとの表示時刻の内訳 (遅延の解析に使う)
 ///
 /// 表示時刻 = TIMESTAMP + 基準の遅れ + 表示の遅れ であり、表示の遅れは jitter buffer の
-/// 遅延と `target_latency` の大きい方に、同期の制御が足した分を加えて上限で切った値である。
-/// どこで遅れが生じているかを分けるために、この 3 つを別々に出す。
+/// 遅延と `target_latency` の総遅延から基準の遅れを差し引いた待ちの大きい方に、同期の
+/// 制御が足した分を加えて上限で切った値である。どこで遅れが生じているかを分けるために、
+/// この 3 つを別々に出す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrackBreakdown {
     /// 基準の遅れ (マイクロ秒)。送受信の時計のずれと、経路と復号の最小遅延。未観測なら None
@@ -477,7 +490,10 @@ pub struct TimelineConfig {
     /// 表示の遅れの上限 (ミリ秒)
     pub max_presentation_delay_ms: i64,
     /// MSF の `targetLatency` (ミリ秒、draft-ietf-moq-msf-02 §5.2.9 (Target latency))。
-    /// 0 以下のときは下限にしない (moqt-js の null に相当する)
+    ///
+    /// エンコーダーに入った時刻から表示するまでの総遅延であり、基準の遅れを差し引いた分を
+    /// 待つ。基準の遅れが負のときは総遅延として解釈できないため、TIMESTAMP からの相対の
+    /// 下限として扱う。0 以下のときは使わない (moqt-js の null に相当する)
     pub target_latency_ms: i64,
     /// 音声の待ち時間の下限 (マイクロ秒)
     ///
@@ -635,7 +651,8 @@ struct TrackState {
     base_us: Option<i64>,
     /// 自分の揺らぎから求めた jitter buffer の遅延 (マイクロ秒)
     ///
-    /// 音声は到着の揺らぎの百分位と実出力の先行量の合計を 50〜100 ms に切った値、
+    /// 音声は到着の揺らぎ (直近 2 秒の百分位と繰り返す遅着の推定の大きい方) と実出力の
+    /// 先行量の合計を、下限と上限 (`TIMELINE_MAX_PRESENTATION_DELAY_MS`) の間に切った値である。
     /// 映像は揺らぎの百分位を上限で切った値である。`target_latency` と同期の制御の分を
     /// 含まない。
     delay_us: Option<i64>,
@@ -730,6 +747,10 @@ pub struct PlayoutTimeline {
     tracks: [TrackState; 2],
     /// 到着の揺らぎの百分位 (音声)。未観測なら None
     audio_jitter_us: Option<i64>,
+    /// 繰り返す一時的な遅着から求めた、吸収すべき遅れ (音声)。未観測なら None
+    audio_peak_jitter_us: Option<i64>,
+    /// 繰り返す一時的な遅着を区間ごとの最大値から求める推定器
+    audio_peak_jitter: AudioJitterEstimator,
     /// 有効な学習が続き始めた時刻 (マイクロ秒)。10 秒の基準窓の古さとは区別する
     audio_learning_since_us: Option<i64>,
     /// 到着基準で予約した実出力の深さの直近の観測
@@ -787,7 +808,7 @@ pub struct PlayoutTimeline {
     base_difference_first_at_us: Option<i64>,
     /// 直近の記録で求めた、差が動き続けているかどうか。判定は記録のたびに 1 回だけ行う
     base_difference_drifted_value: bool,
-    /// 使う `targetLatency` (ミリ秒)。0 は「下限にしない」
+    /// 使う `targetLatency` (ミリ秒)。0 は使わない
     target_latency_ms: i64,
     /// 上限に収まらず切り下げた分 (マイクロ秒)
     limited_us: i64,
@@ -819,8 +840,8 @@ impl PlayoutTimeline {
     /// 設定を決めて作る
     ///
     /// 負のミリ秒の値は 0 として扱う。`target_latency_ms` は音声と映像の表示の遅れの
-    /// 下限になり、`set_target_latency_ms` で設定した場合と同じ処理で適用する。0 以下は
-    /// 下限を外す。
+    /// 総遅延の目標になり、`set_target_latency_ms` で設定した場合と同じ処理で適用する。
+    /// 0 以下は使わない。
     pub fn with_config(mut config: TimelineConfig) -> Self {
         config.max_presentation_delay_ms = config.max_presentation_delay_ms.max(0);
         config.target_latency_ms = config.target_latency_ms.max(0);
@@ -832,6 +853,10 @@ impl PlayoutTimeline {
             config,
             tracks: [TrackState::new(), TrackState::new()],
             audio_jitter_us: None,
+            audio_peak_jitter_us: None,
+            audio_peak_jitter: AudioJitterEstimator::new(
+                TIMELINE_MAX_PRESENTATION_DELAY_MS.saturating_mul(1_000),
+            ),
             audio_learning_since_us: None,
             audio_arrival_delay_observation: None,
             audio_output_lead_us: None,
@@ -971,7 +996,8 @@ impl PlayoutTimeline {
         }
         // 追いつき中の出力と、停滞後にまとめて復号した分を経路の分布へ混ぜない
         let catching_up = is_catching_up(state, wall_clock_us, base_us, offset_us, regular_arrival);
-        if learns && !catching_up {
+        let learned = learns && !catching_up;
+        if learned {
             state.learning_offsets.push(wall_clock_us, offset_us);
         }
         state
@@ -1002,6 +1028,10 @@ impl PlayoutTimeline {
             } else if self.audio_learning_since_us.is_none() {
                 self.audio_learning_since_us = Some(wall_clock_us);
             }
+            // 水準 (区間の最小値) はすべての出力から、遅れの最大値は学習する出力だけから求める
+            self.audio_peak_jitter
+                .observe(wall_clock_us, offset_us, learned);
+            self.audio_peak_jitter_us = self.audio_peak_jitter.target_us();
             self.update_audio_delay();
         } else {
             // 古い分布が窓から消えたら必要値へ戻す。上限超過しか残らない空の分布は、
@@ -1139,31 +1169,56 @@ impl PlayoutTimeline {
         let Some(audio_jitter_us) = self.audio_jitter_us else {
             return default_us;
         };
-        default_us.min(audio_jitter_us.max(TIMELINE_MIN_COMPRESSION_DEADBAND_US))
+        // 目標は繰り返す遅着の推定でも動く。静かな経路とは、どちらの揺らぎも小さい経路である
+        let jitter_us = audio_jitter_us.max(self.audio_peak_jitter_us.unwrap_or(0));
+        default_us.min(jitter_us.max(TIMELINE_MIN_COMPRESSION_DEADBAND_US))
     }
 
     /// 既に届く音の揺らぎに、出力バッファの先行量を一度だけ足す
+    ///
+    /// 予約の締切は可聴時刻より出力の先行量だけ手前にあるため、揺らぎを吸収できる深さは
+    /// 「予算 - 先行量」である。揺らぎは 2 つの見方で求め、大きい方を使う。
+    ///
+    /// - 繰り返す一時的な遅着 (`audio_peak_jitter_us`): 先行量を足して
+    ///   `TIMELINE_MAX_PRESENTATION_DELAY_MS` まで使う。合計を 100 ms で切ると、先行量が
+    ///   34 ms の出力では 66 ms を超える遅着を吸収できず、遅着のたびに補間と時間圧縮を
+    ///   繰り返す
+    /// - 直近 2 秒の百分位 (`audio_jitter_us`): 先行量を足して
+    ///   `TIMELINE_ARRIVAL_DELAY_US` までに限る。経路の遅れの水準が上がった直後、基準の
+    ///   遅れ (直近 10 秒の最小値) が追い付くまでの間は、すべての音がこの値だけ遅れて
+    ///   届く。TIMESTAMP の段差も同じ形で現れるため、こちらは広げない
     fn update_audio_delay(&mut self) {
         if self.tracks[Track::Audio.index()].base_us.is_none() {
             return;
         }
-        // jitter は 500 ms 以下に clamp されるが、実出力の先行量は呼び出し側の値であり
-        // 上限が無い。通常の加算では i64 の境界で panic (debug) / 折り返し (release) する
-        // ため、飽和加算してから audio_arrival_delay_us_with_min の上限へ clamp する。
-        let learned_us = self
+        // 実出力の先行量は呼び出し側の値であり上限が無い。通常の加算では i64 の境界で
+        // panic (debug) / 折り返し (release) するため、飽和加算してから切る。
+        let output_lead_us = self.audio_output_lead_us.unwrap_or(0);
+        let recent_us = self
             .audio_jitter_us
             .unwrap_or(0)
-            .saturating_add(self.audio_output_lead_us.unwrap_or(0));
-        self.tracks[Track::Audio.index()].delay_us = Some(audio_arrival_delay_us_with_min(
-            learned_us,
-            self.config.audio_min_delay_us,
-        ));
+            .saturating_add(output_lead_us)
+            .min(TIMELINE_ARRIVAL_DELAY_US);
+        let peak_us = self
+            .audio_peak_jitter_us
+            .unwrap_or(0)
+            .saturating_add(output_lead_us);
+        self.tracks[Track::Audio.index()].delay_us = Some(
+            recent_us
+                .max(peak_us)
+                .max(self.config.audio_min_delay_us)
+                .clamp(
+                    self.config.audio_min_delay_us,
+                    TIMELINE_MAX_PRESENTATION_DELAY_MS.saturating_mul(1_000),
+                ),
+        );
     }
 
     /// 音声の待ちを増やす根拠と、共有の時間軸へ適用する予算
     pub fn audio_delay_stats(&self) -> AudioPlayoutDelayStats {
         AudioPlayoutDelayStats {
             jitter_us: self.audio_jitter_us,
+            peak_jitter_us: self.audio_peak_jitter_us,
             output_lead_us: self.audio_output_lead_us,
             target_us: self
                 .playout_delay_us()
@@ -1175,8 +1230,9 @@ impl PlayoutTimeline {
     ///
     /// 同じ render group の track は同じ値でなければならない (draft-ietf-moq-msf-02
     /// §5.2.9) ため、音声と映像で 1 つの値を使う。解決の規則は呼び出し側が持ち、ここへは
-    /// 確定した値だけを渡す。値は同期の基準の遅延になり、2 つのトラックの表示の遅れの
-    /// 下限になる。0 以下は「下限にしない」の意味であり、moqt-js の null に相当する。
+    /// 確定した値だけを渡す。値はエンコーダーに入った時刻から表示するまでの総遅延であり、
+    /// 基準の遅れを差し引いた分が 2 つのトラックの表示の遅れの目標になる。0 以下は
+    /// 使わない意味であり、moqt-js の null に相当する。
     /// 設定した値は [`PlayoutTimeline::config`] の `target_latency_ms` にも反映する。
     pub fn set_target_latency_ms(&mut self, target_latency_ms: i64) {
         self.apply_target_latency_ms(target_latency_ms);
@@ -1190,10 +1246,10 @@ impl PlayoutTimeline {
         let target_latency_ms = target_latency_ms.max(0);
         self.target_latency_ms = target_latency_ms;
         self.config.target_latency_ms = target_latency_ms;
-        // 基準の遅延は 2 つのトラックの表示の遅れの下限になる。片方だけがこの下限に当たる
-        // ことがあるため、差が開いていればその場で合わせ直す (次の観測を待つと、その間だけ
-        // 表示時刻の差が開いたままになる)。過去の補償を保持せず、現在の必要量を計算する。
-        // 下限が変わると閾値も動くため、合わせる前に共有をやめる側の判定を更新する
+        // 総遅延の目標は 2 つのトラックの表示の遅れの待ちになる。片方だけがこの待ちに
+        // 当たることがあるため、差が開いていればその場で合わせ直す (次の観測を待つと、
+        // その間だけ表示時刻の差が開いたままになる)。過去の補償を保持せず、現在の必要量を
+        // 計算する。下限が変わると閾値も動くため、合わせる前に共有をやめる側の判定を更新する
         let natural_us = if self.update_unshared_stream().is_none() {
             self.sync_natural_presentation_us()
         } else {
@@ -1232,8 +1288,11 @@ impl PlayoutTimeline {
 
     /// 音声の jitter buffer の遅延 (マイクロ秒)。まだ観測していなければ None
     ///
-    /// 音声の自動予算 (上限適用後) である。直近の到着の揺らぎと、出力時計で測った先行量を
-    /// 足し、50〜100 ms に収める。過去の穴や時間圧縮を理由に、別の上限を広げない。
+    /// 音声の自動予算 (上限適用後) である。直近 2 秒の到着の揺らぎ (先行量との和は 100 ms
+    /// まで) と繰り返す遅着の推定の大きい方に、出力時計で測った実出力の先行量を足す。
+    /// 下限は [`TIMELINE_AUDIO_DELAY_FLOOR_US`] であり、100 ms を超えるのは、繰り返す
+    /// 遅着と先行量の和がそれを求めるときだけである (`update_audio_delay`)。過去の穴や
+    /// 時間圧縮を理由に、別の上限を広げない。
     /// moqt-js の `playoutDelayMs` に対応する。
     ///
     /// 壁時計の TIMESTAMP を持たない音を到着基準で並べるときの再生の遅れに使う。
@@ -1249,9 +1308,9 @@ impl PlayoutTimeline {
 
     /// 音声の表示の遅れのうち、基準の遅れを除いた分 (マイクロ秒)
     ///
-    /// 自分の揺らぎと `target_latency` の大きい方に、同期の制御が足した分
-    /// ([`TrackBreakdown::sync_extra_delay_us`]) を加えた値であり、上限で切る。まだ観測
-    /// していなければ None。
+    /// 自分の jitter buffer の遅延と、`target_latency` を総遅延として満たす待ちの大きい方に、
+    /// 同期の制御が足した分 ([`TrackBreakdown::sync_extra_delay_us`]) を加えた値であり、
+    /// 上限で切る。まだ観測していなければ None。
     ///
     /// [`PlayoutTimeline::presentation_delay_us`] が基準の遅れを含むのに対し、こちらは
     /// 含まない。名前の "extra" は「基準の遅れを除いた分」の意味であり、同期の制御が
@@ -1264,8 +1323,8 @@ impl PlayoutTimeline {
 
     /// 映像の jitter buffer の遅延 (マイクロ秒)
     ///
-    /// 映像の表示待ちのキューが保持する長さである。`target_latency` と同期の制御が
-    /// 足した分を含む。まだ観測していなければ None。
+    /// 映像の表示待ちのキューが保持する長さである。`target_latency` を総遅延として満たす
+    /// 待ちと同期の制御が足した分を含む。まだ観測していなければ None。
     pub fn video_delay_us(&self) -> Option<i64> {
         self.delay_us_of(Track::Video)
     }
@@ -1562,6 +1621,8 @@ impl PlayoutTimeline {
             Track::Audio => {
                 self.audio_presentation_epoch = self.audio_presentation_epoch.saturating_add(1);
                 self.audio_jitter_us = None;
+                self.audio_peak_jitter.reset();
+                self.audio_peak_jitter_us = None;
                 self.audio_learning_since_us = None;
                 self.discard_audio_output_observations();
             }
@@ -1680,8 +1741,9 @@ impl PlayoutTimeline {
     }
 
     /// トラックの jitter buffer の遅延 (マイクロ秒)。自分の揺らぎから求めた値と
-    /// `target_latency` の大きい方に、同期の制御が足した分を加えた値であり、上限
-    /// ([`PlayoutTimeline::presentation_cap_us`]) で切る。まだ観測していなければ None
+    /// `target_latency` を総遅延として満たす待ちの大きい方に、同期の制御が足した分を
+    /// 加えた値であり、上限 ([`PlayoutTimeline::presentation_cap_us`]) で切る。まだ観測
+    /// していなければ None
     fn delay_us_of(&self, track: Track) -> Option<i64> {
         let uncapped_us = self.uncapped_delay_us_of(track)?;
         Some(uncapped_us.min(self.presentation_cap_us()))
@@ -1696,16 +1758,79 @@ impl PlayoutTimeline {
         Some(natural_us.saturating_add(self.sync_extra_us[track.index()]))
     }
 
-    /// 同期が足した分を含まない、トラックの表示の遅れの下限 (マイクロ秒)
+    /// 同期が足した分を含まない、トラックの表示の遅れの待ち (マイクロ秒)
     ///
-    /// 自分の jitter buffer の遅延と `target_latency` の大きい方である。観測が無ければ
-    /// None。
+    /// 自分の jitter buffer の遅延と、`target_latency` を総遅延として満たすために必要な
+    /// 待ちの大きい方である。`target_latency` はエンコーダーに入った時刻から表示するまでの
+    /// 壁時計の差であり (draft-ietf-moq-msf-02 §5.2.9)、基準の遅れ (TIMESTAMP から復号の
+    /// 出力までの最小の遅れ) はその中に含まれる。したがって必要とする待ちは
+    /// `target_latency - 基準の遅れ` になる。
+    ///
+    /// 基準の遅れが負のとき (TIMESTAMP が受信側の壁時計より未来) は、送受信の時計の対応が
+    /// 総遅延の定義に使えない。そのときは従来どおり、`target_latency` を TIMESTAMP からの
+    /// 相対の下限として扱う。基準の遅れが目標以上に大きいとき (UNIX 時刻と相対時刻の
+    /// 混同や、経路が目標より遅い場合) は目標の時刻を既に過ぎているため、負の待ちを作らず、
+    /// 自分の jitter buffer の遅延だけを使う。
+    ///
+    /// 観測が無ければ None。
     fn natural_delay_us_of(&self, track: Track) -> Option<i64> {
         let own_delay_us = self.tracks[track.index()].delay_us?;
-        Some(own_delay_us.max(self.target_latency_ms.saturating_mul(1_000).max(0)))
+        if self.target_latency_ms <= 0 {
+            return Some(own_delay_us);
+        }
+        let base_us = self.tracks[track.index()].base_us?;
+        let target_us = self.target_latency_ms.saturating_mul(1_000);
+        // 早く届く側のキューだけが上限に当たると、別々に切り下げた分がそのまま同期ずれに
+        // なる。両方を観測している間は、両方のキューに収まる総遅延を共通の目標とする。
+        let target_us = if self.sync_observations_fresh() {
+            target_us.min(self.target_latency_cap_us())
+        } else {
+            target_us
+        };
+        Some(own_delay_us.max(target_us.saturating_sub(base_us.max(0))))
+    }
+
+    /// 最も早く届くトラックの待ちが最長になる総遅延の上限 (マイクロ秒)
+    ///
+    /// 未観測、停止中のトラックは除く。基準の遅れは、早く届く側 (小さい値) を使う。
+    fn target_latency_cap_us(&self) -> i64 {
+        let audio_us = self
+            .sync_observation_fresh(Track::Audio)
+            .then_some(self.tracks[Track::Audio.index()].base_us)
+            .flatten();
+        let video_us = self
+            .sync_observation_fresh(Track::Video)
+            .then_some(self.tracks[Track::Video.index()].base_us)
+            .flatten();
+        let earliest_us = match (audio_us, video_us) {
+            (Some(audio_us), Some(video_us)) => audio_us.min(video_us),
+            (Some(audio_us), None) => audio_us,
+            (None, Some(video_us)) => video_us,
+            (None, None) => 0,
+        };
+        earliest_us
+            .max(0)
+            .saturating_add(self.presentation_cap_us())
+    }
+
+    /// 1 つのトラックに、同期の根拠に使える新しい観測があるか
+    fn sync_observation_fresh(&self, track: Track) -> bool {
+        let Some(now_us) = self.sync_input_clock_us else {
+            return false;
+        };
+        self.tracks[track.index()]
+            .sync_observation
+            .is_some_and(|observation| {
+                !observation.recovering && now_us < observation.expires_at_us
+            })
     }
 
     /// 上限に収まらず切り下げた分を更新する
+    ///
+    /// `target_latency` は基準の遅れを含む総遅延であるため、切り下げた分は
+    /// `target_latency - (基準の遅れ + 上限)` になる。基準の遅れの分を二重に数えない。
+    /// 総遅延として解釈できるトラックが無いとき (未観測、または基準の遅れが負) は、従来どおり
+    /// 基準の遅れを 0 として上限との差を出す。
     fn update_limited_us(&mut self) {
         if self.target_latency_ms <= 0 {
             // target_latency を使っていないときは切り下げも起きない
@@ -1715,7 +1840,7 @@ impl PlayoutTimeline {
         self.limited_us = self
             .target_latency_ms
             .saturating_mul(1_000)
-            .saturating_sub(self.presentation_cap_us())
+            .saturating_sub(self.target_latency_cap_us())
             .max(0);
     }
 

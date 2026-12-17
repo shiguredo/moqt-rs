@@ -2,8 +2,9 @@
 //!
 //! moqt-js の `timeline.test.ts` / `timelineLowLatency.test.ts` の意図を、マイクロ秒の
 //! 整数で動く [`PlayoutTimeline`] の公開 API に対して固定する。表示時刻の式
-//! (TIMESTAMP + 基準の遅れ + 表示の遅れ)、音声の自動予算 (直近 2 秒の揺らぎの百分位 +
-//! 直近 1 秒の実出力先行量の p95 を 50〜100 ms に切る)、A/V 同期の不感帯と補償の上限、
+//! (TIMESTAMP + 基準の遅れ + 表示の遅れ)、音声の自動予算 (直近 2 秒の揺らぎの百分位と
+//! 繰り返す遅着の推定の大きい方に直近 1 秒の実出力先行量の p95 を足し、下限と表示の遅れの
+//! 上限の間に切る)、`targetLatency` を総遅延として扱う計算、A/V 同期の不感帯と補償の上限、
 //! 基準を共有しない判定 (差・ドリフト・保持)、追いつきの除外、同期の根拠の鮮度 (失効、
 //! 戻ってきたトラックの確かめ直し、停止した相手への補償の戻し方)、音声の出力位置との
 //! 照合を確かめる。
@@ -103,6 +104,31 @@ fn observe_both_streams(timeline: &mut PlayoutTimeline, duration_us: i64) {
     arrivals.sort_by_key(|(at_us, _, _)| *at_us);
     for (at_us, track, media_us) in arrivals {
         timeline.observe(track, at_us, timestamp_of(media_us));
+    }
+}
+
+/// 音声 50 fps と映像 30 fps の到着列を 10 秒分与える
+///
+/// `extra_delay_us` はトラックとフレーム番号から追加の到着遅れを返す。到着は単調に進め、
+/// 復号の出力は各トラックの媒体順を守る。音声には実出力の先行量 43 ms も与える。
+fn drive_low_latency(timeline: &mut PlayoutTimeline, extra_delay_us: impl Fn(Track, usize) -> i64) {
+    let mut events: Vec<(i64, Track, i64)> = Vec::new();
+    for (track, frequency) in [(Track::Audio, 50usize), (Track::Video, 30usize)] {
+        let mut previous_arrival_us = i64::MIN / 2;
+        for index in 0..frequency * 10 {
+            let media_us = 1_000_000 + index as i64 * 1_000_000 / frequency as i64;
+            let arrival_us = (previous_arrival_us + 100)
+                .max(EPOCH_US + media_us + 20_000 + extra_delay_us(track, index));
+            previous_arrival_us = arrival_us;
+            events.push((arrival_us, track, media_us));
+        }
+    }
+    events.sort_by_key(|(arrival_us, _, _)| *arrival_us);
+    for (arrival_us, track, media_us) in events {
+        timeline.observe(track, arrival_us, timestamp_of(media_us));
+        if track == Track::Audio {
+            timeline.observe_audio_output_lead(43_000, arrival_us);
+        }
     }
 }
 
@@ -267,10 +293,13 @@ fn audio_budget_adds_the_jitter_and_the_output_lead() {
     let stats = timeline.audio_delay_stats();
     assert_eq!(stats.output_lead_us, Some(43_000));
     assert_eq!(stats.jitter_us, Some(40_000));
-    assert_eq!(stats.target_us, 83_000, "50〜100 ms に切った合計になること");
+    assert_eq!(
+        stats.target_us, 83_000,
+        "直近 2 秒の揺らぎと実出力の先行量の合計になること"
+    );
     assert_eq!(timeline.playout_delay_us(), Some(83_000));
 
-    // 先行量が i64 の上限でも飽和し、到着基準の上限へ切られる
+    // 先行量が i64 の上限でも飽和し、表示の遅れの上限へ切られる
     timeline.observe_audio_output_lead(i64::MAX, now_us + 1_000_000);
     assert_eq!(
         timeline.audio_delay_stats().output_lead_us,
@@ -279,13 +308,99 @@ fn audio_budget_adds_the_jitter_and_the_output_lead() {
     );
     assert_eq!(
         timeline.audio_delay_stats().target_us,
-        TIMELINE_ARRIVAL_DELAY_US,
-        "飽和した合計は到着基準の上限へ clamp されること"
+        TIMELINE_MAX_PRESENTATION_DELAY_MS * 1_000,
+        "飽和した合計は表示の遅れの上限へ clamp されること"
     );
     assert_eq!(
         timeline.playout_delay_us(),
-        Some(TIMELINE_ARRIVAL_DELAY_US),
+        Some(TIMELINE_MAX_PRESENTATION_DELAY_MS * 1_000),
         "表示の遅れも上限を超えないこと"
+    );
+}
+
+/// 繰り返す遅着があるときは、直近 2 秒の揺らぎの上限 100 ms を超えて予算を広げること
+#[test]
+fn audio_budget_covers_repeated_lateness_above_the_arrival_cap() {
+    let mut timeline = create_timeline();
+    let mut previous_arrival_us = 0i64;
+    for index in 0..3_000i64 {
+        let media_us = index * 20_000;
+        // 20 ms の音声が 25 フレーム (500 ms) に 1 回、80 ms 遅れて届く。遅れた後続は
+        // まとめて届き、次の通常の到着で水準へ戻る
+        let offset_us = 40_000 + if index % 25 == 10 { 80_000 } else { 0 };
+        let scheduled_us = EPOCH_US + media_us + offset_us;
+        let arrival_us = scheduled_us.max(previous_arrival_us + 100);
+        previous_arrival_us = arrival_us;
+        timeline.observe(Track::Audio, arrival_us, timestamp_of(media_us));
+    }
+    timeline.observe_audio_output_lead(43_000, previous_arrival_us);
+    let stats = timeline.audio_delay_stats();
+    assert_eq!(
+        stats.peak_jitter_us,
+        Some(80_000),
+        "繰り返す 80 ms の遅着を推定すること"
+    );
+    assert_eq!(
+        stats.target_us, 123_000,
+        "遅着の推定と出力の先行量を足した予算にすること"
+    );
+    assert_eq!(timeline.playout_delay_us(), Some(123_000));
+}
+
+/// 揺らぎがほぼ無い経路では、出力の先行量が下限を超えていても刻み 1 つ分の待ちを足さないこと
+#[test]
+fn small_jitter_does_not_add_a_full_step_to_the_audio_budget() {
+    // 低遅延の設定 (下限 10 ms) では、出力の先行量 43 ms がそのまま予算の土台になる
+    let mut timeline = PlayoutTimeline::with_config(TimelineConfig {
+        audio_min_delay_us: 10_000,
+        ..TimelineConfig::default()
+    });
+    // 到着のタイマーの揺れに相当する、幅 1.2 ms の小さな揺らぎだけを与える
+    drive_low_latency(&mut timeline, |track, index| {
+        if track == Track::Audio {
+            (index % 7) as i64 * 200
+        } else {
+            0
+        }
+    });
+    let delay = timeline.audio_delay_stats();
+    assert!(
+        delay.target_us >= 43_000,
+        "出力の先行量より手前を目標にしないこと: {}",
+        delay.target_us
+    );
+    // 揺らぎの推定を 10 ms 刻みへ切り上げると 53 ms になり、静かな経路の待ちが約 9 ms
+    // 増える。1 ms 単位で測った幅までに留める
+    assert!(
+        delay.target_us <= 45_010,
+        "測った揺らぎの幅 (1 ms 単位) までしか足さないこと: {}",
+        delay.target_us
+    );
+}
+
+/// 毎秒 1 回の遅着が続く経路では、遅着と出力の先行量の和を 100 ms で切らないこと
+#[test]
+fn late_frames_every_second_raise_the_audio_budget_above_the_arrival_cap() {
+    let mut timeline = create_timeline();
+    // 音声の 50 フレームに 1 つ (2 %) が 65 ms 遅れ、後続はその直後にまとめて届く
+    drive_low_latency(&mut timeline, |track, index| {
+        if track == Track::Audio && index % 50 == 25 {
+            65_000
+        } else {
+            0
+        }
+    });
+    let delay = timeline.audio_delay_stats();
+    assert_eq!(
+        delay.peak_jitter_us,
+        Some(70_000),
+        "繰り返す遅着を 10 ms 刻みで覆うこと"
+    );
+    // 予約の締切は可聴時刻より出力の先行量 (43 ms) だけ手前にある。合計を 100 ms で切ると
+    // 遅着を吸収できる深さは 57 ms しか残らず、65 ms の遅着は毎回締切を過ぎて補間になる
+    assert_eq!(
+        delay.target_us, 113_000,
+        "出力 43 ms を足し、100 ms を超えても確保すること"
     );
 }
 
@@ -403,7 +518,7 @@ fn target_latency_is_the_lower_bound_for_both_tracks() {
         timeline.presentation_extra_delay_us(),
         Some(TIMELINE_AUDIO_DELAY_FLOOR_US)
     );
-    // 0 を渡すと「下限にしない」の意味になる
+    // 0 を渡すと「使わない」の意味になる
     timeline.set_target_latency_ms(0);
     assert_eq!(timeline.target_latency_ms(), 0);
 }
@@ -430,6 +545,288 @@ fn target_latency_change_realigns_immediately() {
         "音声の表示の遅れが新しい下限を下回らないこと"
     );
     assert!(timeline.video_delay_us().unwrap_or(0) >= 300_000);
+}
+
+/// 送受信の時計が合っているときは、targetLatency をエンコーダーからの総遅延として使うこと
+#[test]
+fn target_latency_is_total_latency_when_clocks_agree() {
+    let mut timeline = create_timeline();
+    let base_us = 80_000;
+    // 音声と映像の復号の出力が、どちらも TIMESTAMP の 80 ms 後に出る
+    for index in 0..200i64 {
+        let media_us = index * 20_000;
+        timeline.observe(
+            Track::Audio,
+            EPOCH_US + media_us + base_us,
+            timestamp_of(media_us),
+        );
+        timeline.observe(
+            Track::Video,
+            EPOCH_US + media_us + base_us,
+            timestamp_of(media_us),
+        );
+    }
+    timeline.set_target_latency_ms(200);
+
+    assert_eq!(
+        timeline.presentation_delay_us(),
+        Some(200_000),
+        "表示の遅れは総遅延の 200 ms になること"
+    );
+    assert_eq!(
+        timeline.presentation_extra_delay_us(),
+        Some(120_000),
+        "基準の遅れを除いた待ちは 120 ms になること"
+    );
+    assert_eq!(
+        timeline.video_delay_us(),
+        Some(120_000),
+        "映像の待ちも 120 ms になること"
+    );
+    assert_eq!(
+        timeline.target_latency_limited_us(),
+        0,
+        "上限に収まるため切り下げないこと"
+    );
+    assert_eq!(
+        wall_us_of(&timeline, Track::Video, 3_000_000),
+        EPOCH_US + 3_200_000
+    );
+    assert_eq!(
+        wall_us_of(&timeline, Track::Audio, 3_000_000),
+        EPOCH_US + 3_200_000
+    );
+}
+
+/// 経路と復号の最小の遅れが目標より大きいときは、自然な遅れを短くしないこと
+#[test]
+fn target_latency_does_not_shorten_natural_delay_when_path_is_slower() {
+    let mut timeline = create_timeline();
+    let base_us = 300_000;
+    for index in 0..30i64 {
+        let media_us = index * FRAME_US;
+        timeline.observe(
+            Track::Video,
+            EPOCH_US + media_us + base_us,
+            timestamp_of(media_us),
+        );
+    }
+    timeline.set_target_latency_ms(200);
+    assert_eq!(
+        timeline.video_delay_us(),
+        Some(0),
+        "映像の揺らぎは 0 ms であること"
+    );
+    assert_eq!(
+        timeline.presentation_delay_us(),
+        Some(base_us),
+        "表示の遅れは基準の遅れ 300 ms のままであること"
+    );
+    assert_eq!(
+        timeline.target_latency_limited_us(),
+        0,
+        "遅い経路は切り下げではないこと"
+    );
+}
+
+/// 基準の遅れが負のときは、targetLatency を総遅延として使わないこと
+#[test]
+fn target_latency_falls_back_to_relative_when_base_delay_is_negative() {
+    let mut timeline = create_timeline();
+    let clock_ahead_us = 500_000;
+    for index in 0..30i64 {
+        let media_us = index * FRAME_US;
+        // TIMESTAMP が受信側の壁時計より 500 ms 未来 (送受信で時計が合っていない)
+        timeline.observe(
+            Track::Video,
+            EPOCH_US + media_us,
+            timestamp_of(media_us + clock_ahead_us),
+        );
+    }
+    timeline.set_target_latency_ms(200);
+    assert_eq!(
+        timeline.video_delay_us(),
+        Some(200_000),
+        "相対の下限として邪魔をしないこと"
+    );
+    assert_eq!(
+        timeline.presentation_delay_us(),
+        Some(-clock_ahead_us + 200_000),
+        "時計のずれの分だけ負の表示の遅れになること"
+    );
+    assert_eq!(
+        wall_us_of(&timeline, Track::Video, clock_ahead_us),
+        EPOCH_US + 200_000,
+        "到着から 200 ms 後に表示すること"
+    );
+}
+
+/// 基準の遅れが目標より巨大なときは、目標を上乗せせず自然な遅れで表示すること
+#[test]
+fn target_latency_does_not_wait_when_base_delay_exceeds_target() {
+    for mode in 0..3 {
+        let mut timeline = create_timeline();
+        for index in 0..30i64 {
+            let media_us = index * FRAME_US;
+            let (wall_us, timestamp_us) = match mode {
+                // 配信開始からの相対時刻 (マイクロ秒) を送る
+                0 => (EPOCH_US + media_us, media_us),
+                // 秒単位の UNIX 時刻をマイクロ秒として解釈した場合
+                1 => (EPOCH_US + media_us, EPOCH_US / 1_000_000),
+                // 受信側の時計が送信側より 5 秒進んでいる
+                _ => (EPOCH_US + media_us + 5_000_000, timestamp_of(media_us)),
+            };
+            timeline.observe(Track::Video, wall_us, timestamp_us);
+        }
+        timeline.set_target_latency_ms(200);
+        assert_eq!(
+            timeline.video_delay_us(),
+            Some(0),
+            "mode={mode}: 目標の時刻を過ぎているため待ちを足さないこと"
+        );
+        assert_eq!(
+            timeline.target_latency_limited_us(),
+            0,
+            "mode={mode}: 切り下げとして数えないこと"
+        );
+        assert!(
+            timeline
+                .presentation_delay_us()
+                .is_some_and(|delay_us| delay_us > 1_000_000),
+            "mode={mode}: 基準の遅れを表示の遅れとして返すこと"
+        );
+    }
+}
+
+/// 基準の遅れが違っても、総遅延の目標は同じ壁時計の時刻を指すこと
+#[test]
+fn target_latency_aligns_different_base_delays_to_the_same_wall_clock() {
+    let mut timeline = create_timeline();
+    for index in 0..200i64 {
+        let media_us = index * 20_000;
+        timeline.observe(
+            Track::Audio,
+            EPOCH_US + media_us + 20_000,
+            timestamp_of(media_us),
+        );
+        timeline.observe(
+            Track::Video,
+            EPOCH_US + media_us + 80_000,
+            timestamp_of(media_us),
+        );
+    }
+    timeline.set_target_latency_ms(200);
+    assert_eq!(
+        wall_us_of(&timeline, Track::Audio, 3_000_000),
+        EPOCH_US + 3_200_000
+    );
+    assert_eq!(
+        wall_us_of(&timeline, Track::Video, 3_000_000),
+        EPOCH_US + 3_200_000
+    );
+    let breakdown = timeline.delay_breakdown();
+    assert_eq!(breakdown.audio.sync_extra_delay_us, 0);
+    assert_eq!(breakdown.video.sync_extra_delay_us, 0);
+}
+
+/// 揺らぎの吸収に必要な待ちが目標より大きいときは、目標のために待ちを削らないこと
+#[test]
+fn target_latency_does_not_cut_the_jitter_buffer_wait() {
+    let mut timeline = create_timeline();
+    // 映像は 5 枚に 1 枚 100 ms 遅れて届く。基準の遅れは 0 ms、揺らぎの遅れは 100 ms
+    for index in 0..120i64 {
+        let media_us = index * FRAME_US;
+        let jitter_us = if index % 5 == 4 { 100_000 } else { 0 };
+        timeline.observe(
+            Track::Video,
+            EPOCH_US + media_us + jitter_us,
+            timestamp_of(media_us),
+        );
+    }
+    timeline.set_target_latency_ms(50);
+    assert_eq!(timeline.video_delay_us(), Some(100_000));
+    assert_eq!(timeline.presentation_delay_us(), Some(100_000));
+}
+
+/// 経路差があるときは、両方のキューに収まる同じ時刻へ切り下げること
+#[test]
+fn target_latency_is_limited_so_both_queues_fit_the_same_time() {
+    for audio_first in [true, false] {
+        let mut timeline = create_timeline();
+        timeline.set_target_latency_ms(570);
+        for index in 0..60i64 {
+            let media_us = index * FRAME_US;
+            let (audio_base_us, video_base_us) = if audio_first {
+                (20_000, 80_000)
+            } else {
+                (80_000, 20_000)
+            };
+            timeline.observe(
+                Track::Audio,
+                EPOCH_US + media_us + audio_base_us,
+                timestamp_of(media_us),
+            );
+            timeline.observe(
+                Track::Video,
+                EPOCH_US + media_us + video_base_us,
+                timestamp_of(media_us),
+            );
+        }
+        assert_eq!(wall_us_of(&timeline, Track::Audio, 0), EPOCH_US + 520_000);
+        assert_eq!(wall_us_of(&timeline, Track::Video, 0), EPOCH_US + 520_000);
+        assert_eq!(
+            timeline.target_latency_limited_us(),
+            50_000,
+            "audio_first={audio_first}: 両方のキューに収まる上限まで切り下げること"
+        );
+
+        // 先に届く側が停止したら、残った側は自分の上限まで使える
+        let remaining = if audio_first {
+            Track::Video
+        } else {
+            Track::Audio
+        };
+        for index in 60..180i64 {
+            let media_us = index * FRAME_US;
+            timeline.observe(
+                remaining,
+                EPOCH_US + media_us + 80_000,
+                timestamp_of(media_us),
+            );
+        }
+        assert_eq!(
+            wall_us_of(&timeline, remaining, 0),
+            EPOCH_US + 570_000,
+            "audio_first={audio_first}: 残った側の目標を制限しないこと"
+        );
+        assert_eq!(timeline.target_latency_limited_us(), 0);
+    }
+}
+
+/// 上限で切り下げた分から基準の遅れを差し引くこと
+#[test]
+fn target_latency_limit_subtracts_base_delay() {
+    let mut timeline = create_timeline();
+    let base_us = 80_000;
+    for index in 0..30i64 {
+        let media_us = index * FRAME_US;
+        timeline.observe(
+            Track::Video,
+            EPOCH_US + media_us + base_us,
+            timestamp_of(media_us),
+        );
+    }
+    timeline.set_target_latency_ms(5_000);
+    // 30 fps のキューは 666 ms を吸収できるが、上限は 500 ms である。表示の遅れは
+    // 基準の 80 ms と上限の 500 ms の和になり、目標との差は 4,420 ms である
+    assert_eq!(
+        timeline.presentation_delay_us(),
+        Some(base_us + TIMELINE_MAX_PRESENTATION_DELAY_MS * 1_000)
+    );
+    assert_eq!(
+        timeline.target_latency_limited_us(),
+        5_000_000 - base_us - TIMELINE_MAX_PRESENTATION_DELAY_MS * 1_000
+    );
 }
 
 /// キュー由来の上限で targetLatency を切り下げ、切り下げた分を計器に出すこと
@@ -2333,14 +2730,14 @@ mod freshness {
             observe_at(&mut timeline, Track::Audio, at_us, at_us - 80_000);
             observe_at(&mut timeline, Track::Video, at_us, at_us);
         }
-        assert_eq!(timeline.delay_breakdown().video.sync_extra_delay_us, 80_000);
+        assert_eq!(timeline.delay_breakdown().video.sync_extra_delay_us, 40_000);
 
         // 音声の観測は 1.5 秒で失効する。そこから 1 秒分 (20 ms) だけ戻す。利用者が指定した
         // 90 ms は同期のための余分な待ちではないため戻さない
         for at_us in (1_020_000..=2_500_000).step_by(20_000) {
             observe_at(&mut timeline, Track::Video, at_us, at_us);
         }
-        assert_eq!(timeline.delay_breakdown().video.sync_extra_delay_us, 60_000);
+        assert_eq!(timeline.delay_breakdown().video.sync_extra_delay_us, 20_000);
         assert!(!timeline.sharing_bases());
         for at_us in (2_520_000..=5_500_000).step_by(20_000) {
             observe_at(&mut timeline, Track::Video, at_us, at_us);
@@ -2374,7 +2771,7 @@ mod freshness {
             timeline.sharing_bases(),
             "戻ってきた後の通常の到着で基準を共有すること"
         );
-        assert_eq!(timeline.delay_breakdown().video.sync_extra_delay_us, 80_000);
+        assert_eq!(timeline.delay_breakdown().video.sync_extra_delay_us, 40_000);
     }
 
     /// 音声の到着基準へ合わせていた映像も、音声の観測が失効したら待ちを増やさないこと

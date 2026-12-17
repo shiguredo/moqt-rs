@@ -763,15 +763,6 @@ impl PlayoutTimeline {
     /// 両方の観測が観測時計で失効しておらず、どちらも戻ってきたばかりではないときだけ
     /// true を返す。
     pub(super) fn sync_observations_fresh(&self) -> bool {
-        let Some(now_us) = self.sync_input_clock_us else {
-            return false;
-        };
-        [Track::Audio, Track::Video].into_iter().all(|track| {
-            self.tracks[track.index()]
-                .sync_observation
-                .is_some_and(|observation| {
-                    !observation.recovering && now_us < observation.expires_at_us
-                })
-        })
+        self.sync_observation_fresh(Track::Audio) && self.sync_observation_fresh(Track::Video)
     }
 }

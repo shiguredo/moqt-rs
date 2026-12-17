@@ -10,6 +10,7 @@
 //! `tests/test_playout/timeline.rs` の単体テストが固定する。
 
 use pbt::common::test_runner;
+use shiguredo_moqt::playout::jitter_estimator::AUDIO_JITTER_STEP_US;
 use shiguredo_moqt::playout::timeline::{
     PlayoutTimeline, TIMELINE_ARRIVAL_DELAY_US, TIMELINE_AUDIO_DELAY_FLOOR_US,
     TIMELINE_BASE_DRIFT_US, TIMELINE_BASE_UNSHARED_RELEASE_US, TIMELINE_DELAY_DECAY_US_PER_SECOND,
@@ -136,7 +137,7 @@ fn generation_advances_on_a_discontinuity() -> noprop::TestResult {
     Ok(())
 }
 
-/// 表示の遅れは上限を超えず、targetLatency の下限を守ること
+/// 表示の遅れは上限を超えず、targetLatency を総遅延として守ること
 #[test]
 fn presentation_delays_respect_the_limits() -> noprop::TestResult {
     let mut runner = test_runner()?;
@@ -148,10 +149,19 @@ fn presentation_delays_respect_the_limits() -> noprop::TestResult {
         };
         let mut timeline = PlayoutTimeline::with_config(config);
         let wall_us = 100_000_000;
-        let timestamp_us = 10_000_000;
+        // 経路と復号の最小の遅れを 80 ms にし、targetLatency が総遅延として効く範囲を作る
+        let timestamp_us = wall_us - 80_000;
         timeline.observe(Track::Audio, wall_us, timestamp_us);
         timeline.observe(Track::Video, wall_us, timestamp_us);
         let cap_us = timeline.delay_breakdown().presentation_delay_cap_us;
+        let base_us = timeline
+            .delay_breakdown()
+            .audio
+            .base_delay_us
+            .unwrap_or(0);
+        let target_wait_us = (target_latency_ms * 1_000)
+            .saturating_sub(base_us.max(0))
+            .min(cap_us);
         for (track, delay_us) in [
             (Track::Audio, timeline.presentation_extra_delay_us()),
             (Track::Video, timeline.video_delay_us()),
@@ -162,8 +172,8 @@ fn presentation_delays_respect_the_limits() -> noprop::TestResult {
                 "{track:?} の表示の遅れが上限を超えない: {delay_us} cap={cap_us}"
             );
             assert!(
-                delay_us >= (target_latency_ms * 1_000).min(cap_us),
-                "{track:?} の表示の遅れが下限を下回らない: {delay_us}"
+                delay_us >= target_wait_us,
+                "{track:?} の待ちが targetLatency から基準の遅れを引いた分を下回らない: {delay_us} target_wait={target_wait_us}"
             );
         }
         Ok(())
@@ -252,7 +262,7 @@ fn presentation_and_breakdown_stay_consistent() -> noprop::TestResult {
     Ok(())
 }
 
-/// 音声の予算が常に 50〜100 ms に収まること
+/// 音声の予算が観測した揺らぎと出力先行量の和を超えないこと
 #[test]
 fn the_audio_budget_stays_between_the_floor_and_the_cap() -> noprop::TestResult {
     let mut runner = test_runner()?;
@@ -260,20 +270,37 @@ fn the_audio_budget_stays_between_the_floor_and_the_cap() -> noprop::TestResult 
         let arrivals_len = noprop::sample_usize_in(ctx, 100..=250);
         let mut timeline = PlayoutTimeline::new();
         let mut previous_arrival_us = 0i64;
+        let mut min_offset_us = i64::MAX;
+        let mut max_offset_us = i64::MIN;
+        let mut max_lead_us = 0i64;
         for index in 0..arrivals_len {
             let timestamp_us = 1_000_000 + index as i64 * 20_000;
             let jitter_us = noprop::sample_usize_in(ctx, 0..=80_000) as i64;
             let lead_us = noprop::sample_usize_in(ctx, 0..=150_000) as i64;
             let arrival_us = (previous_arrival_us + 100).max(timestamp_us + jitter_us);
             previous_arrival_us = arrival_us;
+            min_offset_us = min_offset_us.min(arrival_us - timestamp_us);
+            max_offset_us = max_offset_us.max(arrival_us - timestamp_us);
+            max_lead_us = max_lead_us.max(lead_us);
             timeline.observe(Track::Audio, arrival_us, timestamp_us);
             timeline.observe_audio_output_lead(lead_us, arrival_us);
             let delay = timeline.audio_delay_stats();
+            let observed_jitter_us = (max_offset_us - min_offset_us)
+                .saturating_add(AUDIO_JITTER_STEP_US - 1)
+                / AUDIO_JITTER_STEP_US
+                * AUDIO_JITTER_STEP_US;
+            let allowed_upper_us =
+                TIMELINE_ARRIVAL_DELAY_US.max(observed_jitter_us.saturating_add(max_lead_us));
             assert!(
-                (TIMELINE_AUDIO_DELAY_FLOOR_US..=TIMELINE_ARRIVAL_DELAY_US)
-                    .contains(&delay.target_us),
-                "音声の予算が 50〜100 ms の外に出た: {}",
+                delay.target_us >= TIMELINE_AUDIO_DELAY_FLOOR_US,
+                "音声の予算が下限を下回った: {}",
                 delay.target_us
+            );
+            assert!(
+                delay.target_us <= allowed_upper_us,
+                "音声の予算が観測した揺らぎと出力先行量の和を超えた: target={} allowed={}",
+                delay.target_us,
+                allowed_upper_us
             );
             assert!(
                 delay
@@ -526,19 +553,19 @@ fn the_unshared_hold_is_released_after_the_return_streak() -> noprop::TestResult
         let interval_us = noprop::sample_u64_in(ctx, 20_000..=200_000) as i64;
         let mut timeline = PlayoutTimeline::new();
         let mut wall_us = 10_000_000;
-        // 映像が 250 ms 遅い状態で水準を決める
+        // 映像の基準が音声より 250 ms 遅い状態で水準を決める
         for _ in 0..110 {
             wall_us += interval_us;
-            timeline.observe(Track::Audio, wall_us, wall_us - 1_000_000);
-            timeline.observe(Track::Video, wall_us, wall_us - 1_250_000);
+            timeline.observe(Track::Audio, wall_us, wall_us);
+            timeline.observe(Track::Video, wall_us, wall_us - 250_000);
         }
         assert!(timeline.sharing_bases(), "差が閾値の中なら共有すること");
 
         // 明示の `target_latency` を上げると、差は動いていないのに閾値が下がって解除される
         timeline.set_target_latency_ms(400);
         wall_us += interval_us;
-        timeline.observe(Track::Audio, wall_us, wall_us - 1_000_000);
-        timeline.observe(Track::Video, wall_us, wall_us - 1_250_000);
+        timeline.observe(Track::Audio, wall_us, wall_us);
+        timeline.observe(Track::Video, wall_us, wall_us - 250_000);
         assert_eq!(
             timeline.unshared_reason(),
             UnsharedReason::Difference,
@@ -553,8 +580,8 @@ fn the_unshared_hold_is_released_after_the_return_streak() -> noprop::TestResult
         let mut released_at_us = None;
         for step in 1..=200 {
             wall_us += interval_us;
-            timeline.observe(Track::Audio, wall_us, wall_us - 1_000_000);
-            timeline.observe(Track::Video, wall_us, wall_us - 1_250_000);
+            timeline.observe(Track::Audio, wall_us, wall_us);
+            timeline.observe(Track::Video, wall_us, wall_us - 250_000);
             if timeline.sharing_bases() {
                 released_at_us = Some(step * interval_us);
                 break;
@@ -922,18 +949,21 @@ fn the_audio_budget_uses_the_documented_constants() -> noprop::TestResult {
         );
         assert_eq!(TIMELINE_WINDOW_US, 10_000_000);
         assert_eq!(TIMELINE_MIN_BASE_DIFFERENCE_MS, 100);
-        let target_latency_ms = noprop::sample_usize_in(ctx, 0..=600) as i64;
+        let target_latency_ms = noprop::sample_usize_in(ctx, 0..=2_000) as i64;
         let mut timeline = PlayoutTimeline::with_config(TimelineConfig {
             target_latency_ms,
             ..TimelineConfig::default()
         });
         timeline.observe(Track::Audio, 10_000_000, 9_000_000);
         timeline.observe(Track::Video, 10_000_000, 9_000_000);
-        // 上限に収まらない分は切り下げとして読める
+        // 上限に収まらない分は切り下げとして読める。両方の観測が新鮮なので、早く届く側の
+        // 基準の遅れ 1,000 ms と上限の和が総遅延の上限になる
         let cap_us = timeline.delay_breakdown().presentation_delay_cap_us;
         assert_eq!(
             timeline.target_latency_limited_us(),
-            (target_latency_ms * 1_000).saturating_sub(cap_us).max(0)
+            (target_latency_ms * 1_000)
+                .saturating_sub(1_000_000 + cap_us)
+                .max(0)
         );
         Ok(())
     })?;

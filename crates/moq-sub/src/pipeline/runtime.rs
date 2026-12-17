@@ -372,7 +372,7 @@ pub(super) fn select_subscription_targets(
 
 /// カタログの targetLatency をプレイヤーへ渡す
 ///
-/// プレイヤーは時間軸の表示の遅れの下限として反映する。対象は実際に購読する track の
+/// プレイヤーは時間軸の総遅延の目標として反映する。対象は実際に購読する track の
 /// render group に属する track に限る (別の render group の宣言値を購読中の track に
 /// 適用しない。draft-ietf-moq-msf-02 §5.2.9 は同じ render group の track が同一の
 /// targetLatency を持つことを MUST とする)。

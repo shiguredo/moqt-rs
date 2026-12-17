@@ -4,19 +4,26 @@
 //! 構造が保たれることを検証する。時間圧縮は削る窓の外側のサンプルを変えず、窓の中も
 //! 「元の位置」と「周期ぶん後ろの位置」の間の値にしかならない (クロスフェードの重みが
 //! 0 から 1 の間にあるため)。時間伸長は実音の先頭と末尾を変えず、元の振幅を増やさない。
+//! 24 kHz と 44.1 kHz は解析用の信号だけを 48 kHz の格子へ換算するため、対応レートとして
+//! 含める。再生用の時間伸縮 (`stretch_for_playout`) は、要求した方向と上限の範囲で長さを
+//! 変え、入力を書き換えず、チャンネル数を保つ。周期単位の伸縮が効かない雑音では、履歴の
+//! チャンネル数が合うときだけ最大 2.5 % の線形補間へフォールバックする。
 
 use pbt::common::test_runner;
 use shiguredo_moqt::playout::stretch::{
-    TIME_STRETCH_CONCEAL_END_GAIN, TIME_STRETCH_MAX_LAG, TIME_STRETCH_MIN_LAG, compress, conceal,
-    concealment_end_gain, is_time_stretch_available, preemptively_expand,
+    PlayoutStretchRequest, TIME_STRETCH_CONCEAL_END_GAIN, TIME_STRETCH_MAX_LAG,
+    TIME_STRETCH_MIN_LAG, compress, conceal, concealment_end_gain, is_time_stretch_available,
+    preemptively_expand, stretch_for_playout,
 };
 
 /// 対応しているサンプルレートと、4 kHz の 1 サンプルに対応する入力のサンプル数
 ///
-/// 44.1 kHz は解析用の信号だけを 48 kHz へ換算するため、倍率が非整数 (11.025) になる。
-const SUPPORTED_RATES: [(u32, f64); 5] = [
+/// 24 kHz と 44.1 kHz は解析用の信号だけを 48 kHz へ換算するため、24 kHz の倍率は 6、
+/// 44.1 kHz の倍率は非整数 (11.025) になる。
+const SUPPORTED_RATES: [(u32, f64); 6] = [
     (8_000, 2.0),
     (16_000, 4.0),
+    (24_000, 6.0),
     (32_000, 8.0),
     (44_100, 11.025),
     (48_000, 12.0),
@@ -35,6 +42,8 @@ fn sample_length(ctx: &mut noprop::TestCaseContext, sample_rate: u32) -> usize {
     let boundaries: &[usize] = match sample_rate {
         // 8 kHz: 間引き後 59 / 60 / 61 サンプル
         8_000 => &[0, 1, 123, 124, 126, 160],
+        // 24 kHz: 解析用の 48 kHz 変換を含む境界 (間引き後 60 / 61 サンプル)
+        24_000 => &[0, 1, 370, 371, 372, 480],
         // 44.1 kHz: 解析用の 48 kHz 変換を含む境界
         44_100 => &[0, 1, 800, 882, 441, 1_323],
         // 16 / 32 / 48 kHz の各レート
@@ -458,5 +467,119 @@ fn preemptive_expand_does_nothing_when_unavailable() -> noprop::TestResult {
         assert_eq!(expansion.added_samples, 0, "上限が 0 なら伸ばさない");
         Ok(())
     })?;
+    Ok(())
+}
+
+/// 再生用の時間伸縮は、要求した方向と上限の範囲で長さだけを変え、入力を書き換えず、
+/// チャンネル数と有限性を保ち、操作しなかったときは入力をそのまま返す
+///
+/// 対応するレート (24 kHz と 44.1 kHz の解析用換算を含む) と対応外の 96 kHz を混ぜる。
+/// 周期単位の伸縮が効かない雑音では、履歴のチャンネル数が合うときだけ線形補間の
+/// フォールバックが働き、最大 2.5 % の範囲に収まる。
+#[test]
+fn stretch_for_playout_keeps_the_length_direction_and_inputs() -> noprop::TestResult {
+    // 変化した / しなかった / 2.5 % 以下の変化を通ったことを数える
+    let changed_seen = std::cell::Cell::new(0usize);
+    let unchanged_seen = std::cell::Cell::new(0usize);
+    let small_change_seen = std::cell::Cell::new(0usize);
+    let mut runner = test_runner()?;
+    runner.run(256, |ctx| {
+        // 対応外のレート (96 kHz) も 1/6 の割合で混ぜる
+        let (sample_rate, grid) = if noprop::sample_ratio(ctx, noprop::Ratio::one_nth(6)) {
+            (96_000u32, 24.0)
+        } else {
+            sample_supported_rate(ctx)
+        };
+        let length = sample_length(ctx, sample_rate);
+        let channel_count = noprop::sample_usize_in(ctx, 1..=2);
+        let channels = sample_channels(ctx, length, channel_count, grid);
+        // 履歴はチャンネル数が合う / 空 / チャンネル数違いを混ぜる
+        let history = match noprop::sample_usize_in(ctx, 0..3) {
+            0 => {
+                let history_length = noprop::sample_usize_in(ctx, 0..=length);
+                sample_channels(ctx, history_length, channel_count, grid)
+            }
+            1 => Vec::new(),
+            _ => {
+                let history_length = noprop::sample_usize_in(ctx, 0..=64);
+                sample_channels(ctx, history_length, channel_count + 1, grid)
+            }
+        };
+        let max_length_change_samples = match noprop::sample_usize_in(ctx, 0..6) {
+            0 => 0,
+            1 => 1,
+            2 => length / 2,
+            3 => length,
+            4 => usize::MAX,
+            _ => noprop::sample_usize_in(ctx, 0..=length.max(1)),
+        };
+        let compress = noprop::sample_bool(ctx);
+        let request = if compress {
+            PlayoutStretchRequest::compress(max_length_change_samples)
+        } else {
+            PlayoutStretchRequest::expand(max_length_change_samples)
+        };
+        let original_channels = channels.clone();
+        let original_history = history.clone();
+        let result = stretch_for_playout(&channels, &history, sample_rate, request);
+        assert_eq!(
+            channels, original_channels,
+            "入力のチャンネルを書き換えないこと"
+        );
+        assert_eq!(history, original_history, "履歴を書き換えないこと");
+        assert_eq!(
+            result.channels.len(),
+            channel_count,
+            "チャンネル数を保つこと"
+        );
+        let change = result.length_change_samples;
+        assert!(
+            change.unsigned_abs() <= max_length_change_samples,
+            "要求した上限を超えないこと: change={change} max={max_length_change_samples}"
+        );
+        if compress {
+            assert!(change <= 0, "圧縮の要求で伸びないこと: change={change}");
+        } else {
+            assert!(change >= 0, "伸長の要求で縮まないこと: change={change}");
+        }
+        let expected_length = (length as isize + change) as usize;
+        for (index, output) in result.channels.iter().enumerate() {
+            assert_eq!(
+                output.len(),
+                expected_length,
+                "index={index} の長さが入力の長さに変化量を足した長さであること"
+            );
+            assert!(
+                output.iter().all(|sample| sample.is_finite()),
+                "index={index} の出力が有限であること"
+            );
+        }
+        if change == 0 {
+            unchanged_seen.set(unchanged_seen.get() + 1);
+            assert_eq!(
+                result.channels, original_channels,
+                "操作しなかったときは入力をそのまま返すこと"
+            );
+        } else {
+            changed_seen.set(changed_seen.get() + 1);
+            // 2.5 % 以下に収まる変化 (線形補間のフォールバック相当) を通った
+            if change.unsigned_abs() <= (length as f64 * 0.025).floor() as usize {
+                small_change_seen.set(small_change_seen.get() + 1);
+            }
+        }
+        Ok(())
+    })?;
+    assert!(
+        changed_seen.get() > 0,
+        "長さが変わる入力を通っていない\n{runner}"
+    );
+    assert!(
+        unchanged_seen.get() > 0,
+        "操作しない入力を通っていない\n{runner}"
+    );
+    assert!(
+        small_change_seen.get() > 0,
+        "2.5 % 以下の変化を通っていない\n{runner}"
+    );
     Ok(())
 }

@@ -4,6 +4,8 @@
 //! 空いている区間に全体が入り、先頭をまだ書ける場合だけ、その空きへ差し込む。それ以外の
 //! 古い媒体は、新しい音として末尾へ追記せずに捨てる。出力の位置が進んでも媒体位置が後ろへ
 //! 戻る (直前に鳴らした音より古い音を後ろへ並べる) ことを防ぐためである。
+//! 復号の前に順序を回復する経路のために、直前に予約した音の確定済み終端から欠落の始点と
+//! 後続の始点を求める API も持つ。
 //!
 //! 予約は計画 ([`AudioReservationOrder::plan`]) と確定 ([`AudioReservationOrder::commit_append`]
 //! / [`AudioReservationOrder::commit_repair`]) に分ける。計画は状態を進めない (書けなくなった
@@ -77,6 +79,20 @@ pub struct OrderedAudioMedia {
     ///
     /// 位置は (group_id, object_id) の辞書順で比べる ([`Location`] の順序)。
     pub location: Option<Location>,
+}
+
+/// 欠落の後に続く音の、順序回復に使う時刻情報
+///
+/// 復号の前に欠落を待つ期限を求めるための入力であり、[`OrderedAudioMedia`] のうち種類、
+/// 先頭の媒体時刻、世代だけを使う。それ以外の形式や位置は順序の判定に使わない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioRecoverySuccessor {
+    /// 時刻の種類
+    pub kind: OrderedAudioTimestampKind,
+    /// 後続の音の先頭の媒体時刻 (マイクロ秒)
+    pub timestamp_us: i64,
+    /// 媒体時刻の世代
+    pub epoch: u64,
 }
 
 /// 予約の配置
@@ -221,6 +237,59 @@ impl AudioReservationOrder {
     /// 空の状態で作る
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 欠落の直前の予約が現世代にあるときだけ、復号前に使える出力上の始点を返す
+    ///
+    /// 欠落の直前に確定した音が `preceding` の位置にあり、後続の `successor` と同じ種類・
+    /// 世代であり、時間軸が不明な音を挟んでいないときだけ、直前の音の確定済み終端
+    /// (予約した出力時刻、マイクロ秒) を返す。欠落が 1 音分を超える場合や、時刻の逆行、
+    /// 位置・世代・種類が合わない場合は `None` を返す。
+    ///
+    /// 戻り値は欠落した音の再生位置であり、後続の音を置ける位置は
+    /// [`AudioReservationOrder::successor_start_us`] で求める。
+    pub fn missing_start_us(
+        &self,
+        preceding: Location,
+        successor: &AudioRecoverySuccessor,
+    ) -> Option<i64> {
+        let latest = self.latest?;
+        if self.untimed_since_latest
+            || compare_located(latest.media.location, Some(preceding)) != Some(Ordering::Equal)
+            || latest.media.epoch != successor.epoch
+            || latest.media.kind != successor.kind
+        {
+            return None;
+        }
+        let gap_us = successor
+            .timestamp_us
+            .saturating_sub(media_end_us(&latest.media));
+        let max_gap_us = latest
+            .media
+            .duration_us
+            .saturating_mul(2)
+            .saturating_add(MEDIA_ROUNDING_US);
+        (gap_us > MEDIA_ROUNDING_US && gap_us <= max_gap_us).then_some(latest.end_at_us)
+    }
+
+    /// 欠けた音の次に置く後続を、まだ予約できる出力時刻を返す
+    ///
+    /// 欠けを復号へ渡す期限ではなく、その後続の復号を始められる期限を求める。欠けた音の
+    /// 再生位置を過ぎても、後続の再生位置までに復号れば順序を戻せるためである。欠けた音が
+    /// 1 音分を超える場合や、位置・世代・種類が合わない場合は `None` を返す。
+    ///
+    /// 単位は出力の時刻 (マイクロ秒) である。
+    pub fn successor_start_us(
+        &self,
+        preceding: Location,
+        successor: &AudioRecoverySuccessor,
+    ) -> Option<i64> {
+        let start_us = self.missing_start_us(preceding, successor)?;
+        let latest = self.latest?;
+        let gap_us = successor
+            .timestamp_us
+            .saturating_sub(media_end_us(&latest.media));
+        Some(start_us.saturating_add(gap_us))
     }
 
     /// 音の配置を計画する

@@ -9,6 +9,7 @@ pub mod catch_up;
 pub(crate) mod catch_up_limit;
 pub mod expansion;
 pub mod gap;
+pub mod jitter_estimator;
 pub mod output_sync;
 pub mod predictor;
 pub mod publish_catch_up;

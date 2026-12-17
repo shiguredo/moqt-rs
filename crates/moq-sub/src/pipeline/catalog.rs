@@ -252,7 +252,7 @@ pub(super) async fn receive_catalog(
             CATALOG_TIMEOUT.as_millis()
         )));
     };
-    // targetLatency は再生側の時間軸が表示の遅れの下限に使う。どの track を購読するかは
+    // targetLatency は再生側の時間軸が総遅延の目標に使う。どの track を購読するかは
     // 呼び出し側が決めるため、ここでは選択した track の情報だけを返し、値の決定は呼び出し側で行う
     warn_unusable_locmaf_tracks(catalog);
     // 候補ごとに初期化と保護の判定を行い、使えない track は飛ばして次を試す。Shaka Player は

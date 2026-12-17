@@ -1190,7 +1190,7 @@ fn run_raw_player(
                 display_backlog.load(std::sync::atomic::Ordering::Relaxed),
             );
         }
-        // カタログの targetLatency が届いていれば、表示の遅れの下限として時間軸へ反映する。
+        // カタログの targetLatency が届いていれば、総遅延の目標として時間軸へ反映する。
         // カタログは再生開始後に届くため、ここで毎回確認する
         let catalog_target_latency_ms =
             target_latency_ms.load(std::sync::atomic::Ordering::Relaxed);
@@ -2061,9 +2061,10 @@ impl AudioPlayoutAssembly {
         enforce_target: bool,
     ) -> Option<(AudioPlayoutArrangement, AudioPlayoutPlan)> {
         // 4 kHz へ間引くフィルタの表に無いサンプルレート (96 kHz など) では、ピッチの
-        // 周期を求められないため時間圧縮も補間も働かない。44.1 kHz は解析用の換算で周期を
-        // 求めるため使える。落ちずに「操作しない」を返して区別
-        // できないので、計器に数えて気付けるようにする。数えるだけで鳴らし方は変えない
+        // 周期を求められないため周期単位の時間圧縮も補間も働かない。24 kHz と 44.1 kHz は
+        // 解析用の換算で周期を求めるため使える。周期を使えない音でも連続した実音では
+        // 線形補間へ落ちるため、この計器は「周期単位の伸縮が使えない」ことを表す。
+        // 数えるだけで鳴らし方は変えない
         if !stretch::is_time_stretch_available(audio.sample_rate) {
             self.stats.record_stretch_unavailable();
         }
@@ -2077,8 +2078,9 @@ impl AudioPlayoutAssembly {
         // 到着基準で並べる
         let target_start_us =
             wall_clock_pts(audio).and_then(|pts_us| timeline.present_us(Track::Audio, pts_us));
-        // 音声の予算。直近 2 秒の到着の揺らぎと直近 1 秒の実出力の先行量から決まる
-        // (時間軸が設定した下限〜100 ms に切る)。並べすぎの判定に使う
+        // 音声の予算。直近 2 秒の到着の揺らぎと繰り返す遅着の推定の大きい方に、直近 1 秒の
+        // 実出力の先行量を足し、下限と表示の遅れの上限の間に切った値である。並べすぎの
+        // 判定に使う
         let min_delay_us = timeline.config().audio_min_delay_us;
         let delay_us = timeline
             .playout_delay_us()
@@ -2458,22 +2460,24 @@ impl AudioPlayoutAssembly {
     /// 補間で埋まらなかった隙間と検出したアンダーランの回数・合計・最大、鳴るはずの時刻
     /// (絶対値)、到着から鳴り始めるまでと予定に対する余裕の分布 (p50 / p95)、理由別の
     /// 捨ての件数と長さ、時間圧縮と補間を使えないサンプルレートで受け取った音の数、
-    /// 音声だけの購読か、音声の予算の内訳 (揺らぎ・実出力の先行量・不感帯)、時間伸長した
-    /// 長さ、到着基準の実出力の深さ、直近の drain の結果、予約の予定から実際の出力までの
-    /// 残差を出す。
+    /// 音声だけの購読か、音声の予算の内訳 (直近 2 秒の揺らぎ・繰り返す遅着の推定・実出力の
+    /// 先行量・不感帯)、供給不足の回数、時間伸長した長さ、到着基準の実出力の深さ、直近の
+    /// drain の結果、予約の予定から実際の出力までの残差を出す。
     fn log_fields(&mut self, timeline: &PlayoutTimeline, now_us: i64) -> String {
         let snapshot = self.snapshot(now_us);
         let breakdown = timeline.delay_breakdown();
         let audio_delay = timeline.audio_delay_stats();
         let deadband_us = timeline.compression_deadband_us(AUDIO_PLAYOUT_STRETCH_MIN_US);
         format!(
-            "audio_only={} jitter_ms={} output_lead_ms={} target_ms={} deadband_ms={} expanded_ms={} gaps={} gap_ms={} gap_max_ms={} unrecoverable_gaps={} unrecoverable_gap_ms={} underruns={} underrun_ms={} underrun_max_ms={} arrival_depth_ms={} playout last_target_us={} last_arrival_us={} last_start_us={} last_slack={}ms last_start_delay={}ms last_lateness={}ms slack_p50_p95={}ms start_delay_p50_p95={}ms lateness_p50_p95={}ms played={} played_ms={} arrival_planned={} missed={} missed_ms={} missed_backlog={} missed_stale_media={} missed_catch_up={} missed_error={} missed_stopped={} stretch_unavailable={} audio_playout_correction={}ms drain={}",
+            "audio_only={} jitter_ms={} peak_jitter_ms={} output_lead_ms={} target_ms={} deadband_ms={} expanded_ms={} starvations={} gaps={} gap_ms={} gap_max_ms={} unrecoverable_gaps={} unrecoverable_gap_ms={} underruns={} underrun_ms={} underrun_max_ms={} arrival_depth_ms={} playout last_target_us={} last_arrival_us={} last_start_us={} last_slack={}ms last_start_delay={}ms last_lateness={}ms slack_p50_p95={}ms start_delay_p50_p95={}ms lateness_p50_p95={}ms played={} played_ms={} arrival_planned={} missed={} missed_ms={} missed_backlog={} missed_stale_media={} missed_catch_up={} missed_error={} missed_stopped={} stretch_unavailable={} audio_playout_correction={}ms drain={}",
             self.audio_only,
             duration_log(audio_delay.jitter_us),
+            duration_log(audio_delay.peak_jitter_us),
             duration_log(audio_delay.output_lead_us),
             audio_delay.target_us / 1000,
             deadband_us / 1000,
             self.scheduler.expanded_us() / 1000,
+            self.scheduler.starvations(),
             snapshot.gaps,
             snapshot.gap_total_us / 1000,
             snapshot.gap_max_us / 1000,
@@ -3149,10 +3153,10 @@ struct AppliedAudioPlayout {
 
 /// スケジューラが決めた詰め・伸長・隙間の材料化を音声へ適用する (再生機器には触れない)
 ///
-/// 順序は moqt-js の `playSound` と同じである。まず `compress_us` まで波形の周期 1 つ分を
-/// 削って今回の音を詰める。削れる長さは周期で決まり、要求された長さとは一致しないため、
-/// 実際に削れた長さを `compressed_us` として返す。次に `expand_us` まで直前の実音を
-/// 重ねて周期 1 つ分ずつ伸ばし、実際に伸びた長さを `expanded_us` として返す。
+/// 順序は moqt-js の `playSound` と同じである。まず `compress_us` または `expand_us` の
+/// 要求を [`stretch::stretch_for_playout`] へ渡し、波形の周期 1 つ分ずつ詰めるか、直前の
+/// 実音を重ねて伸ばす。周期を使えない音では、連続した実音に限り最大 2.5 % の線形補間で
+/// 長さを合わせる。実際に変わった長さを `compressed_us` / `expanded_us` として返す。
 ///
 /// 隙間が無いのに媒体時刻が飛んだ音は、直前の音の末尾へ先頭を接続する。最後に
 /// `total_gap_us` の隙間を [`gap::materialize`] で全長ぶん材料化する。補間できなかった分は
@@ -3182,57 +3186,33 @@ fn apply_audio_playout(
     let sample_rate = audio.sample_rate;
     // 履歴はサンプルレートとチャンネル数が一致するときだけ使える
     let usable_history = played_history.filter(|history| is_history_usable(history, audio));
-    // 時間圧縮の解析には、媒体時刻がつながっている直前の実音だけを渡す。短いフレームで
-    // 現在の音だけでは周期を求められないときに、履歴と連結した窓で探すために使う
-    let compress_history: &[Vec<f32>] = match usable_history {
+    // 時間伸縮の解析には、媒体時刻がつながっている直前の実音だけを渡す。短いフレームで
+    // 現在の音だけでは周期を求められないときに、履歴と連結した窓で探すために使う。
+    // 周期を使えない音の線形補間でも、履歴があることを連続した実音の確認に使う
+    let stretch_history: &[Vec<f32>] = match usable_history {
         Some(history) if media_gap_us.saturating_abs() <= 1 => &history.channels,
         _ => &[],
     };
     // stretch は f32 のチャンネルごとの波形を扱う。S16 interleaved から直して分ける
     let mut channel_pcm = pcm_f32_to_channels(&pcm_i16_to_f32(&audio.pcm), channels);
-    // 1. 時間圧縮。削ってよい長さの上限は、目標に対して遅れている分までにする。周期が
-    //    これを超える音では削らない。削ると行き過ぎて「早すぎる」側へ振れ、次の音でまた
-    //    遅れて詰める往復になり、往復のたびに周期が 1 つ消える
+    // 1. 時間圧縮と時間伸長。要求は排他であり、周期単位の伸縮ができないときは連続した
+    //    実音の線形補間へ落ちる。削ってよい長さの上限は、目標に対して遅れている分までにする
     let mut compressed_us = 0;
-    if compress_us > 0 {
-        let used_frames = channel_pcm.first().map_or(0, Vec::len);
-        let mut channel_slices: Vec<&mut [f32]> = channel_pcm
-            .iter_mut()
-            .map(|channel| channel.as_mut_slice())
-            .collect();
-        let removed = stretch::compress_with_history(
-            &mut channel_slices,
-            sample_rate,
-            us_to_samples(compress_us, sample_rate),
-            compress_history,
-        );
-        if removed < 0 {
-            // 削った分だけ後ろを詰めた状態で使う範囲が短くなる
-            let removed_frames = removed.unsigned_abs().min(used_frames);
-            compressed_us = samples_to_us(removed_frames, sample_rate);
-            let remaining_frames = used_frames - removed_frames;
-            for channel in &mut channel_pcm {
-                channel.truncate(remaining_frames);
-            }
-        }
-    }
-    // 2. 時間伸長。履歴には直前に鳴らした実音の末尾 30 ms を渡す。媒体時刻が 1 マイクロ秒
-    //    以下でつながっているときだけ渡す (離れている音を重ねると継ぎ目が崩れる)
     let mut expanded_us = 0;
-    if expand_us > 0 {
-        let history: &[Vec<f32>] = match usable_history {
-            Some(history) if media_gap_us.saturating_abs() <= 1 => &history.channels,
-            _ => &[],
-        };
-        let expansion = stretch::preemptively_expand(
-            &channel_pcm,
-            history,
-            sample_rate,
-            us_to_samples(expand_us, sample_rate),
-        );
-        if expansion.added_samples > 0 && !expansion.channels.is_empty() {
-            expanded_us = samples_to_us(expansion.added_samples, sample_rate);
-            channel_pcm = expansion.channels;
+    if let Some(request) =
+        stretch::PlayoutStretchRequest::from_us(compress_us, expand_us, sample_rate)
+    {
+        let result =
+            stretch::stretch_for_playout(&channel_pcm, stretch_history, sample_rate, request);
+        if result.length_change_samples != 0 {
+            let changed_us =
+                samples_to_us(result.length_change_samples.unsigned_abs(), sample_rate);
+            if result.length_change_samples < 0 {
+                compressed_us = changed_us;
+            } else {
+                expanded_us = changed_us;
+            }
+            channel_pcm = result.channels;
         }
     }
     // 3. 隙間を材料化していないのに媒体時刻が飛んだときは、直前の音の末尾へ先頭を接続する
@@ -3429,18 +3409,6 @@ fn has_audio_frames(audio: &DecodedAudioFrame) -> bool {
         return false;
     }
     audio.pcm.len() / usize::from(audio.channels) > 0
-}
-
-/// マイクロ秒に相当するサンプル数 (四捨五入)
-///
-/// 時間圧縮で削ってよい長さの上限を求めるときに使う (`samples_to_us` と逆向きの丸め)。
-/// 0 以下とサンプルレートが 0 のときは 0 を返す。
-fn us_to_samples(us: i64, sample_rate: u32) -> usize {
-    if us <= 0 || sample_rate == 0 {
-        return 0;
-    }
-    let scaled = us.saturating_mul(i64::from(sample_rate));
-    usize::try_from(scaled.saturating_add(500_000) / 1_000_000).unwrap_or(usize::MAX)
 }
 
 /// サンプル数をマイクロ秒へ直す (四捨五入)
@@ -3743,7 +3711,8 @@ mod tests {
     fn record_observed_video_frames_records_only_the_observed_frames() {
         let mut timeline = PlayoutTimeline::new();
         let arrival_us = 10_000_000;
-        let timestamp_us = 1_000_000;
+        // 基準の遅れを 0 にし、targetLatency の変更が表示時刻を動かす条件を作る
+        let timestamp_us = arrival_us;
         timeline.observe(Track::Video, arrival_us, timestamp_us);
         // 選択後に targetLatency が変わっても、残差の比較先は選択時の予定から動かない
         let expected_us = timeline
@@ -4210,6 +4179,18 @@ mod tests {
         assert_eq!(samples_to_us(960, 0), 0, "サンプルレート 0 は 0 であること");
     }
 
+    /// マイクロ秒に相当するサンプル数 (四捨五入)
+    ///
+    /// テストで、詰めた長さから削るサンプル数を求めるときに使う (`samples_to_us` と
+    /// 逆向きの丸め)。0 以下とサンプルレートが 0 のときは 0 を返す。
+    fn us_to_samples(us: i64, sample_rate: u32) -> usize {
+        if us <= 0 || sample_rate == 0 {
+            return 0;
+        }
+        let scaled = us.saturating_mul(i64::from(sample_rate));
+        usize::try_from(scaled.saturating_add(500_000) / 1_000_000).unwrap_or(usize::MAX)
+    }
+
     /// 直前の音の末尾を周期で繰り返して隙間を材料化すること
     ///
     /// 隙間は要求した全長ぶん材料化され、補間できた長さが concealed_us として返る。
@@ -4337,6 +4318,56 @@ mod tests {
             applied.expanded_us, 0,
             "履歴のサンプルレートが違う音は伸長に使わないこと"
         );
+    }
+
+    /// 周期単位の伸縮を使えないサンプルレートでも、連続した実音なら線形補間で長さを変えること
+    ///
+    /// 96 kHz は周期解析の表に無い。それでも直前の実音の履歴があり、チャンネル数と
+    /// サンプルレートが合っていれば、`stretch_for_playout` の最大 2.5 % のフォールバックが
+    /// 働く。実際に変わった長さを計器へ渡せるよう、返り値の変化量と波形の長さが一致すること
+    /// を確かめる。
+    #[test]
+    fn apply_audio_playout_falls_back_to_linear_stretch_without_periodic_stretch() {
+        let sample_rate = 96_000;
+        // 10 ms (960 サンプル) の音。フォールバックの上限は 960 * 0.025 = 24 サンプル
+        let audio = audio_frame(960, sample_rate);
+        let history = PlayedAudioHistory {
+            channels: vec![periodic_audio(400.0, sample_rate, 2_880)],
+            sample_rate,
+            media_end_pts_us: 0,
+        };
+        let compressed = apply_audio_playout(&audio, Some(&history), None, 5_000, 0, 0, 0, 0);
+        assert_eq!(
+            compressed.compressed_us, 250,
+            "24 サンプルを 96 kHz のマイクロ秒へ直した長さを返すこと"
+        );
+        assert_eq!(
+            compressed.expanded_us, 0,
+            "圧縮だけを要求したときに伸長は動かないこと"
+        );
+        assert_eq!(
+            compressed.channels[0].len(),
+            936,
+            "要求の上限ではなく、短い音の 2.5 % だけ削ること"
+        );
+        let expanded = apply_audio_playout(&audio, Some(&history), None, 0, 5_000, 0, 0, 0);
+        assert_eq!(
+            expanded.expanded_us, 250,
+            "線形補間で伸ばした長さを返すこと"
+        );
+        assert_eq!(
+            expanded.compressed_us, 0,
+            "伸長だけを要求したときに圧縮は動かないこと"
+        );
+        assert_eq!(
+            expanded.channels[0].len(),
+            984,
+            "要求の上限ではなく、短い音の 2.5 % だけ伸ばすこと"
+        );
+        // 履歴が無い音は連続した実音とみなせないため、非対応レートではフォールバックしない
+        let without_history = apply_audio_playout(&audio, None, None, 5_000, 0, 0, 0, 0);
+        assert_eq!(without_history.compressed_us, 0);
+        assert_eq!(without_history.channels[0].len(), 960);
     }
 
     /// 隙間が無く媒体時刻が大きく飛んだとき、直前の音の末尾へ先頭を接続すること
@@ -5720,11 +5751,12 @@ mod tests {
         );
     }
 
-    /// 時間圧縮と補間を使えないサンプルレートの音だけを計器へ数えること
+    /// 時間圧縮と補間を周期単位では使えないサンプルレートの音だけを計器へ数えること
     ///
-    /// 96 kHz は 4 kHz へ間引くフィルタの表に無く、時間圧縮も補間も働かない。落ちずに
-    /// 「操作しない」を返すため、数えることで気付けるようにする。表にある 48 kHz の音は
-    /// 数えない (44.1 kHz は解析用の換算に対応したため使える)。数えるだけで鳴らし方
+    /// 96 kHz は 4 kHz へ間引くフィルタの表に無く、周期単位の時間圧縮も補間も働かない。
+    /// 計器の名前は moqt-js と同じだが、周期を使えない音でも線形補間へ落ちるため、
+    /// 「周期単位の伸縮が使えない」ことを表す。表にある 48 kHz と 24 kHz の音は数えない
+    /// (24 kHz と 44.1 kHz は解析用の換算に対応したため使える)。数えるだけで鳴らし方
     /// (予約が返るか) を変えない。
     #[test]
     fn playout_assembly_counts_only_the_stretch_unavailable_sample_rates() {
@@ -5757,12 +5789,21 @@ mod tests {
             1,
             "時間圧縮と補間を使えるサンプルレートの音は数えないこと"
         );
+        // 24 kHz は解析用の信号を 48 kHz の格子へ換算して周期を求めるため数えない
+        let audio = audio_frame(960, 24_000);
+        let arrangement = assembly.arrange(&mut timeline, &audio, arrival_us, arrival_us, true);
+        assert!(arrangement.is_some(), "24 kHz の音も同じく鳴らすこと");
+        assert_eq!(
+            assembly.snapshot(arrival_us).stretch_unavailable_frames,
+            1,
+            "24 kHz の音は数えないこと"
+        );
     }
 
     /// 時間軸から音声の予算と実出力の先行量を読めること
     ///
-    /// 予算は到着の揺らぎと実出力の先行量から決まり、50〜100 ms に切られる。学習が済んで
-    /// いない間は下限 (50 ms) になる。
+    /// 予算は到着の揺らぎと実出力の先行量から決まり、下限と表示の遅れの上限の間に切られる。
+    /// 学習が済んでいない間は下限 (50 ms) になる。
     #[test]
     fn playout_assembly_reports_the_audio_delay_budget() {
         let mut timeline = PlayoutTimeline::new();
@@ -6026,10 +6067,12 @@ mod tests {
         for key in [
             "audio_only=",
             "jitter_ms=",
+            "peak_jitter_ms=",
             "output_lead_ms=",
             "target_ms=",
             "deadband_ms=",
             "expanded_ms=",
+            "starvations=",
             "gaps=",
             "gap_ms=",
             "gap_max_ms=",

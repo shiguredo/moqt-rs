@@ -548,32 +548,46 @@ datagram で届いた Object を処理するのは音声だけで (`pipeline.rs`
 映像と catalog の datagram は 1 回警告して捨てる (`pipeline.rs`)。
 §11.2 は任意の track に datagram を許すため、publisher が datagram 配送を選ぶと追随できない。
 
-### 6.15 playout の適用層と復号前遅延を移植していない
+### 6.15 playout の適用層・復号前の層・高レベル API を移植していない
 
-moqt-js (HEAD `6f70370e`) の playout のうち、次の 2 つは移植していない。
+moqt-js (`2c4bd200`、2026-12-16) の playout のうち、純粋な計算と moq-sub への統合は
+移植済みである。対象には、繰り返す遅着の推定 (`playout::jitter_estimator`) と自動予算、
+`targetLatency` を総遅延として扱う計算、スケジューラの供給不足と連続媒体の接続、
+`playout::stretch` の 24 kHz 解析対応と `stretch_for_playout` の最大 2.5 % の線形補間、
+予約順の復号前 API、計器とログを含む。
 
-moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 44.1 kHz に対応する。
-44.1 kHz は解析用の信号だけを 48 kHz の格子へ換算し、求めた周期を元のサンプルレートへ戻す。
-時間伸長は `preemptively_expand` が担う。映像の表示 (提示時刻の決定とフレーム選択) は
-example 側の `crates/moq-sub` が `playout::buffer` と `playout::timeline` を使って行う。
+moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 44.1 kHz に
+対応する。24 kHz と 44.1 kHz は解析用の信号だけを 48 kHz の格子へ換算し、求めた周期を
+元のサンプルレートへ戻す。周期単位の伸縮ができない音は、連続した実音の履歴があるとき
+だけ `stretch_for_playout` が最大 2.5 % の線形補間で長さを変える。映像の表示 (提示時刻の
+決定とフレーム選択) は example 側の `crates/moq-sub` が `playout::buffer` と
+`playout::timeline` を使って行う。
 
 - 出力側の欠落補間の適用層。moqt-js は `AudioWorklet` の出力コールバックで実出力の
   欠落を検出し、そのときだけ補間する (`AudioRenderConcealer`)。moqt-rs には出力
   コールバックを公開する層が無く、`raw_player` の FIFO へ書き込む前に隙間を材料化する
   (到着側) ため、適用層が違う。補間に使う純粋な DSP (周期補間、線形予測による非周期
   合成、時間伸長、接続フェード) は `playout::{stretch, expansion, predictor,
-  splice_fade, gap}` に移植した
+  splice_fade, gap}` に移植した。`AudioRenderConcealer` の開始フェード途中で欠落へ
+  移ったときの減衰は、書き込み前に全長を材料化する FIFO では同じフレーム分割状態を
+  持たないため移植していない
   - 同じ理由で、遅着した古い音を予約済みの空きへ差し込む経路も example では使えない
     (積んだ区間へ書けない)。差し込みの判定と計器は `playout::{reservation_order,
     timing}` に移植し、example は古い音を `StaleMedia` として捨てる
-- 復号前遅延 (`PreDecodeDelayQueue` / `PreDecodeDelayStage`) と、復号の入力 Timestamp の
-  対応表 (`decodeInputTimestamps`)。復号の手前で待つ制御と、復号入力の時刻の対応を
-  持たない
-
-`AudioClockBridge` (`getOutputTimestamp()` と `performance.now()` の対応、100 ms の
-平滑化、停止の検出) と `AudioRenderQueue` (フレームをまたぐ連続 PCM のキュー) も
-移植していない。moqt-rs は `raw_player` の累積サンプル数から実出力の先行量を測り、
-レート変換は `playout::resample` の 1 ブロック単位の関数を呼び出し側が使う。
+- 復号前の層。`PreDecodeDelayQueue` / `PreDecodeDelayStage`、`AudioDecodeOrder`、
+  `audioPlayoutDeadline`、`decodeInputTimestamps` / `AudioDecodeInputs`、`AudioDrainFlush`
+  は、復号の手前で Object を保留・順序回復・締切管理し、停止時に flush した復号出力を
+  待つ層として組で使うため移植していない。`playout::reservation_order` に追加した
+  `missing_start_us` / `successor_start_us` は、将来この層を入れるときの純粋な判定だけを
+  先に用意したものである
+- `AudioClockBridge` (`getOutputTimestamp()` と `performance.now()` の対応、100 ms の
+  平滑化、停止の検出) と `AudioRenderQueue` (フレームをまたぐ連続 PCM のキュー)。
+  moqt-rs は `raw_player` の累積サンプル数から実出力の先行量を測り、レート変換は
+  `playout::resample` の 1 ブロック単位の関数を呼び出し側が使う
+- 高レベル API。`MediaPlayout` / `AudioPlayoutSession` / `VideoPlayoutSession` の公開層と、
+  per-Object メタデータを出し先へ渡す `VideoDecodeInputs`、映像再生の計器
+  `VideoPlayoutTimingStats` は移植していない。moqt-rs の example は CLI 固有の
+  `AudioPlayoutAssembly` などで部品を組み立て、映像は `PlayoutBuffer` と独自の計器を使う
 
 計器 (`playout::timing`) は `AudioWorklet` が返す実描画量を前提にした
 `record_rendered_gap` / `record_rendered_boundary` を持つが、上の適用層が無いため、

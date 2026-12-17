@@ -9,7 +9,8 @@
 
 use shiguredo_moqt::message::common::Location;
 use shiguredo_moqt::playout::reservation_order::{
-    AudioReservationOrder, AudioReservationPlacement, OrderedAudioMedia, OrderedAudioTimestampKind,
+    AudioRecoverySuccessor, AudioReservationOrder, AudioReservationPlacement, OrderedAudioMedia,
+    OrderedAudioTimestampKind,
 };
 use shiguredo_moqt::playout::scheduler::AudioPlayoutBasis;
 
@@ -57,6 +58,151 @@ fn plan(
 /// 配置が差し込みか
 fn is_repair(placement: AudioReservationPlacement) -> bool {
     matches!(placement, AudioReservationPlacement::Repair(_))
+}
+
+/// 復号前の順序回復には直前の音の確定済み終端だけを使うこと
+#[test]
+fn missing_start_uses_only_the_committed_end_of_the_preceding_sound() {
+    let mut order = AudioReservationOrder::new();
+    let location = Location {
+        group_id: 10,
+        object_id: 0,
+    };
+    let successor = AudioRecoverySuccessor {
+        kind: OrderedAudioTimestampKind::WallClock,
+        timestamp_us: 40 * MS,
+        epoch: 1,
+    };
+    // 未観測の開始時刻を推定して、正常な復号を待たせない
+    assert_eq!(order.missing_start_us(location, &successor), None);
+    // 媒体長 (20 ms) ではなく、時間圧縮を反映した実際の終端 (18 ms) へつなぐ
+    order.commit_append(
+        Some(&located(0, 10, 0)),
+        1_000 * MS,
+        18 * MS,
+        AudioPlayoutBasis::Timestamp,
+    );
+    assert_eq!(
+        order.missing_start_us(location, &successor),
+        Some(1_018 * MS)
+    );
+    let other_location = Location {
+        group_id: 9,
+        object_id: 0,
+    };
+    assert_eq!(order.missing_start_us(other_location, &successor), None);
+    assert_eq!(
+        order.missing_start_us(
+            location,
+            &AudioRecoverySuccessor {
+                epoch: 2,
+                ..successor
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        order.missing_start_us(
+            location,
+            &AudioRecoverySuccessor {
+                kind: OrderedAudioTimestampKind::MediaTime,
+                ..successor
+            }
+        ),
+        None
+    );
+    // 欠落が 1 音分 (20 ms) 以下、または 2 音分を超える場合は始点を推定しない
+    assert_eq!(
+        order.missing_start_us(
+            location,
+            &AudioRecoverySuccessor {
+                timestamp_us: 20 * MS,
+                ..successor
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        order.missing_start_us(
+            location,
+            &AudioRecoverySuccessor {
+                timestamp_us: 4_000 * MS,
+                ..successor
+            }
+        ),
+        None
+    );
+    // 間に媒体位置不明の音を予約したら、以前の始点を欠落の締切へ流用しない
+    order.commit_append(None, 1_018 * MS, 20 * MS, AudioPlayoutBasis::Arrival);
+    assert_eq!(order.missing_start_us(location, &successor), None);
+}
+
+/// 復号前の順序回復は、欠けた音ではなくその後続を再生できる時刻まで待てること
+#[test]
+fn successor_start_waits_for_the_next_sound_not_the_missing_one() {
+    let mut order = AudioReservationOrder::new();
+    let location = Location {
+        group_id: 10,
+        object_id: 0,
+    };
+    let successor = AudioRecoverySuccessor {
+        kind: OrderedAudioTimestampKind::WallClock,
+        timestamp_us: 40 * MS,
+        epoch: 1,
+    };
+    // Group 10 の音は 0〜20 ms。欠けた Group 11 は 20〜40 ms、後続の Group 12 は 40 ms から
+    order.commit_append(
+        Some(&located(0, 10, 0)),
+        1_000 * MS,
+        18 * MS,
+        AudioPlayoutBasis::Timestamp,
+    );
+    // 欠けた音の再生位置は 1,018 ms である
+    assert_eq!(
+        order.missing_start_us(location, &successor),
+        Some(1_018 * MS)
+    );
+    // 後続の再生位置は、欠けた 20 ms の分だけ後ろになる。ここまでは復号を待てる
+    assert_eq!(
+        order.successor_start_us(location, &successor),
+        Some(1_038 * MS)
+    );
+    // 位置・世代・種類が合わない入力では、どちらの時刻も推定しない
+    let other_location = Location {
+        group_id: 9,
+        object_id: 0,
+    };
+    assert_eq!(order.successor_start_us(other_location, &successor), None);
+    assert_eq!(
+        order.successor_start_us(
+            location,
+            &AudioRecoverySuccessor {
+                epoch: 2,
+                ..successor
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        order.successor_start_us(
+            location,
+            &AudioRecoverySuccessor {
+                kind: OrderedAudioTimestampKind::MediaTime,
+                ..successor
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        order.successor_start_us(
+            location,
+            &AudioRecoverySuccessor {
+                timestamp_us: 4_000 * MS,
+                ..successor
+            }
+        ),
+        None
+    );
 }
 
 /// 締切を過ぎた入力と、出力上の空きを確保できなかった入力を差し込まない

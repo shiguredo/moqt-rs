@@ -1,16 +1,18 @@
 //! 音声の波形の周期による時間圧縮と、欠落した区間の補間のテスト
 //!
-//! 公開 API (`compress` / `conceal` / `concealment_end_gain` / `is_time_stretch_available`)
-//! の契約を確認する。補間では、4 kHz へ間引いた粗い格子の周辺を元のサンプルレートの相関で
-//! 評価して端数まで周期を求めるため、格子に乗らない周期でも穴の終わりで位相がずれない。
-//! 整数ラグが丸め誤差の範囲で完全相関のときは放物線の頂点へずらさず整数の周期を維持し、
-//! 細探索の端で最大になったときは評価していない点で外挿しない。周期の推定が確かでない音では、
-//! 生成した音の末尾を短くフェードして段差を消す。
+//! 公開 API (`compress` / `conceal` / `concealment_end_gain` / `is_time_stretch_available` /
+//! `stretch_for_playout`) の契約を確認する。24 kHz と 44.1 kHz は解析用の信号だけを 48 kHz の
+//! 格子へ換算し、求めた周期を元のサンプルレートへ戻す。補間では、4 kHz へ間引いた粗い格子の
+//! 周辺を元のサンプルレートの相関で評価して端数まで周期を求めるため、格子に乗らない周期でも
+//! 穴の終わりで位相がずれない。整数ラグが丸め誤差の範囲で完全相関のときは放物線の頂点へ
+//! ずらさず整数の周期を維持し、細探索の端で最大になったときは評価していない点で外挿しない。
+//! 周期の推定が確かでない音では、生成した音の末尾を短くフェードして段差を消す。
+//! 周期単位の伸縮ができない音では、連続した実音の長さを最大 2.5 % の線形補間で変える。
 
 use shiguredo_moqt::playout::stretch::{
-    TIME_STRETCH_CONCEAL_FADE_MS, TIME_STRETCH_MAX_CONCEAL_US, TIME_STRETCH_MIN_LAG, compress,
-    compress_with_history, conceal, concealment_end_gain, is_time_stretch_available,
-    preemptively_expand,
+    PlayoutStretchRequest, TIME_STRETCH_CONCEAL_FADE_MS, TIME_STRETCH_MAX_CONCEAL_US,
+    TIME_STRETCH_MIN_LAG, compress, compress_with_history, conceal, concealment_end_gain,
+    is_time_stretch_available, preemptively_expand, stretch_for_playout,
 };
 
 /// 周期 `period` の矩形波を `length` サンプル作る
@@ -260,7 +262,8 @@ fn compress_with_period_longer_than_the_search_range_is_ignored() {
 
 #[test]
 fn compress_with_unsupported_sample_rate_is_ignored() {
-    // 96 kHz と 22.05 kHz は 4 kHz の格子へ丸めてもフィルタの表に無い
+    // 96 kHz と 22.05 kHz は 4 kHz の格子へ丸めてもフィルタの表に無い。22.05 kHz は
+    // 24 kHz と同じ格子 (6) へ丸められるが、24 kHz として解析用に換算はしない
     for sample_rate in [96_000u32, 22_050] {
         let original = square_wave(960, 240, 0.5);
         let mut channel = original.clone();
@@ -368,6 +371,7 @@ fn supported_sample_rates_are_stretched() {
     let cases = [
         (8_000u32, 160usize, 40usize, 40isize),
         (16_000, 320, 80, 80),
+        (24_000, 480, 120, 120),
         (32_000, 640, 160, 160),
         (48_000, 960, 240, 240),
     ];
@@ -952,7 +956,8 @@ fn conceal_with_a_short_input_is_ignored() {
 
 #[test]
 fn conceal_with_unsupported_sample_rate_is_ignored() {
-    // 96 kHz と 22.05 kHz は 4 kHz の格子へ丸めてもフィルタの表に無い
+    // 96 kHz と 22.05 kHz は 4 kHz の格子へ丸めてもフィルタの表に無い。22.05 kHz は
+    // 24 kHz と同じ格子 (6) へ丸められるが、24 kHz として解析用に換算はしない
     for sample_rate in [96_000u32, 22_050] {
         let original = square_wave(960, 240, 0.5);
         let mut output = vec![0.0f32; 1_764];
@@ -1025,6 +1030,7 @@ fn supported_sample_rates_are_concealed() {
     let cases = [
         (8_000u32, 160usize, 40usize, 160usize),
         (16_000, 320, 80, 320),
+        (24_000, 480, 120, 480),
         (32_000, 640, 160, 640),
         (48_000, 960, 240, 960),
     ];
@@ -1071,11 +1077,13 @@ fn is_time_stretch_available_matches_the_downsample_table() {
             "sample_rate={sample_rate} は時間圧縮と補間を使えること"
         );
     }
-    // 44.1 kHz は解析用の信号だけを 48 kHz の格子へ換算するため使える
-    assert!(
-        is_time_stretch_available(44_100),
-        "44.1 kHz は時間圧縮と補間を使えること"
-    );
+    // 24 kHz と 44.1 kHz は解析用の信号だけを 48 kHz の格子へ換算するため使える
+    for sample_rate in [24_000u32, 44_100] {
+        assert!(
+            is_time_stretch_available(sample_rate),
+            "sample_rate={sample_rate} は時間圧縮と補間を使えること"
+        );
+    }
     // 判定は 4 kHz の倍数へ丸めてから表を引く。8.2 kHz は 8 kHz、47.999 kHz は 48 kHz として
     // 扱われ、実際に時間圧縮と補間が働く
     for sample_rate in [8_200u32, 47_999] {
@@ -1084,9 +1092,9 @@ fn is_time_stretch_available_matches_the_downsample_table() {
             "sample_rate={sample_rate} は表のレートへ丸められること"
         );
     }
-    // 22.05 kHz は丸めると 24 kHz になり表に無い。0 や 1 kHz は格子が 0 になる。
-    // 96 kHz も表に無い
-    for sample_rate in [22_050u32, 24_000, 95_000, 96_000, 1_000, 0] {
+    // 22.05 kHz は丸めると 24 kHz になるが、24 kHz と同じ格子で換算はしない。
+    // 0 や 1 kHz は格子が 0 になる。95 kHz や 96 kHz も表に無い
+    for sample_rate in [22_050u32, 95_000, 96_000, 1_000, 0] {
         assert!(
             !is_time_stretch_available(sample_rate),
             "sample_rate={sample_rate} は時間圧縮と補間を使えないこと"
@@ -1270,6 +1278,73 @@ fn compress_supports_44_1khz_fractional_periods() {
         compress_removed(&mut channel, 44_100, 441),
         221,
         "200 Hz は真の周期 220.5 サンプルを丸めた 221 サンプルで削ること"
+    );
+}
+
+#[test]
+fn compress_and_expand_preserve_the_pitch_of_24khz_audio() {
+    // moqt-js の audioTimeStretch.test.ts の追加テストと同じ条件である。24 kHz は解析用の
+    // 信号だけを 48 kHz の格子へ換算し、求めた周期を元のサンプルレートへ戻す。200 Hz の
+    // 真の周期は 120 サンプルであり、20 ms (480 サンプル) の有声を 1 周期分だけ詰める /
+    // 伸ばすと、元の波形の 120 サンプルの周期を保つ
+    let original = voiced_samples(200.0, 24_000, 480);
+    let mut compressed = original.clone();
+    let mut channels: Vec<&mut [f32]> = vec![compressed.as_mut_slice()];
+    assert_eq!(
+        compress_with_history(&mut channels, 24_000, 120, core::slice::from_ref(&original)),
+        -120,
+        "24 kHz の 200 Hz の有声を真の周期 120 サンプルで削ること"
+    );
+    let expansion = preemptively_expand(
+        core::slice::from_ref(&original),
+        core::slice::from_ref(&original),
+        24_000,
+        120,
+    );
+    assert_eq!(
+        expansion.added_samples, 120,
+        "24 kHz の 200 Hz の有声を真の周期 120 サンプルで伸ばすこと"
+    );
+    let compressed_output = &compressed[..480 - 120];
+    let expanded_output = &expansion.channels[0];
+    assert_eq!(
+        compressed_output.len(),
+        360,
+        "圧縮した音の長さは 1 周期分短くなること"
+    );
+    assert_eq!(
+        expanded_output.len(),
+        600,
+        "伸長した音の長さは 1 周期分長くなること"
+    );
+    for output in [compressed_output, expanded_output.as_slice()] {
+        for (index, value) in output.iter().enumerate() {
+            let expected = original[index % 120];
+            assert!(
+                (value - expected).abs() < 1e-6,
+                "index={index} の波形が 120 サンプルの周期を保つこと: {value} 対 {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compress_at_24khz_refines_the_fractional_period() {
+    // 24 kHz は解析用の信号を 48 kHz の格子へ換算するため、周期は解析格子の倍率 6 を掛けて
+    // 元の 24 kHz のサンプル数へ戻す。180 Hz の真の周期は 133.333... サンプルであり、
+    // 4 kHz の格子に乗らない (格子のままなら 132 サンプルになる)
+    let true_period = 24_000.0 / 180.0;
+    let mut channel = voiced_samples(180.0, 24_000, 480);
+    let removed = compress_removed(&mut channel, 24_000, 240);
+    assert!(removed > 0, "24 kHz の 180 Hz の有声を圧縮すること");
+    assert!(
+        (removed as f64 - true_period).abs() <= 1.0,
+        "削る長さ {removed} が真の周期 {true_period} の ±1 サンプルに入ること"
+    );
+    assert_ne!(
+        removed % 6,
+        0,
+        "4 kHz の格子 (24 kHz では 6 サンプル) の周期のまま削られていないこと"
     );
 }
 
@@ -1516,10 +1591,39 @@ fn conceal_at_44_1khz_keeps_the_phase_of_a_fractional_period() {
 }
 
 #[test]
+fn conceal_at_24khz_keeps_the_phase_of_a_fractional_period() {
+    // 24 kHz は解析用の信号だけを 48 kHz へ換算するが、周期は元の 24 kHz のサンプル数へ
+    // 戻して補間する。180 Hz の真の周期は 133.333... サンプルであり、4 kHz の格子
+    // (24 kHz では 6 サンプル) に乗らない。補間した音を元の連続波形と比べて位相を保つ
+    // ことを確かめる
+    let sample_rate = 24_000;
+    for frequency_hz in [180.0f64, 399.0] {
+        let reference: Vec<f32> = (0..480)
+            .map(|index| sine_sample(index, frequency_hz, sample_rate, 0.5))
+            .collect();
+        let conceal_us = 20_000;
+        let (filled, outputs) = conceal_case(&[reference.as_slice()], sample_rate, conceal_us);
+        let target = ((conceal_us * i64::from(sample_rate) + 500_000) / 1_000_000) as usize;
+        assert_eq!(filled, target as isize, "{frequency_hz} Hz を補間すること");
+        let end_gain = f64::from(concealment_end_gain(conceal_us));
+        for (index, sample) in outputs[0].iter().enumerate() {
+            let gain = 1.0 - (1.0 - end_gain) * ((index as f64 + 1.0) / target as f64);
+            let expected =
+                f64::from(sine_sample(480 + index, frequency_hz, sample_rate, 0.5)) * gain;
+            assert!(
+                (f64::from(*sample) - expected).abs() < 0.04,
+                "{frequency_hz} Hz の {index} 番目が元の周期の位相を保つこと: {} 対 {expected}",
+                sample
+            );
+        }
+    }
+}
+
+#[test]
 fn preemptive_expand_returns_the_missing_depth() {
     // 再同期で浅くなった到着基準の深さを、音を止めずに 1 周期ずつ戻す。低い声も含めて実際に
     // 伸ばし、先頭と末尾の実音は保ち、周期の追加で新しい段差を作らない
-    for sample_rate in [44_100u32, 48_000] {
+    for sample_rate in [24_000u32, 44_100, 48_000] {
         for frequency_hz in [80.0f64, 170.0, 440.0] {
             let length = (f64::from(sample_rate) * 0.02).round() as usize;
             let old_length = (f64::from(sample_rate) * 0.01).round() as usize;
@@ -1655,6 +1759,383 @@ fn preemptive_expand_ignores_unusable_input() {
     assert_eq!(
         preemptively_expand(&[Vec::new()], &[], SAMPLE_RATE, 480).added_samples,
         0
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// 再生用の時間伸縮 (周期単位の伸縮と、最大 2.5 % の線形補間のフォールバック)
+//
+// moqt-js の audioTimeStretch.ts の `stretchForPlayout` と同じ順序で動く。周期単位の
+// 圧縮 / 伸長を優先し、長さが変わらないときだけ、履歴のチャンネル数が合う連続した実音を
+// 両端固定の線形補間で最大 2.5 % だけ変える。
+// ---------------------------------------------------------------------------------------
+
+/// 周期単位の伸縮ができないときの線形補間の期待値 (moqt-js の `stretchForPlayout` と同じ式)
+fn linear_stretch_reference(channel: &[f32], frames: usize) -> Vec<f32> {
+    let length = channel.len();
+    (0..frames)
+        .map(|index| {
+            let position = (index as f64 * (length - 1) as f64) / (frames - 1) as f64;
+            let lower = position.floor() as usize;
+            let fraction = position - lower as f64;
+            let before = f64::from(channel[lower]);
+            let after = if lower + 1 < length {
+                f64::from(channel[lower + 1])
+            } else {
+                before
+            };
+            (before + (after - before) * fraction) as f32
+        })
+        .collect()
+}
+
+#[test]
+fn stretch_for_playout_prefers_periodic_stretch() {
+    // 周期が確かな音では、最大 2.5 % (960 サンプルなら 24 サンプル) の線形補間より前に、
+    // 周期 1 つ分 (200 Hz では 240 サンプル) の伸縮を使う
+    let sample_rate = 48_000;
+    let current = voiced_wave(200.0);
+    // 10 ms の履歴は 200 Hz の 2 周期分なので、履歴の末尾から今回の先頭へ位相が続く
+    let history = voiced_samples(200.0, sample_rate, 480);
+    let compressed = stretch_for_playout(
+        core::slice::from_ref(&current),
+        core::slice::from_ref(&history),
+        sample_rate,
+        PlayoutStretchRequest::compress(480),
+    );
+    assert_eq!(
+        compressed.length_change_samples, -240,
+        "周期 1 つ分を削ること (最大 2.5 % の 24 サンプルより優先すること)"
+    );
+    assert_eq!(compressed.channels[0].len(), 960 - 240);
+    let expanded = stretch_for_playout(
+        core::slice::from_ref(&current),
+        core::slice::from_ref(&history),
+        sample_rate,
+        PlayoutStretchRequest::expand(480),
+    );
+    assert_eq!(
+        expanded.length_change_samples, 240,
+        "周期 1 つ分を伸ばすこと (最大 2.5 % の 24 サンプルより優先すること)"
+    );
+    assert_eq!(expanded.channels[0].len(), 960 + 240);
+}
+
+#[test]
+fn stretch_for_playout_falls_back_to_bounded_linear_interpolation() {
+    // 周期を推定できない白色雑音では周期単位の伸縮が働かない。履歴のチャンネル数が合う
+    // ときだけ、要求の上限と 2.5 % (960 サンプルなら 24 サンプル) の小さい方で長さを
+    // 変え、全チャンネルを同じ位置で線形補間する。両端のサンプルは固定する
+    let sample_rate = 48_000;
+    let left = noise_frame(7);
+    let right: Vec<f32> = left.iter().map(|sample| -*sample).collect();
+    let channels = vec![left, right];
+    let history = vec![noise_frame(8), noise_frame(9)];
+    // まず周期単位の伸縮が働かない音であることを確かめる (フォールバックの経路を保証する)
+    {
+        let mut check = channels[0].clone();
+        assert_eq!(
+            compress(&mut [check.as_mut_slice()], sample_rate, 480),
+            0,
+            "周期単位の圧縮が効かない音であること"
+        );
+        let expansion = preemptively_expand(
+            core::slice::from_ref(&channels[0]),
+            core::slice::from_ref(&history[0]),
+            sample_rate,
+            480,
+        );
+        assert_eq!(
+            expansion.added_samples, 0,
+            "周期単位の伸長が効かない音であること"
+        );
+    }
+    let compressed = stretch_for_playout(
+        &channels,
+        &history,
+        sample_rate,
+        PlayoutStretchRequest::compress(480),
+    );
+    assert_eq!(
+        compressed.length_change_samples, -24,
+        "2.5 % の 24 サンプルを削ること"
+    );
+    assert_eq!(compressed.channels.len(), 2);
+    for (channel, original) in compressed.channels.iter().zip(&channels) {
+        assert_eq!(channel.len(), 960 - 24);
+        assert_eq!(channel[0], original[0], "先頭のサンプルを固定すること");
+        assert_eq!(
+            channel[channel.len() - 1],
+            original[original.len() - 1],
+            "末尾のサンプルを固定すること"
+        );
+        assert_eq!(
+            channel,
+            &linear_stretch_reference(original, 960 - 24),
+            "全チャンネルを同じ位置で線形補間すること"
+        );
+    }
+    let expanded = stretch_for_playout(
+        &channels,
+        &history,
+        sample_rate,
+        PlayoutStretchRequest::expand(480),
+    );
+    assert_eq!(
+        expanded.length_change_samples, 24,
+        "2.5 % の 24 サンプルを伸ばすこと"
+    );
+    for (channel, original) in expanded.channels.iter().zip(&channels) {
+        assert_eq!(channel.len(), 960 + 24);
+        assert_eq!(channel[0], original[0], "先頭のサンプルを固定すること");
+        assert_eq!(
+            channel[channel.len() - 1],
+            original[original.len() - 1],
+            "末尾のサンプルを固定すること"
+        );
+        assert_eq!(
+            channel,
+            &linear_stretch_reference(original, 960 + 24),
+            "全チャンネルを同じ位置で線形補間すること"
+        );
+    }
+    // 要求の上限が 2.5 % より小さいときは上限だけ変える
+    let small_expand = stretch_for_playout(
+        &channels,
+        &history,
+        sample_rate,
+        PlayoutStretchRequest::expand(10),
+    );
+    assert_eq!(small_expand.length_change_samples, 10);
+    assert_eq!(small_expand.channels[0].len(), 960 + 10);
+    assert_eq!(
+        small_expand.channels[0],
+        linear_stretch_reference(&channels[0], 960 + 10)
+    );
+    let small_compress = stretch_for_playout(
+        &channels,
+        &history,
+        sample_rate,
+        PlayoutStretchRequest::compress(10),
+    );
+    assert_eq!(small_compress.length_change_samples, -10);
+    assert_eq!(small_compress.channels[0].len(), 960 - 10);
+    assert_eq!(
+        small_compress.channels[0],
+        linear_stretch_reference(&channels[0], 960 - 10)
+    );
+}
+
+#[test]
+fn stretch_for_playout_floors_the_linear_fallback_length() {
+    // 2.5 % の上限は floor(length * 0.025) で求め、20 ms (960 サンプル) なら 24、
+    // 40 サンプルなら 1、39 サンプルなら 0 になる
+    for (length, expected) in [(960usize, 24isize), (40, 1), (39, 0)] {
+        let channel = noise(length);
+        let history = vec![noise(length)];
+        let expanded = stretch_for_playout(
+            core::slice::from_ref(&channel),
+            &history,
+            48_000,
+            PlayoutStretchRequest::expand(usize::MAX),
+        );
+        assert_eq!(
+            expanded.length_change_samples, expected,
+            "length={length} の伸長の変化量"
+        );
+        assert_eq!(
+            expanded.channels[0].len() as isize,
+            length as isize + expected,
+            "length={length} の伸長後の長さ"
+        );
+        let compressed = stretch_for_playout(
+            core::slice::from_ref(&channel),
+            &history,
+            48_000,
+            PlayoutStretchRequest::compress(usize::MAX),
+        );
+        assert_eq!(
+            compressed.length_change_samples, -expected,
+            "length={length} の圧縮の変化量"
+        );
+        assert_eq!(
+            compressed.channels[0].len() as isize,
+            length as isize - expected,
+            "length={length} の圧縮後の長さ"
+        );
+    }
+}
+
+#[test]
+fn stretch_for_playout_falls_back_at_unsupported_sample_rates() {
+    // 周期単位の伸縮は対応外のレート (96 kHz) では働かないが、連続した実音の線形補間は
+    // moqt-js の stretchForPlayout と同じくレートに関係なく働く。履歴が無ければ何もしない
+    let sample_rate = 96_000;
+    let channel = noise(1_920);
+    let history = vec![noise(1_920)];
+    assert!(
+        !is_time_stretch_available(sample_rate),
+        "96 kHz は周期単位の伸縮に対応しないこと"
+    );
+    let compressed = stretch_for_playout(
+        core::slice::from_ref(&channel),
+        &history,
+        sample_rate,
+        PlayoutStretchRequest::compress(480),
+    );
+    assert_eq!(
+        compressed.length_change_samples, -48,
+        "96 kHz でも 2.5 % の 48 サンプルを削ること"
+    );
+    assert_eq!(compressed.channels[0].len(), 1_920 - 48);
+    let expanded = stretch_for_playout(
+        core::slice::from_ref(&channel),
+        &history,
+        sample_rate,
+        PlayoutStretchRequest::expand(480),
+    );
+    assert_eq!(
+        expanded.length_change_samples, 48,
+        "96 kHz でも 2.5 % の 48 サンプルを伸ばすこと"
+    );
+    assert_eq!(expanded.channels[0].len(), 1_920 + 48);
+    let no_history = stretch_for_playout(
+        core::slice::from_ref(&channel),
+        &[],
+        sample_rate,
+        PlayoutStretchRequest::compress(480),
+    );
+    assert_eq!(
+        no_history.length_change_samples, 0,
+        "履歴が無ければフォールバックしないこと"
+    );
+    assert_eq!(no_history.channels, vec![channel]);
+}
+
+#[test]
+fn stretch_for_playout_does_not_fall_back_without_matching_history() {
+    // フォールバックは直前の実音と連続しているとき (history のチャンネル数が channels と
+    // 同じ) だけ働く。履歴が空・チャンネル数違いでは、雑音を操作しない
+    let sample_rate = 48_000;
+    let left = noise_frame(5);
+    let right = noise_frame(6);
+    let histories: [Vec<Vec<f32>>; 3] = [
+        Vec::new(),
+        vec![left.clone()],
+        vec![left.clone(), right.clone(), left.clone()],
+    ];
+    for history in histories {
+        for request in [
+            PlayoutStretchRequest::compress(480),
+            PlayoutStretchRequest::expand(480),
+        ] {
+            let result = stretch_for_playout(
+                &[left.clone(), right.clone()],
+                &history,
+                sample_rate,
+                request,
+            );
+            assert_eq!(
+                result.length_change_samples,
+                0,
+                "履歴が合わないときは操作しないこと: history={} request={request:?}",
+                history.len()
+            );
+            assert_eq!(
+                result.channels,
+                vec![left.clone(), right.clone()],
+                "操作しないときは入力をそのまま返すこと"
+            );
+        }
+    }
+}
+
+#[test]
+fn stretch_for_playout_ignores_unusable_channels_and_zero_limit() {
+    let sample_rate = 48_000;
+    let channel = noise_frame(5);
+    // 要求の上限が 0
+    let result = stretch_for_playout(
+        core::slice::from_ref(&channel),
+        core::slice::from_ref(&channel),
+        sample_rate,
+        PlayoutStretchRequest::compress(0),
+    );
+    assert_eq!(result.length_change_samples, 0);
+    assert_eq!(result.channels, vec![channel.clone()]);
+    // 空のチャンネル
+    let result = stretch_for_playout(&[], &[], sample_rate, PlayoutStretchRequest::expand(480));
+    assert_eq!(result.length_change_samples, 0);
+    assert!(result.channels.is_empty());
+    // チャンネルの長さが揃わない (moqt-rs 固有の契約として操作しない)
+    let short = noise(480);
+    let result = stretch_for_playout(
+        &[channel.clone(), short.clone()],
+        &[channel.clone(), channel.clone()],
+        sample_rate,
+        PlayoutStretchRequest::compress(480),
+    );
+    assert_eq!(result.length_change_samples, 0);
+    assert_eq!(result.channels, vec![channel, short]);
+}
+
+#[test]
+fn playout_stretch_request_converts_microseconds_and_rounds() {
+    // 48 kHz では 20 ms が 960 サンプル、100 µs が 5 サンプル (4.8 の四捨五入)
+    assert_eq!(
+        PlayoutStretchRequest::from_us(20_000, 0, 48_000),
+        Some(PlayoutStretchRequest::compress(960))
+    );
+    assert_eq!(
+        PlayoutStretchRequest::from_us(0, 20_000, 48_000),
+        Some(PlayoutStretchRequest::expand(960))
+    );
+    assert_eq!(
+        PlayoutStretchRequest::from_us(0, 100, 48_000),
+        Some(PlayoutStretchRequest::expand(5))
+    );
+    // 44.1 kHz の 5 ms は 220.5 サンプルを四捨五入して 221 になる
+    assert_eq!(
+        PlayoutStretchRequest::from_us(5_000, 0, 44_100),
+        Some(PlayoutStretchRequest::compress(221))
+    );
+    // 1 サンプルに満たない要求と、両方 0 以下の要求は None
+    assert_eq!(PlayoutStretchRequest::from_us(1, 0, 48_000), None);
+    assert_eq!(PlayoutStretchRequest::from_us(0, 0, 48_000), None);
+    assert_eq!(PlayoutStretchRequest::from_us(-1, 0, 48_000), None);
+    // 両方に正の値を渡した場合は moqt-js と同じく圧縮を選ぶ
+    assert_eq!(
+        PlayoutStretchRequest::from_us(1_000, 2_000, 48_000),
+        Some(PlayoutStretchRequest::compress(48))
+    );
+    // サンプルレート 0 は None
+    assert_eq!(PlayoutStretchRequest::from_us(20_000, 0, 0), None);
+    // 作った要求を stretch_for_playout へ渡すと、フォールバックの上限にも使われる
+    let channel = noise_frame(7);
+    let history = vec![noise_frame(8)];
+    let expand_request =
+        PlayoutStretchRequest::from_us(0, 100, 48_000).expect("100 µs は 5 サンプルになる");
+    let result = stretch_for_playout(
+        core::slice::from_ref(&channel),
+        &history,
+        48_000,
+        expand_request,
+    );
+    assert_eq!(
+        result.length_change_samples, 5,
+        "100 µs の 5 サンプルだけ伸ばすこと"
+    );
+    let compress_request =
+        PlayoutStretchRequest::from_us(20_000, 0, 48_000).expect("20 ms は 960 サンプルになる");
+    let result = stretch_for_playout(
+        core::slice::from_ref(&channel),
+        &history,
+        48_000,
+        compress_request,
+    );
+    assert_eq!(
+        result.length_change_samples, -24,
+        "20 ms の上限でも 2.5 % の 24 サンプルだけ削ること"
     );
 }
 

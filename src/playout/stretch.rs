@@ -7,12 +7,15 @@
 //!
 //! 周期は第 1 チャンネルを 4 kHz へ間引いた自己相関から求める。ピークは 4 kHz の格子に
 //! 乗るため、そのままだと周期が 48 kHz で 12 サンプル単位に量子化される。ピークの前後
-//! 1 格子の相関を放物線で補間し、端数まで周期を求める。44.1 kHz は解析用の信号だけを
-//! 48 kHz の格子へ換算し、求めた周期を元のサンプルレートへ戻して操作する (元の音声は
-//! リサンプルしない)。欠落した区間の補間は、末尾の周期を求めて繰り返す。末尾の周期は
-//! 4 kHz の粗い格子の周辺を元のサンプルレートの相関で評価し、ピークを放物線補間して
-//! 端数まで求める (4 kHz の格子では 48 kHz で 12 サンプル単位に量子化され、格子に乗らない
-//! 音では穴が長いほど位相がずれるため)。
+//! 1 格子の相関を放物線で補間し、端数まで周期を求める。24 kHz と 44.1 kHz は解析用の
+//! 信号だけを 48 kHz の格子へ換算し、求めた周期を元のサンプルレートへ戻して操作する
+//! (元の音声はリサンプルしない)。欠落した区間の補間は、末尾の周期を求めて繰り返す。
+//! 末尾の周期は 4 kHz の粗い格子の周辺を元のサンプルレートの相関で評価し、ピークを
+//! 放物線補間して端数まで求める (4 kHz の格子では 48 kHz で 12 サンプル単位に量子化され、
+//! 格子に乗らない音では穴が長いほど位相がずれるため)。
+//!
+//! 周期単位の伸縮ができない雑音や対応外のサンプルレートでは、連続した実音に限って最大
+//! 2.5 % の線形補間で長さを変える ([`stretch_for_playout`])。
 //!
 //! 時刻や出力デバイスには触れない。
 
@@ -121,10 +124,13 @@ fn downsample_filter_for_grid(grid: usize) -> Option<DownsampleFilter> {
 
 /// 解析用の 4 kHz 格子に換算する倍率を返す (対応外は None)
 ///
-/// 44.1 kHz は非整数の倍率 (11.025) を返し、[`AnalysisSignal`] が解析用の信号だけを
-/// 48 kHz の格子へ移す。それ以外のレートは 4 kHz の倍数へ丸めた格子を使う (moqt-js の
-/// `Math.round(sampleRate / 4_000)` と同じ)。
+/// 24 kHz は 6 を、44.1 kHz は非整数の倍率 (11.025) を返し、[`AnalysisSignal`] が解析用の
+/// 信号だけを 48 kHz の格子へ移す。それ以外のレートは 4 kHz の倍数へ丸めた格子を使う
+/// (moqt-js の `Math.round(sampleRate / 4_000)` と同じ)。
 fn analysis_grid(sample_rate: u32) -> Option<f64> {
+    if sample_rate == 24_000 {
+        return Some(6.0);
+    }
     if sample_rate == 44_100 {
         return Some(11.025);
     }
@@ -135,12 +141,24 @@ fn analysis_grid(sample_rate: u32) -> Option<f64> {
     Some(grid as f64)
 }
 
+/// 解析用の信号だけを 48 kHz の格子へ換算するサンプルレートか
+///
+/// 24 kHz と 44.1 kHz が該当する。どちらも間引きフィルタの表 (8 / 16 / 32 / 48 kHz) に
+/// 無いレートであり、解析用の信号だけを 48 kHz へ換算してから 48 kHz のフィルタを通す。
+/// 丸めると 24 kHz と同じ格子 (6) になるだけのレート (22.05 kHz) は換算対象にしない。
+/// moqt-js の `isTimeStretchAvailable` も 22.05 kHz を対応外としており、moqt-rs でも
+/// 既存どおり操作しない (解析格子の値だけでは 24 kHz と区別できないため、元のレートで
+/// 判定する)。
+fn resamples_to_48khz(sample_rate: u32) -> bool {
+    sample_rate == 24_000 || sample_rate == 44_100
+}
+
 /// 時間圧縮と時間伸長、補間を使えるサンプルレートか
 ///
 /// ピッチの周期は 4 kHz へ間引いた信号の自己相関から求めるため、間引きのフィルタの表
 /// (8 kHz / 16 kHz / 32 kHz / 48 kHz) に 4 kHz の倍数へ丸めたレートが載っている必要がある。
-/// 44.1 kHz は解析用の信号だけを 48 kHz へ換算するため使える。それ以外のレートでは
-/// 操作しないため、先にこの関数で確かめて計器へ出す。
+/// 24 kHz と 44.1 kHz は解析用の信号だけを 48 kHz へ換算するため使える。それ以外のレート
+/// では操作しないため、先にこの関数で確かめて計器へ出す。
 ///
 /// 判定は moqt-js と同じく、4 kHz の倍数へ丸めてから表を引く。そのため 47.999 kHz のような
 /// 表に無いレートも 48 kHz として扱う (解析は 48 kHz のフィルタで行い、求めた周期は元の
@@ -149,7 +167,7 @@ pub fn is_time_stretch_available(sample_rate: u32) -> bool {
     if sample_rate == 0 {
         return false;
     }
-    if sample_rate == 44_100 {
+    if resamples_to_48khz(sample_rate) {
         return true;
     }
     let Some(grid) = analysis_grid(sample_rate) else {
@@ -166,25 +184,30 @@ struct AnalysisSignal<'a> {
     filter: DownsampleFilter,
     /// 4 kHz の 1 サンプルに対応する入力のサンプル数
     samples_per_4khz_sample: f64,
-    /// 44.1 kHz の入力を解析用に 48 kHz の格子へ移すか
-    resample_44100: bool,
+    /// 解析用に 48 kHz の格子へ移す元のサンプルレート (移さないときは None)
+    resample_sample_rate: Option<u32>,
 }
 
 impl<'a> AnalysisSignal<'a> {
     /// 解析用の信号を作る (対応外のサンプルレートでは None)
     fn new(reference: &'a [f32], sample_rate: u32) -> Option<Self> {
         let samples_per_4khz_sample = analysis_grid(sample_rate)?;
-        // 44.1 kHz は解析用の信号だけを 48 kHz の格子へ移してから、48 kHz のフィルタを通す
-        let filter = if sample_rate == 44_100 {
-            downsample_filter_for_grid(12)?
-        } else {
-            downsample_filter_for_grid(samples_per_4khz_sample as usize)?
-        };
+        // 間引きの表に直接対応するレートは元の信号のままフィルタへ通す。対応しないレートの
+        // うち解析対応の 24 kHz / 44.1 kHz は、解析用の信号だけを 48 kHz の格子へ移してから
+        // 48 kHz のフィルタを通す。表にも換算対象にも無いレートは操作しない
+        let (filter, resample_sample_rate) =
+            match downsample_filter_for_grid(samples_per_4khz_sample as usize) {
+                Some(filter) => (filter, None),
+                None if resamples_to_48khz(sample_rate) => {
+                    (downsample_filter_for_grid(12)?, Some(sample_rate))
+                }
+                None => return None,
+            };
         Some(Self {
             reference,
             filter,
             samples_per_4khz_sample,
-            resample_44100: sample_rate == 44_100,
+            resample_sample_rate,
         })
     }
 
@@ -195,12 +218,12 @@ impl<'a> AnalysisSignal<'a> {
 
     /// フィルタへ入れる信号の長さ
     ///
-    /// 44.1 kHz は解析用に 48 kHz の格子へ移すため、移した後の長さになる。
+    /// 24 kHz / 44.1 kHz は解析用に 48 kHz の格子へ移すため、移した後の長さになる。
     fn input_len(&self) -> usize {
-        if self.resample_44100 {
+        if let Some(sample_rate) = self.resample_sample_rate {
             // 32bit の usize では `len * 48_000` が 89,478 サンプル程度で overflow する。
             // u128 で計算してから usize へ戻す (確保済みスライスの長さなので通常は収まる)。
-            let projected = self.reference.len() as u128 * 48_000 / 44_100;
+            let projected = self.reference.len() as u128 * 48_000 / u128::from(sample_rate);
             usize::try_from(projected).unwrap_or(usize::MAX)
         } else {
             self.reference.len()
@@ -209,10 +232,13 @@ impl<'a> AnalysisSignal<'a> {
 
     /// フィルタへ入れる信号の `index` 番目のサンプル
     fn input_at(&self, index: usize) -> f32 {
-        if self.resample_44100 {
+        if let Some(sample_rate) = self.resample_sample_rate {
             // 解析用の信号だけを 48 kHz の格子へ移す。再生する音のサンプルは変更しない
             // moqt-js も換算した値を Float32Array へ格納するため、ここで f32 へ丸める
-            sample_at(self.reference, index as f64 * 44_100.0 / 48_000.0) as f32
+            sample_at(
+                self.reference,
+                index as f64 * f64::from(sample_rate) / 48_000.0,
+            ) as f32
         } else {
             self.reference.get(index).copied().unwrap_or(0.0)
         }
@@ -529,8 +555,9 @@ fn analyze(reference: &[f32], sample_rate: u32, splice: usize) -> Option<PitchPe
         *sample = analysis.at(index);
     }
     let coarse = find_lag(&downsampled[..scratch_len], max_lag);
-    // 4 kHz の格子に乗らない周期を端数まで求める。44.1 kHz はこのずらし幅に 11.025 を
-    // 掛けると元のサンプルレートのサブ格子の周期になる
+    // 4 kHz の格子に乗らない周期を端数まで求める。解析用の信号を 48 kHz へ換算する
+    // 24 kHz / 44.1 kHz は、このずらし幅に解析格子の倍率 (6 / 11.025) を掛けると元の
+    // サンプルレートの周期になる
     let lag = refine_lag(&downsampled[..scratch_len], &coarse);
     // ピッチの周期を元のサンプルレートへ戻す
     let grid = analysis.samples_per_4khz_sample;
@@ -1045,6 +1072,227 @@ pub fn preemptively_expand(
     }
 }
 
+/// 周期単位の伸縮ができないときに線形補間で変えてよい長さの割合 (2.5 %)
+///
+/// 20 ms の音では最大 0.5 ms に当たる。連続した実音の長さを少しずつ変えて、予約の終端が
+/// 目標の移動分だけずれ続ける状態を防ぐ。この補正の間だけ音高もわずかに変わる。
+const PLAYOUT_STRETCH_FALLBACK_RATIO: f64 = 0.025;
+
+/// マイクロ秒をサンプル数へ四捨五入する (0 以下・0 サンプル・サンプルレート 0 は None)
+///
+/// 補間する長さ ([`conceal`]) と、再生用の伸縮の上限 ([`PlayoutStretchRequest::from_us`]) を
+/// 求めるときに使う。0.5 サンプルを足してから切り捨てるので、0 以上の値では四捨五入に
+/// なる。サンプル数に直せないほど大きいときも None を返す。
+fn duration_samples(us: i64, sample_rate: u32) -> Option<usize> {
+    if us <= 0 {
+        return None;
+    }
+    // マイクロ秒をサンプル数へ直す (0.5 サンプルを足してから切り捨てる = 四捨五入)
+    let scaled = us.saturating_mul(i64::from(sample_rate));
+    let samples = usize::try_from(scaled.saturating_add(500_000) / 1_000_000).ok()?;
+    (samples > 0).then_some(samples)
+}
+
+/// 再生用の時間伸縮の方向と、長さの変化の上限
+///
+/// moqt-js の `stretchForPlayout` が受ける `{ compressSeconds, expandSeconds }` を、
+/// どちらか一方だけを指定できる型にしたものである。時間圧縮と時間伸長は排他であり、
+/// 要求する長さはサンプル数で持つ。マイクロ秒から作るときは
+/// [`PlayoutStretchRequest::from_us`] を使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayoutStretchRequest {
+    /// 音声を時間圧縮する (ピッチ周期 1 つ分を削る)
+    Compress {
+        /// 削ってよい長さの上限 (サンプル数)
+        max_length_change_samples: usize,
+    },
+    /// 音声を時間伸長する (ピッチ周期 1 つ分を足す)
+    Expand {
+        /// 増やしてよい長さの上限 (サンプル数)
+        max_length_change_samples: usize,
+    },
+}
+
+impl PlayoutStretchRequest {
+    /// サンプル数の上限を指定して、時間圧縮の要求を作る
+    pub const fn compress(max_length_change_samples: usize) -> Self {
+        Self::Compress {
+            max_length_change_samples,
+        }
+    }
+
+    /// サンプル数の上限を指定して、時間伸長の要求を作る
+    pub const fn expand(max_length_change_samples: usize) -> Self {
+        Self::Expand {
+            max_length_change_samples,
+        }
+    }
+
+    /// マイクロ秒の要求 (`compress_us` / `expand_us`) から要求を作る
+    ///
+    /// スケジューラが返す `compress_us` と `expand_us` をそのまま渡せるようにする。
+    /// `compress_us > 0` なら時間圧縮、そうでなく `expand_us > 0` なら時間伸長を作る。
+    /// 両方に正の値を渡した場合は moqt-js の `stretchForPlayout` と同じく圧縮を選ぶ。
+    /// 両方とも 0 以下、またはサンプル数に直すと 0 になる (1 サンプルに満たない) ときは
+    /// None を返す。
+    ///
+    /// マイクロ秒をサンプル数へ直すときは、moqt-rs の [`conceal`] や moq-sub の
+    /// `us_to_samples` と同じ四捨五入を使う。moqt-js は秒の浮動小数点を `Math.floor` で
+    /// 切り捨てるため、境界のサンプル数が 1 サンプル変わることがある。
+    pub fn from_us(compress_us: i64, expand_us: i64, sample_rate: u32) -> Option<Self> {
+        if compress_us > 0 {
+            return duration_samples(compress_us, sample_rate).map(Self::compress);
+        }
+        if expand_us > 0 {
+            return duration_samples(expand_us, sample_rate).map(Self::expand);
+        }
+        None
+    }
+}
+
+/// 再生用の時間伸縮の結果
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayoutStretchResult {
+    /// 伸縮した音声 (チャンネルごと)
+    ///
+    /// 入力 `channels` と同じ本数で、各チャンネルの長さは元の長さに
+    /// [`length_change_samples`](Self::length_change_samples) を足した長さである。操作しなかった
+    /// ときは入力と同じ内容のコピーを返す (入力は書き換えない)。
+    pub channels: Vec<Vec<f32>>,
+    /// 長さの変化 (サンプル数)。負が時間圧縮、正が時間伸長、0 が操作なし
+    pub length_change_samples: isize,
+}
+
+/// 予約器が許した範囲で実音の長さを変える
+///
+/// moqt-js の `stretchForPlayout` に対応する。時間圧縮と時間伸長は排他であり、
+/// [`PlayoutStretchRequest`] で方向と上限を指定する。次の順に試す。
+///
+/// 1. 時間圧縮なら [`compress_with_history`]、時間伸長なら [`preemptively_expand`] で
+///    ピッチ周期 1 つ分の伸縮を試す。周期は 2.5 ms から 15 ms で、要求の上限に収まるときだけ
+///    操作する。
+/// 2. 長さが変わらなかった場合は、`history` のチャンネル数が `channels` と一致するときだけ
+///    直前の実音と連続しているとみなし、要求の上限と `floor(length * 0.025)` の小さい方
+///    だけ長さを変える。前後の段差を増やさないよう両端のサンプル (先頭と末尾) を固定し、
+///    全チャンネルを同じ位置で線形補間して読む。このときだけ音高もわずかに変わる
+///    (20 ms の音では最大 0.5 ms)。
+/// 3. 周期単位の伸縮は対応するサンプルレートでだけ働くが、フォールバックの線形補間は
+///    サンプルレートに関係なく働く (moqt-js の `stretchForPlayout` と同じ。対応外の
+///    サンプルレートでも、連続した実音のずれを最大 2.5 % ずつ詰める)。
+///
+/// フォールバックは `history` の中身を読み出しには使わない。周期単位の伸縮では `history`
+/// を解析の履歴に使い、フォールバックでは `history` のチャンネル数が合うことを連続した
+/// 実音であることの確認にだけ使う。履歴が空またはチャンネル数が違うときはフォールバック
+/// しない。
+///
+/// `channels` は空でなく、全チャンネルの長さが同じであること。入力は書き換えず、結果は
+/// 新しいバッファで返す。`channels` が空、または長さが揃っていないとき、要求の上限が 0 の
+/// とき、操作しなかったときは、`length_change_samples` が 0 で `channels` と同じ内容の
+/// 結果を返す。`history` はチャンネル数が `channels` と同じで、各チャンネルの長さが揃って
+/// いること (揃っていない履歴は周期単位の伸縮では使わない)。
+///
+/// # 戻り値
+///
+/// 伸縮した音声と長さの変化。`length_change_samples` は負が時間圧縮、正が時間伸長、0 が
+/// 操作なしであり、正負は要求の方向と一致する。絶対値は要求した上限を超えない。返る
+/// `channels` の各チャンネルは、元の長さに `length_change_samples` を足した長さになる。
+pub fn stretch_for_playout(
+    channels: &[Vec<f32>],
+    history: &[Vec<f32>],
+    sample_rate: u32,
+    request: PlayoutStretchRequest,
+) -> PlayoutStretchResult {
+    let unchanged = || PlayoutStretchResult {
+        channels: channels.to_vec(),
+        length_change_samples: 0,
+    };
+    let Some(first_channel) = channels.first() else {
+        return unchanged();
+    };
+    let length = first_channel.len();
+    if length == 0 || channels.iter().any(|channel| channel.len() != length) {
+        return unchanged();
+    }
+    let (compress, limit) = match request {
+        PlayoutStretchRequest::Compress {
+            max_length_change_samples,
+        } => (true, max_length_change_samples),
+        PlayoutStretchRequest::Expand {
+            max_length_change_samples,
+        } => (false, max_length_change_samples),
+    };
+    if limit == 0 {
+        return unchanged();
+    }
+    if compress {
+        // compress_with_history は同じバッファを書き換えて使う範囲を返すため、入力を
+        // 書き換えないようコピーしてから適用し、長さの変化に合わせて切り詰める
+        let mut result = channels.to_vec();
+        let change = {
+            let mut slices: Vec<&mut [f32]> = result
+                .iter_mut()
+                .map(|channel| channel.as_mut_slice())
+                .collect();
+            compress_with_history(&mut slices, sample_rate, limit, history)
+        };
+        if change != 0 {
+            let used = length.saturating_sub(change.unsigned_abs());
+            for channel in &mut result {
+                channel.truncate(used);
+            }
+            return PlayoutStretchResult {
+                channels: result,
+                length_change_samples: change,
+            };
+        }
+    } else {
+        let expansion = preemptively_expand(channels, history, sample_rate, limit);
+        if expansion.added_samples > 0 && !expansion.channels.is_empty() {
+            return PlayoutStretchResult {
+                channels: expansion.channels,
+                length_change_samples: expansion.added_samples as isize,
+            };
+        }
+    }
+    // 周期単位の伸縮ができなかった。履歴のチャンネル数が合うときだけ連続した実音とみなし、
+    // 最大 2.5 % の線形補間で長さを変える
+    if history.len() != channels.len() {
+        return unchanged();
+    }
+    let max_fallback_change = floor_to_i64(length as f64 * PLAYOUT_STRETCH_FALLBACK_RATIO);
+    let change = limit.min(usize::try_from(max_fallback_change).unwrap_or(0));
+    if change == 0 {
+        return unchanged();
+    }
+    let frames = if compress {
+        length - change
+    } else {
+        length + change
+    };
+    // 前後の段差を増やさないよう両端のサンプル (0 と length - 1) を固定し、全チャンネルを
+    // 同じ位置で読む。位置の計算順序は moqt-js の
+    // `(index * (length - 1)) / (frames - 1)` と同じにして、丸めまで一致させる
+    let output = channels
+        .iter()
+        .map(|channel| {
+            let mut stretched = vec![0.0f32; frames];
+            for (index, sample) in stretched.iter_mut().enumerate() {
+                let position = (index as f64 * (length - 1) as f64) / (frames - 1) as f64;
+                *sample = sample_at(channel, position) as f32;
+            }
+            stretched
+        })
+        .collect();
+    PlayoutStretchResult {
+        channels: output,
+        length_change_samples: if compress {
+            -(change as isize)
+        } else {
+            change as isize
+        },
+    }
+}
+
 /// 補間した音の末尾の振幅を、補間する長さ (マイクロ秒) から求める
 ///
 /// 長い補間ほど末尾の振幅を [`TIME_STRETCH_CONCEAL_END_GAIN`] まで下げる。補間の長さが
@@ -1052,21 +1300,6 @@ pub fn preemptively_expand(
 pub fn concealment_end_gain(conceal_us: i64) -> f32 {
     let ratio = (conceal_us as f64 / TIME_STRETCH_MAX_CONCEAL_US as f64).clamp(0.0, 1.0);
     (1.0 - (1.0 - f64::from(TIME_STRETCH_CONCEAL_END_GAIN)) * ratio) as f32
-}
-
-/// 埋める長さ (サンプル数) を求める (埋められないときは None)
-///
-/// マイクロ秒をサンプル数へ直すときは四捨五入する。埋める長さが 0 になる (0 以下の
-/// マイクロ秒、サンプルレートが 0、1 サンプルに満たない) ときと、サンプル数に直せない
-/// ほど大きいときは None を返す。
-fn conceal_samples(conceal_us: i64, sample_rate: u32) -> Option<usize> {
-    if conceal_us <= 0 {
-        return None;
-    }
-    // マイクロ秒をサンプル数へ直す (0.5 サンプルを足してから切り捨てる = 四捨五入)
-    let scaled = conceal_us.saturating_mul(i64::from(sample_rate));
-    let samples = usize::try_from(scaled.saturating_add(500_000) / 1_000_000).ok()?;
-    (samples > 0).then_some(samples)
 }
 
 /// 末尾で繰り返している周期の探索の結果
@@ -1213,7 +1446,7 @@ fn is_channel_seam_smooth(channel: &[f32], period: f64) -> bool {
 /// おおむね `[-1.0, 1.0]` に正規化された有限値であること。埋めた音は `output` へ書く
 /// (`output` の長さと順序は `channels` に対応させる)。`output` の各要素には、`conceal_us`
 /// に相当するサンプル数以上の長さを用意すること。サンプルレートは [`compress`] と同じ
-/// 8 kHz / 16 kHz / 32 kHz / 48 kHz と 44.1 kHz に対応する。
+/// 8 kHz / 16 kHz / 24 kHz / 32 kHz / 48 kHz と 44.1 kHz に対応する。
 ///
 /// 周期は末尾の相関から求める ([`compress`] が操作する位置の前の相関窓で求めるのとは別。
 /// 繰り返しの継ぎ目は末尾にあるため、末尾の周期を直接評価する)。4 kHz へ間引いた信号で
@@ -1252,7 +1485,7 @@ pub fn conceal(
     if length == 0 || channels.iter().any(|channel| channel.len() != length) {
         return 0;
     }
-    let Some(target) = conceal_samples(conceal_us, sample_rate) else {
+    let Some(target) = duration_samples(conceal_us, sample_rate) else {
         return 0;
     };
     let Some(analysis) = AnalysisSignal::new(channels[0], sample_rate) else {
@@ -1357,16 +1590,16 @@ mod tests {
     }
 
     #[test]
-    fn conceal_samples_rounds_to_the_nearest_sample() {
+    fn duration_samples_rounds_to_the_nearest_sample() {
         // 0.5 サンプルちょうど (1 kHz で 500 µs) は 1 サンプルへ切り上げる
-        assert_eq!(conceal_samples(500, 1_000), Some(1));
+        assert_eq!(duration_samples(500, 1_000), Some(1));
         // 1 サンプルに満たない長さは埋めない
-        assert_eq!(conceal_samples(10, 48_000), None);
-        assert_eq!(conceal_samples(20, 48_000), Some(1));
+        assert_eq!(duration_samples(10, 48_000), None);
+        assert_eq!(duration_samples(20, 48_000), Some(1));
         // 0 以下の長さと、サンプルレートが 0 のときは埋めない
-        assert_eq!(conceal_samples(0, 48_000), None);
-        assert_eq!(conceal_samples(-1, 48_000), None);
-        assert_eq!(conceal_samples(1_000, 0), None);
+        assert_eq!(duration_samples(0, 48_000), None);
+        assert_eq!(duration_samples(-1, 48_000), None);
+        assert_eq!(duration_samples(1_000, 0), None);
     }
 
     /// 末尾をまたぐ読み出しが、補間した値を f32 へ丸めずに使うこと
@@ -1482,12 +1715,19 @@ mod tests {
 
     #[test]
     fn analysis_grid_rounds_to_the_nearest_4khz_multiple() {
-        // moqt-js と同じく 4 kHz の倍数へ丸める (44.1 kHz だけは非整数の倍率)
+        // moqt-js と同じく 4 kHz の倍数へ丸める (24 kHz は 6、44.1 kHz は非整数の倍率)
         assert_eq!(analysis_grid(8_000), Some(2.0));
+        assert_eq!(analysis_grid(24_000), Some(6.0));
         assert_eq!(analysis_grid(44_100), Some(11.025));
         assert_eq!(analysis_grid(47_999), Some(12.0));
         assert_eq!(analysis_grid(48_000), Some(12.0));
         // 丸めると 0 になるレートは解析できない
         assert_eq!(analysis_grid(1), None);
+        // 解析用に 48 kHz の格子へ換算するのは 24 kHz と 44.1 kHz だけであり、
+        // 同じ格子へ丸められる 22.05 kHz は換算対象にしない
+        assert!(resamples_to_48khz(24_000));
+        assert!(resamples_to_48khz(44_100));
+        assert!(!resamples_to_48khz(22_050));
+        assert!(!resamples_to_48khz(48_000));
     }
 }
