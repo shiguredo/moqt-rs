@@ -94,8 +94,9 @@ cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --in
 cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --input-mp4-reencode input.mp4
 
 # カメラとマイクの live capture を cmaf packaging (CMSF) で配信する
-# 1 sample = 1 CMAF chunk = 1 Object として Subgroup 0 で送り、カタログの initDataList に
-# inline の init segment を載せる
+# 既定の group mapping では 1 sample = 1 CMAF chunk = 1 Object を Subgroup 0 で送り、
+# カタログの initDataList に inline の init segment を載せる。
+# --stream-mapping object では 1 Object を 1 Subgroup (Subgroup ID = Object ID) で送る。
 cargo run -p moq-pub -- --url moqt://127.0.0.1:4443 --namespace moq-example --packaging cmaf
 
 # MP4 ファイルの映像トラックを cmaf packaging で配信する (tfdt は入力のメディア時刻)
@@ -197,8 +198,9 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--input-mp4-reencode` | | MP4 ファイルの音声 / 映像をデコードして再エンコード配信する (音声は Opus のみ、映像は AV1 / H.264 / H.265。解像度 / フレームレートは MP4 から自動検出する) |
 | `--input-cmaf` | | fMP4 (CMAF) ファイルの映像トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object。音声は配信せず、CMAF Header をカタログの inline の initDataList entry で運ぶ) |
 | `--input-cmaf-audio` | | fMP4 (CMAF) ファイルの音声トラックを LOCMAF packaging で配信する (1 segment = 1 Group、1 chunk = 1 Object、常に subgroup 配送。単独で指定すると音声だけを配信し、`--input-cmaf` と併用すると映像と音声を 1 つのカタログで配信する)。保護された音声 track (`enca`) は復号せず、カタログに `contentProtections` と `contentProtectionRefIDs` を載せる |
-| `--packaging` | `loc` | 配信する packaging (`loc` / `cmaf` / `locmaf`)。`cmaf` は 1 sample = 1 CMAF chunk = 1 Object、`locmaf` はライブ入力から 1 sample = 1 Object を組み立てる。`locmaf` では `--input-cmaf` / `--input-cmaf-audio` / `--stream-mapping` の明示指定はエラーになり、音声は datagram を使わず subgroup 配送に固定する |
-| `--drm-system` | | 入力 CMAF の DRM システム (`clearkey` / `widevine`)。`--input-cmaf` または `--input-cmaf-audio` が必須であり、`--clear-key` とは併用できない。`pssh` を持たない保護 track は `--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から version 1 の PSSH box を合成する。Widevine は入力の `pssh` を必須とする |
+| `--packaging` | `loc` | 配信する packaging (`loc` / `cmaf` / `locmaf`)。`cmaf` は 1 sample = 1 CMAF chunk = 1 Object とし、映像 track で `--stream-mapping` を選べる。`locmaf` はライブ入力から 1 sample = 1 Object を組み立て、`--input-cmaf` / `--input-cmaf-audio` / `--stream-mapping` の明示はエラーにする |
+| `--stream-mapping` | `group` | 映像 track の Object を Subgroup へ割り当てるモード (`group` / `object`)。`loc` と `cmaf` で指定でき、カタログの `packagingMetadata` に `streamMapping` として載せる。`cmaf` の音声 track は常に group で、`locmaf` と `--input-cmaf` 系では指定できない |
+| `--drm-system` | | 入力 CMAF の DRM システム (`clearkey` / `widevine`)。`--input-cmaf` または `--input-cmaf-audio` が必須であり、`--clear-key` とは併用できない。Widevine は入力の `pssh` を必須とする |
 | `--drm-la-url` | | カタログの `drmSystem.laURL` に載せるライセンスサーバーの URL。`--input-cmaf` / `--input-cmaf-audio` / `--clear-key` のいずれかが必須である。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーには値を出さない。ClearKey と Widevine の entry にだけ載せ、適用先のシステムが 1 つに決まらない入力では `--drm-system` で 1 つを選ぶ (FairPlay は適用先にせず、システム数にも数えない) |
 | `--drm-cert-url` | | カタログの FairPlay の `drmSystem.certURL` に載せる証明書サーバーの URL。`--input-cmaf` が必須である (`--input-cmaf-audio` 単独では指定できない)。入力の FairPlay の `pssh` があればその Base64 を残し、無ければ `pssh` を持たない entry を作る。値は全購読者に配信されるため、認証トークンなどを含む URL は指定しないこと。ログとエラーメッセージには値を出さない |
 | `--clear-key` | | ライブ LOCMAF を ClearKey で暗号化する `KID:KEY`。`--packaging locmaf` が必須で、`--drm-system` / `--drm-cert-url` とは併用不可、`--drm-la-url` とは併用可。映像はエンコーダ経路 (`--video-codec`) の H.264 / H.265 / AV1 / VP9 に対応する (VP8 は除く)。`--input-mp4` は入力の H.264 / H.265 / AV1 に限る。鍵はログとエラーに出さない (argv には残る) |
@@ -229,19 +231,28 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 
 ## DRM (Content Protection)
 
-保護された LOCMAF の映像 track (`encv`) と音声 track (`enca`) は、CMAF Header の `pssh` と `tenc` から `contentProtections` を組み立ててカタログに載せ、track の `contentProtectionRefIDs` から参照する (draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2)。
+保護された LOCMAF の映像 track (`encv`) と音声 track (`enca`) は、CMAF Header の `pssh` と `tenc` から `contentProtections` を組み立ててカタログに載せ、track の `contentProtectionRefIDs` から参照する (draft-ietf-moq-cmsf-02 §5.2.1 / §5.2.2)。
+
+ClearKey のカタログ `drmSystem.systemID` は DASH-IF Clear Key の `e2719d58-a985-b3c9-781a-b030af78d30e`、
+PSSH box の system ID は Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` である
+(draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4)。入力 PSSH の system ID が Common SystemID のときは、
+カタログの `systemID` を ClearKey の値に正規化する。
 
 `--input-cmaf` / `--input-cmaf-audio` のパススルー経路は、入力の暗号化をそのまま配信し、暗号化も復号も行わない。`--packaging locmaf` と `--clear-key` を指定したライブ入力だけは、この節の後半で述べるように配信側で CENC 暗号化する。映像の `refID` は `cp-{index}`、音声は `cp-audio-{index}` であり、1 つのカタログに並べても衝突しない。
 
 - `pssh` は `moov` 内に置かれたものだけを使う。media segment のトップレベルや `moof` / `traf` 内の `pssh` は対象外であり、入力に含まれる場合は起動時にエラーになる
-- `pssh` ごとに 1 つの entry を作り、同じ system ID の `pssh` が複数ある場合は先頭だけを使う
-- `--drm-cert-url` は FairPlay の entry を作る。FairPlay の `certURL` は REQUIRED であり (draft-ietf-moq-cmsf-01 §4.1.1.4.3)、入力の FairPlay の `pssh` は再エンコードして Base64 にした値を `pssh` に載せ、`pssh` が無ければ `pssh` を持たない entry にする (§4.1.1.4.5)
+- `pssh` ごとに 1 つの entry を作り、正規化後の system ID が同じ `pssh` が複数ある場合は先頭だけを使う
+- `--drm-cert-url` は FairPlay の entry を作る。FairPlay の `certURL` は REQUIRED であり (draft-ietf-moq-cmsf-02 §5.2.1.4.3)、入力の FairPlay の `pssh` は再エンコードして Base64 にした値を `pssh` に載せ、`pssh` が無ければ `pssh` を持たない entry にする (§5.2.1.4.5)
   - `systemID` は FairPlay の値 (`94ce86fb-07ff-4f43-adb8-93d2fa968ca2`)、`defaultKID` は `tenc.default_kid`、`scheme` は `schm.scheme_type` を写す
   - `--drm-cert-url` は `--input-cmaf` 専用であり、映像 track にだけ適用する。`--input-cmaf-audio` 単独と、`--input-mp4` / `--input-mp4-reencode` / カメラ入力との併用は英語のエラーになる
   - `--drm-cert-url` を指定せずに FairPlay の `pssh` を持つ入力は英語のエラーになる。`--drm-cert-url` の指定を案内するメッセージを出す
 - FairPlay は `--drm-system` の値にしない (`--drm-cert-url` で宣言する)。`certURL` は FairPlay の entry にだけ載せ、FairPlay 以外の entry には載せない
 - `--drm-system` は入力の DRM システムを明示する (`clearkey` / `widevine`)。入力に `pssh` がある場合は、指定したシステムの `pssh` が無ければエラーになる
-- `pssh` を持たない保護 track は `--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から version 1 の PSSH box を合成する。`--drm-system widevine` のとき、または `--drm-system` も `--drm-cert-url` も指定しないときはエラーになる (未指定でも `--drm-cert-url` があれば FairPlay の entry を作る)
+- `pssh` を持たない保護 track は `--drm-system clearkey` のときだけ ClearKey として扱い、`tenc.default_kid` から
+  version 1、Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` の PSSH box を合成する。カタログの
+  `drmSystem.systemID` は `e2719d58-a985-b3c9-781a-b030af78d30e` とする。`--drm-system widevine` のとき、または
+  `--drm-system` も `--drm-cert-url` も指定しないときはエラーになる (未指定でも `--drm-cert-url` があれば
+  FairPlay の entry を作る)
 - `--drm-la-url` はカタログの `drmSystem.laURL` に載せる URL である。JSON は `url` だけを持ち、`type` は載せない
   - 値は全購読者に配信される。認証トークンなどを含む URL は指定しないこと
   - 値はログとエラーメッセージに出さない
@@ -250,7 +261,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 - `--input-cmaf` と `--input-cmaf-audio` を併用して映像と音声の両方が保護されている場合、root の `contentProtections` は両方の entry を連結したものになる。各 track は自分の entry だけを参照する
   - 同じ DRM システムなら、entry が複数並んでも `--drm-la-url` を両方に載せられる
   - `--drm-system` を指定せず `--drm-la-url` を指定した場合、映像と音声の ClearKey / Widevine のシステムが異なるとエラーになる。1 つの URL を 2 つのシステムに割り当てないためである
-- 映像と音声のどちらも保護されていない入力に DRM のオプション (`--drm-system` / `--drm-la-url` / `--drm-cert-url`) を指定した場合は、警告を 1 回出して無視する。暗号化されていない track に `contentProtectionRefIDs` を載せてはならないためである (draft-ietf-moq-cmsf-01 §4.1.2)
+- 映像と音声のどちらも保護されていない入力に DRM のオプション (`--drm-system` / `--drm-la-url` / `--drm-cert-url`) を指定した場合は、警告を 1 回出して無視する。暗号化されていない track に `contentProtectionRefIDs` を載せてはならないためである (draft-ietf-moq-cmsf-02 §5.2.2)
 - `--drm-cert-url` は映像 track にだけ適用する。映像 track が保護されていない場合は、音声 track が保護されていても証明書 URL を使う先が無いため、警告を出して無視する
 
 ## ClearKey によるライブ LOCMAF の暗号化
@@ -262,8 +273,8 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 - AV1 は OBU ヘッダを clear にし、タイルデータのうち 16 バイト境界に揃えた範囲を protected にする。VP9 は uncompressed header を clear にし、16 バイト境界に揃えたフレームの範囲を protected にする
 - 音声は Opus / AAC-LC の 1 フレーム全体を protected にする (subsample を使わない)
 - sample entry は `encv` / `enca` に置き換え、`sinf` に `cenc` と `tenc` を入れる
-- カタログには ClearKey の `contentProtections` を載せ、映像は `cp-`、音声は `cp-audio-` で始まる `refID` を `contentProtectionRefIDs` から参照する
-- init segment には ClearKey の version 1 `pssh` を入れ、カタログの inline の `initDataList` に載せる
+- カタログには ClearKey の `contentProtections` を載せ、`drmSystem.systemID` は `e2719d58-a985-b3c9-781a-b030af78d30e` とする。映像は `cp-`、音声は `cp-audio-` で始まる `refID` を `contentProtectionRefIDs` から参照する
+- init segment には ClearKey の version 1 `pssh` (Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) を入れ、カタログの inline の `initDataList` に載せる
 - `--drm-la-url` を併用すると、ClearKey の entry の `laURL` にその URL を載せる
 - 鍵はログとエラーメッセージに出さない。ただし argv には残るため、開発用途に限る
 
@@ -283,7 +294,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 - `--drm-cert-url` は `--input-cmaf` との併用が必須である。`--input-cmaf-audio` 単独、`--input-mp4`、`--input-mp4-reencode`、入力の指定が無い場合はエラーになる。`--input-cmaf` と `--input-cmaf-audio` を併用した場合は映像 track にだけ適用する
 - `--packaging cmaf` の制約
   - `--input-cmaf` / `--input-cmaf-audio` との併用はエラーになる。両方の入力は LOCMAF packaging に固定される
-  - `--stream-mapping` を明示するとエラーになる。cmaf の Object はすべて Subgroup 0 に置く
+  - `--stream-mapping` は `group` (既定) / `object` を選べる。`object` では 1 Object = 1 Subgroup (Subgroup ID = Object ID) で送り、映像 track の `packagingMetadata` に `streamMapping=object` を明示する。`group` でも映像 track は `streamMapping=group` を明示し、音声 track は既定の group として省略する
   - 音声は `--audio-subgroup` の指定がなくても subgroup で送る。`--datagram-max-size` と `--audio-redundancy` は警告ログを出して無視する
   - 映像は 1 GOP = 1 Group、1 sample = 1 Object であり、Group はキーフレームで始まる。音声は 1 sample = 1 Object = 1 Group である
   - カタログは、配信する track の最初の sample が揃うまで送らない。それまでの sample は保持し、保持量が上限を超えると英語のエラーで終了する

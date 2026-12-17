@@ -1,6 +1,6 @@
 use super::*;
 
-// ─── CMSF の Content Protection (draft-ietf-moq-cmsf-01 §4) ──────────────────
+// ─── CMSF の Content Protection (draft-ietf-moq-cmsf-02 §5) ──────────────────
 
 /// encode が InvalidCatalog を返し、そのメッセージが指定の語を含むことを確認する
 fn assert_encode_invalid_contains(
@@ -47,7 +47,7 @@ const KID_1: &str = "11111111-2222-3333-4444-555555555555";
 /// テスト用の KID (実在の鍵ではない)
 const KID_2: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
-/// テスト用の Widevine の systemID (CMSF-01 Table 4)
+/// テスト用の Widevine の systemID (CMSF-02 Table 12)
 const WIDEVINE: &str = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
 
 /// テスト用の Content Protection エントリを作る
@@ -93,7 +93,7 @@ fn protected_catalog() -> MsfCatalogDocument {
 
 #[test]
 fn content_protection_roundtrips_through_encode_and_decode() {
-    // draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2: root の contentProtections と
+    // draft-ietf-moq-cmsf-02 §5.2.1 / §5.2.2: root の contentProtections と
     // track の contentProtectionRefIDs が encode / decode で往復すること
     let doc = protected_catalog();
     let encoded = doc
@@ -109,7 +109,7 @@ fn content_protection_roundtrips_through_encode_and_decode() {
 
 #[test]
 fn content_protection_json_uses_the_cmsf_key_names() {
-    // draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.1.4: JSON のキー名が仕様どおりであること
+    // draft-ietf-moq-cmsf-02 §5.2.1 / §5.2.1.4: JSON のキー名が仕様どおりであること
     let encoded = protected_catalog()
         .encode(MsfCompression::None)
         .expect("encode に成功すること");
@@ -130,7 +130,7 @@ fn content_protection_json_uses_the_cmsf_key_names() {
 
 #[test]
 fn content_protection_entry_with_all_optional_fields_roundtrips() {
-    // draft-ietf-moq-cmsf-01 §4.1.1.4.2〜§4.1.1.4.5: laURL / certURL / pssh は Optional
+    // draft-ietf-moq-cmsf-02 §5.2.1.4.2〜§5.2.1.4.5: laURL / certURL / pssh は Optional
     let mut entry = content_protection("cp-0", WIDEVINE);
     entry.default_kids = vec![KID_1.to_string(), KID_2.to_string()];
     entry.scheme = CmsfScheme::Cenc;
@@ -160,7 +160,7 @@ fn content_protection_entry_with_all_optional_fields_roundtrips() {
 
 #[test]
 fn duplicate_content_protection_ref_id_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.1.1: refID は一意
+    // draft-ietf-moq-cmsf-02 §5.2.1.1: refID は一意
     let mut catalog = MsfCatalog::new();
     catalog.tracks = vec![protected_cmaf_track("v", "i1", &["cp-0"])];
     catalog.init_data_list = vec![inline_entry("i1")];
@@ -187,7 +187,7 @@ fn duplicate_content_protection_ref_id_is_rejected() {
 
 #[test]
 fn empty_default_kid_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.1.2: defaultKID は必須で 1 要素以上
+    // draft-ietf-moq-cmsf-02 §5.2.1.2: defaultKID は必須で 1 要素以上
     let mut entry = content_protection("cp-0", WIDEVINE);
     entry.default_kids.clear();
     let mut catalog = MsfCatalog::new();
@@ -211,7 +211,7 @@ fn empty_default_kid_is_rejected() {
 
 #[test]
 fn missing_required_content_protection_field_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.1: refID / defaultKID / scheme / drmSystem は Required
+    // draft-ietf-moq-cmsf-02 §5.2.1: refID / defaultKID / scheme / drmSystem は Required
     for (json, context) in [
         (
             r#"{"version":"draft-02","contentProtections":[
@@ -255,7 +255,7 @@ fn missing_required_content_protection_field_is_rejected() {
 
 #[test]
 fn unsupported_content_protection_scheme_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.1.3 Table 3: 許容値は cenc / cbcs だけ
+    // draft-ietf-moq-cmsf-02 §5.2.1.3 Table 10: 許容値は cenc / cbcs だけ
     for scheme in ["cbc1", "cens", "CENC"] {
         assert_decode_invalid_contains(
             &format!(
@@ -272,7 +272,7 @@ fn unsupported_content_protection_scheme_is_rejected() {
 
 #[test]
 fn malformed_uuid_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.1.2 / §4.1.1.4.1: UUID の 8-4-4-4-12 表記
+    // draft-ietf-moq-cmsf-02 §5.2.1.2 / §5.2.1.4.1: UUID の 8-4-4-4-12 表記
     for kid in [
         "11111111222233334444555555555555",
         "1111-2222-3333-4444",
@@ -302,7 +302,7 @@ fn malformed_uuid_is_rejected() {
 
 #[test]
 fn uuid_hex_digits_accept_upper_and_lower_case() {
-    // draft-ietf-moq-cmsf-01 §4.1.1.2: 大文字小文字は問わない (実装判断)
+    // draft-ietf-moq-cmsf-02 §5.2.1.2: 大文字小文字は問わない (実装判断)
     let upper = "11111111-2222-3333-4444-55555555555A";
     let mut entry = content_protection("cp-0", "EDEF8BA9-79D6-4ACE-A3C8-27DCD51D21ED");
     entry.default_kids = vec![upper.to_string()];
@@ -317,7 +317,7 @@ fn uuid_hex_digits_accept_upper_and_lower_case() {
 
 #[test]
 fn non_base64_pssh_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.1.4.5: pssh は Base64
+    // draft-ietf-moq-cmsf-02 §5.2.1.4.5: pssh は Base64
     assert_decode_invalid_contains(
         r#"{"version":"draft-02","contentProtections":[
             {"refID":"cp-0","defaultKID":["11111111-2222-3333-4444-555555555555"],
@@ -331,7 +331,7 @@ fn non_base64_pssh_is_rejected() {
 
 #[test]
 fn fairplay_without_cert_url_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.1.4.3: FairPlay は certURL が REQUIRED
+    // draft-ietf-moq-cmsf-02 §5.2.1.4.3: FairPlay は certURL が REQUIRED
     let mut entry = content_protection("cp-0", CMSF_FAIRPLAY_SYSTEM_ID);
     entry.drm_system.cert_url = None;
     let mut catalog = MsfCatalog::new();
@@ -356,7 +356,7 @@ fn fairplay_without_cert_url_is_rejected() {
 
 #[test]
 fn fairplay_with_cert_url_is_accepted() {
-    // draft-ietf-moq-cmsf-01 §5.2: FairPlay は certURL を持つ (pssh は省略できる)
+    // draft-ietf-moq-cmsf-02 §6.4: FairPlay は certURL を持つ (pssh は省略できる)
     let mut entry = content_protection("cp-0", CMSF_FAIRPLAY_SYSTEM_ID);
     entry.drm_system.cert_url = Some(CmsfDrmUrl {
         url: "https://example.com/fairplay/cert".to_string(),
@@ -379,7 +379,7 @@ fn fairplay_with_cert_url_is_accepted() {
 
 #[test]
 fn empty_content_protection_ref_ids_is_rejected_for_cmaf() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: 空配列は「暗号化されているが参照が無い」状態
+    // draft-ietf-moq-cmsf-02 §5.2.2: 空配列は「暗号化されているが参照が無い」状態
     let mut track = MsfTrack::new("v".to_string(), MsfPackaging::Cmaf, true);
     track.init_ref = Some("i1".to_string());
     track.content_protection_ref_ids = Some(Vec::new());
@@ -408,7 +408,7 @@ fn empty_content_protection_ref_ids_is_rejected_for_cmaf() {
 
 #[test]
 fn unresolvable_content_protection_ref_id_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: 各要素は root の refID に解決できること
+    // draft-ietf-moq-cmsf-02 §5.2.2: 各要素は root の refID に解決できること
     let mut catalog = MsfCatalog::new();
     catalog.tracks = vec![protected_cmaf_track("v", "i1", &["cp-9"])];
     catalog.init_data_list = vec![inline_entry("i1")];
@@ -433,7 +433,7 @@ fn unresolvable_content_protection_ref_id_is_rejected() {
 
 #[test]
 fn multiple_ref_ids_are_resolved_across_entries() {
-    // draft-ietf-moq-cmsf-01 §4.1.1: 複数の DRM システムがある track は全 refID を並べる
+    // draft-ietf-moq-cmsf-02 §5.2.1: 複数の DRM システムがある track は全 refID を並べる
     let mut catalog = MsfCatalog::new();
     catalog.tracks = vec![protected_cmaf_track("v", "i1", &["cp-0", "cp-1"])];
     catalog.init_data_list = vec![inline_entry("i1")];
@@ -493,7 +493,7 @@ fn content_protection_ref_ids_on_non_cmsf_packaging_is_rejected_on_encode() {
 
 #[test]
 fn invalid_element_type_in_ref_ids_is_rejected_for_cmsf() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: 配列と文字列以外は reject する
+    // draft-ietf-moq-cmsf-02 §5.2.2: 配列と文字列以外は reject する
     for value in ["\"cp-0\"", "[1]", "[null]", "[true]", "[{}]"] {
         assert_decode_is_invalid(
             &format!(
@@ -509,7 +509,7 @@ fn invalid_element_type_in_ref_ids_is_rejected_for_cmsf() {
 
 #[test]
 fn track_level_content_protections_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.1: track-level への複製は禁止
+    // draft-ietf-moq-cmsf-02 §5.2.1: track-level への複製は禁止
     assert_decode_invalid_contains(
         r#"{"version":"draft-02","tracks":[
             {"name":"v","packaging":"cmaf","isLive":true,"initRef":"i1",
@@ -529,7 +529,7 @@ fn track_level_content_protections_is_rejected() {
 
 #[test]
 fn delta_root_content_protections_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.1: contentProtections は root field であり、
+    // draft-ietf-moq-cmsf-02 §5.2.1: contentProtections は root field であり、
     // draft-ietf-moq-msf-02 §5.3: delta update は他の Root Catalog fields を含まない
     assert_decode_invalid_contains(
         r#"{"contentProtections":[],"generatedAt":1,"deltaUpdate":[{"op":"add","tracks":[]}]}"#,
@@ -540,7 +540,7 @@ fn delta_root_content_protections_is_rejected() {
 
 #[test]
 fn delta_added_track_resolves_ref_ids_against_the_base_catalog() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: delta で追加した track の参照は
+    // draft-ietf-moq-cmsf-02 §5.2.2: delta で追加した track の参照は
     // 基底カタログの entry に対して解決する
     let mut catalog = MsfCatalog::new();
     catalog.init_data_list = vec![inline_entry("i1")];
@@ -559,7 +559,7 @@ fn delta_added_track_resolves_ref_ids_against_the_base_catalog() {
 
 #[test]
 fn delta_added_track_with_unresolvable_ref_id_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: 解決できない参照はカタログ不正
+    // draft-ietf-moq-cmsf-02 §5.2.2: 解決できない参照はカタログ不正
     let mut catalog = MsfCatalog::new();
     catalog.init_data_list = vec![inline_entry("i1")];
     let delta = MsfDeltaUpdate {
@@ -580,7 +580,7 @@ fn delta_added_track_with_unresolvable_ref_id_is_rejected() {
 
 #[test]
 fn clone_fragment_with_cmsf_content_protections_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.1: clone / update の断片でも track-level の複製を拒否する。
+    // draft-ietf-moq-cmsf-02 §5.2.1: clone / update の断片でも track-level の複製を拒否する。
     // packaging を省略した断片も、key の存在を保持する手段がないため断片の時点で拒否する。
     for fragment in [
         r#"{"op":"clone","tracks":[{"name":"c","parentName":"v",
@@ -598,7 +598,7 @@ fn clone_fragment_with_cmsf_content_protections_is_rejected() {
 
 #[test]
 fn clone_fragment_with_empty_ref_ids_is_rejected_for_explicit_cmaf() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: packaging を cmaf / locmaf と明示した断片は
+    // draft-ietf-moq-cmsf-02 §5.2.2: packaging を cmaf / locmaf と明示した断片は
     // 空配列を断片の時点で拒否する
     assert_decode_invalid_contains(
         r#"{"generatedAt":1,"deltaUpdate":[{"op":"clone","tracks":[
@@ -632,7 +632,7 @@ fn clone_fragment_keeps_ref_ids_when_packaging_is_omitted() {
 
 #[test]
 fn clone_inherits_ref_ids_from_parent_and_drops_them_for_other_packaging() {
-    // draft-ietf-moq-msf-02 §5.1.6 + draft-ietf-moq-cmsf-01 §4.1.2: 継承の解決後に
+    // draft-ietf-moq-msf-02 §5.1.6 + draft-ietf-moq-cmsf-02 §5.2.2: 継承の解決後に
     // cmaf / locmaf なら値を残し、それ以外なら捨てる
     let mut parent = MsfTrack::new("v".to_string(), MsfPackaging::Cmaf, true);
     parent.init_ref = Some("i1".to_string());
@@ -705,14 +705,14 @@ fn debug_output_hides_content_protection_urls_and_pssh() {
 
 #[test]
 fn cmsf_scheme_strings_match_the_specification() {
-    // draft-ietf-moq-cmsf-01 §4.1.1.3 Table 3
+    // draft-ietf-moq-cmsf-02 §5.2.1.3 Table 10
     assert_eq!(CmsfScheme::Cenc.as_str(), "cenc");
     assert_eq!(CmsfScheme::Cbcs.as_str(), "cbcs");
 }
 
 #[test]
 fn cmsf_5_2_example_roundtrip() {
-    // draft-ietf-moq-cmsf-01 §5.2 の例を、version を draft-02 にし、省略記号の
+    // draft-ietf-moq-cmsf-02 §6.4 の例を、version を draft-02 にし、省略記号の
     // data / pssh を有効な Base64 に置き換えて往復できること。
     // 例は Widevine / PlayReady / FairPlay の 3 entry を参照する保護映像と、
     // 保護されていない音声からなる。
@@ -817,10 +817,10 @@ fn cmsf_5_2_example_roundtrip() {
 }
 
 #[test]
-fn cmsf_5_3_example_roundtrip() {
-    // draft-ietf-moq-cmsf-01 §5.3 の例を、version を draft-02 にし、省略記号の
+fn cmsf_6_5_example_roundtrip() {
+    // draft-ietf-moq-cmsf-02 §6.5 の例を、version を draft-02 にし、省略記号の
     // data / pssh を有効な Base64 に置き換えて往復できること。
-    // ClearKey の laURL が type を持つ例である。
+    // ClearKey の laURL が type を持ち、systemID が DASH-IF Clear Key の値を持つ例である。
     let json = r#"{
       "version": "draft-02",
       "generatedAt": 1746104606044,
@@ -830,7 +830,7 @@ fn cmsf_5_3_example_roundtrip() {
           "defaultKID": ["01234567-89ab-cdef-0123-456789abcdef"],
           "scheme": "cenc",
           "drmSystem": {
-            "systemID": "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
+            "systemID": "e2719d58-a985-b3c9-781a-b030af78d30e",
             "laURL": {
               "url": "https://clearkey-server.example.com/clearkey",
               "type": "EME-1.0"
@@ -861,7 +861,7 @@ fn cmsf_5_3_example_roundtrip() {
       ]
     }"#;
     let decoded = MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
-        .expect("§5.3 の例を decode できること");
+        .expect("§6.5 の例を decode できること");
     let MsfCatalogDocument::Full(catalog) = &decoded else {
         panic!("Full カタログであること");
     };
@@ -874,22 +874,26 @@ fn cmsf_5_3_example_roundtrip() {
             .kind
             .as_deref(),
         Some("EME-1.0"),
-        "§5.3 の例の laURL は type を持つこと"
+        "§6.5 の例の laURL は type を持つこと"
+    );
+    assert_eq!(
+        catalog.content_protections[0].drm_system.system_id, CMSF_CLEARKEY_SYSTEM_ID,
+        "§6.5 の例の systemID が DASH-IF Clear Key の値であること"
     );
     let encoded = decoded
         .encode(MsfCompression::None)
-        .expect("§5.3 の例を encode できること");
+        .expect("§6.5 の例を encode できること");
     assert_eq!(
         MsfCatalogDocument::decode(&encoded, MsfCompression::None)
             .expect("encode 結果を decode できること"),
         decoded,
-        "§5.3 の例が往復すること"
+        "§6.5 の例が往復すること"
     );
 }
 
 #[test]
 fn update_fragment_rejects_empty_ref_ids_for_cmaf() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: update の断片でも、packaging を cmaf と明示した
+    // draft-ietf-moq-cmsf-02 §5.2.2: update の断片でも、packaging を cmaf と明示した
     // 断片の空配列は継承の解決前に拒否する
     assert_decode_invalid_contains(
         r#"{"deltaUpdate":[{"op":"update","tracks":[
@@ -902,7 +906,7 @@ fn update_fragment_rejects_empty_ref_ids_for_cmaf() {
 
 #[test]
 fn update_fragment_with_other_packaging_drops_ref_ids() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: packaging を cmaf / locmaf 以外と明示した断片は
+    // draft-ietf-moq-cmsf-02 §5.2.2: packaging を cmaf / locmaf 以外と明示した断片は
     // 未知フィールドとして捨て、継承した値も残さない
     let json = r#"{"version":"draft-02","tracks":[
         {"name":"v","packaging":"cmaf","isLive":true,"initRef":"i1",
@@ -934,7 +938,7 @@ fn update_fragment_with_other_packaging_drops_ref_ids() {
 
 #[test]
 fn clone_fragment_with_other_packaging_ignores_track_level_content_protections() {
-    // draft-ietf-moq-cmsf-01 §4.1.1: packaging を明示して cmaf / locmaf 以外とした
+    // draft-ietf-moq-cmsf-02 §5.2.1: packaging を明示して cmaf / locmaf 以外とした
     // 断片では、他の CMSF フィールドと同じく未知フィールドとして無視する
     let json = r#"{"deltaUpdate":[{"op":"clone","tracks":[
         {"name":"c","parentName":"v","packaging":"loc","contentProtections":[]}]}],"generatedAt":1}"#;
@@ -944,7 +948,7 @@ fn clone_fragment_with_other_packaging_ignores_track_level_content_protections()
 
 #[test]
 fn empty_content_protections_is_not_emitted() {
-    // draft-ietf-moq-cmsf-01 §4.1.1: contentProtections は Optional であり、
+    // draft-ietf-moq-cmsf-02 §5.2.1: contentProtections は Optional であり、
     // 保護された track が 1 つも無いカタログでは出力しない
     let mut catalog = MsfCatalog::new();
     catalog.tracks = vec![MsfTrack::new("v".to_string(), MsfPackaging::Loc, true)];
@@ -1030,7 +1034,7 @@ fn non_cmsf_track_ignores_all_ref_ids_shapes() {
 
 #[test]
 fn publish_tracks_empty_ref_ids_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: tracks と publishTracks の両方を対象にする
+    // draft-ietf-moq-cmsf-02 §5.2.2: tracks と publishTracks の両方を対象にする
     let mut track = MsfTrack::new("v".to_string(), MsfPackaging::Cmaf, true);
     track.init_ref = Some("i1".to_string());
     track.content_protection_ref_ids = Some(Vec::new());
@@ -1059,7 +1063,7 @@ fn publish_tracks_empty_ref_ids_is_rejected() {
 
 #[test]
 fn publish_tracks_unresolvable_ref_id_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: publishTracks の参照も解決できること
+    // draft-ietf-moq-cmsf-02 §5.2.2: publishTracks の参照も解決できること
     let mut catalog = MsfCatalog::new();
     catalog.publish_tracks = vec![protected_cmaf_track("v", "i1", &["cp-9"])];
     catalog.init_data_list = vec![inline_entry("i1")];
@@ -1073,7 +1077,7 @@ fn publish_tracks_unresolvable_ref_id_is_rejected() {
 
 #[test]
 fn delta_add_empty_ref_ids_is_rejected() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: delta の add も cmaf / locmaf の空配列を拒否する
+    // draft-ietf-moq-cmsf-02 §5.2.2: delta の add も cmaf / locmaf の空配列を拒否する
     let mut catalog = MsfCatalog::new();
     catalog.init_data_list = vec![inline_entry("i1")];
     catalog.content_protections = vec![content_protection("cp-0", WIDEVINE)];
@@ -1094,7 +1098,7 @@ fn delta_add_empty_ref_ids_is_rejected() {
 
 #[test]
 fn clone_inheritance_with_empty_ref_ids_is_rejected_after_resolution() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: packaging を省略した clone の空配列は、
+    // draft-ietf-moq-cmsf-02 §5.2.2: packaging を省略した clone の空配列は、
     // 継承の解決後に cmaf なら拒否する
     let parent = protected_cmaf_track("v", "i1", &["cp-0"]);
     let mut clone = MsfCloneTrack::new("c".to_string(), "v".to_string());
@@ -1139,7 +1143,7 @@ fn cloned_track_with_ref_ids_is_encoded_and_decoded() {
 
 #[test]
 fn fabricated_clone_fragments_are_rejected_on_encode() {
-    // draft-ietf-moq-cmsf-01 §4.1.2: 手組みの delta でも、packaging を cmaf と明示した
+    // draft-ietf-moq-cmsf-02 §5.2.2: 手組みの delta でも、packaging を cmaf と明示した
     // 断片の空配列と、cmaf / locmaf 以外と明示した断片の値は encode で拒否する
     for (track, context) in [
         (
@@ -1177,7 +1181,7 @@ fn fabricated_clone_fragments_are_rejected_on_encode() {
 
 #[test]
 fn entry_level_violations_are_rejected_on_both_decode_and_encode() {
-    // draft-ietf-moq-cmsf-01 §4.1.1: entry 単位の検証は decode と encode の両方で行う
+    // draft-ietf-moq-cmsf-02 §5.2.1: entry 単位の検証は decode と encode の両方で行う
     let uuid_invalid = r#"{"version":"draft-02","contentProtections":[
         {"refID":"cp-0","defaultKID":["bad-uuid"],
          "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"}}],
@@ -1207,5 +1211,24 @@ fn entry_level_violations_are_rejected_on_both_decode_and_encode() {
         MsfCatalogDocument::Full(catalog).encode(MsfCompression::None),
         "Base64",
         "encode の Base64 違反",
+    );
+}
+
+#[test]
+fn cmsf_clearkey_system_ids_match_the_specification() {
+    // draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4 (ClearKey content protection):
+    // catalog の drmSystem.systemID は DASH-IF Clear Key の値、PSSH box は W3C Common
+    // SystemID を使う。この 2 つは別物である。
+    assert_eq!(
+        CMSF_CLEARKEY_SYSTEM_ID, "e2719d58-a985-b3c9-781a-b030af78d30e",
+        "ClearKey の DRM systemID が仕様の値と一致すること"
+    );
+    assert_eq!(
+        CMSF_COMMON_SYSTEM_ID, "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
+        "ClearKey の PSSH に載せる Common SystemID が仕様の値と一致すること"
+    );
+    assert_ne!(
+        CMSF_CLEARKEY_SYSTEM_ID, CMSF_COMMON_SYSTEM_ID,
+        "ClearKey の DRM systemID と PSSH の Common SystemID が異なること"
     );
 }

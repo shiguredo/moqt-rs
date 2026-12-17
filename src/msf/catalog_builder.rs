@@ -8,7 +8,7 @@
 //! entry として運び、`packagingMetadata` に version を載せる
 //! (draft-einarsson-moq-locmaf-02 §5 / §6)。
 //! CENC で保護されたトラックでは、DRM システムごとの `contentProtections` entry を root に
-//! 載せ、track の `contentProtectionRefIDs` から参照する (draft-ietf-moq-cmsf-01 §4.1)。
+//! 載せ、track の `contentProtectionRefIDs` から参照する (draft-ietf-moq-cmsf-02 §5.2)。
 //!
 //! Sans I/O である。送信は行わず、カタログの組み立てと JSON へのエンコードだけを行う。
 //! 送信は呼び出し側が担う。
@@ -67,12 +67,12 @@ pub struct VideoTrackParams<'a> {
     pub namespace: &'a str,
     /// このトラックの packaging
     ///
-    /// `loc` は LOC packaging、`locmaf` は LOCMAF packaging としてカタログを組み立てる。
-    /// それ以外の値はこの publisher が扱わないためエラーになる。
+    /// `loc` / `cmaf` / `locmaf` を扱う。それ以外の値はこの publisher が扱わないため
+    /// エラーになる。
     pub packaging: MsfPackaging,
     /// CMAF Header (ftyp + moov) の生 bytes
     ///
-    /// `locmaf` では必須で、`inline` の initDataList entry として Base64 で運ぶ。
+    /// `cmaf` と `locmaf` では必須で、`inline` の initDataList entry として Base64 で運ぶ。
     /// `loc` では使わないため `None` にする。
     pub init_segment: Option<&'a [u8]>,
     /// RFC 6381 形式の codec 文字列 (例: `av01.0.08M.08`)
@@ -81,7 +81,8 @@ pub struct VideoTrackParams<'a> {
     pub height: u32,
     /// フレームレート
     ///
-    /// `loc` では `framerate` として載せる。`locmaf` では載せない
+    /// `loc` と `cmaf` では `framerate` として載せる (draft-ietf-moq-cmsf-02 §3.7.2
+    /// Table 3 は cmaf の video に framerate を要求する)。`locmaf` では載せない
     /// (draft-einarsson-moq-locmaf-02 §5 は cmaf と同じ packaging に従うと定め、
     /// framerate は optional である)。入力から求められない場合は `None`。
     pub fps: Option<u32>,
@@ -95,9 +96,10 @@ pub struct VideoTrackParams<'a> {
     /// Duration))。Group 長を宣言しない経路 (MP4 パススルーは MP4 のキーフレームで
     /// Group が進む) では `None` とし、どちらのフィールドも載せない。
     pub max_group_duration_ms: Option<u64>,
-    /// LOC packaging の Object を MOQT Stream へ割り当てるモード
+    /// `loc` / `cmaf` packaging の Object を MOQT Stream へ割り当てるモード
     ///
     /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) / §5.2.5 (Packaging
+    /// metadata) と draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) / §3.7.3 (Packaging
     /// metadata): `packagingMetadata` の `streamMapping` キーで per-track に通知する。
     pub stream_mapping: StreamMapping,
     /// キーフレームの Object に Video Config (VIDEO_CONFIG Object property) を載せるか
@@ -107,7 +109,7 @@ pub struct VideoTrackParams<'a> {
     pub video_config_in_objects: bool,
     /// このトラックが参照する Content Protection エントリの `refID`
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された track は
+    /// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 保護された track は
     /// root の `contentProtections` の entry を `refID` で参照する。平文の track は `None`。
     pub content_protection_ref_ids: Option<Vec<String>>,
 }
@@ -118,11 +120,12 @@ pub struct AudioTrackParams<'a> {
     pub namespace: &'a str,
     /// このトラックの packaging
     ///
-    /// `loc` / `locmaf` を扱う。それ以外の値はこの publisher が扱わないためエラーになる。
+    /// `loc` / `cmaf` / `locmaf` を扱う。それ以外の値はこの publisher が扱わないため
+    /// エラーになる。
     pub packaging: MsfPackaging,
     /// CMAF Header (ftyp + moov) の生 bytes
     ///
-    /// `locmaf` では必須で、`inline` の initDataList entry として Base64 で運ぶ。
+    /// `cmaf` と `locmaf` では必須で、`inline` の initDataList entry として Base64 で運ぶ。
     /// `loc` では使わないため `None` にする。
     pub init_segment: Option<&'a [u8]>,
     /// RFC 6381 形式の codec 文字列 (例: `opus`)
@@ -141,7 +144,7 @@ pub struct AudioTrackParams<'a> {
     pub audio_config_in_objects: bool,
     /// このトラックが参照する Content Protection エントリの `refID`
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された track は
+    /// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 保護された track は
     /// root の `contentProtections` の entry を `refID` で参照する。平文の track は `None`。
     pub content_protection_ref_ids: Option<Vec<String>>,
 }
@@ -193,7 +196,7 @@ fn auth_info_for_cat_tokens(cat_tokens: &[Vec<u8>]) -> Option<Vec<MsfAuthInfo>> 
 /// `auth_info` は track 単位のフィールドのため、載せるときは全ての track に同じ値を載せる
 /// (draft-ietf-moq-msf-02 §5.2.42 (Authorization Info))。
 /// `content_protections` はカタログ全体の値であり、track には `refID` だけを載せる
-/// (draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2)。
+/// (draft-ietf-moq-cmsf-02 §5.2.1 / §5.2.2)。
 /// draft-ietf-moq-msf-02 §5 (Catalog)
 fn build_catalog(
     video: Option<&VideoTrackParams<'_>>,
@@ -222,7 +225,7 @@ fn build_catalog(
         track.target_latency = Some(sync.target_latency_ms);
         track.render_group = Some(sync.render_group);
         track.auth_info = auth_info.map(|infos| infos.to_vec());
-        // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された
+        // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 保護された
         // track だけが root の entry を参照する。平文の track では None のままにする。
         track.content_protection_ref_ids = v.content_protection_ref_ids.clone();
         match v.packaging {
@@ -263,13 +266,18 @@ fn build_catalog(
                 init_data_list.push(inline_init_data(VIDEO_INIT_DATA_ID, init_segment));
             }
             MsfPackaging::Cmaf => {
-                // draft-ietf-moq-cmsf-01 §3.1 (Initialization headers): cmaf の track は
-                // initRef を必須とし、参照先の initDataList entry の type は inline でなければ
-                // ならない。CMAF Header (ftyp + moov) を inline の entry で運ぶ。
-                // §3.5.1 は packagingMetadata を定めないため載せない。
+                // draft-ietf-moq-cmsf-02 §3.1 (Initialization headers): cmaf の track は
+                // initRef を必須とし、参照先の initDataList entry は inline または
+                // track-property でなければならない。この publisher は CMAF Header
+                // (ftyp + moov) を inline の entry で運ぶ。
+                // §3.5 / §3.7.3: packagingMetadata の streamMapping で Object の
+                // Subgroup 割り当てを通知する。group のときは省略できるが、loc と同じく
+                // 明示する。
                 track.framerate = v.fps.map(f64::from);
                 track.max_gop_duration = v.max_group_duration_ms;
                 track.max_group_duration = v.max_group_duration_ms;
+                track.packaging_metadata =
+                    Some(format!("streamMapping={}", v.stream_mapping.as_str()));
                 let init_segment = v.init_segment.ok_or_else(|| {
                     MessageError::InvalidCatalog(format!(
                         "track '{}' with packaging 'cmaf' MUST carry the CMAF Header",
@@ -302,7 +310,7 @@ fn build_catalog(
         track.target_latency = Some(sync.target_latency_ms);
         track.render_group = Some(sync.render_group);
         track.auth_info = auth_info.map(|infos| infos.to_vec());
-        // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された
+        // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 保護された
         // 音声 track も映像と同じく root の entry を refID で参照する
         track.content_protection_ref_ids = a.content_protection_ref_ids.clone();
         match a.packaging {
@@ -329,8 +337,9 @@ fn build_catalog(
                 init_data_list.push(inline_init_data(AUDIO_INIT_DATA_ID, init_segment));
             }
             MsfPackaging::Cmaf => {
-                // draft-ietf-moq-cmsf-01 §3.1: 音声の cmaf の track も inline の initDataList
-                // entry を initRef から指す。packagingMetadata は載せない。
+                // draft-ietf-moq-cmsf-02 §3.1: 音声の cmaf の track も inline の initDataList
+                // entry を initRef から指す。音声 track は常に group の stream mapping で
+                // 送るため packagingMetadata は載せない (既定の group)。
                 let init_segment = a.init_segment.ok_or_else(|| {
                     MessageError::InvalidCatalog(format!(
                         "track '{}' with packaging 'cmaf' MUST carry the CMAF Header",
@@ -399,7 +408,7 @@ fn inline_init_data(id: &str, init_segment: &[u8]) -> MsfInitData {
 /// 変わったときは新しいトークンで呼び直す
 /// (draft-ietf-moq-msf-02 §5.2.42 (Authorization Info) / §5.2.43 (Token Delivery via URI))。
 /// `content_protections` はカタログ root に載せる Content Protection であり、保護された
-/// track を持つ配信だけが空でない値を持つ (draft-ietf-moq-cmsf-01 §4.1.1)。
+/// track を持つ配信だけが空でない値を持つ (draft-ietf-moq-cmsf-02 §5.2.1)。
 /// 送信は行わない (送信は呼び出し側が担う)。
 /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
 /// draft-ietf-moq-msf-02 §5 (Catalog)
@@ -951,15 +960,18 @@ mod tests {
         );
     }
 
-    /// cmaf の track が inline の initDataList entry を initRef で指し、packagingMetadata を
-    /// 持たないこと
+    /// cmaf の track が inline の initDataList entry を initRef で指し、video が streamMapping を
+    /// 通知すること
     ///
-    /// draft-ietf-moq-cmsf-01 §3.1 (Initialization headers) は cmaf の track に initRef を
-    /// 必須とし、参照先の entry を inline に限る。cmaf の Object は LOC property を載せない
-    /// ため、Video Config / Audio Config を Object property で送る前提の entry も載せない。
-    /// §3.5.1 は packagingMetadata を定めないため、streamMapping も載せない。
+    /// draft-ietf-moq-cmsf-02 §3.1 (Initialization headers) は cmaf の track に initRef を
+    /// 必須とし、参照先の entry を inline または track-property に限る。この publisher は
+    /// inline を使う。cmaf の Object は LOC property を載せないため、Video Config /
+    /// Audio Config を Object property で送る前提の entry も載せない。
+    /// §3.5 (Stream mapping) / §3.7.3 (Packaging metadata) は cmaf の packagingMetadata に
+    /// streamMapping を定義する。video は設定したモードを明示し、音声 track は既定の
+    /// group のまま packagingMetadata を載せない。
     #[test]
-    fn cmaf_tracks_reference_inline_init_data_without_packaging_metadata() {
+    fn cmaf_tracks_reference_inline_init_data_and_video_announces_stream_mapping() {
         let video_init_segment = b"ftypcmfcmoov-video";
         let audio_init_segment = b"ftypcmfsmoov-audio";
         let video = VideoTrackParams {
@@ -973,7 +985,7 @@ mod tests {
             fps: Some(30),
             bitrate: 5_000,
             max_group_duration_ms: Some(2_034),
-            stream_mapping: StreamMapping::Group,
+            stream_mapping: StreamMapping::Object,
             // cmaf では Object に Video Config を載せないため、このフラグが真でも
             // object-property の entry を載せない
             video_config_in_objects: true,
@@ -1003,12 +1015,16 @@ mod tests {
                 "track '{}' の packaging が cmaf であること",
                 track.name
             );
-            assert!(
-                track.packaging_metadata.is_none(),
-                "cmaf は packagingMetadata を載せないこと: {}",
-                track.name
-            );
         }
+        assert_eq!(
+            full.tracks[0].packaging_metadata.as_deref(),
+            Some("streamMapping=object"),
+            "cmaf の映像 track は選択した streamMapping を載せること"
+        );
+        assert!(
+            full.tracks[1].packaging_metadata.is_none(),
+            "cmaf の音声 track は既定の group として packagingMetadata を載せないこと"
+        );
         assert_eq!(
             full.tracks[0].init_ref.as_deref(),
             Some(VIDEO_INIT_DATA_ID),
@@ -1035,7 +1051,8 @@ mod tests {
                 .all(|entry| entry.kind != MsfInitDataKind::ObjectProperty),
             "object-property の entry を載せないこと"
         );
-        // ライブラリの検証 (cmaf の initRef が inline を指すこと、Base64 であること) を通る
+        // ライブラリの検証 (cmaf の initRef が inline を指すこと、Base64 であること、
+        // streamMapping が group / object のいずれかであること) を通る
         let encoded = MsfCatalogDocument::Full(full)
             .encode(MsfCompression::None)
             .expect("encode できること");
@@ -1058,7 +1075,7 @@ mod tests {
 
     /// cmaf の track が CMAF Header を持たない場合はカタログを構築しないこと
     ///
-    /// draft-ietf-moq-cmsf-01 §3.1 は cmaf の track に inline の initDataList entry を
+    /// draft-ietf-moq-cmsf-02 §3.1 は cmaf の track に initDataList entry を
     /// MUST で要求するため、init segment が無いまま広告しない。
     #[test]
     fn cmaf_track_without_init_segment_is_rejected() {
@@ -1547,8 +1564,8 @@ mod tests {
     /// 保護された track のカタログが root の contentProtections と track の
     /// contentProtectionRefIDs を載せ、decode / encode を往復できること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): 各要素は refID / defaultKID /
-    /// scheme / drmSystem を持ち、track level への重複は禁止される。§4.1.2 (Content
+    /// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): 各要素は refID / defaultKID /
+    /// scheme / drmSystem を持ち、track level への重複は禁止される。§5.2.2 (Content
     /// Protection Reference IDs): track は root の entry を refID で参照する。平文の track は
     /// どちらも持たない。
     #[test]
@@ -1657,8 +1674,8 @@ mod tests {
     /// 保護された音声 track のカタログが `contentProtectionRefIDs` を載せ、映像と並べても
     /// refID が衝突しないこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): `contentProtections` はカタログ
-    /// root に 1 つだけ置き、各 track は自分の `refID` だけを参照する。§4.1.1.1 (Reference ID)
+    /// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): `contentProtections` はカタログ
+    /// root に 1 つだけ置き、各 track は自分の `refID` だけを参照する。§5.2.1.1 (Reference ID)
     /// は `refID` の一意性を要求するため、映像は `cp-`、音声は `cp-audio-` の prefix を使う。
     #[test]
     fn protected_audio_track_catalog_carries_its_own_content_protection() {

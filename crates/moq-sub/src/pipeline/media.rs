@@ -129,6 +129,11 @@ pub(super) struct ObjectModeVideoObject {
     ///
     /// 欠けた Object を待つ期限は、並べ替えへ渡した時刻ではなくこの時刻から数える。
     pub(super) received_at_us: i64,
+    /// cmaf の Object を解析した segment 列 (LOC 系の track では `None`)
+    ///
+    /// object モードの cmaf では、キーフレームを並べ替えに渡す前に payload を demux する
+    /// 必要がある。解析結果を配送まで保持し、並べ替え後に sample 単位で流す。
+    pub(super) cmaf_segments: Option<Vec<CmafObjectSegment>>,
 }
 
 /// 並べ替えの判断に使う映像 Object の種別
@@ -220,9 +225,27 @@ pub(super) struct CmafStreamState<'a> {
     pub(super) decryption: Option<&'a CencDecryption>,
 }
 
+/// object モードの cmaf 映像 track の状態
+///
+/// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) の `object` モードでは、1 Group の
+/// 各 Object が Object ID と等しい Subgroup ID の独立した Subgroup で届く。並べ替えは
+/// [`ObjectModeVideo`] が担い、cmaf の Object は demux して sample 単位で
+/// [`deliver_video_samples`] へ流す。
+pub(super) struct ObjectModeCmaf {
+    /// CMAF Header から作った track
+    pub(super) track: std::sync::Arc<CmafTrack>,
+    /// 対応外になったことを共有する状態
+    pub(super) unsupported: std::sync::Arc<crate::locmaf::LocmafUnsupportedTrack>,
+    /// prft の対応を共有する状態
+    pub(super) prft: std::sync::Arc<CmafPrftState>,
+    /// 保護された track を復号する状態 (鍵が無ければ `None`)
+    pub(super) decryption: Option<std::sync::Arc<CencDecryption>>,
+}
+
 /// object モードの映像 Object の並べ替えと復号器の共有状態
 ///
-/// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) の `object` モードでは、
+/// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) と
+/// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) の `object` モードでは、
 /// 1 Group が複数の Subgroup stream に分かれて届く。Group 内の到着順の入れ替わりを
 /// [`VideoObjectReorderBuffer`] で短い期限の中で回復し、購読で 1 つの復号器へ直列に流す。
 /// キーフレームと、直前から連続する delta は待たずに渡し、欠けは最初に保留した Object の
@@ -249,6 +272,8 @@ pub(super) struct ObjectModeVideo {
     /// 直列化する。actor にすると Object ごとに往復が増え、受信側の backpressure と
     /// 終了処理が複雑になるため Mutex を使う。ロックの保持は 1 Object の配送に限られる。
     pub(super) state: tokio::sync::Mutex<ObjectModeVideoState>,
+    /// cmaf packaging の Object を sample 単位で配送する状態 (それ以外では `None`)
+    pub(super) cmaf: Option<ObjectModeCmaf>,
 }
 
 /// [`ObjectModeVideo`] がロックで保護する状態
@@ -261,13 +286,84 @@ pub(super) struct ObjectModeVideoState {
     pub(super) decoder: Option<decoder::VideoDecoder>,
 }
 
+/// object モードの cmaf Object を解析し、cmaf の chunk 列を返す
+///
+/// cmaf の Object は互いに独立であり、Object ごとに demux できる
+/// (draft-ietf-moq-cmsf-02 §3.3 (Object Packaging))。対応外の composition time offset を
+/// 検出した場合は track を対応外にして録画器へ伝え、`None` を返す。
+fn parse_object_mode_cmaf_object(
+    cmaf: &ObjectModeCmaf,
+    group_id: u64,
+    object_id: u64,
+    payload: &[u8],
+    delivery: &VideoObjectDelivery<'_>,
+) -> Option<Vec<CmafObjectSegment>> {
+    if cmaf.unsupported.is_marked() {
+        return None;
+    }
+    let mut receiver = CmafObjectReceiver::new(std::sync::Arc::clone(&cmaf.track));
+    match receiver.accept_object(object_id, payload) {
+        CmafObjectOutcome::Segments(segments) => Some(segments),
+        CmafObjectOutcome::Dropped => None,
+        CmafObjectOutcome::UnsupportedCompositionOffset => {
+            if cmaf.unsupported.mark() {
+                tracing::error!(
+                    "The cmaf video track uses non-zero composition time offsets, which this subscriber does not support; discarding the track (group={}, object={})",
+                    group_id,
+                    object_id
+                );
+                if let Some(recorder) = delivery.recorder {
+                    recorder.abandon_video();
+                }
+            }
+            None
+        }
+    }
+}
+
+/// object モードの cmaf Object を sample 単位の配送経路へ流す
+async fn deliver_cmaf_object_mode_samples(
+    cmaf: &ObjectModeCmaf,
+    location: Location,
+    properties_bytes: Option<&[u8]>,
+    mut segments: Vec<CmafObjectSegment>,
+    video_decoder: Option<&mut decoder::VideoDecoder>,
+    delivery: &VideoObjectDelivery<'_>,
+) -> VideoDelivery {
+    if cmaf.unsupported.is_marked() {
+        return VideoDelivery::Delivered(0);
+    }
+    cmaf.prft.apply(&mut segments, cmaf.track.timescale());
+    let samples: Vec<LocmafSample> = segments
+        .into_iter()
+        .flat_map(|segment| segment.samples)
+        .collect();
+    deliver_video_samples(
+        location,
+        properties_bytes,
+        &samples,
+        CmafVideoTrack {
+            track: cmaf.track.as_ref(),
+            decryption: cmaf.decryption.as_deref(),
+        },
+        video_decoder,
+        delivery,
+    )
+    .await
+}
+
 impl ObjectModeVideo {
     /// stream mapping と映像の設定から作る
     ///
     /// `object` モードで再生する場合は、購読で共有する復号器をここで 1 つ作る。
     /// 復号器を生成できない場合は警告を残して復号なしで動く (録画は続く)。起動時の
     /// 復号器の確認 (`run`) が再生時にエラーにするため、通常はここで失敗しない。
-    pub(super) fn new(mapping: StreamMapping, playback: bool, codec: Option<&str>) -> Self {
+    pub(super) fn new(
+        mapping: StreamMapping,
+        playback: bool,
+        codec: Option<&str>,
+        cmaf: Option<ObjectModeCmaf>,
+    ) -> Self {
         let decoder = if mapping == StreamMapping::Object && playback {
             match codec {
                 Some(codec) => match decoder::build_video_decoder(codec) {
@@ -291,6 +387,7 @@ impl ObjectModeVideo {
                 reorder: VideoObjectReorderBuffer::new(),
                 decoder,
             }),
+            cmaf,
         }
     }
 
@@ -316,15 +413,58 @@ impl ObjectModeVideo {
         object: ObjectModeVideoObject,
         delivery: &VideoObjectDelivery<'_>,
     ) -> VideoDelivery {
-        // キーフレームと Gap を読めない Object は並べ替えへ入れない (書式違反は録画と復号の
-        // 経路と同じ扱いにする)
-        let metadata = match VideoReorderMetadata::from_properties(
-            object.properties_bytes.as_deref(),
-            delivery.track_video_config,
-        ) {
-            Ok(metadata) => metadata,
-            Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
+        let mut object = object;
+        let mut cmaf_segments = None;
+        let metadata = if let Some(cmaf) = self.cmaf.as_ref() {
+            // cmaf の Object は LOC の Object Properties でキーフレームを通知しないため、
+            // Object を demux して先頭 sample がキーフレームかを調べる。解析結果は
+            // 並べ替え後の配送まで保持する。
+            let Some(segments) = parse_object_mode_cmaf_object(
+                cmaf,
+                object.group_id,
+                object.object_id,
+                &object.payload,
+                delivery,
+            ) else {
+                // 配送しない Object も移行後の再開位置は進める
+                record_last_location(
+                    delivery.last_received_locations,
+                    TrackKind::Video,
+                    Location {
+                        group_id: object.group_id,
+                        object_id: object.object_id,
+                    },
+                );
+                return VideoDelivery::Delivered(0);
+            };
+            let is_key_frame = segments
+                .first()
+                .and_then(|segment| segment.samples.first())
+                .is_some_and(|sample| sample.keyframe);
+            let prior_object_id_gap =
+                match prior_object_id_gap_of(object.properties_bytes.as_deref()) {
+                    Ok(gap) => gap,
+                    Err(e) => {
+                        return video_delivery_on_properties_error(delivery.termination_tx, &e);
+                    }
+                };
+            cmaf_segments = Some(segments);
+            VideoReorderMetadata {
+                is_key_frame,
+                prior_object_id_gap,
+            }
+        } else {
+            // キーフレームと Gap を読めない Object は並べ替えへ入れない (書式違反は録画と
+            // 復号の経路と同じ扱いにする)
+            match VideoReorderMetadata::from_properties(
+                object.properties_bytes.as_deref(),
+                delivery.track_video_config,
+            ) {
+                Ok(metadata) => metadata,
+                Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
+            }
         };
+        object.cmaf_segments = cmaf_segments;
         // 並べ替えと配送を同じロックで直列化する。配送中に別の stream task が Object を
         // 追加しても、渡す順序が崩れない
         let mut state = self.state.lock().await;
@@ -344,7 +484,7 @@ impl ObjectModeVideo {
             },
             crate::wall_clock_us(),
         );
-        Self::release(&mut state, result, delivery, 0).await
+        self.release(&mut state, result, delivery, 0).await
     }
 
     /// 映像の FETCH 応答の Object を、ライブと同じ復号器で復号する
@@ -363,12 +503,32 @@ impl ObjectModeVideo {
         payload: &[u8],
         delivery: &VideoObjectDelivery<'_>,
     ) -> VideoDelivery {
-        let metadata = match VideoReorderMetadata::from_properties(
-            properties_bytes,
-            delivery.track_video_config,
-        ) {
-            Ok(metadata) => metadata,
-            Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
+        let mut cmaf_segments = None;
+        let metadata = if let Some(cmaf) = self.cmaf.as_ref() {
+            let segments =
+                parse_object_mode_cmaf_object(cmaf, group_id, object_id, payload, delivery);
+            let is_key_frame = segments
+                .as_ref()
+                .and_then(|segments| segments.first())
+                .and_then(|segment| segment.samples.first())
+                .is_some_and(|sample| sample.keyframe);
+            let prior_object_id_gap = match prior_object_id_gap_of(properties_bytes) {
+                Ok(gap) => gap,
+                Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
+            };
+            cmaf_segments = segments;
+            VideoReorderMetadata {
+                is_key_frame,
+                prior_object_id_gap,
+            }
+        } else {
+            match VideoReorderMetadata::from_properties(
+                properties_bytes,
+                delivery.track_video_config,
+            ) {
+                Ok(metadata) => metadata,
+                Err(e) => return video_delivery_on_properties_error(delivery.termination_tx, &e),
+            }
         };
         let mut state = self.state.lock().await;
         let result = state.reorder.observe_fill(
@@ -378,20 +538,44 @@ impl ObjectModeVideo {
             metadata.prior_object_id_gap,
             crate::wall_clock_us(),
         );
-        let frames = match deliver_video_object(
-            group_id,
-            object_id,
-            properties_bytes,
-            payload,
-            state.decoder.as_mut(),
-            delivery,
-        )
-        .await
-        {
-            VideoDelivery::Delivered(frames) => frames,
-            other => return other,
+        let frames = if let Some(cmaf) = self.cmaf.as_ref() {
+            match cmaf_segments {
+                Some(segments) => {
+                    match deliver_cmaf_object_mode_samples(
+                        cmaf,
+                        Location {
+                            group_id,
+                            object_id,
+                        },
+                        properties_bytes,
+                        segments,
+                        state.decoder.as_mut(),
+                        delivery,
+                    )
+                    .await
+                    {
+                        VideoDelivery::Delivered(frames) => frames,
+                        other => return other,
+                    }
+                }
+                None => 0,
+            }
+        } else {
+            match deliver_video_object(
+                group_id,
+                object_id,
+                properties_bytes,
+                payload,
+                state.decoder.as_mut(),
+                delivery,
+            )
+            .await
+            {
+                VideoDelivery::Delivered(frames) => frames,
+                other => return other,
+            }
         };
-        Self::release(&mut state, result, delivery, frames).await
+        self.release(&mut state, result, delivery, frames).await
     }
 
     /// 並べ替えの結果を配送する
@@ -400,6 +584,7 @@ impl ObjectModeVideo {
     /// 移行後の再購読に使う位置は進める (捨てた Object を移行先から取り直しても、同じ理由で
     /// 捨てることになるため)。`frames` はそれまでに復号したフレーム数である。
     pub(super) async fn release(
+        &self,
         state: &mut ObjectModeVideoState,
         result: VideoObjectReorderResult<ObjectModeVideoObject>,
         delivery: &VideoObjectDelivery<'_>,
@@ -429,25 +614,50 @@ impl ObjectModeVideo {
             }
         }
         for object in result.ready {
+            let group_id = object.group_id;
+            let object_id = object.object_id;
             // 移行後の再購読に使う位置は、復号順の判定より前に記録する (購読の境界以下でも
             // 受信済みとして再開位置を進める。既存の group モードと同じ規則)
             record_last_location(
                 delivery.last_received_locations,
                 TrackKind::Video,
                 Location {
-                    group_id: object.group_id,
-                    object_id: object.object_id,
+                    group_id,
+                    object_id,
                 },
             );
-            let result = deliver_video_object(
-                object.group_id,
-                object.object_id,
-                object.value.properties_bytes.as_deref(),
-                &object.value.payload,
-                state.decoder.as_mut(),
-                delivery,
-            )
-            .await;
+            let mut value = object.value;
+            let cmaf_segments = value.cmaf_segments.take();
+            let result = if let Some(segments) = cmaf_segments {
+                match self.cmaf.as_ref() {
+                    Some(cmaf) => {
+                        deliver_cmaf_object_mode_samples(
+                            cmaf,
+                            Location {
+                                group_id,
+                                object_id,
+                            },
+                            value.properties_bytes.as_deref(),
+                            segments,
+                            state.decoder.as_mut(),
+                            delivery,
+                        )
+                        .await
+                    }
+                    // cmaf の segment を持つ Object は cmaf の状態があるときだけ作られる
+                    None => VideoDelivery::Delivered(0),
+                }
+            } else {
+                deliver_video_object(
+                    group_id,
+                    object_id,
+                    value.properties_bytes.as_deref(),
+                    &value.payload,
+                    state.decoder.as_mut(),
+                    delivery,
+                )
+                .await
+            };
             match result {
                 VideoDelivery::Delivered(delivered) => frames += delivered,
                 other => return other,
@@ -527,6 +737,7 @@ pub(super) async fn decode_object_mode_video_stream(
                     properties_bytes: object.properties_bytes.clone(),
                     payload,
                     received_at_us: crate::wall_clock_us(),
+                    cmaf_segments: None,
                 },
                 delivery,
             )
@@ -1000,7 +1211,7 @@ pub(super) async fn deliver_locmaf_video_object(
 
 /// cmaf の映像 Object 1 つを sample 単位の配送経路へ流す
 ///
-/// draft-ietf-moq-cmsf-01 §3.3: cmaf の Object payload は CMAF chunk (moof + mdat) の列で
+/// draft-ietf-moq-cmsf-02 §3.3: cmaf の Object payload は CMAF chunk (moof + mdat) の列で
 /// ある。分割と検証は [`parse_cmaf_object`] が行い、得た sample の配送は LOCMAF と同じ
 /// [`deliver_video_samples`] に任せる。
 ///
@@ -1109,7 +1320,7 @@ pub(super) async fn deliver_video_samples(
     };
     // chunk の先頭 sample がキーフレームかどうかで Object の種別を決める。LOCMAF は 1 Object
     // が 1 CMAF chunk であり、full chunk の先頭がキーフレームである (§3 / §7.1)。cmaf は
-    // Group の先頭 Object の先頭 sample がキーフレームであり (CMSF-01 §3.4)、分割と検証の
+    // Group の先頭 Object の先頭 sample がキーフレームであり (CMSF-02 §3.4)、分割と検証の
     // 段で確かめている
     let is_key_frame = samples.first().is_some_and(|sample| sample.keyframe);
     let admission = {
@@ -1225,7 +1436,7 @@ pub(super) fn decode_video_samples(
 
 /// cmaf の音声 Object 1 つをサンプル単位の配送経路へ流す
 ///
-/// draft-ietf-moq-cmsf-01 §3.3: cmaf の音声 Object も moof + mdat の列である。分割と検証は
+/// draft-ietf-moq-cmsf-02 §3.3: cmaf の音声 Object も moof + mdat の列である。分割と検証は
 /// [`parse_cmaf_object`] が行い、重複と購読境界の判定 (Object 単位)、復号・送出・録画
 /// (sample 単位) は LOCMAF と同じ [`AudioDelivery::deliver_locmaf_object`] に任せる。
 ///
@@ -1711,9 +1922,10 @@ pub(super) enum DatagramAction<'a> {
     },
     /// cmaf packaging の音声 track の Object
     ///
-    /// cmaf は datagram 配送を禁止していないため、subgroup stream と同じ音声の配送経路へ
-    /// 流す。映像の datagram はこの example が映像 datagram の配送経路を持たないため、
-    /// [`Self::Unsupported`] として扱う。
+    /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) はこの版で cmaf Object の MOQT
+    /// datagram 配送を定義しない。本実装は互換のため、音声の datagram を subgroup stream
+    /// と同じ音声の配送経路へ流す。映像の datagram はこの example が映像 datagram の
+    /// 配送経路を持たないため、[`Self::Unsupported`] として扱う。
     CmafAudio {
         /// decode 済みの OBJECT_DATAGRAM ヘッダ (Object Properties を含む)
         datagram: ObjectDatagram,
@@ -1736,7 +1948,8 @@ pub(super) enum DatagramAction<'a> {
 /// `video_packaging` / `audio_packaging` は、購読している映像 / 音声の track の packaging
 /// (未購読なら `None`) である。LOCMAF は Datagram Delivery Mode を使わない MUST NOT がある
 /// ため (draft-einarsson-moq-locmaf-02 §3)、LOCMAF の track の datagram はメディアとして
-/// 扱わない。cmaf は datagram 配送を禁止していないため、音声は cmaf の前段へ流す。
+/// 扱わない。cmaf の datagram 配送は CMSF-02 で定義されていないが、本実装は互換のため
+/// 音声を cmaf の前段へ流す。
 pub(super) fn plan_datagram<'a>(
     raw: &'a [u8],
     track_map: &HashMap<u64, TrackKind>,

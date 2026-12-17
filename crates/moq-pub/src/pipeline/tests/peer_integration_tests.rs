@@ -764,11 +764,6 @@ async fn recv_subgroup_with_payloads(
         .try_decode_header()
         .expect("SUBGROUP_HEADER を decode できること")
         .expect("SUBGROUP_HEADER があること");
-    let subgroup_id = match header.subgroup_id {
-        SubgroupIdMode::Zero => Some(0),
-        SubgroupIdMode::Explicit(id) => Some(id),
-        SubgroupIdMode::FirstObjectId => None,
-    };
     let mut objects = Vec::new();
     while let Some(object) = decoder
         .try_decode_object()
@@ -787,6 +782,13 @@ async fn recv_subgroup_with_payloads(
     decoder
         .finish()
         .expect("FIN までに全 Object を読み切ること");
+    // FirstObjectId は先頭 Object の Object ID で解決される。Subgroup ID を確認する
+    // テストで payload も必要とするため、Object を読み終えてから解決する。
+    let subgroup_id = match header.subgroup_id {
+        SubgroupIdMode::Zero => Some(0),
+        SubgroupIdMode::Explicit(id) => Some(id),
+        SubgroupIdMode::FirstObjectId => objects.first().map(|(object, _)| object.object_id),
+    };
     (header.track_alias, header.group_id, subgroup_id, objects)
 }
 
@@ -1322,14 +1324,14 @@ fn write_protected_cmaf_fixture(path: &Path) -> Vec<u8> {
 
 /// テストで使う Widevine の system ID
 ///
-/// draft-ietf-moq-cmsf-01 (Content Protection) §4.1.1.4.1 Table 4 の値である。
+/// draft-ietf-moq-cmsf-02 (Content Protection) §5.2.1.4.1 Table 12 の値である。
 const WIDEVINE_SYSTEM_ID: [u8; 16] = [
     0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed,
 ];
 
 /// テストで使う FairPlay の system ID
 ///
-/// draft-ietf-moq-cmsf-01 (Content Protection) §4.1.1.4.1 Table 4 の値である。
+/// draft-ietf-moq-cmsf-02 (Content Protection) §5.2.1.4.1 Table 12 の値である。
 const FAIRPLAY_SYSTEM_ID: [u8; 16] = [
     0x94, 0xce, 0x86, 0xfb, 0x07, 0xff, 0x4f, 0x43, 0xad, 0xb8, 0x93, 0xd2, 0xfa, 0x96, 0x8c, 0xa2,
 ];
@@ -1352,7 +1354,7 @@ fn write_protected_cmaf_fixture_with_system(path: &Path, pssh_system_id: [u8; 16
 /// テスト用の保護された fMP4 (CMAF) fixture を、pssh を持たずに書き出す
 ///
 /// FairPlay は pssh を Optional とするため、certURL だけで Content Protection を
-/// 宣言できることの入力になる (draft-ietf-moq-cmsf-01 §4.1.1.4.5)。
+/// 宣言できることの入力になる (draft-ietf-moq-cmsf-02 §5.2.1.4.5)。
 fn write_protected_cmaf_fixture_without_pssh(path: &Path) -> Vec<u8> {
     write_protected_cmaf_fixture_with_pssh_boxes(path, Vec::new())
 }
@@ -1463,7 +1465,7 @@ fn write_protected_cmaf_audio_fixture(path: &Path) {
     const KID: [u8; 16] = [0x22; 16];
     /// テストで使う Widevine の system ID
     ///
-    /// draft-ietf-moq-cmsf-01 (Content Protection) §4.1.1.4.1 Table 4 の値である。
+    /// draft-ietf-moq-cmsf-02 (Content Protection) §5.2.1.4.1 Table 12 の値である。
     const WIDEVINE_SYSTEM_ID: [u8; 16] = [
         0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21,
         0xed,
@@ -3041,6 +3043,126 @@ async fn run_mp4_passthrough_publishes_timescale_and_pts_intervals() {
     .await;
 }
 
+/// `--packaging cmaf --stream-mapping object` が 1 Object ごとに Subgroup を分けること
+///
+/// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): `object` の cmaf track は各 MOQT Object を
+/// それぞれの MOQT Subgroup に載せ、Subgroup ID を Object ID と等しくしなければならない。
+/// 1 Object は 1 CMAF chunk (moof + mdat) であり、Group 内で Object ID が 0 から増える。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_cmaf_packaging_with_object_stream_mapping_sends_one_object_per_subgroup() {
+    run_with_timeout(async {
+        /// 入力 MP4 の映像トラックのタイムスケール
+        const MP4_TIMESCALE: u32 = 90_000;
+        /// 入力 MP4 の 1 サンプル分の尺
+        const SAMPLE_DURATION: u32 = 3_000;
+
+        let samples: Vec<(bool, u32, &[u8])> = vec![
+            (true, SAMPLE_DURATION, AV1_CONFIG_OBUS),
+            (false, SAMPLE_DURATION, &[0x32, 0x00]),
+            (false, SAMPLE_DURATION, &[0x32, 0x01]),
+        ];
+        let fixture = TempMp4::new("cmaf-object-mapping");
+        write_mp4_fixture(fixture.path(), MP4_TIMESCALE, &samples);
+
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let fixture_path = fixture
+            .path()
+            .to_str()
+            .expect("一時 MP4 のパスが UTF-8 であること");
+        let config = peer_config_for_url(
+            &url,
+            &[
+                "--input-mp4",
+                fixture_path,
+                "--packaging",
+                "cmaf",
+                "--stream-mapping",
+                "object",
+            ],
+        );
+        assert_eq!(
+            config.stream_mapping,
+            StreamMapping::Object,
+            "cmaf の object モードが設定に反映されること"
+        );
+        let publisher = RunningPublisher::start(config);
+        let mut peer = accept_publisher(&mut server).await;
+        accept_initial_publishes(&mut peer, &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME]).await;
+
+        let mut catalog_json = None;
+        // (group_id, object_id, payload) の列
+        let mut received_objects = Vec::new();
+        while catalog_json.is_none() || received_objects.len() < samples.len() {
+            let (track_alias, group_id, subgroup_id, objects) =
+                recv_subgroup_with_payloads(&mut peer).await;
+            match track_alias {
+                CATALOG_TRACK_ALIAS => {
+                    assert_eq!(subgroup_id, Some(0), "カタログは Subgroup 0 に置かれること");
+                    assert_eq!(objects.len(), 1, "カタログは 1 Object であること");
+                    catalog_json = Some(objects[0].1.clone());
+                }
+                VIDEO_TRACK_ALIAS => {
+                    assert_eq!(
+                        objects.len(),
+                        1,
+                        "object モードでは 1 Subgroup に 1 Object だけが載ること: group={group_id}, objects={objects:?}"
+                    );
+                    let object_id = objects[0].0.object_id;
+                    assert_eq!(
+                        subgroup_id,
+                        Some(object_id),
+                        "Subgroup ID が Object ID と等しいこと: group={group_id}, object_id={object_id}"
+                    );
+                    received_objects.push((group_id, object_id, objects[0].1.clone()));
+                }
+                other => panic!("配信していない track alias の stream が届いた: {other}"),
+            }
+        }
+
+        let catalog_json = catalog_json.expect("カタログの Object を受信できること");
+        let document = MsfCatalogDocument::decode(&catalog_json, MsfCompression::None)
+            .expect("cmaf のカタログを decode できること");
+        let MsfCatalogDocument::Full(catalog) = &document else {
+            panic!("publisher は完全カタログを送ること");
+        };
+        let track = &catalog.tracks[0];
+        assert_eq!(track.packaging, MsfPackaging::Cmaf);
+        assert_eq!(
+            track.packaging_metadata.as_deref(),
+            Some("streamMapping=object"),
+            "cmaf の映像 track が streamMapping=object を通知すること"
+        );
+
+        let first_group_id = received_objects[0].0;
+        assert!(
+            received_objects
+                .iter()
+                .all(|(group_id, _, _)| *group_id == first_group_id),
+            "object モードでも Group 内の全 Object が同じ Group ID に載ること: received={received_objects:?}"
+        );
+        assert_eq!(
+            received_objects
+                .iter()
+                .map(|(_, object_id, _)| *object_id)
+                .collect::<Vec<_>>(),
+            (0..samples.len() as u64).collect::<Vec<_>>(),
+            "Object ID が Group 内で 0 から 1 ずつ増えること"
+        );
+        for (_, object_id, payload) in &received_objects {
+            assert!(
+                payload.windows(4).any(|window| window == b"moof")
+                    && payload.windows(4).any(|window| window == b"mdat"),
+                "cmaf の Object {object_id} が moof と mdat を含むこと"
+            );
+        }
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
 /// `--stream-mapping object` で映像が Object ごとに独立した Subgroup に載ること
 ///
 /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping): object モードでは
@@ -3135,7 +3257,7 @@ async fn run_mp4_passthrough_with_object_stream_mapping_sends_one_object_per_sub
 /// cmaf のカタログから inline の init segment を取り出す
 ///
 /// cmaf の track は initRef で inline の initDataList entry を指す
-/// (draft-ietf-moq-cmsf-01 §3.1)。カタログの JSON を decode して entry の Base64 を
+/// (draft-ietf-moq-cmsf-02 §3.1)。カタログの JSON を decode して entry の Base64 を
 /// 戻し、demuxer に渡せる生の CMAF Header (ftyp + moov) にする。
 fn cmaf_init_segment_from_catalog(catalog_json: &[u8]) -> Vec<u8> {
     use base64ct::{Base64, Encoding};
@@ -3274,7 +3396,7 @@ fn assert_prft_matches_tfdt(
 /// moof + mdat を Subgroup 0 で送り、tfdt と timescale を入力 MP4 の時間軸に
 /// 載せること
 ///
-/// draft-ietf-moq-cmsf-01 §3.1 (Initialization headers) / §3.3 (Media objects):
+/// draft-ietf-moq-cmsf-02 §3.1 (Initialization headers) / §3.3 (Object Packaging):
 /// cmaf の Object は 1 sample 分の CMAF chunk (moof + mdat) であり、CMAF Header は
 /// カタログの inline entry で運ぶ。tfdt は LOC 経路の Timestamp そのものを使う。
 /// `--input-mp4` のパススルーでは入力トラックの timescale とサンプルの PTS を
@@ -3342,7 +3464,8 @@ async fn run_cmaf_packaging_publishes_single_sample_chunks_in_input_timescale() 
             first_group.expect("最初の映像 Group を受信できること");
 
         // カタログの内容: packaging が cmaf で、inline の init segment を持ち、
-        // packagingMetadata と object-property の entry を持たない
+        // 既定の group の streamMapping を映像 track にだけ持ち、object-property の
+        // entry を持たない
         let document = MsfCatalogDocument::decode(&catalog_json, MsfCompression::None)
             .expect("cmaf のカタログを decode できること");
         let MsfCatalogDocument::Full(catalog) = &document else {
@@ -3350,9 +3473,10 @@ async fn run_cmaf_packaging_publishes_single_sample_chunks_in_input_timescale() 
         };
         let track = &catalog.tracks[0];
         assert_eq!(track.packaging, MsfPackaging::Cmaf);
-        assert!(
-            track.packaging_metadata.is_none(),
-            "cmaf は packagingMetadata を載せないこと"
+        assert_eq!(
+            track.packaging_metadata.as_deref(),
+            Some("streamMapping=group"),
+            "cmaf の映像 track は既定の group の streamMapping を載せること"
         );
         assert!(
             track.content_protection_ref_ids.is_none(),
@@ -3937,7 +4061,7 @@ async fn run_cmaf_packaging_sends_audio_in_subgroups() {
 
 /// CMAF 入力のカタログが Content Protection と refID を渡すこと
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections) / §4.1.2 (Content Protection
+/// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections) / §5.2.2 (Content Protection
 /// Reference IDs): 保護された CMAF 入力を配信するときは、CMAF Header の pssh から
 /// 作った entry を root に載せ、track が refID で参照する。平文の入力ではどちらも
 /// 持たない。
@@ -4084,7 +4208,7 @@ fn prepare_catalog_tracks_passes_protected_cmaf_content_protections() {
 
 /// `--input-cmaf` の DRM オプションがカタログの Content Protection に配線されること
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL) / §4.1.2 (Content Protection
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL) / §5.2.2 (Content Protection
 /// Reference IDs): `--drm-system` で選んだシステムの entry に `--drm-la-url` を載せ、
 /// track がその entry を参照する。DRM の値は `CatalogContext` に保持され、GOAWAY
 /// 移行後のカタログ再構築でも同じ値を使う。保護されていない track ではオプションを
@@ -4236,7 +4360,7 @@ fn prepare_inputs_wires_the_drm_options_to_the_catalog() {
 
 /// `--drm-cert-url` が FairPlay の Content Protection をカタログへ配線されること
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL) / §4.1.1.4.5 (PSSH): 入力の
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL) / §5.2.1.4.5 (PSSH): 入力の
 /// FairPlay の pssh は Base64 のまま残し、`--drm-cert-url` を `certURL` に載せる。
 /// track はその entry の refID を参照し、catalog の decode / encode を往復する。
 #[test]
@@ -4361,7 +4485,7 @@ fn prepare_inputs_wires_the_fairplay_certificate_url_to_the_catalog() {
 
 /// FairPlay の pssh が無く `--drm-cert-url` だけの入力でも catalog を publish できること
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.5 (PSSH): FairPlay の pssh は Optional であるため、
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH): FairPlay の pssh は Optional であるため、
 /// `certURL` だけで宣言できる。pssh を持たない保護 track の従来のエラーにならない。
 #[test]
 fn prepare_inputs_declares_fairplay_without_pssh() {
@@ -4449,7 +4573,7 @@ fn prepare_inputs_declares_fairplay_without_pssh() {
 /// FairPlay 以外の pssh だけの入力に `--drm-cert-url` を指定すると、FairPlay の
 /// entry を別に足すこと
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL) / §4.1.1.4.5 (PSSH): pssh が
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL) / §5.2.1.4.5 (PSSH): pssh が
 /// Widevine だけでも、certURL だけで FairPlay を宣言できる。Widevine の entry には
 /// certURL を載せず、track は両方の entry を参照する。
 #[test]
@@ -4559,7 +4683,7 @@ fn prepare_inputs_adds_fairplay_alongside_widevine() {
 /// 映像と音声の両方に `--drm-cert-url` と `--drm-la-url` を指定したとき、FairPlay を
 /// システム数に数えずに Widevine の entry へ laURL を載せること
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL) / §4.1.1.4.3 (Certificate URL):
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL) / §5.2.1.4.3 (Certificate URL):
 /// FairPlay は laURL の適用先にしない。映像が FairPlay と Widevine、音声が Widevine でも
 /// 適用先の Widevine は 1 つであるため、`--drm-system` を省略して成功する。
 /// `--drm-cert-url` は映像 track にだけ適用する。
@@ -4722,7 +4846,7 @@ fn prepare_inputs_assigns_the_urls_across_the_video_and_audio_tracks() {
 /// 保護されていない入力に `--drm-cert-url` だけを指定すると、Content Protection を
 /// 作らずに無視すること
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 暗号化されて
+/// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 暗号化されて
 /// いない track に `contentProtectionRefIDs` を載せてはならない。警告は
 /// [`drm_options_on_a_plain_cmaf_input_warn_once`] とは別に、映像と音声を見た後で
 /// 1 回だけ出す。
@@ -4895,7 +5019,7 @@ fn prepare_catalog_tracks_uses_the_cmaf_audio_track() {
 /// `--input-cmaf-audio` の保護された音声 track が Content Protection をカタログへ
 /// 渡すこと
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections) / §4.1.2 (Content Protection
+/// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections) / §5.2.2 (Content Protection
 /// Reference IDs): 保護された音声 track は、CMAF Header の pssh から組み立てた entry を
 /// root に載せ、`contentProtectionRefIDs` で参照する。refID は映像と衝突しない
 /// `cp-audio-` prefix を使う。
@@ -5026,7 +5150,7 @@ fn prepare_catalog_tracks_uses_the_protected_cmaf_audio_track() {
 /// 映像と音声の両方が保護されているカタログで、refID が衝突せず各 track が自分の
 /// entry だけを参照すること
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.1 (Reference ID) / §4.1.2 (Content Protection
+/// draft-ietf-moq-cmsf-02 §5.2.1.1 (Reference ID) / §5.2.2 (Content Protection
 /// Reference IDs): refID はカタログ内で一意であり、track は自分の entry だけを参照する。
 /// 映像と音声が同じ DRM システムなら、同じ laURL を両方の entry に載せられる。
 #[test]
@@ -5154,19 +5278,20 @@ fn prepare_catalog_tracks_keeps_video_and_audio_ref_ids_apart() {
 /// 映像と音声の DRM システムが異なるとき、`--drm-system` 未指定の `--drm-la-url` を
 /// カタログ連結時に英語のエラーにすること
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): laURL は 1 つの DRM システムに
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL): laURL は 1 つの DRM システムに
 /// 対するライセンスサーバーである。両方の入力は単独では laURL を載せられる組み合わせ
 /// であり、連結時のシステム数の検査だけがエラーの理由になる。
 #[test]
 fn prepare_inputs_rejects_different_drm_systems_with_a_license_url() {
-    /// ClearKey の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4 / §4.3)
-    const CLEARKEY_SYSTEM_ID: [u8; 16] = [
+    /// ClearKey の PSSH に載せる W3C Common SystemID
+    /// (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4)
+    const COMMON_SYSTEM_ID: [u8; 16] = [
         0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb,
         0x4b,
     ];
 
     let video_fixture = TempMp4::new("cmaf-protected-mixed-video");
-    write_protected_cmaf_fixture_with_system(video_fixture.path(), CLEARKEY_SYSTEM_ID);
+    write_protected_cmaf_fixture_with_system(video_fixture.path(), COMMON_SYSTEM_ID);
     let audio_fixture = TempMp4::new("cmaf-protected-mixed-audio");
     write_protected_cmaf_audio_fixture(audio_fixture.path());
     let video_path = video_fixture
@@ -5983,7 +6108,7 @@ async fn cert_url_on_a_plain_video_track_warns_once() {
 ///
 /// DRM のオプションは保護された track に使われる。片方でも保護されていれば
 /// 「保護されていないので無視した」と伝えるのは誤りである
-/// (draft-ietf-moq-cmsf-01 §4.1.2 は保護されていない track に refID を載せない)。
+/// (draft-ietf-moq-cmsf-02 §5.2.2 は保護されていない track に refID を載せない)。
 #[test]
 fn drm_options_with_a_protected_track_do_not_warn() {
     let video_fixture = TempMp4::new("cmaf-drm-protected-video");
@@ -6018,7 +6143,7 @@ fn drm_options_with_a_protected_track_do_not_warn() {
 
 /// 保護されていない入力に DRM オプションを指定すると警告が 1 回だけ出ること
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 暗号化されて
+/// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 暗号化されて
 /// いない track に `contentProtectionRefIDs` を載せてはならない。オプションは無視し、
 /// そのことを 1 回だけ英語で知らせる (映像と音声で二重に警告しない)。
 #[test]
@@ -6049,7 +6174,7 @@ fn drm_options_on_a_plain_cmaf_input_warn_once() {
 
 /// 保護されていない入力に `--drm-cert-url` だけを指定しても警告が 1 回だけ出ること
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 暗号化されて
+/// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 暗号化されて
 /// いない track に `contentProtectionRefIDs` を載せてはならない。FairPlay の
 /// 証明書 URL だけを指定した場合も entry を作らず、1 回だけ英語で知らせる。
 #[test]

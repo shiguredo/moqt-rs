@@ -23,7 +23,7 @@ pub(super) struct CatalogContext {
     pub(super) audio: Option<CatalogAudioTrack>,
     /// カタログ root に載せる Content Protection
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): 保護された track を持つ配信は、
+    /// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): 保護された track を持つ配信は、
     /// root の配列に DRM システムごとの entry を載せる。平文の配信では空。
     pub(super) content_protections: Vec<CmsfContentProtection>,
 }
@@ -53,13 +53,13 @@ pub(super) struct CatalogVideoTrack {
     /// `maxGopDuration` / `maxGroupDuration` に同じ値を載せる。Group 長を宣言しない経路
     /// (MP4 パススルー) では `None`。
     pub(super) max_group_duration_ms: Option<u64>,
-    /// LOC packaging の Object を MOQT Stream へ割り当てるモード
+    /// loc / cmaf packaging の Object を MOQT Stream へ割り当てるモード
     pub(super) stream_mapping: StreamMapping,
     /// キーフレームの Object に Video Config を載せるか (catalog の initRef の判定に使う)
     pub(super) video_config_in_objects: bool,
     /// この track が参照する Content Protection エントリの `refID`
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された track だけが
+    /// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 保護された track だけが
     /// root の entry を参照する。平文の track は `None`。
     pub(super) content_protection_ref_ids: Option<Vec<String>>,
 }
@@ -85,7 +85,7 @@ pub(super) struct CatalogAudioTrack {
     pub(super) audio_config_in_objects: bool,
     /// この track が参照する Content Protection エントリの `refID`
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 保護された track だけが
+    /// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 保護された track だけが
     /// root の entry を参照する。平文の track は `None`。
     pub(super) content_protection_ref_ids: Option<Vec<String>>,
 }
@@ -564,7 +564,7 @@ pub(super) struct CatalogTracks {
     pub(super) audio: Option<CatalogAudioTrack>,
     /// カタログ root に載せる Content Protection
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): CENC で保護された CMAF 入力を
+    /// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): CENC で保護された CMAF 入力を
     /// 配信するときだけ、CMAF Header の pssh から組み立てた entry を持つ。
     pub(super) content_protections: Vec<CmsfContentProtection>,
 }
@@ -572,7 +572,7 @@ pub(super) struct CatalogTracks {
 /// ライブ LOCMAF の 1 track 分の ClearKey の Content Protection を組み立てる
 ///
 /// `ref_id_prefix` は映像が `cp-`、音声が `cp-audio-` である。1 つのカタログに両方を並べても
-/// `refID` が衝突しないよう、track ごとに変える (draft-ietf-moq-cmsf-01 §4.1.2)。
+/// `refID` が衝突しないよう、track ごとに変える (draft-ietf-moq-cmsf-02 §5.2.2)。
 pub(super) fn build_live_encryption_content_protections(
     encryption: &LiveEncryption,
     config: &Config,
@@ -597,7 +597,7 @@ pub(super) fn build_live_encryption_content_protections(
 /// 組み立て済みの値を渡す (async fn の引数に残すと `run` の future が `Send` にならない)。
 ///
 /// Content Protection は映像と音声の entry を連結したものをカタログ root に載せる
-/// (draft-ietf-moq-cmsf-01 §4.1.1)。保護された track が 1 つも無ければ空になる。
+/// (draft-ietf-moq-cmsf-02 §5.2.1)。保護された track が 1 つも無ければ空になる。
 ///
 /// # Errors
 ///
@@ -641,7 +641,7 @@ pub(super) fn prepare_catalog_tracks(
                 codec: info.codec.clone(),
                 width: info.width,
                 height: info.height,
-                // LOCMAF は framerate を要求しない (cmaf と同じく optional)。CMAF Header から
+                // LOCMAF は framerate を要求しない (cmaf と違い optional)。CMAF Header から
                 // framerate を求めないため載せない
                 fps: None,
                 bitrate: info.bitrate_kbps,
@@ -653,7 +653,7 @@ pub(super) fn prepare_catalog_tracks(
                 // LOCMAF の Object に Video Config を載せない
                 video_config_in_objects: false,
                 // 保護された CMAF 入力では、CMAF Header の pssh から作った
-                // Content Protection の entry を参照する (draft-ietf-moq-cmsf-01 §4.1.2)
+                // Content Protection の entry を参照する (draft-ietf-moq-cmsf-02 §5.2.2)
                 content_protection_ref_ids: reader
                     .content_protection_ref_ids()
                     .map(<[String]>::to_vec),
@@ -713,7 +713,7 @@ pub(super) fn prepare_catalog_tracks(
                 // LOCMAF の Object に Audio Config を載せない
                 audio_config_in_objects: false,
                 // 保護された音声の CMAF 入力では、CMAF Header の pssh から作った
-                // Content Protection の entry を参照する (draft-ietf-moq-cmsf-01 §4.1.2)
+                // Content Protection の entry を参照する (draft-ietf-moq-cmsf-02 §5.2.2)
                 content_protection_ref_ids: reader
                     .content_protection_ref_ids()
                     .map(<[String]>::to_vec),
@@ -736,7 +736,7 @@ pub(super) fn prepare_catalog_tracks(
     };
     // cmaf / locmaf では init segment をカタログ確定時に設定するため、ここでは空に
     // しておく。Object には Video Config / Audio Config を載せないため、
-    // object-property の initRef も載せない (draft-ietf-moq-cmsf-01 §3.1 / §3.3)
+    // object-property の initRef も載せない (draft-ietf-moq-cmsf-02 §3.1 / §3.3)
     if is_deferred_packaging(config.packaging) {
         let msf_packaging = if config.packaging == Packaging::Locmaf {
             MsfPackaging::Locmaf

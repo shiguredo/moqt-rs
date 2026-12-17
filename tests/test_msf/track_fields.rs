@@ -433,15 +433,15 @@ fn stream_mapping_defaults_to_group_and_rejects_unknown_value() {
     ));
 }
 
-/// loc 以外の packaging では streamMapping を解釈しないこと
+/// loc / cmaf 以外の packaging では streamMapping を解釈しないこと
 ///
 /// draft-ietf-moq-msf-02 §5.2.5 (Packaging metadata) は「現在の packaging に定義されて
 /// いないキーを購読者は無視しなければならない」と定める。streamMapping は §4.1.1 が
-/// loc 向けに定義したキーなので、loc 以外では不正な値でも `Ok(None)` になる。
+/// loc 向けに定義し、draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) が cmaf 向けにも
+/// 定義したキーなので、どちらでもない packaging では不正な値でも `Ok(None)` になる。
 #[test]
 fn non_loc_packaging_ignores_stream_mapping() {
     for packaging in [
-        MsfPackaging::Cmaf,
         MsfPackaging::MoqLog,
         MsfPackaging::MediaTimeline,
         MsfPackaging::Locmaf,
@@ -454,6 +454,30 @@ fn non_loc_packaging_ignores_stream_mapping() {
             "loc 以外の packaging で streamMapping を解釈しないこと: {packaging:?}"
         );
     }
+}
+
+/// cmaf packaging の streamMapping の既定と値域
+///
+/// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) / §3.7.3 (Packaging metadata):
+/// cmaf も `loc` と同じ `streamMapping` キーを持ち、キーが無ければ `group` を仮定する。
+/// `group` / `object` 以外は `InvalidCatalog` にする。
+#[test]
+fn cmaf_stream_mapping_defaults_to_group_and_rejects_unknown_value() {
+    let mut track = MsfTrack::new("t".to_string(), MsfPackaging::Cmaf, true);
+    assert_eq!(
+        track.stream_mapping().expect("既定は group"),
+        Some(StreamMapping::Group)
+    );
+    track.packaging_metadata = Some("streamMapping=object".to_string());
+    assert_eq!(
+        track.stream_mapping().expect("object を解釈できること"),
+        Some(StreamMapping::Object)
+    );
+    track.packaging_metadata = Some("streamMapping=unknown".to_string());
+    assert!(matches!(
+        track.stream_mapping(),
+        Err(MessageError::InvalidCatalog(_))
+    ));
 }
 
 /// loc packaging の streamMapping は group / object だけを受理すること
@@ -490,6 +514,41 @@ fn loc_stream_mapping_values_are_validated() {
             Err(MessageError::InvalidCatalog(_))
         ),
         "loc の不正な streamMapping を encode してはならない"
+    );
+}
+
+/// cmaf packaging の streamMapping も decode / encode で検証すること
+///
+/// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) / §3.7.3 (Packaging metadata) は
+/// cmaf の packagingMetadata に streamMapping を定義し、値は group / object に限る。
+#[test]
+fn cmaf_stream_mapping_values_are_validated() {
+    for (value, expected_ok) in [("group", true), ("object", true), ("bogus", false)] {
+        let json = format!(
+            r#"{{"version":"draft-02","tracks":[{{"name":"t","packaging":"cmaf","isLive":true,"initRef":"i1","packagingMetadata":"streamMapping={value}"}}],"initDataList":[{{"id":"i1","type":"inline","data":"AAEC"}}]}}"#
+        );
+        let result =
+            MsfCatalogDocument::decode(json.as_bytes(), shiguredo_moqt::msf::MsfCompression::None);
+        assert_eq!(
+            result.is_ok(),
+            expected_ok,
+            "cmaf の streamMapping={value} の受理結果が仕様と一致すること"
+        );
+    }
+
+    let json = br#"{"version":"draft-02","tracks":[{"name":"t","packaging":"cmaf","isLive":true,"initRef":"i1"}],"initDataList":[{"id":"i1","type":"inline","data":"AAEC"}]}"#;
+    let doc = MsfCatalogDocument::decode(json, shiguredo_moqt::msf::MsfCompression::None)
+        .expect("streamMapping 省略の cmaf track を受理すること");
+    let MsfCatalogDocument::Full(mut cat) = doc else {
+        panic!("Full catalog がデコードされること");
+    };
+    cat.tracks[0].packaging_metadata = Some("streamMapping=bogus".to_string());
+    assert!(
+        matches!(
+            MsfCatalogDocument::Full(cat).encode(shiguredo_moqt::msf::MsfCompression::None),
+            Err(MessageError::InvalidCatalog(_))
+        ),
+        "cmaf の不正な streamMapping を encode してはならない"
     );
 }
 

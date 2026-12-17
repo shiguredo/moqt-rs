@@ -1,6 +1,6 @@
 //! MOQT Streaming Format (MSF) 実装
 //!
-//! draft-ietf-moq-msf-02 と draft-ietf-moq-cmsf-01 に基づく。
+//! draft-ietf-moq-msf-02 と draft-ietf-moq-cmsf-02 に基づく。
 //! カタログ、メディアタイムライン、イベントタイムラインの JSON エンコード/デコードを提供する。
 //!
 //! # カタログの種類
@@ -13,6 +13,7 @@
 use base64ct::{Base64, Encoding};
 
 use crate::error::MessageError;
+use crate::loc::{PROP_AUDIO_CONFIG, PROP_VIDEO_CONFIG};
 use crate::message::common::{MAX_TRACK_NAME_LENGTH, TrackNamespace, validate_full_track_name};
 use alloc::{
     format,
@@ -60,11 +61,27 @@ pub mod variant;
 /// この仕様は将来変更される可能性がある。
 pub const MSF_VERSION: &str = "draft-02";
 
-/// FairPlay Streaming の DRM システム ID (draft-ietf-moq-cmsf-01 Table 4)
+/// FairPlay Streaming の DRM システム ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): このシステム ID の entry は
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL): このシステム ID の entry は
 /// `certURL` を必須とする。
 pub const CMSF_FAIRPLAY_SYSTEM_ID: &str = "94ce86fb-07ff-4f43-adb8-93d2fa968ca2";
+
+/// DASH-IF Clear Key の DRM システム ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4)
+///
+/// draft-ietf-moq-cmsf-02 §5.4 (ClearKey content protection) は、カタログの
+/// `drmSystem.systemID` にこの値を MUST で設定する。PSSH box に載せる
+/// [`CMSF_COMMON_SYSTEM_ID`] とは別の値である。
+pub const CMSF_CLEARKEY_SYSTEM_ID: &str = "e2719d58-a985-b3c9-781a-b030af78d30e";
+
+/// ClearKey の PSSH box に載せる W3C Common SystemID
+/// (draft-ietf-moq-cmsf-02 §5.4 (ClearKey content protection))
+///
+/// draft-ietf-moq-cmsf-02 §5.4 は ClearKey の `pssh` に version 1、この Common SystemID、
+/// `defaultKID` の KID リストを持つ PSSH box を置くことを SHOULD とする。この値は PSSH
+/// 形式を識別するものであり、ClearKey という DRM システムの ID ではない
+/// (§5.2.1.4.1 Table 12)。
+pub const CMSF_COMMON_SYSTEM_ID: &str = "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b";
 
 /// moq-secure-objects が定義する cipher suite (draft-ietf-moq-msf-02 §5.2.39 (Cipher suite))
 const SUPPORTED_CIPHER_SUITES: [&str; 3] = [
@@ -501,10 +518,13 @@ pub enum MsfPackaging {
     Catalog,
     /// CMAF パッケージング ("cmaf")
     ///
-    /// draft-ietf-moq-cmsf-01 §3.5.1 (CMAF packaging type) の Table 1 が MSF の許容値に
+    /// draft-ietf-moq-cmsf-02 §3.7.1 (CMAF packaging type) の Table 2 が MSF の許容値に
     /// 追加した値。CMAF でパッケージしたメディアを MSF のカタログ・タイムライン・ABR の
     /// 枠組みで運ぶ。cmaf の track は initRef を必須とし、参照先の initDataList entry が
-    /// inline でなければならない (§3.1)。この仕様は将来変更される可能性がある。
+    /// inline または track-property でなければならない (§3.1)。object-property は
+    /// 使用できない (§3.1)。packagingMetadata の streamMapping キーで Object から
+    /// Subgroup への割り当てを通知する (§3.5 / §3.7.3)。
+    /// この仕様は将来変更される可能性がある。
     Cmaf,
     /// Low Overhead CMAF パッケージング ("locmaf")
     ///
@@ -537,7 +557,7 @@ impl MsfPackaging {
 
     /// draft-ietf-moq-msf-02 §5.2.4 (Packaging): 許容値は loc / mediatimeline /
     /// eventtimeline / moqlog / moqmetrics / catalog
-    /// draft-ietf-moq-cmsf-01 §3.5.1 (CMAF packaging type): cmaf を追加する
+    /// draft-ietf-moq-cmsf-02 §3.7.1 (CMAF packaging type): cmaf を追加する
     /// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling): locmaf を追加する
     /// この仕様は将来変更される可能性がある。
     fn from_packaging_str(s: &str) -> Result<Self, MessageError> {
@@ -561,11 +581,12 @@ impl MsfPackaging {
     }
 }
 
-/// LOC packaging の Object から MOQT Stream への割り当てモード
+/// packaging の Object から MOQT Stream への割り当てモード
 ///
 /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) / §5.2.5 (Packaging metadata):
 /// publisher は `packagingMetadata` の `streamMapping` キーで `group` または `object` を通知する。
-/// キーがない場合は `group` と仮定する。
+/// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) / §3.7.3 (Packaging metadata) は、
+/// cmaf packaging の track にも同じキーと値を定義する。キーがない場合は `group` と仮定する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamMapping {
     /// 1 Group を 1 Subgroup に載せる ("group")
@@ -577,8 +598,8 @@ pub enum StreamMapping {
 impl StreamMapping {
     /// `packagingMetadata` の `streamMapping` 値として書き出す文字列を返す
     ///
-    /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) の許容値は
-    /// `group` / `object` である。
+    /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) と
+    /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) の許容値は `group` / `object` である。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Group => "group",
@@ -942,6 +963,12 @@ pub struct MsfTrack {
     /// 接続先 URI (draft-ietf-moq-msf-02 §5.2.37 (Connection URI))
     pub connection_uri: Option<String>,
     /// 暗号化方式 (draft-ietf-moq-msf-02 §5.2.38 (Encryption Scheme))
+    ///
+    /// draft-ietf-moq-cmsf-02 §5.1 (Relationship to MSF encryption fields): cmaf の
+    /// track では Common Encryption をこのフィールドで通知してはならない。この
+    /// フィールドは MoQ Secure Objects のような object-level encryption だけを表し、
+    /// [`Self::content_protection_ref_ids`] の CENC と併用できる。cmaf で平文と判定する
+    /// には、このフィールドと `contentProtectionRefIDs` の両方が無いことを確認する。
     pub encryption_scheme: Option<String>,
     /// 暗号スイート (draft-ietf-moq-msf-02 §5.2.39 (Cipher Suite))
     pub cipher_suite: Option<String>,
@@ -953,14 +980,14 @@ pub struct MsfTrack {
     pub auth_info: Option<Vec<MsfAuthInfo>>,
     /// accessibility 記述子列 (draft-ietf-moq-msf-02 §5.2.44 (Accessibility))
     pub accessibility: Vec<MsfAccessibility>,
-    /// Group が始まる最大 SAP type (draft-ietf-moq-cmsf-01 §3.5.2.1)
+    /// Group が始まる最大 SAP type (draft-ietf-moq-cmsf-02 §3.7.4.1)
     ///
     /// CMSF の track-level フィールド。cmaf / locmaf の track で意味を持つ
     /// (draft-ietf-moq-msf-02 §5.2.4.1 の SHOULD NOT)。CMSF は値域を定めていないが、
     /// §3.4 の MUST (Group は SAP type 1 か 2 で始まる) から 1〜2 に限る。
     /// cmaf / locmaf 以外の track では decode で捨て、encode で拒否する。
     pub max_grp_sap_starting_type: Option<u64>,
-    /// Object が始まる最大 SAP type (draft-ietf-moq-cmsf-01 §3.5.2.2)
+    /// Object が始まる最大 SAP type (draft-ietf-moq-cmsf-02 §3.7.4.2)
     ///
     /// CMSF の track-level フィールド。packaging による扱いは
     /// [`Self::max_grp_sap_starting_type`] と同じ。track の Object には必ず Group
@@ -968,12 +995,21 @@ pub struct MsfTrack {
     /// (SAP type の値域を定める ISO/IEC 14496-12 を根拠資料にしていないため)。
     pub max_obj_sap_starting_type: Option<u64>,
     /// Content Protection の参照 ID 一覧
-    /// (draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs))
+    /// (draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs))
     ///
-    /// CMSF の track-level フィールド。値がある track は暗号化されている。キーがない
-    /// 状態と空配列は別であり、cmaf / locmaf の track の空配列は拒否する。
+    /// CMSF の track-level フィールド。値がある track は Common Encryption [CENC] で
+    /// 暗号化されている。キーがない状態と空配列は別であり、cmaf / locmaf の track の
+    /// 空配列は拒否する。cmaf の track は、このフィールドが無くても `encryptionScheme` が
+    /// あれば object-level encryption で保護されている。
     /// cmaf / locmaf 以外の track では decode で捨て、encode で拒否する。
     pub content_protection_ref_ids: Option<Vec<String>>,
+    /// Inband event message の宣言 (draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages))
+    ///
+    /// cmaf の track だけで意味を持つ track-level フィールド。値がある場合は空配列を
+    /// 禁止し、同じ `schemeIdUri` と `value` の重複および値なし宣言と値あり宣言の
+    /// 組み合わせを拒否する (§3.7.5.1)。cmaf 以外の track では decode で捨て、
+    /// encode で拒否する。
+    pub emsg: Option<Vec<CmsfEmsg>>,
 }
 
 impl core::fmt::Debug for MsfTrack {
@@ -1026,6 +1062,7 @@ impl core::fmt::Debug for MsfTrack {
             max_grp_sap_starting_type,
             max_obj_sap_starting_type,
             content_protection_ref_ids,
+            emsg,
         } = self;
         f.debug_struct("MsfTrack")
             .field("name", name)
@@ -1074,6 +1111,7 @@ impl core::fmt::Debug for MsfTrack {
             .field("max_grp_sap_starting_type", max_grp_sap_starting_type)
             .field("max_obj_sap_starting_type", max_obj_sap_starting_type)
             .field("content_protection_ref_ids", content_protection_ref_ids)
+            .field("emsg", emsg)
             .finish()
     }
 }
@@ -1128,6 +1166,7 @@ impl MsfTrack {
             max_grp_sap_starting_type: None,
             max_obj_sap_starting_type: None,
             content_protection_ref_ids: None,
+            emsg: None,
         }
     }
 
@@ -1163,18 +1202,19 @@ impl MsfTrack {
         self.packaging_metadata_value("version")
     }
 
-    /// LOC packaging の stream mapping を返す
+    /// packaging が定義する stream mapping を返す
     ///
-    /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping): `packagingMetadata` の
+    /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) と
+    /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): `packagingMetadata` の
     /// `streamMapping` を解釈する。キーがない場合は `Some(Group)`、`group` / `object` 以外は
     /// `InvalidCatalog` にする。
     ///
-    /// `streamMapping` は `loc` packaging 向けのキーである。draft-ietf-moq-msf-02 §5.2.5
-    /// (Packaging metadata) は「Subscribers MUST ignore any key that is not defined for the
-    /// current packaging value.」と定めるため、`loc` 以外の packaging では値を解釈せず
-    /// `Ok(None)` を返す。
+    /// `streamMapping` は `loc` と `cmaf` packaging 向けのキーである。
+    /// draft-ietf-moq-msf-02 §5.2.5 (Packaging metadata) は「Subscribers MUST ignore any key
+    /// that is not defined for the current packaging value.」と定めるため、`loc` / `cmaf`
+    /// 以外の packaging では値を解釈せず `Ok(None)` を返す。
     pub fn stream_mapping(&self) -> Result<Option<StreamMapping>, MessageError> {
-        if !matches!(self.packaging, MsfPackaging::Loc) {
+        if !matches!(self.packaging, MsfPackaging::Loc | MsfPackaging::Cmaf) {
             return Ok(None);
         }
         StreamMapping::from_value(self.packaging_metadata_value("streamMapping")).map(Some)
@@ -1241,6 +1281,7 @@ struct TrackJsonParts<'a> {
     max_grp_sap_starting_type: Option<u64>,
     max_obj_sap_starting_type: Option<u64>,
     content_protection_ref_ids: Option<&'a [String]>,
+    emsg: Option<&'a [CmsfEmsg]>,
     is_clone: bool,
 }
 
@@ -1396,7 +1437,7 @@ fn write_track_json(
     {
         f.member("accessibility", nojson::array(|f| f.elements(descs.iter())))?;
     }
-    // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): cmaf / locmaf の
+    // draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): cmaf / locmaf の
     // track-level フィールド。それ以外の track に値があれば encode 前の検証
     // (validate_full_track / validate_clone_track_fragment) が拒否するため、
     // ここでは値がある場合だけ書き出す。
@@ -1406,13 +1447,18 @@ fn write_track_json(
     if let Some(v) = p.max_obj_sap_starting_type {
         f.member("maxObjSapStartingType", v)?;
     }
-    // draft-ietf-moq-cmsf-01 §4.1.2: key の有無が暗号化の有無を表すため、
+    // draft-ietf-moq-cmsf-02 §5.2.2: key の有無が暗号化の有無を表すため、
     // 空配列でも値があれば書き出す。
     if let Some(ids) = p.content_protection_ref_ids {
         f.member(
             "contentProtectionRefIDs",
             nojson::array(|f| f.elements(ids.iter())),
         )?;
+    }
+    // draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): cmaf の track だけが持つ
+    // track-level フィールド。空配列は検証で拒否されるため、値があるときだけ書き出す。
+    if let Some(entries) = p.emsg {
+        f.member("emsg", nojson::array(|f| f.elements(entries.iter())))?;
     }
     Ok(())
 }
@@ -1470,6 +1516,7 @@ impl DisplayJson for MsfTrack {
                     max_grp_sap_starting_type: self.max_grp_sap_starting_type,
                     max_obj_sap_starting_type: self.max_obj_sap_starting_type,
                     content_protection_ref_ids: self.content_protection_ref_ids.as_deref(),
+                    emsg: self.emsg.as_deref(),
                     is_clone: false,
                 },
             )
@@ -1598,25 +1645,31 @@ pub struct MsfCloneTrack {
     pub auth_info: Option<Vec<MsfAuthInfo>>,
     /// accessibility 記述子列 (draft-ietf-moq-msf-02 §5.2.44 (Accessibility)) - None は親から継承
     pub accessibility: Option<Vec<MsfAccessibility>>,
-    /// Group が始まる最大 SAP type (draft-ietf-moq-cmsf-01 §3.5.2.1) - None は親から継承
+    /// Group が始まる最大 SAP type (draft-ietf-moq-cmsf-02 §3.7.4.1) - None は親から継承
     ///
     /// cmaf / locmaf の track で意味を持つ (draft-ietf-moq-msf-02 §5.2.4.1 の SHOULD NOT)。
     /// packaging を省略した断片では親が cmaf / locmaf かどうか分からないため値を保持し、
     /// 継承の解決後にどちらでもなければ捨てる。packaging を cmaf / locmaf 以外と明示した
     /// 断片では decode で捨て、encode で拒否する。
     pub max_grp_sap_starting_type: Option<u64>,
-    /// Object が始まる最大 SAP type (draft-ietf-moq-cmsf-01 §3.5.2.2) - None は親から継承
+    /// Object が始まる最大 SAP type (draft-ietf-moq-cmsf-02 §3.7.4.2) - None は親から継承
     ///
     /// cmaf / locmaf の track で意味を持つ (draft-ietf-moq-msf-02 §5.2.4.1 の SHOULD NOT)。
     /// 扱いは [`Self::max_grp_sap_starting_type`] と同じ。大小関係は片方の値を親から継承
     /// し得るため断片では検証せず、継承の解決後だけ判定する。
     pub max_obj_sap_starting_type: Option<u64>,
-    /// Content Protection の参照 ID 一覧 (draft-ietf-moq-cmsf-01 §4.1.2) - None は親から継承
+    /// Content Protection の参照 ID 一覧 (draft-ietf-moq-cmsf-02 §5.2.2) - None は親から継承
     ///
     /// 扱いは [`Self::max_grp_sap_starting_type`] と同じ。packaging を省略した断片では
     /// 継承の解決後まで判断を保留し、cmaf / locmaf 以外と明示した断片では decode で捨て、
     /// encode で拒否する。
     pub content_protection_ref_ids: Option<Vec<String>>,
+    /// Inband event message の宣言 (draft-ietf-moq-cmsf-02 §3.7.5.1) - None は親から継承
+    ///
+    /// cmaf の track だけで意味を持つ。packaging を省略した断片では親が cmaf かどうか
+    /// 分からないため値を保持し、継承の解決後に cmaf 以外なら捨てる。packaging を cmaf 以外と
+    /// 明示した断片では decode で捨て、encode で拒否する。
+    pub emsg: Option<Vec<CmsfEmsg>>,
 }
 
 impl core::fmt::Debug for MsfCloneTrack {
@@ -1670,6 +1723,7 @@ impl core::fmt::Debug for MsfCloneTrack {
             max_grp_sap_starting_type,
             max_obj_sap_starting_type,
             content_protection_ref_ids,
+            emsg,
         } = self;
         f.debug_struct("MsfCloneTrack")
             .field("name", name)
@@ -1719,6 +1773,7 @@ impl core::fmt::Debug for MsfCloneTrack {
             .field("max_grp_sap_starting_type", max_grp_sap_starting_type)
             .field("max_obj_sap_starting_type", max_obj_sap_starting_type)
             .field("content_protection_ref_ids", content_protection_ref_ids)
+            .field("emsg", emsg)
             .finish()
     }
 }
@@ -1777,6 +1832,7 @@ impl MsfCloneTrack {
             max_grp_sap_starting_type: None,
             max_obj_sap_starting_type: None,
             content_protection_ref_ids: None,
+            emsg: None,
         }
     }
 }
@@ -1834,6 +1890,7 @@ impl DisplayJson for MsfCloneTrack {
                     max_grp_sap_starting_type: self.max_grp_sap_starting_type,
                     max_obj_sap_starting_type: self.max_obj_sap_starting_type,
                     content_protection_ref_ids: self.content_protection_ref_ids.as_deref(),
+                    emsg: self.emsg.as_deref(),
                     is_clone: true,
                 },
             )
@@ -1860,7 +1917,7 @@ impl MsfCloneTrack {
     ///
     /// 継承先が cmaf / locmaf のトラックなら、継承した maxGrpSapStartingType /
     /// maxObjSapStartingType が値域または大小関係に違反する場合も `InvalidCatalog` を
-    /// 返す (draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types))。
+    /// 返す (draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types))。
     pub fn into_track(self, parent: &MsfTrack) -> Result<MsfTrack, MessageError> {
         // draft-ietf-moq-msf-02 §5.1.6 (Delta update): 再定義が無い属性は親から継承する
         let packaging = self.packaging.unwrap_or(parent.packaging);
@@ -1915,7 +1972,7 @@ impl MsfCloneTrack {
         let accessibility = self
             .accessibility
             .unwrap_or_else(|| parent.accessibility.clone());
-        // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): CMSF の track-level
+        // draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): CMSF の track-level
         // フィールド。clone 側で未指定なら親から継承する (§5.1.6)。
         // 継承を解決した後の packaging が cmaf / locmaf でなければ、継承した値も明示した値も
         // 捨てる。cmaf の親を packaging: "loc" で clone する delta を、継承した CMSF
@@ -1933,7 +1990,7 @@ impl MsfCloneTrack {
             } else {
                 (None, None)
             };
-        // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 扱いは
+        // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 扱いは
         // maxGrpSapStartingType / maxObjSapStartingType と同じ。継承を解決した後の
         // packaging が cmaf / locmaf のときだけ値を残し、それ以外では捨てる。
         // 空配列は validate_full_track が継承解決後に拒否する。
@@ -1944,6 +2001,14 @@ impl MsfCloneTrack {
             } else {
                 None
             };
+        // draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): emsg は cmaf の
+        // track だけが持つ。継承を解決した後の packaging が cmaf のときだけ値を残し、
+        // cmaf 以外なら継承した値も明示した値も捨てる。
+        let emsg = if matches!(packaging, MsfPackaging::Cmaf) {
+            self.emsg.or_else(|| parent.emsg.clone())
+        } else {
+            None
+        };
         // clone 自身の namespace 指定が無ければ親の namespace を継承する
         let namespace = self.namespace.or_else(|| parent.namespace.clone());
 
@@ -2062,6 +2127,7 @@ impl MsfCloneTrack {
             max_grp_sap_starting_type,
             max_obj_sap_starting_type,
             content_protection_ref_ids,
+            emsg,
         };
         // add 経路 (validate_full_track) と揃える。clone の継承結果にも
         // §5.2.33 (Language) などの検証を適用し、encode 時まで不正に気付けない
@@ -2134,10 +2200,39 @@ impl DisplayJson for MsfRemoveTrack {
     }
 }
 
-/// CENC の保護スキーム (draft-ietf-moq-cmsf-01 §4.1.1.3 (Scheme))
+/// Inband event message の宣言 (draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages))
+///
+/// cmaf の track-level フィールド `emsg` の 1 要素であり、track が運び得る Event
+/// Message box (`emsg`) の `scheme_id_uri` と `value` を示す。このフィールドは
+/// subscriber への hint であり、列挙されない Event Message box も track に現れ得る
+/// (§3.7.5.1)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmsfEmsg {
+    /// Event Message box の `scheme_id_uri` と照合する `schemeIdUri` (必須)
+    pub scheme_id_uri: String,
+    /// Event Message box の `value` と照合する値 (任意)
+    ///
+    /// `None` は値を持たない宣言であり、同じ `schemeIdUri` の任意の値に一致する。
+    /// `Some("")` は空の `value` だけに一致する (§3.7.5.1)。
+    pub value: Option<String>,
+}
+
+impl DisplayJson for CmsfEmsg {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> core::fmt::Result {
+        f.object(|f| {
+            f.member("schemeIdUri", self.scheme_id_uri.as_str())?;
+            if let Some(ref value) = self.value {
+                f.member("value", value.as_str())?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// CENC の保護スキーム (draft-ietf-moq-cmsf-02 §5.2.1.3 (Scheme))
 ///
 /// CMSF が許容するのは `cenc` と `cbcs` だけである。`cbc1` / `cens` は
-/// Table 3 にないため扱わない。
+/// Table 10 にないため扱わない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmsfScheme {
     /// AES-CTR の full sample / subsample 暗号化 ("cenc")
@@ -2173,7 +2268,7 @@ impl DisplayJson for CmsfScheme {
     }
 }
 
-/// DRM システムの URL (draft-ietf-moq-cmsf-01 §4.1.1.4.2〜§4.1.1.4.4)
+/// DRM システムの URL (draft-ietf-moq-cmsf-02 §5.2.1.4.2〜§5.2.1.4.4)
 ///
 /// `url` は必須で、JSON key `type` は任意である。Rust の予約語のためフィールド名は
 /// `kind` にしている ([`MsfInitData`] と同じ流儀)。
@@ -2211,7 +2306,7 @@ impl DisplayJson for CmsfDrmUrl {
     }
 }
 
-/// Content Protection の DRM システム記述 (draft-ietf-moq-cmsf-01 §4.1.1.4 (DRM System))
+/// Content Protection の DRM システム記述 (draft-ietf-moq-cmsf-02 §5.2.1.4 (DRM System))
 ///
 /// `Debug` は `pssh` の値を伏せ、バイト長だけを表示する。PSSH は DRM 固有の初期化データ
 /// であり、値をログに残す必要がないためである。
@@ -2263,7 +2358,7 @@ impl DisplayJson for CmsfDrmSystem {
     }
 }
 
-/// カタログ root の Content Protection エントリ (draft-ietf-moq-cmsf-01 §4.1.1)
+/// カタログ root の Content Protection エントリ (draft-ietf-moq-cmsf-02 §5.2.1)
 ///
 /// track は `contentProtectionRefIDs` でこのエントリの `refID` を参照する。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2314,7 +2409,7 @@ pub struct MsfCatalog {
     pub publish_tracks: Vec<MsfTrack>,
     /// 初期化データ一覧 (draft-ietf-moq-msf-02 §5.1.7 (Initialization Data List))
     pub init_data_list: Vec<MsfInitData>,
-    /// Content Protection の一覧 (draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections))
+    /// Content Protection の一覧 (draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections))
     ///
     /// root のフィールドであり、track は `contentProtectionRefIDs` で参照する。
     /// delta update の root には置けない (§5.3)。cmaf / locmaf 以外の track では
@@ -2596,7 +2691,7 @@ impl DisplayJson for MsfCatalog {
             if self.is_complete {
                 f.member("isComplete", true)?;
             }
-            // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root の配列。
+            // draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): root の配列。
             // 空のときは出力しない (Optional)。
             if !self.content_protections.is_empty() {
                 f.member(
@@ -2764,12 +2859,12 @@ impl MsfCatalog {
     /// - 適用後の initRef が initDataList の id を指さない: `InvalidCatalog`
     ///   (§5.2.14 (Initialization reference))
     /// - 適用後の cmaf / locmaf のトラックが initRef を持たない: `InvalidCatalog`
-    ///   (draft-ietf-moq-cmsf-01 §3.1 (Initialization headers) /
+    ///   (draft-ietf-moq-cmsf-02 §3.1 (Initialization headers) /
     ///   draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling))
     /// - 適用後の cmaf のトラックの initRef の参照先が `inline` でない: `InvalidCatalog`
     /// - 適用後の cmaf / locmaf のトラックの maxGrpSapStartingType /
     ///   maxObjSapStartingType が値域または大小関係に違反する: `InvalidCatalog`
-    ///   (draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types))
+    ///   (draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types))
     /// - 削除済みの同じ Full Track Name を `isLive=false` から `true` で再追加する: `InvalidCatalog`
     ///   (§5.2.8 (Is Live))
     ///
@@ -3121,7 +3216,7 @@ impl MsfCatalog {
         // draft-ietf-moq-msf-02 §5.2.14 (Initialization reference): 適用後の tracks /
         // publishTracks の initRef が initDataList の id を指すこと。
         validate_init_refs(&self.tracks, &self.publish_tracks, &self.init_data_list)?;
-        // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs):
+        // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs):
         // delta で追加した track の参照も、基底カタログの entry に対して解決できること。
         validate_content_protection_refs(
             &self.tracks,
@@ -3132,6 +3227,7 @@ impl MsfCatalog {
         validate_catalog_dependencies(&self.tracks, &self.publish_tracks)?;
         validate_media_timeline_dependencies(&self.tracks, &self.publish_tracks)?;
         validate_alt_group_accessible_window_time(&self.tracks, &self.publish_tracks)?;
+        validate_alt_group_stream_mapping(&self.tracks, &self.publish_tracks)?;
         // draft-ietf-moq-msf-02 §5.2.9 (Target latency) / §5.2.10 (Buffers):
         // 同一 renderGroup / altGroup 内の isLive=true トラックが宣言した値は一致しなければならない (MUST)。
         // 省略は player の裁量 (MAY) のため比較しない。この仕様は将来変更される可能性がある。
@@ -3674,17 +3770,19 @@ impl MsfEventTimeline {
     }
 }
 
-/// CMSF の SAP Type timeline の eventType (draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline))
+/// CMSF の SAP Type timeline の eventType (draft-ietf-moq-cmsf-02 §3.8.1 (SAP Type timeline))
 ///
 /// SAP Type timeline の track は `packaging` を `eventtimeline` にし、`eventType` にこの値を
 /// 持たなければならない (MUST)。値域は CMSF が定めるため、MSF-02 §14.2 の registry の初期値
-/// とは独立に定数として持つ。
+/// とは独立に定数として持つ。catalog の要件は §3.8.2 (SAP Type timeline catalog
+/// requirements) が定め、`depends` にこの timeline が記述する media track の名前を
+/// ちょうど 1 要素で持つ。
 pub const CMSF_SAP_TYPE_EVENT_TYPE: &str = "org.ietf.moq.cmsf.sap";
 
 /// CMSF の SAP Type timeline の 1 record
 ///
-/// draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline): 各 record は Object の Location
-/// (`l` index) と、`data` の 2 要素 (SAP type と最も早い表示時刻) を持つ。
+/// draft-ietf-moq-cmsf-02 §3.8.1 (SAP Type timeline): 各 record は Object の Location
+/// (`L` index) と、`data` の 2 要素 (SAP type と media presentation time) を持つ。
 /// `MsfEventTimeline` の `data_raw` は任意の JSON を保持するため、SAP Type timeline として
 /// 解釈するときだけ、この型で値域を検証する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3695,14 +3793,18 @@ pub struct CmsfSapTypeRecord {
     pub object_id: u64,
     /// Object が始まる SAP type (0〜3)
     pub sap_type: u8,
-    /// Object の最も早い表示時刻 (ms)
-    pub ept_ms: i64,
+    /// media presentation time (ms 単位の floor)
+    ///
+    /// SAP type が 1〜3 のときは T_SAP ([ISOBMFF] Annex I)、SAP type が 0 のときは
+    /// Object 内のすべての media sample の最も早い presentation time である
+    /// (draft-ietf-moq-cmsf-02 §3.8.1)。
+    pub time_ms: i64,
 }
 
 impl CmsfSapTypeRecord {
     /// record の値域を検証する
     ///
-    /// draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline):
+    /// draft-ietf-moq-cmsf-02 §3.8.1 (SAP Type timeline):
     /// - SAP type は 0, 1, 2, 3 のいずれか
     /// - Group の最初の Object (Object ID 0、draft-ietf-moq-msf-02 §6.2 (Object Numbering))
     ///   では SAP type は 1 か 2
@@ -3726,7 +3828,7 @@ impl CmsfSapTypeRecord {
     fn data_json(&self) -> Vec<u8> {
         nojson::Json(nojson::array(|f| {
             f.element(self.sap_type)?;
-            f.element(self.ept_ms)
+            f.element(self.time_ms)
         }))
         .to_string()
         .into_bytes()
@@ -3749,7 +3851,7 @@ impl TryFrom<&MsfEventTimeline> for Vec<CmsfSapTypeRecord> {
             .iter()
             .map(|entry| {
                 let MsfEventIndex::Location(group_id, object_id) = entry.index else {
-                    // draft-ietf-moq-cmsf-01 §3.6.1: SAP Type timeline の index は
+                    // draft-ietf-moq-cmsf-02 §3.8.1: SAP Type timeline の index は
                     // `L` (Location) だけを許す
                     return Err(MessageError::InvalidCatalog(
                         "SAP type timeline entry does not use the Location index".to_string(),
@@ -3767,7 +3869,7 @@ impl TryFrom<&MsfEventTimeline> for Vec<CmsfSapTypeRecord> {
                         "SAP type timeline data must be a two-element array".to_string(),
                     ));
                 };
-                let Some(ept_value) = elements.next() else {
+                let Some(time_value) = elements.next() else {
                     return Err(MessageError::InvalidCatalog(
                         "SAP type timeline data must be a two-element array".to_string(),
                     ));
@@ -3783,16 +3885,16 @@ impl TryFrom<&MsfEventTimeline> for Vec<CmsfSapTypeRecord> {
                             "SAP type timeline SAP type is out of range".to_string(),
                         )
                     })?;
-                let ept_ms = i64::try_from(parse_integer_value(ept_value)?).map_err(|_| {
+                let time_ms = i64::try_from(parse_integer_value(time_value)?).map_err(|_| {
                     MessageError::InvalidCatalog(
-                        "SAP type timeline EPT is out of range".to_string(),
+                        "SAP type timeline media presentation time is out of range".to_string(),
                     )
                 })?;
                 let record = CmsfSapTypeRecord {
                     group_id,
                     object_id,
                     sap_type,
-                    ept_ms,
+                    time_ms,
                 };
                 record.validate()?;
                 Ok(record)
@@ -3997,9 +4099,12 @@ fn validate_media_track_fields(track: &MsfTrack) -> Result<(), MessageError> {
         .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("video/"));
 
     // draft-ietf-moq-msf-02 §5.2.4.1 (Required fields per packaging and track type) の
-    // Table 6: (packaging, role) ごとの追加必須フィールド。個別フィールドの Conditional MUST
+    // Table 6 と draft-ietf-moq-cmsf-02 §3.7.2 (Required fields per packaging and role) の
+    // Table 3: (packaging, role) ごとの追加必須フィールド。個別フィールドの Conditional MUST
     // (bitrate / samplerate / channelConfig など) はこの後の codec 由来検証でも適用する。
-    if matches!(track.packaging, MsfPackaging::Loc) {
+    // cmaf の Table 3 は initRef も要求するが、initRef の存在と参照先は validate_init_refs が
+    // 全 role について検査する。
+    if matches!(track.packaging, MsfPackaging::Loc | MsfPackaging::Cmaf) {
         if matches!(role, Some("video") | Some("signlanguage")) && track.framerate.is_none() {
             return Err(MessageError::InvalidCatalog(format!(
                 "track '{}' with role '{}' MUST specify framerate",
@@ -4097,8 +4202,12 @@ fn validate_init_data_list_unique(init_data_list: &[MsfInitData]) -> Result<(), 
 /// draft-ietf-moq-msf-02 §5.2.14 (Initialization reference): initRef は initDataList の
 /// id を指す。完全カタログ単体で参照整合性を検証する。
 ///
-/// draft-ietf-moq-cmsf-01 §3.1 (Initialization headers): cmaf の track は initRef を
-/// 必須とし、参照先の initDataList entry の type が inline でなければならない。
+/// draft-ietf-moq-cmsf-02 §3.1 (Initialization headers): cmaf の track は initRef を
+/// 必須とし、参照先の initDataList entry の type は inline または track-property で
+/// なければならない。object-property は使用できない。track-property は data に
+/// VIDEO_CONFIG (0x0D) または AUDIO_CONFIG (0x0F) を持ち、role が video なら
+/// VIDEO_CONFIG、audio なら AUDIO_CONFIG に対応する。それ以外の role は inline を
+/// 使わなければならない。
 /// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling) / §6 (CMAF Header Delivery):
 /// locmaf の track も全 role で initRef を必須とするが、参照先の initDataList entry の
 /// type は問わない (inline は一般的な例にすぎない)。
@@ -4118,7 +4227,7 @@ fn validate_init_refs(
         .collect();
     for t in tracks.iter().chain(publish_tracks.iter()) {
         if matches!(t.packaging, MsfPackaging::Cmaf | MsfPackaging::Locmaf) {
-            // draft-ietf-moq-cmsf-01 §3.1: cmaf の track は initRef 必須
+            // draft-ietf-moq-cmsf-02 §3.1: cmaf の track は initRef 必須
             // draft-einarsson-moq-locmaf-02 §5: locmaf の track も全 role で initRef 必須
             let Some(ref init_ref) = t.init_ref else {
                 return Err(MessageError::InvalidCatalog(format!(
@@ -4132,15 +4241,46 @@ fn validate_init_refs(
                     "initRef '{init_ref}' does not match any initDataList id"
                 )));
             };
-            // draft-ietf-moq-cmsf-01 §3.1: 参照先は inline でなければならない
+            // draft-ietf-moq-cmsf-02 §3.1: cmaf は inline と track-property だけを許し、
+            // object-property を禁止する。track-property は role と property type が
+            // 対応していなければならない。
             // draft-einarsson-moq-locmaf-02 §5 / §6: locmaf は参照先の type を問わない
-            if matches!(t.packaging, MsfPackaging::Cmaf)
-                && !matches!(entry.kind, MsfInitDataKind::Inline)
-            {
-                return Err(MessageError::InvalidCatalog(format!(
-                    "track '{}' with packaging 'cmaf' MUST reference an inline initDataList entry, but '{init_ref}' is not inline",
-                    t.name
-                )));
+            if matches!(t.packaging, MsfPackaging::Cmaf) {
+                match entry.kind {
+                    MsfInitDataKind::Inline => {}
+                    MsfInitDataKind::TrackProperty => {
+                        let role = t.role.as_deref();
+                        let expected = match role {
+                            Some("video") => Some(PROP_VIDEO_CONFIG),
+                            Some("audio") => Some(PROP_AUDIO_CONFIG),
+                            _ => None,
+                        };
+                        let Some(expected) = expected else {
+                            return Err(MessageError::InvalidCatalog(format!(
+                                "track '{}' with packaging 'cmaf' and role {:?} MUST use an inline initDataList entry, but '{init_ref}' is a track-property entry",
+                                t.name, t.role
+                            )));
+                        };
+                        let Some(property_type) = init_data_property_type(entry) else {
+                            return Err(MessageError::InvalidCatalog(format!(
+                                "track '{}' with packaging 'cmaf' references '{init_ref}' whose track-property data is not a valid property type",
+                                t.name
+                            )));
+                        };
+                        if property_type != expected {
+                            return Err(MessageError::InvalidCatalog(format!(
+                                "track '{}' with packaging 'cmaf' and role {:?} MUST reference the Track property type 0x{expected:02X}, but '{init_ref}' uses 0x{property_type:02X}",
+                                t.name, t.role
+                            )));
+                        }
+                    }
+                    MsfInitDataKind::ObjectProperty => {
+                        return Err(MessageError::InvalidCatalog(format!(
+                            "track '{}' with packaging 'cmaf' MUST NOT reference object-property initDataList entry '{init_ref}'",
+                            t.name
+                        )));
+                    }
+                }
             }
             continue;
         }
@@ -4176,7 +4316,7 @@ fn validate_target_latency_buffers_exclusive(
 /// draft-ietf-moq-msf-02 §5.2.4.1 (Required fields per packaging and track type) は、
 /// ある (packaging, role) の組で意味を持たないフィールドを SHOULD NOT で除外し、
 /// パーサは理解できないフィールドを無視するよう定める。
-/// draft-ietf-moq-cmsf-01 §3.5.2 が追加した maxGrpSapStartingType /
+/// draft-ietf-moq-cmsf-02 §3.7.4 が追加した maxGrpSapStartingType /
 /// maxObjSapStartingType は cmaf の track で意味を持つ。draft-einarsson-moq-locmaf-02
 /// §5 (Catalog Signaling) は、Object payload の符号化を除いて locmaf の track が cmaf の
 /// track と同じ packaging に従うと定めるため、locmaf の track でも同じフィールドが
@@ -4187,33 +4327,47 @@ fn validate_target_latency_buffers_exclusive(
 /// packaging が必須の完全カタログの track では `PackagingUnknown` は現れない。
 #[derive(Debug, Clone, Copy)]
 enum CmsfFieldScope {
-    /// cmaf または locmaf の track なので値を扱う
-    CmafOrLocmaf,
-    /// cmaf でも locmaf でもないと確定したので未知フィールドとして捨てる (encode では拒否する)
-    NotCmafOrLocmaf,
+    /// この packaging ではフィールドが意味を持つので値を読んで検証する
+    Read,
+    /// この packaging ではフィールドが未知なので捨てる (encode では拒否する)
+    Ignore,
     /// packaging が未確定 (断片で省略された) ので、親の継承解決まで判断を保留する
-    PackagingUnknown,
+    Defer,
 }
 
 /// packaging から CMSF の track-level フィールドの扱いを決める
 fn cmsf_field_scope(packaging: Option<&MsfPackaging>) -> CmsfFieldScope {
     match packaging {
-        Some(MsfPackaging::Cmaf | MsfPackaging::Locmaf) => CmsfFieldScope::CmafOrLocmaf,
-        Some(_) => CmsfFieldScope::NotCmafOrLocmaf,
-        None => CmsfFieldScope::PackagingUnknown,
+        Some(MsfPackaging::Cmaf | MsfPackaging::Locmaf) => CmsfFieldScope::Read,
+        Some(_) => CmsfFieldScope::Ignore,
+        None => CmsfFieldScope::Defer,
+    }
+}
+
+/// packaging から `emsg` の扱いを決める
+///
+/// draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): `emsg` は packaging が
+/// `cmaf` の track にだけ置ける (MUST NOT on a track whose packaging value is not
+/// "cmaf")。そのため他の CMSF track-level フィールドを locmaf にも広げている扱いとは
+/// 分け、cmaf だけで読む。
+fn cmsf_emsg_scope(packaging: Option<&MsfPackaging>) -> CmsfFieldScope {
+    match packaging {
+        Some(MsfPackaging::Cmaf) => CmsfFieldScope::Read,
+        Some(_) => CmsfFieldScope::Ignore,
+        None => CmsfFieldScope::Defer,
     }
 }
 
 /// CMSF の SAP starting type の値域を検証する
 ///
-/// draft-ietf-moq-cmsf-01 §3.5.2.1 / §3.5.2.2 は値域を定めていない。本実装は
+/// draft-ietf-moq-cmsf-02 §3.7.4.1 / §3.7.4.2 は値域を定めていない。本実装は
 /// §3.4 の MUST (Group は SAP type 1 か 2 で始まる) から maxGrpSapStartingType を
 /// 1〜2 に限る。maxObjSapStartingType は、track の Object には必ず Group 先頭の
 /// Object (SAP type 1 か 2) が含まれることから 1 以上に限る。
 ///
 /// 上限は課さない。SAP type の値域を定める ISO/IEC 14496-12 は根拠資料に置いておらず、
 /// 根拠のない上限を設けると他の publisher のカタログを丸ごと拒否してしまう。
-/// §3.6.1 の「0,1,2 or 3」は SAP Type timeline の data の値域であり、このフィールドの
+/// §3.8.1 の「0,1,2 or 3」は SAP Type timeline の data の値域であり、このフィールドの
 /// 値域ではない。
 fn validate_cmsf_sap_starting_type_ranges(
     max_grp: Option<u64>,
@@ -4238,7 +4392,7 @@ fn validate_cmsf_sap_starting_type_ranges(
 
 /// CMSF の SAP starting type の大小関係を検証する
 ///
-/// draft-ietf-moq-cmsf-01 §3.5.2.1 / §3.5.2.2。Group 先頭の Object は track の Object の
+/// draft-ietf-moq-cmsf-02 §3.7.4.1 / §3.7.4.2。Group 先頭の Object は track の Object の
 /// 一部なので、Object 全体の最大値は Group 先頭の最大値を下回らない。
 ///
 /// 片方の値を親から継承し得る clone / update の断片では判定できないため、
@@ -4400,6 +4554,40 @@ fn validate_alt_group_accessible_window_time(
             return Err(MessageError::InvalidCatalog(format!(
                 "tracks in altGroup {group} MUST have the same accessibleWindowTime"
             )));
+        }
+    }
+    Ok(())
+}
+
+/// 同じ altGroup の cmaf track が streamMapping を一致させることを検証する
+///
+/// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): 同じ altGroup の値を持つ track は同じ
+/// streamMapping を使わなければならない (MUST)。streamMapping は cmaf の
+/// packagingMetadata に定義されたキーであり、キーが無い場合は group と仮定する。
+/// loc の track は対象外とし、cmaf 以外の packaging の track は streamMapping を
+/// 解釈しない。tracks と publishTracks は §5.2.45 の accessibleWindowTime と同じく
+/// 合わせて 1 つの altGroup として扱う。
+fn validate_alt_group_stream_mapping(
+    tracks: &[MsfTrack],
+    publish_tracks: &[MsfTrack],
+) -> Result<(), MessageError> {
+    let mut groups: hashbrown::HashMap<u64, StreamMapping> = hashbrown::HashMap::new();
+    for track in tracks.iter().chain(publish_tracks.iter()) {
+        if !matches!(track.packaging, MsfPackaging::Cmaf) {
+            continue;
+        }
+        let Some(group) = track.alt_group else {
+            continue;
+        };
+        let mapping = track.stream_mapping()?.unwrap_or(StreamMapping::Group);
+        if let Some(previous) = groups.get(&group) {
+            if *previous != mapping {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "tracks in altGroup {group} MUST use the same streamMapping"
+                )));
+            }
+        } else {
+            groups.insert(group, mapping);
         }
     }
     Ok(())
@@ -4638,15 +4826,16 @@ fn packaging_metadata_value<'a>(metadata: &'a str, key: &str) -> Option<&'a str>
         .map(|(_, value)| value)
 }
 
-/// LOC packaging の `streamMapping` の値域を検証する
+/// `loc` / `cmaf` packaging の `streamMapping` の値域を検証する
 ///
 /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping): LOC publisher は
 /// Table 1 の mapping mode (`group` / `object`) のいずれかを MUST 選択し、
 /// §5.2.5 (Packaging metadata) の `streamMapping` で通知する。キーが無い場合は
-/// `group` を既定とする。§5.2.5 は packaging ごとに定義されたキーだけを解釈し、
+/// `group` を既定とする。draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) は cmaf にも
+/// 同じキーと値を定める。§5.2.5 は packaging ごとに定義されたキーだけを解釈し、
 /// 他の packaging では未知キーとして無視することを MUST とするため、本関数は
-/// packaging が `loc` のときだけ呼ぶ。
-fn validate_loc_stream_mapping(metadata: Option<&str>) -> Result<(), MessageError> {
+/// packaging が `loc` または `cmaf` のときだけ呼ぶ。
+fn validate_stream_mapping(metadata: Option<&str>) -> Result<(), MessageError> {
     let value = metadata.and_then(|metadata| {
         metadata
             .split(';')
@@ -4671,7 +4860,7 @@ fn validate_loc_stream_mapping(metadata: Option<&str>) -> Result<(), MessageErro
 /// - §7.2 (Media Timeline Catalog requirements) / §8.2 (Event Timeline Catalog requirements)
 /// - §5.2.19 (Codec) / §5.2.23 (Maximum Bitrate) / §5.2.29 (Audio sample rate) /
 ///   §5.2.30 (Channel configuration)
-/// - draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): cmaf / locmaf のトラックの
+/// - draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): cmaf / locmaf のトラックの
 ///   値域と大小関係、およびそれ以外のトラックでの値の禁止
 fn validate_full_track(track: &MsfTrack) -> Result<(), MessageError> {
     // draft-ietf-moq-msf-02 §5.2.37 (Connection URI): connectionURI は
@@ -4690,10 +4879,12 @@ fn validate_full_track(track: &MsfTrack) -> Result<(), MessageError> {
     if let Some(ref metadata) = track.packaging_metadata {
         validate_packaging_metadata(metadata)?;
     }
-    // draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) / §5.2.5: loc の
-    // streamMapping は group / object のみ。他の packaging では未知キーとして無視する。
-    if matches!(track.packaging, MsfPackaging::Loc) {
-        validate_loc_stream_mapping(track.packaging_metadata.as_deref())?;
+    // draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) /
+    // draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) / §3.7.3 (Packaging metadata):
+    // loc と cmaf の streamMapping は group / object のみ。他の packaging では未知キーと
+    // して無視する。
+    if matches!(track.packaging, MsfPackaging::Loc | MsfPackaging::Cmaf) {
+        validate_stream_mapping(track.packaging_metadata.as_deref())?;
     }
     let name = catalog_track_name_bytes(&track.name)?;
     let namespace = match track.namespace.as_deref() {
@@ -4725,6 +4916,7 @@ fn validate_full_track(track: &MsfTrack) -> Result<(), MessageError> {
         Some(&track.packaging),
         track.event_type.as_deref(),
     )?;
+    validate_cmsf_sap_timeline_track(track)?;
 
     // draft-ietf-moq-msf-02 §5.2.39 (Cipher suite) / §4.4.3 (Recommended encryption scheme):
     // cipherSuite は encryptionScheme が moq-secure-objects のときだけ必須。
@@ -4790,7 +4982,7 @@ fn validate_full_track(track: &MsfTrack) -> Result<(), MessageError> {
         validate_lang_tag(lang)?;
     }
 
-    // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): CMSF の track-level
+    // draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): CMSF の track-level
     // フィールドは cmaf / locmaf の track で意味を持つ (draft-ietf-moq-msf-02 §5.2.4.1 の
     // SHOULD NOT)。draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling) により locmaf の
     // track も cmaf と同じ packaging に従うため、同じ規則で扱う。
@@ -4814,7 +5006,7 @@ fn validate_full_track(track: &MsfTrack) -> Result<(), MessageError> {
         )?;
     }
 
-    // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): cmaf / locmaf の
+    // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): cmaf / locmaf の
     // track では空配列を拒否し、それ以外の track に値があれば拒否する。参照の解決は
     // カタログ全体を見る validate_content_protection_refs が行う。
     if matches!(track.packaging, MsfPackaging::Cmaf | MsfPackaging::Locmaf) {
@@ -4829,6 +5021,14 @@ fn validate_full_track(track: &MsfTrack) -> Result<(), MessageError> {
         )?;
     }
 
+    // draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): emsg は cmaf の track だけが
+    // 持つ。値がある場合は空配列と重複・重なりを拒否する。
+    if matches!(track.packaging, MsfPackaging::Cmaf) {
+        validate_cmsf_emsg(&track.name, track.emsg.as_deref())?;
+    } else {
+        reject_emsg_when_not_cmaf(&track.name, track.emsg.as_deref())?;
+    }
+
     validate_media_track_fields(track)
 }
 
@@ -4840,7 +5040,7 @@ fn validate_full_track(track: &MsfTrack) -> Result<(), MessageError> {
 /// - draft-ietf-moq-msf-02 §5.2.6 (Event timeline type)
 /// - §5.2.9 (Target latency) / §5.2.10 (Buffers)
 /// - §5.2.33 (Language) / §5.2.36 (Track duration)
-/// - draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): packaging を cmaf / locmaf と
+/// - draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): packaging を cmaf / locmaf と
 ///   明示した断片の値域、およびそれ以外と明示した断片での値の禁止
 fn validate_clone_track_fragment(track: &MsfCloneTrack) -> Result<(), MessageError> {
     // draft-ietf-moq-msf-02 §5.2.37 (Connection URI): clone で上書きする場合も
@@ -4881,6 +5081,18 @@ fn validate_clone_track_fragment(track: &MsfCloneTrack) -> Result<(), MessageErr
         track.packaging.as_ref(),
         track.event_type.as_deref(),
     )?;
+    // draft-ietf-moq-cmsf-02 §3.8.2 (SAP Type timeline catalog requirements):
+    // depends を明示した断片では、対象 media track 名 1 要素の形を検査する。depends を
+    // 省略した断片は親から継承され得るため、継承解決後の validate_full_track が検査する。
+    if track.event_type.as_deref() == Some(CMSF_SAP_TYPE_EVENT_TYPE)
+        && let Some(ref depends) = track.depends
+        && !matches!(depends.as_slice(), [MsfDependency::TrackName(_)])
+    {
+        return Err(MessageError::InvalidCatalog(format!(
+            "track '{}' with eventType '{}' MUST have depends containing exactly one media track name",
+            track.name, CMSF_SAP_TYPE_EVENT_TYPE
+        )));
+    }
 
     // draft-ietf-moq-msf-02 §5.2.9 (Target latency) / §5.2.10 (Buffers): 共存禁止
     validate_target_latency_buffers_exclusive(track.target_latency, track.buffers.as_ref())?;
@@ -4897,20 +5109,20 @@ fn validate_clone_track_fragment(track: &MsfCloneTrack) -> Result<(), MessageErr
         validate_lang_tag(lang)?;
     }
 
-    // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): packaging を明示して
+    // draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): packaging を明示して
     // cmaf / locmaf 以外とした断片に値があれば拒否する。packaging を省略した断片は親が
     // cmaf / locmaf かどうか分からないため、継承の解決後
     // (MsfCloneTrack::into_track) に判定する。
     // 値域は cmaf / locmaf と明示された断片でだけ検証する。大小関係は片方の値を親から
     // 継承し得るため断片では検証しない。
     match cmsf_field_scope(track.packaging.as_ref()) {
-        CmsfFieldScope::CmafOrLocmaf => {
+        CmsfFieldScope::Read => {
             validate_cmsf_sap_starting_type_ranges(
                 track.max_grp_sap_starting_type,
                 track.max_obj_sap_starting_type,
             )?;
         }
-        CmsfFieldScope::NotCmafOrLocmaf => {
+        CmsfFieldScope::Ignore => {
             reject_cmsf_sap_starting_types_when_not_cmaf_or_locmaf(
                 &track.name,
                 track.max_grp_sap_starting_type,
@@ -4918,25 +5130,37 @@ fn validate_clone_track_fragment(track: &MsfCloneTrack) -> Result<(), MessageErr
             )?;
         }
         // packaging 省略時は親の継承解決まで判断を保留する
-        CmsfFieldScope::PackagingUnknown => {}
+        CmsfFieldScope::Defer => {}
     }
-    // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): packaging を
+    // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): packaging を
     // cmaf / locmaf と明示した断片の空配列はここで拒否する。それ以外と明示した断片は
     // 値を捨てる (decode_clone_track と同じ)。省略した断片は継承の解決後に判定する。
     match cmsf_field_scope(track.packaging.as_ref()) {
-        CmsfFieldScope::CmafOrLocmaf => {
+        CmsfFieldScope::Read => {
             validate_content_protection_ref_ids_not_empty(
                 &track.name,
                 track.content_protection_ref_ids.as_deref(),
             )?;
         }
-        CmsfFieldScope::NotCmafOrLocmaf => {
+        CmsfFieldScope::Ignore => {
             reject_content_protection_ref_ids_when_not_cmaf_or_locmaf(
                 &track.name,
                 track.content_protection_ref_ids.as_deref(),
             )?;
         }
-        CmsfFieldScope::PackagingUnknown => {}
+        CmsfFieldScope::Defer => {}
+    }
+    // draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): packaging を cmaf と
+    // 明示した断片の emsg を検証し、cmaf 以外と明示した断片の値は拒否する。省略した断片は
+    // 継承解決後 (MsfCloneTrack::into_track) に判定する。
+    match cmsf_emsg_scope(track.packaging.as_ref()) {
+        CmsfFieldScope::Read => {
+            validate_cmsf_emsg(&track.name, track.emsg.as_deref())?;
+        }
+        CmsfFieldScope::Ignore => {
+            reject_emsg_when_not_cmaf(&track.name, track.emsg.as_deref())?;
+        }
+        CmsfFieldScope::Defer => {}
     }
     Ok(())
 }
@@ -5002,7 +5226,7 @@ fn validate_full_catalog_for_encode(catalog: &MsfCatalog) -> Result<(), MessageE
         validate_init_data(entry)?;
     }
     validate_init_data_list_unique(&catalog.init_data_list)?;
-    // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): 手組みのカタログでも
+    // draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): 手組みのカタログでも
     // decode できない entry を出力しないよう、decode と同じ検証を行う。
     validate_content_protections(&catalog.content_protections)?;
     validate_init_refs(
@@ -5010,7 +5234,7 @@ fn validate_full_catalog_for_encode(catalog: &MsfCatalog) -> Result<(), MessageE
         &catalog.publish_tracks,
         &catalog.init_data_list,
     )?;
-    // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 参照の解決
+    // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 参照の解決
     validate_content_protection_refs(
         &catalog.tracks,
         &catalog.publish_tracks,
@@ -5029,6 +5253,7 @@ fn validate_full_catalog_for_encode(catalog: &MsfCatalog) -> Result<(), MessageE
     validate_catalog_dependencies(&catalog.tracks, &catalog.publish_tracks)?;
     validate_media_timeline_dependencies(&catalog.tracks, &catalog.publish_tracks)?;
     validate_alt_group_accessible_window_time(&catalog.tracks, &catalog.publish_tracks)?;
+    validate_alt_group_stream_mapping(&catalog.tracks, &catalog.publish_tracks)?;
     // tracks と publishTracks は方向が異なるため group 検証は分離する
     // (draft-ietf-moq-msf-02 §5.1.5 の reverse direction による本実装の解釈)
     validate_group_target_latency(&catalog.tracks, "renderGroup", |t| t.render_group)?;
@@ -5141,7 +5366,7 @@ fn decode_full_catalog(
     };
     validate_init_data_list_unique(&init_data_list)?;
 
-    // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root の配列。省略時は空とする。
+    // draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): root の配列。省略時は空とする。
     // delta update は root field を持てないため decode_delta が拒否する。
     let content_protections = match val.to_member("contentProtections")?.optional() {
         Some(v) => v
@@ -5151,7 +5376,7 @@ fn decode_full_catalog(
         None => Vec::new(),
     };
     validate_content_protections(&content_protections)?;
-    // draft-ietf-moq-cmsf-01 §4.1.2: 参照は完全カタログ単体で解決できること
+    // draft-ietf-moq-cmsf-02 §5.2.2: 参照は完全カタログ単体で解決できること
     // (delta は root を持てないため、適用後に検証する)。
     validate_content_protection_refs(&tracks, &publish_tracks, &content_protections)?;
 
@@ -5184,6 +5409,7 @@ fn decode_full_catalog(
     validate_catalog_dependencies(&tracks, &publish_tracks)?;
     validate_media_timeline_dependencies(&tracks, &publish_tracks)?;
     validate_alt_group_accessible_window_time(&tracks, &publish_tracks)?;
+    validate_alt_group_stream_mapping(&tracks, &publish_tracks)?;
 
     let catalog = MsfCatalog {
         version,
@@ -5213,7 +5439,7 @@ fn decode_delta(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfDeltaUpdate, Mes
         "tracks",
         "publishTracks",
         "initDataList",
-        // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root のフィールドであり、
+        // draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): root のフィールドであり、
         // delta update は他の Root Catalog fields を含んではならない (MSF-02 §5.3)。
         "contentProtections",
     ] {
@@ -5344,15 +5570,16 @@ struct CommonTrackFields {
     max_grp_sap_starting_type: Option<u64>,
     max_obj_sap_starting_type: Option<u64>,
     content_protection_ref_ids: Option<Vec<String>>,
+    emsg: Option<Vec<CmsfEmsg>>,
 }
 
 /// track / cloneTracks 共通フィールドを抽出する
 ///
 /// lang タグ検証まで含む (両者で同一)。必須可否は呼び出し側で判定する。
 ///
-/// `cmsf_scope` は draft-ietf-moq-cmsf-01 の track-level フィールド
-/// (§3.5.2 の Max SAP starting types と §4.1.2 の Content Protection Reference IDs) を
-/// 読むかどうかを決める。`CmsfFieldScope::NotCmafOrLocmaf` の
+/// `cmsf_scope` は draft-ietf-moq-cmsf-02 の track-level フィールド
+/// (§3.7.4 の Max SAP starting types と §5.2.2 の Content Protection Reference IDs) を
+/// 読むかどうかを決める。`CmsfFieldScope::Ignore` の
 /// ときは値を読み取らない。packaging が cmaf / locmaf 以外と確定している track にとって
 /// このフィールドは未知フィールドであり、draft-ietf-moq-msf-02 §5 の MUST ignore に
 /// 従って型を問わず捨てなければならないためである。数値以外の値でパースを失敗させると、
@@ -5360,6 +5587,7 @@ struct CommonTrackFields {
 fn decode_common_track_fields(
     val: nojson::RawJsonValue<'_, '_>,
     cmsf_scope: CmsfFieldScope,
+    emsg_scope: CmsfFieldScope,
 ) -> Result<CommonTrackFields, MessageError> {
     let fields = CommonTrackFields {
         namespace: val.to_member("namespace")?.map(|v| v.try_into())?,
@@ -5439,29 +5667,34 @@ fn decode_common_track_fields(
         },
         parent_name: val.to_member("parentName")?.map(|v| v.try_into())?,
         parent_namespace: val.to_member("parentNamespace")?.map(|v| v.try_into())?,
-        // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): cmaf / locmaf の
+        // draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): cmaf / locmaf の
         // track-level フィールド。cmaf / locmaf 以外と確定している track では未知フィールド
         // として捨てるため、値の読み取り自体を行わない (型の不一致でカタログを拒否しない)。
         max_grp_sap_starting_type: match cmsf_scope {
-            CmsfFieldScope::NotCmafOrLocmaf => None,
-            CmsfFieldScope::CmafOrLocmaf | CmsfFieldScope::PackagingUnknown => {
+            CmsfFieldScope::Ignore => None,
+            CmsfFieldScope::Read | CmsfFieldScope::Defer => {
                 val.to_member("maxGrpSapStartingType")?.map(parse_u64)?
             }
         },
         max_obj_sap_starting_type: match cmsf_scope {
-            CmsfFieldScope::NotCmafOrLocmaf => None,
-            CmsfFieldScope::CmafOrLocmaf | CmsfFieldScope::PackagingUnknown => {
+            CmsfFieldScope::Ignore => None,
+            CmsfFieldScope::Read | CmsfFieldScope::Defer => {
                 val.to_member("maxObjSapStartingType")?.map(parse_u64)?
             }
         },
-        // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): cmaf / locmaf の
+        // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): cmaf / locmaf の
         // track-level フィールド。packaging が cmaf / locmaf 以外と確定している track では
         // 未知フィールドとして型を問わず捨てる (MSF-02 §5 の MUST ignore)。
         content_protection_ref_ids: match cmsf_scope {
-            CmsfFieldScope::NotCmafOrLocmaf => None,
-            CmsfFieldScope::CmafOrLocmaf | CmsfFieldScope::PackagingUnknown => {
-                decode_content_protection_ref_ids(val)?
-            }
+            CmsfFieldScope::Ignore => None,
+            CmsfFieldScope::Read | CmsfFieldScope::Defer => decode_content_protection_ref_ids(val)?,
+        },
+        // draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): cmaf だけで読む
+        // track-level フィールド。cmaf 以外と確定している track では未知フィールドとして
+        // 型を問わず捨てる。
+        emsg: match emsg_scope {
+            CmsfFieldScope::Ignore => None,
+            CmsfFieldScope::Read | CmsfFieldScope::Defer => decode_emsg(val)?,
         },
     };
     if let Some(ref lang) = fields.lang {
@@ -5519,7 +5752,8 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
 
     // 完全カタログの track は packaging が必須なので、CMSF フィールドの扱いも確定する
     let cmsf_scope = cmsf_field_scope(Some(&packaging));
-    let f = decode_common_track_fields(val, cmsf_scope)?;
+    let emsg_scope = cmsf_emsg_scope(Some(&packaging));
+    let f = decode_common_track_fields(val, cmsf_scope, emsg_scope)?;
     let CommonTrackFields {
         namespace,
         packaging_metadata,
@@ -5565,14 +5799,15 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
         max_grp_sap_starting_type,
         max_obj_sap_starting_type,
         content_protection_ref_ids,
+        emsg,
     } = f;
     let depends = depends.unwrap_or_default();
     let accessibility = accessibility.unwrap_or_default();
-    // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): 完全カタログの track は
+    // draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): 完全カタログの track は
     // packaging が必須なので、値域と大小関係の両方をここで検証できる。cmaf / locmaf 以外の
     // track は decode_common_track_fields が値を読んでいないため None のままとなる。
     let (max_grp_sap_starting_type, max_obj_sap_starting_type) =
-        if matches!(cmsf_scope, CmsfFieldScope::CmafOrLocmaf) {
+        if matches!(cmsf_scope, CmsfFieldScope::Read) {
             validate_cmsf_sap_starting_type_ranges(
                 max_grp_sap_starting_type,
                 max_obj_sap_starting_type,
@@ -5585,10 +5820,10 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
         } else {
             (None, None)
         };
-    // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 完全カタログの
+    // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 完全カタログの
     // track は packaging が必須なので、ここで空配列を拒否できる。cmaf / locmaf 以外の
     // track は decode_common_track_fields が値を読んでいないため None のままとなる。
-    let content_protection_ref_ids = if matches!(cmsf_scope, CmsfFieldScope::CmafOrLocmaf) {
+    let content_protection_ref_ids = if matches!(cmsf_scope, CmsfFieldScope::Read) {
         validate_content_protection_ref_ids_not_empty(
             &name,
             content_protection_ref_ids.as_deref(),
@@ -5597,11 +5832,22 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
     } else {
         None
     };
-    // draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) / §5.2.5: loc の
-    // streamMapping は group / object のみ。他の packaging では未知キーとして無視する。
+    // draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): cmaf の track だけで読む
+    // emsg の空配列と重複を検証する。cmaf 以外は decode_common_track_fields が値を
+    // 読んでいないため None のままとなる。
+    let emsg = if matches!(emsg_scope, CmsfFieldScope::Read) {
+        validate_cmsf_emsg(&name, emsg.as_deref())?;
+        emsg
+    } else {
+        None
+    };
+    // draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) /
+    // draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) / §3.7.3 (Packaging metadata):
+    // loc と cmaf の streamMapping は group / object のみ。他の packaging では未知キーと
+    // して無視する。
     // clone / update の継承後は validate_full_track が同じ検査を行う。
-    if matches!(packaging, MsfPackaging::Loc) {
-        validate_loc_stream_mapping(packaging_metadata.as_deref())?;
+    if matches!(packaging, MsfPackaging::Loc | MsfPackaging::Cmaf) {
+        validate_stream_mapping(packaging_metadata.as_deref())?;
     }
     // draft-ietf-moq-transport-23 §8.7: Full Track Name の長さ制限
     let parsed_namespace = match namespace.as_deref() {
@@ -5625,10 +5871,10 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
     // この仕様は将来変更される可能性がある。
     let is_live: bool = val.to_member("isLive")?.required()?.try_into()?;
 
-    // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): "Content protection
+    // draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): "Content protection
     // information MUST NOT be duplicated at the track level"。cmaf / locmaf 以外の
     // track では CMSF のフィールドを解釈しないため、未知フィールドとして無視する。
-    if matches!(cmsf_scope, CmsfFieldScope::CmafOrLocmaf) {
+    if matches!(cmsf_scope, CmsfFieldScope::Read) {
         reject_track_level_content_protections(val)?;
     }
 
@@ -5760,7 +6006,9 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
         max_grp_sap_starting_type,
         max_obj_sap_starting_type,
         content_protection_ref_ids,
+        emsg,
     };
+    validate_cmsf_sap_timeline_track(&track)?;
     validate_media_track_fields(&track)?;
     Ok(track)
 }
@@ -5774,6 +6022,22 @@ fn decode_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfTrack, MessageEr
 /// Base64 (RFC 4648 §4) としてデコードできるかを検証する
 fn base64_decode(value: &str) -> Result<Vec<u8>, base64ct::Error> {
     Base64::decode_vec(value)
+}
+
+/// initData の `track-property` / `object-property` が持つ property type を数値で返す
+///
+/// [`validate_init_data`] と同じ構文 (`0x` に続く 1〜16 桁の hex digit、2^62 - 1 以下) を
+/// 前提にする。inline の entry や構文違反の data では `None` を返す。
+fn init_data_property_type(entry: &MsfInitData) -> Option<u64> {
+    if matches!(entry.kind, MsfInitDataKind::Inline) {
+        return None;
+    }
+    let hex = entry.data.strip_prefix("0x")?;
+    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u64::from_str_radix(hex, 16).ok()?;
+    (value < (1_u64 << 62)).then_some(value)
 }
 
 fn validate_init_data(entry: &MsfInitData) -> Result<(), MessageError> {
@@ -5863,7 +6127,7 @@ fn decode_auth_info(val: nojson::RawJsonValue<'_, '_>) -> Result<Vec<MsfAuthInfo
     Ok(entries)
 }
 
-/// Content Protection エントリをデコードする (draft-ietf-moq-cmsf-01 §4.1.1)
+/// Content Protection エントリをデコードする (draft-ietf-moq-cmsf-02 §5.2.1)
 fn decode_content_protection(
     val: nojson::RawJsonValue<'_, '_>,
 ) -> Result<CmsfContentProtection, MessageError> {
@@ -5885,7 +6149,7 @@ fn decode_content_protection(
     })
 }
 
-/// DRM システム記述をデコードする (draft-ietf-moq-cmsf-01 §4.1.1.4)
+/// DRM システム記述をデコードする (draft-ietf-moq-cmsf-02 §5.2.1.4)
 fn decode_cmsf_drm_system(
     val: nojson::RawJsonValue<'_, '_>,
 ) -> Result<CmsfDrmSystem, MessageError> {
@@ -5914,7 +6178,7 @@ fn decode_cmsf_drm_url(val: nojson::RawJsonValue<'_, '_>) -> Result<CmsfDrmUrl, 
     Ok(CmsfDrmUrl { url, kind })
 }
 
-/// UUID の `8-4-4-4-12` 表記かを検証する (draft-ietf-moq-cmsf-01 §4.1.1.2 / §4.1.1.4.1)
+/// UUID の `8-4-4-4-12` 表記かを検証する (draft-ietf-moq-cmsf-02 §5.2.1.2 / §5.2.1.4.1)
 ///
 /// 大文字小文字は問わない。CMSF は表記の大小を定めていないためである。
 fn validate_uuid(value: &str) -> Result<(), MessageError> {
@@ -5932,7 +6196,7 @@ fn validate_uuid(value: &str) -> Result<(), MessageError> {
     Ok(())
 }
 
-/// track-level の `contentProtections` を拒否する (draft-ietf-moq-cmsf-01 §4.1.1)
+/// track-level の `contentProtections` を拒否する (draft-ietf-moq-cmsf-02 §5.2.1)
 ///
 /// "Content protection information MUST NOT be duplicated at the track level" による。
 /// cmaf / locmaf 以外の track では呼ばない (未知フィールドとして無視する)。
@@ -5963,7 +6227,7 @@ fn reject_content_protection_ref_ids_when_not_cmaf_or_locmaf(
     Ok(())
 }
 
-/// `contentProtectionRefIDs` が空配列でないことを検証する (draft-ietf-moq-cmsf-01 §4.1.2)
+/// `contentProtectionRefIDs` が空配列でないことを検証する (draft-ietf-moq-cmsf-02 §5.2.2)
 ///
 /// 空配列は「暗号化されているが、どの Content Protection entry も参照しない」状態に
 /// なる。ライセンスを取得する手がかりがないため拒否する。
@@ -5979,11 +6243,75 @@ fn validate_content_protection_ref_ids_not_empty(
     Ok(())
 }
 
-/// Content Protection エントリ列を検証する (draft-ietf-moq-cmsf-01 §4.1.1)
+/// `emsg` の内容を検証する (draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages))
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.3 (Scheme) の許容値、§4.1.1.2 (Default KIDs) の必須と
-/// UUID 表記、§4.1.1.4.1 (System ID) の UUID 表記、§4.1.1.4.5 (PSSH) の Base64、
-/// §4.1.1.4.3 (Certificate URL) の FairPlay での必須を検証する。
+/// - 値がある場合は空配列でないこと
+/// - 同じ `schemeIdUri` と `value` の entry が重複しないこと
+/// - 値を持たない entry と、同じ `schemeIdUri` を持つ別の entry を組み合わせないこと
+///
+/// 値を持たない entry は同じ scheme の任意の値に一致するため、値あり entry と並べると
+/// 宣言が重複する。
+fn validate_cmsf_emsg(track_name: &str, entries: Option<&[CmsfEmsg]>) -> Result<(), MessageError> {
+    let Some(entries) = entries else {
+        return Ok(());
+    };
+    if entries.is_empty() {
+        return Err(MessageError::InvalidCatalog(format!(
+            "track '{track_name}' emsg MUST NOT be an empty array"
+        )));
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        for earlier in &entries[..index] {
+            if earlier.scheme_id_uri != entry.scheme_id_uri {
+                continue;
+            }
+            if earlier.value.is_none() || entry.value.is_none() || earlier.value == entry.value {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "track '{track_name}' emsg MUST NOT contain overlapping entries for schemeIdUri '{}'",
+                    entry.scheme_id_uri
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// cmaf 以外の track に `emsg` があることを拒否する
+fn reject_emsg_when_not_cmaf(
+    track_name: &str,
+    entries: Option<&[CmsfEmsg]>,
+) -> Result<(), MessageError> {
+    if entries.is_some() {
+        return Err(MessageError::InvalidCatalog(format!(
+            "track '{track_name}' MUST NOT have emsg unless packaging is 'cmaf'"
+        )));
+    }
+    Ok(())
+}
+
+/// CMSF の SAP Type timeline track の catalog 要件を検証する
+///
+/// draft-ietf-moq-cmsf-02 §3.8.2 (SAP Type timeline catalog requirements):
+/// `eventType` が [`CMSF_SAP_TYPE_EVENT_TYPE`] の track は、`depends` に対象の media track 名を
+/// ちょうど 1 つの String 要素で持たなければならない。renderGroup の参照は許さない。
+fn validate_cmsf_sap_timeline_track(track: &MsfTrack) -> Result<(), MessageError> {
+    if track.event_type.as_deref() != Some(CMSF_SAP_TYPE_EVENT_TYPE) {
+        return Ok(());
+    }
+    if matches!(track.depends.as_slice(), [MsfDependency::TrackName(_)]) {
+        return Ok(());
+    }
+    Err(MessageError::InvalidCatalog(format!(
+        "track '{}' with eventType '{}' MUST have depends containing exactly one media track name",
+        track.name, CMSF_SAP_TYPE_EVENT_TYPE
+    )))
+}
+
+/// Content Protection エントリ列を検証する (draft-ietf-moq-cmsf-02 §5.2.1)
+///
+/// draft-ietf-moq-cmsf-02 §5.2.1.3 (Scheme) の許容値、§5.2.1.2 (Default KIDs) の必須と
+/// UUID 表記、§5.2.1.4.1 (System ID) の UUID 表記、§5.2.1.4.5 (PSSH) の Base64、
+/// §5.2.1.4.3 (Certificate URL) の FairPlay での必須を検証する。
 fn validate_content_protections(entries: &[CmsfContentProtection]) -> Result<(), MessageError> {
     let mut seen: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
     for entry in entries {
@@ -6022,7 +6350,7 @@ fn validate_content_protections(entries: &[CmsfContentProtection]) -> Result<(),
                 ))
             })?;
         }
-        // draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): サーバー証明書を要求する
+        // draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL): サーバー証明書を要求する
         // DRM システムでは certURL が REQUIRED。CMSF は対象を "e.g." で示すだけなので、
         // 仕様が名指しする FairPlay だけを検査する。
         if entry
@@ -6077,7 +6405,27 @@ fn validate_content_protection_refs(
     Ok(())
 }
 
-/// `contentProtectionRefIDs` をデコードする (draft-ietf-moq-cmsf-01 §4.1.2)
+/// `emsg` をデコードする (draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages))
+///
+/// 配列でない値、object でない要素、`schemeIdUri` の欠如や文字列以外の値は reject する。
+/// 空配列や重複の禁止は呼び出し側が [`validate_cmsf_emsg`] で検証する。
+fn decode_emsg(val: nojson::RawJsonValue<'_, '_>) -> Result<Option<Vec<CmsfEmsg>>, MessageError> {
+    let Some(arr) = val.to_member("emsg")?.optional() else {
+        return Ok(None);
+    };
+    let mut entries = Vec::new();
+    for element in arr.to_array()? {
+        let scheme_id_uri: String = element.to_member("schemeIdUri")?.required()?.try_into()?;
+        let value: Option<String> = element.to_member("value")?.map(|v| v.try_into())?;
+        entries.push(CmsfEmsg {
+            scheme_id_uri,
+            value,
+        });
+    }
+    Ok(Some(entries))
+}
+
+/// `contentProtectionRefIDs` をデコードする (draft-ietf-moq-cmsf-02 §5.2.2)
 ///
 /// 配列でない値、文字列でない要素は reject する。空配列の扱いは呼び出し側が決める
 /// (完全カタログの cmaf / locmaf の track では拒否し、clone / update の断片では
@@ -6283,9 +6631,10 @@ fn decode_clone_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfCloneTrack
     };
 
     // clone / update の断片は packaging を省略でき、その場合は親が cmaf / locmaf か
-    // どうか分からないため値を保持する (CmsfFieldScope::PackagingUnknown)。
+    // どうか分からないため値を保持する (CmsfFieldScope::Defer)。
     let cmsf_scope = cmsf_field_scope(packaging.as_ref());
-    let f = decode_common_track_fields(val, cmsf_scope)?;
+    let emsg_scope = cmsf_emsg_scope(packaging.as_ref());
+    let f = decode_common_track_fields(val, cmsf_scope, emsg_scope)?;
     let CommonTrackFields {
         namespace,
         packaging_metadata,
@@ -6329,46 +6678,58 @@ fn decode_clone_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfCloneTrack
         max_grp_sap_starting_type,
         max_obj_sap_starting_type,
         content_protection_ref_ids,
+        emsg,
         parent_name: _,
         parent_namespace: _,
     } = f;
     let is_live: Option<bool> = val.to_member("isLive")?.map(bool::try_from)?;
 
-    // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): 値域は cmaf / locmaf と
+    // draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): 値域は cmaf / locmaf と
     // 明示された断片でだけ検証する (継承後の値は validate_full_track が見る)。
     let (max_grp_sap_starting_type, max_obj_sap_starting_type) = match cmsf_scope {
-        CmsfFieldScope::CmafOrLocmaf => {
+        CmsfFieldScope::Read => {
             validate_cmsf_sap_starting_type_ranges(
                 max_grp_sap_starting_type,
                 max_obj_sap_starting_type,
             )?;
             (max_grp_sap_starting_type, max_obj_sap_starting_type)
         }
-        CmsfFieldScope::NotCmafOrLocmaf => (None, None),
-        CmsfFieldScope::PackagingUnknown => (max_grp_sap_starting_type, max_obj_sap_starting_type),
+        CmsfFieldScope::Ignore => (None, None),
+        CmsfFieldScope::Defer => (max_grp_sap_starting_type, max_obj_sap_starting_type),
     };
 
-    // draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): packaging を
+    // draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): packaging を
     // 省略した断片は親の packaging を知らないため、継承の解決後まで判断を保留する。
     // cmaf / locmaf と明示した断片の空配列はここで拒否し、それ以外と明示した断片では捨てる。
     let content_protection_ref_ids = match cmsf_scope {
-        CmsfFieldScope::CmafOrLocmaf => {
+        CmsfFieldScope::Read => {
             validate_content_protection_ref_ids_not_empty(
                 &name,
                 content_protection_ref_ids.as_deref(),
             )?;
             content_protection_ref_ids
         }
-        CmsfFieldScope::NotCmafOrLocmaf => None,
-        CmsfFieldScope::PackagingUnknown => content_protection_ref_ids,
+        CmsfFieldScope::Ignore => None,
+        CmsfFieldScope::Defer => content_protection_ref_ids,
     };
-    // draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): track-level の複製を拒否する。
+    // draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): packaging を cmaf と
+    // 明示した断片は内容を検証し、cmaf 以外と明示した断片は値を捨てる。packaging を
+    // 省略した断片は継承の解決後まで判断を保留する。
+    let emsg = match emsg_scope {
+        CmsfFieldScope::Read => {
+            validate_cmsf_emsg(&name, emsg.as_deref())?;
+            emsg
+        }
+        CmsfFieldScope::Ignore => None,
+        CmsfFieldScope::Defer => emsg,
+    };
+    // draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): track-level の複製を拒否する。
     // packaging を省略した断片 (PackagingUnknown) も断片の時点で拒否する。この key は
     // 本実装が理解する root field であり、MSF-02 §5 の MUST ignore とは衝突しない。
     // 継承解決後まで存在を保持するには公開型にフィールドを足す必要があり、その用途が
     // ないためである。packaging を明示して cmaf / locmaf 以外とした断片では、他の CMSF
     // フィールドと同じく未知フィールドとして無視する。
-    if !matches!(cmsf_scope, CmsfFieldScope::NotCmafOrLocmaf) {
+    if !matches!(cmsf_scope, CmsfFieldScope::Ignore) {
         reject_track_level_content_protections(val)?;
     }
 
@@ -6473,6 +6834,7 @@ fn decode_clone_track(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfCloneTrack
         max_grp_sap_starting_type,
         max_obj_sap_starting_type,
         content_protection_ref_ids,
+        emsg,
     })
 }
 

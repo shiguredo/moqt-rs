@@ -558,7 +558,7 @@ fn delta_clone_to_locmaf_inherits_init_ref() {
 
 #[test]
 fn locmaf_catalog_roundtrip_with_sap_starting_types() {
-    // draft-ietf-moq-cmsf-01 §3.5.2 / draft-einarsson-moq-locmaf-02 §5:
+    // draft-ietf-moq-cmsf-02 §3.7.4 / draft-einarsson-moq-locmaf-02 §5:
     // locmaf の track でも maxGrpSapStartingType / maxObjSapStartingType を往復できること
     let mut track = locmaf_track("v", "i1");
     track.max_grp_sap_starting_type = Some(2);
@@ -580,7 +580,7 @@ fn locmaf_catalog_roundtrip_with_sap_starting_types() {
 
 #[test]
 fn locmaf_sap_starting_type_out_of_range_rejected_on_decode() {
-    // draft-ietf-moq-cmsf-01 §3.4 / §3.5.2: locmaf でも値域は cmaf と同じ規則で検証する
+    // draft-ietf-moq-cmsf-02 §3.4 / §3.7.4: locmaf でも値域は cmaf と同じ規則で検証する
     // (maxGrpSapStartingType は 1〜2、maxObjSapStartingType は 1 以上)
     for (field, value) in [
         ("maxGrpSapStartingType", "0"),
@@ -608,7 +608,7 @@ fn locmaf_sap_starting_type_out_of_range_rejected_on_decode() {
 
 #[test]
 fn locmaf_sap_starting_type_order_rejected_on_decode() {
-    // draft-ietf-moq-cmsf-01 §3.5.2: Group 先頭の Object は track の Object の一部なので、
+    // draft-ietf-moq-cmsf-02 §3.7.4: Group 先頭の Object は track の Object の一部なので、
     // maxObjSapStartingType は maxGrpSapStartingType を下回らない。locmaf でも同じ規則
     let json = br#"{
             "version": "draft-02",
@@ -641,7 +641,7 @@ fn locmaf_sap_starting_type_with_wrong_type_rejected_on_decode() {
 
 #[test]
 fn locmaf_sap_starting_type_violations_rejected_on_encode() {
-    // draft-ietf-moq-cmsf-01 §3.5.2: 手組みの locmaf の track でも値を検証すること
+    // draft-ietf-moq-cmsf-02 §3.7.4: 手組みの locmaf の track でも値を検証すること
     // 値域違反
     let mut out_of_range = locmaf_track("v", "i1");
     out_of_range.max_grp_sap_starting_type = Some(3);
@@ -782,7 +782,7 @@ fn locmaf_update_fragment_with_explicit_version_accepted_on_encode() {
 #[test]
 fn locmaf_clone_fragment_with_out_of_range_sap_starting_type_rejected_on_encode() {
     // cmaf / locmaf と明示した clone 断片の SAP starting type は encode 時にも値域を
-    // 検査する (§3.5.2.1)。
+    // 検査する (§3.7.4.1)。
     let mut fragment = MsfCloneTrack::new("v2".to_string(), "v".to_string());
     fragment.packaging = Some(MsfPackaging::Locmaf);
     fragment.packaging_metadata = Some("version=0.4".to_string());

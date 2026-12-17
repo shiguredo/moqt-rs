@@ -1,6 +1,6 @@
 //! moq-sub の CMAF Header 解析と LOCMAF / cmaf の受信
 //!
-//! draft-einarsson-moq-locmaf-02 と draft-ietf-moq-cmsf-01 の CMAF Header の解析と、
+//! draft-einarsson-moq-locmaf-02 と draft-ietf-moq-cmsf-02 の CMAF Header の解析と、
 //! Object から sample を取り出す処理を担う。MOQT の受信やデコードは呼び出し側 (pipeline) が
 //! 行い、本モジュールは Sans I/O の純粋な処理と、初期化済み demuxer の保持だけを行う。
 //!
@@ -8,7 +8,7 @@
 //! - LOCMAF Object を [`LocmafGroupReceiver`] で CMAF chunk に戻し、
 //!   `Fmp4SegmentDemuxer` で sample を取り出す (§7 / §9 / §15)
 //! - cmaf の Object payload を [`parse_cmaf_object`] で moof + mdat の組に分割し、
-//!   `Fmp4SegmentDemuxer` で sample を取り出す (CMSF-01 §3.3 / §3.4)。moof より前の
+//!   `Fmp4SegmentDemuxer` で sample を取り出す (CMSF-02 §3.3 / §3.4)。moof より前の
 //!   prft を解析し、media time と壁時計の対応を組ごとに返す (ISO/IEC 14496-12:2022 §8.16.5)
 //! - prft の対応で sample の時刻を壁時計へ換算する ([`CmafPrftState`])
 //! - decode time をマイクロ秒へ換算する (§16)
@@ -62,7 +62,7 @@ impl std::error::Error for CmafTrackError {}
 
 /// CMAF の track 1 本 (locmaf / cmaf) を再構成するための情報
 ///
-/// draft-einarsson-moq-locmaf-02 §6 / draft-ietf-moq-cmsf-01 §3.1: CMAF Header から取り出した
+/// draft-einarsson-moq-locmaf-02 §6 / draft-ietf-moq-cmsf-02 §3.1: CMAF Header から取り出した
 /// 再構成の既定値、初期化済みの demuxer、sample entry、デコーダに渡す codec 設定を保持する。
 /// stream ごとの task は [`Fmp4SegmentDemuxer`] を clone して使い、デコード順に sample を
 /// 取り出す。
@@ -115,7 +115,7 @@ impl CmafTrack {
     ///
     /// `true` の track はデコーダを初期化できないため復号して再生しない。録画は
     /// 暗号化された sample と sample entry をそのまま引き継ぐため続けられる
-    /// (draft-ietf-moq-cmsf-01 §4.2)。
+    /// (draft-ietf-moq-cmsf-02 §5.3)。
     pub(crate) fn lacks_video_decoder_config(&self) -> bool {
         self.video_config_unavailable
     }
@@ -222,7 +222,7 @@ impl LocmafUnsupportedTrack {
 ///
 /// 保護された track (`Encv` / `Enca`) は `sinf` の `schm` と `schi.tenc` から
 /// [`LocmafTrackDefaults::tenc`] を組み立てる。`frma` が指す元の sample entry の 4CC で
-/// catalog の codec と照合する (draft-ietf-moq-cmsf-01 §4.2)。
+/// catalog の codec と照合する (draft-ietf-moq-cmsf-02 §5.3)。
 pub(crate) fn decode_cmaf_init_segment(
     bytes: &[u8],
     role: TrackRole,
@@ -519,7 +519,7 @@ fn extract_video_codec_configuration(
         SampleEntry::Encv(entry) => {
             // 保護された sample entry は内側の codec を `frma` から判定する
             // (ISO/IEC 14496-12:2022 §8.12.1 / §8.12.3 (frma) /
-            // draft-ietf-moq-cmsf-01 §4.2)。
+            // draft-ietf-moq-cmsf-02 §5.3)。
             let inner = protected_inner_codec(TrackRole::Video, &entry.sinf_box, track_id)?;
             if !catalog_codec_matches(&inner, codec) {
                 return Err(codec_mismatch(
@@ -541,7 +541,7 @@ fn extract_video_codec_configuration(
 ///
 /// 保護された sample entry の子ボックスの並びは保護されていない sample entry と同じであり、
 /// avcC / hvcC は `unknown_boxes` に入る (ISO/IEC 14496-12:2022 §8.12.1 /
-/// draft-ietf-moq-cmsf-01 §4.2)。`hev1` はパラメータセットを in-band のみで運べるため、
+/// draft-ietf-moq-cmsf-02 §5.3)。`hev1` はパラメータセットを in-band のみで運べるため、
 /// avcC / hvcC が無い入力やパラメータセットを持たない入力は仕様上許容される
 /// (ISO/IEC 14496-15:2022 §8.4.1)。この場合は起動を失敗させず、復号して再生するときだけ
 /// codec 設定を要求する ([`CmafTrack::lacks_video_decoder_config`] を参照)。
@@ -649,7 +649,7 @@ fn extract_audio_codec_configuration(
 
 /// 保護された sample entry の `frma` が指す元の codec の 4CC を返す
 ///
-/// draft-ietf-moq-cmsf-01 §4.2 / ISO/IEC 14496-12:2022 §8.12.1 / §8.12.3 (frma):
+/// draft-ietf-moq-cmsf-02 §5.3 / ISO/IEC 14496-12:2022 §8.12.1 / §8.12.3 (frma):
 /// 保護された sample entry は `sinf` の `frma` に保護される前の sample entry の 4CC を
 /// 持つ。role に対応しない 4CC は受け付けない。
 fn protected_inner_codec(
@@ -704,7 +704,7 @@ fn catalog_codec_matches(inner: &[u8; 4], codec: &str) -> bool {
 ///
 /// 平文の sample entry と、`tenc.default_isProtected` が 0 の sample entry は `None` を
 /// 返す。保護の有無はカタログの `contentProtectionRefIDs` と突き合わせて呼び出し側が
-/// 判定する (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。
+/// 判定する (draft-ietf-moq-cmsf-02 §5.2.2 / §5.3)。
 ///
 /// # Errors
 ///
@@ -1273,7 +1273,7 @@ impl LocmafGroupReceiverSet {
 
 /// cmaf の track で 1 本の受信経路が使う Object の解析状態
 ///
-/// draft-ietf-moq-cmsf-01 §3.3: cmaf の Object payload は CMAF chunk (moof + mdat) の列である。
+/// draft-ietf-moq-cmsf-02 §3.3: cmaf の Object payload は CMAF chunk (moof + mdat) の列である。
 /// LOCMAF と違い Object 間の参照状態を持たないため、初期化済みの demuxer だけを保持する。
 /// stream や datagram の受信ごとに 1 つ作り、[`Self::accept_object`] へ Object を順に渡す。
 pub(crate) struct CmafObjectReceiver {
@@ -1299,7 +1299,7 @@ impl CmafObjectReceiver {
     ///
     /// 戻り値は [`CmafObjectOutcome`] の 3 通りである。`object_id` は Group 内の
     /// Object ID であり、Group の先頭 Object (Object ID 0) の keyframe 検査に使う
-    /// (draft-ietf-moq-cmsf-01 §3.4)。
+    /// (draft-ietf-moq-cmsf-02 §3.4)。
     pub(crate) fn accept_object(&mut self, object_id: u64, payload: &[u8]) -> CmafObjectOutcome {
         parse_cmaf_object(&self.track, &mut self.demuxer, object_id, payload)
     }
@@ -1307,7 +1307,7 @@ impl CmafObjectReceiver {
 
 /// cmaf の Object payload を moof + mdat の組へ分割し、demux した sample を返す
 ///
-/// draft-ietf-moq-cmsf-01 §3.3 は 1 Object に複数の CMAF Chunk を許すが、
+/// draft-ietf-moq-cmsf-02 §3.3 は 1 Object に複数の CMAF Chunk を許すが、
 /// [`Fmp4SegmentDemuxer::handle_media_segment`] は 1 回の呼び出しで 1 組しか処理できない。
 /// そのためトップレベルの box の境界で分割し、組ごとに demux する。`moof` の前にある box
 /// (`prft` など) は、直後の組に含めて渡す。
@@ -1357,7 +1357,7 @@ pub(crate) fn parse_cmaf_object(
         };
         // demuxer は init segment で読み飛ばしたトラックの traf を、エラーにせず無視する。
         // そのため demux の結果だけでは「1 つの Object が単一の track だけを運ぶ」ことを
-        // 確かめられない。moof の traf の track_ID を直接照合する (CMSF-01 §3.3)
+        // 確かめられない。moof の traf の track_ID を直接照合する (CMSF-02 §3.3)
         if let Err(e) = check_segment_track_ids(segment, moof_offset, track.track_id()) {
             tracing::warn!("Discarding a cmaf object: {e}");
             return CmafObjectOutcome::Dropped;
@@ -1413,7 +1413,7 @@ pub(crate) fn parse_cmaf_object(
     }) {
         return CmafObjectOutcome::UnsupportedCompositionOffset;
     }
-    // Group の先頭 Object はキーフレームから始まらなければならない (CMSF-01 §3.4)。
+    // Group の先頭 Object はキーフレームから始まらなければならない (CMSF-02 §3.4)。
     // 2 つ目以降の Object は sample の keyframe をそのまま使う
     if object_id == 0
         && !segments_out
@@ -1437,7 +1437,7 @@ pub(crate) fn parse_cmaf_object(
 ///
 /// - 長さや version が ISO/IEC 14496-12:2022 §8.16.5 の構造に合わない
 /// - reference_track_ID が、init segment の media trak の track_ID と一致しない。cmaf の
-///   Object は単一の track だけを運ぶため (draft-ietf-moq-cmsf-01 §3.3)、他の track を指す
+///   Object は単一の track だけを運ぶため (draft-ietf-moq-cmsf-02 §3.3)、他の track を指す
 ///   prft はこの組の sample の対応を表さない
 /// - flags が live capture の時刻を表す値ではない (§8.16.5.1)。prft は「この track の tfdt は
 ///   壁時計である」という印として使うため、UTC に揃わない時刻を運ぶ prft は印にならない
@@ -1570,7 +1570,7 @@ fn split_media_segments(payload: &[u8]) -> Result<Vec<std::ops::Range<usize>>, C
 
 /// 1 組の CMAF chunk の traf がすべて同じ track_ID を指すことを確かめる
 ///
-/// CMSF-01 §3.3: cmaf の Object は単一の track だけを運ぶ。`Fmp4SegmentDemuxer` は init
+/// CMSF-02 §3.3: cmaf の Object は単一の track だけを運ぶ。`Fmp4SegmentDemuxer` は init
 /// segment で読み飛ばしたトラックの traf を黙って捨てるため、track の一致は moof を直接
 /// 読んで確かめる。traf の数は問わない (1 つの moof に同じトラックの traf を複数置くことを
 /// ISO/IEC 14496-12 が認めているため)。
@@ -1805,7 +1805,7 @@ pub(crate) mod test_support {
 
     /// テストで使う Widevine の system ID
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID) の Table 4 の値である。
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.1 (System ID) の Table 12 の値である。
     pub(crate) const WIDEVINE_SYSTEM_ID: [u8; 16] = [
         0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21,
         0xed,
@@ -1813,7 +1813,7 @@ pub(crate) mod test_support {
 
     /// テストで使う PlayReady の system ID
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID) の Table 4 の値である。
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.1 (System ID) の Table 12 の値である。
     pub(crate) const PLAYREADY_SYSTEM_ID: [u8; 16] = [
         0x9a, 0x04, 0xf0, 0x79, 0x98, 0x40, 0x42, 0x86, 0xab, 0x92, 0xe6, 0x5b, 0xe0, 0x88, 0x5f,
         0x95,
@@ -1908,7 +1908,7 @@ pub(crate) mod test_support {
     /// テストで使う保護された avc1 の sample entry を作る
     ///
     /// 保護された sample entry は内側の codec の設定を子ボックスに持つ
-    /// (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-01 §4.2)。
+    /// (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-02 §5.3)。
     pub(crate) fn protected_avc1_sample_entry(
         scheme_type: [u8; 4],
         tenc_box: TencBox,
@@ -3087,7 +3087,7 @@ mod cmaf_object_tests {
 
     /// 複数の CMAF Chunk を持つ Object を分割して demux できること
     ///
-    /// draft-ietf-moq-cmsf-01 §3.3 は 1 Object に複数の CMAF Chunk を許す。`Fmp4SegmentDemuxer`
+    /// draft-ietf-moq-cmsf-02 §3.3 は 1 Object に複数の CMAF Chunk を許す。`Fmp4SegmentDemuxer`
     /// は 1 回に 1 組しか処理できないため、呼び出し側が box の境界で分割する。
     #[test]
     fn multiple_chunks_are_split_and_demuxed() {
@@ -3185,7 +3185,7 @@ mod cmaf_object_tests {
 
     /// moof + mdat の組を持たない Object を破棄すること
     ///
-    /// CMSF-01 §3.3: cmaf の Object は 1 つ以上の CMAF Chunk を含む。空の Object と、
+    /// CMSF-02 §3.3: cmaf の Object は 1 つ以上の CMAF Chunk を含む。空の Object と、
     /// moof だけを持つ (mdat が無い) Object はどちらも破棄する。
     #[test]
     fn object_without_a_moof_mdat_pair_is_dropped() {
@@ -3215,7 +3215,7 @@ mod cmaf_object_tests {
 
     /// media trak 以外の track_ID の traf を含む Object を破棄すること
     ///
-    /// CMSF-01 §3.3: cmaf の Object は単一の track だけを運ぶ。`Fmp4SegmentDemuxer` は init
+    /// CMSF-02 §3.3: cmaf の Object は単一の track だけを運ぶ。`Fmp4SegmentDemuxer` は init
     /// segment で読み飛ばしたトラックの traf を黙って捨てるため、moof の traf を直接照合する。
     /// traf の数は問わない (同じトラックの traf を複数置ける)。
     #[test]
@@ -3250,7 +3250,7 @@ mod cmaf_object_tests {
 
     /// Group の先頭 Object の先頭 sample がキーフレームでなければ破棄すること
     ///
-    /// CMSF-01 §3.4: Group の先頭 Object はキーフレーム (SAP type 1 / 2) から始まる。
+    /// CMSF-02 §3.4: Group の先頭 Object はキーフレーム (SAP type 1 / 2) から始まる。
     #[test]
     fn group_leading_object_without_a_keyframe_is_dropped() {
         let entry = vp8_sample_entry();
@@ -3299,7 +3299,7 @@ mod cmaf_object_tests {
 
     /// 1 Object に複数の sample があるとき、sample ごとの DTS を返すこと
     ///
-    /// CMSF-01 §3.3 は 1 Object に複数の sample を許す。`Fmp4SegmentMuxer` に複数の `Sample` を
+    /// CMSF-02 §3.3 は 1 Object に複数の sample を許す。`Fmp4SegmentMuxer` に複数の `Sample` を
     /// 渡して 1 つの moof に複数 sample を持つ Object を組み、sample ごとの decode time を
     /// 確かめる。
     #[test]
@@ -3588,7 +3588,7 @@ mod protected_tests {
     ///
     /// draft-einarsson-moq-locmaf-02 §13.1: 保護スキームは `tenc.default_isProtected` と
     /// `schm.scheme_type` で示し、両方を CMAF Header に置く。内側の codec は `frma` から
-    /// 判定する (draft-ietf-moq-cmsf-01 §4.2)。VP8 の catalog codec は登録名 `vp8` で、
+    /// 判定する (draft-ietf-moq-cmsf-02 §5.3)。VP8 の catalog codec は登録名 `vp8` で、
     /// `frma` は fourcc の `vp08` であるため、この 2 つの表記を同一視する。
     #[test]
     fn protected_init_segment_yields_tenc_defaults() {
@@ -3656,7 +3656,7 @@ mod protected_tests {
     ///
     /// 保護された track を復号して再生するデコーダは、保護されていない track と同じ avcC を
     /// 要求する。`encv` の子ボックスの並びは保護されていない sample entry と同じである
-    /// (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-01 §4.2)。
+    /// (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-02 §5.3)。
     #[test]
     fn protected_avc1_sample_entry_yields_the_avcc_record() {
         let entry = protected_avc1_sample_entry(*b"cenc", tenc_box(8, None, None));
@@ -3901,7 +3901,7 @@ mod protected_tests {
 
     /// 保護された音声の sample entry を受け付けること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.2: 保護された track の init data は `sinf` / `schm` /
+    /// draft-ietf-moq-cmsf-02 §5.3: 保護された track の init data は `sinf` / `schm` /
     /// `schi` / `tenc` を含む。音声は `enca` になり、内側の codec は `frma` から判定する。
     #[test]
     fn protected_audio_entry_is_accepted() {
@@ -3943,7 +3943,7 @@ mod protected_tests {
 
     /// `frma` の codec が catalog の codec と一致しない入力を拒否すること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.2 / ISO/IEC 14496-12:2022 §8.12.1 / §8.12.3 (frma):
+    /// draft-ietf-moq-cmsf-02 §5.3 / ISO/IEC 14496-12:2022 §8.12.1 / §8.12.3 (frma):
     /// 保護された sample entry の内側の codec は `frma` が指す。
     #[test]
     fn protected_init_segment_rejects_a_codec_mismatch() {

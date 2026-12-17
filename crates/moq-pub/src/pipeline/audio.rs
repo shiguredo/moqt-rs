@@ -786,7 +786,7 @@ pub(super) async fn send_audio_object(
     let (_audio_handle, _audio_data_plane) =
         publish_sink(audio_publish_target.as_ref(), handle, data_plane);
     // cmaf の Object は Subgroup 0 に置く (draft-ietf-moq-msf-02 §6)。音声も datagram を
-    // 使わず subgroup で送り、Properties を載せない (draft-ietf-moq-cmsf-01 §3.3)
+    // 使わず subgroup で送り、Properties を載せない (draft-ietf-moq-cmsf-02 §3.3)
     let has_properties = !is_deferred_packaging(config.packaging);
     if config.audio_datagram && has_properties {
         return send_audio_datagram(

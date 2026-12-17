@@ -1448,8 +1448,8 @@ fn prepare_catalog_tracks_adds_clearkey_content_protection() {
     );
     assert_eq!(entry.scheme, CmsfScheme::Cenc, "scheme が cenc であること");
     assert_eq!(
-        entry.drm_system.system_id, "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
-        "systemID が ClearKey であること"
+        entry.drm_system.system_id, "e2719d58-a985-b3c9-781a-b030af78d30e",
+        "systemID が DASH-IF Clear Key の値であること"
     );
     assert!(
         entry.drm_system.pssh.is_some(),
@@ -2276,7 +2276,7 @@ mod catalog_rebuild_tests {
 
     /// CatalogContext が保持した Content Protection をカタログへ渡すこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections) / §4.1.2 (Content Protection
+    /// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections) / §5.2.2 (Content Protection
     /// Reference IDs): 保護の情報は root にだけ置き、track は refID で参照する。
     /// GOAWAY 移行後の再構築でも同じ値を渡せるよう、CatalogContext から
     /// `build_catalog_json` へ渡ることを固定する。
@@ -2364,11 +2364,13 @@ mod catalog_rebuild_tests {
     }
 
     /// cmaf のカタログが track ごとの inline の initDataList entry と 1 対 1 の initRef を
-    /// 持ち、packagingMetadata と object-property の entry を載せないこと
+    /// 持ち、映像に streamMapping を載せ、object-property の entry を載せないこと
     ///
-    /// draft-ietf-moq-cmsf-01 §3.1 (Initialization headers): cmaf の track は initRef を
-    /// 必須とし、参照先の entry の type は inline でなければならない。§3.5.1 は
-    /// packagingMetadata を定めない。cmaf の Object は LOC property を載せず、Video Config /
+    /// draft-ietf-moq-cmsf-02 §3.1 (Initialization headers): cmaf の track は initRef を
+    /// 必須とし、参照先の entry は inline または track-property である。この publisher は
+    /// inline を使う。§3.5 (Stream mapping) / §3.7.3 (Packaging metadata): 映像 track は
+    /// streamMapping を packagingMetadata に載せ、音声 track は既定の group のまま
+    /// packagingMetadata を載せない。cmaf の Object は LOC property を載せず、Video Config /
     /// Audio Config を Object property で送らないため、draft-ietf-moq-msf-02 §12.2 の
     /// object-property の entry も持たない。
     ///
@@ -2397,7 +2399,7 @@ mod catalog_rebuild_tests {
                 fps: Some(30),
                 bitrate: 200,
                 max_group_duration_ms: Some(2_000),
-                stream_mapping: StreamMapping::Group,
+                stream_mapping: StreamMapping::Object,
                 // cmaf は Object に Video Config を載せないため、真でも entry を作らない
                 video_config_in_objects: true,
                 content_protection_ref_ids: None,
@@ -2435,16 +2437,30 @@ mod catalog_rebuild_tests {
                     track.name
                 );
                 assert!(
-                    track.packaging_metadata.is_none(),
-                    "cmaf は packagingMetadata を載せないこと: {}",
-                    track.name
-                );
-                assert!(
                     track.content_protection_ref_ids.is_none(),
                     "保護されていない cmaf の track は contentProtectionRefIDs を持たないこと: {}",
                     track.name
                 );
             }
+            let video = catalog
+                .tracks
+                .iter()
+                .find(|track| track.name == "video")
+                .expect("映像 track があること");
+            assert_eq!(
+                video.packaging_metadata.as_deref(),
+                Some("streamMapping=object"),
+                "cmaf の映像 track は選択した streamMapping を載せること"
+            );
+            let audio = catalog
+                .tracks
+                .iter()
+                .find(|track| track.name == "audio")
+                .expect("音声 track があること");
+            assert!(
+                audio.packaging_metadata.is_none(),
+                "cmaf の音声 track は既定の group として packagingMetadata を載せないこと"
+            );
             // track の initRef と entry が 1 対 1 に対応すること
             let track_init_refs: Vec<&str> = catalog
                 .tracks
@@ -2496,8 +2512,8 @@ mod catalog_rebuild_tests {
                 "cmaf は object-property の entry を載せないこと: {text}"
             );
             assert!(
-                !text.contains("packagingMetadata"),
-                "cmaf は packagingMetadata を載せないこと: {text}"
+                text.contains(r#""packagingMetadata":"streamMapping=object""#),
+                "cmaf の映像 track に streamMapping=object が出力されること: {text}"
             );
         }
     }

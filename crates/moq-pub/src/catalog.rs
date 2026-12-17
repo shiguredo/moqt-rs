@@ -46,7 +46,7 @@ pub struct CatalogParams<'a> {
     pub cat_tokens: &'a [Vec<u8>],
     /// カタログ root に載せる Content Protection
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): 保護された track を持つ配信は、
+    /// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): 保護された track を持つ配信は、
     /// root の配列に DRM システムごとの entry を載せる。平文の配信では空。
     pub content_protections: &'a [CmsfContentProtection],
     pub video: Option<VideoTrackParams<'a>>,
@@ -100,7 +100,7 @@ pub async fn send_catalog(params: CatalogParams<'_>) -> Result<Vec<u8>> {
 
 /// 送信するカタログのログを出す
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.2〜§4.1.1.4.5 の `laURL` / `certURL` / `pssh` と、
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.2〜§5.2.1.4.5 の `laURL` / `certURL` / `pssh` と、
 /// draft-ietf-moq-msf-02 §5.2.42 の authInfo は認証トークンを含み得る。値をログへ反射
 /// させず、カタログ JSON のバイト長だけを残す。
 fn log_catalog_sent(catalog_json: &[u8]) {
@@ -403,7 +403,7 @@ mod tests {
 
     /// カタログの送信ログの helper が `certURL` / `laURL` / `pssh` の実値出さないこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2〜§4.1.1.4.5 の URL と PSSH は認証トークンを含み
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2〜§5.2.1.4.5 の URL と PSSH は認証トークンを含み
     /// 得るため、カタログ JSON 全体ではなくバイト長だけをログに残す。`send_catalog` は
     /// この helper だけを使ってログを出す。カタログ JSON 自体には実値が入ることも確かめ、
     /// ログ側だけが伏せていることを固定する。

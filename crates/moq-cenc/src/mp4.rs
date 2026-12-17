@@ -8,21 +8,23 @@ use shiguredo_mp4::{Decode, Encode};
 use crate::cenc::TrackEncryption;
 use crate::error::{Error, Result};
 
-/// ClearKey の system ID
+/// ClearKey の PSSH box に載せる W3C Common SystemID
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4 / §4.3 の Common System ID である。
-const CLEARKEY_SYSTEM_ID: [u8; 16] = [
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4 の Common SystemID である。
+/// ClearKey の DRM systemID (`e2719d58-a985-b3c9-781a-b030af78d30e`) とは別物であり、
+/// この値は PSSH 形式を識別する。
+const COMMON_SYSTEM_ID: [u8; 16] = [
     0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb, 0x4b,
 ];
 
 /// ClearKey の `pssh` を組み立てる
 ///
-/// draft-ietf-moq-cmsf-01 §4.3: version 1、Common System ID、KID リストを持つ。`data` は
-/// 空にする。
+/// draft-ietf-moq-cmsf-02 §5.4 (ClearKey content protection): version 1、Common SystemID、
+/// KID リストを持つ。`data` は空にする。
 pub fn clear_key_pssh(kid: [u8; 16]) -> PsshBox {
     PsshBox {
         version: 1,
-        system_id: CLEARKEY_SYSTEM_ID,
+        system_id: COMMON_SYSTEM_ID,
         kids: vec![kid],
         data: Vec::new(),
     }
@@ -481,10 +483,7 @@ mod tests {
     fn builds_clear_key_pssh() {
         let pssh = clear_key_pssh(TEST_KID);
         assert_eq!(pssh.version, 1, "version 1 であること");
-        assert_eq!(
-            pssh.system_id, CLEARKEY_SYSTEM_ID,
-            "system ID が一致すること"
-        );
+        assert_eq!(pssh.system_id, COMMON_SYSTEM_ID, "system ID が一致すること");
         assert_eq!(pssh.kids, vec![TEST_KID], "KID リストを持つこと");
         assert!(pssh.data.is_empty(), "data が空であること");
     }

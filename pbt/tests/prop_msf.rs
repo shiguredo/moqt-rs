@@ -1,11 +1,11 @@
 use pbt::common::test_runner;
 use shiguredo_moqt::locmaf::LOCMAF_VERSION;
 use shiguredo_moqt::msf::{
-    CmsfContentProtection, CmsfDrmSystem, CmsfDrmUrl, CmsfSapTypeRecord, CmsfScheme, MSF_VERSION,
-    MsfAccessibility, MsfAuthInfo, MsfBuffers, MsfCatalog, MsfCatalogDocument, MsfCloneTrack,
-    MsfCompression, MsfDeltaOperation, MsfDeltaUpdate, MsfDependency, MsfEventIndex,
+    CmsfContentProtection, CmsfDrmSystem, CmsfDrmUrl, CmsfEmsg, CmsfSapTypeRecord, CmsfScheme,
+    MSF_VERSION, MsfAccessibility, MsfAuthInfo, MsfBuffers, MsfCatalog, MsfCatalogDocument,
+    MsfCloneTrack, MsfCompression, MsfDeltaOperation, MsfDeltaUpdate, MsfDependency, MsfEventIndex,
     MsfEventTimeline, MsfEventTimelineEntry, MsfInitData, MsfInitDataKind, MsfMediaTimeline,
-    MsfMediaTimelineEntry, MsfPackaging, MsfRemoveTrack, MsfTemplate, MsfTrack,
+    MsfMediaTimelineEntry, MsfPackaging, MsfRemoveTrack, MsfTemplate, MsfTrack, StreamMapping,
     decode_event_timeline, decode_media_timeline, encode_event_timeline, encode_media_timeline,
     parse_catalog_namespace, serialize_catalog_namespace,
 };
@@ -82,7 +82,7 @@ fn sample_name(ctx: &mut noprop::TestCaseContext) -> String {
 /// MsfPackaging を生成する
 ///
 /// draft-ietf-moq-msf-02 §5.2.4 (Packaging): 許容値は loc / mediatimeline / eventtimeline / moqlog / moqmetrics / catalog
-/// draft-ietf-moq-cmsf-01 §3.5.1 (CMAF packaging type): cmaf を追加する
+/// draft-ietf-moq-cmsf-02 §3.7.1 (CMAF packaging type): cmaf を追加する
 /// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling) の Table 1: locmaf を追加する
 fn sample_packaging(ctx: &mut noprop::TestCaseContext) -> MsfPackaging {
     noprop::sample_choice(
@@ -107,6 +107,31 @@ fn sample_optional_u32(ctx: &mut noprop::TestCaseContext) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// cmaf の `emsg` を生成する (draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages))
+///
+/// 空配列と重複・重なりは decode / encode が拒否するため、schemeIdUri の異なる entry を
+/// 1〜3 個生成する。値は None / 空文字列 / 通常の文字列を混ぜる。
+fn sample_cmaf_emsg(ctx: &mut noprop::TestCaseContext) -> Option<Vec<CmsfEmsg>> {
+    if !noprop::sample_bool(ctx) {
+        return None;
+    }
+    let count = noprop::sample_usize_in(ctx, 1..=3);
+    let entries = (0..count)
+        .map(|index| {
+            let value = match noprop::sample_usize_in(ctx, 0..=2) {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(format!("v{index}")),
+            };
+            CmsfEmsg {
+                scheme_id_uri: format!("urn:example:{index}"),
+                value,
+            }
+        })
+        .collect();
+    Some(entries)
 }
 
 /// MsfBuffers を生成する (None:Some = 3:1 の重み)
@@ -279,6 +304,10 @@ fn sample_track(ctx: &mut noprop::TestCaseContext) -> MsfTrack {
     if matches!(t.role.as_deref(), Some("video" | "signlanguage")) {
         t.framerate = Some(30.0);
     }
+    // draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): cmaf の track だけで生成する
+    if matches!(packaging, MsfPackaging::Cmaf) {
+        t.emsg = sample_cmaf_emsg(ctx);
+    }
     // connectionURI は MOQT endpoint URI として検証されるため、有効な URI 形状を生成する
     // (JSON エスケープ要文字の頑健性は sample_catalog_namespace の field で担保)
     t.connection_uri = if noprop::sample_bool(ctx) {
@@ -300,7 +329,7 @@ fn sample_track(ctx: &mut noprop::TestCaseContext) -> MsfTrack {
     if t.role.as_deref() == Some("audiodescription") {
         t.lang = Some("en".to_string());
     }
-    // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): cmaf / locmaf の track でだけ
+    // draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): cmaf / locmaf の track でだけ
     // 生成する。locmaf の track は cmaf と同じ packaging に従うため同じフィールドが意味を
     // 持つ (draft-einarsson-moq-locmaf-02 §5)。cmaf / locmaf 以外の track は decode で
     // 捨てられ encode で拒否されるため、往復できる正規形として cmaf / locmaf のときだけ
@@ -324,7 +353,7 @@ fn sample_track(ctx: &mut noprop::TestCaseContext) -> MsfTrack {
     t
 }
 
-/// Content Protection のエントリを生成する (draft-ietf-moq-cmsf-01 §4.1.1)
+/// Content Protection のエントリを生成する (draft-ietf-moq-cmsf-02 §5.2.1)
 ///
 /// 正規形だけを生成する。refID の重複、defaultKID の空、UUID の書式違反、FairPlay の
 /// certURL の欠如、pssh の Base64 違反は decode / encode が拒否するため、往復できる
@@ -349,7 +378,7 @@ fn sample_content_protection(
             noprop::sample_u32(ctx)
         ),
     };
-    // FairPlay は certURL が必須である (§4.1.1.4.3)。生成器は常に certURL を付ける
+    // FairPlay は certURL が必須である (§5.2.1.4.3)。生成器は常に certURL を付ける
     let is_fairplay = system_id == "94ce86fb-07ff-4f43-adb8-93d2fa968ca2";
     let la_url = if noprop::sample_bool(ctx) {
         Some(CmsfDrmUrl {
@@ -536,7 +565,7 @@ fn sample_clone_track(ctx: &mut noprop::TestCaseContext) -> MsfCloneTrack {
         } else {
             None
         },
-        // draft-ietf-moq-cmsf-01 §3.5.2 (Max SAP starting types): packaging を cmaf / locmaf と
+        // draft-ietf-moq-cmsf-02 §3.7.4 (Max SAP starting types): packaging を cmaf / locmaf と
         // 明示した断片だけ値を生成する。locmaf の断片は cmaf と同じ packaging に従うため
         // 同じフィールドが意味を持つ (draft-einarsson-moq-locmaf-02 §5)。cmaf / locmaf 以外と
         // 明示した断片は encode で拒否され、packaging 省略時は親の継承解決まで値域が確定
@@ -558,6 +587,7 @@ fn sample_clone_track(ctx: &mut noprop::TestCaseContext) -> MsfCloneTrack {
             None
         },
         content_protection_ref_ids: None,
+        emsg: None,
     }
 }
 
@@ -731,7 +761,7 @@ fn sample_event_timeline_entry(ctx: &mut noprop::TestCaseContext) -> MsfEventTim
 
 /// cmaf / locmaf の track の contentProtectionRefIDs を生成済みの entry に解決させる
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 各要素は root の
+/// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 各要素は root の
 /// refID に解決できなければならず、cmaf / locmaf の track では空配列も拒否される。
 /// 生成器は「値なし」「全 entry を参照」「一部の entry を参照」の 3 形態を作る。
 fn satisfy_content_protection_refs(
@@ -769,7 +799,7 @@ fn satisfy_content_protection_refs(
 
 /// cmaf / locmaf の track の initRef を、inline の initDataList entry へ揃える
 ///
-/// draft-ietf-moq-cmsf-01 §3.1 (Initialization headers): cmaf の track は initRef を
+/// draft-ietf-moq-cmsf-02 §3.1 (Initialization headers): cmaf の track は initRef を
 /// 必須とし、参照先の initDataList entry は type が inline でなければならない。
 /// draft-einarsson-moq-locmaf-02 §5 (Catalog Signaling) / §6 (CMAF Header Delivery):
 /// locmaf の track も全 role で initRef を必須とするが、参照先の type は問わない。
@@ -930,6 +960,42 @@ fn normalize_group_members(tracks: &mut [MsfTrack]) {
             track.target_latency = None;
             track.buffers = None;
         }
+    }
+}
+
+/// 同じ altGroup の cmaf track の streamMapping を揃える
+///
+/// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): 同じ altGroup の値を持つ track は同じ
+/// streamMapping を使わなければならない。PBT の生成器は track ごとに独立して
+/// packagingMetadata を作るため、カタログ全体ができた後に cmaf の track を揃える。
+fn normalize_cmaf_stream_mapping(tracks: &mut [MsfTrack], publish_tracks: &mut [MsfTrack]) {
+    let mut mappings: std::collections::HashMap<u64, StreamMapping> =
+        std::collections::HashMap::new();
+    for track in tracks.iter().chain(publish_tracks.iter()) {
+        if !matches!(track.packaging, MsfPackaging::Cmaf) {
+            continue;
+        }
+        let Some(group) = track.alt_group else {
+            continue;
+        };
+        let mapping = track
+            .stream_mapping()
+            .expect("生成器の packagingMetadata は構文と値域を満たすこと")
+            .unwrap_or(StreamMapping::Group);
+        mappings.entry(group).or_insert(mapping);
+    }
+    for track in tracks.iter_mut().chain(publish_tracks.iter_mut()) {
+        if !matches!(track.packaging, MsfPackaging::Cmaf) {
+            continue;
+        }
+        let Some(group) = track.alt_group else {
+            continue;
+        };
+        let mapping = mappings
+            .get(&group)
+            .copied()
+            .expect("altGroup を集計した cmaf track が必ず存在すること");
+        track.packaging_metadata = Some(format!("streamMapping={}", mapping.as_str()));
     }
 }
 
@@ -1108,8 +1174,11 @@ fn full_catalog_roundtrip() -> noprop::TestResult {
         let mut unique_tracks = unique_tracks;
         normalize_group_members(&mut unique_tracks);
         normalize_group_members(&mut publish_tracks);
+        // draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): altGroup 内の cmaf track は
+        // 同じ streamMapping を使う MUST がある。
+        normalize_cmaf_stream_mapping(&mut unique_tracks, &mut publish_tracks);
         rewrite_dependencies(&mut unique_tracks, &mut publish_tracks, ctx);
-        // draft-ietf-moq-cmsf-01 §3.1 (Initialization headers) / draft-einarsson-moq-locmaf-02
+        // draft-ietf-moq-cmsf-02 §3.1 (Initialization headers) / draft-einarsson-moq-locmaf-02
         // §5 (Catalog Signaling): cmaf / locmaf の track は initRef が必須である。
         // track を生成したら、inline の entry を用意して initRef を揃える。
         satisfy_cmaf_or_locmaf_init_refs(
@@ -1117,7 +1186,7 @@ fn full_catalog_roundtrip() -> noprop::TestResult {
             &mut publish_tracks,
             &mut init_data_list,
         );
-        // draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2: contentProtections を生成し、
+        // draft-ietf-moq-cmsf-02 §5.2.1 / §5.2.2: contentProtections を生成し、
         // cmaf / locmaf の track の contentProtectionRefIDs を必ずその refID に解決させる。
         let content_protections = vec![
             sample_content_protection(ctx, 0),
@@ -1273,7 +1342,7 @@ fn media_timeline_roundtrip() -> noprop::TestResult {
 
 /// CmsfSapTypeRecord を生成する
 ///
-/// draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline): SAP type は 0〜3、Group の最初の
+/// draft-ietf-moq-cmsf-02 §3.8.1 (SAP Type timeline): SAP type は 0〜3、Group の最初の
 /// Object (Object ID 0) では 1 か 2 である。生成器もこの値域を守る。
 fn sample_cmsf_sap_type_record(ctx: &mut noprop::TestCaseContext) -> CmsfSapTypeRecord {
     let object_id = u64::from(noprop::sample_u32(ctx));
@@ -1291,7 +1360,7 @@ fn sample_cmsf_sap_type_record(ctx: &mut noprop::TestCaseContext) -> CmsfSapType
         group_id: u64::from(noprop::sample_u32(ctx)),
         object_id,
         sap_type,
-        ept_ms: i64::from(noprop::sample_u32(ctx)),
+        time_ms: i64::from(noprop::sample_u32(ctx)),
     }
 }
 

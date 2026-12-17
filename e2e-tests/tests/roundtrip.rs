@@ -380,7 +380,7 @@ fn start_publisher(url: &str, transport: &str, namespace: &str) -> Publisher {
 ///
 /// `--packaging cmaf` を指定すると、moq-pub は 1 sample = 1 Object の CMAF chunk
 /// (`prft` + `moof` + `mdat`) を送り、CMAF Header (ftyp + moov) を catalog の inline な
-/// `initDataList` entry に載せる (draft-ietf-moq-cmsf-01 §3.1 / §3.3)。live capture の
+/// `initDataList` entry に載せる (draft-ietf-moq-cmsf-02 §3.1 / §3.3)。live capture の
 /// chunk は tfdt を media_time とする prft を持ち、subscriber はそれを壁時計の時刻として
 /// 扱う (ISO/IEC 14496-12:2022 §8.16.5)。音声も subgroup 配送になる。namespace の解決は
 /// [`start_publisher`] と同じく MSF fragment から行う。
@@ -885,7 +885,7 @@ struct ProtectedCmafFixture {
 enum ProtectedCmafPssh {
     /// pssh を省略する (ClearKey を `--drm-system` から合成するケース)
     None,
-    /// ClearKey の version 1 の pssh を置く (KID リストは tenc と同じ)
+    /// ClearKey の version 1 の pssh を Common SystemID で置く (KID リストは tenc と同じ)
     ClearKey,
     /// Widevine の pssh を置く
     Widevine,
@@ -904,17 +904,26 @@ fn cmsf_test_kid() -> [u8; 16] {
     kid
 }
 
-/// CMSF の ClearKey の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4 / §4.3)
-const CMSF_CLEARKEY_SYSTEM_ID: [u8; 16] = [
+/// CMSF の ClearKey の system ID (カタログの `drmSystem.systemID`)
+///
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4: カタログの `systemID` は DASH-IF
+/// Clear Key のこの値に固定する。
+const CMSF_CLEARKEY_SYSTEM_ID: &str = "e2719d58-a985-b3c9-781a-b030af78d30e";
+
+/// ClearKey の PSSH box に載せる W3C Common SystemID
+///
+/// draft-ietf-moq-cmsf-02 §5.4: ClearKey の `pssh` は version 1、この Common SystemID、
+/// KID リストを持つ。カタログの `drmSystem.systemID` とは別の値である。
+const CMSF_COMMON_SYSTEM_ID: [u8; 16] = [
     0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb, 0x4b,
 ];
 
-/// CMSF の Widevine の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+/// CMSF の Widevine の system ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
 const CMSF_WIDEVINE_SYSTEM_ID: [u8; 16] = [
     0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed,
 ];
 
-/// CMSF の FairPlay の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+/// CMSF の FairPlay の system ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
 const CMSF_FAIRPLAY_SYSTEM_ID: [u8; 16] = [
     0x94, 0xce, 0x86, 0xfb, 0x07, 0xff, 0x4f, 0x43, 0xad, 0xb8, 0x93, 0xd2, 0xfa, 0x96, 0x8c, 0xa2,
 ];
@@ -990,7 +999,7 @@ fn write_protected_locmaf_cmaf(
         ProtectedCmafPssh::None => None,
         ProtectedCmafPssh::ClearKey => Some(PsshBox {
             version: 1,
-            system_id: CMSF_CLEARKEY_SYSTEM_ID,
+            system_id: CMSF_COMMON_SYSTEM_ID,
             kids: vec![kid],
             data: Vec::new(),
         }),
@@ -1331,8 +1340,8 @@ fn assert_recorded_clearkey_recording(
     );
     let pssh = &recorded.pssh_boxes[0];
     assert_eq!(
-        pssh.system_id, CMSF_CLEARKEY_SYSTEM_ID,
-        "pssh の systemID が ClearKey であること"
+        pssh.system_id, CMSF_COMMON_SYSTEM_ID,
+        "pssh の systemID が Common SystemID であること"
     );
     assert_eq!(
         pssh.kids,
@@ -1849,7 +1858,7 @@ const CATALOG_SUBSCRIBER_PRIORITY: u8 = 64;
 
 /// 16 バイトの値を CMSF の UUID 表記 (`8-4-4-4-12`) にする
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.2 (Default KIDs) / §4.1.1.4.1 (System ID): KID と
+/// draft-ietf-moq-cmsf-02 §5.2.1.2 (Default KIDs) / §5.2.1.4.1 (System ID): KID と
 /// system ID は UUID 文字列で通知する。
 fn cmsf_uuid_string(bytes: &[u8; 16]) -> String {
     let mut text = String::new();
@@ -3587,8 +3596,8 @@ async fn run_cmsf_drm_roundtrip(case: CmsfDrmCase) {
                 "ClearKey の pssh が version 1 であること"
             );
             assert_eq!(
-                catalog_pssh.system_id, CMSF_CLEARKEY_SYSTEM_ID,
-                "ClearKey の systemID であること"
+                catalog_pssh.system_id, CMSF_COMMON_SYSTEM_ID,
+                "PSSH の systemID が Common SystemID であること"
             );
             assert_eq!(
                 catalog_pssh.kids,
@@ -3649,7 +3658,7 @@ async fn publish_and_subscribe_clearkey_with_pssh_roundtrip() {
         name: "cmsf-clearkey-pssh",
         pssh: ProtectedCmafPssh::ClearKey,
         drm_args: &["--drm-la-url", CMSF_TEST_LA_URL],
-        system_id: "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
+        system_id: CMSF_CLEARKEY_SYSTEM_ID,
     })
     .await;
 }
@@ -3664,7 +3673,7 @@ async fn publish_and_subscribe_clearkey_without_pssh_roundtrip() {
         name: "cmsf-clearkey-no-pssh",
         pssh: ProtectedCmafPssh::None,
         drm_args: &["--drm-system", "clearkey", "--drm-la-url", CMSF_TEST_LA_URL],
-        system_id: "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
+        system_id: CMSF_CLEARKEY_SYSTEM_ID,
     })
     .await;
 }

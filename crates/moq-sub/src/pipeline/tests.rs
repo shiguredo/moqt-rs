@@ -4553,7 +4553,8 @@ mod video_delivery_boundary_tests {
                 audio: None,
             }));
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
-        let object_mode_video = ObjectModeVideo::new(StreamMapping::Object, true, Some("vp8"));
+        let object_mode_video =
+            ObjectModeVideo::new(StreamMapping::Object, true, Some("vp8"), None);
         let delivery = VideoObjectDelivery {
             video_decode_order: &video_decode_order,
             video_delivery_order: &video_delivery_order,
@@ -4578,6 +4579,7 @@ mod video_delivery_boundary_tests {
                     properties_bytes: Some(inter_properties),
                     payload: inter,
                     received_at_us: crate::wall_clock_us() + 10_000_000,
+                    cmaf_segments: None,
                 },
                 &delivery,
             )
@@ -4604,6 +4606,7 @@ mod video_delivery_boundary_tests {
                     properties_bytes: Some(keyframe_properties),
                     payload: keyframe,
                     received_at_us: crate::wall_clock_us(),
+                    cmaf_segments: None,
                 },
                 &delivery,
             )
@@ -4675,7 +4678,8 @@ mod video_delivery_boundary_tests {
                 audio: None,
             }));
         let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
-        let object_mode_video = ObjectModeVideo::new(StreamMapping::Object, true, Some("vp8"));
+        let object_mode_video =
+            ObjectModeVideo::new(StreamMapping::Object, true, Some("vp8"), None);
         let delivery = VideoObjectDelivery {
             video_decode_order: &video_decode_order,
             video_delivery_order: &video_delivery_order,
@@ -4700,6 +4704,7 @@ mod video_delivery_boundary_tests {
                     properties_bytes: Some(inter_properties),
                     payload: inter,
                     received_at_us: crate::wall_clock_us() + 10_000_000,
+                    cmaf_segments: None,
                 },
                 &delivery,
             )
@@ -5895,10 +5900,10 @@ mod locmaf_delivery_tests {
         track
     }
 
-    /// loc 以外の packaging では streamMapping を解釈しないこと
+    /// loc / cmaf 以外の packaging では streamMapping を解釈しないこと
     ///
     /// draft-ietf-moq-msf-02 §5.2.5 (Packaging metadata) は「未定義のキーを無視する」を
-    /// MUST とする。cmaf / moqlog の track に不正な streamMapping を載せても、
+    /// MUST とする。moqlog の track に不正な streamMapping を載せても、
     /// `extract_video_info` は失敗せず group mapping として扱う。
     #[test]
     fn non_loc_packaging_ignores_stream_mapping() {
@@ -5923,28 +5928,103 @@ mod locmaf_delivery_tests {
             "loc 以外の packaging は group mapping として扱うこと"
         );
 
-        // cmaf も streamMapping を定義しない。initRef から CMAF Header を解決し、
-        // streamMapping の値は解釈しない (draft-ietf-moq-cmsf-01 §3 / MSF-02 §5.2.5)
+        // locmaf は streamMapping を定義しないため、不正な値でも解釈しない
         let (init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
         let catalog = locmaf_catalog(&init);
-        let mut cmaf = MsfTrack::new("video".to_string(), MsfPackaging::Cmaf, true);
-        cmaf.codec = Some(TEST_CODEC.to_string());
-        cmaf.role = Some("video".to_string());
-        cmaf.width = Some(64);
-        cmaf.height = Some(48);
-        cmaf.packaging_metadata = Some("streamMapping=bogus".to_string());
-        cmaf.init_ref = Some("init".to_string());
-        let info = extract_video_info(&cmaf, &test_namespace("moq-example"), &catalog, &[])
-            .expect("cmaf では streamMapping を解釈しないこと")
+        let mut locmaf = MsfTrack::new("video".to_string(), MsfPackaging::Locmaf, true);
+        locmaf.codec = Some(TEST_CODEC.to_string());
+        locmaf.role = Some("video".to_string());
+        locmaf.width = Some(64);
+        locmaf.height = Some(48);
+        locmaf.packaging_metadata = Some(format!("version={LOCMAF_VERSION};streamMapping=bogus"));
+        locmaf.init_ref = Some("init".to_string());
+        let info = extract_video_info(&locmaf, &test_namespace("moq-example"), &catalog, &[])
+            .expect("locmaf では streamMapping を解釈しないこと")
             .expect("initRef が inline なので購読対象に残ること");
         assert_eq!(
             info.stream_mapping,
             StreamMapping::Group,
-            "cmaf の track は group mapping として扱うこと"
+            "locmaf の track は group mapping として扱うこと"
         );
+    }
+
+    /// cmaf の track は streamMapping を解釈すること
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) / §3.7.3 (Packaging metadata):
+    /// cmaf は group (既定) と object を定義する。object では 1 Object ごとに独立した
+    /// Subgroup で届く。不正な値は `extract_video_info` がエラーにする。
+    #[test]
+    fn cmaf_video_info_reads_the_stream_mapping() {
+        let (init, _) = build_init_and_chunks(&[(true, KEYFRAME)]);
+        let catalog = locmaf_catalog(&init);
+        let make_cmaf = |packaging_metadata: Option<&str>| {
+            let mut cmaf = MsfTrack::new("video".to_string(), MsfPackaging::Cmaf, true);
+            cmaf.codec = Some(TEST_CODEC.to_string());
+            cmaf.role = Some("video".to_string());
+            cmaf.width = Some(64);
+            cmaf.height = Some(48);
+            cmaf.packaging_metadata = packaging_metadata.map(str::to_string);
+            cmaf.init_ref = Some("init".to_string());
+            cmaf
+        };
+
+        let info = extract_video_info(
+            &make_cmaf(None),
+            &test_namespace("moq-example"),
+            &catalog,
+            &[],
+        )
+        .expect("streamMapping 省略の cmaf を受理すること")
+        .expect("initRef が inline なので購読対象に残ること");
+        assert_eq!(
+            info.stream_mapping,
+            StreamMapping::Group,
+            "streamMapping が無い cmaf は group と仮定すること"
+        );
+
+        let info = extract_video_info(
+            &make_cmaf(Some("streamMapping=object")),
+            &test_namespace("moq-example"),
+            &catalog,
+            &[],
+        )
+        .expect("streamMapping=object の cmaf を受理すること")
+        .expect("initRef が inline なので購読対象に残ること");
+        assert_eq!(
+            info.stream_mapping,
+            StreamMapping::Object,
+            "cmaf の streamMapping=object を object モードとして読むこと"
+        );
+
+        let error = extract_video_info(
+            &make_cmaf(Some("streamMapping=bogus")),
+            &test_namespace("moq-example"),
+            &catalog,
+            &[],
+        )
+        .err()
+        .expect("cmaf の不正な streamMapping はエラーになること");
         assert!(
-            info.init.is_some(),
-            "cmaf の CMAF Header を initRef から取り出すこと"
+            error.to_string().contains("invalid streamMapping"),
+            "streamMapping の解釈失敗として分かること: {error}"
+        );
+    }
+
+    /// cmaf の音声 track で streamMapping=object は購読対象から外すこと
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) は subscriber に両方の mapping の
+    /// 対応を要求するが、moq-sub の音声配送経路は object モードの到着順の入れ替わりを
+    /// 回復する並べ替えを持たない。誤って再生せず、明示的に購読対象から外す。
+    #[test]
+    fn cmaf_audio_object_stream_mapping_is_rejected() {
+        let mut track = MsfTrack::new("audio".to_string(), MsfPackaging::Cmaf, true);
+        track.packaging_metadata = Some("streamMapping=object".to_string());
+        let error = extract_audio_info_for_test(&track, &test_namespace("moq-example"))
+            .err()
+            .expect("cmaf の音声 object mapping は購読対象から外すこと");
+        assert!(
+            error.to_string().contains("streamMapping=object"),
+            "未対応の mapping として分かること: {error}"
         );
     }
 
@@ -6370,8 +6450,9 @@ mod locmaf_delivery_tests {
 
     /// cmaf の音声 datagram は cmaf の前段へ流し、映像は扱わないこと
     ///
-    /// cmaf は LOCMAF と違って datagram 配送を禁止していない。音声は subgroup stream と
-    /// 同じ経路へ流す。映像の datagram はこの example が配送経路を持たないため扱わない。
+    /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) は cmaf Object の datagram 配送を
+    /// 定義していないが、本実装は互換のため音声を subgroup stream と同じ経路へ流す。
+    /// 映像の datagram はこの example が配送経路を持たないため扱わない。
     #[test]
     fn cmaf_audio_datagrams_are_delivered_to_the_cmaf_parser() {
         let raw = super::object_datagram_wire(42, 1, 0, None, b"payload", None);
@@ -6553,7 +6634,7 @@ mod cmaf_delivery_tests {
 
     /// CMAF Header の前提を満たさない cmaf の track は起動を失敗させること
     ///
-    /// draft-ietf-moq-cmsf-01 §3.1 / §3.3: init segment の stsd の sample entry は catalog の
+    /// draft-ietf-moq-cmsf-02 §3.1 / §3.3: init segment の stsd の sample entry は catalog の
     /// codec と一致しなければならない。満たさない場合は英語のエラーで起動を失敗させる。
     #[test]
     fn cmaf_video_info_fails_on_a_broken_cmaf_header() {
@@ -6578,7 +6659,7 @@ mod cmaf_delivery_tests {
 
     /// initRef を持たない cmaf の track は起動を失敗させること
     ///
-    /// draft-ietf-moq-cmsf-01 §3.1: cmaf の track は initRef を必須とする。
+    /// draft-ietf-moq-cmsf-02 §3.1: cmaf の track は initRef を必須とする。
     #[test]
     fn cmaf_video_info_fails_without_an_init_ref() {
         let (init, _) = build_init_and_multi_sample_chunks(
@@ -6655,6 +6736,31 @@ mod cmaf_delivery_tests {
         assert_eq!(latency.target_latency, Some(150));
     }
 
+    /// cmaf の `encryptionScheme` は平文の根拠にしないこと
+    ///
+    /// draft-ietf-moq-cmsf-02 §5.1 (Relationship to MSF encryption fields): cmaf の track は
+    /// `encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけ平文である。
+    /// `encryptionScheme` は object-level 暗号化を示すが、本実装はその解除に対応していない
+    /// ため、平文として再生・録画してはならない。
+    #[test]
+    fn cmaf_track_with_encryption_scheme_is_not_treated_as_unprotected() {
+        let (init, _) = build_init_and_multi_sample_chunks(
+            shiguredo_mp4::TrackKind::Video,
+            &vp8_sample_entry(),
+            &[&[(true, KEYFRAME)]],
+        );
+        let mut catalog = cmaf_video_catalog(&init);
+        catalog.tracks[0].encryption_scheme = Some("moq-secure-objects".to_string());
+        let track = decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+            .expect("CMAF Header を decode できること");
+        let error = classify_cmaf_protection(&catalog.tracks[0], &catalog, &track)
+            .expect_err("encryptionScheme を持つ cmaf を平文として扱わないこと");
+        assert!(
+            error.contains("object-level"),
+            "object-level 暗号化に対応していない理由を示すこと: {error}"
+        );
+    }
+
     /// テスト用の映像の配送状態を組み立てる
     fn video_test_delivery<'a>(
         sink: &'a FrameSink<'a>,
@@ -6677,7 +6783,7 @@ mod cmaf_delivery_tests {
 
     /// cmaf の track を catalog から選び、init segment の sample entry で復号・録画すること
     ///
-    /// draft-ietf-moq-cmsf-01 §3: cmaf の track は initRef の inline entry から CMAF Header を
+    /// draft-ietf-moq-cmsf-02 §3: cmaf の track は initRef の inline entry から CMAF Header を
     /// 得る。1 Object に複数の sample が載るため、sample ごとに復号し、録画器には sample
     /// entry を init segment から渡す。実エンコーダの出力、実デコーダ、実録画器を使う。
     #[tokio::test(flavor = "multi_thread")]
@@ -6707,7 +6813,7 @@ mod cmaf_delivery_tests {
         assert_eq!(
             info.stream_mapping,
             StreamMapping::Group,
-            "cmaf では streamMapping を解釈せず Group として扱うこと"
+            "cmaf の streamMapping 省略時は Group と仮定すること"
         );
         let track = Arc::clone(
             info.init
@@ -7309,6 +7415,129 @@ mod cmaf_delivery_tests {
         );
         std::fs::remove_file(&path).ok();
     }
+
+    /// object モードの cmaf 映像を並べ替え、1 つの復号器で復号すること
+    ///
+    /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): object モードでは 1 Group の各 Object が
+    /// Object ID と等しい Subgroup ID の独立した Subgroup で届く。到着順が入れ替わっても
+    /// Object ID 順に並べ替え、cmaf の Object を demux して sample 単位で同じ復号器へ流す。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cmaf_object_mode_reorders_objects_and_shares_one_decoder() {
+        let (keyframe, inter) = super::video_delivery_boundary_tests::encode_vp8_frames();
+        let (init, chunks) = build_init_and_multi_sample_chunks(
+            shiguredo_mp4::TrackKind::Video,
+            &vp8_sample_entry(),
+            &[&[(true, keyframe.as_slice())], &[(false, inter.as_slice())]],
+        );
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を decode できること"),
+        );
+        let object_mode_video = ObjectModeVideo::new(
+            StreamMapping::Object,
+            true,
+            Some(TEST_CODEC),
+            Some(ObjectModeCmaf {
+                track,
+                unsupported: Arc::new(LocmafUnsupportedTrack::new()),
+                prft: Arc::new(CmafPrftState::new()),
+                decryption: None,
+            }),
+        );
+        let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+        let display_backlog = std::sync::atomic::AtomicI64::new(0);
+        let sink = FrameSink {
+            frame_tx: &frame_tx,
+            display_backlog: &display_backlog,
+        };
+        let decode_order = Arc::new(tokio::sync::Mutex::new(VideoDecodeOrder::new()));
+        let delivery_order = Arc::new(std::sync::Mutex::new(VideoDeliveryOrder::new(None)));
+        let last_received_locations = Arc::new(std::sync::Mutex::new(LastReceivedLocations {
+            catalog: None,
+            video: None,
+            audio: None,
+        }));
+        let (termination_tx, mut termination_rx) = tokio::sync::mpsc::channel(1);
+        let delivery = VideoObjectDelivery {
+            video_decode_order: &decode_order,
+            video_delivery_order: &delivery_order,
+            sink: &sink,
+            recorder: None,
+            last_received_locations: &last_received_locations,
+            termination_tx: &termination_tx,
+            track_video_config: None,
+        };
+        let group_id = 3;
+
+        // Object 1 (delta) を先に届ける。Object 0 のキーフレームを待つ。
+        let result = object_mode_video
+            .deliver_object(
+                ObjectModeVideoObject {
+                    group_id,
+                    object_id: 1,
+                    properties_bytes: None,
+                    payload: chunks[1].clone(),
+                    received_at_us: crate::wall_clock_us() + 10_000_000,
+                    cmaf_segments: None,
+                },
+                &delivery,
+            )
+            .await;
+        assert_eq!(
+            result,
+            VideoDelivery::Delivered(0),
+            "キーフレームが届くまで復号せず保留すること"
+        );
+        assert!(
+            frame_rx.try_recv().is_err(),
+            "保留中の Object を先に復号しないこと"
+        );
+
+        // Object 0 (keyframe) が届くと、Object 0 → 1 の順に同じ復号器で復号する
+        let result = object_mode_video
+            .deliver_object(
+                ObjectModeVideoObject {
+                    group_id,
+                    object_id: 0,
+                    properties_bytes: None,
+                    payload: chunks[0].clone(),
+                    received_at_us: crate::wall_clock_us(),
+                    cmaf_segments: None,
+                },
+                &delivery,
+            )
+            .await;
+        assert_eq!(
+            result,
+            VideoDelivery::Delivered(2),
+            "キーフレームが揃ったら Object ID 順に 2 フレームを復号すること"
+        );
+        let frames: Vec<DecodedVideoFrame> = frame_rx.try_iter().collect();
+        assert_eq!(
+            frames.len(),
+            2,
+            "cmaf の 2 sample から 2 フレームを送出すること"
+        );
+        assert!(
+            frames.iter().all(|frame| frame.decoded_us > 0),
+            "復号の完了を観測した壁時計の時刻を載せること"
+        );
+        assert_eq!(
+            last_received_locations
+                .lock()
+                .expect("last locations の lock が poison されていないこと")
+                .video,
+            Some(Location {
+                group_id,
+                object_id: 1,
+            }),
+            "配送した最後の Object の位置を記録すること"
+        );
+        assert!(
+            termination_rx.try_recv().is_err(),
+            "書式違反としてセッション終了を依頼しないこと"
+        );
+    }
 }
 
 mod protected_locmaf_tests {
@@ -7371,7 +7600,7 @@ mod protected_locmaf_tests {
 
     /// テスト用の Content Protection エントリ
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root の配列に置き、track は
+    /// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): root の配列に置き、track は
     /// `contentProtectionRefIDs` で参照する。
     pub(super) fn protection_entry(
         scheme: CmsfScheme,
@@ -7559,7 +7788,7 @@ mod protected_locmaf_tests {
     /// カタログの `contentProtectionRefIDs` と CMAF Header の tenc の両方が保護を示す
     /// track だけを購読すること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.2 / §4.2: カタログと init data の片方だけが保護を
+    /// draft-ietf-moq-cmsf-02 §5.2.2 / §5.3: カタログと init data の片方だけが保護を
     /// 示す track は食い違っているため購読しない。`scheme` と `schm.scheme_type` の
     /// 不一致も購読対象から外す。
     #[test]
@@ -7951,7 +8180,7 @@ mod protected_locmaf_tests {
 
     /// fragmented 録画では loc の track を外し、pssh を和集合にすること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.5: pssh は init segment に引き継ぐ。録画する
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.5: pssh は init segment に引き継ぐ。録画する
     /// track が複数ある場合は、CMAF Header の pssh を映像、音声の順に和集合にする。
     #[test]
     fn fragmented_recording_excludes_loc_tracks_and_unions_pssh_boxes() {
@@ -8515,8 +8744,16 @@ mod clearkey_locmaf_tests {
 
     /// テストで使う ClearKey の DRM system ID
     ///
-    /// W3C EME の Clear Key の system ID (`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) である。
+    /// DASH-IF Clear Key の DRM system ID (`e2719d58-a985-b3c9-781a-b030af78d30e`) である
+    /// (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4)。PSSH box に載せる W3C Common
+    /// SystemID (`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) とは別物である。
     const CLEAR_KEY_SYSTEM_ID: [u8; 16] = [
+        0xe2, 0x71, 0x9d, 0x58, 0xa9, 0x85, 0xb3, 0xc9, 0x78, 0x1a, 0xb0, 0x30, 0xaf, 0x78, 0xd3,
+        0x0e,
+    ];
+
+    /// テストで使う W3C Common SystemID (PSSH box の `system_id`)
+    const COMMON_SYSTEM_ID: [u8; 16] = [
         0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb,
         0x4b,
     ];
@@ -8819,6 +9056,19 @@ mod clearkey_locmaf_tests {
         assert!(
             info.decryption.is_none(),
             "ClearKey を宣言しないカタログでは復号しないこと"
+        );
+
+        // PSSH の Common SystemID をカタログの systemID に書いても ClearKey と判定しない
+        let common_system = catalog_with(
+            &init,
+            vec![protection_entry(CmsfScheme::Cenc, COMMON_SYSTEM_ID)],
+        );
+        let info = extract_video_info(&track, &namespace, &common_system, &[test_clear_key()])
+            .expect("Common SystemID の entry でも購読対象に残ること")
+            .expect("保護された track は購読対象に残ること");
+        assert!(
+            info.decryption.is_none(),
+            "PSSH の Common SystemID を ClearKey の根拠にしないこと"
         );
 
         // cmaf packaging の保護された track も ClearKey で復号して再生する

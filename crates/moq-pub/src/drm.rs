@@ -1,19 +1,21 @@
 //! 入力 CMAF の CENC 情報からカタログの Content Protection を組み立てる
 //!
-//! draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections) / §4.1.2 (Content Protection
+//! draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections) / §5.2.2 (Content Protection
 //! Reference IDs): publisher はカタログ root の `contentProtections` に DRM システムごとの
 //! entry を載せ、保護された track の `contentProtectionRefIDs` から参照する。`pssh` は
-//! §4.1.1.4.5 の Base64 の PSSH box であり、Widevine のように初期化データを必要とする DRM
+//! §5.2.1.4.5 の Base64 の PSSH box であり、Widevine のように初期化データを必要とする DRM
 //! システムでは SHOULD で載せる。
 //!
-//! ClearKey は §4.3 のとおり system ID を `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` に固定し、
+//! ClearKey は §5.4 のとおり、カタログの `drmSystem.systemID` を DASH-IF Clear Key の
+//! `e2719d58-a985-b3c9-781a-b030af78d30e` に固定する。PSSH box には W3C Common SystemID
+//! `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` を使う。この 2 つは別物であり、混同しない。
 //! `laURL` と version 1 の KID リストを持つ `pssh` を SHOULD で持つ。pssh を省略した
 //! 入力でも `tenc.default_kid` から PSSH box を合成できるため、`--drm-system clearkey` を
 //! 指定したときだけ合成する。
 //!
-//! FairPlay は §4.1.1.4.3 で `certURL` を REQUIRED とする。`certURL` は入力の `pssh` から
+//! FairPlay は §5.2.1.4.3 で `certURL` を REQUIRED とする。`certURL` は入力の `pssh` から
 //! 得られないため、`--drm-cert-url` が指定されたときだけ FairPlay の entry を組み立てる。
-//! FairPlay の `pssh` は §4.1.1.4.5 で Optional であり、pssh を持たない entry も作れる。
+//! FairPlay の `pssh` は §5.2.1.4.5 で Optional であり、pssh を持たない entry も作れる。
 //!
 //! 組み立ては映像 / 音声の track 種別に依存させない。`ref_id_prefix` だけを呼び出し側が
 //! 決め、映像と音声で `refID` が衝突しないようにする。
@@ -28,27 +30,36 @@ use shiguredo_mp4::boxes::PsshBox;
 
 use crate::error::{Error, Result};
 
-/// ClearKey の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4 / §4.3)
+/// ClearKey の DRM system ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4)
 ///
-/// §4.3 は ClearKey の systemID をこの値に MUST で固定する。
+/// §5.4 はカタログの `drmSystem.systemID` を DASH-IF Clear Key のこの値に MUST で固定する。
+/// PSSH box に載せる [`COMMON_SYSTEM_ID`] とは別の値である。
 const CLEARKEY_SYSTEM_ID: [u8; 16] = [
+    0xe2, 0x71, 0x9d, 0x58, 0xa9, 0x85, 0xb3, 0xc9, 0x78, 0x1a, 0xb0, 0x30, 0xaf, 0x78, 0xd3, 0x0e,
+];
+
+/// ClearKey の PSSH box に載せる W3C Common SystemID
+/// (draft-ietf-moq-cmsf-02 §5.4 (ClearKey content protection))
+///
+/// PSSH 形式を識別する値であり、ClearKey という DRM システムの ID ではない。
+const COMMON_SYSTEM_ID: [u8; 16] = [
     0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb, 0x4b,
 ];
 
-/// Widevine の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+/// Widevine の system ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
 const WIDEVINE_SYSTEM_ID: [u8; 16] = [
     0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed,
 ];
 
-/// FairPlay の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+/// FairPlay の system ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
 const FAIRPLAY_SYSTEM_ID: [u8; 16] = [
     0x94, 0xce, 0x86, 0xfb, 0x07, 0xff, 0x4f, 0x43, 0xad, 0xb8, 0x93, 0xd2, 0xfa, 0x96, 0x8c, 0xa2,
 ];
 
 impl DrmSystem {
-    /// CMSF の system ID のバイト列を返す
+    /// カタログの `drmSystem.systemID` に載せる CMSF の system ID のバイト列を返す
     ///
-    /// ClearKey は §4.3 の MUST、Widevine は §4.1.1.4.1 Table 4 の値である。
+    /// ClearKey は §5.4 の MUST、Widevine は §5.2.1.4.1 Table 12 の値である。
     fn system_id(self) -> [u8; 16] {
         match self {
             Self::ClearKey => CLEARKEY_SYSTEM_ID,
@@ -62,6 +73,20 @@ impl DrmSystem {
             Self::ClearKey => "clearkey",
             Self::Widevine => "widevine",
         }
+    }
+}
+
+/// 入力 PSSH box の `system_id` を、カタログの `drmSystem.systemID` へ写す
+///
+/// draft-ietf-moq-cmsf-02 §5.4: ClearKey の PSSH box は W3C Common SystemID
+/// (`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) を持つが、カタログの `systemID` は
+/// DASH-IF Clear Key の `e2719d58-a985-b3c9-781a-b030af78d30e` である。入力の PSSH が
+/// Common SystemID を持つ場合も、カタログには ClearKey の DRM systemID を載せる。
+fn catalog_drm_system_id_for_pssh(pssh_system_id: &[u8; 16]) -> [u8; 16] {
+    if *pssh_system_id == COMMON_SYSTEM_ID || *pssh_system_id == CLEARKEY_SYSTEM_ID {
+        CLEARKEY_SYSTEM_ID
+    } else {
+        *pssh_system_id
     }
 }
 
@@ -105,7 +130,7 @@ pub(crate) struct ContentProtectionOutcome {
 ///
 /// 戻り値 [`ContentProtectionOutcome`] は root の `contentProtections`、track の
 /// `contentProtectionRefIDs`、DRM オプションを無視したかを持つ。
-/// 保護されていない track では両方を作らない (draft-ietf-moq-cmsf-01 §4.1.2 は
+/// 保護されていない track では両方を作らない (draft-ietf-moq-cmsf-02 §5.2.2 は
 /// 暗号化されていない track に `contentProtectionRefIDs` を載せてはならない)。
 ///
 /// `pssh` ごとに 1 つの entry を作り、同じ system ID の `pssh` が複数ある場合は先頭を使う。
@@ -113,7 +138,7 @@ pub(crate) struct ContentProtectionOutcome {
 ///
 /// `--drm-cert-url` が指定されたときは FairPlay の entry を必ず 1 つ作る。FairPlay の
 /// `pssh` が入力にある場合はその entry に `certURL` を載せ、無い場合は `pssh` を持たない
-/// entry を追加する (§4.1.1.4.5 は FairPlay の `pssh` を Optional とする)。
+/// entry を追加する (§5.2.1.4.5 は FairPlay の `pssh` を Optional とする)。
 ///
 /// # Errors
 ///
@@ -143,7 +168,7 @@ pub(crate) fn build_content_protections(
         });
     };
     let scheme = cmsf_scheme(tenc)?;
-    // draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): FairPlay は certURL が REQUIRED
+    // draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL): FairPlay は certURL が REQUIRED
     // であり、入力の pssh からは得られない。指定が無ければ通知できないため、英語のエラーで
     // --drm-cert-url の指定を促す
     if options.cert_url.is_none()
@@ -164,17 +189,21 @@ pub(crate) fn build_content_protections(
     let mut system_ids: Vec<[u8; 16]> = Vec::new();
     let mut entries = Vec::new();
     for pssh_box in pssh_boxes {
-        if system_ids.contains(&pssh_box.system_id) {
+        // 入力 PSSH の system_id は、カタログの DRM systemID に写してから重複判定と
+        // エントリの組み立てに使う。ClearKey の PSSH が Common SystemID を持っていても、
+        // カタログの systemID は DASH-IF Clear Key の値になる (§5.2.1.4.1 / §5.4)。
+        let catalog_system_id = catalog_drm_system_id_for_pssh(&pssh_box.system_id);
+        if system_ids.contains(&catalog_system_id) {
             tracing::warn!(
                 "Ignoring a duplicate pssh box for DRM system {}; the first box is used",
-                uuid_string(&pssh_box.system_id)
+                uuid_string(&catalog_system_id)
             );
             continue;
         }
-        system_ids.push(pssh_box.system_id);
-        // FairPlay の entry にだけ certURL を載せる (§4.1.1.4.3)。他の systemID の entry には
+        system_ids.push(catalog_system_id);
+        // FairPlay の entry にだけ certURL を載せる (§5.2.1.4.3)。他の systemID の entry には
         // certURL を要求されないため載せない
-        let cert_url = if pssh_box.system_id == FAIRPLAY_SYSTEM_ID {
+        let cert_url = if catalog_system_id == FAIRPLAY_SYSTEM_ID {
             options.cert_url.map(drm_url)
         } else {
             None
@@ -184,7 +213,7 @@ pub(crate) fn build_content_protections(
             default_kids: vec![default_kid.clone()],
             scheme,
             drm_system: CmsfDrmSystem {
-                system_id: uuid_string(&pssh_box.system_id),
+                system_id: uuid_string(&catalog_system_id),
                 // laURL は下で 1 つのシステムにだけ載せる
                 la_url: None,
                 cert_url,
@@ -202,7 +231,7 @@ pub(crate) fn build_content_protections(
         )));
     }
     // FairPlay の pssh が無い入力でも、--drm-cert-url は FairPlay の宣言として扱う。
-    // §4.1.1.4.5 は FairPlay の pssh を Optional とするため、certURL だけで通知できる
+    // §5.2.1.4.5 は FairPlay の pssh を Optional とするため、certURL だけで通知できる
     if options.cert_url.is_some() && !system_ids.contains(&FAIRPLAY_SYSTEM_ID) {
         entries.push(CmsfContentProtection {
             ref_id: format!("{ref_id_prefix}{}", entries.len()),
@@ -230,11 +259,11 @@ pub(crate) fn build_content_protections(
 /// `pssh` を持たない保護 track の Content Protection を組み立てる
 ///
 /// `pssh` が無い保護 track を英語のエラーにしていた従来の挙動を、ClearKey と FairPlay だけ
-/// 緩める。ClearKey は §4.3 で `pssh` を SHOULD とするだけであり省略できるため、
+/// 緩める。ClearKey は §5.4 で `pssh` を SHOULD とするだけであり省略できるため、
 /// `--drm-system clearkey` を明示したときだけ `tenc.default_kid` から version 1 の PSSH box を
-/// 合成する。FairPlay は §4.1.1.4.5 で `pssh` を Optional とするため、`--drm-cert-url` だけで
+/// 合成する。FairPlay は §5.2.1.4.5 で `pssh` を Optional とするため、`--drm-cert-url` だけで
 /// `pssh` を持たない entry を宣言できる。Widevine は `pssh` が無ければエラーにする
-/// (§4.1.1.4.5 はライセンス取得に必要な初期化データを持つ DRM システムの `pssh` を SHOULD
+/// (§5.2.1.4.5 はライセンス取得に必要な初期化データを持つ DRM システムの `pssh` を SHOULD
 /// とし、そのデータは `tenc` から導けない)。
 fn build_content_protection_without_pssh(
     tenc: &LocmafTencDefaults,
@@ -261,12 +290,13 @@ fn build_content_protection_without_pssh(
     }
     let default_kid = uuid_string(&tenc.default_kid);
     let mut entries = Vec::new();
-    // draft-ietf-moq-cmsf-01 §4.3: ClearKey の pssh は version 1、Common System ID、KID リストを
-    // 持つ SHOULD の値である。§4.3 は system ID と KID リストだけを求めるため data は空にする。
+    // draft-ietf-moq-cmsf-02 §5.4: ClearKey の pssh は version 1、W3C Common SystemID、
+    // KID リストを持つ SHOULD の値である。§5.4 は Common SystemID と KID リストだけを求める
+    // ため data は空にする。カタログの drmSystem.systemID は DASH-IF Clear Key の値にする。
     if options.system == Some(DrmSystem::ClearKey) {
         let pssh_box = PsshBox {
             version: 1,
-            system_id: CLEARKEY_SYSTEM_ID,
+            system_id: COMMON_SYSTEM_ID,
             kids: vec![tenc.default_kid],
             data: Vec::new(),
         };
@@ -283,7 +313,7 @@ fn build_content_protection_without_pssh(
             },
         });
     }
-    // FairPlay の pssh は Optional である (§4.1.1.4.5)。certURL だけを持つ entry を作る
+    // FairPlay の pssh は Optional である (§5.2.1.4.5)。certURL だけを持つ entry を作る
     if let Some(url) = options.cert_url {
         entries.push(CmsfContentProtection {
             ref_id: format!("{ref_id_prefix}{}", entries.len()),
@@ -328,15 +358,15 @@ fn assignable_la_url_systems<'a>(
 
 /// 映像と音声の Content Protection entry を 1 つのカタログ用の配列に連結する
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): `contentProtections` はカタログ
+/// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): `contentProtections` はカタログ
 /// root に 1 つだけ置き、各 track は自分の `refID` だけを参照する。映像は `cp-{index}`、
-/// 音声は `cp-audio-{index}` を払い出すため (§4.1.1.1 の一意性)、連結しても衝突しない。
+/// 音声は `cp-audio-{index}` を払い出すため (§5.2.1.1 の一意性)、連結しても衝突しない。
 ///
 /// `--drm-system` を指定しない `--drm-la-url` は、1 つのライセンスサーバーを 1 つの DRM
-/// システムに割り当てる (§4.1.1.4.2)。track 単位の組み立てではもう一方の track の
+/// システムに割り当てる (§5.2.1.4.2)。track 単位の組み立てではもう一方の track の
 /// システムを見られないため、連結後に 2 つ以上のシステムが並ぶ場合をここで英語のエラーに
 /// する。両方の track が同じシステムなら、entry が 2 つでも URL の割り当て先は 1 つである。
-/// FairPlay は `certURL` で宣言し `laURL` の適用先にしないため (§4.1.1.4.3)、システム数に
+/// FairPlay は `certURL` で宣言し `laURL` の適用先にしないため (§5.2.1.4.3)、システム数に
 /// 数えない。
 ///
 /// # Errors
@@ -456,7 +486,7 @@ fn set_la_url(entries: &mut [CmsfContentProtection], target: DrmSystem, url: &st
 
 /// `tenc` の `schm.scheme_type` を CMSF の scheme に変換する
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.3 (Scheme): 許容するのは `cenc` / `cbcs` だけである。
+/// draft-ietf-moq-cmsf-02 §5.2.1.3 (Scheme): 許容するのは `cenc` / `cbcs` だけである。
 /// `build_tenc_defaults` が入力の時点で他の値を拒否するため、ここに来る値は 2 つに限られる。
 fn cmsf_scheme(tenc: &LocmafTencDefaults) -> Result<CmsfScheme> {
     match &tenc.scheme_type {
@@ -483,7 +513,7 @@ fn drm_system_of_system_id_text(system_id: &str) -> Option<DrmSystem> {
 /// DRM システムの URL を、CLI の URL だけから作る
 ///
 /// `--drm-la-url` / `--drm-cert-url` は URL だけを受け取る。JSON の `type` は MIME type
-/// などであり、入力から得られないため指定しない (§4.1.1.4.2 / §4.1.1.4.3)。
+/// などであり、入力から得られないため指定しない (§5.2.1.4.2 / §5.2.1.4.3)。
 fn drm_url(url: &str) -> CmsfDrmUrl {
     CmsfDrmUrl {
         url: url.to_string(),
@@ -493,7 +523,7 @@ fn drm_url(url: &str) -> CmsfDrmUrl {
 
 /// PSSH box を Base64 にする
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.5 (PSSH): カタログの `pssh` は Base64 の PSSH box である。
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH): カタログの `pssh` は Base64 の PSSH box である。
 /// 入力の box は version も KID リストも書き換えずに再エンコードする。
 fn pssh_base64(pssh_box: &PsshBox) -> Result<String> {
     let bytes = pssh_box
@@ -504,7 +534,7 @@ fn pssh_base64(pssh_box: &PsshBox) -> Result<String> {
 
 /// 16 バイトの値を CMSF の UUID 表記 (`8-4-4-4-12`) にする
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.2 (Default KIDs) / §4.1.1.4.1 (System ID): KID と
+/// draft-ietf-moq-cmsf-02 §5.2.1.2 (Default KIDs) / §5.2.1.4.1 (System ID): KID と
 /// system ID は `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` 形式の UUID 文字列で通知する。
 fn uuid_string(bytes: &[u8; 16]) -> String {
     let mut text = String::new();
@@ -581,12 +611,12 @@ mod tests {
 
     /// ClearKey の pssh を持つ入力では、その PSSH box を再エンコードした Base64 を使うこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.5 (PSSH) / §4.3 (ClearKey content protection):
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH) / §5.4 (ClearKey content protection):
     /// 入力の box は version も KID リストも書き換えず、そのままカタログの `pssh` に載せる。
     #[test]
     fn clearkey_uses_the_input_pssh_box() {
         let kid = test_kid();
-        let input = pssh(CLEARKEY_SYSTEM_ID, 1, vec![kid], b"clearkey-data");
+        let input = pssh(COMMON_SYSTEM_ID, 1, vec![kid], b"clearkey-data");
         let outcome = build_content_protections(
             Some(&tenc(kid, *b"cenc")),
             std::slice::from_ref(&input),
@@ -629,7 +659,7 @@ mod tests {
 
     /// ClearKey の pssh が無く `--drm-system clearkey` のとき、version 1 の PSSH box を合成すること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.3: ClearKey の pssh は version 1、Common System ID、KID リストを
+    /// draft-ietf-moq-cmsf-02 §5.4: ClearKey の pssh は version 1、Common System ID、KID リストを
     /// 持ち、`tenc.default_kid` から合成できる。`data` は空にする。
     #[test]
     fn clearkey_synthesizes_a_version_1_pssh_box_from_tenc() {
@@ -672,7 +702,7 @@ mod tests {
             "track が合成した entry の refID を参照すること"
         );
 
-        // 合成した Base64 を PsshBox に戻し、§4.3 の形になっていることを確かめる
+        // 合成した Base64 を PsshBox に戻し、§5.4 の形になっていることを確かめる
         let pssh_base64 = entry
             .drm_system
             .pssh
@@ -682,8 +712,8 @@ mod tests {
         let (decoded, _) = PsshBox::decode(&bytes).expect("pssh を PSSH box に戻せること");
         assert_eq!(decoded.version, 1, "version 1 であること");
         assert_eq!(
-            decoded.system_id, CLEARKEY_SYSTEM_ID,
-            "systemID が ClearKey であること"
+            decoded.system_id, COMMON_SYSTEM_ID,
+            "pssh の systemID が W3C Common SystemID であること"
         );
         assert_eq!(
             decoded.kids,
@@ -698,7 +728,7 @@ mod tests {
 
     /// Widevine の pssh を持つ入力では、入力の PSSH box と指定した laURL を使うこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL) / §4.1.1.4.5 (PSSH): Widevine の
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL) / §5.2.1.4.5 (PSSH): Widevine の
     /// `pssh` はライセンス取得に必要な初期化データを持つため、tenc から合成できない。
     #[test]
     fn widevine_uses_the_input_pssh_box_and_the_license_url() {
@@ -747,7 +777,7 @@ mod tests {
 
     /// `--drm-la-url` を指定しない場合、laURL を載せないこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): laURL は Optional である。
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL): laURL は Optional である。
     #[test]
     fn la_url_is_absent_when_not_specified() {
         let kid = test_kid();
@@ -768,8 +798,8 @@ mod tests {
 
     /// 複数の pssh のうち同じシステムは 1 つにまとめ、cbcs も scheme に写すこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): root の配列の各要素は単一の
-    /// DRM システムを表す。§4.1.1.3 (Scheme): scheme は `tenc` の `schm.scheme_type` を写す。
+    /// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): root の配列の各要素は単一の
+    /// DRM システムを表す。§5.2.1.3 (Scheme): scheme は `tenc` の `schm.scheme_type` を写す。
     #[test]
     fn duplicates_are_collapsed_and_the_scheme_is_copied() {
         let kid = test_kid();
@@ -836,7 +866,7 @@ mod tests {
 
     /// 同じ DRM システムの映像と音声を連結しても、両方の entry と laURL を残すこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): laURL の割り当て先は DRM システムで
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL): laURL の割り当て先は DRM システムで
     /// 決まり、entry の数ではない。映像と音声が同じ Widevine なら、entry が 2 つ並んでも
     /// 両方に同じ URL を載せられる。
     #[test]
@@ -892,7 +922,7 @@ mod tests {
     /// 映像と音声で DRM システムが異なるとき、`--drm-system` 未指定の `--drm-la-url` を
     /// 連結時点で英語のエラーにすること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): laURL は 1 つの DRM システムに
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL): laURL は 1 つの DRM システムに
     /// 対するライセンスサーバーである。track 単位の組み立てではもう一方の track の
     /// システムを見られないため、連結後にシステムが 2 つ並ぶ場合をここで拒否する。
     #[test]
@@ -905,7 +935,7 @@ mod tests {
         };
         let video = build_content_protections(
             Some(&tenc(kid, *b"cenc")),
-            &[pssh(CLEARKEY_SYSTEM_ID, 1, vec![kid], b"clearkey")],
+            &[pssh(COMMON_SYSTEM_ID, 1, vec![kid], b"clearkey")],
             options,
             "cp-",
         )
@@ -944,7 +974,7 @@ mod tests {
 
     /// 音声の entry の laURL が `url` だけを持ち、`type` を持たないこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): `type` は Optional であり、この
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL): `type` は Optional であり、この
     /// publisher は `--drm-la-url` から URL だけを受け取る。
     #[test]
     fn the_audio_entry_license_url_has_no_type() {
@@ -994,7 +1024,7 @@ mod tests {
 
     /// pssh が無く ClearKey として扱えない入力を英語のエラーにすること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.5 (PSSH): Widevine は `pssh` を必要とする。
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH): Widevine は `pssh` を必要とする。
     /// `--drm-system` が無い入力を ClearKey と誤って通知しない。
     #[test]
     fn a_protected_track_without_pssh_needs_an_explicit_clearkey_system() {
@@ -1038,7 +1068,7 @@ mod tests {
     #[test]
     fn the_selected_drm_system_must_be_signaled_by_the_input() {
         let kid = test_kid();
-        let clearkey = pssh(CLEARKEY_SYSTEM_ID, 1, vec![kid], b"clearkey");
+        let clearkey = pssh(COMMON_SYSTEM_ID, 1, vec![kid], b"clearkey");
         let error = build_content_protections(
             Some(&tenc(kid, *b"cenc")),
             std::slice::from_ref(&clearkey),
@@ -1075,7 +1105,7 @@ mod tests {
 
     /// FairPlay の pssh に `--drm-cert-url` が無い入力を英語のエラーにすること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): FairPlay は certURL が REQUIRED
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL): FairPlay は certURL が REQUIRED
     /// だが、入力の pssh からは得られない。エラーで --drm-cert-url の指定を案内する。
     #[test]
     fn fairplay_without_a_certificate_url_is_rejected() {
@@ -1097,7 +1127,7 @@ mod tests {
 
     /// FairPlay の pssh と `--drm-cert-url` の入力では、入力の PSSH box と certURL を持つこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL) / §4.1.1.4.5 (PSSH): FairPlay の
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL) / §5.2.1.4.5 (PSSH): FairPlay の
     /// entry は certURL を REQUIRED とし、pssh は Optional である。入力の box は version も
     /// KID リストも書き換えずに再エンコードする。
     #[test]
@@ -1184,7 +1214,7 @@ mod tests {
 
     /// FairPlay の pssh が無く `--drm-cert-url` だけの入力では、pssh を持たない entry を作ること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.5 (PSSH): FairPlay の pssh は Optional であるため、
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH): FairPlay の pssh は Optional であるため、
     /// certURL だけで宣言できる。pssh が無い保護 track の従来のエラーにもならない。
     #[test]
     fn fairplay_without_pssh_is_declared_by_the_certificate_url() {
@@ -1228,7 +1258,7 @@ mod tests {
     /// FairPlay 以外の `pssh` だけの入力に `--drm-cert-url` を指定すると FairPlay の entry を
     /// 別に足すこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL) / §4.1.1.4.5 (PSSH): FairPlay は
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL) / §5.2.1.4.5 (PSSH): FairPlay は
     /// pssh を必須としないため、Widevine などの `pssh` しか無い入力でも certURL だけで宣言
     /// できる。他のシステムの entry には certURL を載せない。
     #[test]
@@ -1296,7 +1326,7 @@ mod tests {
     /// `pssh` が無く `--drm-system clearkey` と `--drm-cert-url` のとき、ClearKey と FairPlay の
     /// entry を並べること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.3 (ClearKey) / §4.1.1.4.3 (Certificate URL): ClearKey は
+    /// draft-ietf-moq-cmsf-02 §5.4 (ClearKey) / §5.2.1.4.3 (Certificate URL): ClearKey は
     /// `tenc.default_kid` から pssh を合成し、FairPlay は certURL だけで宣言する。
     #[test]
     fn clearkey_and_fairplay_are_built_without_pssh() {
@@ -1356,7 +1386,7 @@ mod tests {
     /// FairPlay と Widevine の pssh に `--drm-cert-url` と `--drm-la-url` を指定すると、
     /// Widevine に laURL、FairPlay に certURL を載せること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL) / §4.1.1.4.3 (Certificate URL):
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL) / §5.2.1.4.3 (Certificate URL):
     /// laURL の適用先は Widevine だけであり、FairPlay には laURL を載せない。
     #[test]
     fn fairplay_and_widevine_receive_their_own_urls() {
@@ -1415,7 +1445,7 @@ mod tests {
     /// FairPlay の pssh だけの入力に `--drm-cert-url` と `--drm-la-url` を指定すると、
     /// laURL の適用先が無いため英語のエラーになること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): FairPlay の entry に laURL を
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL): FairPlay の entry に laURL を
     /// 載せて回避しない。
     #[test]
     fn a_certificate_url_does_not_give_the_license_url_a_target() {
@@ -1522,7 +1552,7 @@ mod tests {
     /// 数えない。
     #[test]
     fn unrelated_systems_do_not_block_the_license_url() {
-        /// PlayReady の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+        /// PlayReady の system ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
         const PLAYREADY_SYSTEM_ID: [u8; 16] = [
             0x9a, 0x04, 0xf0, 0x79, 0x98, 0x40, 0x42, 0x86, 0xab, 0x92, 0xe6, 0x5b, 0xe0, 0x88,
             0x5f, 0x95,
@@ -1566,7 +1596,7 @@ mod tests {
     /// Widevine の `pssh` だけに `--drm-cert-url` を指定すると FairPlay の entry が加わること
     ///
     /// `--drm-system` を指定しない場合でも、入力の `pssh` から Widevine の entry を作り、
-    /// `certURL` から FairPlay の entry を別に作る (draft-ietf-moq-cmsf-01 §4.1.1.4.3)。
+    /// `certURL` から FairPlay の entry を別に作る (draft-ietf-moq-cmsf-02 §5.2.1.4.3)。
     #[test]
     fn widevine_without_a_selected_system_gets_a_fairplay_entry() {
         let kid = test_kid();
@@ -1617,12 +1647,12 @@ mod tests {
 
     /// `--drm-la-url` は 1 つのシステムにだけ載せること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): laURL は 1 つのライセンスサーバーを
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL): laURL は 1 つのライセンスサーバーを
     /// 指す。複数システムの入力では `--drm-system` で選ばずに URL を割り当てない。
     #[test]
     fn la_url_requires_a_single_selected_system() {
         let kid = test_kid();
-        let clearkey = pssh(CLEARKEY_SYSTEM_ID, 1, vec![kid], b"clearkey");
+        let clearkey = pssh(COMMON_SYSTEM_ID, 1, vec![kid], b"clearkey");
         let widevine = pssh(WIDEVINE_SYSTEM_ID, 0, Vec::new(), b"widevine");
         let options = DrmOptions {
             system: None,
@@ -1646,12 +1676,12 @@ mod tests {
     /// ClearKey と Widevine の両方の pssh に `--drm-system widevine` を指定した場合、
     /// 両方の entry が残り、laURL は Widevine の entry にだけ載ること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): laURL は `--drm-system` で選んだ
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL): laURL は `--drm-system` で選んだ
     /// 1 つのシステムにだけ載せる。
     #[test]
     fn la_url_is_attached_only_to_the_selected_system() {
         let kid = test_kid();
-        let clearkey = pssh(CLEARKEY_SYSTEM_ID, 1, vec![kid], b"clearkey");
+        let clearkey = pssh(COMMON_SYSTEM_ID, 1, vec![kid], b"clearkey");
         let widevine = pssh(WIDEVINE_SYSTEM_ID, 0, Vec::new(), b"widevine");
         let options = DrmOptions {
             system: Some(DrmSystem::Widevine),
@@ -1700,7 +1730,7 @@ mod tests {
 
     /// ClearKey / Widevine 以外のシステムしかない入力への `--drm-la-url` を英語のエラーにすること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL): この publisher が laURL を扱えるのは
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL): この publisher が laURL を扱えるのは
     /// ClearKey と Widevine だけである。
     #[test]
     fn la_url_is_rejected_for_other_drm_systems() {
@@ -1737,7 +1767,7 @@ mod tests {
 
     /// 保護されていない track では DRM オプションを無視し、entry も refID も作らないこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 暗号化されていない
+    /// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 暗号化されていない
     /// track に `contentProtectionRefIDs` を載せてはならない。入力が pssh を持つ平文の track でも
     /// 同じく無視する。警告そのものは、映像と音声の両方を見たうえで 1 回だけ出すために
     /// 呼び出し側が担う (`ContentProtectionOutcome::ignored_options`)。
@@ -1835,7 +1865,7 @@ mod tests {
 
     /// 保護されていない track では `--drm-cert-url` だけでも無視すること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): 暗号化されていない
+    /// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): 暗号化されていない
     /// track に `contentProtectionRefIDs` を載せてはならない。FairPlay の entry も作らない。
     #[test]
     fn an_unprotected_track_ignores_the_certificate_url() {
@@ -1862,7 +1892,7 @@ mod tests {
 
     /// 映像と音声を連結するとき、FairPlay を `--drm-la-url` のシステム数に数えないこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.2 (License URL) / §4.1.1.4.3 (Certificate URL):
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.2 (License URL) / §5.2.1.4.3 (Certificate URL):
     /// FairPlay は `certURL` で宣言し `laURL` の適用先にしない。映像が FairPlay と Widevine、
     /// 音声が Widevine でも、適用先の Widevine は 1 つであるため連結できる。
     #[test]
@@ -1933,7 +1963,7 @@ mod tests {
 
     /// FairPlay の entry がカタログ JSON を往復し、certURL を落とすと拒否されること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): FairPlay の entry は certURL を
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL): FairPlay の entry は certURL を
     /// REQUIRED とする。JSON には `url` だけを載せ、`type` は載せない。
     #[test]
     fn the_fairplay_entry_round_trips_and_requires_the_certificate_url() {
@@ -2013,6 +2043,39 @@ mod tests {
         assert!(
             format!("{error}").contains("certURL"),
             "エラーが certURL の欠如を示すこと: {error}"
+        );
+    }
+
+    /// W3C Common SystemID の PSSH を持つ入力を `--drm-system clearkey` で選択できること
+    ///
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4: 入力の ClearKey PSSH は
+    /// Common SystemID を持ち、カタログの DRM systemID は DASH-IF Clear Key の値になる。
+    #[test]
+    fn clearkey_selection_accepts_a_common_system_id_pssh() {
+        let kid = test_kid();
+        let input = pssh(COMMON_SYSTEM_ID, 1, vec![kid], b"clearkey");
+        let outcome = build_content_protections(
+            Some(&tenc(kid, *b"cenc")),
+            std::slice::from_ref(&input),
+            DrmOptions {
+                system: Some(DrmSystem::ClearKey),
+                la_url: None,
+                cert_url: None,
+            },
+            "cp-",
+        )
+        .expect("Common SystemID の PSSH を ClearKey として選択できること");
+        let entries = outcome.content_protections;
+        assert_eq!(entries.len(), 1, "ClearKey の entry を 1 つ作ること");
+        assert_eq!(
+            entries[0].drm_system.system_id,
+            uuid_string(&CLEARKEY_SYSTEM_ID),
+            "カタログの systemID が DASH-IF Clear Key の値になること"
+        );
+        assert_eq!(
+            entries[0].drm_system.pssh.as_deref(),
+            Some(expected_base64(&input).as_str()),
+            "入力の PSSH box をそのまま Base64 にすること"
         );
     }
 }

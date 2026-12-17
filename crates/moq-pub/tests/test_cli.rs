@@ -398,7 +398,7 @@ fn fairplay_protected_cmaf() -> Vec<u8> {
     const SAMPLE_DURATION: u32 = 3_000;
     /// テストで使う KID
     const KID: [u8; 16] = [0x11; 16];
-    /// FairPlay の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+    /// FairPlay の system ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
     const FAIRPLAY_SYSTEM_ID: [u8; 16] = [
         0x94, 0xce, 0x86, 0xfb, 0x07, 0xff, 0x4f, 0x43, 0xad, 0xb8, 0x93, 0xd2, 0xfa, 0x96, 0x8c,
         0xa2,
@@ -479,7 +479,7 @@ fn fairplay_protected_cmaf() -> Vec<u8> {
 
 /// `--input-cmaf` が FairPlay の pssh を持つ保護された CMAF を拒否すること
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.3 (Certificate URL): FairPlay の certURL は REQUIRED
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL): FairPlay の certURL は REQUIRED
 /// だが、入力の pssh からは得られない。入力の検証は接続前に行うため、接続先が無くても
 /// 終了コード 1 で理由が表示される。
 #[test]

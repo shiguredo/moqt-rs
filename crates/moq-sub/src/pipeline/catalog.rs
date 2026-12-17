@@ -801,7 +801,7 @@ pub(super) fn extract_video_info(
     let fps = track.framerate.unwrap_or(30.0);
     // locmaf / cmaf の track は initRef から CMAF Header を得る。取得できない locmaf は
     // 購読対象から外し (draft-einarsson-moq-locmaf-02 §5 / §6)、cmaf はエラーを返して
-    // 呼び出し側が次の候補へ進む (draft-ietf-moq-cmsf-01 §3.1)
+    // 呼び出し側が次の候補へ進む (draft-ietf-moq-cmsf-02 §3.1)
     let Some(ResolvedMediaInit {
         packaging,
         init,
@@ -838,15 +838,15 @@ pub(super) fn extract_video_info(
         .map_err(|_| Error::Other("catalog track width is out of u32 range".to_string()))?;
     let height = u32::try_from(height)
         .map_err(|_| Error::Other("catalog track height is out of u32 range".to_string()))?;
-    // streamMapping は loc packaging 向けのキーであり、他の packaging では値を解釈しない
-    // (draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) / §5.2.5 (Packaging metadata))。
+    // streamMapping は loc と cmaf の packaging で定義されたキーである
+    // (draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) /
+    //  draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) / §3.7.3 (Packaging metadata))。
     // locmaf は LOCMAF-02 §5 が streamMapping を定義せず、1 group の Object を単一の
     // subgroup に載せる (LOCMAF-02 §3) ため、packaging が定めない track は group モードとして
     // 扱う (draft-ietf-moq-msf-02 §6 (Media transmission): 各 Object は Subgroup 0 に置く SHOULD)。
-    // cmaf も CMSF-01 §3 が streamMapping を定義しないため同じ扱いにする。
     // MSF-02 §5.2.5 は packaging に定義されていないキーを無視することを MUST とする。
     let stream_mapping = match packaging {
-        MsfPackaging::Locmaf | MsfPackaging::Cmaf => StreamMapping::Group,
+        MsfPackaging::Locmaf => StreamMapping::Group,
         _ => track
             .stream_mapping()
             .map_err(|e| {
@@ -878,6 +878,22 @@ pub(super) fn extract_audio_info(
     catalog: &MsfCatalog,
     clear_keys: &[ClearKey],
 ) -> Result<Option<AudioTrackInfo>> {
+    // cmaf の音声は group の stream mapping だけに対応する。object では Object ごとに
+    // 別の Subgroup で届き、現在の音声配送経路は到着順の入れ替わりを回復できないため、
+    // 誤って再生せず購読対象から外す。
+    if matches!(track.packaging, MsfPackaging::Cmaf)
+        && track.stream_mapping().map_err(|e| {
+            Error::Other(format!(
+                "catalog audio track {:?} has an invalid streamMapping: {e}",
+                track.name
+            ))
+        })? == Some(StreamMapping::Object)
+    {
+        return Err(Error::Other(format!(
+            "catalog audio track {:?} uses streamMapping=object, which this subscriber does not support yet",
+            track.name
+        )));
+    }
     let codec = track
         .codec
         .clone()
@@ -966,10 +982,10 @@ impl ResolvedProtection {
 /// `Ok(None)` は購読対象から外すことを表す。locmaf は取得できないヘッダを警告して外す
 /// (draft-einarsson-moq-locmaf-02 §5 / §6)。cmaf はヘッダの前提を満たさない track で
 /// エラーを返し、呼び出し側が track を飛ばして次の候補へ進む
-/// (draft-ietf-moq-cmsf-01 §3.1)。
+/// (draft-ietf-moq-cmsf-02 §3.1)。
 ///
 /// 保護の有無はカタログの `contentProtectionRefIDs` と CMAF Header の `tenc` の両方で
-/// 判定する (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。食い違う track は購読対象から外す
+/// 判定する (draft-ietf-moq-cmsf-02 §5.2.2 / §5.3)。食い違う track は購読対象から外す
 /// (警告は [`resolve_cmaf_protection`] が 1 回だけ出す)。
 pub(super) fn resolve_media_init(
     track: &MsfTrack,
@@ -1054,7 +1070,7 @@ pub(super) fn resolve_locmaf_track(
 
 /// cmaf の track の initRef から CMAF Header を得て、解析情報を組み立てる
 ///
-/// draft-ietf-moq-cmsf-01 §3.1 (Initialization data): cmaf の track は `initRef` を必須とし、
+/// draft-ietf-moq-cmsf-02 §3.1 (Initialization data): cmaf の track は `initRef` を必須とし、
 /// 参照先の initDataList entry は `inline` でなければならない。参照先が `inline` である
 /// ことはカタログの decode が検査するが、この example はカタログの組み立てを経ない入力も
 /// 扱うため、ここでも確かめて英語のエラーを返す。
@@ -1113,9 +1129,9 @@ pub(super) enum CmafProtectionFacts {
 
 /// カタログと CMAF Header から track の保護を判定する (ログを出さない)
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection Reference IDs): `contentProtectionRefIDs`
+/// draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs): `contentProtectionRefIDs`
 /// を持つ track は CENC で保護されており、持たない track は保護されていない。一方、
-/// §4.2 (Initialization data for protected tracks): 保護された track の CMAF Header は
+/// §5.3 (Initialization data for protected tracks): 保護された track の CMAF Header は
 /// `sinf` / `schm` / `schi` / `tenc` を持たなければならない。この 2 つが食い違う track は
 /// 購読対象から外す。
 ///
@@ -1130,16 +1146,26 @@ pub(super) fn classify_cmaf_protection(
     catalog: &MsfCatalog,
     init: &CmafTrack,
 ) -> std::result::Result<CmafProtectionFacts, String> {
+    // draft-ietf-moq-cmsf-02 §5.1 (Relationship to MSF encryption fields): cmaf の track は
+    // encryptionScheme と contentProtectionRefIDs の両方が無いときだけ平文である。
+    // encryptionScheme は MOQT Object payload への object-level 暗号化を示すが、本実装は
+    // その解除に対応していない。平文として扱わず、購読対象から外す。
+    if track.encryption_scheme.is_some() {
+        return Err(
+            "the track uses object-level encryption (encryptionScheme), which this subscriber does not support"
+                .to_string(),
+        );
+    }
     let catalog_ids = track.content_protection_ref_ids.as_deref();
     let init_protected = init.is_protected();
     match (catalog_ids, init_protected) {
         (None, false) => Ok(CmafProtectionFacts::Unprotected),
         (None, true) => Err(
-            "the CMAF Header is CENC-protected but the catalog has no contentProtectionRefIDs (draft-ietf-moq-cmsf-01 §4.1.2)"
+            "the CMAF Header is CENC-protected but the catalog has no contentProtectionRefIDs (draft-ietf-moq-cmsf-02 §5.2.2)"
                 .to_string(),
         ),
         (Some(_), false) => Err(
-            "the catalog declares contentProtectionRefIDs but the CMAF Header is not CENC-protected (draft-ietf-moq-cmsf-01 §4.2)"
+            "the catalog declares contentProtectionRefIDs but the CMAF Header is not CENC-protected (draft-ietf-moq-cmsf-02 §5.3)"
                 .to_string(),
         ),
         (Some(ids), true) => {
@@ -1169,7 +1195,7 @@ pub(super) fn classify_cmaf_protection(
                 b"cbcs" => "cbcs",
                 other => {
                     return Err(format!(
-                        "the CMAF Header uses the unsupported protection scheme '{}' (draft-ietf-moq-cmsf-01 §4.1.1.3)",
+                        "the CMAF Header uses the unsupported protection scheme '{}' (draft-ietf-moq-cmsf-02 §5.2.1.3)",
                         String::from_utf8_lossy(other)
                     ));
                 }
@@ -1189,7 +1215,7 @@ pub(super) fn classify_cmaf_protection(
 /// 判定は [`classify_cmaf_protection`] が行い、この関数は結果のログだけを担当する。
 /// 購読対象から外す場合は理由を英語で 1 回だけ警告する。保護されている場合は、CMAF Header の
 /// `pssh` の systemID が参照先の `contentProtections` にあるかを確かめる。`pssh` は
-/// §4.1.1.4.5 で Optional であり、カタログの `pssh` と init segment の box も同一とは限らない
+/// §5.2.1.4.5 で Optional であり、カタログの `pssh` と init segment の box も同一とは限らない
 /// (Base64 表現であるため) ので、一致しない場合は警告に留める。
 ///
 /// 保護されている track は、鍵があり `cenc` で復号できるときだけ再生する
@@ -1219,6 +1245,12 @@ pub(super) fn resolve_cmaf_protection(
     // CMAF Header の pssh が参照先の systemID と一致するかを確かめる
     for pssh_box in init.pssh_boxes() {
         let system_id = uuid_string(&pssh_box.system_id);
+        // W3C Common SystemID は特定の DRM システムの ID ではなく、任意の DRM システムが
+        // 共通形式の PSSH を運ぶために使う (draft-ietf-moq-cmsf-02 §5.4)。ClearKey の
+        // PSSH がこの ID を持つのは正常であり、カタログに同じ systemID が無くても警告しない。
+        if system_id.eq_ignore_ascii_case(CMSF_COMMON_SYSTEM_ID) {
+            continue;
+        }
         if !system_ids
             .iter()
             .any(|declared| declared.eq_ignore_ascii_case(&system_id))
@@ -1280,7 +1312,7 @@ pub(super) fn resolve_clear_key_decryption(
     }
     if !system_ids
         .iter()
-        .any(|system_id| system_id.eq_ignore_ascii_case(CLEAR_KEY_SYSTEM_ID))
+        .any(|system_id| system_id.eq_ignore_ascii_case(CMSF_CLEARKEY_SYSTEM_ID))
     {
         return Err(
             "the catalog contentProtections do not declare the ClearKey DRM system".to_string(),
@@ -1328,7 +1360,7 @@ pub(super) fn resolve_clear_key_decryption(
 
 /// 16 バイトの値を CMSF の UUID 表記 (`8-4-4-4-12`) にする
 ///
-/// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID): systemID は
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.1 (System ID): systemID は
 /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` 形式の UUID 文字列で通知する。
 pub(super) fn uuid_string(bytes: &[u8; 16]) -> String {
     let mut text = String::new();

@@ -1595,22 +1595,6 @@ pub(super) fn prepare_media_state(
     // Group の切り替えで次の Group の映像 Object を保留する gate は購読で 1 つ持つ。
     // stream task 間で共有し、session 移行の直前に世代を進めて状態を捨てる
     let group_switch = std::sync::Arc::new(SharedGroupSwitchGate::new());
-    // object モードの並べ替えと復号器の共有状態は購読で 1 つ持つ。Group モードでは
-    // 並べ替えも復号器の共有もしない (既存の stream ごとの復号を変えない)
-    let object_mode_video = std::sync::Arc::new(ObjectModeVideo::new(
-        session
-            .video_info
-            .as_ref()
-            .filter(|_| session.subscribe_video)
-            .map(|video| video.stream_mapping)
-            .unwrap_or(StreamMapping::Group),
-        playback,
-        session
-            .video_info
-            .as_ref()
-            .filter(|_| session.subscribe_video)
-            .map(|video| video.codec.as_str()),
-    ));
     // Audio Config の解釈 (codec 判定) と音声デコーダの生成に使う catalog の audio codec
     let audio_codec = session.audio_info.as_ref().map(|a| a.codec.clone());
     // 購読する track の packaging と CMAF Header の情報を、stream task、FETCH 応答、
@@ -1638,6 +1622,34 @@ pub(super) fn prepare_media_state(
                 audio.decryption.clone(),
             )
         });
+    // object モードの並べ替えと復号器の共有状態は購読で 1 つ持つ。Group モードでは
+    // 並べ替えも復号器の共有もしない (既存の stream ごとの復号を変えない)
+    let object_mode_video = std::sync::Arc::new(ObjectModeVideo::new(
+        session
+            .video_info
+            .as_ref()
+            .filter(|_| session.subscribe_video)
+            .map(|video| video.stream_mapping)
+            .unwrap_or(StreamMapping::Group),
+        playback,
+        session
+            .video_info
+            .as_ref()
+            .filter(|_| session.subscribe_video)
+            .map(|video| video.codec.as_str()),
+        video
+            .as_ref()
+            .filter(|setup| setup.is_cmaf())
+            .map(|setup| ObjectModeCmaf {
+                track: setup.init.clone().expect("cmaf track has init state"),
+                unsupported: setup
+                    .unsupported
+                    .clone()
+                    .expect("cmaf track has unsupported state"),
+                prft: setup.prft.clone().expect("cmaf track has prft state"),
+                decryption: setup.decryption.clone(),
+            }),
+    ));
     MediaSubscriptionState {
         track_map,
         fetch_targets,

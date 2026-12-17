@@ -232,6 +232,25 @@ pub(super) async fn deliver_video_fetch_response(
             .as_ref()
             .and_then(MediaTrackSetup::track_video_config),
     };
+    // object モードの cmaf は、live と同じ並べ替えと共有復号器で FETCH 応答も処理する。
+    // cmaf の Group モードは初期化済み demuxer を使う sample 単位の配送経路へ流す。
+    // LOCMAF は streamMapping を定義しないため常に Group モードである。
+    if ctx.object_mode_video.is_object_mode() {
+        // object モードでは、FETCH で取得した Group の続きがライブの Subgroup で届く。
+        // FETCH もライブと同じ復号器で復号し、ライブの delta が FETCH で復号した参照を
+        // 使えるようにする (ライブの object モードと同じく、表示待ちの超過でも復号を止めない)
+        read_video_fetch_stream(
+            stream,
+            &ctx.data_plane,
+            stream_id,
+            fetch_decoder,
+            ctx.stream_num,
+            VideoFetchDecoding::ObjectMode(&ctx.object_mode_video),
+            &delivery,
+        )
+        .await;
+        return;
+    }
     if let Some(setup) = ctx.video.as_ref().filter(|setup| setup.init().is_some()) {
         // locmaf / cmaf の映像は sample 単位の配送経路へ流す。どちらも FETCH 応答は 1 本の
         // stream で複数の Group を運ぶため、Group ごとの状態を切り替える。LOCMAF は Object の
@@ -294,22 +313,6 @@ pub(super) async fn deliver_video_fetch_response(
             fetch_decoder,
             ctx.stream_num,
             decoding,
-            &delivery,
-        )
-        .await;
-        return;
-    }
-    if ctx.object_mode_video.is_object_mode() {
-        // object モードでは、FETCH で取得した Group の続きがライブの Subgroup で届く。
-        // FETCH もライブと同じ復号器で復号し、ライブの delta が FETCH で復号した参照を
-        // 使えるようにする (ライブの object モードと同じく、表示待ちの超過でも復号を止めない)
-        read_video_fetch_stream(
-            stream,
-            &ctx.data_plane,
-            stream_id,
-            fetch_decoder,
-            ctx.stream_num,
-            VideoFetchDecoding::ObjectMode(&ctx.object_mode_video),
             &delivery,
         )
         .await;

@@ -160,6 +160,7 @@ fn delta_all_operations() {
             MsfDeltaOperation::Clone {
                 tracks: vec![MsfCloneTrack {
                     content_protection_ref_ids: None,
+                    emsg: None,
                     name: "clone".to_string(),
                     parent_name: "original".to_string(),
                     parent_namespace: None,
@@ -375,6 +376,7 @@ fn clone_track_roundtrip_all_fields() {
         operations: vec![MsfDeltaOperation::Clone {
             tracks: vec![MsfCloneTrack {
                 content_protection_ref_ids: None,
+                emsg: None,
                 name: "clone".to_string(),
                 parent_name: "original".to_string(),
                 // draft-ietf-moq-msf-02 §5.2.35 (Parent namespace):
@@ -454,6 +456,7 @@ fn clone_track_roundtrip_with_target_latency() {
         operations: vec![MsfDeltaOperation::Clone {
             tracks: vec![MsfCloneTrack {
                 content_protection_ref_ids: None,
+                emsg: None,
                 name: "clone".to_string(),
                 parent_name: "original".to_string(),
                 parent_namespace: None,
@@ -518,6 +521,7 @@ fn clone_track_roundtrip_with_track_duration() {
         operations: vec![MsfDeltaOperation::Clone {
             tracks: vec![MsfCloneTrack {
                 content_protection_ref_ids: None,
+                emsg: None,
                 name: "clone".to_string(),
                 parent_name: "original".to_string(),
                 parent_namespace: None,
@@ -1309,6 +1313,7 @@ fn accessibility_empty_some_roundtrip() {
     // clone の Some([]) は省略せず保持され roundtrip すること (None と区別する)
     let track = MsfCloneTrack {
         content_protection_ref_ids: None,
+        emsg: None,
         name: "c".to_string(),
         parent_name: "p".to_string(),
         parent_namespace: None,
@@ -1387,6 +1392,7 @@ fn accessibility_clone_none_omitted() {
         operations: vec![MsfDeltaOperation::Clone {
             tracks: vec![MsfCloneTrack {
                 content_protection_ref_ids: None,
+                emsg: None,
                 name: "c".to_string(),
                 parent_name: "p".to_string(),
                 parent_namespace: None,

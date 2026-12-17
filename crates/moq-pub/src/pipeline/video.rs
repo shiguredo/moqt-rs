@@ -160,7 +160,7 @@ pub(super) async fn begin_video_group(
         context.data_plane,
     );
     // cmaf の Object は Properties を載せないため、SUBGROUP_HEADER の PROPERTIES ビットを
-    // 立てない (draft-ietf-moq-cmsf-01 §3.3 / draft-ietf-moq-transport-23 §11.3.1)
+    // 立てない (draft-ietf-moq-cmsf-02 §3.3 / draft-ietf-moq-transport-23 §11.3.1)
     let has_properties = !is_deferred_packaging(context.config.packaging);
     // 映像は 1 group = 1 unidirectional stream で送る
     // (draft-ietf-moq-loc-05 §4.2)。datagram 配送は音声トラックだけに
@@ -428,18 +428,15 @@ pub(super) async fn send_encoded_video_frames(
 /// chunk のバイト列は 1 sample につき 1 回だけ組み立て、同じ Object を送るすべての経路で
 /// 同じものを使う。経路は PUBLISH の writer、受信 SUBSCRIBE の購読者、`media_cache` である。
 /// cmaf の Object は Properties を載せないため、`SubgroupWriter` には
-/// `has_properties: false` を渡して作られた writer を使う。
+/// `has_properties: false` を渡して作られた writer を使う。streamMapping が `object` の
+/// ときは 1 Object を Object ID と同じ Subgroup ID の Subgroup に載せる
+/// (draft-ietf-moq-cmsf-02 §3.5 (Stream mapping))。
 pub(super) async fn send_cmaf_video_frame(
     context: &mut VideoInputContext<'_>,
     ef: EncodedFrame,
 ) -> Result<()> {
     if context.config.packaging == Packaging::Locmaf {
         return send_live_locmaf_video_frame(context, ef).await;
-    }
-    if context.config.stream_mapping != StreamMapping::Group {
-        return Err(Error::Other(
-            "cmaf packaging requires the group stream mapping".to_string(),
-        ));
     }
     {
         let cmaf = context
@@ -451,7 +448,7 @@ pub(super) async fn send_cmaf_video_frame(
     if ef.is_keyframe {
         // Group の境界は CMAF Fragment の境界と一致させる。キーフレームで新しい Group を
         // 開始し、先行ピクチャを持たない SAP type 1 の Object で始める
-        // (draft-ietf-moq-cmsf-01 §3.4)
+        // (draft-ietf-moq-cmsf-02 §3.4)
         let mut no_group_durations = Vec::<Option<u64>>::new().into_iter();
         begin_video_group(context, &mut no_group_durations).await?;
     }
@@ -475,6 +472,45 @@ pub(super) async fn send_cmaf_video_frame(
         }
     };
     let properties = LocProperties::new();
+    let object_mode = context.config.stream_mapping == StreamMapping::Object;
+    // object モードでは Group の開始より前の Object を送れない。writer を持たない
+    // ときと同じく、次のキーフレームから再開する
+    let object_id = if object_mode {
+        let Some(group_id) = *context.started_video_group_id else {
+            tracing::debug!("Skipping a CMAF video sample without an open subgroup stream");
+            return Ok(());
+        };
+        let video_request_id = context.video_request_id.expect("video request_id enabled");
+        let object_id = *context.video_object_id;
+        *context.video_object_id += 1;
+        let (video_handle, video_data_plane) = publish_sink(
+            context.video_publish_target.as_ref(),
+            context.handle,
+            context.data_plane,
+        );
+        *context.current_video_writer = Some(
+            SubgroupWriter::new(
+                video_handle,
+                video_data_plane,
+                video_request_id,
+                VIDEO_TRACK_ALIAS,
+                group_id,
+                SubgroupIdMode::FirstObjectId,
+                object_id,
+                DEFAULT_PUBLISHER_PRIORITY,
+                false,
+                publish_start_location(
+                    context.client,
+                    context.video_publish_target.as_ref(),
+                    video_request_id,
+                ),
+            )
+            .await?,
+        );
+        object_id
+    } else {
+        0
+    };
     // PUBLISH の writer へ書き、フィルタを通過した Object だけを FETCH 用に保持する
     if let Some(writer) = context.current_video_writer.as_mut() {
         let location = writer.next_object_location();
@@ -493,9 +529,56 @@ pub(super) async fn send_cmaf_video_frame(
         tracing::debug!("Skipping a CMAF video sample without an open subgroup stream");
         return Ok(());
     }
+    if object_mode {
+        // object モードでは 1 Object を書いたら Subgroup を閉じる
+        let video_request_id = context.video_request_id.expect("video request_id enabled");
+        if let Some(writer) = context.current_video_writer.take() {
+            writer
+                .finish(publish_start_location(
+                    context.client,
+                    context.video_publish_target.as_ref(),
+                    video_request_id,
+                ))
+                .await?;
+        }
+    }
     // 受信 SUBSCRIBE の購読者にも同じ bytes を送る
     for peer in context.peer_subscriptions.iter_mut() {
         if peer.track != PublishedTrack::Video || peer.ended {
+            continue;
+        }
+        if object_mode {
+            let Some(group_id) = *context.started_video_group_id else {
+                continue;
+            };
+            let mut writer = SubgroupWriter::new(
+                context.handle,
+                context.data_plane,
+                peer.request_id,
+                peer.alias,
+                group_id,
+                SubgroupIdMode::FirstObjectId,
+                object_id,
+                DEFAULT_PUBLISHER_PRIORITY,
+                false,
+                context.client.subscription_filter_start(peer.request_id),
+            )
+            .await?;
+            let write_result = writer.write_object(&payload, &properties).await;
+            let finish_result = writer
+                .finish(context.client.subscription_filter_start(peer.request_id))
+                .await;
+            if let Err(e) = write_result.and(finish_result) {
+                if is_peer_stream_reset(&e) {
+                    tracing::info!(
+                        "Peer video stream was reset by peer; dropping the subscription: request_id={}",
+                        peer.request_id
+                    );
+                    peer.ended = true;
+                } else {
+                    return Err(e);
+                }
+            }
             continue;
         }
         let Some(writer) = peer.writer.as_mut() else {

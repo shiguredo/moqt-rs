@@ -440,13 +440,15 @@ fn wallclock_index_accepts_integer_valued_json_numbers() {
     ));
 }
 
-/// CMSF-01 §3.6.2 の例 (index を `L` に置き換えたもの) を record に変換できること
+/// CMSF-02 §3.8.4 の例を record に変換できること
 ///
-/// draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline): index は `L`、data は 2 要素の整数
-/// 配列で、1 要素目が SAP type (0〜3)、2 要素目が最も早い表示時刻 (ms) である。
+/// draft-ietf-moq-cmsf-02 §3.8.1 (SAP Type timeline): index は `L`、data は 2 要素の整数
+/// 配列で、1 要素目が SAP type (0〜3)、2 要素目が media presentation time (ms 単位の
+/// floor) である。SAP type 1〜3 では T_SAP、SAP type 0 では Object 内 sample の最も早い
+/// presentation time である。
 #[test]
 fn cmsf_sap_type_timeline_example_roundtrip() {
-    let json = br#"[{"L":[0,0],"data":[2,0]},{"L":[0,60],"data":[3,2100]},{"L":[1,0],"data":[2,4000]},{"L":[1,60],"data":[3,6100]}]"#;
+    let json = br#"[{"L":[0,0],"data":[2,0]},{"L":[0,60],"data":[2,2000]},{"L":[1,0],"data":[2,4000]},{"L":[1,60],"data":[2,6000]}]"#;
     let timeline = MsfEventTimeline::decode(json).expect("例を decode できること");
     let records =
         Vec::<CmsfSapTypeRecord>::try_from(&timeline).expect("例を record に変換できること");
@@ -457,25 +459,25 @@ fn cmsf_sap_type_timeline_example_roundtrip() {
                 group_id: 0,
                 object_id: 0,
                 sap_type: 2,
-                ept_ms: 0,
+                time_ms: 0,
             },
             CmsfSapTypeRecord {
                 group_id: 0,
                 object_id: 60,
-                sap_type: 3,
-                ept_ms: 2100,
+                sap_type: 2,
+                time_ms: 2000,
             },
             CmsfSapTypeRecord {
                 group_id: 1,
                 object_id: 0,
                 sap_type: 2,
-                ept_ms: 4000,
+                time_ms: 4000,
             },
             CmsfSapTypeRecord {
                 group_id: 1,
                 object_id: 60,
-                sap_type: 3,
-                ept_ms: 6100,
+                sap_type: 2,
+                time_ms: 6000,
             },
         ],
         "例の 4 record を読み出せること"
@@ -486,6 +488,78 @@ fn cmsf_sap_type_timeline_example_roundtrip() {
         rebuilt, timeline,
         "record と timeline の相互変換が一致すること"
     );
+}
+
+/// SAP type 3 は Group の先頭以外の Object で使えること
+///
+/// draft-ietf-moq-cmsf-02 §3.8.1 (SAP Type timeline): Group の最初の Object でだけ
+/// SAP type 1 か 2 を要求し、それ以外の Object では SAP type 3 も許す。
+#[test]
+fn cmsf_sap_type_timeline_allows_sap_type_3_after_first_object() {
+    let timeline =
+        MsfEventTimeline::decode(br#"[{"L":[0,0],"data":[2,0]},{"L":[0,60],"data":[3,6000]}]"#)
+            .expect("SAP type 3 を含む timeline を decode できること");
+    let records =
+        Vec::<CmsfSapTypeRecord>::try_from(&timeline).expect("例を record に変換できること");
+    assert_eq!(
+        records,
+        vec![
+            CmsfSapTypeRecord {
+                group_id: 0,
+                object_id: 0,
+                sap_type: 2,
+                time_ms: 0,
+            },
+            CmsfSapTypeRecord {
+                group_id: 0,
+                object_id: 60,
+                sap_type: 3,
+                time_ms: 6000,
+            },
+        ],
+        "Group の先頭以外の Object で SAP type 3 を受理すること"
+    );
+}
+
+/// CMSF の SAP Type timeline track の catalog 要件
+///
+/// draft-ietf-moq-cmsf-02 §3.8.2 (SAP Type timeline catalog requirements): track は
+/// packaging eventtimeline、eventType org.ietf.moq.cmsf.sap、depends に対象 media track 名
+/// 1 要素を持たなければならない。
+#[test]
+fn cmsf_sap_type_timeline_catalog_requires_single_track_name_depends() {
+    let make = |depends: &str| {
+        format!(
+            r#"{{
+                "version": "draft-02",
+                "tracks": [
+                    {{"name": "sap", "packaging": "eventtimeline", "isLive": true,
+                      "eventType": "org.ietf.moq.cmsf.sap", "depends": {depends},
+                      "mimeType": "application/json"}},
+                    {{"name": "media", "packaging": "loc", "isLive": true}}
+                ]
+            }}"#
+        )
+    };
+    MsfCatalogDocument::decode(
+        make(r#"["media"]"#).as_bytes(),
+        shiguredo_moqt::msf::MsfCompression::None,
+    )
+    .expect("対象 media track 名 1 要素の depends を持つ SAP Type timeline を受理すること");
+
+    for depends in ["[]", r#"["media","media"]"#, "[1]"] {
+        let json = make(depends);
+        assert!(
+            matches!(
+                MsfCatalogDocument::decode(
+                    json.as_bytes(),
+                    shiguredo_moqt::msf::MsfCompression::None
+                ),
+                Err(MessageError::InvalidCatalog(_))
+            ),
+            "depends={depends} の SAP Type timeline を拒否すること"
+        );
+    }
 }
 
 /// SAP Type timeline として不正な entry を拒否すること
@@ -570,7 +644,7 @@ fn cmsf_sap_type_timeline_accepts_integer_valued_json_numbers() {
             group_id: 0,
             object_id: 1,
             sap_type: 2,
-            ept_ms: 1000,
+            time_ms: 1000,
         }],
         "整数値の JSON number を整数として読むこと"
     );
@@ -585,7 +659,7 @@ fn cmsf_sap_type_records_reject_invalid_values() {
             group_id: 0,
             object_id: 1,
             sap_type,
-            ept_ms: 0,
+            time_ms: 0,
         }];
         assert!(
             matches!(
@@ -601,7 +675,7 @@ fn cmsf_sap_type_records_reject_invalid_values() {
         group_id: 0,
         object_id: 0,
         sap_type: 3,
-        ept_ms: 0,
+        time_ms: 0,
     }];
     assert!(
         matches!(
@@ -612,9 +686,9 @@ fn cmsf_sap_type_records_reject_invalid_values() {
     );
 }
 
-/// SAP Type timeline の eventType が CMSF-01 §3.6.1 の値であること
+/// SAP Type timeline の eventType が CMSF-02 §3.8.1 の値であること
 ///
-/// draft-ietf-moq-cmsf-01 §3.6.1 (SAP Type timeline): track の `eventType` は
+/// draft-ietf-moq-cmsf-02 §3.8.1 (SAP Type timeline): track の `eventType` は
 /// `org.ietf.moq.cmsf.sap` でなければならない。
 #[test]
 fn cmsf_sap_type_event_type_matches_the_specification() {

@@ -14,14 +14,20 @@ chunk に戻して sample 単位で再生と `--mp4` 録画に載せる。
 
 catalog の packaging が `cmaf` の映像 / 音声トラックも購読できる。cmaf の track は
 `initRef` の inline な `initDataList` entry から CMAF Header を受け取り、Object を
-`moof` + `mdat` の組に分割して sample 単位で再生と `--mp4` 録画に載せる。
+`moof` + `mdat` の組に分割して sample 単位で再生と `--mp4` 録画に載せる。CMSF-02 §3.1 は
+`track-property` の initData も許すが、moq-sub は inline だけに対応する。cmaf の映像は
+`streamMapping` の `group` / `object` の両方を受信し、object では Group 内の Subgroup を
+並べ替えて再生する。cmaf の音声の object mapping には未対応である。
 
 CENC で保護された LOCMAF と cmaf の track も購読できる。`--clear-key` で `tenc.default_KID`
-に一致する KID の鍵を渡すと、sample を復号して再生する。鍵が無い cmaf は再生も録画も
+に一致する KID の鍵を渡すと、sample を復号して再生する。ClearKey の判定はカタログの
+`contentProtections` の `systemID` が `e2719d58-a985-b3c9-781a-b030af78d30e` であることで行い、
+PSSH の Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` では行わない。鍵が無い cmaf は再生も録画も
 できないため次の候補へ進み、鍵が無い LOCMAF は再生せず暗号化された sample のまま
 fragmented MP4 に録画する。鍵がある場合も録画は暗号化されたままである。保護された track を
 含む `--mp4` 録画は fragmented MP4 になり、その経路は cmaf の track を扱えないため cmaf を
-録画対象から外す。
+録画対象から外す。`encryptionScheme` がある track は object-level 暗号化を解除できないため
+購読対象から外す (CMSF-02 §5.1)。
 
 catalog の track は packaging と role と codec が一致する候補を順に試し、初期化データや
 保護の判定で使えない track は英語の警告を残して次の候補へ進む。同じ catalog に `loc` と
@@ -319,6 +325,7 @@ moq-sub は datagram で届いた OBJECT_DATAGRAM を自ら decode し、subgrou
 - `contentProtectionRefIDs` を持つ track も購読する。カタログの `scheme` と CMAF Header の
   `schm.scheme_type` が一致することを確かめる。カタログと CMAF Header の片方だけが保護を
   示す track と、scheme が一致しない track は購読対象から外し、英語の警告を 1 回出す
+- ClearKey の判定はカタログの `systemID` (`e2719d58-a985-b3c9-781a-b030af78d30e`) で行い、PSSH の Common SystemID (`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) では行わない (§5.4)
 - 保護された track は、`--clear-key` に `tenc.default_KID` と一致する KID の鍵があるときだけ
   復号して再生する。鍵が無い場合はデコーダを生成せず、フレームも送出せず、購読と `--mp4`
   録画だけを行う。復号する場合も録画は暗号化されたままである
@@ -383,33 +390,36 @@ loc packaging の音声は Opus と AAC-LC (`mp4a.40.2`) を録画する。bare 
 ## cmaf packaging
 
 `cmaf` packaging の track は、CMAF でパッケージしたメディアを MSF のカタログ・タイムライン・
-ABR の枠組みで運ぶ (draft-ietf-moq-cmsf-01)。moq-sub は次の規則で購読・再生・録画する。
+ABR の枠組みで運ぶ (draft-ietf-moq-cmsf-02)。moq-sub は次の規則で購読・再生・録画する。
 
 - `initRef` が inline の `initDataList` entry を指す track だけを購読する。inline 以外を指す
-  track と、init segment の前提 (moov の trak が 1 つ、trex が 1 つで track_ID が一致、stsd の
+  track (CMSF-02 §3.1 で許される `track-property` を含む) と、init segment の前提 (moov の trak が 1 つ、trex が 1 つで track_ID が一致、stsd の
   entry が 1 つで扱える種類、catalog の codec と一致、avcC / hvcC にパラメータセットがある)
   を満たさない track は英語の警告を残して次の候補へ進む。ただし保護された `Encv` の
   `avcC` / `hvcC` は必須にしない (locmaf packaging と同じ扱い)
 - `contentProtectionRefIDs` を持つ cmaf の track も購読する。`--clear-key` に
   `tenc.default_KID` と一致する KID の鍵があり、scheme が `cenc` のときだけ sample を復号して
   再生する。鍵が無い、または `cbcs` の track は再生も録画もできないため次の候補へ進む
-  (§4.1.2 / §4.2)。復号する場合も録画は暗号化された sample のままであり、下記の fragmented
-  MP4 の制約により cmaf は録画対象から外れる
-- cmaf は `streamMapping` を定義しないため解釈せず、group モードとして受信する
+  (§5.2.2 / §5.3)。復号する場合も録画は暗号化された sample のままであり、下記の fragmented
+  MP4 の制約により cmaf は録画対象から外れる。ClearKey の判定はカタログの `systemID` (`e2719d58-a985-b3c9-781a-b030af78d30e`) で行い、PSSH の Common SystemID では行わない (§5.4)
+- cmaf の `streamMapping` は `group` / `object` を解釈し、キーが無ければ group とする (§3.5 / §3.7.3)。映像は両方を受信し、object では 1 Object = 1 Subgroup (Subgroup ID = Object ID) として Group 内の到着順を並べ替えて 1 つの復号器へ流す。音声の object mapping は未対応で、英語の警告を残して次の候補へ進む
+- cmaf の track で `encryptionScheme` がある場合は object-level 暗号化を解除できないため購読対象から外し、英語の警告を 1 回出す。平文として扱うのは `encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけである (§5.1)
 - Object の payload をトップレベルの box の境界で分割し、`moof` + `mdat` の組ごとに
   `Fmp4SegmentDemuxer` で sample を取り出す。1 Object に複数の CMAF Chunk を載せる publisher
   も受理する (§3.3)
 - `moof` の `traf` / `tfhd` の track_ID が init segment の media trak と一致することを確かめる
   (§3.3)。一致しない Object は破棄する。traf の数は問わない
 - Group の先頭 Object の先頭 sample がキーフレームでなければ、その Object を破棄する (§3.4)
-- 1 Group を複数の Subgroup に分ける publisher には対応しない。moq-sub の group 経路は
-  stream ごとに復号器を作るため、Subgroup をまたぐ参照が切れる
+- group mapping で 1 Group を複数の Subgroup に分ける publisher には対応しない。moq-sub の group 経路は
+  stream ごとに復号器を作るため、Subgroup をまたぐ参照が切れる。object mapping の映像は
+  1 Object = 1 Subgroup として受信する
 - 表示時刻は sample の DTS を init segment の `mdhd` の timescale でマイクロ秒に換算し、
   メディア時刻として扱う。キーフレームは demux した sample の値を使う
 - composition time offset (B フレーム) は対応範囲外であり、0 でない sample を検出したらその
   track を対応外にして以後の Object を破棄する。session は閉じない
-- 音声は subgroup stream と datagram の両方を受信し、同じ再生・録画経路へ流す。cmaf は
-  datagram 配送を禁止していないため、どちらで届いても扱う。映像の datagram には対応しない
+- 音声は subgroup stream と datagram の両方を受信し、同じ再生・録画経路へ流す。CMSF-02 §3.5 は
+  この版で cmaf Object の datagram 配送を定義しないが、moq-sub は cmaf の音声の datagram も扱う。映像の datagram には対応しない
+- `emsg` は購読処理に使わず、Event Message box も解析しない (§3.7.5)
 
 `--mp4` 録画では、demux した sample を書き、init segment の stsd の sample entry をそのまま
 使う。そのため cmaf の track は init segment が持つ sample entry の codec (AV1 / H.264 / H.265 /

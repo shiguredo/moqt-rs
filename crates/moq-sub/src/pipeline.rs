@@ -24,6 +24,7 @@ use moq_cenc::key::ClearKey;
 use shiguredo_moqt::error::{MessageError, STREAM_CANCELLED};
 use shiguredo_moqt::locmaf::LOCMAF_VERSION;
 use shiguredo_moqt::moqt_uri::{ServerUrl, same_session_url};
+use shiguredo_moqt::msf::{CMSF_CLEARKEY_SYSTEM_ID, CMSF_COMMON_SYSTEM_ID};
 // LOC の Video Config プロパティ ID を Track Property から読むために使う。
 use shiguredo_moqt::loc::PROP_VIDEO_CONFIG;
 // テストのフィクスチャ (URL のパース) だけで使う
@@ -86,8 +87,8 @@ use crate::cli::Config;
 use crate::decoder::{self, AudioDecoder, DecodedAudioFrame, DecodedVideoFrame};
 use crate::error::{Error, Result};
 use crate::locmaf::{
-    self, CmafObjectOutcome, CmafObjectReceiver, CmafPrftState, CmafTrack, LocmafGroupReceiver,
-    LocmafGroupReceiverSet, LocmafObjectOutcome, LocmafSample, decode_time_us,
+    self, CmafObjectOutcome, CmafObjectReceiver, CmafObjectSegment, CmafPrftState, CmafTrack,
+    LocmafGroupReceiver, LocmafGroupReceiverSet, LocmafObjectOutcome, LocmafSample, decode_time_us,
 };
 use crate::mp4::{
     AudioCodecKind, AudioConfigState, AudioSample, AudioSetup, FragmentedSample, Recorder,
@@ -222,13 +223,6 @@ use tokio_moq::moqt_client::{
 use tokio_moq::multipath::MultipathOptions;
 use tokio_moq::transport;
 use tokio_moq::webtransport::WtSessionState;
-
-/// ClearKey の DRM system ID
-///
-/// W3C Encrypted Media Extensions の Clear Key の system ID である。カタログの
-/// `contentProtections` では `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` と表記される
-/// (draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID))。
-const CLEAR_KEY_SYSTEM_ID: &str = "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b";
 
 /// データストリーム受信ループに必要な main ループの状態
 ///

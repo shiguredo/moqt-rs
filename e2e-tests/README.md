@@ -18,8 +18,11 @@
 - `publish_and_subscribe_protected_locmaf_audio_roundtrip`：CENC で保護された LOCMAF の音声を配信し、購読側で fragmented MP4 へ `senc` / `saiz` / `saio` / `tenc` / `pssh` を引き継いで保存するまでを検証する (保護 track は再生しない)
 - `publish_and_subscribe_locmaf_av_roundtrip`：`--input-cmaf` と `--input-cmaf-audio` を併用し、LOCMAF packaging の映像と音声を 1 つのカタログで配信して、購読側で両方を再生・録画できることを検証する
 - `publish_and_subscribe_cmaf_roundtrip`：`--packaging cmaf` で cmaf packaging の映像と音声を配信し、購読側で Object の `moof` + `mdat` を分割して復号し、MP4 へ保存するまでを検証する
-- `publish_and_subscribe_clearkey_with_pssh_roundtrip`：ClearKey の `pssh` を持つ保護された LOCMAF の映像を `--drm-la-url` 付きで配信し、catalog track を購読して `contentProtections` を、録画した MP4 の `schm` / `tenc` を入力と比べる
-- `publish_and_subscribe_clearkey_without_pssh_roundtrip`：`pssh` を持たない保護された LOCMAF の映像を `--drm-system clearkey` と `--drm-la-url` 付きで配信し、カタログの `pssh` が `tenc.default_kid` から合成した version 1 の PSSH box であることを確かめる
+- `publish_and_subscribe_clearkey_with_pssh_roundtrip`：ClearKey の `pssh` を持つ保護された LOCMAF の映像を
+  `--drm-la-url` 付きで配信し、catalog track を購読して `contentProtections` (カタログの `systemID` は
+  `e2719d58-a985-b3c9-781a-b030af78d30e`、入力 PSSH は Common SystemID
+  `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) を、録画した MP4 の `schm` / `tenc` を入力と比べる
+- `publish_and_subscribe_clearkey_without_pssh_roundtrip`：`pssh` を持たない保護された LOCMAF の映像を `--drm-system clearkey` と `--drm-la-url` 付きで配信し、カタログの `pssh` が Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` で `tenc.default_kid` から合成した version 1 の PSSH box であることを確かめる
 - `publish_and_subscribe_widevine_roundtrip`：Widevine の `pssh` を持つ保護された LOCMAF の映像を `--drm-la-url` 付きで配信し、カタログの `pssh` が入力の box を再エンコードした値であることを確かめる
 - `publish_and_subscribe_fairplay_with_pssh_roundtrip`：FairPlay の `pssh` を持つ保護された LOCMAF の映像を `--drm-cert-url` 付きで配信し、カタログの FairPlay の entry が `certURL` と入力の `pssh` を持つことを確かめる
 - `publish_and_subscribe_fairplay_without_pssh_roundtrip`：FairPlay の `pssh` を持たない保護された LOCMAF の映像を `--drm-cert-url` 付きで配信し、`pssh` を持たない FairPlay の entry ができることを確かめる
@@ -30,7 +33,11 @@
 `publish_and_subscribe_live_locmaf_clearkey_video_roundtrip` /
 `publish_and_subscribe_locmaf_av_roundtrip` / `publish_and_subscribe_cmaf_roundtrip` は時刻が
 メディア時刻 (MediaTime) で壁時計に対応しないため、端末間遅延の p95 は検証しません。
-CMSF の DRM の 6 テストはこれらに加えて、catalog track を購読して `MsfCatalogDocument` の `contentProtections` を入力の `pssh` / `tenc` と比べ、録画した MP4 の `sinf` の `schm` と `schi.tenc` が入力と一致することを検証します。
+CMSF の DRM の 6 テストはこれらに加えて、catalog track を購読して `MsfCatalogDocument` の
+`contentProtections` を入力の `pssh` / `tenc` と比べ、録画した MP4 の `sinf` の `schm` と `schi.tenc` が
+入力と一致することを検証します。ClearKey のテストでは、カタログの `drmSystem.systemID` が
+`e2719d58-a985-b3c9-781a-b030af78d30e` であり、PSSH box の system ID は Common SystemID
+`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` であることを区別して検証します。
 
 1. publisher のパイプラインが SETUP と PUBLISH を完了する
 2. subscriber のパイプラインが catalog を取得して SUBSCRIBE を完了する (最初のフレームが publisher の生成するパラメータでデコードできること)
@@ -42,7 +49,7 @@ CMSF の DRM の 6 テストはこれらに加えて、catalog track を購読�
 ライブ LOCMAF の ClearKey の 2 テストは 5 に加えて、録画した fragmented MP4 を
 `read_recorded_fmp4` で読み戻し、次の点を検証します。
 
-- init segment に ClearKey の `pssh` と `tenc` があり、`schm.scheme_type` が `cenc` である
+- init segment に ClearKey の `pssh` と `tenc` があり、`pssh` の system ID が Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`、`schm.scheme_type` が `cenc` である
 - 各 sample に `senc` の per-sample IV があり、映像は subsample map を、音声は full-sample 暗号化を持つ
 - 鍵を渡さない subscriber の録画と、同じ per-sample IV を持つ sample の data が一致する (復号したデータで録画を書き換えていない)
 

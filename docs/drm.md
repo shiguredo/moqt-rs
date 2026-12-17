@@ -16,16 +16,16 @@ MP4 ファイルを入力にするのではなく、通常の配信経路の中�
 - 音声は full-sample 暗号化、映像はコーデックごとの単位で subsample 暗号化する (H.264 / H.265 は NAL 単位、AV1 はタイル単位、VP9 はフレーム単位)
 - 映像の対応コーデックは H.264 / H.265 / AV1 / VP9 とする (VP8 は除く)
 - 暗号化と復号は新しい共有クレート `crates/moq-cenc` に置く
-- `moq-sub` は保護された LOCMAF と cmaf の track を復号して再生する (cmaf は `--clear-key` があるときだけ購読候補にする)
+- `moq-sub` は保護された LOCMAF と cmaf の track を復号して再生する (cmaf は `--clear-key` で復号できるときだけ再生し、鍵が無ければ次の購読候補へ進む)
 - `--drm` は追加しない。既存の `--drm-system` は入力の保護方式を表すため、出力の暗号化と混ぜない
 
 ## 実装状況
 
-- `crates/moq-cenc` は実装済みである。AES-128-CTR のサンプル暗号化と復号、8 / 16 バイト IV、subsample をまたぐ CTR、H.264 / H.265 の NAL subsample、AV1 のタイル境界、VP9 の superframe と uncompressed header の解析、ClearKey の `pssh`、`tenc`、`encv` / `enca` の組み立てを持つ。これらの処理のテストを持つ
+- `crates/moq-cenc` は実装済みである。AES-128-CTR のサンプル暗号化と復号、8 / 16 バイト IV、subsample をまたぐ CTR、H.264 / H.265 の NAL subsample、AV1 のタイル境界、VP9 の superframe と uncompressed header の解析、ClearKey の `pssh` (Common SystemID)、`tenc`、`encv` / `enca` の組み立てを持つ。これらの処理のテストを持つ
 - `moq-pub` のライブ LOCMAF は実装済みである。`--packaging locmaf` と `--clear-key` を追加し、カメラ / 疑似キャプチャ / `--input-mp4` / `--input-mp4-reencode` から `LocmafChunk` を組み立てる
 - 映像は H.264 / H.265 / AV1 / VP9 の subsample、音声は full-sample で暗号化する。保護された sample entry と `pssh` を持つ init segment をカタログの inline の `initDataList` に載せ、`contentProtections` と `contentProtectionRefIDs` も組み立てる
 - `moq-sub` の保護 LOCMAF の復号は実装済みである。`--clear-key KID:KEY` を繰り返し指定でき、`tenc.default_KID` に一致する鍵で映像の subsample と音声の full-sample を復号して再生する。復号は codec に依存せず、`senc` の subsample map だけで動く。復号した sample は録画に使わず、録画は暗号化されたまま fragmented MP4 に書く
-- `moq-sub` の保護 cmaf の ClearKey 復号は実装済みである。鍵が一致する cmaf は sample を復号して再生し、鍵が無い cmaf は次の購読候補へ進む。moq-pub の cmaf 暗号化は未実装である
+- `moq-sub` の保護 cmaf の ClearKey 復号は実装済みである。鍵が一致する cmaf は sample を復号して再生し、鍵が無い cmaf は次の購読候補へ進む。ClearKey の判定はカタログの `drmSystem.systemID` (`e2719d58-a985-b3c9-781a-b030af78d30e`) で行い、PSSH の Common SystemID (`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) では行わない。moq-pub の cmaf 暗号化は未実装である
 - `cbcs`、VP8 の暗号化、cmaf の暗号化、ブラウザ EME、ライセンスサーバー、LOC から CMAF へのゲートウェイは未実装である
 
 ## 全体像
@@ -107,13 +107,16 @@ CMSF は `cbcs` を RECOMMENDED としているが、今回のサンプルは `c
 ClearKey は試験用の鍵システムであり、ライセンスサーバーなしで鍵を渡せる。
 今回のサンプルでは、`moq-pub` と `moq-sub` の両方に同じ KID と鍵を CLI で渡す。
 
-- system ID は `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` に固定する
-- `pssh` は version 1 とし、system ID と KID リストを持つ
+- カタログの `drmSystem.systemID` は DASH-IF Clear Key の `e2719d58-a985-b3c9-781a-b030af78d30e` に固定する (CMSF-02 §5.2.1.4.1 Table 12 / §5.4)
+- PSSH box の system ID は W3C の Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` とし、`pssh` は version 1 と KID リストを持つ
 - `pssh` の `data` は空にする
 - ClearKey の鍵は 16 バイト、KID も 16 バイトとする
 
+カタログの `systemID` と PSSH の Common SystemID は別物である。Common SystemID は特定の DRM システムではなく、任意の DRM システムが共通形式の PSSH を運ぶために使う。購読者は Common SystemID の PSSH を ClearKey 対応の根拠にしてはならず、`moq-sub` はカタログの `systemID` で ClearKey を判定する (CMSF-02 §5.4)。
+
 `pssh` は ClearKey では SHOULD であり、EME の `encrypted` イベントの initData にも使われる。
 今回のサンプルは `pssh` を必ず init segment とカタログに入れる。
+ClearKey は試験と開発の用途に限り、商用の content protection には使わない (CMSF-02 §8)。
 
 ### 鍵の形式
 
@@ -348,8 +351,8 @@ VP8 / VP9 binding は VP8 も subsample 暗号化の対象と書くが、VP8 の
   - `refID` は映像が `cp-0`、音声が `cp-audio-0`
   - `defaultKID` は KID の UUID 表記
   - `scheme` は `cenc`
-  - `drmSystem.systemID` は ClearKey
-  - `pssh` は Base64 にした version 1 の PSSH box
+  - `drmSystem.systemID` は DASH-IF Clear Key の `e2719d58-a985-b3c9-781a-b030af78d30e` (CMSF-02 §5.2.1.4.1 Table 12 / §5.4)
+  - `pssh` は Base64 にした version 1 の PSSH box。system ID は Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`、KID リストは `defaultKID`、`data` は空
   - `laURL` は `--drm-la-url` が指定されたときだけ
 - track の `contentProtectionRefIDs` に対応する `refID`
 
@@ -360,11 +363,13 @@ VP8 / VP9 binding は VP8 も subsample 暗号化の対象と書くが、VP8 の
 
 ### 鍵の照合
 
+LOCMAF と cmaf の track が平文として扱われるのは、`encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけである。`encryptionScheme` がある track は object-level 暗号化を解除できないため購読対象から外す (CMSF-02 §5.1)。
+
 `moq-sub` は保護された LOCMAF と cmaf の track について、次のすべてを満たすときだけ復号する。
 判定は `resolve_clear_key_decryption` が 1 箇所で行う。
 
 - packaging が `locmaf` または `cmaf` である
-- カタログの `contentProtections` に ClearKey の system ID がある
+- カタログの `contentProtections` に `drmSystem.systemID` が `e2719d58-a985-b3c9-781a-b030af78d30e` の entry がある。PSSH の Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` は ClearKey の判定に使わない (CMSF-02 §5.4)
 - `tenc.scheme_type` が `cenc` である
 - `tenc` が constant IV を持たず、per-sample IV の大きさが 8 バイトまたは 16 バイトである
 - 保護された映像 sample entry が `avc1` / `hvc1` / `hev1` を内側に持ち、そこから `avcC` / `hvcC` を取り出せる (AV1 / VP9 はこれらの box を持たないため対象外)
@@ -373,6 +378,7 @@ VP8 / VP9 binding は VP8 も subsample 暗号化の対象と書くが、VP8 の
 条件を満たさない場合、LOCMAF は従来どおり購読と録画だけを行い再生しない。cmaf は再生も
 録画もできないため、次の購読候補へ進む。
 `cbcs` の track は復号せず、理由を 1 回だけ警告する。
+CMAF Header の `pssh` の system ID が Common SystemID でも警告しない (CMSF-02 §5.4)。
 `avc1` / `hvc1` / `hev1` の `encv` から `avcC` / `hvcC` を取り出せない track も、デコーダを初期化できないため再生せず、理由を 1 回だけ警告する。
 
 ### 復号の位置
@@ -538,6 +544,8 @@ relay を介したライブ LOCMAF の ClearKey 往復を 2 本のテストで�
   - `moq-sub --clear-key` で受信し、復号した音声フレームがデコードされることを確かめる
   - 録画した fragmented MP4 が `senc` / `tenc` / `pssh` を持ち、sample が受信した暗号文のままであることを確かめる
 
+E2E の CMSF DRM テストは、カタログの `drmSystem.systemID` が `e2719d58-a985-b3c9-781a-b030af78d30e`、PSSH の system ID が Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b` であることを区別して検証する (§5.2.1.4.1 Table 12 / §5.4)。ライブ LOCMAF の ClearKey テストも、録画した init segment の PSSH が Common SystemID を持つことを確かめる。
+
 受信した暗号文のままであることは、鍵を渡さない subscriber を同時に起動して別の MP4 に録画させ、
 同じ per-sample IV を持つ sample の data が一致することで確かめる。
 
@@ -551,7 +559,8 @@ relay を介したライブ LOCMAF の ClearKey 往復を 2 本のテストで�
 - VP8 の暗号化は未対応である。VP9 binding が VP8 の clear 範囲を定めておらず、参照実装も subsample 暗号化を行っていないためである。復号は `senc` の subsample map に従うため codec に依存せず、他の実装が暗号化した VP8 の track は復号できる
 - `cbcs` は未対応である
 - 音声は最初は 1 フレーム = 1 Group とする。delta header の圧縮効果は得られない
-- cmaf packaging の保護トラックは未対応である
+- moq-pub の cmaf 暗号化は未対応である (moq-sub の保護 cmaf の ClearKey 復号は対応済み)
+- LOCMAF と cmaf の track で `encryptionScheme` がある場合は、moq-sub が object-level 暗号化を解除できないため購読対象から外す (CMSF-02 §5.1)
 - ブラウザの EME での再生は未検証である。init segment の sample entry の子 box 順、pssh の扱い、`laURL` の使い方を実機で確認する必要がある
 - ライセンスサーバーからの鍵取得は未対応である。今回は CLI で鍵を渡す
 - LOC から CMAF を作るゲートウェイは未実装である
@@ -563,7 +572,7 @@ relay を介したライブ LOCMAF の ClearKey 往復を 2 本のテストで�
 
 ## 参考資料
 
-- [draft-ietf-moq-cmsf-01](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-01)
+- [draft-ietf-moq-cmsf-02](https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-02)
 - [LOCMAF](https://locmaf.dev/)
 - [draft-einarsson-moq-locmaf-02](https://datatracker.ietf.org/doc/html/draft-einarsson-moq-locmaf-02)
 - [W3C Encrypted Media Extensions](https://www.w3.org/TR/encrypted-media/)

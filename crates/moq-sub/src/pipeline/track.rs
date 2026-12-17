@@ -127,7 +127,7 @@ pub(super) struct VideoTrackInfo {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) fps: f64,
-    /// LOC packaging の Object を MOQT Stream へ割り当てるモード
+    /// loc / cmaf packaging の Object を MOQT Stream へ割り当てるモード
     ///
     /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) / §5.2.5 (Packaging
     /// metadata): `packagingMetadata` の `streamMapping` で通知される。キーが無い場合は
@@ -145,7 +145,7 @@ pub(super) struct VideoTrackInfo {
     /// CENC で保護された track か
     ///
     /// カタログの `contentProtectionRefIDs` と CMAF Header の `tenc` の両方が保護を示す
-    /// 場合だけ `true` になる (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。録画の形式
+    /// 場合だけ `true` になる (draft-ietf-moq-cmsf-02 §5.2.2 / §5.3)。録画の形式
     /// (fragmented MP4) の決定と、復号して再生するかの判定に使う。
     pub(super) protected: bool,
     /// 保護された track を復号して再生する設定

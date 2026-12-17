@@ -11,7 +11,7 @@
 //! カタログと CMAF Header の両方で判定する必要があるため、選択の述語ではなく呼び出し側が
 //! track ごとに検査する。
 //!
-//! draft-ietf-moq-cmsf-01 §3 (CMAF packaging) は packaging 値 `cmaf` を追加する。`cmaf` の
+//! draft-ietf-moq-cmsf-02 §3 (CMAF Packaging) は packaging 値 `cmaf` を追加する。`cmaf` の
 //! track は CMAF Header を initRef の initDataList entry で運ぶため、`initRef` の解決と
 //! ヘッダの検査は呼び出し側が行う。CENC で保護された `cmaf` の track も購読候補にする。
 //! 保護の有無、復号できるかどうかは呼び出し側が track ごとに検査し、復号できない保護
@@ -100,7 +100,7 @@ pub fn is_loc_packaging(track: &MsfTrack) -> bool {
 /// track と `version` キーを持たない track を購読してはならない (MUST NOT)。本実装が対応する
 /// 版は [`LOCMAF_VERSION`] だけである。
 ///
-/// Content Protection を持つ track (draft-ietf-moq-cmsf-01 §4.1.2 (Content Protection
+/// Content Protection を持つ track (draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection
 /// Reference IDs)) も購読候補にする。保護の有無と保護スキームは、カタログの
 /// `contentProtectionRefIDs` だけでなく CMAF Header の `tenc` / `schm` とも突き合わせる
 /// 必要があるため、本述語では判定しない。
@@ -127,7 +127,7 @@ pub fn is_loc_family_packaging(track: &MsfTrack) -> bool {
 
 /// cmaf packaging の track か
 ///
-/// draft-ietf-moq-cmsf-01 §3.5.1 (CMAF packaging type): `cmaf` は CMAF でパッケージした
+/// draft-ietf-moq-cmsf-02 §3.7.1 (CMAF packaging type): `cmaf` は CMAF でパッケージした
 /// メディアを MSF の枠組みで運ぶ packaging である。`locmaf` と異なり、media Object の
 /// payload は CMAF chunk (moof + mdat) そのものである。
 ///
@@ -141,9 +141,9 @@ pub fn is_cmaf_packaging(track: &MsfTrack) -> bool {
 /// [`is_loc_family_packaging`] と [`is_cmaf_packaging`] の論理和である。個々の述語の意味は
 /// 変えず、[`select_track`] が使う「購読候補の packaging」をここに集約する。
 ///
-/// cmaf は `initRef` の解決を要するが、参照先が `inline` であることはカタログの decode が
-/// 検査する (draft-ietf-moq-cmsf-01 §3.1)。そのため locmaf と違い、`initRef` の種類を
-/// この述語では条件にしない。
+/// cmaf は `initRef` の解決を要するが、参照先が `inline` または `track-property` で
+/// あることはカタログの decode が検査する (draft-ietf-moq-cmsf-02 §3.1)。そのため
+/// locmaf と違い、`initRef` の種類をこの述語では条件にしない。
 pub fn is_supported_media_packaging(track: &MsfTrack) -> bool {
     is_loc_family_packaging(track) || is_cmaf_packaging(track)
 }
@@ -531,7 +531,7 @@ mod tests {
     /// Content Protection を持つ locmaf packaging も選ぶこと
     ///
     /// 保護の有無と保護スキームはカタログと CMAF Header の両方で判定する必要があるため、
-    /// 選択の述語では除外しない (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。
+    /// 選択の述語では除外しない (draft-ietf-moq-cmsf-02 §5.2.2 / §5.3)。
     #[test]
     fn selection_accepts_a_protected_locmaf_track() {
         let mut catalog = MsfCatalog::new();
@@ -545,8 +545,9 @@ mod tests {
     /// テスト用の cmaf track を catalog に追加する
     ///
     /// cmaf の track も CMAF Header を `inline` の initDataList entry から参照する
-    /// (draft-ietf-moq-cmsf-01 §3.1)。参照先が `inline` であることはカタログの decode が
-    /// 検査するため、ここでは選択の述語だけを対象にする。
+    /// (draft-ietf-moq-cmsf-02 §3.1 は `inline` と `track-property` を許す)。参照先の
+    /// type がこの 2 つであることはカタログの decode が検査するため、ここでは選択の述語だけを
+    /// 対象にする。
     fn push_cmaf_track(catalog: &mut MsfCatalog, name: &str, role: &str, codec: &str) -> usize {
         let init_id = format!("init-{name}");
         catalog.init_data_list.push(crate::msf::MsfInitData {
@@ -563,7 +564,7 @@ mod tests {
     /// media として購読できる packaging に loc / locmaf / cmaf を含めること
     ///
     /// `is_loc_family_packaging` の意味は変えず、cmaf を含む述語を別に用意する。
-    /// cmaf packaging は draft-ietf-moq-cmsf-01 §3.5.1 (CMAF packaging type) が追加した。
+    /// cmaf packaging は draft-ietf-moq-cmsf-02 §3.7.1 (CMAF packaging type) が追加した。
     #[test]
     fn supported_media_packaging_includes_cmaf_without_changing_the_loc_family() {
         let loc = track("loc", MsfPackaging::Loc, Some("video"), Some("vp8"));
@@ -601,7 +602,7 @@ mod tests {
 
     /// cmaf packaging の track を選ぶこと
     ///
-    /// draft-ietf-moq-cmsf-01 §3.5.1: cmaf の track は loc / locmaf と同じく media の購読候補
+    /// draft-ietf-moq-cmsf-02 §3.7.1: cmaf の track は loc / locmaf と同じく media の購読候補
     /// である。
     #[test]
     fn selection_accepts_a_cmaf_track() {
@@ -616,7 +617,7 @@ mod tests {
     ///
     /// ClearKey の CENC を復号できるため、保護された cmaf を選択の述語では除外しない。
     /// 保護の判定と鍵の有無による再生可否は呼び出し側が決める
-    /// (draft-ietf-moq-cmsf-01 §4.1.2 / §4.2)。
+    /// (draft-ietf-moq-cmsf-02 §5.2.2 / §5.3)。
     #[test]
     fn selection_accepts_a_protected_cmaf_track() {
         let mut catalog = MsfCatalog::new();

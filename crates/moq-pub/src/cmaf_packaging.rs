@@ -1,7 +1,7 @@
-//! CMAF packaging (draft-ietf-moq-cmsf-01) の init segment と chunk の組み立て
+//! CMAF packaging (draft-ietf-moq-cmsf-02) の init segment と chunk の組み立て
 //!
 //! cmaf の track は、CMAF Header (ftyp + moov) をカタログの inline の initDataList entry で
-//! 運び (draft-ietf-moq-cmsf-01 §3.1)、media Object の payload に 1 sample 分の CMAF chunk
+//! 運び (draft-ietf-moq-cmsf-02 §3.1)、media Object の payload に 1 sample 分の CMAF chunk
 //! (moof + mdat) を載せる (§3.3)。この module は、その 2 つをバイト列として組み立てる。
 //!
 //! init segment だけは `shiguredo_mp4` の `Fmp4SegmentMuxer` に最初の sample を 1 度渡して
@@ -44,7 +44,7 @@ use crate::error::{Error, Result};
 /// init segment の `trak` / `tfhd` に載せる Track ID
 ///
 /// init segment は track ごとに 1 本作り、`Fmp4SegmentMuxer` が `tracks.len() + 1` で採番する
-/// ため、どの track も 1 になる (draft-ietf-moq-cmsf-01 §3.3)。chunk の `tfhd` は init segment
+/// ため、どの track も 1 になる (draft-ietf-moq-cmsf-02 §3.3)。chunk の `tfhd` は init segment
 /// の `trak` と同じ ID でなければならない。
 pub(crate) const CMAF_TRACK_ID: u32 = 1;
 

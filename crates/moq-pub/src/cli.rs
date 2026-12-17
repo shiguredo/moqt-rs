@@ -71,7 +71,7 @@ impl AudioCodec {
 
 /// メディアの packaging 種別 (`--packaging` の値)
 ///
-/// draft-ietf-moq-msf-02 §5.2.4 (Packaging) と draft-ietf-moq-cmsf-01 §3.5.1
+/// draft-ietf-moq-msf-02 §5.2.4 (Packaging) と draft-ietf-moq-cmsf-02 §3.7.1
 /// (CMAF packaging type) のうち、この publisher が `--packaging` で選べる値である。
 /// `Locmaf` はライブ入力から LOCMAF を組み立てるときに選ぶ。`--input-cmaf` /
 /// `--input-cmaf-audio` も LOCMAF を固定するが、そちらの入力とは排他であり、`--packaging`
@@ -80,7 +80,7 @@ impl AudioCodec {
 pub enum Packaging {
     /// LOC packaging
     Loc,
-    /// CMAF packaging (draft-ietf-moq-cmsf-01)
+    /// CMAF packaging (draft-ietf-moq-cmsf-02)
     Cmaf,
     /// ライブ入力から LOCMAF を組み立てる packaging (draft-einarsson-moq-locmaf-02)
     Locmaf,
@@ -103,7 +103,7 @@ impl Packaging {
 /// 入力の DRM システム種別 (`--drm-system` の値)
 ///
 /// FairPlay は証明書サーバーの URL (`certURL`) を必要とするため、値を追加せずに
-/// `--drm-cert-url` で宣言する (draft-ietf-moq-cmsf-01 §4.1.1.4.3)。この値は入力の
+/// `--drm-cert-url` で宣言する (draft-ietf-moq-cmsf-02 §5.2.1.4.3)。この値は入力の
 /// `pssh` が示すシステムとの一致確認に使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrmSystem {
@@ -247,7 +247,7 @@ pub struct Config {
     /// カタログの `drmSystem.certURL` に載せる FairPlay の証明書サーバーの URL
     /// (`--drm-cert-url`)
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.3 は、サーバー証明書を要求する DRM システムの
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.3 は、サーバー証明書を要求する DRM システムの
     /// `certURL` を REQUIRED とする。moq-pub はこの値を FairPlay の entry にだけ載せ、
     /// 映像 track に適用する。値はカタログとして全購読者に配信されるため、認証トークン
     /// などを含む URL を指定しないこと。ログとエラーメッセージには値を出さない。
@@ -256,17 +256,18 @@ pub struct Config {
     ///
     /// 開発用途に限る。鍵は argv に残るため、ログとエラーメッセージには出さない。
     pub clear_key: Option<ClearKey>,
-    /// LOC packaging の Object を MOQT Stream へ割り当てるモード
+    /// loc / cmaf packaging の Object を MOQT Stream へ割り当てるモード
     ///
-    /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping): `group` は 1 Group を
-    /// 1 Subgroup にまとめ、`object` は 1 Object ごとに 1 Subgroup を開く。映像トラックの
-    /// カタログ `packagingMetadata` に `streamMapping` として載せる (§5.2.5)。
+    /// draft-ietf-moq-msf-02 §4.1.1 (LOC to MOQT Stream mapping) と
+    /// draft-ietf-moq-cmsf-02 §3.5 (Stream mapping): `group` は 1 Group を 1 Subgroup に
+    /// まとめ、`object` は 1 Object ごとに 1 Subgroup を開く。映像トラックのカタログ
+    /// `packagingMetadata` に `streamMapping` として載せる (MSF-02 §5.2.5 / CMSF-02 §3.7.3)。
     pub stream_mapping: StreamMapping,
     /// メディアの packaging 種別
     ///
     /// `--packaging` の指定、無ければ `loc` である。`cmaf` では Object に 1 sample 分の
     /// CMAF chunk (moof + mdat) を載せ、カタログに init segment を inline の
-    /// initDataList entry として載せる (draft-ietf-moq-cmsf-01 §3.1 / §3.3)。`locmaf` では
+    /// initDataList entry として載せる (draft-ietf-moq-cmsf-02 §3.1 / §3.3)。`locmaf` では
     /// 同じ 1 sample を LOCMAF の Object として載せ、CMAF Header をカタログの
     /// initDataList に載せる (draft-einarsson-moq-locmaf-02 §5)。
     pub packaging: Packaging,
@@ -1005,7 +1006,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
     let stream_mapping_opt = noargs::opt("stream-mapping")
         .ty("MODE")
         .doc(
-            "LOC to MOQT stream mapping for the video track (group = one subgroup per group, object = one subgroup per object). The mode is announced in the catalog packagingMetadata",
+            "LOC / CMAF to MOQT stream mapping for the video track (group = one subgroup per group, object = one subgroup per object). The mode is announced in the catalog packagingMetadata",
         )
         .default("group")
         .take(&mut args);
@@ -1044,7 +1045,8 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
     // しない。--input-cmaf-audio を併用したときだけ音声トラックを配信する
     let audio_enabled = !no_audio && input_mp4.is_none() && (input_cmaf.is_none() || cmaf_audio);
     // LOCMAF と cmaf の音声は常に subgroup 配送であり、datagram を使わない。
-    // cmaf では Subgroup 0 に置く MUST があるため (draft-ietf-moq-msf-02 §6)、
+    // cmaf の音声は既定の group stream mapping (Subgroup 0 に置く SHOULD、
+    // draft-ietf-moq-cmsf-02 §3.5 / draft-ietf-moq-msf-02 §6) で送るため、
     // `--audio-subgroup` の指定がなくても subgroup で送る
     let audio_datagram = !audio_subgroup && !cmaf_audio && packaging == Packaging::Loc;
 
@@ -1064,15 +1066,6 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         return Err(noargs::Error::other(
             &args,
             "--packaging cannot be used with --input-cmaf or --input-cmaf-audio (LOCMAF fixes the packaging to locmaf)",
-        ));
-    }
-    // cmaf は streamMapping を定義しないため、明示的な --stream-mapping と併用できない
-    // (draft-ietf-moq-cmsf-01 §3.5.1 は MSF の §6 に従い、packaging が定めない限り
-    // Subgroup 0 に置く SHOULD を定める)
-    if packaging == Packaging::Cmaf && stream_mapping_explicit {
-        return Err(noargs::Error::other(
-            &args,
-            "--stream-mapping cannot be used with --packaging cmaf (cmaf sends every Object in Subgroup 0)",
         ));
     }
     // LOCMAF も streamMapping を定義しない (draft-einarsson-moq-locmaf-02 §5)
@@ -1695,16 +1688,23 @@ mod tests {
     /// cmaf は packaging が Stream への割り当てを定めず、すべての Object を Subgroup 0 に
     /// 置くため、`--stream-mapping` の指定と両立しない。
     #[test]
-    fn packaging_cmaf_rejects_explicit_stream_mapping() {
-        let mut args = BASE_ARGS.to_vec();
-        args.extend_from_slice(&["--packaging", "cmaf", "--stream-mapping", "group"]);
-        let Err(error) = parse_args(&args) else {
-            panic!("cmaf と明示した --stream-mapping はエラーになること");
-        };
-        assert!(
-            format!("{error:?}").contains("--stream-mapping cannot be used with --packaging cmaf"),
-            "streamMapping と併用できないことが理由として分かること: {error:?}"
-        );
+    fn packaging_cmaf_accepts_explicit_stream_mapping() {
+        // draft-ietf-moq-cmsf-02 §3.5 (Stream mapping) / §3.7.3 (Packaging metadata):
+        // cmaf も streamMapping を定義するため、group / object のどちらも指定できる。
+        for (value, expected) in [
+            ("group", StreamMapping::Group),
+            ("object", StreamMapping::Object),
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend_from_slice(&["--packaging", "cmaf", "--stream-mapping", value]);
+            let config = parse_args(&args)
+                .expect("cmaf と明示した --stream-mapping を受理すること")
+                .expect("設定が返ること");
+            assert_eq!(
+                config.stream_mapping, expected,
+                "cmaf の streamMapping が {value} になること"
+            );
+        }
     }
 
     /// `--transport` を省略した場合は `--url` の `msf` fragment の `connection` を使う

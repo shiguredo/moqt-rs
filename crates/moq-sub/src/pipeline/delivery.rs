@@ -392,7 +392,7 @@ impl AudioDelivery<'_> {
     /// sample を 1 sample ずつ復号・送出・録画する。重複と購読境界の判定は Object 単位で
     /// 行い、規則は LOC 経路 ([`Self::deliver`]) と同じである。
     ///
-    /// cmaf の音声も、分割と検証を終えた sample 列をこの関数へ渡す (CMSF-01 §3.3)。
+    /// cmaf の音声も、分割と検証を終えた sample 列をこの関数へ渡す (CMSF-02 §3.3)。
     /// prft で壁時計の時刻が付いた sample は、換算した時刻を PTS とし、Object の到着から
     /// 入力の遅れを測って catch-up の観測と端末間遅延のログへ渡す。壁時計の時刻を持たない
     /// LOCMAF の sample は、従来どおり遅れを観測せずメディア時刻として扱う。

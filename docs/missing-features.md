@@ -8,7 +8,7 @@
 常にコードを参照すること。
 
 対象仕様は `refs/moq/` の MOQT `draft-ietf-moq-transport-23`、LOC `draft-ietf-moq-loc-05`、
-MSF `draft-ietf-moq-msf-02`、CMSF `draft-ietf-moq-cmsf-01`、C4M `draft-ietf-moq-c4m-02` である。
+MSF `draft-ietf-moq-msf-02`、CMSF `draft-ietf-moq-cmsf-02`、C4M `draft-ietf-moq-c4m-02` である。
 対象コードは `src/` (ライブラリ)、`crates/moq-pub`、`crates/moq-sub`、
 `crates/tokio-moq` (transport 層)。
 
@@ -90,8 +90,12 @@ C4M draft-02 の `moqt` クレームの map 化と未知キーの fail-closed、
 | `PRIOR_GROUP_ID_GAP` | `ObjectProperties::prior_group_id_gap` | §10.8 / MSF §6.1 | moq-pub は前回の Group ID を永続化しないため gap を宣言できない (SHOULD の前提を満たさない) |
 | `END_OF_GROUP` | Subgroup Header / Object Datagram のフラグ | §11.2.1 / §11.3.1 | moq-pub は常に false を送る。音声は 1 Group = 1 Object のため、終端を早期に通知できない |
 | `publishTracks` | `MsfCatalog::publish_tracks` | MSF §5.1.5 / §5.6.17 | 逆方向 track (Log / Metrics) を告知できず、QoE メトリクスの返送経路が無い |
-| `track-property` 型 entry と loc の `initRef` 読み取り | `MsfInitDataKind::TrackProperty`、`MsfTrack::init_ref` | MSF §5.1.7 / §5.2.14 / §12.2 | moq-sub は loc の initRef を読まず、Video Config は Track Property 0x0D をフォールバックに使う。cmaf / locmaf は inline entry を使い、`track-property` 型の initData は未使用 |
-| SAP starting type と SAP Type timeline | `MsfTrack` / `MsfCloneTrack` の `max_grp_sap_starting_type` / `max_obj_sap_starting_type`、`CmsfSapTypeRecord` / `CMSF_SAP_TYPE_EVENT_TYPE` と `MsfEventTimeline` との相互変換 | CMSF-01 §3.5.2 / §3.6 | moq-pub は設定せず、moq-sub も参照しない。SAP Type timeline の発行と購読もしない |
+| `track-property` 型 entry と loc の `initRef` 読み取り | `MsfInitDataKind::TrackProperty`、`MsfTrack::init_ref` | MSF §5.1.7 / §5.2.14 / §12.2、CMSF-02 §3.1 | cmaf は `inline` と `track-property` を許し `object-property` を拒否する。moq-pub は inline を送り、moq-sub は inline だけを読むため track-property の cmaf は次の候補へ進む |
+| SAP starting type と SAP Type timeline | `max_grp_sap_starting_type` / `max_obj_sap_starting_type`、`CmsfSapTypeRecord` (`time_ms`)、SAP timeline の `depends` 検証 | CMSF-02 §3.7.4 / §3.8 | record 変換と `depends` 検証 (media track 名 1 要素、§3.8.2) を実装する。moq-pub は設定せず moq-sub も参照せず、SAP timeline は発行・購読しない |
+| cmaf の `emsg` | `CmsfEmsg` / `MsfTrack::emsg` | CMSF-02 §3.7.5 | カタログの encode / decode と空配列・重複の検証は実装済み。moq-pub は `emsg` を出力せず Event Message box も生成せず、moq-sub は Event Message box を解析せず `emsg` を track 選択に使わない |
+| cmaf の音声 `streamMapping=object` | `extract_audio_info` | CMSF-02 §3.5 | moq-sub は cmaf の音声の object mapping に未対応で、英語の警告を残して次の候補へ進む。moq-pub は cmaf の音声を常に group で送る |
+| cmaf / locmaf の object-level 暗号化 (`encryptionScheme`) | `classify_cmaf_protection` | MSF §4.4 / CMSF-02 §5.1 | moq-sub は解除に未対応のため、`encryptionScheme` を持つ track を購読対象から外す。平文として扱うのは `encryptionScheme` と `contentProtectionRefIDs` の両方が無いときだけである。moq-pub の暗号化も未対応 |
+| cmaf の multi-variant switching | `msf::variant::validate_multi_variant_packaging`、`keyframeSpacing` | CMSF-02 §3.6 | moq-pub / moq-sub は multi-variant の配信と切替を実装しない。keyframeSpacing が Group 内の Object 数であること、各 Group がちょうどその数の Object を持つこと、altGroup 内の全 Object の media duration が同じことは catalog から検証しない |
 | `buffers` / `maxGopDuration` / `maxGroupDuration` | `MsfBuffers` / `MsfTrack` | MSF §5.2.10 / §5.2.25 / §5.2.26 | moq-pub は宣言するが moq-sub は読まない。バッファ下限 / 上限の指示が再生に反映されない |
 | `altGroup` | `MsfTrack::alt_group` | MSF §5.2.13 / §4.2 | 品質切替 (ABR) の告知も選択もできない |
 | Audio Level | `PROP_AUDIO_LEVEL` | LOC §2.3.3.2 | moq-pub が送らず moq-sub も読まない |
@@ -197,6 +201,8 @@ open な送信 stream を Session が reset する (`Session::reset_open_outgoin
   authority / path / query を RFC 3986 で検証し、userinfo を拒否する (§11.1)。
   変数置換は JSON の文字列リテラル内だけを対象にし、文字列外、キー、`\u0025` を拒否する
   (§5.4.1)。`loc` の `streamMapping` は `group` / `object` だけを受理する (§4.1.1)。
+  `cmaf` の `streamMapping` も `group` / `object` だけを受理し、キーが無ければ group とする。
+  同じ altGroup の cmaf track は同じ `streamMapping` でなければならない (§3.5)。
   `accessibleWindowTime` は tracks / publishTracks を横断して検証する (§5.2.45)。
 - C4M: COSE の `alg` でレジストリ名 (tstr) を受理し整数へ正規化する (RFC 9052 §3.1)。
   COSE ヘッダと CAT クレームの重複ラベルを拒否する (RFC 8949 §5.6.1)。
@@ -348,12 +354,13 @@ MSF §5.6.2 (simulcast) / §5.6.3 (SVC) や LOC §4.4〜§4.6 が想定する
 packaging / role / isLive / codec / width / height / bitrate / targetLatency / renderGroup /
 samplerate / channelConfig / authInfo / packagingMetadata / initRef / contentProtectionRefIDs と、
 root の initDataList / contentProtections である (framerate / maxGopDuration / maxGroupDuration は
-loc と cmaf の映像 track にだけ設定する)。必須と条件付き必須は満たすが、
+loc と cmaf の映像 track にだけ設定し、cmaf の映像 track は packagingMetadata に streamMapping を明示する)。
+必須と条件付き必須は満たすが、
 `timescale` (§5.2.22) / `mimeType` (§5.2.20) / `avgBitrate` (§5.2.24) /
 `displayWidth` / `displayHeight` (§5.2.31 / .32) / `lang` (§5.2.33) /
 `label` (§5.2.11) / `altGroup` (§5.2.13) / `depends` (§5.2.15) /
 `template` (§5.2.16) / `temporalId` / `spatialId` (§5.2.17 / .18) /
-`trackDuration` (§5.2.36) / `accessibility` (§5.2.44) は未設定である。
+`trackDuration` (§5.2.36) / `accessibility` (§5.2.44) / `emsg` (§3.7.5) は未設定である。
 購読側の言語選択や表示制御の材料が無い。
 
 ### 5.13 逆方向 track (Log / Metrics) を告知しない
@@ -369,7 +376,8 @@ this Object property to the first Object in each Group.」とし、initRef が t
 キーフレーム (Group の先頭) ごとに載せ、Video Config / Audio Config を Object に載せる track
 (VP8 / VP9 の映像を除く) に `object-property` 型の entry を指す initRef を載せる
 (`src/msf/catalog_builder.rs`)。locmaf と cmaf の track は Object に LOC property を付けず、
-`object-property` の initRef も載せない。一方、音声の Audio Config は最初の Object (と移行後の
+`object-property` の initRef も載せない (cmaf は CMSF-02 §3.1 で object-property が禁止されている)。
+一方、音声の Audio Config は最初の Object (と移行後の
 最初の Object) にだけ載せる (`crates/moq-pub/src/pipeline.rs`)。音声は 1 Object = 1 Group のため、
 relay 経由で途中から購読した subscriber は Audio Config を受け取れない (moq-pub へ直接 SUBSCRIBE
 した購読者には、その購読の最初の Object に載せる)。moq-sub は音声デコーダを catalog の
@@ -424,7 +432,9 @@ moq-sub は `authInfo` を参照せず (grep で 0 件)、track ごとの認可�
 トラックを選ぶ条件は codec の一致、予約 role、`packaging` (§5.2.4) の種別である。`loc` / `locmaf` /
 `cmaf` 以外の packaging (`mediatimeline` / `eventtimeline` / `moqlog` / `moqmetrics`) の track は
 選ばない。保護された cmaf の track は `contentProtectionRefIDs` を持つが、選択の述語では
-除外せず、ClearKey で復号できる場合だけ購読する (CMSF-01 §4.1.2)。選択した track の
+除外せず、カタログの ClearKey systemID (`e2719d58-a985-b3c9-781a-b030af78d30e`) で ClearKey と
+判定でき復号できる場合だけ購読する (CMSF-02 §5.2.2 / §5.4)。PSSH の Common SystemID
+(`1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`) は ClearKey の判定に使わない。選択した track の
 初期化に失敗した場合は次の候補へ進む。一方、`isLive` (§5.2.8) は判定せず、`isLive=false` の
 track も live と同じ経路で購読する (4.2 も参照)。
 

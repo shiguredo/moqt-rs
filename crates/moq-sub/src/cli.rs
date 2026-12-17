@@ -54,7 +54,7 @@ pub struct Config {
     pub audio_min_delay_ms: i64,
     /// 受信した映像 / 音声を保存する MP4 ファイルのパス
     pub mp4: Option<String>,
-    /// CENC で保護された LOCMAF の track を復号する ClearKey の一覧
+    /// CENC で保護された LOCMAF / cmaf の track を復号する ClearKey の一覧
     ///
     /// `--clear-key KID:KEY` を繰り返し指定した分だけ並ぶ。`KID` は保護された track の
     /// `tenc.default_KID` と照合する。鍵は argv に残るため、開発と試験の用途に限る。
@@ -528,7 +528,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
             Ok(value)
         })?;
 
-    // CENC で保護された LOCMAF の track を復号する鍵。繰り返し指定できる。
+    // CENC で保護された LOCMAF / cmaf の track を復号する鍵。繰り返し指定できる。
     //
     // noargs の `take` は 1 回につき 1 つだけ取り出すため、見つからなくなるまで繰り返す。
     // `--help` では例を与えていないため `Opt::None` のまま終わり、Usage に必須として
@@ -540,7 +540,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         let opt = noargs::opt("clear-key")
             .ty("KID:KEY")
             .doc(
-                "ClearKey for decrypting protected LOCMAF tracks (KID:KEY; repeatable; KID is 32 hexadecimal digits or a hyphenated UUID, KEY is 32 hexadecimal digits; the KID is matched against tenc.defaultKID; cbcs and cmaf tracks are not decrypted; the key remains in argv and the shell history, so this option is for development and testing only)",
+                "ClearKey for decrypting protected LOCMAF and cmaf tracks (KID:KEY; repeatable; KID is 32 hexadecimal digits or a hyphenated UUID, KEY is 32 hexadecimal digits; the KID is matched against tenc.defaultKID; cbcs tracks are not decrypted; the key remains in argv and the shell history, so this option is for development and testing only)",
             )
             .take(&mut args);
         if !opt.is_present() {

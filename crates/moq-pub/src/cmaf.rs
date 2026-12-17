@@ -106,7 +106,7 @@ impl CmafKind {
 
     /// カタログの `contentProtections` entry の `refID` に使う prefix
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.1 (Reference ID): `refID` はカタログ内で一意でなければ
+    /// draft-ietf-moq-cmsf-02 §5.2.1.1 (Reference ID): `refID` はカタログ内で一意でなければ
     /// ならない。映像と音声を 1 つのカタログで配信しても衝突しないよう、track 種別ごとに
     /// 別の prefix を払い出す。
     fn ref_id_prefix(self) -> &'static str {
@@ -423,7 +423,7 @@ fn scan_with_drm(data: &[u8], kind: CmafKind, drm: DrmOptions<'_>) -> Result<Sca
         .map_err(|e| Error::Other(format!("failed to decode the CMAF Header: {e}")))?;
     let (track_defaults, sample_entry) = build_track_defaults(&moov, kind)?;
     // 保護された track は pssh と tenc をカタログの Content Protection として通知する
-    // (draft-ietf-moq-cmsf-01 §4.1.1)。平文の track では空のままにする。
+    // (draft-ietf-moq-cmsf-02 §5.2.1)。平文の track では空のままにする。
     let drm_outcome = drm::build_content_protections(
         track_defaults.tenc.as_ref(),
         &moov.pssh_boxes,
@@ -1271,8 +1271,8 @@ fn build_track_defaults(
 ///
 /// 映像 track は平文の sample entry と `encv` を、音声 track は平文の `Opus` / `mp4a` と
 /// 内側のコーデックがその 2 つである `enca` を受け付ける。保護された音声 track の内側の
-/// コーデックは `sinf.frma` が示すため (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-01
-/// §4.2)、平文の音声 track と同じ 2 つに限る。
+/// コーデックは `sinf.frma` が示すため (ISO/IEC 14496-12 8.12.1 / draft-ietf-moq-cmsf-02
+/// §5.3)、平文の音声 track と同じ 2 つに限る。
 fn validate_sample_entry(kind: CmafKind, track_id: u32, sample_entry: &SampleEntry) -> Result<()> {
     match (kind, sample_entry) {
         (CmafKind::Video, SampleEntry::Enca(_)) => Err(Error::Other(format!(
@@ -1359,7 +1359,7 @@ fn build_tenc_defaults(
             tenc_box.default_per_sample_iv_size
         )));
     }
-    // draft-ietf-moq-cmsf-01 §4.1.1.3 (Scheme) が許容するのは cenc / cbcs だけである。
+    // draft-ietf-moq-cmsf-02 §5.2.1.3 (Scheme) が許容するのは cenc / cbcs だけである。
     // cbc1 / cens はカタログで通知できないため、配信する前に拒否する。
     if schm_box.scheme_type != *b"cenc" && schm_box.scheme_type != *b"cbcs" {
         return Err(Error::Other(format!(
@@ -2208,19 +2208,19 @@ mod tests {
 
     /// テストで使う Widevine の system ID
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID) Table 4 の値である。
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.1 (System ID) Table 12 の値である。
     const WIDEVINE_SYSTEM_ID: [u8; 16] = [
         0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce, 0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21,
         0xed,
     ];
 
-    /// テストで使う PlayReady の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+    /// テストで使う PlayReady の system ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
     const PLAYREADY_SYSTEM_ID: [u8; 16] = [
         0x9a, 0x04, 0xf0, 0x79, 0x98, 0x40, 0x42, 0x86, 0xab, 0x92, 0xe6, 0x5b, 0xe0, 0x88, 0x5f,
         0x95,
     ];
 
-    /// テストで使う FairPlay の system ID (draft-ietf-moq-cmsf-01 §4.1.1.4.1 Table 4)
+    /// テストで使う FairPlay の system ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
     const FAIRPLAY_SYSTEM_ID: [u8; 16] = [
         0x94, 0xce, 0x86, 0xfb, 0x07, 0xff, 0x4f, 0x43, 0xad, 0xb8, 0x93, 0xd2, 0xfa, 0x96, 0x8c,
         0xa2,
@@ -3672,7 +3672,7 @@ mod tests {
     /// draft-einarsson-moq-locmaf-02 §13.1 / §13.2: per-sample IV を使う scheme は
     /// sencInitializationVector を毎 chunk 運び、tenc の既定値と schm の scheme_type は
     /// CMAF Header に残す。pssh はカタログの Content Protection として通知する
-    /// (draft-ietf-moq-cmsf-01 §4.1.1)。
+    /// (draft-ietf-moq-cmsf-02 §5.2.1)。
     #[test]
     fn scan_accepts_a_cenc_protected_track() {
         for iv_size in [8u8, 16u8] {
@@ -4002,8 +4002,8 @@ mod tests {
 
     /// pssh ごとに 1 つの Content Protection を作り、同じ system ID は先頭だけを使うこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1: root の配列の各要素は単一の DRM システムを表す。
-    /// §4.1.2: track は全要素の refID を参照する。
+    /// draft-ietf-moq-cmsf-02 §5.2.1: root の配列の各要素は単一の DRM システムを表す。
+    /// §5.2.2: track は全要素の refID を参照する。
     #[test]
     fn scan_builds_one_content_protection_per_pssh_box() {
         let widevine = pssh_box(WIDEVINE_SYSTEM_ID, b"widevine");
@@ -4057,7 +4057,7 @@ mod tests {
 
     /// moov の外にあるトップレベルの pssh はカタログに使わないこと
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.5 (PSSH) はカタログの `pssh` が Base64 の PSSH box
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH) はカタログの `pssh` が Base64 の PSSH box
     /// であることだけを定める。入力のどの pssh を使うかは実装判断であり、ここでは CMAF Header
     /// の moov 内のものだけを使う。media segment の per-fragment pssh は
     /// draft-einarsson-moq-locmaf-02 §13.2 が対象外とするため、moov の外の pssh は entry を
@@ -4363,7 +4363,7 @@ mod tests {
     ///
     /// draft-einarsson-moq-locmaf-02 §13.1: `tenc.default_isProtected = 1` と 0 / 8 / 16 の
     /// per-sample IV サイズ、`schm.scheme_type` が保護スキームを示す。カタログが通知できる
-    /// scheme は cenc / cbcs だけである (draft-ietf-moq-cmsf-01 §4.1.1.3)。
+    /// scheme は cenc / cbcs だけである (draft-ietf-moq-cmsf-02 §5.2.1.3)。
     #[test]
     fn scan_rejects_invalid_tenc_defaults() {
         let base = build_protected_cmaf(
@@ -4528,7 +4528,7 @@ mod tests {
 
     /// 保護された track に pssh が無い入力と、FairPlay の pssh を持つ入力を拒否すること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1.4.1 (System ID) / §4.1.1.4.3 (Certificate URL):
+    /// draft-ietf-moq-cmsf-02 §5.2.1.4.1 (System ID) / §5.2.1.4.3 (Certificate URL):
     /// systemID と pssh が無いと DRM システムを通知できない。FairPlay は certURL が
     /// REQUIRED であり、`--drm-cert-url` が無ければ入力の pssh からは補えない。
     #[test]
@@ -5865,7 +5865,7 @@ mod tests {
 
     /// 音声の複数の pssh からシステムごとの Content Protection を作ること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1 (Content Protections): 1 つの track が複数の DRM
+    /// draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): 1 つの track が複数の DRM
     /// システムを持つ場合、システムごとに 1 つの要素を作り、track は全ての `refID` を
     /// `contentProtectionRefIDs` に並べる。音声の `refID` は映像と衝突しない
     /// `cp-audio-` prefix を使う。
@@ -6142,8 +6142,8 @@ mod tests {
     /// 保護された音声 track の tenc と sample entry の不正を英語のエラーにすること
     ///
     /// draft-einarsson-moq-locmaf-02 §13.1: `tenc.default_isProtected = 1`、0 / 8 / 16 の
-    /// per-sample IV サイズ、`schm.scheme_type` が保護スキームを示す。draft-ietf-moq-cmsf-01
-    /// §4.1.1.3 が許容する scheme は cenc / cbcs だけであり、内側のコーデックは `frma` が
+    /// per-sample IV サイズ、`schm.scheme_type` が保護スキームを示す。draft-ietf-moq-cmsf-02
+    /// §5.2.1.3 が許容する scheme は cenc / cbcs だけであり、内側のコーデックは `frma` が
     /// 示す。
     #[test]
     fn scan_audio_rejects_invalid_protected_sample_entries() {
@@ -6362,7 +6362,7 @@ mod tests {
     /// pssh を持たない保護された音声 track を、`--drm-system clearkey` のときだけ
     /// `tenc.default_kid` から合成した version 1 の PSSH box で通知すること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.3: ClearKey の pssh は version 1、Common System ID、
+    /// draft-ietf-moq-cmsf-02 §5.4: ClearKey の pssh は version 1、Common System ID、
     /// KID リストを持つ SHOULD の値である。システムを指定しない入力を ClearKey と
     /// 最初の `moof` から `senc` / `saiz` / `saio` を取り除く
     ///
@@ -6436,7 +6436,8 @@ mod tests {
 
     /// `pssh` を持たない保護音声に `--drm-system clearkey` を指定すると PSSH box を合成すること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.3: ClearKey の `pssh` は version 1、Common System ID、KID
+    /// draft-ietf-moq-cmsf-02 §5.4 (ClearKey content protection): ClearKey の `pssh` は
+    /// version 1、W3C Common SystemID、KID
     /// リストを持つ SHOULD の値である。`tenc.default_kid` から合成し、システムを指定しない
     /// 入力は ClearKey と誤って通知しない。
     #[test]
@@ -6475,8 +6476,8 @@ mod tests {
             "音声の refID が規則どおりであること"
         );
         assert_eq!(
-            entry.drm_system.system_id, "1077efec-c0b2-4d02-ace3-3c1e52e2fb4b",
-            "systemID が ClearKey であること"
+            entry.drm_system.system_id, "e2719d58-a985-b3c9-781a-b030af78d30e",
+            "カタログの systemID が DASH-IF Clear Key の値であること"
         );
         assert_eq!(
             scanned.content_protection_ref_ids(),
@@ -6501,7 +6502,7 @@ mod tests {
                 0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2,
                 0xfb, 0x4b,
             ],
-            "systemID が ClearKey であること"
+            "pssh の systemID が W3C Common SystemID であること"
         );
         assert_eq!(
             pssh_box.kids,
@@ -6704,7 +6705,7 @@ mod tests {
 
     /// 保護された音声リーダーが tenc と Content Protection を公開すること
     ///
-    /// draft-ietf-moq-cmsf-01 §4.1.1 / §4.1.2: 保護された音声 track はカタログ root の
+    /// draft-ietf-moq-cmsf-02 §5.2.1 / §5.2.2: 保護された音声 track はカタログ root の
     /// entry を `contentProtectionRefIDs` で参照する。配信経路は映像リーダーと同じ形の
     /// accessor から値を受け取る。
     #[test]
