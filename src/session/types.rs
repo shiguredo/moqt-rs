@@ -748,6 +748,11 @@ pub enum SessionEvent {
         /// 解決した値。PUBLISH 起源では PUBLISH の LARGEST_OBJECT (アプリ指定値と観測値の
         /// 大きい方) である (draft-ietf-moq-transport-23 §3.4 (Fill Semantics))。
         end: Location,
+        /// fill fetch stream に適用される実効 GROUP_ORDER (1 = Ascending / 2 = Descending)
+        ///
+        /// FILL_PARAMETERS の内側、購読の GROUP_ORDER、Track Properties の
+        /// DEFAULT_PUBLISHER_GROUP_ORDER、既定値 Ascending の順で解決した値。
+        group_order: u8,
     },
     /// bidi request stream の送信方向を RESET_STREAM で打ち切る
     ///
@@ -1517,6 +1522,7 @@ mod tests {
             end_of_track: None,
             pending_update_params: VecDeque::new(),
             pending_outgoing_update_filters: VecDeque::new(),
+            pending_outgoing_update_fill_ids: VecDeque::new(),
             pending_publish_done: None,
         };
         sub.publish_done
@@ -2075,6 +2081,12 @@ pub struct Subscription {
     /// 送信できるため、このキューに Set/Removed が複数並ぶことはない。通常の更新の
     /// Unchanged は REQUEST_UPDATE_OK の対応を取るために積む。
     pub pending_outgoing_update_filters: VecDeque<LocationFilterUpdate>,
+    /// 自側が送信した REQUEST_UPDATE ごとの fill fetch stream の Request ID (送信順)
+    ///
+    /// subscriber が FILL_PARAMETERS 付き REQUEST_UPDATE を送ったとき、REQUEST_UPDATE_OK
+    /// (Request ID を持たない) を送信順に対応付けて fill 文脈を確定するために使う。
+    /// 通常の更新も `None` を積み、送信した REQUEST_UPDATE と 1 対 1 にする。
+    pub pending_outgoing_update_fill_ids: VecDeque<Option<u64>>,
 }
 
 /// 未応答の REQUEST_UPDATE グループ数の実装上限
@@ -2142,6 +2154,11 @@ pub struct PendingUpdateGroup {
     /// 成功した各更新に REQUEST_UPDATE_OK を返さなければならない。合体グループは
     /// 更新数分の OK を受け取るまでキューに残し、残数が 0 になった時点で取り除く。
     pub remaining_updates: usize,
+    /// このグループに FILL_PARAMETERS 付き REQUEST_UPDATE が含まれる場合の Request ID
+    ///
+    /// fill fetch stream の開設は REQUEST_UPDATE_OK を送る時点まで遅らせるため、
+    /// 受信時の Request ID を保持する。FILL_PARAMETERS を含む更新は合体しないため 1 件だけ。
+    pub fill_request_id: Option<u64>,
     /// このグループのパラメータを適用済みかどうか
     ///
     /// 合体グループは最初の REQUEST_UPDATE_OK で累積結果を適用する。残りの OK では
@@ -2168,10 +2185,37 @@ impl PendingUpdateGroup {
             parameters: MessageParameters::new(),
             has_fill_parameters: false,
             remaining_updates: 1,
+            fill_request_id: None,
             applied: false,
             rejection: Some(rejection),
         }
     }
+}
+
+/// 送信待ちの fill fetch stream の開設内容
+///
+/// publisher が SUBSCRIBE / REQUEST_UPDATE / PUBLISH から fill fetch stream を開くとき、
+/// fill range と実効 Range Filters を計算して保持する。`send_fill_fetch_header` が対応する
+/// stream へ設定する。
+#[derive(Debug)]
+pub(super) struct PendingFillOpen {
+    /// fill range の開始 Location
+    pub(super) start: Location,
+    /// fill range の終端 Location
+    pub(super) end: Location,
+    /// fill fetch stream の実効 Range Filters
+    pub(super) range_filters: SubscriptionRangeFilters,
+}
+
+/// SUBSCRIBE_OK / REQUEST_UPDATE_OK の後に fill fetch stream を開くための保留情報
+#[derive(Debug)]
+pub(super) struct PendingFillOpenRequest {
+    /// fill fetch stream の FETCH_HEADER に載せる Request ID
+    pub(super) fill_request_id: u64,
+    /// fill 対象 subscription の Request ID
+    pub(super) subscription_request_id: u64,
+    /// 応答に載る最終 LARGEST_OBJECT
+    pub(super) largest: Option<Location>,
 }
 
 /// subscription に適用されている Range Filter 群 (draft-ietf-moq-transport-23 §3.3.2 (Range Filters))

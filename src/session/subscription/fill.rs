@@ -7,12 +7,16 @@
 //! subscriber は開設しない。将来 draft 側で変更される可能性がある。
 
 use super::super::core::Session;
-use super::super::types::{SessionError, SessionEvent, SubscriptionState, TrackRole};
+use super::super::track_history::FillContext;
+use super::super::types::{
+    DEFAULT_PUBLISHER_GROUP_ORDER_ASCENDING, PendingFillOpen, SessionError, SessionEvent,
+    Subscription, SubscriptionState, TrackRole,
+};
+use super::validation::apply_range_filter_update;
 use crate::error::SESSION_PROTOCOL_VIOLATION;
 use crate::message::common::Location;
 use crate::message_parameter::{
-    FILL_PARAMETERS_ALLOWED_PARAMS, LocationFilter, LocationFilterContext, LocationFilterUpdate,
-    MessageParameters,
+    FILL_PARAMETERS_ALLOWED_PARAMS, LocationFilterContext, LocationFilterUpdate, MessageParameters,
 };
 use alloc::vec::Vec;
 
@@ -44,83 +48,83 @@ pub(crate) fn validate_outgoing_fill_parameters(
     Ok(())
 }
 
-/// FILL_PARAMETERS 付きメッセージの fill range を解決する
+/// fill fetch stream の実効フィルタ、GROUP_ORDER、fill range を計算する
 ///
-/// 開設できる場合は `(開始 Location, 終端 Location)` を返し、開設できない場合
-/// (fill range が空、Largest Object より後に始まる、Largest Object が未知) は `None` を返す。
-/// 終端は Largest Object でクランプする (§3.4)。
+/// draft-ietf-moq-transport-23 §3.4 (Fill Semantics) / §9.19.15 (FILL PARAMETERS Parameter):
+/// - Range Filters は購読のスナップショットを複製し、FILL 内側の型だけを置換・削除する
+/// - GROUP_ORDER は FILL 内側、購読、購読の既定 publisher group order、Ascending の順
+/// - LOCATION_FILTER は FILL 内側が明示なら最終 LARGEST_OBJECT で Fetch の規則で解決し、
+///   省略なら購読の解決済み `filter_start` / `filter_end` を使う
+/// - fill range は開始位置が Largest Object を超える場合や空の場合に開設しない
 ///
-/// draft-ietf-moq-transport-23 §3.4 (Fill Semantics) / §3.4.1 (Opening and
-/// Closing Fill Fetch Streams):
-/// - fill range は FILL 内側の LOCATION_FILTER、省略時は `subscription_filter`
-///   (subscription の Location filter)、どちらもなければ track 全体
-///   (Largest Object まで) とする
-/// - FILL 内側の Location Filter Type 0x00 (None) は track 全体を指す
-///   (§3.4 の「zero-length」は旧符号化の名残であり、新符号化では Type 0x00 が対応する)
-/// - fill range が empty、または Largest Object より後に始まる場合は開設しない
-/// - Largest Object が未知 (`largest` が `None`) の場合は開設しない
-///   (fill range は Largest Object を超えられず、送れる Object が確定しないため)
-///
-/// `fill` は当該メッセージの FILL_PARAMETERS 内側パラメータ群
-/// (`MessageParameters::fill_parameters`)、`subscription_filter` は呼び出し側
-/// subscription の typed filter (`Subscription::filter`)、`largest` は subscriber が
-/// 当該メッセージから知る当該 track の Largest Object を渡す。評価は Fetch の規則
-/// (`LocationFilterContext::Fetch`) で行う。
-/// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
-fn should_open_fill_stream(
+/// `largest` は当該メッセージを確定する最終 `LARGEST_OBJECT` である。
+pub(super) fn compute_fill_context(
+    subscription: &Subscription,
     fill: &MessageParameters,
-    subscription_filter: Option<&LocationFilter>,
-    largest: Option<&Location>,
-) -> Option<(Location, Location)> {
+    largest: Option<Location>,
+) -> Option<FillContext> {
     let largest = largest?;
-    // 内側 LOCATION_FILTER → subscription filter → track 全体の順で fill range を決める。
-    // draft-ietf-moq-transport-23 §3.4 (Fill Semantics): 内側の Location Filter Type 0x00
-    // (None) は track 全体 (Largest Object まで) を指し、内側を省略した場合は
-    // subscription の Location filter を継承する。両者を区別するため 3 状態で判定する。
-    let filter: Option<LocationFilter> = match fill.location_filter_update() {
-        // 内側省略時は subscription の filter を使う
-        Ok(LocationFilterUpdate::Unchanged) => subscription_filter.copied(),
-        // 内側 Type 0x00 は track 全体を指す
-        Ok(LocationFilterUpdate::Removed) => None,
-        Ok(LocationFilterUpdate::Set(filter)) => Some(filter),
-        // 0x21 が Location Filter 形式でない場合はデコード済みメッセージでは到達しない。
-        // API 経由の不正入力では安全側に倒して開設しない。
-        Err(_) => return None,
-    };
-    let (start, end) = match filter.as_ref() {
-        // track 全体: 先頭から Largest Object まで
-        None => (
-            Some(Location {
+    let mut range_filters = subscription.range_filters.clone();
+    apply_range_filter_update(&mut range_filters, fill);
+    let explicit_group_order = fill.group_order().or(subscription.group_order);
+    let default_group_order = subscription.default_publisher_group_order;
+    // INCLUDE_PROPERTIES=0 で Track Properties を空化した購読では、publisher の Track
+    // Properties にある既定 GROUP_ORDER を subscriber が受け取れない。明示値も既定値も
+    // なければ sender と receiver で同じ GROUP_ORDER を決められないため、暗黙 gap 判定を
+    // 無効にして誤った不存在記録を避ける。
+    let implicit_gap_allowed = explicit_group_order.is_some()
+        || default_group_order.is_some()
+        || subscription.include_properties != Some(0);
+    let group_order = explicit_group_order
+        .or(default_group_order)
+        .unwrap_or(DEFAULT_PUBLISHER_GROUP_ORDER_ASCENDING);
+    let (start, end) = match fill.location_filter_update() {
+        Ok(LocationFilterUpdate::Unchanged) => {
+            // 購読の Location Filter が未解決のまま fill を開かない (SUBSCRIBE_OK 到着前)。
+            if subscription.filter.is_some() && subscription.filter_start.is_none() {
+                return None;
+            }
+            match subscription.filter_start {
+                Some(start) => (start, subscription.filter_end.unwrap_or(largest)),
+                None => (
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    largest,
+                ),
+            }
+        }
+        Ok(LocationFilterUpdate::Removed) => (
+            Location {
                 group_id: 0,
                 object_id: 0,
-            }),
-            Some(*largest),
+            },
+            largest,
         ),
-        Some(filter) => (
-            filter.effective_start_location(Some(largest)),
-            filter.effective_end_location(Some(largest), LocationFilterContext::Fetch),
-        ),
+        Ok(LocationFilterUpdate::Set(filter)) => {
+            let start = filter.effective_start_location(Some(&largest))?;
+            let end = filter
+                .effective_end_location(Some(&largest), LocationFilterContext::Fetch)
+                .unwrap_or(largest);
+            (start, end)
+        }
+        Err(_) => return None,
     };
-    let Some(start) = start else {
-        // 開始位置が定まらない場合は開設しない (現行の全フィルタ種別は常時 Some を
-        // 返すため到達しない防御。将来種別追加時の安全側)
-        return None;
-    };
-    // fill range が Largest Object より後に始まる場合は開設しない
-    if start > *largest {
+    if start > largest {
         return None;
     }
-    // 終端の指定が無い filter は Largest Object までを range とする。
-    // draft-ietf-moq-transport-23 §3.4 (Fill Semantics): fill range は Largest Object を
-    // 超えない。EndObject / EndGroup を明示する filter (Type 0x03 / 0x04) でも
-    // Largest Object を超える分は要求できないため、Largest Object でクランプする
-    let end = end.unwrap_or(*largest);
-    let end = if end > *largest { *largest } else { end };
-    // fill range が empty (Start > End) の場合は開設しない
+    let end = if end > largest { largest } else { end };
     if start > end {
         return None;
     }
-    Some((start, end))
+    Some(FillContext {
+        range_filters,
+        group_order,
+        start,
+        end,
+        implicit_gap_allowed,
+    })
 }
 
 impl Session {
@@ -145,21 +149,16 @@ impl Session {
     /// Request ID で、開設判定にだけ使う。
     /// `fill` は当該メッセージの FILL_PARAMETERS 内側パラメータ群
     /// (`MessageParameters::fill_parameters`) で、FILL_PARAMETERS を持たない場合は `None`。
-    /// `filter_view` は処理後観点の subscription filter
-    /// (SUBSCRIBE / PUBLISH なら新規 filter、REQUEST_UPDATE なら累積後の filter) を渡す。
-    /// `largest_view` は subscriber が当該メッセージから知る Largest Object である。
-    /// draft-ietf-moq-transport-23 §3.4 (Fill Semantics) は "The subscriber learns the
-    /// Largest Object from the LARGEST_OBJECT parameter in SUBSCRIBE_OK, PUBLISH or
-    /// REQUEST_UPDATE_OK." と定めるため、PUBLISH 送信経路は補完後の LARGEST_OBJECT を
-    /// `Some` で渡し、LARGEST_OBJECT を運ばない SUBSCRIBE / REQUEST_UPDATE の処理経路は
-    /// `None` を渡して自側の観測最大 (`publisher_track_largest`) から解決させる。
+    /// `largest_view` は当該メッセージを確定する最終 `LARGEST_OBJECT` である。
+    /// SUBSCRIBE / REQUEST_UPDATE は SUBSCRIBE_OK / REQUEST_UPDATE_OK を送る時点で、
+    /// PUBLISH は PUBLISH を送る時点で確定した値を渡す。`None` は Largest Object なしを
+    /// 意味し、`largest_location` などへフォールバックしない。
     /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
     pub(super) fn maybe_open_fill_stream(
         &mut self,
         fill_request_id: u64,
         subscription_request_id: u64,
         fill: Option<&MessageParameters>,
-        filter_view: Option<LocationFilter>,
         largest_view: Option<Location>,
         paused: bool,
     ) {
@@ -182,31 +181,29 @@ impl Session {
         if subscription.state == SubscriptionState::Terminated {
             return;
         }
-        let track_namespace = subscription.track_namespace.clone();
-        let track_name = subscription.track_name.clone();
-        // fill range の終端となる Largest Object。メッセージが LARGEST_OBJECT を運ぶ
-        // (PUBLISH 送信経路) 場合は subscriber が知るその値を優先し、運ばない場合は
-        // 自側が観測した Track 単位の最大で解決する。
-        let largest = match largest_view {
-            Some(largest) => Some(largest),
-            None => self.publisher_track_largest(&track_namespace, &track_name),
+        // fill range の終端となる Largest Object。呼び出し側が確定した最終値だけを使い、
+        // 自側の別の観測値へフォールバックしない。
+        let largest = largest_view;
+        let Some(context) = compute_fill_context(subscription, fill, largest) else {
+            return;
         };
-        if let Some((start, end)) =
-            should_open_fill_stream(fill, filter_view.as_ref(), largest.as_ref())
-        {
-            // `send_fill_fetch_header` が Location 検証に使う effective fill range を
-            // subscription ごとに保持する (stream を開くたびに 1 件消費する)
-            self.pending_fill_ranges
-                .entry(subscription_request_id)
-                .or_default()
-                .push_back((start, end));
-            self.events.push_back(SessionEvent::OpenFillFetchStream {
-                request_id: fill_request_id,
-                subscription_request_id,
-                start,
-                end,
+        // `send_fill_fetch_header` が Location と実効 Range Filters の検証に使う fill range を
+        // subscription ごとに保持する (stream を開くたびに 1 件消費する)
+        self.pending_fill_ranges
+            .entry(subscription_request_id)
+            .or_default()
+            .push_back(PendingFillOpen {
+                start: context.start,
+                end: context.end,
+                range_filters: context.range_filters,
             });
-        }
+        self.events.push_back(SessionEvent::OpenFillFetchStream {
+            request_id: fill_request_id,
+            subscription_request_id,
+            start: context.start,
+            end: context.end,
+            group_order: context.group_order,
+        });
     }
 
     /// fill fetch stream の Request ID から subscription の Request ID を解決する
@@ -272,5 +269,28 @@ impl Session {
         }
         self.forget_fill_context(subscription_request_id);
         self.pending_fetch_tails.remove(&subscription_request_id);
+    }
+    /// SUBSCRIBE_OK / REQUEST_UPDATE_OK の送信後に、保留した fill fetch stream を開く
+    pub(crate) fn flush_pending_fill_open(&mut self) {
+        let Some(pending) = self.pending_fill_open.take() else {
+            return;
+        };
+        let Some(fill) = self
+            .pending_fill_parameters
+            .remove(&pending.fill_request_id)
+        else {
+            return;
+        };
+        let paused = self
+            .subscriptions
+            .get(&pending.subscription_request_id)
+            .is_some_and(|subscription| subscription.paused);
+        self.maybe_open_fill_stream(
+            pending.fill_request_id,
+            pending.subscription_request_id,
+            Some(&fill),
+            pending.largest,
+            paused,
+        );
     }
 }

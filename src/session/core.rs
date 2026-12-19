@@ -527,13 +527,8 @@ pub struct Session {
     /// `send_fill_fetch_header` が 1 件取り出して `OutgoingFetchStream::range` へ移す。
     /// 未消費の entry は subscription の破棄時に掃除する。1 subscription に複数 stream を
     /// 開く場合は計算順に消費する。
-    pub(super) pending_fill_ranges: HashMap<
-        u64,
-        alloc::collections::VecDeque<(
-            crate::message::common::Location,
-            crate::message::common::Location,
-        )>,
-    >,
+    pub(super) pending_fill_ranges:
+        HashMap<u64, alloc::collections::VecDeque<super::types::PendingFillOpen>>,
     /// peer publisher の Track 単位の既出 Object 位置と不存在区間 (Full Track Name ごと)
     ///
     /// draft-ietf-moq-transport-23 §2.1.2 (Object States) / §3.2.2 (Gaps in a Fetch Stream) /
@@ -552,6 +547,16 @@ pub struct Session {
     /// 購読状態として保持されないため、fill fetch stream を受信する側が送信時の値を覚えて
     /// おく。暗黙 gap の判定に使う。
     pub(super) fill_contexts: HashMap<u64, super::track_history::FillContext>,
+    /// FILL_PARAMETERS 付き要求の内側パラメータ (fill Request ID ごと)
+    ///
+    /// fill fetch stream の実効フィルタと fill range は、SUBSCRIBE_OK / REQUEST_UPDATE_OK の
+    /// 最終 LARGEST_OBJECT が確定してから計算する。それまで内側パラメータを保持する。
+    pub(super) pending_fill_parameters: HashMap<u64, MessageParameters>,
+    /// SUBSCRIBE_OK / REQUEST_UPDATE_OK の送信後に開く fill fetch stream の保留情報
+    ///
+    /// OK の SendOnStream より後に OpenFillFetchStream を積むため、OK を送る関数の中で
+    /// 計算した情報を一時的に保持する。
+    pub(super) pending_fill_open: Option<super::types::PendingFillOpenRequest>,
     /// 応答終端の確定を待つ FETCH stream の gap 判定状態 (request ID → 状態)
     pub(super) pending_fetch_tails: HashMap<u64, super::track_history::PendingFetchTail>,
     /// peer publisher 由来 track ごとの重複 Object フィールド一貫性追跡 (request_id → tracker)
@@ -867,6 +872,8 @@ impl Session {
             peer_track_history: HashMap::new(),
             track_history_requests: HashMap::new(),
             fill_contexts: HashMap::new(),
+            pending_fill_parameters: HashMap::new(),
+            pending_fill_open: None,
             pending_fetch_tails: HashMap::new(),
             peer_object_fields: HashMap::new(),
             peer_subgroups: SubgroupTracker::new(),
@@ -2352,6 +2359,9 @@ impl Session {
             message: msg,
             fin,
         }); // 送信方向の終端の記録は SendOnStream を積んだ後に行う。peer の FIN を受信済みなら
+        // REQUEST_UPDATE_OK の後に fill fetch stream を開く指示を積む。OK より先に
+        // OpenFillFetchStream を積むと、自側が pre-OK の fill 到着を作ってしまう。
+        self.flush_pending_fill_open();
         // ここで RequestTerminated が積まれ、最終メッセージより後になる
         if fin {
             self.mark_send_direction_closed_with_fin(request_id);
@@ -2897,7 +2907,9 @@ impl Session {
     /// (§6.4.2.3 (Request Cancellation and Rejection)) と、両方向の FIN で request が完了した
     /// とき (§6.4.2.2 (Graceful Request Stream Closure)) は、以後の応答が意味を持たないため、
     /// 適用待ちの更新と MAX_REQUEST_UPDATES (§9.1.7) のクレジットを解放する。namespace 系
-    /// request の確定待ち prefix と PUBLISH 照合用の履歴も同時に破棄する。
+    /// request の確定待ち prefix と PUBLISH 照合用の履歴も同時に破棄する。OK 待ちの
+    /// FILL_PARAMETERS、fill range、fill 開設予約も応答が意味を持たなくなるため合わせて
+    /// 破棄し、購読の終端後に保留状態が残らないようにする。
     ///
     /// 片方向の FIN を受けただけで request を維持する経路 (responder が応答を送る前など) では
     /// 呼ばないこと。未応答の更新とクレジットを保持し、必要な応答を順に返す必要がある。
@@ -2909,6 +2921,28 @@ impl Session {
         if let Some(subscription) = self.subscriptions.get_mut(&request_id) {
             subscription.pending_update_params.clear();
             subscription.pending_outgoing_update_filters.clear();
+            subscription.pending_outgoing_update_fill_ids.clear();
+        }
+        // FILL_PARAMETERS は fill Request ID ごとに OK まで保留している。REQUEST_ERROR /
+        // キャンセル / 終端で対応する subscription の保留が不要になったため、ここで解放する。
+        self.pending_fill_parameters.remove(&request_id);
+        self.pending_fill_ranges.remove(&request_id);
+        let fill_request_ids: Vec<u64> = self
+            .fill_request_subscriptions
+            .iter()
+            .filter_map(|(&fill_request_id, &subscription_request_id)| {
+                (subscription_request_id == request_id).then_some(fill_request_id)
+            })
+            .collect();
+        for fill_request_id in fill_request_ids {
+            self.pending_fill_parameters.remove(&fill_request_id);
+        }
+        if self
+            .pending_fill_open
+            .as_ref()
+            .is_some_and(|pending| pending.subscription_request_id == request_id)
+        {
+            self.pending_fill_open = None;
         }
         self.pending_prefix_updates.remove(&request_id);
         self.track_prefix_history.remove(&request_id);

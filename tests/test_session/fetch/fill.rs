@@ -8,7 +8,8 @@ use super::*;
 use shiguredo_moqt::error::STREAM_CANCELLED;
 use shiguredo_moqt::message::ReasonPhrase;
 use shiguredo_moqt::message_parameter::{
-    MessageParameterValue, PARAM_FILL_PARAMETERS, PARAM_LOCATION_FILTER, PARAM_PAUSED,
+    MessageParameterValue, PARAM_FILL_PARAMETERS, PARAM_LARGEST_OBJECT, PARAM_LOCATION_FILTER,
+    PARAM_PAUSED,
 };
 use shiguredo_moqt::{message_parameter::LocationFilter, stream::subgroup::SubgroupHeader};
 
@@ -79,6 +80,34 @@ fn establish_sub_with_group_object(group: u64, object: u64) -> (Session, Session
     establish_sub_with_params_and_object(MessageParameters::new(), group, object)
 }
 
+/// SUBSCRIBE を Established にし、Largest Object を公開せずに返す
+///
+/// fill range の判定に Largest Object を使うテストで、後から REQUEST_UPDATE_OK の
+/// LARGEST_OBJECT を指定するために使う。
+fn establish_filtered_sub_without_object(filter: &LocationFilter) -> (Session, Session, u64) {
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(*filter),
+    });
+    let (mut client, mut server) = establish_pair();
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    server
+        .send_subscribe_ok(sub_rid, 1, MessageParameters::new(), TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    (client, server, sub_rid)
+}
+
 /// SUBSCRIBE (指定パラメータ) を Established にし、server 側で指定位置を公開する
 fn establish_sub_with_params_and_object(
     params: MessageParameters,
@@ -144,6 +173,31 @@ fn establish_pub_side() -> (Session, Session, u64) {
 /// 別に新しい Request ID を消費する。fill fetch stream の FETCH_HEADER はこの ID を
 /// 載せる (draft-ietf-moq-transport-23 §3.4 (Fill Semantics))。
 fn send_update_to_server(
+    client: &mut Session,
+    server: &mut Session,
+    sub_rid: u64,
+    params: MessageParameters,
+) -> u64 {
+    let update_rid = send_update_to_server_without_ok(client, server, sub_rid, params);
+    // fill fetch stream は REQUEST_UPDATE_OK の後に開く (§3.4.1)。更新を受理させて
+    // 応答を消費し、後続の fill 開設イベントを観測できる状態にする。
+    server
+        .send_request_ok(
+            sub_rid,
+            MessageParameters::new(),
+            TrackProperties::default(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(server);
+    assert!(
+        matches!(ok_msg, ControlMessage::RequestOk(_)),
+        "REQUEST_UPDATE_OK が送信されること: {ok_msg:?}"
+    );
+    update_rid
+}
+
+/// REQUEST_UPDATE を送るだけで、REQUEST_UPDATE_OK は送らない
+fn send_update_to_server_without_ok(
     client: &mut Session,
     server: &mut Session,
     sub_rid: u64,
@@ -244,10 +298,15 @@ fn subscribe_with_fill_opens_fill_stream() {
         .recv_request(sub_msg)
         .expect("テストフィクスチャの前提条件を満たす");
     assert!(server.subscription(sub_rid).is_some());
+    // SUBSCRIBE_OK の送信後に fill fetch stream を開く。
+    server
+        .send_subscribe_ok(sub_rid, 2, MessageParameters::new(), TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, _ok_msg) = take_send_on_stream(&mut server);
     assert_eq!(
         drain_open_fill_events(&mut server),
         vec![sub_rid],
-        "SUBSCRIBE 処理時にも fill stream が開くこと"
+        "SUBSCRIBE_OK 送信後に fill stream が開くこと"
     );
 }
 
@@ -261,6 +320,7 @@ fn drain_open_fill_stream_events(s: &mut Session) -> Vec<(u64, u64, Location, Lo
                 subscription_request_id,
                 start,
                 end,
+                ..
             } => events.push((request_id, subscription_request_id, start, end)),
             SessionEvent::CloseSession(err) => {
                 panic!("CloseSession が発行された: {err:?}")
@@ -463,18 +523,37 @@ fn request_update_with_fill_no_filter_overrides_subscription_filter() {
 /// FILL 内側を省略した場合は subscription filter を継承する
 /// (draft-ietf-moq-transport-23 §3.4 (Fill Semantics))
 ///
-/// 直前のテストと同じ subscription filter で内側を省略すると、継承した Next Group が
-/// Largest `{0, 0}` より後ろになり開設されない。内側省略と Type 0x00 が別扱いであることを固定する。
+/// Subscription filter が Largest `{0, 0}` より後ろを開始する場合、内側を省略すると
+/// 継承した start が範囲外になり開設されない。内側省略と Type 0x00 が別扱いであることを固定する。
 #[test]
 fn request_update_with_fill_omitted_inner_inherits_subscription_filter() {
     let (mut client, mut server, sub_rid) =
-        establish_filtered_sub_with_object(&LocationFilter::RelativeGroup { start_group: 0 });
-    send_update_to_server(
+        establish_filtered_sub_without_object(&LocationFilter::AbsoluteStart {
+            start: Location {
+                group_id: 6,
+                object_id: 0,
+            },
+        });
+    send_update_to_server_without_ok(
         &mut client,
         &mut server,
         sub_rid,
         fill_params(MessageParameters::new()),
     );
+    // REQUEST_UPDATE_OK の LARGEST_OBJECT を {5, 0} にしても、継承した subscription
+    // filter の開始 {6, 0} が Largest より後ろなので fill を開かない。
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_request_ok(sub_rid, ok_params, TrackProperties::default())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let _ = take_send_on_stream(&mut server);
     assert_eq!(
         drain_open_fill_events(&mut server),
         Vec::<u64>::new(),
@@ -590,7 +669,7 @@ fn publish_done_rejected_while_fill_stream_open() {
 #[test]
 fn fill_not_retained_in_pending_update_params() {
     let (mut client, mut server, sub_rid) = establish_sub_with_object();
-    send_update_to_server(
+    send_update_to_server_without_ok(
         &mut client,
         &mut server,
         sub_rid,
@@ -607,7 +686,7 @@ fn fill_not_retained_in_pending_update_params() {
         param_type: PARAM_PAUSED,
         value: MessageParameterValue::Uint8(0),
     });
-    send_update_to_server(&mut client, &mut server, sub_rid, params);
+    send_update_to_server_without_ok(&mut client, &mut server, sub_rid, params);
     let merged = take_request_update_params(&mut server);
     assert!(
         merged.fill_parameters().is_none(),
@@ -984,6 +1063,18 @@ fn open_fill_for_publish_sender(
             }),
         )
         .expect("テストフィクスチャの前提条件を満たす");
+    server
+        .send_request_ok(
+            pub_rid,
+            MessageParameters::new(),
+            TrackProperties::default(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(server);
+    assert!(
+        matches!(ok_msg, ControlMessage::RequestOk(_)),
+        "REQUEST_UPDATE_OK が送信されること: {ok_msg:?}"
+    );
     assert_eq!(drain_open_fill_events(server), vec![update_rid]);
     server
         .send_fill_fetch_header(fill_stream, update_rid)
@@ -1413,17 +1504,33 @@ fn reset_single_fill_stream_emits_reset_event() {
 /// (draft-ietf-moq-transport-23 §3.4)
 #[test]
 fn fill_without_inner_filter_inherits_subscription_filter() {
-    // subscription filter RelativeGroup{0} (= Next Group): Largest {0, 0} に対して
-    // 開始位置 {1, 0} は範囲外。内側省略の fill も開かない。
-    // (発行 {0, 0} 自体は確立時解決の filter_start {0, 0} を通る)
+    // subscription filter の開始位置 {6, 0} は REQUEST_UPDATE_OK の Largest {5, 0} より後ろ。
+    // 内側省略の fill も開かない。
     let (mut client, mut server, sub_rid) =
-        establish_filtered_sub_with_object(&LocationFilter::RelativeGroup { start_group: 0 });
-    send_update_to_server(
+        establish_filtered_sub_without_object(&LocationFilter::AbsoluteStart {
+            start: Location {
+                group_id: 6,
+                object_id: 0,
+            },
+        });
+    send_update_to_server_without_ok(
         &mut client,
         &mut server,
         sub_rid,
         fill_params(MessageParameters::new()),
     );
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_request_ok(sub_rid, ok_params, TrackProperties::default())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let _ = take_send_on_stream(&mut server);
     assert_eq!(
         drain_open_fill_events(&mut server),
         Vec::<u64>::new(),
@@ -1599,6 +1706,8 @@ fn request_error_resets_fills_and_sends_publish_done() {
     server
         .send_fill_fetch_header(DataStreamId(100), update_rid)
         .expect("テストフィクスチャの前提条件を満たす");
+    // 次の REQUEST_UPDATE を失敗させ、open 中の fill が reset されることを確認する。
+    send_update_to_server_without_ok(&mut client, &mut server, sub_rid, MessageParameters::new());
     // setup 用 subgroup stream を終端する (残っていると PUBLISH_DONE が保留される)
     server
         .send_data_stream_closed(DataStreamId(1), RequestStreamEnd::Fin)
@@ -1926,6 +2035,7 @@ fn publish_with_fill_opens_initial_fill_stream() {
                 subscription_request_id,
                 start,
                 end,
+                ..
             } => {
                 fill_indices.push(index);
                 fills.push((*request_id, *subscription_request_id, *start, *end));
@@ -2108,6 +2218,7 @@ fn publish_with_fill_uses_publish_largest_object_as_fill_end() {
                 subscription_request_id,
                 start,
                 end,
+                ..
             } => fills.push((request_id, subscription_request_id, start, end)),
             SessionEvent::CloseSession(err) => panic!("CloseSession が発行された: {err:?}"),
             _ => {}
@@ -2453,5 +2564,1159 @@ fn initial_and_update_fill_use_distinct_request_ids() {
     client
         .recv_data_stream_closed(initial_stream, RequestStreamEnd::Fin)
         .expect("fill stream の終端通知が通ること");
+    assert_eq!(client.state(), SessionState::Established);
+}
+
+/// 送信待ちの fill fetch stream を開き、実効 Range Filters を評価できる server を返す
+fn open_fill_with_effective_filters(
+    outer_filter: Option<MessageParameter>,
+    inner: MessageParameters,
+    track_properties: TrackProperties,
+) -> (Session, DataStreamId) {
+    use shiguredo_moqt::message_parameter::PARAM_LARGEST_OBJECT;
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
+    let mut params = fill_params(inner);
+    if let Some(filter) = outer_filter {
+        params.push(filter);
+    }
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, track_properties)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let _ = take_send_on_stream(&mut server);
+    assert_eq!(
+        drain_open_fill_events(&mut server),
+        vec![sub_rid],
+        "SUBSCRIBE_OK 後に fill fetch stream が開くこと"
+    );
+    let stream = DataStreamId(100);
+    server
+        .send_fill_fetch_header(stream, sub_rid)
+        .expect("テストフィクスチャの前提条件を満たす");
+    (server, stream)
+}
+
+/// fill 送信側は購読から継承した実効 Range Filters と内側の上書き・削除を評価する
+#[test]
+fn fill_sender_evaluates_effective_range_filters() {
+    use shiguredo_moqt::message_parameter::{MessageParameterValue, PARAM_OBJECTID_FILTER};
+    use shiguredo_moqt::session::types::SendRequestError;
+
+    // 購読の OBJECTID_FILTER 0..=0 をそのまま継承する。
+    let (mut server, stream) = open_fill_with_effective_filters(
+        Some(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 0)),
+        MessageParameters::new(),
+        TrackProperties::new(),
+    );
+    server
+        .send_fetch_object_with_context(
+            stream,
+            &Location {
+                group_id: 0,
+                object_id: 0,
+            },
+            Some(0),
+            128,
+            None,
+        )
+        .expect("継承したフィルタを通る Object は送信できること");
+    let err = server
+        .send_fetch_object_with_context(
+            stream,
+            &Location {
+                group_id: 0,
+                object_id: 1,
+            },
+            Some(0),
+            128,
+            None,
+        )
+        .expect_err("継承したフィルタを通らない Object は拒否すること");
+    assert!(matches!(err, SendRequestError::LocalFilterMismatch));
+
+    // 内側の OBJECTID_FILTER 1..=1 が購読の 0..=0 を置換する。
+    let mut inner = MessageParameters::new();
+    inner.push(range_filter(PARAM_OBJECTID_FILTER, 0, 1, 1));
+    let (mut server, stream) = open_fill_with_effective_filters(
+        Some(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 0)),
+        inner,
+        TrackProperties::new(),
+    );
+    server
+        .send_fetch_object_with_context(
+            stream,
+            &Location {
+                group_id: 0,
+                object_id: 1,
+            },
+            Some(0),
+            128,
+            None,
+        )
+        .expect("内側で置換したフィルタを通る Object は送信できること");
+    let err = server
+        .send_fetch_object_with_context(
+            stream,
+            &Location {
+                group_id: 0,
+                object_id: 0,
+            },
+            Some(0),
+            128,
+            None,
+        )
+        .expect_err("購読側だけを通る Object は拒否すること");
+    assert!(matches!(err, SendRequestError::LocalFilterMismatch));
+
+    // 内側の Length 0 が購読の OBJECTID_FILTER を削除する。
+    let mut inner = MessageParameters::new();
+    inner.push(MessageParameter {
+        param_type: PARAM_OBJECTID_FILTER,
+        value: MessageParameterValue::LengthPrefixed(Vec::new()),
+    });
+    let (mut server, stream) = open_fill_with_effective_filters(
+        Some(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 0)),
+        inner,
+        TrackProperties::new(),
+    );
+    for object_id in [0, 1] {
+        server
+            .send_fetch_object_with_context(
+                stream,
+                &Location {
+                    group_id: 0,
+                    object_id,
+                },
+                Some(0),
+                128,
+                None,
+            )
+            .expect("削除したフィルタでは Object を拒否しないこと");
+    }
+}
+
+/// 実効 GROUP_ORDER は FILL 内側、購読、Track Properties の既定値、Ascending の順で決まる
+#[test]
+fn fill_event_carries_effective_group_order() {
+    use shiguredo_moqt::message_parameter::{PARAM_GROUP_ORDER, PARAM_LARGEST_OBJECT};
+    use shiguredo_moqt::track_properties::{
+        PROP_DEFAULT_PUBLISHER_GROUP_ORDER, TrackProperty, TrackPropertyValue,
+    };
+
+    let mut descending = TrackProperties::new();
+    descending.push(TrackProperty {
+        prop_type: PROP_DEFAULT_PUBLISHER_GROUP_ORDER,
+        value: TrackPropertyValue::VarInt(2),
+    });
+    let (mut client, mut server) = establish_pair();
+    let sub_rid = client
+        .send_subscribe(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            fill_params(MessageParameters::new()),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, descending.clone())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let _ = take_send_on_stream(&mut server);
+    let mut group_orders = Vec::new();
+    while let Some(event) = server.poll_event() {
+        if let SessionEvent::OpenFillFetchStream { group_order, .. } = event {
+            group_orders.push(group_order);
+        }
+    }
+    assert_eq!(
+        group_orders,
+        vec![2],
+        "購読と FILL 内側に GROUP_ORDER がなければ既定 publisher group order を使うこと"
+    );
+
+    // FILL 内側の GROUP_ORDER は購読や既定値より優先する。
+    let mut inner = MessageParameters::new();
+    inner.push(MessageParameter {
+        param_type: PARAM_GROUP_ORDER,
+        value: MessageParameterValue::Uint8(1),
+    });
+    let (mut client, mut server) = establish_pair();
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), fill_params(inner))
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, descending)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let _ = take_send_on_stream(&mut server);
+    let mut group_orders = Vec::new();
+    while let Some(event) = server.poll_event() {
+        if let SessionEvent::OpenFillFetchStream { group_order, .. } = event {
+            group_orders.push(group_order);
+        }
+    }
+    assert_eq!(
+        group_orders,
+        vec![1],
+        "FILL 内側の GROUP_ORDER が購読の既定値より優先すること"
+    );
+}
+
+/// fill range は SUBSCRIBE_OK の最終 LARGEST_OBJECT (アプリ指定値) で確定する
+#[test]
+fn fill_range_uses_final_largest_object_at_subscribe_ok() {
+    use shiguredo_moqt::message_parameter::PARAM_LARGEST_OBJECT;
+    let (mut client, mut server) = establish_pair();
+    let sub_rid = client
+        .send_subscribe(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            fill_params(MessageParameters::new()),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 7,
+            object: 2,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let _ = take_send_on_stream(&mut server);
+    let events = drain_open_fill_stream_events(&mut server);
+    assert_eq!(
+        events,
+        vec![(
+            sub_rid,
+            sub_rid,
+            Location {
+                group_id: 0,
+                object_id: 0
+            },
+            Location {
+                group_id: 7,
+                object_id: 2
+            }
+        )],
+        "fill range の終端が SUBSCRIBE_OK の最終 LARGEST_OBJECT になること"
+    );
+}
+
+/// fill fetch stream の実効 Range Filters は開設時のスナップショットを維持する
+///
+/// fill を開いた後に REQUEST_UPDATE で購読の Range Filters が変わっても、既存の
+/// fill fetch stream の評価には新しい値を使わない。
+#[test]
+fn fill_sender_keeps_effective_filter_snapshot_after_update() {
+    use shiguredo_moqt::message_parameter::{MessageParameterValue, PARAM_OBJECTID_FILTER};
+    use shiguredo_moqt::session::types::SendRequestError;
+
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
+    let mut params = fill_params(MessageParameters::new());
+    params.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 0));
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(drain_open_fill_events(&mut server), vec![sub_rid]);
+    let fill_stream = DataStreamId(100);
+    server
+        .send_fill_fetch_header(fill_stream, sub_rid)
+        .expect("テストフィクスチャの前提条件を満たす");
+
+    // 購読の外側 Range Filters を 0..=1 に広げる。
+    let mut update = MessageParameters::new();
+    update.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 1));
+    send_update_to_server(&mut client, &mut server, sub_rid, update);
+
+    let err = server
+        .send_fetch_object_with_context(
+            fill_stream,
+            &Location {
+                group_id: 0,
+                object_id: 1,
+            },
+            Some(0),
+            128,
+            None,
+        )
+        .expect_err("既存 fill stream は開設時の 0..=0 を維持すること");
+    assert!(matches!(err, SendRequestError::LocalFilterMismatch));
+}
+
+/// SUBSCRIBE_OK の SendOnStream の後に OpenFillFetchStream を積む
+#[test]
+fn subscribe_ok_event_precedes_fill_open_event() {
+    use shiguredo_moqt::message_parameter::PARAM_LARGEST_OBJECT;
+    let (mut client, mut server) = establish_pair();
+    let sub_rid = client
+        .send_subscribe(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            fill_params(MessageParameters::new()),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 7,
+            object: 2,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_index = None;
+    let mut fill_index = None;
+    for index in 0.. {
+        let Some(event) = server.poll_event() else {
+            break;
+        };
+        match event {
+            SessionEvent::SendOnStream {
+                message: ControlMessage::SubscribeOk(_),
+                ..
+            } => ok_index = Some(index),
+            SessionEvent::OpenFillFetchStream { end, .. } => {
+                fill_index = Some(index);
+                assert_eq!(
+                    (end.group_id, end.object_id),
+                    (7, 2),
+                    "fill range は SUBSCRIBE_OK の最終 LARGEST_OBJECT で確定すること"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        matches!((ok_index, fill_index), (Some(ok), Some(fill)) if ok < fill),
+        "SUBSCRIBE_OK のイベントの後に fill 開設イベントが積まれること"
+    );
+}
+
+/// REQUEST_UPDATE_OK の SendOnStream の後に OpenFillFetchStream を積み、最終 LARGEST を使う
+#[test]
+fn request_update_ok_event_precedes_fill_open_event() {
+    use shiguredo_moqt::message_parameter::PARAM_LARGEST_OBJECT;
+    let (mut client, mut server, sub_rid) = establish_sub_with_object();
+    let update_rid = send_update_to_server_without_ok(
+        &mut client,
+        &mut server,
+        sub_rid,
+        fill_params(MessageParameters::new()),
+    );
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 7,
+            object: 2,
+        },
+    });
+    server
+        .send_request_ok(sub_rid, ok_params, TrackProperties::default())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_index = None;
+    let mut fill_index = None;
+    let mut fill_request_id = None;
+    for index in 0.. {
+        let Some(event) = server.poll_event() else {
+            break;
+        };
+        match event {
+            SessionEvent::SendOnStream {
+                message: ControlMessage::RequestOk(_),
+                ..
+            } => ok_index = Some(index),
+            SessionEvent::OpenFillFetchStream {
+                request_id, end, ..
+            } => {
+                fill_index = Some(index);
+                fill_request_id = Some(request_id);
+                assert_eq!(
+                    (end.group_id, end.object_id),
+                    (7, 2),
+                    "fill range は REQUEST_UPDATE_OK の最終 LARGEST_OBJECT で確定すること"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(fill_request_id, Some(update_rid));
+    assert!(
+        matches!((ok_index, fill_index), (Some(ok), Some(fill)) if ok < fill),
+        "REQUEST_UPDATE_OK のイベントの後に fill 開設イベントが積まれること"
+    );
+}
+
+/// PUBLISH の Track Properties の既定 GROUP_ORDER が fill 開設に使われる
+#[test]
+fn publish_fill_uses_default_publisher_group_order() {
+    use shiguredo_moqt::message_parameter::PARAM_LARGEST_OBJECT;
+    use shiguredo_moqt::track_properties::{
+        PROP_DEFAULT_PUBLISHER_GROUP_ORDER, TrackProperty, TrackPropertyValue,
+    };
+    let (_client, mut server) = establish_pair();
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: PROP_DEFAULT_PUBLISHER_GROUP_ORDER,
+        value: TrackPropertyValue::VarInt(2),
+    });
+    let mut params = fill_params(MessageParameters::new());
+    params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_publish(ns(&[b"live"]), b"cam".to_vec(), 1, params, props)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut group_orders = Vec::new();
+    while let Some(event) = server.poll_event() {
+        if let SessionEvent::OpenFillFetchStream { group_order, .. } = event {
+            group_orders.push(group_order);
+        }
+    }
+    assert_eq!(
+        group_orders,
+        vec![2],
+        "PUBLISH の Track Properties の既定 publisher group order を使うこと"
+    );
+}
+
+/// fill の受信側 gap 判定は実効 Range Filters を継承し、内側の削除も反映する
+#[test]
+fn fill_gap_context_uses_effective_range_filters() {
+    use shiguredo_moqt::message_parameter::{MessageParameterValue, PARAM_OBJECTID_FILTER};
+    use shiguredo_moqt::stream::FETCH_HEADER_TYPE;
+
+    // 外側の OBJECTID_FILTER 0..=0 を継承するため、暗黙 gap は不存在として記録されない。
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
+    let mut params = fill_params(MessageParameters::new());
+    params.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 0));
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let stream = DataStreamId(300);
+    client
+        .recv_data_stream_type(stream, FETCH_HEADER_TYPE)
+        .expect("テストフィクスチャの前提条件を満たす");
+    client
+        .recv_fetch_header(
+            stream,
+            &FetchHeader {
+                request_id: sub_rid,
+            },
+        )
+        .expect("fill の FETCH_HEADER が受理されること");
+    for object_id in [0, 2, 1] {
+        client
+            .recv_fetch_entry(stream, &fetch_object_entry(0, object_id))
+            .expect("Range Filters があるため暗黙 gap は不存在にならないこと");
+    }
+    assert_eq!(client.state(), SessionState::Established);
+
+    // 内側で Length 0 を指定して外側のフィルタを削除すると、暗黙 gap を不存在として記録する。
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
+    let mut inner = MessageParameters::new();
+    inner.push(MessageParameter {
+        param_type: PARAM_OBJECTID_FILTER,
+        value: MessageParameterValue::LengthPrefixed(Vec::new()),
+    });
+    let mut params = fill_params(inner);
+    params.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 0));
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let stream = DataStreamId(301);
+    client
+        .recv_data_stream_type(stream, FETCH_HEADER_TYPE)
+        .expect("テストフィクスチャの前提条件を満たす");
+    client
+        .recv_fetch_header(
+            stream,
+            &FetchHeader {
+                request_id: sub_rid,
+            },
+        )
+        .expect("fill の FETCH_HEADER が受理されること");
+    client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 0))
+        .expect("先頭 Object を受理できること");
+    client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 2))
+        .expect("Object {0, 2} を受理できること");
+    let err = client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 1))
+        .expect_err("削除により暗黙 gap が不存在になると {0, 1} は malformed になること");
+    assert_eq!(err.code, crate::SESSION_PROTOCOL_VIOLATION);
+}
+
+/// 複数の REQUEST_UPDATE を送信したとき、subscriber の fill 文脈は OK の送信順で対応付く
+#[test]
+fn subscriber_fill_context_follows_request_update_fifo() {
+    use shiguredo_moqt::stream::FETCH_HEADER_TYPE;
+
+    let (mut client, mut server, sub_rid) = establish_sub_with_object();
+    let first_rid = send_update_to_server_without_ok(
+        &mut client,
+        &mut server,
+        sub_rid,
+        MessageParameters::new(),
+    );
+    let second_rid = send_update_to_server_without_ok(
+        &mut client,
+        &mut server,
+        sub_rid,
+        fill_params(MessageParameters::new()),
+    );
+
+    // 1 通目の OK は通常更新、2 通目の OK は FILL 更新に対応する。
+    server
+        .send_request_ok(
+            sub_rid,
+            MessageParameters::new(),
+            TrackProperties::default(),
+        )
+        .expect("1 通目の REQUEST_UPDATE_OK を送信できること");
+    let (_, ok1) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok1)
+        .expect("1 通目の REQUEST_UPDATE_OK を受信できること");
+
+    let mut ok2_params = MessageParameters::new();
+    ok2_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_request_ok(sub_rid, ok2_params, TrackProperties::default())
+        .expect("2 通目の REQUEST_UPDATE_OK を送信できること");
+    let (_, ok2) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok2)
+        .expect("2 通目の REQUEST_UPDATE_OK を受信できること");
+
+    // 2 通目の ReqID で fill header を受理できる。文脈が 2 通目に確定していれば、
+    // 暗黙 gap を不存在として記録するため後続の {0, 1} が malformed になる。
+    let stream = DataStreamId(350);
+    client
+        .recv_data_stream_type(stream, FETCH_HEADER_TYPE)
+        .expect("テストフィクスチャの前提条件を満たす");
+    client
+        .recv_fetch_header(
+            stream,
+            &FetchHeader {
+                request_id: second_rid,
+            },
+        )
+        .expect("2 通目の fill の FETCH_HEADER が受理されること");
+    client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 0))
+        .expect("先頭 Object を受理できること");
+    client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 2))
+        .expect("Object {0, 2} を受理できること");
+    let err = client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 1))
+        .expect_err("2 通目の fill 文脈で暗黙 gap が記録されていること");
+    assert_eq!(err.code, crate::SESSION_PROTOCOL_VIOLATION);
+    assert!(first_rid < second_rid);
+}
+
+/// INCLUDE_PROPERTIES=0 で既定 GROUP_ORDER が未知でも、送信側とずれる gap 判定をしない
+#[test]
+fn fill_with_include_properties_zero_disables_implicit_gap_when_group_order_unknown() {
+    use shiguredo_moqt::message_parameter::PARAM_INCLUDE_PROPERTIES;
+    use shiguredo_moqt::stream::FETCH_HEADER_TYPE;
+    use shiguredo_moqt::track_properties::{
+        PROP_DEFAULT_PUBLISHER_GROUP_ORDER, TrackProperty, TrackPropertyValue,
+    };
+
+    let (mut client, mut server) = establish_pair();
+    let mut params = fill_params(MessageParameters::new());
+    params.push(MessageParameter {
+        param_type: PARAM_INCLUDE_PROPERTIES,
+        value: MessageParameterValue::Uint8(0),
+    });
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: PROP_DEFAULT_PUBLISHER_GROUP_ORDER,
+        value: TrackPropertyValue::VarInt(2),
+    });
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, props)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    // PUBLISH_OK ではなく SUBSCRIBE_OK の送信側で、publisher は既定 GROUP_ORDER 2 を
+    // OpenFillFetchStream に載せる。
+    let mut server_group_orders = Vec::new();
+    while let Some(event) = server.poll_event() {
+        if let SessionEvent::OpenFillFetchStream { group_order, .. } = event {
+            server_group_orders.push(group_order);
+        }
+    }
+    assert_eq!(
+        server_group_orders,
+        vec![2],
+        "送信側の OpenFillFetchStream に既定 GROUP_ORDER が載ること"
+    );
+
+    let stream = DataStreamId(360);
+    client
+        .recv_data_stream_type(stream, FETCH_HEADER_TYPE)
+        .expect("テストフィクスチャの前提条件を満たす");
+    client
+        .recv_fetch_header(
+            stream,
+            &FetchHeader {
+                request_id: sub_rid,
+            },
+        )
+        .expect("fill の FETCH_HEADER が受理されること");
+    for object_id in [0, 2, 1] {
+        client
+            .recv_fetch_entry(stream, &fetch_object_entry(0, object_id))
+            .expect("既定 GROUP_ORDER が未知のため暗黙 gap を不存在にしないこと");
+    }
+    assert_eq!(client.state(), SessionState::Established);
+}
+
+/// 購読の相対 LOCATION_FILTER の解決済み start を fill が継承する
+#[test]
+fn fill_inherits_resolved_relative_subscription_filter() {
+    let (mut client, mut server, sub_rid) =
+        establish_filtered_sub_with_object(&LocationFilter::RelativeGroup { start_group: 0 });
+    // SUBSCRIBE_OK 受信時点では Largest がなく、RelativeGroup{0} は {0, 0} に解決済み。
+    // fill 時に Largest {0, 0} で再解決すると {1, 0} になり開設されないため、開設されること自体が
+    // 解決済み値の継承を確認する。
+    let update_rid = send_update_to_server(
+        &mut client,
+        &mut server,
+        sub_rid,
+        fill_params(MessageParameters::new()),
+    );
+    let events = drain_open_fill_stream_events(&mut server);
+    assert_eq!(
+        events,
+        vec![(
+            update_rid,
+            sub_rid,
+            Location {
+                group_id: 0,
+                object_id: 0
+            },
+            Location {
+                group_id: 0,
+                object_id: 0
+            }
+        )],
+        "購読の解決済み RelativeGroup を fill が継承すること"
+    );
+}
+
+/// PUBLISH 起点の受信側でも FILL の gap 文脈が確定する
+#[test]
+fn publish_fill_receiver_builds_gap_context() {
+    use shiguredo_moqt::stream::FETCH_HEADER_TYPE;
+
+    let (mut client, mut server) = establish_pair();
+    let mut params = fill_params(MessageParameters::new());
+    params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    let pub_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            TrackProperties::new(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, publish_msg) = take_send_request(&mut server);
+    client
+        .recv_request(publish_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(drain_open_fill_events(&mut server), vec![pub_rid]);
+
+    let stream = DataStreamId(370);
+    client
+        .recv_data_stream_type(stream, FETCH_HEADER_TYPE)
+        .expect("テストフィクスチャの前提条件を満たす");
+    client
+        .recv_fetch_header(
+            stream,
+            &FetchHeader {
+                request_id: pub_rid,
+            },
+        )
+        .expect("PUBLISH 起点の fill header が受理されること");
+    client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 0))
+        .expect("先頭 Object を受理できること");
+    client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 2))
+        .expect("Object {0, 2} を受理できること");
+    let err = client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 1))
+        .expect_err("PUBLISH の fill 文脈でも暗黙 gap が記録されること");
+    assert_eq!(err.code, crate::SESSION_PROTOCOL_VIOLATION);
+}
+
+/// 購読の GROUP_ORDER が Track Properties の既定値より優先される
+#[test]
+fn fill_group_order_prefers_subscription_value_over_default() {
+    use shiguredo_moqt::message_parameter::{PARAM_GROUP_ORDER, PARAM_LARGEST_OBJECT};
+    use shiguredo_moqt::track_properties::{
+        PROP_DEFAULT_PUBLISHER_GROUP_ORDER, TrackProperty, TrackPropertyValue,
+    };
+
+    let (mut client, mut server) = establish_pair();
+    let mut params = fill_params(MessageParameters::new());
+    params.push(MessageParameter {
+        param_type: PARAM_GROUP_ORDER,
+        value: MessageParameterValue::Uint8(1),
+    });
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: PROP_DEFAULT_PUBLISHER_GROUP_ORDER,
+        value: TrackPropertyValue::VarInt(2),
+    });
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, props)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let _ = take_send_on_stream(&mut server);
+    let mut group_orders = Vec::new();
+    while let Some(event) = server.poll_event() {
+        if let SessionEvent::OpenFillFetchStream { group_order, .. } = event {
+            group_orders.push(group_order);
+        }
+    }
+    assert_eq!(
+        group_orders,
+        vec![1],
+        "購読の GROUP_ORDER が Track Properties の既定値より優先すること"
+    );
+}
+
+/// subscriber の gap 判定は SUBSCRIBE_OK の既定 GROUP_ORDER (Descending) を継承する
+#[test]
+fn fill_gap_context_uses_default_descending_group_order() {
+    use shiguredo_moqt::message_parameter::PARAM_LARGEST_OBJECT;
+    use shiguredo_moqt::stream::FETCH_HEADER_TYPE;
+    use shiguredo_moqt::track_properties::{
+        PROP_DEFAULT_PUBLISHER_GROUP_ORDER, TrackProperty, TrackPropertyValue,
+    };
+
+    let (mut client, mut server) = establish_pair();
+    let sub_rid = client
+        .send_subscribe(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            fill_params(MessageParameters::new()),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: PROP_DEFAULT_PUBLISHER_GROUP_ORDER,
+        value: TrackPropertyValue::VarInt(2),
+    });
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, props)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+
+    let stream = DataStreamId(380);
+    client
+        .recv_data_stream_type(stream, FETCH_HEADER_TYPE)
+        .expect("テストフィクスチャの前提条件を満たす");
+    client
+        .recv_fetch_header(
+            stream,
+            &FetchHeader {
+                request_id: sub_rid,
+            },
+        )
+        .expect("fill の FETCH_HEADER が受理されること");
+    for (group_id, object_id) in [(5, 0), (4, 0), (0, 0)] {
+        client
+            .recv_fetch_entry(stream, &fetch_object_entry(group_id, object_id))
+            .expect("Descending の暗黙 gap 判定で受理されること");
+    }
+    assert_eq!(client.state(), SessionState::Established);
+}
+
+/// PUBLISH 起点の fill で内側 LOCATION_FILTER を省略すると PUBLISH の解決済み filter を継承する
+#[test]
+fn publish_fill_inherits_resolved_subscription_filter() {
+    use shiguredo_moqt::message_parameter::PARAM_LARGEST_OBJECT;
+    let (_client, mut server) = establish_pair();
+    let mut params = fill_params(MessageParameters::new());
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 1,
+        }),
+    });
+    params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    let pub_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            TrackProperties::new(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut events = Vec::new();
+    while let Some(event) = server.poll_event() {
+        if let SessionEvent::OpenFillFetchStream {
+            request_id, start, ..
+        } = event
+        {
+            events.push((request_id, (start.group_id, start.object_id)));
+        }
+    }
+    assert_eq!(
+        events,
+        vec![(pub_rid, (5, 0))],
+        "PUBLISH の LARGEST_OBJECT で解決した購読 filter の start を継承すること"
+    );
+}
+
+/// 既存 fill stream の gap 文脈は、後から購読の Location Filter が変わっても維持される
+#[test]
+fn fill_gap_context_keeps_snapshot_after_publish_state_notify() {
+    use shiguredo_moqt::message_parameter::{
+        PARAM_LARGEST_OBJECT, PARAM_LOCATION_FILTER, PARAM_PAUSED,
+    };
+    use shiguredo_moqt::stream::FETCH_HEADER_TYPE;
+
+    let (mut client, mut server) = establish_pair();
+    let sub_rid = client
+        .send_subscribe(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            fill_params(MessageParameters::new()),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+
+    let mut notify_params = MessageParameters::new();
+    notify_params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::AbsoluteStart {
+            start: Location {
+                group_id: 3,
+                object_id: 0,
+            },
+        }),
+    });
+    notify_params.push(MessageParameter {
+        param_type: PARAM_PAUSED,
+        value: MessageParameterValue::Uint8(0),
+    });
+    server
+        .send_publish_state_notify(sub_rid, notify_params)
+        .expect("PUBLISH_STATE_NOTIFY を送信できること");
+    let (_, notify) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, notify)
+        .expect("PUBLISH_STATE_NOTIFY を受信できること");
+    assert_eq!(
+        client
+            .subscription(sub_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(Location {
+            group_id: 3,
+            object_id: 0,
+        }),
+        "テスト前提: 購読の filter_start が更新されていること"
+    );
+
+    let stream = DataStreamId(390);
+    client
+        .recv_data_stream_type(stream, FETCH_HEADER_TYPE)
+        .expect("テストフィクスチャの前提条件を満たす");
+    client
+        .recv_fetch_header(
+            stream,
+            &FetchHeader {
+                request_id: sub_rid,
+            },
+        )
+        .expect("fill の FETCH_HEADER が受理されること");
+    client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 0))
+        .expect("fill 開設時の start {0, 0} で判定できること");
+    client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 2))
+        .expect("Object {0, 2} を受理できること");
+    client
+        .recv_fetch_entry(stream, &fetch_object_entry(3, 0))
+        .expect(
+            "購読側の新しい filter_start {3, 0} ではなく、fill 開設時の start {0, 0} を使うこと",
+        );
+    let err = client
+        .recv_fetch_entry(stream, &fetch_object_entry(0, 1))
+        .expect_err("fill 開設時の gap 文脈を使い、後続の購読変更で再計算しないこと");
+    assert_eq!(err.code, crate::SESSION_PROTOCOL_VIOLATION);
+}
+
+/// PUBLISH 起点の受信側でも相対 LOCATION_FILTER と既定 Descending GROUP_ORDER を使う
+#[test]
+fn publish_fill_receiver_uses_filter_and_default_descending_group_order() {
+    use shiguredo_moqt::message_parameter::PARAM_LARGEST_OBJECT;
+    use shiguredo_moqt::stream::FETCH_HEADER_TYPE;
+    use shiguredo_moqt::track_properties::{
+        PROP_DEFAULT_PUBLISHER_GROUP_ORDER, TrackProperty, TrackPropertyValue,
+    };
+
+    let (mut client, mut server) = establish_pair();
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: PROP_DEFAULT_PUBLISHER_GROUP_ORDER,
+        value: TrackPropertyValue::VarInt(2),
+    });
+    let mut params = fill_params(MessageParameters::new());
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 5,
+        }),
+    });
+    params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    let pub_rid = server
+        .send_publish(ns(&[b"live"]), b"cam".to_vec(), 1, params, props)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, publish_msg) = take_send_request(&mut server);
+    client
+        .recv_request(publish_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
+        client
+            .subscription(pub_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(Location {
+            group_id: 1,
+            object_id: 0,
+        }),
+        "PUBLISH の最終 LARGEST_OBJECT で解決した RelativeGroup の start が 1,0 になること"
+    );
+
+    let stream = DataStreamId(395);
+    client
+        .recv_data_stream_type(stream, FETCH_HEADER_TYPE)
+        .expect("テストフィクスチャの前提条件を満たす");
+    client
+        .recv_fetch_header(
+            stream,
+            &FetchHeader {
+                request_id: pub_rid,
+            },
+        )
+        .expect("PUBLISH 起点の fill header が受理されること");
+    for (group_id, object_id) in [(5, 0), (4, 0), (1, 0)] {
+        client
+            .recv_fetch_entry(stream, &fetch_object_entry(group_id, object_id))
+            .expect("PUBLISH の既定 Descending と filter_start {1, 0} で受理されること");
+    }
     assert_eq!(client.state(), SessionState::Established);
 }

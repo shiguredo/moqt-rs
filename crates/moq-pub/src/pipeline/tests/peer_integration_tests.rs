@@ -1012,6 +1012,7 @@ async fn next_open_fill_fetch_stream(client: &mut MoqtClient) -> (u64, u64, Loca
                 subscription_request_id,
                 start,
                 end,
+                ..
             })) => return (request_id, subscription_request_id, start, end),
             Some(_) => continue,
             None => panic!("OpenFillFetchStream が届く前に session が終了しました"),

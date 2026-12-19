@@ -28,8 +28,8 @@ use super::super::core::{
     insert_alias_holder,
 };
 use super::super::types::{
-    DeadlineTimer, DeliveryTimeoutState, DynamicGroupsSupport, RequestKind, RequestStreamEnd,
-    SendRequestError, SessionError, SessionEvent, StreamCountState, Subscription,
+    DeadlineTimer, DeliveryTimeoutState, DynamicGroupsSupport, PendingFillOpenRequest, RequestKind,
+    RequestStreamEnd, SendRequestError, SessionError, SessionEvent, StreamCountState, Subscription,
     SubscriptionInitiator, SubscriptionRangeFilters, SubscriptionState, TerminationReason,
     TrackRole, terminationreason_from_end,
 };
@@ -264,11 +264,15 @@ impl Session {
             end_of_track: None,
             pending_update_params: VecDeque::new(),
             pending_outgoing_update_filters: VecDeque::new(),
+            pending_outgoing_update_fill_ids: VecDeque::new(),
         };
         // draft-ietf-moq-transport-23 §9.19.15 (FILL PARAMETERS Parameter): FILL_PARAMETERS は
-        // 購読状態として保持されないため、publisher が開く fill fetch stream の暗黙 gap 判定に
-        // 使う実効フィルタを Request ID ごとに覚えておく。
-        self.remember_fill_context(request_id, parameters.fill_parameters());
+        // 購読状態として保持されないため、SUBSCRIBE_OK で最終 LARGEST_OBJECT が確定するまで
+        // 内側パラメータを要求状態として保持する。
+        if let Some(fill) = parameters.fill_parameters() {
+            self.pending_fill_parameters
+                .insert(request_id, fill.clone());
+        }
         self.register_subscription(request_id, subscription);
         self.request_streams
             .insert(request_id, RequestKind::Subscribe);
@@ -547,6 +551,7 @@ impl Session {
             end_of_track: None,
             pending_update_params: VecDeque::new(),
             pending_outgoing_update_filters: VecDeque::new(),
+            pending_outgoing_update_fill_ids: VecDeque::new(),
         };
         self.register_subscription(request_id, subscription);
         self.request_streams
@@ -623,7 +628,6 @@ impl Session {
             request_id,
             request_id,
             fill_parameters.as_ref(),
-            filter,
             fill_largest,
             paused,
         );
@@ -800,6 +804,16 @@ impl Session {
             message: msg,
             fin: false,
         });
+        // SUBSCRIBE_OK の送信後に fill fetch stream を開く。OK より先に
+        // OpenFillFetchStream を積むと、自側が pre-OK の fill 到着を作ってしまう。
+        if self.pending_fill_parameters.contains_key(&request_id) {
+            self.pending_fill_open = Some(PendingFillOpenRequest {
+                fill_request_id: request_id,
+                subscription_request_id: request_id,
+                largest: ok_largest,
+            });
+            self.flush_pending_fill_open();
+        }
         Ok(())
     }
 
@@ -946,13 +960,24 @@ impl Session {
         // Request ID のままにする。採番は全検証の後に行い、送信されなかった
         // REQUEST_UPDATE が peer 側の Request ID の欠番を作らないようにする。
         let update_request_id = self.request_ids.local_generator.next_id();
+        // subscriber の REQUEST_UPDATE は、REQUEST_UPDATE_OK を送信順に対応付けて fill 文脈を
+        // 確定するため、送信順の fill Request ID キューにも 1 件積む。通常の更新も `None` を
+        // 積み、送信した REQUEST_UPDATE と 1 対 1 にする。
+        if let Some(subscription) = self.subscriptions.get_mut(&request_id)
+            && subscription.my_role == TrackRole::Subscriber
+        {
+            subscription
+                .pending_outgoing_update_fill_ids
+                .push_back(parameters.fill_parameters().map(|_| update_request_id));
+        }
         // draft-ietf-moq-transport-23 §3.4 (Fill Semantics): REQUEST_UPDATE 起因の
         // fill fetch stream は REQUEST_UPDATE 自身の Request ID を FETCH_HEADER に載せる。
         // 受信した fill fetch stream を購読へ帰属させるため対応を登録する。
         // fill fetch stream を開きうるのは FILL_PARAMETERS を持つ REQUEST_UPDATE だけ。
-        if parameters.fill_parameters().is_some() {
+        if let Some(fill) = parameters.fill_parameters() {
             self.register_fill_request_subscription(update_request_id, request_id);
-            self.remember_fill_context(update_request_id, parameters.fill_parameters());
+            self.pending_fill_parameters
+                .insert(update_request_id, fill.clone());
         }
         let msg = ControlMessage::RequestUpdate(RequestUpdate {
             request_id: update_request_id,

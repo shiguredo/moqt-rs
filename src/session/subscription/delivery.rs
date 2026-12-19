@@ -403,6 +403,7 @@ mod tests {
             end_of_track: None,
             pending_update_params: VecDeque::new(),
             pending_outgoing_update_filters: VecDeque::new(),
+            pending_outgoing_update_fill_ids: VecDeque::new(),
         }
     }
 

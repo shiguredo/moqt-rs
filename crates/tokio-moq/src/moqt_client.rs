@@ -2673,9 +2673,8 @@ impl MoqtClient {
     ///
     /// draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter): GROUP_ORDER は SUBSCRIBE
     /// に載り、省略時は publisher の選好 (`DEFAULT_PUBLISHER_GROUP_ORDER`) または Ascending に
-    /// なる。`SessionEvent::OpenFillFetchStream` は GROUP_ORDER を運ばないため、fill fetch
-    /// stream が継承する購読の GROUP_ORDER を引くために使う。回収済みの request では
-    /// `None` を返す。
+    /// なる。fill fetch stream が購読から継承する GROUP_ORDER の明示値を引くために使う。
+    /// 回収済みの request では `None` を返す。
     pub fn subscription_group_order(&self, subscription_request_id: u64) -> Option<u8> {
         lock_session(&self.session)
             .subscription(subscription_request_id)
@@ -4984,6 +4983,7 @@ mod tests {
                     group_id: 1,
                     object_id: 0,
                 },
+                group_order: 1,
             }),
             "fill 配信の指示はアプリへ配送すること"
         );

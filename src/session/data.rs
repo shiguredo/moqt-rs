@@ -15,6 +15,7 @@ use crate::message::{
     ControlMessage, PublishDone, ReasonPhrase, common::Location, common::TrackNamespace,
 };
 use crate::object_properties::{DeliveryMode, ObjectFieldTracker, ObjectProperties};
+use crate::session::types::SubscriptionRangeFilters;
 use crate::stream::{
     DataStreamType, OBJECT_STATUS_END_OF_GROUP, OBJECT_STATUS_END_OF_TRACK, OBJECT_STATUS_NORMAL,
     PADDING_DATAGRAM_TYPE, classify_data_stream_type,
@@ -254,6 +255,11 @@ pub(super) struct OutgoingFetchStream {
     /// 解決した範囲。通常の FETCH 応答 stream は `None` (要求範囲は `Fetch` が保持する)。
     /// `send_fetch_object` の Location 検証に使う。
     pub(super) range: Option<(Location, Location)>,
+    /// fill fetch stream の実効 Range Filters
+    ///
+    /// 通常の FETCH 応答 stream は空。fill fetch stream は購読の Range Filters と
+    /// FILL_PARAMETERS の内側を合成したものを保持し、Object 送信時に評価する。
+    pub(super) range_filters: SubscriptionRangeFilters,
 }
 
 /// 終端済み subgroup stream の識別情報
@@ -2128,6 +2134,7 @@ impl Session {
             OutgoingFetchStream {
                 request_id,
                 range: None,
+                range_filters: SubscriptionRangeFilters::default(),
             },
         );
         Ok(())
@@ -2213,7 +2220,7 @@ impl Session {
         // draft-ietf-moq-transport-23 §3.4 (Fill Semantics): `maybe_open_fill_stream` が
         // 計算した effective fill range を取り出し、送信 Object の Location 検証に使う。
         // 同じ subscription に複数 stream を開く場合は計算順に消費する。
-        let range = self
+        let pending_open = self
             .pending_fill_ranges
             .get_mut(&subscription_request_id)
             .and_then(|ranges| ranges.pop_front());
@@ -2222,11 +2229,16 @@ impl Session {
         {
             self.pending_fill_ranges.remove(&subscription_request_id);
         }
+        let (range, range_filters) = match pending_open {
+            Some(open) => (Some((open.start, open.end)), open.range_filters),
+            None => (None, SubscriptionRangeFilters::default()),
+        };
         self.data_streams.outgoing_fill.insert(
             stream_id,
             OutgoingFetchStream {
                 request_id: subscription_request_id,
                 range,
+                range_filters,
             },
         );
         Ok(())
@@ -2245,7 +2257,9 @@ impl Session {
     /// - fill fetch stream: `maybe_open_fill_stream` が計算した effective fill range
     ///   (`OutgoingFetchStream::range`)。range が不明なら判定をスキップする。
     ///
-    /// Range Filters (§3.3.2) の評価は本 API の対象外である (Location Filter のみ)。
+    /// Range Filters (§3.3.2) は `send_fetch_object_with_context` と同様に評価されるが、
+    /// 本 API は Subgroup ID / Publisher Priority / Object Properties を渡せないため、
+    /// これらの文脈を要するフィルタがある場合は `send_fetch_object_with_context` を使うこと。
     /// End of Range (§11.4.2) は Object ではないため
     /// [`send_fetch_end_of_range`](Self::send_fetch_end_of_range) を使う。
     pub fn send_fetch_object(
@@ -2298,6 +2312,23 @@ impl Session {
                     "track and object MSF_COMPRESSION are both set",
                 )
                 .into());
+            }
+            if !stream.range_filters.is_empty() {
+                let object_properties = properties_bytes
+                    .and_then(|bytes| ObjectProperties::decode(bytes).ok().map(|(props, _)| props));
+                let input = ObjectFilterInput {
+                    location: *location,
+                    subgroup_id,
+                    publisher_priority,
+                    properties_bytes,
+                };
+                if !super::subscription::validation::range_filters_pass(
+                    &stream.range_filters,
+                    &input,
+                    object_properties.as_ref(),
+                ) {
+                    return Err(SendRequestError::LocalFilterMismatch);
+                }
             }
             return Ok(());
         }

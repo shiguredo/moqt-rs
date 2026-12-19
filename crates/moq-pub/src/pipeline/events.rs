@@ -420,6 +420,7 @@ pub(super) async fn handle_publisher_session_event(
             subscription_request_id,
             start,
             end,
+            ..
         } => {
             serve_fill_fetch_stream(
                 context.client,

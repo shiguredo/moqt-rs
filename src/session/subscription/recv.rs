@@ -20,8 +20,7 @@ use crate::message::{
     common::{Location, TrackNamespace},
 };
 use crate::message_parameter::{
-    LocationFilter, LocationFilterContext, LocationFilterUpdate, MessageParameters,
-    PARAM_FILL_PARAMETERS,
+    LocationFilterContext, LocationFilterUpdate, MessageParameters, PARAM_FILL_PARAMETERS,
 };
 use crate::track_properties::TrackProperties;
 use alloc::collections::VecDeque;
@@ -41,6 +40,7 @@ use super::delivery::{
     set_subscription_publisher_object_delivery_timeout,
     set_subscription_publisher_subgroup_delivery_timeout,
 };
+use super::fill::compute_fill_context;
 use super::validation::{
     extract_range_filters, resolve_location_filter, validate_group_order,
     validate_include_properties, validate_paused,
@@ -332,24 +332,18 @@ impl Session {
             end_of_track: None,
             pending_update_params: VecDeque::new(),
             pending_outgoing_update_filters: VecDeque::new(),
+            pending_outgoing_update_fill_ids: VecDeque::new(),
         };
         self.register_subscription(request_id, subscription);
         self.request_streams
             .insert(request_id, RequestKind::Subscribe);
         // draft-ietf-moq-transport-23 §3.4.1 (Opening and Closing Fill Fetch Streams):
-        // FILL_PARAMETERS 付き SUBSCRIBE を unpaused (PAUSED=0) で処理したら
-        // fill fetch stream を開く。fill range が empty または Largest Object より
-        // 後に始まる場合・ Largest Object 未知の場合は開設しない。
-        // SUBSCRIBE は LARGEST_OBJECT を運ばないため、Largest Object は自側の観測値から
-        // 解決する (`largest_view` に `None` を渡す)。
-        self.maybe_open_fill_stream(
-            request_id,
-            request_id,
-            subscribe.parameters.fill_parameters(),
-            filter,
-            None,
-            paused,
-        );
+        // fill fetch stream は SUBSCRIBE_OK で最終 LARGEST_OBJECT を確定してから開く。
+        // それまで内側 FILL_PARAMETERS を要求状態として保持する。
+        if let Some(fill) = subscribe.parameters.fill_parameters() {
+            self.pending_fill_parameters
+                .insert(request_id, fill.clone());
+        }
         Ok(())
     }
 
@@ -654,14 +648,22 @@ impl Session {
             end_of_track: None,
             pending_update_params: VecDeque::new(),
             pending_outgoing_update_filters: VecDeque::new(),
+            pending_outgoing_update_fill_ids: VecDeque::new(),
         };
         self.register_subscription(request_id, subscription);
         self.request_streams
             .insert(request_id, RequestKind::Publish);
         // draft-ietf-moq-transport-23 §3.4.1 (Opening and Closing Fill Fetch Streams): publisher は
         // PUBLISH を送るときに初回 fill の fill fetch stream を開く。受信側は PUBLISH が運んだ
-        // FILL_PARAMETERS を、その fill stream の暗黙 gap 判定に使う。
-        self.remember_fill_context(request_id, publish.parameters.fill_parameters());
+        // FILL_PARAMETERS と LARGEST_OBJECT から fill 文脈を確定する。
+        if let Some(fill) = publish.parameters.fill_parameters()
+            && let Some(subscription) = self.subscriptions.get(&request_id)
+        {
+            let context = compute_fill_context(subscription, fill, publish_largest);
+            if let Some(context) = context {
+                self.remember_fill_context(request_id, context);
+            }
+        }
         self.register_peer_alias(publish.track_alias, request_id);
         // draft §3.1 (Subscriptions) / §9.19.17 (LARGEST OBJECT Parameter):
         // PUBLISH の parameters に LARGEST_OBJECT があれば広告値として保存する
@@ -764,6 +766,7 @@ impl Session {
         if locally_terminated || cancelled_terminated {
             return Ok(());
         }
+        let pending_fill = self.pending_fill_parameters.remove(&request_id);
         let subscription = self
             .subscriptions
             .get_mut(&request_id)
@@ -873,7 +876,13 @@ impl Session {
         // draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter): GROUP_ORDER は
         // SUBSCRIBE / PUBLISH / SUBSCRIBE_TRACKS / FETCH に含まれる。
         // SUBSCRIBE_OK には含まれないため、group_order は SUBSCRIBE 送信時の値のまま保持される。
+        let fill_context = pending_fill
+            .as_ref()
+            .and_then(|fill| compute_fill_context(subscription, fill, ok_largest));
         self.register_peer_alias(ok.track_alias, request_id);
+        if let Some(context) = fill_context {
+            self.remember_fill_context(request_id, context);
+        }
         // PUBLISH_OK 経路 (dispatch.rs) と対称に、SUBSCRIBE_OK による確立をアプリケーションに通知する
         self.events.push_back(SessionEvent::RequestOkReceived {
             request_id,
@@ -1475,6 +1484,10 @@ impl Session {
                     parameters: group_parameters,
                     has_fill_parameters,
                     remaining_updates: 1,
+                    fill_request_id: parameters
+                        .fill_parameters()
+                        .is_some()
+                        .then_some(fill_request_id),
                     applied: false,
                     rejection: None,
                 },
@@ -1489,42 +1502,17 @@ impl Session {
                 tail.remaining_updates += 1;
             }
         }
-        let subscription = self
-            .subscriptions
-            .get(&request_id)
-            .expect("locate_request guarantees key presence");
         // draft-ietf-moq-transport-23 §3.4.1 (Opening and Closing Fill Fetch Streams):
-        // FILL_PARAMETERS 付き REQUEST_UPDATE を処理したら fill fetch stream の
-        // 開設を判定する。処理後観点の paused と filter で評価する
-        // (PAUSED を省略した REQUEST_UPDATE は現在値の維持なので、現状値へフォールバックする)。
-        // この判定は今回の更新の受信時点で行うため、後続の更新の値は反映されない。
-        let post_paused = match view.paused() {
-            Some(value) => validate_paused(value)?,
-            None => subscription.paused,
-        };
-        let post_filter: Option<LocationFilter> = match view.location_filter_update() {
-            Ok(LocationFilterUpdate::Set(filter)) => Some(filter),
-            // Type 0x00 (None) はフィルタ削除、省略時は現 filter を使う
-            Ok(LocationFilterUpdate::Removed) => None,
-            Ok(LocationFilterUpdate::Unchanged) => subscription.filter,
-            // デコード済みメッセージでは到達しない。安全側に現 filter を使う。
-            Err(_) => subscription.filter,
-        };
-        // draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter): GROUP_ORDER は確定後変更不可 (draft-ietf-moq-transport-23 §5.1.1 (Definitions)) のため更新しない
+        // fill fetch stream は REQUEST_UPDATE_OK で最終 LARGEST_OBJECT を確定してから開く。
+        // それまで内側 FILL_PARAMETERS を要求状態として保持する。
+        if let Some(fill) = parameters.fill_parameters() {
+            self.pending_fill_parameters
+                .insert(fill_request_id, fill.clone());
+        }
         self.events.push_back(SessionEvent::RequestUpdateReceived {
             request_id,
             parameters: view,
         });
-        self.maybe_open_fill_stream(
-            fill_request_id,
-            request_id,
-            parameters.fill_parameters(),
-            post_filter,
-            // REQUEST_UPDATE は LARGEST_OBJECT を運ばないため、Largest Object は
-            // 自側の観測値から解決する
-            None,
-            post_paused,
-        );
         Ok(())
     }
 

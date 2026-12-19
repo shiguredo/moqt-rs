@@ -15,14 +15,15 @@ use alloc::vec::Vec;
 
 use super::super::core::Session;
 use super::super::types::{
-    DataStreamId, PendingUpdateGroup, RequestKind, ResetTracking, SessionError, SessionEvent,
-    SubscriptionInitiator, SubscriptionState, TrackRole,
+    DataStreamId, PendingFillOpenRequest, PendingUpdateGroup, RequestKind, ResetTracking,
+    SessionError, SessionEvent, SubscriptionInitiator, SubscriptionState, TrackRole,
 };
 use super::delivery::{
     effective_largest_object, set_subscription_expires, update_largest_object_in_parameters,
     update_subscription_expires_if_present,
     update_subscription_subscriber_delivery_timeouts_if_present,
 };
+use super::fill::compute_fill_context;
 use super::validation::{apply_range_filter_update, resolve_location_filter, validate_paused};
 
 /// `send_ok_for_subscription` が実際に送った応答
@@ -167,6 +168,7 @@ impl Session {
         // 続いている間は `discard_outgoing_subgroup_cancel_tracking` を呼べないため、
         // 適用結果だけを退避し、借用が終わってから破棄する。
         let mut resumed_subscription = false;
+        let mut fill_open_request_id = None;
         match state {
             // draft §9.3 (REQUEST_OK): PUBLISH_OK context → REQUEST_OK に統一。
             // Pending(Publisher) → Established 遷移
@@ -206,6 +208,7 @@ impl Session {
                     if !group.applied {
                         group.applied = true;
                         pending_params = Some(group.parameters.clone());
+                        fill_open_request_id = group.fill_request_id;
                     }
                     if group.remaining_updates > 0 {
                         group.remaining_updates -= 1;
@@ -338,6 +341,13 @@ impl Session {
             }
         }
 
+        if let Some(fill_request_id) = fill_open_request_id {
+            self.pending_fill_open = Some(PendingFillOpenRequest {
+                fill_request_id,
+                subscription_request_id: request_id,
+                largest: response_largest,
+            });
+        }
         Ok(SubscriptionOkResponse::Ok)
     }
 
@@ -624,6 +634,13 @@ impl Session {
         }
         // context 検証後、状態遷移のため可変借用を取り直す (検証中は共有借用 + self.fail のため
         // get_mut を保持できなかった)
+        let ok_largest = parameters
+            .largest_object()
+            .map(|(group_id, object_id)| Location {
+                group_id,
+                object_id,
+            });
+        let mut outgoing_fill_request_id = None;
         let subscription = self
             .subscriptions
             .get_mut(&request_id)
@@ -656,34 +673,31 @@ impl Session {
                 // subscriber が送った REQUEST_UPDATE の応答なら、送信順のフィルタ更新
                 // キュー先頭を OK の LARGEST_OBJECT で確定する。publisher initiator の
                 // 経路は範囲外であり、既存挙動を維持する。
-                let ok_largest =
-                    parameters
-                        .largest_object()
-                        .map(|(group_id, object_id)| Location {
-                            group_id,
-                            object_id,
-                        });
-                if subscription.my_role == TrackRole::Subscriber
-                    && let Some(update) = subscription.pending_outgoing_update_filters.pop_front()
-                {
-                    match update {
-                        LocationFilterUpdate::Unchanged => {}
-                        LocationFilterUpdate::Removed => {
-                            subscription.filter = None;
-                            subscription.filter_start = None;
-                            subscription.filter_end = None;
-                        }
-                        LocationFilterUpdate::Set(filter) => {
-                            subscription.filter = Some(filter);
-                            let (start, end) = resolve_location_filter(
-                                subscription.filter.as_ref(),
-                                ok_largest.as_ref(),
-                                LocationFilterContext::Subscription,
-                            );
-                            subscription.filter_start = start;
-                            subscription.filter_end = end;
+                if subscription.my_role == TrackRole::Subscriber {
+                    if let Some(update) = subscription.pending_outgoing_update_filters.pop_front() {
+                        match update {
+                            LocationFilterUpdate::Unchanged => {}
+                            LocationFilterUpdate::Removed => {
+                                subscription.filter = None;
+                                subscription.filter_start = None;
+                                subscription.filter_end = None;
+                            }
+                            LocationFilterUpdate::Set(filter) => {
+                                subscription.filter = Some(filter);
+                                let (start, end) = resolve_location_filter(
+                                    subscription.filter.as_ref(),
+                                    ok_largest.as_ref(),
+                                    LocationFilterContext::Subscription,
+                                );
+                                subscription.filter_start = start;
+                                subscription.filter_end = end;
+                            }
                         }
                     }
+                    outgoing_fill_request_id = subscription
+                        .pending_outgoing_update_fill_ids
+                        .pop_front()
+                        .flatten();
                 }
                 // LARGEST_OBJECT の保存は自側が subscriber の場合に限る。
                 // publisher 側の保存は draft-20 で廃止された
@@ -726,6 +740,17 @@ impl Session {
                 );
                 self.fail(err.clone());
                 return Err(err);
+            }
+        }
+        if let Some(fill_request_id) = outgoing_fill_request_id
+            && let Some(fill) = self.pending_fill_parameters.remove(&fill_request_id)
+        {
+            let fill_context = self
+                .subscriptions
+                .get(&request_id)
+                .and_then(|subscription| compute_fill_context(subscription, &fill, ok_largest));
+            if let Some(context) = fill_context {
+                self.remember_fill_context(fill_request_id, context);
             }
         }
         Ok(())
@@ -1017,6 +1042,7 @@ mod tests {
             parameters: MessageParameters::new(),
             has_fill_parameters: false,
             remaining_updates: 1,
+            fill_request_id: None,
             applied: false,
             rejection: None,
         }

@@ -2697,3 +2697,148 @@ fn duplicate_request_stream_close_is_absorbed() {
         .expect_err("未知の request id の終端通知は違反になること");
     assert_eq!(err.code, crate::error::SESSION_PROTOCOL_VIOLATION);
 }
+
+/// PUBLISH 受信側の fill 文脈は解決済み filter_start と既定 GROUP_ORDER を保持する
+#[test]
+fn publish_fill_context_uses_resolved_filter_and_largest() {
+    use crate::message_parameter::{
+        LocationFilter, PARAM_FILL_PARAMETERS, PARAM_LARGEST_OBJECT, PARAM_LOCATION_FILTER,
+    };
+    use crate::track_properties::{
+        PROP_DEFAULT_PUBLISHER_GROUP_ORDER, TrackProperties, TrackProperty, TrackPropertyValue,
+    };
+
+    let (mut client, mut server) = establish_pair_for_local_code_tests();
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_FILL_PARAMETERS,
+        value: MessageParameterValue::FillParameters(MessageParameters::new()),
+    });
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 5,
+        }),
+    });
+    params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: PROP_DEFAULT_PUBLISHER_GROUP_ORDER,
+        value: TrackPropertyValue::VarInt(2),
+    });
+    let pub_rid = server
+        .send_publish(
+            TrackNamespace::new(vec![b"live".to_vec()]).expect("有効な namespace"),
+            b"cam".to_vec(),
+            1,
+            params,
+            props,
+        )
+        .expect("PUBLISH に成功すること");
+    let publish_msg = take_send_request_for_local_code_tests(&mut server);
+    client
+        .recv_request(publish_msg)
+        .expect("PUBLISH の受信に成功すること");
+
+    let context = client
+        .fill_gap_context(pub_rid)
+        .expect("PUBLISH 由来の fill 文脈が確定していること");
+    assert_eq!(
+        context.start,
+        Some(Location {
+            group_id: 1,
+            object_id: 0,
+        }),
+        "PUBLISH の LARGEST_OBJECT で解決した filter_start を fill 文脈に使うこと"
+    );
+    assert_eq!(
+        context.end,
+        Some(Location {
+            group_id: 5,
+            object_id: 0,
+        }),
+        "PUBLISH の LARGEST_OBJECT を fill 文脈の終端に使うこと"
+    );
+    assert_eq!(
+        context.group_order, 2,
+        "PUBLISH の Track Properties の既定 GROUP_ORDER を fill 文脈に使うこと"
+    );
+}
+
+/// REQUEST_UPDATE_OK の最終 LARGEST_OBJECT を subscriber の fill 文脈に使う
+#[test]
+fn request_update_fill_context_uses_final_largest_object() {
+    use crate::message_parameter::{PARAM_FILL_PARAMETERS, PARAM_LARGEST_OBJECT};
+    use crate::track_properties::TrackProperties;
+
+    let (mut client, mut server) = establish_pair_for_local_code_tests();
+    let sub_rid = client
+        .send_subscribe(
+            TrackNamespace::new(vec![b"live".to_vec()]).expect("有効な namespace"),
+            b"cam".to_vec(),
+            MessageParameters::new(),
+        )
+        .expect("SUBSCRIBE に成功すること");
+    let sub_msg = take_send_request_for_local_code_tests(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("SUBSCRIBE の受信に成功すること");
+    server
+        .send_subscribe_ok(sub_rid, 1, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_OK に成功すること");
+    let ok_msg = take_send_on_stream_for_local_code_tests(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok_msg)
+        .expect("SUBSCRIBE_OK の受信に成功すること");
+
+    let mut fill_params = MessageParameters::new();
+    fill_params.push(MessageParameter {
+        param_type: PARAM_FILL_PARAMETERS,
+        value: MessageParameterValue::FillParameters(MessageParameters::new()),
+    });
+    client
+        .send_request_update(sub_rid, fill_params)
+        .expect("REQUEST_UPDATE の送信に成功すること");
+    let update_msg = take_send_on_stream_for_local_code_tests(&mut client);
+    let update_rid = match &update_msg {
+        crate::message::ControlMessage::RequestUpdate(update) => update.request_id,
+        other => panic!("RequestUpdate が期待される: {other:?}"),
+    };
+    server
+        .recv_stream_message(sub_rid, update_msg)
+        .expect("REQUEST_UPDATE の受信に成功すること");
+
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_request_ok(sub_rid, ok_params, TrackProperties::new())
+        .expect("REQUEST_UPDATE_OK に成功すること");
+    let update_ok = take_send_on_stream_for_local_code_tests(&mut server);
+    client
+        .recv_stream_message(sub_rid, update_ok)
+        .expect("REQUEST_UPDATE_OK の受信に成功すること");
+
+    let context = client
+        .fill_gap_context(update_rid)
+        .expect("REQUEST_UPDATE_OK 由来の fill 文脈が確定していること");
+    assert_eq!(
+        context.end,
+        Some(Location {
+            group_id: 5,
+            object_id: 0,
+        }),
+        "REQUEST_UPDATE_OK の最終 LARGEST_OBJECT を fill 文脈の終端に使うこと"
+    );
+}

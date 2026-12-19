@@ -920,9 +920,6 @@ mod tests {
 use super::core::Session;
 use super::types::{DataStreamId, SessionError, TrackRole};
 use crate::error::SESSION_PROTOCOL_VIOLATION;
-use crate::message_parameter::{
-    LocationFilter, LocationFilterContext, LocationFilterUpdate, MessageParameters,
-};
 use crate::session::types::SubscriptionRangeFilters;
 
 /// FETCH / fill fetch stream の暗黙 gap 判定に使う要求・応答の境界情報
@@ -1039,51 +1036,27 @@ pub(super) struct PendingFetchTail {
     pub(super) pending_ranges: Vec<MissingRange>,
 }
 
-/// fill fetch stream の実効フィルタ
+/// fill fetch stream の実効フィルタと fill range のスナップショット
 ///
 /// draft-ietf-moq-transport-23 §9.19.15 (FILL PARAMETERS Parameter): FILL_PARAMETERS は
-/// 購読状態として保持されないため、fill fetch stream を受信する側が送信時に使った値を
+/// 購読状態として保持されないため、fill fetch stream を受信する側が開設時点の実効値を
 /// 覚えておく必要がある。省略されたパラメータは購読の値を使う (同節)。
 #[derive(Debug)]
 pub(super) struct FillContext {
-    /// FILL 内側の LOCATION_FILTER
-    filter: FillLocationFilter,
-    /// FILL 内側の Range Filters (None は購読の Range Filters を継承)
-    range_filters: Option<SubscriptionRangeFilters>,
-    /// FILL 内側の GROUP_ORDER (None は購読の設定を継承)
-    group_order: Option<u8>,
-}
-
-/// FILL 内側の LOCATION_FILTER の指定
-#[derive(Debug, Clone, Copy)]
-enum FillLocationFilter {
-    /// 内側で省略されており購読の Location Filter を継承する
-    Inherit,
-    /// Location Filter Type 0x00 (None) で track 全体
-    WholeTrack,
-    /// 明示された Location Filter
-    Explicit(LocationFilter),
-}
-
-impl FillContext {
-    /// メッセージの FILL_PARAMETERS から実効フィルタを取り出す
-    fn from_parameters(fill: &MessageParameters) -> Option<Self> {
-        let filter = match fill.location_filter_update() {
-            Ok(LocationFilterUpdate::Unchanged) => FillLocationFilter::Inherit,
-            Ok(LocationFilterUpdate::Removed) => FillLocationFilter::WholeTrack,
-            Ok(LocationFilterUpdate::Set(filter)) => FillLocationFilter::Explicit(filter),
-            // デコード済みメッセージでは到達しない。手組み入力では安全側に倒して
-            // 暗黙 gap の判定を行わない (fill の開設自体は publisher の判断)
-            Err(_) => return None,
-        };
-        Some(Self {
-            filter,
-            range_filters: fill
-                .has_range_filters()
-                .then(|| crate::session::subscription::validation::extract_range_filters(fill)),
-            group_order: fill.group_order(),
-        })
-    }
+    /// 実効 Range Filters (購読の値を内側で上書き・削除した結果)
+    pub(super) range_filters: SubscriptionRangeFilters,
+    /// 実効 GROUP_ORDER (1 = Ascending / 2 = Descending)
+    pub(super) group_order: u8,
+    /// fill range の開始 Location
+    pub(super) start: Location,
+    /// fill range の終端 Location
+    pub(super) end: Location,
+    /// 暗黙 gap の判定を有効にしてよいか
+    ///
+    /// SUBSCRIBE の INCLUDE_PROPERTIES=0 などで購読の既定 GROUP_ORDER を受け取っていない
+    /// 場合、送信側と受信側で GROUP_ORDER を一致させられないため、暗黙 gap を不存在として
+    /// 記録しない。
+    pub(super) implicit_gap_allowed: bool,
 }
 
 impl Session {
@@ -1209,75 +1182,31 @@ impl Session {
         Ok(())
     }
 
-    /// FILL_PARAMETERS 付きメッセージの実効フィルタを記録する
+    /// fill fetch stream の確定済みスナップショットを記録する
     ///
-    /// 自側が送った SUBSCRIBE / REQUEST_UPDATE、または peer から受信した PUBLISH が
-    /// fill fetch stream を開かせる。受信した fill stream の暗黙 gap 判定に使うため、
-    /// fill の Request ID ごとに保持する。
-    pub(super) fn remember_fill_context(
-        &mut self,
-        fill_request_id: u64,
-        fill: Option<&MessageParameters>,
-    ) {
-        let Some(fill) = fill else {
-            return;
-        };
-        let Some(context) = FillContext::from_parameters(fill) else {
-            return;
-        };
+    /// SUBSCRIBE_OK / REQUEST_UPDATE_OK で最終 LARGEST_OBJECT と購読状態が確定した後に呼ぶ。
+    /// PUBLISH 起点では PUBLISH の LARGEST_OBJECT で即座に記録する。
+    pub(super) fn remember_fill_context(&mut self, fill_request_id: u64, context: FillContext) {
         self.fill_contexts.insert(fill_request_id, context);
     }
 
     /// fill fetch stream の必須 Request ID に対応する実効フィルタを破棄する
     pub(super) fn forget_fill_context(&mut self, fill_request_id: u64) {
         self.fill_contexts.remove(&fill_request_id);
+        self.pending_fill_parameters.remove(&fill_request_id);
     }
 
     /// fill fetch stream の gap 判定用 context を組み立てる
     ///
-    /// fill range は Largest Object を超えない (§3.4 (Fill Semantics)) ため、Largest Object を
-    /// 知らない間は暗黙 gap の判定を行わない (誤拒否を避ける)。
+    /// fill fetch stream の開設時に確定した実効 Range Filters、GROUP_ORDER、fill range を
+    /// そのまま使う。後続の REQUEST_UPDATE で購読の値が変わっても再計算しない。
     pub(super) fn fill_gap_context(&self, fill_request_id: u64) -> Option<FetchGapContext> {
-        let fill = self.fill_contexts.get(&fill_request_id)?;
-        let subscription_request_id = self.resolve_fill_subscription(fill_request_id)?;
-        let subscription = self.subscriptions.get(&subscription_request_id)?;
-        if subscription.my_role != TrackRole::Subscriber {
-            return None;
-        }
-        let largest = subscription.largest_location?;
-        let filter = match fill.filter {
-            FillLocationFilter::Inherit => subscription.filter,
-            FillLocationFilter::WholeTrack => None,
-            FillLocationFilter::Explicit(filter) => Some(filter),
-        };
-        let (start, end) = match filter.as_ref() {
-            None => (
-                Location {
-                    group_id: 0,
-                    object_id: 0,
-                },
-                largest,
-            ),
-            Some(filter) => (
-                filter.effective_start_location(Some(&largest))?,
-                filter
-                    .effective_end_location(Some(&largest), LocationFilterContext::Fetch)
-                    .unwrap_or(largest),
-            ),
-        };
-        if start > end {
-            return None;
-        }
-        let (start, end) = (start, if end > largest { largest } else { end });
-        let has_range_filters = match fill.range_filters.as_ref() {
-            Some(filters) => !filters.is_empty(),
-            None => !subscription.range_filters.is_empty(),
-        };
+        let context = self.fill_contexts.get(&fill_request_id)?;
         Some(FetchGapContext {
-            group_order: fill.group_order.or(subscription.group_order).unwrap_or(1),
-            has_range_filters,
-            start: Some(start),
-            end: Some(end),
+            group_order: context.group_order,
+            has_range_filters: !context.range_filters.is_empty() || !context.implicit_gap_allowed,
+            start: Some(context.start),
+            end: Some(context.end),
         })
     }
 }

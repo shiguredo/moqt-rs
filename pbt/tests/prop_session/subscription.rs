@@ -885,6 +885,7 @@ fn publish_fill_opens_only_when_unpaused_and_largest_known() -> noprop::TestResu
                     subscription_request_id,
                     start,
                     end,
+                    ..
                 } => fills.push((request_id, subscription_request_id, start, end)),
                 SessionEvent::CloseSession(err) => {
                     panic!("PUBLISH の送信でセッションが閉じてはいけない: {err:?}")
