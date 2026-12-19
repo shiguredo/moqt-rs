@@ -299,3 +299,51 @@ fn object_property_filter_evaluates_target_property_in_datagram() {
         "セッションは閉じないこと"
     );
 }
+
+/// subscriber が送った Range Filter 更新は直後の受信 datagram の帰属判定へ反映される
+#[test]
+fn subscriber_range_filter_update_changes_datagram_attribution() {
+    const ALIAS: u64 = 4300;
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
+    let rid = send_and_recv_subscribe_with_parameters(
+        &mut client,
+        &mut server,
+        &[b"live"],
+        b"cam",
+        MessageParameters::new(),
+    );
+    complete_subscribe(&mut client, &mut server, rid, ALIAS);
+
+    assert_eq!(
+        client
+            .recv_object_datagram(&datagram(ALIAS, 0, 0, Some(delivery_timeout_properties(9))))
+            .expect("datagram 受信に失敗しないこと"),
+        TrackDataAcceptance::Accepted
+    );
+
+    let mut update = MessageParameters::new();
+    update.push(property_range_filter(0, PROP_OBJECT_DELIVERY_TIMEOUT, 1, 3));
+    client
+        .send_request_update(rid, update)
+        .expect("Range Filter 付き REQUEST_UPDATE を送信できること");
+    let (_, message) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, message)
+        .expect("REQUEST_UPDATE を受理できること");
+
+    assert_eq!(
+        client
+            .recv_object_datagram(&datagram(ALIAS, 0, 1, Some(delivery_timeout_properties(9))))
+            .expect("フィルタ不通過は Err にならないこと"),
+        TrackDataAcceptance::FilteredOut,
+        "送信直後は新しい Range Filter で帰属判定すること"
+    );
+    assert_eq!(
+        client
+            .recv_object_datagram(&datagram(ALIAS, 0, 2, Some(delivery_timeout_properties(2))))
+            .expect("datagram 受信に失敗しないこと"),
+        TrackDataAcceptance::Accepted,
+        "新しい Range Filter を満たす datagram は受理すること"
+    );
+}

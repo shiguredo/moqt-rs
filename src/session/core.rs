@@ -552,6 +552,12 @@ pub struct Session {
     /// fill fetch stream の実効フィルタと fill range は、SUBSCRIBE_OK / REQUEST_UPDATE_OK の
     /// 最終 LARGEST_OBJECT が確定してから計算する。それまで内側パラメータを保持する。
     pub(super) pending_fill_parameters: HashMap<u64, MessageParameters>,
+    /// subscriber が送信した fill 付き REQUEST_UPDATE の実効 Range Filters のスナップショット
+    ///
+    /// REQUEST_UPDATE_OK 受信時に fill 文脈を計算するとき、後続の REQUEST_UPDATE で
+    /// 購読の Range Filters が変わっていても、その更新を送った時点の実効フィルタを使う。
+    pub(super) pending_fill_range_filters:
+        HashMap<u64, crate::session::types::SubscriptionRangeFilters>,
     /// SUBSCRIBE_OK / REQUEST_UPDATE_OK の送信後に開く fill fetch stream の保留情報
     ///
     /// OK の SendOnStream より後に OpenFillFetchStream を積むため、OK を送る関数の中で
@@ -873,6 +879,7 @@ impl Session {
             track_history_requests: HashMap::new(),
             fill_contexts: HashMap::new(),
             pending_fill_parameters: HashMap::new(),
+            pending_fill_range_filters: HashMap::new(),
             pending_fill_open: None,
             pending_fetch_tails: HashMap::new(),
             peer_object_fields: HashMap::new(),
@@ -2936,6 +2943,7 @@ impl Session {
             .collect();
         for fill_request_id in fill_request_ids {
             self.pending_fill_parameters.remove(&fill_request_id);
+            self.pending_fill_range_filters.remove(&fill_request_id);
         }
         if self
             .pending_fill_open

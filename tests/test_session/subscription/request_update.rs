@@ -6216,3 +6216,218 @@ fn coalesced_group_delays_following_rejection_until_all_oks() {
         SubscriptionState::Terminated
     );
 }
+
+/// subscriber の Range Filter 更新は送信時に適用され、追加・置換・削除・省略不変を満たす
+#[test]
+fn subscriber_range_filter_update_applies_immediately_with_add_replace_delete() {
+    use shiguredo_moqt::message_parameter::{
+        PARAM_OBJECTID_FILTER, PARAM_PRIORITY_FILTER, PARAM_SUBGROUP_FILTER, RangeFilterSet,
+    };
+
+    let (mut client, mut server, rid) =
+        establish_subscribe_with_setup(SetupOptions::new(), max_filter_options());
+    let set = |set_id, start, end| RangeFilterSet {
+        set_id,
+        property_type: None,
+        ranges: vec![(start, Some(end))],
+    };
+
+    // 追加: SUBGROUP_FILTER 0..=1
+    let mut add = MessageParameters::new();
+    add.push(range_filter(PARAM_SUBGROUP_FILTER, 0, 0, 1));
+    send_subscription_update(&mut client, &mut server, rid, add);
+    assert_eq!(
+        client
+            .subscription(rid)
+            .expect("subscription が存在すること")
+            .range_filters
+            .subgroup,
+        vec![set(0, 0, 1)],
+        "送信直後に SUBGROUP_FILTER が反映されること"
+    );
+
+    // 置換と削除: OBJECTID_FILTER を追加し、SUBGROUP_FILTER を Length 0 で削除
+    let mut replace = MessageParameters::new();
+    replace.push(range_filter(PARAM_OBJECTID_FILTER, 0, 10, 20));
+    replace.push(MessageParameter {
+        param_type: PARAM_SUBGROUP_FILTER,
+        value: MessageParameterValue::LengthPrefixed(Vec::new()),
+    });
+    send_subscription_update(&mut client, &mut server, rid, replace);
+    let subscription = client
+        .subscription(rid)
+        .expect("subscription が存在すること");
+    assert!(
+        subscription.range_filters.subgroup.is_empty(),
+        "Length 0 で対象型が削除されること"
+    );
+    assert_eq!(
+        subscription.range_filters.object_id,
+        vec![set(0, 10, 20)],
+        "非ゼロの指定で置換されること"
+    );
+
+    // 別型の追加: 省略した OBJECTID_FILTER は維持する
+    let mut add_priority = MessageParameters::new();
+    add_priority.push(range_filter(PARAM_PRIORITY_FILTER, 0, 1, 2));
+    send_subscription_update(&mut client, &mut server, rid, add_priority);
+    let subscription = client
+        .subscription(rid)
+        .expect("subscription が存在すること");
+    assert_eq!(
+        subscription.range_filters.object_id,
+        vec![set(0, 10, 20)],
+        "省略した型の従来値を維持すること"
+    );
+    assert_eq!(subscription.range_filters.priority, vec![set(0, 1, 2)]);
+}
+
+/// Range Filter 更新の検証失敗ではローカル状態を変更しない
+#[test]
+fn subscriber_range_filter_update_validation_failure_keeps_state() {
+    let (mut client, _server, rid) =
+        establish_subscribe_with_setup(SetupOptions::new(), max_filter_options());
+    let mut params = MessageParameters::new();
+    params.push(range_filter(
+        shiguredo_moqt::message_parameter::PARAM_SUBGROUP_FILTER,
+        0,
+        0,
+        1,
+    ));
+    params.push(MessageParameter {
+        param_type: shiguredo_moqt::message_parameter::PARAM_SUBSCRIBE_TRACKS_ID,
+        value: MessageParameterValue::VarInt(0),
+    });
+    assert!(
+        client.send_request_update(rid, params).is_err(),
+        "scope 違反のパラメータを含む REQUEST_UPDATE は拒否されること"
+    );
+    assert!(
+        client
+            .subscription(rid)
+            .expect("subscription が存在すること")
+            .range_filters
+            .is_empty(),
+        "検証失敗では Range Filters を更新しないこと"
+    );
+}
+
+/// FILL_PARAMETERS 内側の Range Filters は購読の range_filters に適用しない
+#[test]
+fn subscriber_fill_inner_range_filters_do_not_update_subscription() {
+    use shiguredo_moqt::message_parameter::{
+        PARAM_FILL_PARAMETERS, PARAM_OBJECTID_FILTER, PARAM_SUBGROUP_FILTER,
+    };
+
+    let (mut client, mut server, rid) =
+        establish_subscribe_with_setup(SetupOptions::new(), max_filter_options());
+    let mut inner = MessageParameters::new();
+    inner.push(range_filter(PARAM_OBJECTID_FILTER, 0, 10, 20));
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_FILL_PARAMETERS,
+        value: MessageParameterValue::FillParameters(inner),
+    });
+    params.push(range_filter(PARAM_SUBGROUP_FILTER, 0, 0, 1));
+    send_subscription_update(&mut client, &mut server, rid, params);
+    let subscription = client
+        .subscription(rid)
+        .expect("subscription が存在すること");
+    assert_eq!(
+        subscription.range_filters.subgroup.len(),
+        1,
+        "外側の SUBGROUP_FILTER は適用されること"
+    );
+    assert!(
+        subscription.range_filters.object_id.is_empty(),
+        "FILL 内側の OBJECTID_FILTER は購読に適用しないこと"
+    );
+}
+
+/// publisher 側の subscription では subscriber 用の Range Filter 適用を行わない
+#[test]
+fn publisher_subscription_does_not_apply_outgoing_range_filters() {
+    use shiguredo_moqt::message_parameter::PARAM_SUBGROUP_FILTER;
+
+    let (mut client, mut server) =
+        establish_pair_with_options(max_filter_options(), max_filter_options());
+    let rid = client
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            11,
+            MessageParameters::new(),
+            TrackProperties::new(),
+        )
+        .expect("PUBLISH を送信できること");
+    let (_, pub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(pub_msg)
+        .expect("PUBLISH を受理できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("PUBLISH_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("PUBLISH_OK を受理できること");
+
+    let mut params = MessageParameters::new();
+    params.push(range_filter(PARAM_SUBGROUP_FILTER, 0, 0, 1));
+    client
+        .send_request_update(rid, params)
+        .expect("publisher 側から REQUEST_UPDATE を送信できること");
+    assert!(
+        client
+            .subscription(rid)
+            .expect("subscription が存在すること")
+            .range_filters
+            .is_empty(),
+        "publisher 側の subscription には適用しないこと"
+    );
+}
+
+/// REQUEST_UPDATE_ERROR では即時適用済みの Range Filters を戻さず購読を終端する
+#[test]
+fn subscriber_range_filter_update_error_terminates_without_rollback() {
+    use shiguredo_moqt::message::ReasonPhrase;
+    use shiguredo_moqt::message_parameter::PARAM_SUBGROUP_FILTER;
+
+    let (mut client, mut server, rid) =
+        establish_subscribe_with_setup(SetupOptions::new(), max_filter_options());
+    let mut params = MessageParameters::new();
+    params.push(range_filter(PARAM_SUBGROUP_FILTER, 0, 0, 1));
+    client
+        .send_request_update(rid, params)
+        .expect("Range Filter 付き REQUEST_UPDATE を送信できること");
+    let (_, message) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, message)
+        .expect("REQUEST_UPDATE を受理できること");
+    server
+        .send_request_error(
+            rid,
+            0x36,
+            100,
+            ReasonPhrase::new("invalid filter".to_string()).expect("理由句を作れること"),
+            ErrorDetails::new(),
+        )
+        .expect("REQUEST_ERROR を送信できること");
+    let (_, error) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, error)
+        .expect("REQUEST_ERROR を受理できること");
+    let subscription = client
+        .subscription(rid)
+        .expect("subscription が存在すること");
+    assert_eq!(
+        subscription.state,
+        SubscriptionState::Terminated,
+        "REQUEST_ERROR で購読が終端されること"
+    );
+    assert_eq!(
+        subscription.range_filters.subgroup.len(),
+        1,
+        "即時適用済みのフィルタはロールバックしないこと"
+    );
+}

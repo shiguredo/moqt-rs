@@ -90,7 +90,8 @@ fn establish_filtered_sub_without_object(filter: &LocationFilter) -> (Session, S
         param_type: PARAM_LOCATION_FILTER,
         value: MessageParameterValue::LocationFilter(*filter),
     });
-    let (mut client, mut server) = establish_pair();
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
     let sub_rid = client
         .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
         .expect("テストフィクスチャの前提条件を満たす");
@@ -114,7 +115,8 @@ fn establish_sub_with_params_and_object(
     group: u64,
     object: u64,
 ) -> (Session, Session, u64) {
-    let (mut client, mut server) = establish_pair();
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
     let sub_rid = client
         .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
         .expect("テストフィクスチャの前提条件を満たす");
@@ -3837,4 +3839,63 @@ fn fill_event_reports_effective_range_filters() {
         Some(false),
         "フィルタを持たない購読では false になること"
     );
+}
+
+/// FILL_PARAMETERS 更新の fill 文脈は後続の Range Filter 更新の影響を受けない
+#[test]
+fn subscriber_fill_context_uses_range_filter_snapshot_at_send() {
+    use shiguredo_moqt::message_parameter::PARAM_OBJECTID_FILTER;
+    use shiguredo_moqt::stream::FETCH_HEADER_TYPE;
+
+    // 0..=5 の範囲で Object 0 と 5 を対象にするため、Largest を {0, 5} にする
+    let (mut client, mut server, sub_rid) = establish_sub_with_group_object(0, 5);
+    // A: FILL_PARAMETERS と外側の OBJECTID_FILTER 0..=0 を含める
+    let mut a = fill_params(MessageParameters::new());
+    a.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 0));
+    let first_rid = send_update_to_server_without_ok(&mut client, &mut server, sub_rid, a);
+    // B: A の OK を待たずに OBJECTID_FILTER を Length 0 で削除する
+    let mut b = MessageParameters::new();
+    b.push(MessageParameter {
+        param_type: PARAM_OBJECTID_FILTER,
+        value: MessageParameterValue::LengthPrefixed(Vec::new()),
+    });
+    let _second_rid = send_update_to_server_without_ok(&mut client, &mut server, sub_rid, b);
+
+    // A の OK を受信する。A のスナップショットは 0..=0 で、B の Length 0 削除後でもない。
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 0,
+            object: 5,
+        },
+    });
+    server
+        .send_request_ok(sub_rid, ok_params, TrackProperties::default())
+        .expect("A の REQUEST_UPDATE_OK を送信できること");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok_msg)
+        .expect("A の REQUEST_UPDATE_OK を受信できること");
+
+    let stream = DataStreamId(360);
+    client
+        .recv_data_stream_type(stream, FETCH_HEADER_TYPE)
+        .expect("fill fetch stream を開けること");
+    client
+        .recv_fetch_header(
+            stream,
+            &FetchHeader {
+                request_id: first_rid,
+            },
+        )
+        .expect("A の fill header を受理できること");
+    // A のスナップショットは空ではない。Range Filters があるため暗黙 gap を不存在に
+    // 記録せず、Object 0, 2 の後に Object 1 を受理できる。B で削除した空のスナップショット
+    // や A 適用前の空のスナップショットなら、Object 1 は malformed になる。
+    for object_id in [0, 2, 1] {
+        client
+            .recv_fetch_entry(stream, &fetch_object_entry(0, object_id))
+            .expect("A 時点の Range Filters が暗黙 gap を不存在にしないこと");
+    }
 }

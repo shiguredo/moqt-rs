@@ -10,7 +10,7 @@ use super::super::core::Session;
 use super::super::track_history::FillContext;
 use super::super::types::{
     DEFAULT_PUBLISHER_GROUP_ORDER_ASCENDING, PendingFillOpen, SessionError, SessionEvent,
-    Subscription, SubscriptionState, TrackRole,
+    Subscription, SubscriptionRangeFilters, SubscriptionState, TrackRole,
 };
 use super::validation::apply_range_filter_update;
 use crate::error::SESSION_PROTOCOL_VIOLATION;
@@ -63,8 +63,23 @@ pub(super) fn compute_fill_context(
     fill: &MessageParameters,
     largest: Option<Location>,
 ) -> Option<FillContext> {
+    let range_filters = subscription.range_filters.clone();
+    compute_fill_context_with_range_filters(subscription, fill, largest, &range_filters)
+}
+
+/// 実効 Range Filters の基準値を指定して fill 文脈を計算する
+///
+/// subscriber が送信した fill 付き REQUEST_UPDATE では、送信時点のスナップショットを
+/// 基準にする。OK 時点の購読値を使うと、OK 待ちの間に送った後続の REQUEST_UPDATE の
+/// Range Filters が先の fill 文脈に影響してしまう。
+pub(super) fn compute_fill_context_with_range_filters(
+    subscription: &Subscription,
+    fill: &MessageParameters,
+    largest: Option<Location>,
+    base_range_filters: &SubscriptionRangeFilters,
+) -> Option<FillContext> {
     let largest = largest?;
-    let mut range_filters = subscription.range_filters.clone();
+    let mut range_filters = base_range_filters.clone();
     apply_range_filter_update(&mut range_filters, fill);
     let explicit_group_order = fill.group_order().or(subscription.group_order);
     let default_group_order = subscription.default_publisher_group_order;

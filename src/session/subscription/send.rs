@@ -40,8 +40,8 @@ use super::delivery::{
     update_subscription_subscriber_delivery_timeouts_if_present,
 };
 use super::validation::{
-    extract_paused_state, extract_range_filters, resolve_location_filter, validate_group_order,
-    validate_include_properties, validate_paused,
+    apply_range_filter_update, extract_paused_state, extract_range_filters,
+    resolve_location_filter, validate_group_order, validate_include_properties, validate_paused,
 };
 
 impl Session {
@@ -999,6 +999,12 @@ impl Session {
             self.register_fill_request_subscription(update_request_id, request_id);
             self.pending_fill_parameters
                 .insert(update_request_id, fill.clone());
+            if let Some(subscription) = self.subscriptions.get(&request_id)
+                && subscription.my_role == TrackRole::Subscriber
+            {
+                self.pending_fill_range_filters
+                    .insert(update_request_id, subscription.range_filters.clone());
+            }
         }
         let msg = ControlMessage::RequestUpdate(RequestUpdate {
             request_id: update_request_id,
@@ -1121,6 +1127,13 @@ impl Session {
         update_subscription_subscriber_delivery_timeouts_if_present(subscription, parameters);
         if let Some(new_paused) = new_paused {
             subscription.paused = new_paused;
+        }
+        // draft-ietf-moq-transport-23 §3.3.2 (Range Filters): subscriber が送る
+        // REQUEST_UPDATE の Range Filters は、送信前に検証済みの値をローカル購読へ反映する。
+        // Length 0 は対象型の削除、非ゼロは置換であり、publisher 側の適用と同じ規則を使う。
+        // 送信に失敗した場合はこの関数に到達しないため、ローカル状態は変更されない。
+        if subscription.my_role == TrackRole::Subscriber {
+            apply_range_filter_update(&mut subscription.range_filters, parameters);
         }
         // draft-ietf-moq-transport-23 §3.3.1 (Location Filters) / §9.19.9 (LOCATION FILTER Parameter):
         // subscriber が送る REQUEST_UPDATE のフィルタは、REQUEST_UPDATE_OK の

@@ -23,7 +23,7 @@ use super::delivery::{
     update_subscription_expires_if_present,
     update_subscription_subscriber_delivery_timeouts_if_present,
 };
-use super::fill::compute_fill_context;
+use super::fill::{compute_fill_context, compute_fill_context_with_range_filters};
 use super::validation::{apply_range_filter_update, resolve_location_filter, validate_paused};
 
 /// `send_ok_for_subscription` が実際に送った応答
@@ -745,10 +745,19 @@ impl Session {
         if let Some(fill_request_id) = outgoing_fill_request_id
             && let Some(fill) = self.pending_fill_parameters.remove(&fill_request_id)
         {
+            let snapshot = self.pending_fill_range_filters.remove(&fill_request_id);
             let fill_context = self
                 .subscriptions
                 .get(&request_id)
-                .and_then(|subscription| compute_fill_context(subscription, &fill, ok_largest));
+                .and_then(|subscription| match snapshot.as_ref() {
+                    Some(range_filters) => compute_fill_context_with_range_filters(
+                        subscription,
+                        &fill,
+                        ok_largest,
+                        range_filters,
+                    ),
+                    None => compute_fill_context(subscription, &fill, ok_largest),
+                });
             if let Some(context) = fill_context {
                 self.remember_fill_context(fill_request_id, context);
             }

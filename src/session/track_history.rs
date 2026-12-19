@@ -1194,6 +1194,7 @@ impl Session {
     pub(super) fn forget_fill_context(&mut self, fill_request_id: u64) {
         self.fill_contexts.remove(&fill_request_id);
         self.pending_fill_parameters.remove(&fill_request_id);
+        self.pending_fill_range_filters.remove(&fill_request_id);
     }
 
     /// fill fetch stream の gap 判定用 context を組み立てる
