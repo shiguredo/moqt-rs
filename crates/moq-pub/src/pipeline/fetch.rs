@@ -148,6 +148,7 @@ pub(super) async fn serve_media_fetch(
         fetch.parameters.group_order(),
         start,
         end,
+        false,
     );
     tracing::debug!(
         "Media FETCH plan selected: request_id={request_id}, track={}, start={start:?}, \
@@ -247,6 +248,29 @@ pub(super) struct FillFetchRequest {
     pub(super) start: Location,
     /// fill range の終端
     pub(super) end: Location,
+    /// fill fetch stream に実効 Range Filters があるか
+    pub(super) has_range_filters: bool,
+}
+
+/// fill fetch の要求値から `MediaCache::plan` を呼ぶ
+///
+/// `FillFetchRequest::has_range_filters` をそのまま plan に渡す。イベントから要求までの
+/// 伝播と plan の marker 条件を分けてテストできるよう、副作用のない関数にしている。
+pub(super) fn plan_media_fill_fetch<'a>(
+    media_cache: &'a mut MediaCache,
+    namespace: &TrackNamespace,
+    track_name: &[u8],
+    group_order: Option<u8>,
+    request: &FillFetchRequest,
+) -> FetchPlan<'a> {
+    media_cache.plan(
+        namespace,
+        track_name,
+        group_order,
+        request.start,
+        request.end,
+        request.has_range_filters,
+    )
 }
 
 /// FILL_PARAMETERS 付き購読のために開かれた fill fetch stream に応答する
@@ -381,12 +405,12 @@ pub(super) async fn serve_media_fill_fetch(
     track_name: &[u8],
 ) {
     let group_order = client.subscription_group_order(request.subscription_request_id);
-    let plan = media_cache.plan(
+    let plan = plan_media_fill_fetch(
+        media_cache,
         &config.namespace,
         track_name,
         group_order,
-        request.start,
-        request.end,
+        &request,
     );
     tracing::debug!(
         "Media fill fetch plan selected: request_id={}, track={}, start={:?}, end={:?}, plan={}",
@@ -555,4 +579,78 @@ pub(super) async fn write_fetch_response_entries(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FillFetchRequest の has_range_filters が plan の marker 条件に伝わること
+    #[test]
+    fn fill_fetch_request_propagates_range_filters_to_plan() {
+        let namespace = TrackNamespace::new(vec![b"live".to_vec()])
+            .expect("テスト用の namespace が正当であること");
+        let mut cache = MediaCache::new(60_000);
+        cache.insert_without_properties(
+            &namespace,
+            b"cam",
+            Location {
+                group_id: 0,
+                object_id: 5,
+            },
+            b"video",
+        );
+
+        let request_with_filters = FillFetchRequest {
+            request_id: 1,
+            subscription_request_id: 1,
+            start: Location {
+                group_id: 0,
+                object_id: 0,
+            },
+            end: Location {
+                group_id: 0,
+                object_id: 5,
+            },
+            has_range_filters: true,
+        };
+        let plan =
+            plan_media_fill_fetch(&mut cache, &namespace, b"cam", None, &request_with_filters);
+        match plan {
+            FetchPlan::Serve {
+                leading_non_existent,
+                ..
+            } => assert_eq!(
+                leading_non_existent,
+                Some(Location {
+                    group_id: 0,
+                    object_id: 4,
+                }),
+                "Range Filters ありでは先頭の非存在区間を明示すること"
+            ),
+            other => panic!("Serve が期待される: {other:?}"),
+        }
+
+        let request_without_filters = FillFetchRequest {
+            has_range_filters: false,
+            ..request_with_filters
+        };
+        let plan = plan_media_fill_fetch(
+            &mut cache,
+            &namespace,
+            b"cam",
+            None,
+            &request_without_filters,
+        );
+        match plan {
+            FetchPlan::Serve {
+                leading_non_existent,
+                ..
+            } => assert_eq!(
+                leading_non_existent, None,
+                "Range Filters なしでは未マーク gap として扱うこと"
+            ),
+            other => panic!("Serve が期待される: {other:?}"),
+        }
+    }
 }

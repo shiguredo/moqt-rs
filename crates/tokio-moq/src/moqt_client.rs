@@ -4984,6 +4984,7 @@ mod tests {
                     object_id: 0,
                 },
                 group_order: 1,
+                has_range_filters: false,
             }),
             "fill 配信の指示はアプリへ配送すること"
         );

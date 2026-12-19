@@ -420,6 +420,7 @@ pub(super) async fn handle_publisher_session_event(
             subscription_request_id,
             start,
             end,
+            has_range_filters,
             ..
         } => {
             serve_fill_fetch_stream(
@@ -432,6 +433,7 @@ pub(super) async fn handle_publisher_session_event(
                     subscription_request_id,
                     start,
                     end,
+                    has_range_filters,
                 },
             )
             .await;

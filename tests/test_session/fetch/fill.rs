@@ -3720,3 +3720,121 @@ fn publish_fill_receiver_uses_filter_and_default_descending_group_order() {
     }
     assert_eq!(client.state(), SessionState::Established);
 }
+
+/// OpenFillFetchStream は実効 Range Filters の有無を伝える
+#[test]
+fn fill_event_reports_effective_range_filters() {
+    use shiguredo_moqt::message_parameter::PARAM_OBJECTID_FILTER;
+
+    // 購読の外側 Range Filters を継承する場合
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
+    let mut params = fill_params(MessageParameters::new());
+    params.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 0));
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params.clone(), TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let _ = take_send_on_stream(&mut server);
+    let mut saw = None;
+    while let Some(event) = server.poll_event() {
+        if let SessionEvent::OpenFillFetchStream {
+            has_range_filters, ..
+        } = event
+        {
+            saw = Some(has_range_filters);
+        }
+    }
+    assert_eq!(saw, Some(true), "継承した Range Filters があること");
+
+    // 内側の Length 0 で外側のフィルタを削除した場合は false
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
+    let mut inner = MessageParameters::new();
+    inner.push(MessageParameter {
+        param_type: PARAM_OBJECTID_FILTER,
+        value: MessageParameterValue::LengthPrefixed(Vec::new()),
+    });
+    let mut params = fill_params(inner);
+    params.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 0));
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let _ = take_send_on_stream(&mut server);
+    let mut saw = None;
+    while let Some(event) = server.poll_event() {
+        if let SessionEvent::OpenFillFetchStream {
+            has_range_filters, ..
+        } = event
+        {
+            saw = Some(has_range_filters);
+        }
+    }
+    assert_eq!(saw, Some(false), "内側で削除した実効フィルタが空であること");
+
+    // Range Filters のない購読は false
+    let (mut client, mut server) = establish_pair();
+    let params = fill_params(MessageParameters::new());
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut ok_params = MessageParameters::new();
+    ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 0,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, ok_params, TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let _ = take_send_on_stream(&mut server);
+    let mut saw = None;
+    while let Some(event) = server.poll_event() {
+        if let SessionEvent::OpenFillFetchStream {
+            has_range_filters, ..
+        } = event
+        {
+            saw = Some(has_range_filters);
+        }
+    }
+    assert_eq!(
+        saw,
+        Some(false),
+        "フィルタを持たない購読では false になること"
+    );
+}

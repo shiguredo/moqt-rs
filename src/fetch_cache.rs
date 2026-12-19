@@ -71,25 +71,34 @@ pub enum FetchPlan<'a> {
     ///
     /// End of Unknown Range を 1 件だけ書く。evict 済みは
     /// 「存在しない」ではなく「不明」である (draft-ietf-moq-transport-23 §2.1.2 (Object States) / §10.3)。
+    /// 先頭に Non-Existent Range の境界がある場合は、Unknown 区間と分割するため `Serve` を
+    /// 返し、この variant は境界が存在しない場合にだけ使う。
     AllUnknown {
         /// End of Unknown Range の Location
         end_location: Location,
     },
-    /// 要求 range に、一度も publish していない範囲しか無い
+    /// 先頭の Non-Existent Range を明示する必要がなく、保持 Object も Unknown 区間も無い
     ///
     /// Object が 1 つも存在しないため、FETCH_OK を返して「FETCH_HEADER だけの stream」を
     /// FIN で閉じる (draft-ietf-moq-transport-23 §3.2.1 (Fetch Object Delivery))。
-    /// 「不明」ではないため End of Range を書かない (§3.2.2 は未マークのギャップを
-    /// 「存在しない」ものとして扱うと定める)。
+    /// Range Filters の有無にかかわらず、先頭の Non-Existent Range を marker として
+    /// 明示する必要がなく、保持 Object も明示的な Unknown 区間も無い場合はこの variant に
+    /// なる。Range Filters がない要求では、要求範囲全体が最初に publish した Object より
+    /// 前でも EmptyRange になる。Range Filters がある場合でも、要求範囲全体が最初に
+    /// publish した Object より前で、先頭の非存在区間を表す境界が存在すれば `Serve` の
+    /// End of Non-Existent Range を返す。
     EmptyRange,
     /// 保持している Object を Location の昇順で返す
     Serve {
         /// 最初の Object より前に置く End of Non-Existent Range
         ///
-        /// 要求 Start が「最初に publish した Object」より前のときだけ `Some` になる。
-        /// そのままでは §3.2.2 の既定 (未マークのギャップは存在しない) で正しく表せるが、
-        /// 続けて End of Unknown Range を置くと、その区間が存在しない範囲まで「不明」に
-        /// 含まれてしまうため、境界を明示して分割する (§3.2.2 が認める唯一の用途)。
+        /// 最初に publish した Object の直前までの先頭非存在区間を表す marker である。
+        /// Range Filters がある場合、または同じ応答に End of Unknown Range を置いて
+        /// 先頭の非存在区間と Unknown 区間を分割する必要がある場合に `Some` になる。
+        /// Range Filters がなく Unknown 区間も無い場合は、未マーク gap が存在しない
+        /// 区間を表すため `None` にする (§3.2.2)。要求範囲全体が最初に publish した
+        /// Object より前で Range Filters がある場合は、直前の Location ではなく要求 End を
+        /// marker の Location にする。
         leading_non_existent: Option<Location>,
         /// 最初の Object より前に置く End of Unknown Range
         ///
@@ -356,6 +365,11 @@ impl MediaCache {
     /// (`start <= end`) ため、ここでは検証しない。
     ///
     /// 期限切れの評価はここでも行う。追加時だけだと、窓を過ぎた Object を配り得る。
+    ///
+    /// `has_range_filters` は要求に Range Filters があるかどうかである。Range Filters が
+    /// ある場合、未マークの gap は Unknown になるため、先頭の非存在区間を End of
+    /// Non-Existent Range で明示する。ない場合は、Unknown 区間と分割する必要があるときだけ
+    /// 明示する (§3.2.2)。
     pub fn plan(
         &mut self,
         namespace: &TrackNamespace,
@@ -363,6 +377,7 @@ impl MediaCache {
         group_order: Option<u8>,
         start: Location,
         end: Location,
+        has_range_filters: bool,
     ) -> FetchPlan<'_> {
         // 期限切れの評価は track の有無と GROUP_ORDER の判定より先に行う
         self.evict_expired();
@@ -388,7 +403,37 @@ impl MediaCache {
         if group_order == Some(GROUP_ORDER_DESCENDING) {
             return FetchPlan::UnsupportedGroupOrder;
         }
+        // 最初に publish した Object の直前の Location。object_id が 0 なら前の Group の
+        // 末尾になる。Group 0 Object 0 の前には Location が存在しないため境界を作らない。
+        let non_existent_boundary = if start < first_published {
+            if first_published.object_id > 0 {
+                Some(Location {
+                    group_id: first_published.group_id,
+                    object_id: first_published.object_id - 1,
+                })
+            } else if first_published.group_id > 0 {
+                Some(Location {
+                    group_id: first_published.group_id - 1,
+                    object_id: u64::MAX,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // 要求 range 全体が最初に publish した Object より前の場合、Range Filters が
+        // なければ未マーク gap が存在しない区間を表すので EmptyRange のままにする。
+        // Range Filters がある場合は未マーク gap が Unknown になるため、要求 End までの
+        // End of Non-Existent Range を明示する。
         if end < first_published {
+            if has_range_filters && let Some(_) = non_existent_boundary {
+                return FetchPlan::Serve {
+                    leading_non_existent: Some(end),
+                    leading_unknown: None,
+                    objects: Vec::new(),
+                };
+            }
             return FetchPlan::EmptyRange;
         }
 
@@ -400,19 +445,6 @@ impl MediaCache {
                 }
             }
         }
-        // 要求 Start が最初に publish した Object より前の場合、その区間は「存在しない」。
-        // 境界を End of Non-Existent Range で示す (続く End of Unknown Range が
-        // 存在しない範囲まで「不明」に含めないため)。名前を付けられる境界は
-        // 「最初に publish した Group の 1 つ前の Group」の末尾である
-        let leading_non_existent = if start < first_published {
-            let boundary = Location {
-                group_id: first_published.group_id.saturating_sub(1),
-                object_id: u64::MAX,
-            };
-            (boundary >= start).then_some(boundary)
-        } else {
-            None
-        };
         // evict 済みの範囲 [max(start, first_published), min(end, last_evicted)] を不明として示す。
         // last_evicted が要求の End より後ろにある場合は、要求範囲の終端までを不明にする。
         // 下限より前の last_evicted は、要求範囲内に evict 済み Object が無いことを意味する
@@ -432,7 +464,7 @@ impl MediaCache {
             };
             // 要求 range の終端と evict 済みの終端の小さい方を不明の終端にする
             let end_location = end.min(evicted);
-            return match leading_non_existent {
+            return match non_existent_boundary {
                 // 未 publish の範囲と evict 済みの範囲が混在する。境界を分けて示す
                 Some(non_existent) => FetchPlan::Serve {
                     leading_non_existent: Some(non_existent),
@@ -445,6 +477,11 @@ impl MediaCache {
         };
         // 最初の保持 Object より前の evict 済み範囲だけを不明として示す
         let leading_unknown = evicted_end.filter(|evicted| *evicted < first.location);
+        // Range Filters がなければ、Unknown と分割しない先頭非存在区間は未マーク gap として
+        // 表す。Range Filters がある場合と Unknown 区間を分割する場合は marker を明示する。
+        let leading_non_existent = (has_range_filters || leading_unknown.is_some())
+            .then_some(non_existent_boundary)
+            .flatten();
         FetchPlan::Serve {
             leading_non_existent,
             leading_unknown,
@@ -595,7 +632,7 @@ mod tests {
         let mut cache = MediaCache::new(60_000);
         insert(&mut cache, loc(1, 0), b"video");
 
-        let plan = cache.plan(&namespace(), b"audio", None, loc(1, 0), loc(1, 0));
+        let plan = cache.plan(&namespace(), b"audio", None, loc(1, 0), loc(1, 0), false);
         assert!(
             matches!(plan, FetchPlan::NoPublishedObjects),
             "一度も cache に入れていない track は NoPublishedObjects として扱うこと: {plan:?}"
@@ -612,7 +649,14 @@ mod tests {
         let mut cache = MediaCache::new(60_000);
         insert(&mut cache, loc(1, 0), b"video");
 
-        let plan = cache.plan(&namespace(), b"audio", Some(0x02), loc(1, 0), loc(1, 0));
+        let plan = cache.plan(
+            &namespace(),
+            b"audio",
+            Some(0x02),
+            loc(1, 0),
+            loc(1, 0),
+            false,
+        );
         assert!(
             matches!(plan, FetchPlan::NoPublishedObjects),
             "Object が無い track では GROUP_ORDER より NoPublishedObjects を優先すること: {plan:?}"
@@ -628,7 +672,7 @@ mod tests {
         let mut cache = MediaCache::new(60_000);
         insert(&mut cache, loc(1, 0), b"video");
 
-        let plan = cache.plan(&namespace(), TRACK, Some(0x02), loc(1, 0), loc(1, 0));
+        let plan = cache.plan(&namespace(), TRACK, Some(0x02), loc(1, 0), loc(1, 0), false);
         assert!(
             matches!(plan, FetchPlan::UnsupportedGroupOrder),
             "Descending では昇順の保持範囲を返さないこと: {plan:?}"
@@ -644,7 +688,7 @@ mod tests {
         insert(&mut cache, loc(2, 0), b"c");
 
         // 要求 Start は保持の先頭と一致するため End of Unknown Range を置かない
-        let plan = cache.plan(&namespace(), TRACK, Some(0x01), loc(1, 1), loc(2, 0));
+        let plan = cache.plan(&namespace(), TRACK, Some(0x01), loc(1, 1), loc(2, 0), false);
         let (_, leading_unknown, objects) = serve_parts(plan);
         assert_eq!(
             leading_unknown, None,
@@ -666,7 +710,7 @@ mod tests {
         let mut cache = MediaCache::new(60_000);
         insert(&mut cache, loc(5, 0), b"a");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(5, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(5, 0), false);
         let (_, leading_unknown, objects) = serve_parts(plan);
         assert_eq!(
             leading_unknown, None,
@@ -696,7 +740,7 @@ mod tests {
         insert(&mut cache, loc(2, 0), b"c");
         insert(&mut cache, loc(2, 1), b"d");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(2, 1));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(2, 1), false);
         let (_, leading_unknown, objects) = serve_parts(plan);
         assert_eq!(
             leading_unknown,
@@ -718,7 +762,7 @@ mod tests {
         cache.tick(SHORT_WINDOW_MS + 50);
         insert(&mut cache, loc(2, 0), b"b");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(2, 0), loc(2, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(2, 0), loc(2, 0), false);
         let (_, leading_unknown, objects) = serve_parts(plan);
         assert_eq!(
             leading_unknown, None,
@@ -741,7 +785,7 @@ mod tests {
         insert(&mut cache, loc(10, 0), b"a");
 
         // 最初に publish した Group より前だけを要求する
-        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(5, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(5, 0), false);
         assert!(
             matches!(plan, FetchPlan::EmptyRange),
             "未 publish の範囲は空の応答になること: {plan:?}"
@@ -763,7 +807,7 @@ mod tests {
         insert(&mut cache, loc(12, 0), b"c");
 
         // last_evicted=(10,1) は要求 Start=(10,2) より前である
-        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 2), loc(10, 5));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 2), loc(10, 5), false);
         assert!(
             matches!(plan, FetchPlan::EmptyRange),
             "evict 済みの範囲より後ろの未公開 gap は空の応答にすること: {plan:?}"
@@ -782,7 +826,7 @@ mod tests {
         insert(&mut cache, loc(10, 1), b"b");
         insert(&mut cache, loc(11, 0), b"c");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(11, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(11, 0), false);
         let (non_existent, unknown, objects) = serve_parts(plan);
         assert!(objects.is_empty(), "保持は無いこと");
         assert_eq!(
@@ -808,7 +852,7 @@ mod tests {
         insert(&mut cache, loc(10, 0), b"a");
         insert(&mut cache, loc(11, 0), b"b");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(10, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(10, 0), false);
         let (non_existent, unknown, objects) = serve_parts(plan);
         assert!(objects.is_empty(), "保持は無いこと");
         assert_eq!(
@@ -833,7 +877,7 @@ mod tests {
         insert(&mut cache, loc(10, 0), b"a");
         insert(&mut cache, loc(10, 1), b"b");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(10, 1));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(10, 1), false);
         match plan {
             FetchPlan::AllUnknown { end_location } => {
                 assert_eq!(end_location, loc(10, 1), "End Location に置くこと");
@@ -856,7 +900,7 @@ mod tests {
         insert(&mut cache, loc(11, 0), b"b");
 
         for end in [loc(10, 0), loc(10, 5)] {
-            let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), end);
+            let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), end, false);
             match plan {
                 FetchPlan::AllUnknown { end_location } => {
                     assert_eq!(end_location, end, "要求の End までを不明にすること");
@@ -881,7 +925,7 @@ mod tests {
         insert(&mut cache, loc(12, 0), b"c");
 
         // last_evicted=(10,1) は要求の End=(10,0) より後ろ、保持は (12,0) のみ
-        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(10, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(10, 0), false);
         match plan {
             FetchPlan::AllUnknown { end_location } => {
                 assert_eq!(end_location, loc(10, 0), "要求の End までを不明にすること");
@@ -900,7 +944,7 @@ mod tests {
         insert(&mut cache, loc(10, 0), b"a");
         insert(&mut cache, loc(11, 0), b"b");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(11, 5));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(11, 5), false);
         match plan {
             FetchPlan::AllUnknown { end_location } => {
                 assert_eq!(end_location, loc(11, 0), "evict の終端までを不明にすること");
@@ -923,7 +967,7 @@ mod tests {
         // 保持される Object
         insert(&mut cache, loc(12, 0), b"new");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(12, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(12, 0), false);
         let entries = plan.entries();
         match entries.as_slice() {
             [
@@ -946,7 +990,7 @@ mod tests {
         insert(&mut cache, loc(10, 0), b"a");
         insert(&mut cache, loc(10, 1), b"b");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(10, 1));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(10, 1), false);
         let entries = plan.entries();
         assert_eq!(entries.len(), 2, "Object 2 件だけであること: {entries:?}");
         for entry in &entries {
@@ -964,21 +1008,28 @@ mod tests {
         insert(&mut cache, loc(10, 0), b"a");
 
         // 未 publish の範囲 (FETCH_HEADER だけを書く)
-        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(5, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(5, 0), false);
         assert!(
             plan.entries().is_empty(),
             "空の応答では entry を書かないこと"
         );
 
         // 一度も cache に入れていない track (応答しない)
-        let plan = cache.plan(&namespace(), b"audio", None, loc(10, 0), loc(10, 0));
+        let plan = cache.plan(&namespace(), b"audio", None, loc(10, 0), loc(10, 0), false);
         assert!(
             plan.entries().is_empty(),
             "一度も cache に入れていない track では entry を書かないこと"
         );
 
         // Descending (拒否する)
-        let plan = cache.plan(&namespace(), TRACK, Some(0x02), loc(10, 0), loc(10, 0));
+        let plan = cache.plan(
+            &namespace(),
+            TRACK,
+            Some(0x02),
+            loc(10, 0),
+            loc(10, 0),
+            false,
+        );
         assert!(plan.entries().is_empty(), "拒否では entry を書かないこと");
     }
 
@@ -1008,7 +1059,7 @@ mod tests {
             Some(loc(1, 0)),
             "Largest Object は変わらないこと"
         );
-        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(2, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(2, 0), false);
         let (_, _, objects) = serve_parts(plan);
         assert_eq!(
             locations(&objects),
@@ -1028,7 +1079,7 @@ mod tests {
         insert(&mut cache, loc(1, 1), b"b");
         cache.tick(SHORT_WINDOW_MS + 50);
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 1));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 1), false);
         assert!(
             matches!(plan, FetchPlan::AllUnknown { end_location } if end_location == loc(1, 1)),
             "窓を過ぎた Object は配らないこと: {plan:?}"
@@ -1114,7 +1165,7 @@ mod tests {
             .insert(&namespace(), TRACK, loc(1, 0), &props, b"payload")
             .expect("Object を保持できること");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0), false);
         let (_, _, objects) = serve_parts(plan);
         assert_eq!(
             objects[0].properties_data,
@@ -1151,7 +1202,7 @@ mod tests {
             )
             .expect("Object を保持できること");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0), false);
         let (_, _, objects) = serve_parts(plan);
         assert_eq!(
             objects[0].properties_data,
@@ -1170,7 +1221,7 @@ mod tests {
         let mut cache = MediaCache::new(60_000);
         cache.insert_without_properties(&namespace(), TRACK, loc(1, 0), b"payload");
 
-        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0), false);
         let (_, _, objects) = serve_parts(plan);
         assert!(
             !objects[0].has_properties,
@@ -1205,10 +1256,172 @@ mod tests {
             Some(loc(2, 0)),
             "Largest Object は evict 後も保持すること"
         );
-        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(2, 0));
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(2, 0), false);
         assert!(
             matches!(plan, FetchPlan::AllUnknown { end_location } if end_location == loc(2, 0)),
             "保持しない時間窓では常に不明として返すこと: {plan:?}"
+        );
+    }
+    /// Range Filters が無く Unknown も無い先頭非存在区間は marker を出さない
+    #[test]
+    fn plan_omits_leading_non_existent_without_filters_or_unknown() {
+        let mut cache = MediaCache::new(60_000);
+        insert(&mut cache, loc(0, 5), b"a");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(0, 0), loc(0, 5), false);
+        let (non_existent, unknown, objects) = serve_parts(plan);
+        assert_eq!(non_existent, None, "未マーク gap として表せること");
+        assert_eq!(unknown, None);
+        assert_eq!(locations(&objects), vec![loc(0, 5)]);
+    }
+
+    /// Range Filters がある場合は Unknown が無くても先頭非存在区間を明示する
+    #[test]
+    fn plan_emits_leading_non_existent_with_range_filters() {
+        let mut cache = MediaCache::new(60_000);
+        insert(&mut cache, loc(0, 5), b"a");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(0, 0), loc(0, 5), true);
+        let (non_existent, unknown, objects) = serve_parts(plan);
+        assert_eq!(
+            non_existent,
+            Some(loc(0, 4)),
+            "直前の Location を境界にすること"
+        );
+        assert_eq!(unknown, None);
+        assert_eq!(locations(&objects), vec![loc(0, 5)]);
+    }
+
+    /// Range Filters ありで全範囲が最初の Object より前なら要求 End まで Non-Existent にする
+    #[test]
+    fn plan_range_filters_emit_non_existent_for_range_before_first_object() {
+        let mut cache = MediaCache::new(60_000);
+        insert(&mut cache, loc(0, 5), b"a");
+
+        // Range Filters なしでは空応答
+        let plan = cache.plan(&namespace(), TRACK, None, loc(0, 0), loc(0, 4), false);
+        assert!(matches!(plan, FetchPlan::EmptyRange));
+
+        // Range Filters ありでは要求 End までの End of Non-Existent Range
+        let plan = cache.plan(&namespace(), TRACK, None, loc(0, 0), loc(0, 4), true);
+        let (non_existent, unknown, objects) = serve_parts(plan);
+        assert_eq!(non_existent, Some(loc(0, 4)));
+        assert_eq!(unknown, None);
+        assert!(objects.is_empty());
+    }
+
+    /// 同じ Group の途中から始めても直前の Location を境界にできる
+    #[test]
+    fn plan_splits_same_group_non_existent_and_evicted_ranges() {
+        let mut cache = MediaCache::new(SHORT_WINDOW_MS);
+        insert(&mut cache, loc(10, 5), b"a");
+        cache.tick(SHORT_WINDOW_MS + 50);
+        insert(&mut cache, loc(11, 0), b"b");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(10, 0), loc(10, 5), false);
+        let (non_existent, unknown, objects) = serve_parts(plan);
+        assert_eq!(
+            non_existent,
+            Some(loc(10, 4)),
+            "同じ Group の直前 Object を境界にすること"
+        );
+        assert_eq!(
+            unknown,
+            Some(loc(10, 5)),
+            "evict 済みの範囲は Unknown にすること"
+        );
+        assert!(objects.is_empty());
+    }
+
+    /// Group N Object 0 の前は前 Group の末尾を境界にする
+    #[test]
+    fn plan_boundary_before_group_start_uses_previous_group_end() {
+        let mut cache = MediaCache::new(60_000);
+        insert(&mut cache, loc(10, 0), b"a");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(9, 0), loc(10, 0), true);
+        let (non_existent, unknown, objects) = serve_parts(plan);
+        assert_eq!(non_existent, Some(loc(9, u64::MAX)));
+        assert_eq!(unknown, None);
+        assert_eq!(locations(&objects), vec![loc(10, 0)]);
+    }
+
+    /// Group 0 Object 0 の前には境界を作らない
+    #[test]
+    fn plan_does_not_create_boundary_before_group_zero_object_zero() {
+        let mut cache = MediaCache::new(60_000);
+        insert(&mut cache, loc(0, 0), b"a");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(0, 0), loc(0, 0), true);
+        let (non_existent, unknown, objects) = serve_parts(plan);
+        assert_eq!(non_existent, None);
+        assert_eq!(unknown, None);
+        assert_eq!(locations(&objects), vec![loc(0, 0)]);
+    }
+    /// Range Filters ありで Non-Existent、Unknown、Object の順に entries を返す
+    #[test]
+    fn plan_range_filters_entries_are_written_in_order() {
+        let mut cache = MediaCache::new(SHORT_WINDOW_MS);
+        insert(&mut cache, loc(10, 0), b"old");
+        cache.tick(SHORT_WINDOW_MS + 50);
+        insert(&mut cache, loc(12, 0), b"new");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(4, 0), loc(12, 0), true);
+        let entries = plan.entries();
+        match entries.as_slice() {
+            [
+                FetchResponseEntry::NonExistent(non_existent),
+                FetchResponseEntry::Unknown(unknown),
+                FetchResponseEntry::Object(object),
+            ] => {
+                assert_eq!(*non_existent, loc(9, u64::MAX));
+                assert_eq!(*unknown, loc(10, 0));
+                assert_eq!(object.location, loc(12, 0));
+            }
+            other => panic!("NonExistent -> Unknown -> Object の順であること: {other:?}"),
+        }
+    }
+
+    /// Range Filters ありで全範囲が最初の Object より前なら entries が NonExistent 1 件になる
+    #[test]
+    fn plan_range_filters_entries_for_range_before_first_object() {
+        let mut cache = MediaCache::new(60_000);
+        insert(&mut cache, loc(0, 5), b"a");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(0, 0), loc(0, 4), true);
+        match plan.entries().as_slice() {
+            [FetchResponseEntry::NonExistent(location)] => {
+                assert_eq!(*location, loc(0, 4));
+            }
+            other => panic!("NonExistent 1 件が期待される: {other:?}"),
+        }
+    }
+
+    /// Range Filters ありで境界が無く Unknown 区間だけなら AllUnknown のまま
+    #[test]
+    fn plan_range_filters_keeps_all_unknown_without_boundary() {
+        let mut cache = MediaCache::new(SHORT_WINDOW_MS);
+        insert(&mut cache, loc(0, 0), b"a");
+        cache.tick(SHORT_WINDOW_MS + 50);
+        insert(&mut cache, loc(2, 0), b"b");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(0, 0), loc(0, 0), true);
+        match plan {
+            FetchPlan::AllUnknown { end_location } => assert_eq!(end_location, loc(0, 0)),
+            other => panic!("AllUnknown が期待される: {other:?}"),
+        }
+    }
+
+    /// Range Filters ありでも境界が無く保持も Unknown も無ければ EmptyRange にする
+    #[test]
+    fn plan_range_filters_keeps_empty_range_without_boundary() {
+        let mut cache = MediaCache::new(60_000);
+        insert(&mut cache, loc(0, 0), b"a");
+
+        let plan = cache.plan(&namespace(), TRACK, None, loc(0, 5), loc(0, 10), true);
+        assert!(
+            matches!(plan, FetchPlan::EmptyRange),
+            "先頭境界が無く保持も Unknown も無い場合は空応答にすること: {plan:?}"
         );
     }
 }

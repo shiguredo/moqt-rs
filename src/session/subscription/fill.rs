@@ -189,6 +189,7 @@ impl Session {
         };
         // `send_fill_fetch_header` が Location と実効 Range Filters の検証に使う fill range を
         // subscription ごとに保持する (stream を開くたびに 1 件消費する)
+        let has_range_filters = !context.range_filters.is_empty();
         self.pending_fill_ranges
             .entry(subscription_request_id)
             .or_default()
@@ -203,6 +204,7 @@ impl Session {
             start: context.start,
             end: context.end,
             group_order: context.group_order,
+            has_range_filters,
         });
     }
 

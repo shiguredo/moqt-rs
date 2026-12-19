@@ -753,6 +753,12 @@ pub enum SessionEvent {
         /// FILL_PARAMETERS の内側、購読の GROUP_ORDER、Track Properties の
         /// DEFAULT_PUBLISHER_GROUP_ORDER、既定値 Ascending の順で解決した値。
         group_order: u8,
+        /// fill fetch stream に実効 Range Filters があるか
+        ///
+        /// fill fetch stream は購読の Range Filters を継承し、FILL_PARAMETERS の内側で
+        /// 型ごとに上書き・削除される。応答で未マーク gap を Unknown と解釈する必要が
+        /// あるかを判定するために使う。
+        has_range_filters: bool,
     },
     /// bidi request stream の送信方向を RESET_STREAM で打ち切る
     ///

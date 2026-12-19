@@ -1001,7 +1001,9 @@ async fn write_published_subgroup_for_test(
 }
 
 /// 次の `OpenFillFetchStream` イベントの Request ID と fill range を返す
-async fn next_open_fill_fetch_stream(client: &mut MoqtClient) -> (u64, u64, Location, Location) {
+async fn next_open_fill_fetch_stream(
+    client: &mut MoqtClient,
+) -> (u64, u64, Location, Location, bool) {
     loop {
         match wait_for(client.next_event())
             .await
@@ -1012,8 +1014,17 @@ async fn next_open_fill_fetch_stream(client: &mut MoqtClient) -> (u64, u64, Loca
                 subscription_request_id,
                 start,
                 end,
+                has_range_filters,
                 ..
-            })) => return (request_id, subscription_request_id, start, end),
+            })) => {
+                return (
+                    request_id,
+                    subscription_request_id,
+                    start,
+                    end,
+                    has_range_filters,
+                );
+            }
             Some(_) => continue,
             None => panic!("OpenFillFetchStream が届く前に session が終了しました"),
         }
@@ -1045,7 +1056,7 @@ async fn subscribe_fill_and_receive(
     let accepted = accepted.expect("FILL_PARAMETERS 付き SUBSCRIBE は受理されること");
     expect_subscribe_ok(response);
 
-    let (request_id, subscription_request_id, start, end) =
+    let (request_id, subscription_request_id, start, end, has_range_filters) =
         next_open_fill_fetch_stream(client).await;
     assert_eq!(
         subscription_request_id, accepted.request_id,
@@ -1066,6 +1077,7 @@ async fn subscribe_fill_and_receive(
             subscription_request_id,
             start,
             end,
+            has_range_filters,
         },
     ))
     .await;
