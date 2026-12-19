@@ -2522,3 +2522,364 @@ fn send_publish_filter_mismatch_keeps_request_id_and_alias_state() {
         "フィルタ不通過で Request ID を消費しないこと"
     );
 }
+
+/// SUBSCRIBE_TRACKS 由来の PUBLISH は初期 timeout と Range Filters を引き継ぐ
+#[test]
+fn subscribe_tracks_publish_inherits_initial_parameters() {
+    use shiguredo_moqt::message_parameter::{
+        LocationFilter, PARAM_LOCATION_FILTER, PARAM_OBJECT_DELIVERY_TIMEOUT,
+        PARAM_OBJECTID_FILTER, PARAM_SUBGROUP_DELIVERY_TIMEOUT,
+    };
+    use shiguredo_moqt::track_properties::{TrackProperty, TrackPropertyValue};
+
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
+    let mut sub_params = MessageParameters::new();
+    sub_params.push(MessageParameter {
+        param_type: PARAM_OBJECT_DELIVERY_TIMEOUT,
+        value: MessageParameterValue::VarInt(200),
+    });
+    sub_params.push(MessageParameter {
+        param_type: PARAM_SUBGROUP_DELIVERY_TIMEOUT,
+        value: MessageParameterValue::VarInt(100),
+    });
+    sub_params.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 1));
+    sub_params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::AbsoluteStart {
+            start: Location {
+                group_id: 0,
+                object_id: 0,
+            },
+        }),
+    });
+    let tracks_rid = client
+        .send_subscribe_tracks(ns(&[b"live"]), sub_params)
+        .expect("SUBSCRIBE_TRACKS を送信できること");
+    let (_, message) = take_send_request(&mut client);
+    server
+        .recv_request(message)
+        .expect("SUBSCRIBE_TRACKS を受理できること");
+    server
+        .send_request_ok(tracks_rid, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_TRACKS_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(tracks_rid, ok)
+        .expect("SUBSCRIBE_TRACKS_OK を受理できること");
+
+    // PUBLISH の timeout は PUBLISH の値 (30) を優先し、publisher Track Property は 50 にする
+    let mut pub_params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(tracks_rid),
+    );
+    pub_params.push(MessageParameter {
+        param_type: PARAM_OBJECT_DELIVERY_TIMEOUT,
+        value: MessageParameterValue::VarInt(30),
+    });
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: 0x02,
+        value: TrackPropertyValue::VarInt(50),
+    });
+    props.push(TrackProperty {
+        prop_type: 0x06,
+        value: TrackPropertyValue::VarInt(60),
+    });
+    let pub_rid = server
+        .send_publish(ns(&[b"live"]), b"cam".to_vec(), 1, pub_params, props)
+        .expect("SUBSCRIBE_TRACKS 由来の PUBLISH を送信できること");
+    let (_, publish) = take_send_request(&mut server);
+    match &publish {
+        ControlMessage::Publish(p) => {
+            assert_eq!(
+                p.parameters.object_delivery_timeout(),
+                Some(30),
+                "PUBLISH の object timeout が wire に載ること"
+            );
+            assert_eq!(
+                p.parameters.subgroup_delivery_timeout(),
+                Some(100),
+                "SUBSCRIBE_TRACKS の subgroup timeout が PUBLISH の wire に補われること"
+            );
+            assert!(
+                matches!(
+                    p.parameters.location_filter_update(),
+                    Ok(
+                        shiguredo_moqt::message_parameter::LocationFilterUpdate::Set(
+                            shiguredo_moqt::message_parameter::LocationFilter::AbsoluteStart { .. }
+                        )
+                    )
+                ),
+                "SUBSCRIBE_TRACKS の LOCATION_FILTER が PUBLISH の wire に補われること"
+            );
+            assert!(
+                p.parameters
+                    .as_slice()
+                    .iter()
+                    .all(|param| param.param_type != PARAM_OBJECTID_FILTER),
+                "Range Filters は PUBLISH の wire に載らないこと"
+            );
+        }
+        other => panic!("PUBLISH が期待される: {other:?}"),
+    }
+    client
+        .recv_request(publish)
+        .expect("PUBLISH を受理できること");
+
+    for (label, session) in [("publisher", &server), ("subscriber", &client)] {
+        let sub = session
+            .subscription(pub_rid)
+            .expect("PUBLISH の subscription が存在すること");
+        assert_eq!(
+            sub.delivery_timeouts.subscriber_object_ms,
+            Some(30),
+            "{label}: PUBLISH の timeout が SUBSCRIBE_TRACKS より優先されること"
+        );
+        assert_eq!(
+            sub.delivery_timeouts.subscriber_subgroup_ms,
+            Some(100),
+            "{label}: SUBSCRIBE_TRACKS の subgroup timeout を引き継ぐこと"
+        );
+        assert_eq!(
+            sub.delivery_timeouts.effective_object_ms,
+            Some(30),
+            "{label}: publisher Track Property 50 と subscriber 30 の小さい方になること"
+        );
+        assert_eq!(
+            sub.delivery_timeouts.effective_subgroup_ms,
+            Some(60),
+            "{label}: publisher Track Property 60 と subscriber 100 の小さい方になること"
+        );
+        assert_eq!(
+            sub.range_filters.object_id.len(),
+            1,
+            "{label}: SUBSCRIBE_TRACKS の Range Filters を引き継ぐこと"
+        );
+        assert!(
+            sub.filter.is_some(),
+            "{label}: SUBSCRIBE_TRACKS の LOCATION_FILTER を引き継ぐこと"
+        );
+    }
+
+    // クライアントが PUBLISH_OK を返して購読を Established にし、publisher 側の
+    // 引き継いだ Range Filters が Object 送信判定に使われることを確認する。
+    client
+        .send_request_ok(pub_rid, MessageParameters::new(), TrackProperties::new())
+        .expect("PUBLISH_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(pub_rid, ok)
+        .expect("PUBLISH_OK を受理できること");
+    let stream = DataStreamId(900);
+    let header = shiguredo_moqt::stream::subgroup::SubgroupHeader {
+        track_alias: 1,
+        group_id: 0,
+        subgroup_id: shiguredo_moqt::stream::subgroup::SubgroupIdMode::Explicit(0),
+        publisher_priority: Some(128),
+        has_properties: false,
+        end_of_group: false,
+        first_object: false,
+    };
+    server
+        .send_subgroup_header(stream, pub_rid, &header)
+        .expect("PUBLISH の subgroup を開けること");
+    server
+        .send_subgroup_object(stream, 0, None)
+        .expect("Range Filter を満たす Object 0 を送信できること");
+    let err = server
+        .send_subgroup_object(stream, 2, None)
+        .expect_err("Range Filter を満たさない Object 2 は送信できないこと");
+    assert!(
+        matches!(
+            err,
+            shiguredo_moqt::session::types::SendRequestError::LocalFilterMismatch
+        ),
+        "引き継いだ Range Filter で送信が拒否されること: {err:?}"
+    );
+}
+
+/// 対応する SUBSCRIBE_TRACKS がない PUBLISH は timeout と Range Filters を保持しない
+#[test]
+fn send_publish_without_subscribe_tracks_keeps_legacy_timeout_and_filters() {
+    use shiguredo_moqt::message_parameter::PARAM_OBJECT_DELIVERY_TIMEOUT;
+
+    let (_client, mut server) = establish_pair();
+    let mut params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(999),
+    );
+    params.push(MessageParameter {
+        param_type: PARAM_OBJECT_DELIVERY_TIMEOUT,
+        value: MessageParameterValue::VarInt(30),
+    });
+    let pub_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            TrackProperties::new(),
+        )
+        .expect("対応要求のない SUBSCRIBE_TRACKS_ID 付き PUBLISH は受理されること");
+    let subscription = server
+        .subscription(pub_rid)
+        .expect("subscription が存在すること");
+    assert_eq!(
+        subscription.delivery_timeouts.subscriber_object_ms, None,
+        "対応要求がない場合は timeout を保持しないこと"
+    );
+    assert!(
+        subscription.range_filters.is_empty(),
+        "対応要求がない場合は Range Filters を保持しないこと"
+    );
+}
+
+/// 自側が Subscriber の TrackSubscription を指す PUBLISH には初期値を適用しない
+#[test]
+fn send_publish_for_subscriber_track_subscription_does_not_inherit_initial_parameters() {
+    use shiguredo_moqt::message_parameter::{PARAM_OBJECT_DELIVERY_TIMEOUT, PARAM_OBJECTID_FILTER};
+
+    let (mut client, mut server) =
+        establish_pair_with_options(max_filter_options(), SetupOptions::new());
+    let mut sub_params = MessageParameters::new();
+    sub_params.push(MessageParameter {
+        param_type: PARAM_OBJECT_DELIVERY_TIMEOUT,
+        value: MessageParameterValue::VarInt(200),
+    });
+    sub_params.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 1));
+    let rid = server
+        .send_subscribe_tracks(ns(&[b"live"]), sub_params)
+        .expect("SUBSCRIBE_TRACKS を送信できること");
+    let (_, message) = take_send_request(&mut server);
+    client
+        .recv_request(message)
+        .expect("SUBSCRIBE_TRACKS を受理できること");
+    client
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_TRACKS_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, ok)
+        .expect("SUBSCRIBE_TRACKS_OK を受理できること");
+
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let pub_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            TrackProperties::new(),
+        )
+        .expect("Subscriber の TrackSubscription を指す PUBLISH も送信できること");
+    let sub = server
+        .subscription(pub_rid)
+        .expect("subscription が存在すること");
+    assert_eq!(
+        sub.delivery_timeouts.subscriber_object_ms, None,
+        "role が一致しない TrackSubscription の timeout を引き継がないこと"
+    );
+    assert!(
+        sub.range_filters.is_empty(),
+        "role が一致しない TrackSubscription の Range Filters を引き継がないこと"
+    );
+}
+
+/// 受信側で Publisher の TrackSubscription を指す PUBLISH には初期値を適用しない
+#[test]
+fn receive_publish_for_publisher_track_subscription_does_not_inherit_initial_parameters() {
+    use shiguredo_moqt::message_parameter::{PARAM_OBJECT_DELIVERY_TIMEOUT, PARAM_OBJECTID_FILTER};
+
+    let (mut client, mut server) =
+        establish_pair_with_options(max_filter_options(), max_filter_options());
+    let mut sub_params = MessageParameters::new();
+    sub_params.push(MessageParameter {
+        param_type: PARAM_OBJECT_DELIVERY_TIMEOUT,
+        value: MessageParameterValue::VarInt(200),
+    });
+    sub_params.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 1));
+    let rid = client
+        .send_subscribe_tracks(ns(&[b"live"]), sub_params)
+        .expect("SUBSCRIBE_TRACKS を送信できること");
+    let (_, message) = take_send_request(&mut client);
+    server
+        .recv_request(message)
+        .expect("SUBSCRIBE_TRACKS を受理できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_TRACKS_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("SUBSCRIBE_TRACKS_OK を受理できること");
+
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let pub_rid = client
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            TrackProperties::new(),
+        )
+        .expect("PUBLISH を送信できること");
+    let (_, publish) = take_send_request(&mut client);
+    server
+        .recv_request(publish)
+        .expect("通常の PUBLISH として受理できること");
+    let sub = server
+        .subscription(pub_rid)
+        .expect("subscription が存在すること");
+    assert_eq!(
+        sub.delivery_timeouts.subscriber_object_ms, None,
+        "受信側で role が一致しない TrackSubscription の timeout を引き継がないこと"
+    );
+    assert!(
+        sub.range_filters.is_empty(),
+        "受信側で role が一致しない TrackSubscription の Range Filters を引き継がないこと"
+    );
+}
+
+/// SUBSCRIBE_TRACKS_ID のない PUBLISH を受信しても timeout と Range Filters を保持しない
+#[test]
+fn receive_publish_without_subscribe_tracks_keeps_legacy_timeout_and_filters() {
+    use shiguredo_moqt::message_parameter::PARAM_OBJECT_DELIVERY_TIMEOUT;
+
+    let (mut client, mut server) = establish_pair();
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_OBJECT_DELIVERY_TIMEOUT,
+        value: MessageParameterValue::VarInt(30),
+    });
+    let pub_rid = client
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            TrackProperties::new(),
+        )
+        .expect("SUBSCRIBE_TRACKS_ID なしの PUBLISH を送信できること");
+    let (_, publish) = take_send_request(&mut client);
+    server
+        .recv_request(publish)
+        .expect("PUBLISH を受理できること");
+    let sub = server
+        .subscription(pub_rid)
+        .expect("subscription が存在すること");
+    assert_eq!(
+        sub.delivery_timeouts.subscriber_object_ms, None,
+        "SUBSCRIBE_TRACKS_ID がない場合は timeout を保持しないこと"
+    );
+    assert!(
+        sub.range_filters.is_empty(),
+        "SUBSCRIBE_TRACKS_ID がない場合は Range Filters を保持しないこと"
+    );
+}

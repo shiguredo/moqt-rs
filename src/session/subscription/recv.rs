@@ -32,8 +32,8 @@ use super::super::core::{
 use super::super::types::{
     DeadlineTimer, DeliveryTimeoutState, DynamicGroupsSupport, MAX_PENDING_UPDATE_GROUPS,
     PendingUpdateGroup, PendingUpdateRejection, RequestKind, SessionError, SessionEvent,
-    StreamCountState, Subscription, SubscriptionInitiator, SubscriptionRangeFilters,
-    SubscriptionState, TerminationReason, TrackRole,
+    StreamCountState, Subscription, SubscriptionInitiator, SubscriptionState, TerminationReason,
+    TrackRole,
 };
 use super::delivery::{
     compute_effective_delivery_timeout_ms, record_publish_done, set_subscription_expires,
@@ -42,8 +42,8 @@ use super::delivery::{
 };
 use super::fill::compute_fill_context;
 use super::validation::{
-    extract_range_filters, resolve_location_filter, validate_group_order,
-    validate_include_properties, validate_paused,
+    extract_range_filters, initial_subscription_values, resolve_location_filter,
+    validate_group_order, validate_include_properties, validate_paused,
 };
 
 impl Session {
@@ -356,8 +356,22 @@ impl Session {
     /// publisher の責務であり、自側は publisher が開いた fill fetch stream を
     /// `Session::recv_fetch_header` で受理する側である。この役割分担により、PUBLISH_OK を
     /// 返す subscriber が誤って fill を送出することはない。
-    pub(crate) fn handle_peer_publish(&mut self, publish: Publish) -> Result<(), SessionError> {
+    pub(crate) fn handle_peer_publish(&mut self, mut publish: Publish) -> Result<(), SessionError> {
         let request_id = publish.request_id;
+        // draft-ietf-moq-transport-23 §3.6.2 (Parameters on SUBSCRIBE_TRACKS): SUBSCRIBE_TRACKS
+        // 由来の PUBLISH は初期購読パラメータを載せる。自側 Subscriber の対応要求がある場合に、
+        // PUBLISH で省略された初期値だけを補い、PUBLISH の明示値を優先する。
+        let initial_subscribe_tracks_parameters = publish
+            .parameters
+            .subscribe_tracks_id()
+            .and_then(|id| self.track_subscriptions.get(&id))
+            .filter(|entry| entry.my_role == TrackRole::Subscriber)
+            .map(|entry| entry.parameters.clone());
+        if let Some(initial) = initial_subscribe_tracks_parameters.as_ref() {
+            let mut merged = initial.resulting_publish_parameters();
+            merged.merge_from(&publish.parameters);
+            publish.parameters = merged;
+        }
         // draft-ietf-moq-transport-23 §2.4.1 (Track Naming): 空の Track Name は
         // PROTOCOL_VIOLATION でセッションを閉じる (MUST)。request 単位の拒否より先に検証する。
         self.validate_peer_track_name(&publish.track_name)?;
@@ -549,11 +563,19 @@ impl Session {
             return Err(err);
         }
         let subscribe_tracks_id = publish.parameters.subscribe_tracks_id();
-        // delivery timeout の Parameters は状態に保持しない。§8 の規則
-        // (publisher は Track Property、subscriber は SUBSCRIBE / REQUEST_UPDATE の
-        // Message Parameters で伝える) に従い、publisher 側値は Track Properties、
-        // subscriber 側値は REQUEST_UPDATE 経路が担う。
-        // この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
+        // draft-ietf-moq-transport-23 §9.8 (PUBLISH) / §3.6.2 (Parameters on SUBSCRIBE_TRACKS):
+        // PUBLISH の Parameters に現れる subscription パラメータを初期状態として保持する。
+        // SUBSCRIBE_TRACKS_ID に対応する要求がある場合は、その要求の subscriber timeout と
+        // Range Filters も初期値として引き継ぐ。PUBLISH に現れる値はそちらを優先する。
+        let subscribe_tracks_parameters = subscribe_tracks_id
+            .and_then(|id| self.track_subscriptions.get(&id))
+            .filter(|entry| entry.my_role == TrackRole::Subscriber)
+            .map(|entry| entry.parameters.clone());
+        let (
+            subscriber_object_delivery_timeout_ms,
+            subscriber_subgroup_delivery_timeout_ms,
+            range_filters,
+        ) = initial_subscription_values(&publish.parameters, subscribe_tracks_parameters.as_ref());
         let publisher_object_delivery_timeout_ms =
             publish.track_properties.object_delivery_timeout();
         let publisher_subgroup_delivery_timeout_ms =
@@ -588,7 +610,6 @@ impl Session {
             publish_largest.as_ref(),
             LocationFilterContext::Subscription,
         );
-        let range_filters = SubscriptionRangeFilters::default();
         // draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter): GROUP_ORDER は
         // SUBSCRIBE / PUBLISH / SUBSCRIBE_TRACKS / FETCH に出現可能であり、PUBLISH にも
         // 直接含められる。
@@ -606,16 +627,16 @@ impl Session {
             largest_location: None,
             largest_received_location: None,
             delivery_timeouts: DeliveryTimeoutState {
-                subscriber_object_ms: None,
-                subscriber_subgroup_ms: None,
+                subscriber_object_ms: subscriber_object_delivery_timeout_ms,
+                subscriber_subgroup_ms: subscriber_subgroup_delivery_timeout_ms,
                 publisher_object_ms: publisher_object_delivery_timeout_ms,
                 publisher_subgroup_ms: publisher_subgroup_delivery_timeout_ms,
                 effective_object_ms: compute_effective_delivery_timeout_ms(
-                    None,
+                    subscriber_object_delivery_timeout_ms,
                     publisher_object_delivery_timeout_ms,
                 ),
                 effective_subgroup_ms: compute_effective_delivery_timeout_ms(
-                    None,
+                    subscriber_subgroup_delivery_timeout_ms,
                     publisher_subgroup_delivery_timeout_ms,
                 ),
                 subgroup_overrides: HashMap::new(),

@@ -100,6 +100,36 @@ pub fn extract_range_filters(parameters: &MessageParameters) -> SubscriptionRang
     }
 }
 
+/// SUBSCRIBE_TRACKS 由来の PUBLISH に引き継ぐ初期購読パラメータを求める
+///
+/// draft-ietf-moq-transport-23 §3.6.2 (Parameters on SUBSCRIBE_TRACKS): AUTHORIZATION_TOKEN と
+/// TRACK_PROPERTY_FILTER 以外の SUBSCRIBE_TRACKS のパラメータを、結果として送る PUBLISH の
+/// 初期購読パラメータとして使う。PUBLISH の許可パラメータに型が現れる場合は PUBLISH の値を
+/// 優先し、PUBLISH で表現できない Range Filters は SUBSCRIBE_TRACKS から引き継ぐ。
+/// 対応する TrackSubscription がない場合は PUBLISH 自体の値だけを使う。
+pub fn initial_subscription_values(
+    parameters: &MessageParameters,
+    subscribe_tracks_parameters: Option<&MessageParameters>,
+) -> (Option<u64>, Option<u64>, SubscriptionRangeFilters) {
+    let Some(subscribe_tracks_parameters) = subscribe_tracks_parameters else {
+        // 対応する SUBSCRIBE_TRACKS がない PUBLISH は従来どおり timeout Parameters を
+        // 保持せず、Range Filters も空のままにする (既存挙動を変えない)。
+        return (None, None, SubscriptionRangeFilters::default());
+    };
+    let object_delivery_timeout = parameters
+        .object_delivery_timeout()
+        .or_else(|| subscribe_tracks_parameters.object_delivery_timeout());
+    let subgroup_delivery_timeout = parameters
+        .subgroup_delivery_timeout()
+        .or_else(|| subscribe_tracks_parameters.subgroup_delivery_timeout());
+    let range_filters = extract_range_filters(subscribe_tracks_parameters);
+    (
+        object_delivery_timeout,
+        subgroup_delivery_timeout,
+        range_filters,
+    )
+}
+
 /// 適用済みの Range Filter に、パラメータに現れた型だけを反映する
 ///
 /// draft-ietf-moq-transport-23 §3.3.2 (Range Filters): "In REQUEST_UPDATE, Length of 0

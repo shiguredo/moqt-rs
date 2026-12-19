@@ -1,7 +1,7 @@
 # SUBSCRIBE_TRACKS 由来の PUBLISH に初期購読パラメータを引き継ぐ
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: {YYYY-MM-DD}
 
@@ -26,12 +26,15 @@ Property、subscriber が Message Parameter で timeout を伝え、両方が非
 
 ## 設計方針
 
-- `SUBSCRIBE_TRACKS_ID` が存在し、対応する local の `TrackSubscription` がある場合、その要求のパラメータから購読の初期値として引き継ぐべき値を取り出す。
+- `SUBSCRIBE_TRACKS_ID` が存在し、対応する local の `TrackSubscription` がある場合、その要求のパラメータから購読の初期値として引き継ぐべき値を取り出す。送信側では自側が `TrackRole::Publisher`、受信側では自側が `TrackRole::Subscriber` の TrackSubscription だけを対象にする。role が一致しない場合は通常の PUBLISH として扱い、初期値を適用しない。
+- SUBSCRIBE_TRACKS のパラメータのうち AUTHORIZATION_TOKEN と TRACK_PROPERTY_FILTER を除く PUBLISH 許可パラメータは、アプリが明示した PUBLISH の値を優先し、PUBLISH で省略されたものを SUBSCRIBE_TRACKS から補って PUBLISH の wire に載せる。
+  これには PAUSED、SUBSCRIBER_PRIORITY、LOCATION_FILTER、GROUP_ORDER、timeout、FILL_PARAMETERS が含まれる。
+  送受信とも、補完後の PUBLISH パラメータを既存の PUBLISH 処理へ渡す。
 - OBJECT_DELIVERY_TIMEOUT と SUBGROUP_DELIVERY_TIMEOUT は、subscriber 側の値として `Subscription` の delivery timeout 状態に保持する。publisher 側は Track Property とその subscriber timeout の小さい方を使う既存の計算に乗せる。
-- Range Filters は、PUBLISH 自体には載らないため、SUBSCRIBE_TRACKS のパラメータから抽出して `Subscription::range_filters` の初期値にする。
+- Range Filters は、PUBLISH 自体には載らないため、SUBSCRIBE_TRACKS のパラメータから抽出して `Subscription::range_filters` の初期値にする。送信側の購読でも同じ値を持ち、Object 送信時の通過判定に使う。
 - PUBLISH に同じ種別のパラメータが含まれる場合、draft に矛盾時の優先規則はない。実装方針として、実際の PUBLISH に含まれる値を優先し、PUBLISH に表現できない Range Filters と、PUBLISH で省略された初期値だけを SUBSCRIBE_TRACKS から補う。この優先順位をテストで固定する。
 - 対応する SUBSCRIBE_TRACKS が無い PUBLISH の既存挙動は変えない。
-- `SUBSCRIBE_TRACKS` の `PAUSED`、`SUBSCRIBER_PRIORITY`、`LOCATION_FILTER`、`GROUP_ORDER` は既存の PUBLISH のパラメータ処理と重複するため、二重適用や上書きの順序をテストで固定する。
+- `SUBSCRIBE_TRACKS` の `PAUSED`、`SUBSCRIBER_PRIORITY`、`LOCATION_FILTER`、`GROUP_ORDER` は PUBLISH の明示値があればそちらを優先し、PUBLISH で省略された場合だけ初期値として補う。LOCATION_FILTER は最も最終の LARGEST_OBJECT で解決する。二重適用や上書きの順序をテストで固定する。
 
 ## 完了条件
 
@@ -41,7 +44,9 @@ Property、subscriber が Message Parameter で timeout を伝え、両方が非
 - publisher 側の購読にも、対応する SUBSCRIBE_TRACKS の Range Filters が保持され、Object を送信するときにそのフィルタで通過判定されること。
 - PUBLISH の値と SUBSCRIBE_TRACKS の値が異なる場合に、PUBLISH の値が優先されること。
 - SUBSCRIBE_TRACKS_ID が無い PUBLISH と、対応する要求が無い PUBLISH の挙動が変わらないこと。
-- 上記の送信側と受信側のテストがあること。
+- PUBLISH の wire に、PUBLISH で省略された SUBSCRIBE_TRACKS の初期パラメータ (timeout、LOCATION_FILTER など) が載ること。Range Filters は PUBLISH に載せず、購読のローカル状態にだけ引き継ぐこと。
+- 自側が Publisher/Subscriber でない TrackSubscription を指す PUBLISH では、初期パラメータを適用しないこと。
+- 上記の送信側と受信側のテストがあること。SUBSCRIBE_TRACKS の Range Filters を満たす Object が通り、満たさない Object が拒否されること、対応する要求がない PUBLISH で timeout と Range Filters が従来どおり空になること、PUBLISH の timeout が SUBSCRIBE_TRACKS より優先されることを含める。
 - コメントと doc を新しい扱いに合わせて更新すること。
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` が通ること。
 
