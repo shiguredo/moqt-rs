@@ -1611,6 +1611,51 @@ fn subscribe_tracks_include_properties_zero_keeps_publish_msf_compression() {
         subscription.peer_track_properties.find_varint(0x02),
         None,
         "MSF_COMPRESSION 以外の Track Property は空化されること"
+    ); // 受信側が PUBLISH_OK を返し、送信側で Object Property の MSF_COMPRESSION との
+    // 併用を拒否できるようにする。
+    client
+        .send_request_ok(
+            publish_rid,
+            MessageParameters::new(),
+            TrackProperties::new(),
+        )
+        .expect("PUBLISH_OK を送信できること");
+    let (_, ok_msg) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(publish_rid, ok_msg)
+        .expect("PUBLISH_OK を受理できること");
+    let stream = DataStreamId(901);
+    let header = shiguredo_moqt::stream::subgroup::SubgroupHeader {
+        track_alias: 10,
+        group_id: 0,
+        subgroup_id: shiguredo_moqt::stream::subgroup::SubgroupIdMode::Explicit(0),
+        publisher_priority: Some(128),
+        has_properties: true,
+        end_of_group: false,
+        first_object: false,
+    };
+    server
+        .send_subgroup_header(stream, publish_rid, &header)
+        .expect("PUBLISH の subgroup を開けること");
+    let mut object_properties = shiguredo_moqt::object_properties::ObjectProperties::new();
+    object_properties.push(shiguredo_moqt::object_properties::ObjectProperty {
+        prop_type: PROP_MSF_COMPRESSION,
+        value: shiguredo_moqt::object_properties::ObjectPropertyValue::VarInt(1),
+    });
+    let mut encoded = Vec::new();
+    object_properties
+        .encode(&mut encoded)
+        .expect("Object Properties を encode できること");
+    let err = server
+        .send_subgroup_object(stream, 0, Some(&encoded))
+        .expect_err("Track Property と Object Property の MSF_COMPRESSION 併用は拒否されること");
+    assert!(
+        matches!(
+            err,
+            shiguredo_moqt::session::types::SendRequestError::Session(ref e)
+                if e.reason == "track and object MSF_COMPRESSION are both set"
+        ),
+        "併用を拒否する既存エラーが返ること: {err:?}"
     );
 }
 
@@ -2882,4 +2927,144 @@ fn receive_publish_without_subscribe_tracks_keeps_legacy_timeout_and_filters() {
         sub.range_filters.is_empty(),
         "SUBSCRIBE_TRACKS_ID がない場合は Range Filters を保持しないこと"
     );
+}
+
+/// MSF_COMPRESSION の Track Property を持つ PUBLISH は Object Property との併用を拒否する
+#[test]
+fn publish_with_msf_compression_rejects_object_property_compression() {
+    use shiguredo_moqt::object_properties::{
+        ObjectProperties, ObjectProperty, ObjectPropertyValue,
+    };
+    use shiguredo_moqt::track_properties::{
+        PROP_MSF_COMPRESSION, TrackProperty, TrackPropertyValue,
+    };
+
+    let (mut client, mut server) = establish_pair();
+    let mut properties = TrackProperties::new();
+    properties.push(TrackProperty {
+        prop_type: PROP_MSF_COMPRESSION,
+        value: TrackPropertyValue::VarInt(1),
+    });
+    let publish_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            10,
+            MessageParameters::new(),
+            properties,
+        )
+        .expect("MSF_COMPRESSION 付き PUBLISH を送信できること");
+    let (_, publish) = take_send_request(&mut server);
+    client
+        .recv_request(publish)
+        .expect("PUBLISH を受理できること");
+    client
+        .send_request_ok(
+            publish_rid,
+            MessageParameters::new(),
+            TrackProperties::new(),
+        )
+        .expect("PUBLISH_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(publish_rid, ok)
+        .expect("PUBLISH_OK を受理できること");
+
+    let stream = DataStreamId(902);
+    let header = shiguredo_moqt::stream::subgroup::SubgroupHeader {
+        track_alias: 10,
+        group_id: 0,
+        subgroup_id: shiguredo_moqt::stream::subgroup::SubgroupIdMode::Explicit(0),
+        publisher_priority: Some(128),
+        has_properties: true,
+        end_of_group: false,
+        first_object: false,
+    };
+    server
+        .send_subgroup_header(stream, publish_rid, &header)
+        .expect("PUBLISH の subgroup を開けること");
+    server
+        .send_subgroup_object(stream, 0, None)
+        .expect("Object Property を持たない Object は送信できること");
+    let mut object_properties = ObjectProperties::new();
+    object_properties.push(ObjectProperty {
+        prop_type: PROP_MSF_COMPRESSION,
+        value: ObjectPropertyValue::VarInt(1),
+    });
+    let mut encoded = Vec::new();
+    object_properties
+        .encode(&mut encoded)
+        .expect("Object Properties を encode できること");
+    let err = server
+        .send_subgroup_object(stream, 1, Some(&encoded))
+        .expect_err("MSF_COMPRESSION の併用は拒否されること");
+    assert!(
+        matches!(
+            err,
+            shiguredo_moqt::session::types::SendRequestError::Session(ref e)
+                if e.reason == "track and object MSF_COMPRESSION are both set"
+        ),
+        "既存の併用エラーが返ること: {err:?}"
+    );
+}
+
+/// MSF_COMPRESSION の Track Property がない PUBLISH では Object Property を送信できる
+#[test]
+fn publish_without_msf_compression_allows_object_property_compression() {
+    use shiguredo_moqt::object_properties::{
+        ObjectProperties, ObjectProperty, ObjectPropertyValue,
+    };
+    use shiguredo_moqt::track_properties::PROP_MSF_COMPRESSION;
+
+    let (mut client, mut server) = establish_pair();
+    let publish_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            10,
+            MessageParameters::new(),
+            TrackProperties::new(),
+        )
+        .expect("MSF_COMPRESSION なしの PUBLISH を送信できること");
+    let (_, publish) = take_send_request(&mut server);
+    client
+        .recv_request(publish)
+        .expect("PUBLISH を受理できること");
+    client
+        .send_request_ok(
+            publish_rid,
+            MessageParameters::new(),
+            TrackProperties::new(),
+        )
+        .expect("PUBLISH_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(publish_rid, ok)
+        .expect("PUBLISH_OK を受理できること");
+
+    let stream = DataStreamId(903);
+    let header = shiguredo_moqt::stream::subgroup::SubgroupHeader {
+        track_alias: 10,
+        group_id: 0,
+        subgroup_id: shiguredo_moqt::stream::subgroup::SubgroupIdMode::Explicit(0),
+        publisher_priority: Some(128),
+        has_properties: true,
+        end_of_group: false,
+        first_object: false,
+    };
+    server
+        .send_subgroup_header(stream, publish_rid, &header)
+        .expect("PUBLISH の subgroup を開けること");
+    let mut object_properties = ObjectProperties::new();
+    object_properties.push(ObjectProperty {
+        prop_type: PROP_MSF_COMPRESSION,
+        value: ObjectPropertyValue::VarInt(1),
+    });
+    let mut encoded = Vec::new();
+    object_properties
+        .encode(&mut encoded)
+        .expect("Object Properties を encode できること");
+    server
+        .send_subgroup_object(stream, 0, Some(&encoded))
+        .expect("Track Property がなければ Object Property を送信できること");
 }

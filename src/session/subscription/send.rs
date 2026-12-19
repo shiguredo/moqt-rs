@@ -646,6 +646,10 @@ impl Session {
             track_properties =
                 crate::session::compression::retain_msf_compression(&track_properties);
         }
+        // draft-ietf-moq-msf-02 §12.1.1 (MSF_COMPRESSION Track Property): PUBLISH で
+        // 送る MSF_COMPRESSION を記録し、同じ購読で Object Property との併用を検出する。
+        // INCLUDE_PROPERTIES=0 で空化した後でも、wire に残る MSF_COMPRESSION を記録する。
+        self.record_local_msf_compression(request_id, &track_properties);
         let msg = ControlMessage::Publish(Publish {
             request_id,
             track_namespace,

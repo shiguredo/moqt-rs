@@ -1,7 +1,7 @@
 # PUBLISH で MSF_COMPRESSION を記録し Object Property との併用を拒否する
 
 - Created: 2026-12-19
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-19
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: {YYYY-MM-DD}
 
