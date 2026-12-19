@@ -486,6 +486,19 @@ pub struct Session {
     pub(super) namespace_subscriptions: HashMap<u64, NamespaceSubscription>,
     /// SUBSCRIBE_TRACKS の管理 (draft-ietf-moq-transport-23 §9.17)
     pub(super) track_subscriptions: HashMap<u64, TrackSubscription>,
+    /// SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS の未応答 REQUEST_UPDATE ごとの prefix 確定待ち
+    ///
+    /// draft-ietf-moq-transport-23 §9.5.2 (Updating Namespace Subscriptions): prefix 更新は
+    /// REQUEST_UPDATE_OK を受け取るまで適用しない。各要素の `Option` が `None` の更新は
+    /// prefix を変更しない REQUEST_UPDATE を表し、REQUEST_UPDATE_OK と送信順の対応を保つ。
+    /// request が終端したときに破棄する。
+    pub(super) pending_prefix_updates: HashMap<u64, VecDeque<Option<TrackNamespace>>>,
+    /// SUBSCRIBE_TRACKS の prefix 更新で置換された旧 prefix の履歴
+    ///
+    /// draft-ietf-moq-transport-23 §9.5.2 は prefix 更新後も既存 subscription に影響しないと
+    /// 定める。PUBLISH は REQUEST_UPDATE_OK と別の bidi stream で届くため、旧 prefix の
+    /// PUBLISH を照合する目的だけで保持し、TrackSubscription の終端や forget で破棄する。
+    pub(super) track_prefix_history: HashMap<u64, Vec<TrackNamespace>>,
     pub(super) data_streams: DataStreamState,
     /// peer の REQUEST_ERROR で終端した fetch の request ID を、遅延 data stream の許容対象として
     /// 保持する集合
@@ -823,6 +836,8 @@ impl Session {
             publish_namespaces: HashMap::new(),
             namespace_subscriptions: HashMap::new(),
             track_subscriptions: HashMap::new(),
+            pending_prefix_updates: HashMap::new(),
+            track_prefix_history: HashMap::new(),
             data_streams: DataStreamState {
                 incoming: HashMap::new(),
                 outgoing: HashMap::new(),
@@ -2754,13 +2769,51 @@ impl Session {
         self.incoming_request_updates.remove(&request_id);
     }
 
+    /// SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS の確定待ち prefix を送信順に積む
+    ///
+    /// `prefix` が `None` の更新も 1 件として積み、REQUEST_UPDATE_OK との対応を保つ。
+    pub(super) fn push_pending_prefix_update(
+        &mut self,
+        request_id: u64,
+        prefix: Option<TrackNamespace>,
+    ) {
+        self.pending_prefix_updates
+            .entry(request_id)
+            .or_default()
+            .push_back(prefix);
+    }
+
+    /// 確定待ち prefix の先頭を 1 件取り出す
+    ///
+    /// REQUEST_UPDATE_OK を 1 通受信するごとに呼ぶ。キューが空になったら entry を除去する。
+    pub(super) fn pop_pending_prefix_update(
+        &mut self,
+        request_id: u64,
+    ) -> Option<Option<TrackNamespace>> {
+        let queue = self.pending_prefix_updates.get_mut(&request_id)?;
+        let front = queue.pop_front();
+        if queue.is_empty() {
+            self.pending_prefix_updates.remove(&request_id);
+        }
+        front
+    }
+
+    /// SUBSCRIBE_TRACKS の置換前 prefix を PUBLISH 照合用の履歴へ追加する
+    pub(super) fn push_track_prefix_history(&mut self, request_id: u64, prefix: TrackNamespace) {
+        let history = self.track_prefix_history.entry(request_id).or_default();
+        if !history.contains(&prefix) {
+            history.push(prefix);
+        }
+    }
+
     /// request の終端時に REQUEST_UPDATE の未応答キューとクレジット会計を解放する
     ///
     /// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE): 受信した REQUEST_UPDATE は受信順に
     /// 保持され、更新ごとに 1 つの応答が必要である。request stream が cancel されたとき
     /// (§6.4.2.3 (Request Cancellation and Rejection)) と、両方向の FIN で request が完了した
     /// とき (§6.4.2.2 (Graceful Request Stream Closure)) は、以後の応答が意味を持たないため、
-    /// 適用待ちの更新と MAX_REQUEST_UPDATES (§9.1.7) のクレジットを解放する。
+    /// 適用待ちの更新と MAX_REQUEST_UPDATES (§9.1.7) のクレジットを解放する。namespace 系
+    /// request の確定待ち prefix と PUBLISH 照合用の履歴も同時に破棄する。
     ///
     /// 片方向の FIN を受けただけで request を維持する経路 (responder が応答を送る前など) では
     /// 呼ばないこと。未応答の更新とクレジットを保持し、必要な応答を順に返す必要がある。
@@ -2772,6 +2825,8 @@ impl Session {
         if let Some(subscription) = self.subscriptions.get_mut(&request_id) {
             subscription.pending_update_params.clear();
         }
+        self.pending_prefix_updates.remove(&request_id);
+        self.track_prefix_history.remove(&request_id);
         self.remove_request_update_credit_entries(request_id);
     }
 

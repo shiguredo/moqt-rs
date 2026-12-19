@@ -19,6 +19,9 @@ use shiguredo_moqt::message_parameter::{
 use shiguredo_moqt::session::types::{NamespaceRequestState, SendRequestError, SessionEvent};
 use shiguredo_moqt::track_properties::{TrackProperty, TrackPropertyValue};
 
+#[path = "namespace/prefix_update.rs"]
+mod prefix_update;
+
 /// パラメータ 1 個を追加した空の `MessageParameters` を作る
 fn params_with(param_type: u64, value: MessageParameterValue) -> MessageParameters {
     let mut parameters = MessageParameters::new();
@@ -390,8 +393,16 @@ fn request_update_prefix_ends_non_matching_namespace() {
     client
         .recv_stream_message(rid, namespace)
         .expect("NAMESPACE を受理できること");
+    server
+        .send_namespace(rid, ns(&[b"mic", b"cam"]), MessageParameters::new())
+        .expect("新しい prefix に一致する NAMESPACE を送信できること");
+    let (_, matching_namespace) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, matching_namespace)
+        .expect("新しい prefix に一致する NAMESPACE を受理できること");
+    drain_events(&mut client);
 
-    // 新しい prefix に一致しない namespace は暗黙の NAMESPACE_DONE になる
+    // 送信直後は prefix を適用せず、REQUEST_UPDATE_OK を待つ
     client
         .send_request_update(
             rid,
@@ -403,12 +414,29 @@ fn request_update_prefix_ends_non_matching_namespace() {
         .expect("REQUEST_UPDATE を送信できること");
     let events = drain_events(&mut client);
     assert!(
-        events.iter().any(|event| matches!(
+        !events.iter().any(|event| matches!(
             event,
             SessionEvent::NamespaceDoneReceived { request_id, track_namespace }
                 if *request_id == rid && track_namespace == &ns(&[b"live", b"cam"])
         )),
-        "新しい prefix に一致しない namespace の NamespaceDoneReceived: {events:?}"
+        "REQUEST_UPDATE_OK 前は暗黙の NamespaceDoneReceived を発行しない: {events:?}"
+    );
+    assert_eq!(
+        client
+            .namespace_subscription(rid)
+            .expect("購読が登録されていること")
+            .track_namespace,
+        ns(&[b"live"]),
+        "REQUEST_UPDATE_OK 前は適用済み prefix が変わらないこと"
+    );
+    assert_eq!(
+        client
+            .namespace_subscription(rid)
+            .expect("購読が登録されていること")
+            .parameters
+            .track_namespace_prefix(),
+        Some(&ns(&[b"live", b"mic"])),
+        "parameters は送信した要求値を反映すること"
     );
 
     // peer は prefix を更新する
@@ -433,6 +461,55 @@ fn request_update_prefix_ends_non_matching_namespace() {
             .track_namespace,
         ns(&[b"live", b"mic"]),
         "publisher 側の prefix が更新されること"
+    );
+
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("REQUEST_UPDATE_OK を受理できること");
+    let events = drain_events(&mut client);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::NamespaceDoneReceived { request_id, track_namespace }
+                if *request_id == rid && track_namespace == &ns(&[b"live", b"cam"])
+        )),
+        "REQUEST_UPDATE_OK で新しい prefix に一致しない namespace の NamespaceDoneReceived: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                SessionEvent::NamespaceDoneReceived { request_id, track_namespace }
+                    if *request_id == rid && track_namespace == &ns(&[b"live", b"cam"])
+            ))
+            .count(),
+        1,
+        "終了対象の NamespaceDoneReceived は一度だけ発行されること: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            SessionEvent::NamespaceDoneReceived { request_id, track_namespace }
+                if *request_id == rid && track_namespace == &ns(&[b"live", b"mic", b"cam"])
+        )),
+        "新しい prefix に一致する namespace は終了しないこと: {events:?}"
+    );
+    assert!(
+        client
+            .namespace_subscription(rid)
+            .expect("購読が登録されていること")
+            .received_namespaces
+            .contains(ns(&[b"live", b"mic", b"cam"]).fields())
+    );
+    assert_eq!(
+        client
+            .namespace_subscription(rid)
+            .expect("購読が登録されていること")
+            .track_namespace,
+        ns(&[b"live", b"mic"]),
+        "REQUEST_UPDATE_OK 後に適用済み prefix が更新されること"
     );
 }
 
@@ -1004,6 +1081,14 @@ fn request_update_for_subscribe_tracks_accepts_paused() {
     client
         .recv_stream_message(rid, ack)
         .expect("REQUEST_UPDATE_OK を受理できること");
+    assert_eq!(
+        client
+            .track_subscription(rid)
+            .expect("購読が登録されていること")
+            .track_namespace,
+        ns(&[b"live"]),
+        "prefix を変更しない更新の OK では track_namespace が変わらないこと"
+    );
 }
 
 /// SUBSCRIBE_TRACKS の REQUEST_UPDATE で TRACK_PROPERTY_FILTER を受理すること

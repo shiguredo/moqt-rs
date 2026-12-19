@@ -101,3 +101,6 @@ pub mod types;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod prefix_update_tests;

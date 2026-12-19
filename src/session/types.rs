@@ -1119,9 +1119,16 @@ pub struct NamespaceSubscription {
     pub request_id: u64,
     /// 自側の役割 (requester は Subscriber、responder は Publisher)
     pub my_role: TrackRole,
-    /// 要求された namespace の prefix
+    /// 適用済みの namespace prefix
+    ///
+    /// 自側が requester (Subscriber) のときは REQUEST_UPDATE_OK で確定した prefix、
+    /// responder (Publisher) のときは受理した REQUEST_UPDATE を反映した prefix である。
+    /// requester 側では REQUEST_UPDATE_OK を待つ間も更新前の prefix を保つ。
     pub track_namespace: TrackNamespace,
     /// 要求のパラメータ (REQUEST_UPDATE で更新した prefix もここに反映する)
+    ///
+    /// 送信側は REQUEST_UPDATE の送信時に要求値を反映する。受信側は受理した
+    /// REQUEST_UPDATE の要求値を反映する。適用済みの prefix は `track_namespace` を参照する。
     pub parameters: MessageParameters,
     /// request の状態
     pub state: NamespaceRequestState,
@@ -1149,9 +1156,16 @@ pub struct TrackSubscription {
     pub request_id: u64,
     /// 自側の役割 (requester は Subscriber、responder は Publisher)
     pub my_role: TrackRole,
-    /// 要求された namespace の prefix
+    /// 適用済みの namespace prefix
+    ///
+    /// 自側が requester (Subscriber) のときは REQUEST_UPDATE_OK で確定した prefix、
+    /// responder (Publisher) のときは受理した REQUEST_UPDATE を反映した prefix である。
+    /// requester 側では REQUEST_UPDATE_OK を待つ間も更新前の prefix を保つ。
     pub track_namespace: TrackNamespace,
     /// 要求のパラメータ (REQUEST_UPDATE で更新した prefix もここに反映する)
+    ///
+    /// 送信側は REQUEST_UPDATE の送信時に要求値を反映する。受信側は受理した
+    /// REQUEST_UPDATE の要求値を反映する。適用済みの prefix は `track_namespace` を参照する。
     pub parameters: MessageParameters,
     /// request の状態
     pub state: NamespaceRequestState,

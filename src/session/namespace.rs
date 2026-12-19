@@ -498,10 +498,10 @@ impl Session {
     /// SUBSCRIBE_NAMESPACE の REQUEST_UPDATE を送信する (requester 側)
     ///
     /// draft-ietf-moq-transport-23 §9.5.2 (Updating Namespace Subscriptions): prefix を
-    /// 置き換える。REQUEST_OK を受ける前でも、以後の suffix 解決に使う prefix は新しい値へ
-    /// 切り替える (PAUSED と同じ楽観的な反映である)。新しい prefix に一致しなくなった
-    /// 広告済み namespace は、§9.5.2 が「REQUEST_OK は NAMESPACE_DONE を意味する」と定める
-    /// ため、`NamespaceDoneReceived` を発行して受信済み集合から除く。
+    /// 置き換える。prefix は REQUEST_UPDATE_OK を受信するまで適用せず、送信時は確定待ちに
+    /// 積むだけにして、suffix 解決には更新前の prefix を使う。新しい prefix に一致しなく
+    /// なった広告済み namespace の暗黙の `NamespaceDoneReceived` は、REQUEST_UPDATE_OK の
+    /// 受信時に発行する。`parameters` は要求したパラメータを送信時に反映する。
     pub(crate) fn send_update_for_namespace_subscription(
         &mut self,
         request_id: u64,
@@ -516,7 +516,6 @@ impl Session {
                 "application cannot update to a reserved namespace",
             ));
         }
-        let mut ended = Vec::new();
         {
             let entry = self
                 .namespace_subscriptions
@@ -541,39 +540,18 @@ impl Session {
             }
             entry.parameters.merge_from(parameters);
             entry.outstanding_updates = entry.outstanding_updates.saturating_add(1);
-            if let Some(prefix) = new_prefix {
-                entry.track_namespace = prefix.clone();
-                let mut still_advertised = alloc::collections::BTreeSet::new();
-                for fields in core::mem::take(&mut entry.received_namespaces) {
-                    if fields.starts_with(prefix.fields()) {
-                        still_advertised.insert(fields);
-                    } else {
-                        ended.push(fields);
-                    }
-                }
-                entry.received_namespaces = still_advertised;
-            }
         }
-        for fields in ended {
-            let track_namespace = TrackNamespace::new(fields).map_err(|_| {
-                crate::session::types::SessionError::new(
-                    SESSION_INVALID_TRACK_NAMESPACE,
-                    "advertised namespace does not form a valid Track Namespace",
-                )
-            })?;
-            self.events.push_back(SessionEvent::NamespaceDoneReceived {
-                request_id,
-                track_namespace,
-            });
-        }
+        self.push_pending_prefix_update(request_id, new_prefix);
         Ok(())
     }
 
     /// SUBSCRIBE_TRACKS の REQUEST_UPDATE を送信する (requester 側)
     ///
-    /// draft-ietf-moq-transport-23 §9.5.2: prefix の更新は既存の subscription に影響しない。
-    /// 送受信済み track の記録は完全な Track Namespace で保持しているため、prefix を変えても
-    /// 重複 PUBLISH / PUBLISH_SKIPPED の判定は維持される。
+    /// draft-ietf-moq-transport-23 §9.5.2: prefix は REQUEST_UPDATE_OK を受信するまで適用
+    /// せず、送信時は確定待ちに積むだけにする。PUBLISH は別の bidi stream で届くため、
+    /// 照合には適用済み prefix と確定待ち prefix、置換前 prefix の履歴を使う。送受信済み track の
+    /// 記録は完全な Track Namespace で保持しているため、prefix を変えても重複 PUBLISH /
+    /// PUBLISH_SKIPPED の判定は維持される。
     pub(crate) fn send_update_for_track_subscription(
         &mut self,
         request_id: u64,
@@ -588,32 +566,32 @@ impl Session {
                 "application cannot update to a reserved namespace",
             ));
         }
-        let entry = self
-            .track_subscriptions
-            .get_mut(&request_id)
-            .ok_or_else(|| {
-                crate::session::types::SessionError::new(
+        {
+            let entry = self
+                .track_subscriptions
+                .get_mut(&request_id)
+                .ok_or_else(|| {
+                    crate::session::types::SessionError::new(
+                        SESSION_PROTOCOL_VIOLATION,
+                        "SUBSCRIBE_TRACKS not found for send_request_update",
+                    )
+                })?;
+            if entry.my_role != TrackRole::Subscriber {
+                return Err(crate::session::types::SessionError::new(
                     SESSION_PROTOCOL_VIOLATION,
-                    "SUBSCRIBE_TRACKS not found for send_request_update",
-                )
-            })?;
-        if entry.my_role != TrackRole::Subscriber {
-            return Err(crate::session::types::SessionError::new(
-                SESSION_PROTOCOL_VIOLATION,
-                "REQUEST_UPDATE for SUBSCRIBE_TRACKS can only be sent by the requester side",
-            ));
+                    "REQUEST_UPDATE for SUBSCRIBE_TRACKS can only be sent by the requester side",
+                ));
+            }
+            if entry.state != NamespaceRequestState::Established {
+                return Err(crate::session::types::SessionError::new(
+                    SESSION_PROTOCOL_VIOLATION,
+                    "REQUEST_UPDATE requires an established SUBSCRIBE_TRACKS",
+                ));
+            }
+            entry.parameters.merge_from(parameters);
+            entry.outstanding_updates = entry.outstanding_updates.saturating_add(1);
         }
-        if entry.state != NamespaceRequestState::Established {
-            return Err(crate::session::types::SessionError::new(
-                SESSION_PROTOCOL_VIOLATION,
-                "REQUEST_UPDATE requires an established SUBSCRIBE_TRACKS",
-            ));
-        }
-        entry.parameters.merge_from(parameters);
-        entry.outstanding_updates = entry.outstanding_updates.saturating_add(1);
-        if let Some(prefix) = new_prefix {
-            entry.track_namespace = prefix;
-        }
+        self.push_pending_prefix_update(request_id, new_prefix);
         Ok(())
     }
 
@@ -1234,27 +1212,39 @@ impl Session {
     /// SUBSCRIBE_NAMESPACE の REQUEST_OK を反映する
     ///
     /// `is_update` の意味は [`Self::handle_ok_for_publish_namespace`] と同じである。
+    /// REQUEST_UPDATE_OK の場合は確定待ちの先頭を消費し、先頭が prefix 更新なら適用して、
+    /// 新しい prefix に一致しなくなった広告済み namespace の暗黙の NAMESPACE_DONE を発行する。
     pub(crate) fn handle_ok_for_subscribe_namespace(
         &mut self,
         request_id: u64,
         is_update: bool,
     ) -> Result<(), crate::session::types::SessionError> {
-        let entry = self
-            .namespace_subscriptions
-            .get_mut(&request_id)
-            .ok_or_else(|| {
-                crate::session::types::SessionError::new(
+        {
+            let entry = self
+                .namespace_subscriptions
+                .get_mut(&request_id)
+                .ok_or_else(|| {
+                    crate::session::types::SessionError::new(
+                        SESSION_UNEXPECTED_MESSAGE,
+                        "REQUEST_OK received for unknown SUBSCRIBE_NAMESPACE",
+                    )
+                })?;
+            if entry.my_role != TrackRole::Subscriber {
+                return Err(crate::session::types::SessionError::new(
                     SESSION_UNEXPECTED_MESSAGE,
-                    "REQUEST_OK received for unknown SUBSCRIBE_NAMESPACE",
-                )
-            })?;
-        if entry.my_role != TrackRole::Subscriber {
-            return Err(crate::session::types::SessionError::new(
-                SESSION_UNEXPECTED_MESSAGE,
-                "REQUEST_OK for SUBSCRIBE_NAMESPACE received by the responder side",
-            ));
-        }
-        if is_update {
+                    "REQUEST_OK for SUBSCRIBE_NAMESPACE received by the responder side",
+                ));
+            }
+            if !is_update {
+                if entry.state != NamespaceRequestState::Pending {
+                    return Err(crate::session::types::SessionError::new(
+                        SESSION_UNEXPECTED_MESSAGE,
+                        "REQUEST_OK received for a SUBSCRIBE_NAMESPACE that is not pending",
+                    ));
+                }
+                entry.state = NamespaceRequestState::Established;
+                return Ok(());
+            }
             if entry.state != NamespaceRequestState::Established {
                 return Err(crate::session::types::SessionError::new(
                     SESSION_UNEXPECTED_MESSAGE,
@@ -1262,42 +1252,78 @@ impl Session {
                 ));
             }
             entry.outstanding_updates = entry.outstanding_updates.saturating_sub(1);
+        }
+        let Some(Some(prefix)) = self.pop_pending_prefix_update(request_id) else {
             return Ok(());
+        };
+        let mut ended = Vec::new();
+        {
+            let entry = self
+                .namespace_subscriptions
+                .get_mut(&request_id)
+                .expect("validated SUBSCRIBE_NAMESPACE must exist");
+            entry.track_namespace = prefix;
+            let mut still_advertised = alloc::collections::BTreeSet::new();
+            for fields in core::mem::take(&mut entry.received_namespaces) {
+                if fields.starts_with(entry.track_namespace.fields()) {
+                    still_advertised.insert(fields);
+                } else {
+                    ended.push(fields);
+                }
+            }
+            entry.received_namespaces = still_advertised;
         }
-        if entry.state != NamespaceRequestState::Pending {
-            return Err(crate::session::types::SessionError::new(
-                SESSION_UNEXPECTED_MESSAGE,
-                "REQUEST_OK received for a SUBSCRIBE_NAMESPACE that is not pending",
-            ));
+        for fields in ended {
+            let track_namespace = TrackNamespace::new(fields).map_err(|_| {
+                crate::session::types::SessionError::new(
+                    SESSION_INVALID_TRACK_NAMESPACE,
+                    "advertised namespace does not form a valid Track Namespace",
+                )
+            })?;
+            self.events.push_back(SessionEvent::NamespaceDoneReceived {
+                request_id,
+                track_namespace,
+            });
         }
-        entry.state = NamespaceRequestState::Established;
         Ok(())
     }
 
     /// SUBSCRIBE_TRACKS の REQUEST_OK を反映する
     ///
     /// `is_update` の意味は [`Self::handle_ok_for_publish_namespace`] と同じである。
+    /// REQUEST_UPDATE_OK の場合は確定待ちの先頭を消費し、先頭が prefix 更新なら適用して、
+    /// 置換前の prefix を PUBLISH 照合用の履歴へ追加する。
     pub(crate) fn handle_ok_for_subscribe_tracks(
         &mut self,
         request_id: u64,
         is_update: bool,
     ) -> Result<(), crate::session::types::SessionError> {
-        let entry = self
-            .track_subscriptions
-            .get_mut(&request_id)
-            .ok_or_else(|| {
-                crate::session::types::SessionError::new(
+        {
+            let entry = self
+                .track_subscriptions
+                .get_mut(&request_id)
+                .ok_or_else(|| {
+                    crate::session::types::SessionError::new(
+                        SESSION_UNEXPECTED_MESSAGE,
+                        "REQUEST_OK received for unknown SUBSCRIBE_TRACKS",
+                    )
+                })?;
+            if entry.my_role != TrackRole::Subscriber {
+                return Err(crate::session::types::SessionError::new(
                     SESSION_UNEXPECTED_MESSAGE,
-                    "REQUEST_OK received for unknown SUBSCRIBE_TRACKS",
-                )
-            })?;
-        if entry.my_role != TrackRole::Subscriber {
-            return Err(crate::session::types::SessionError::new(
-                SESSION_UNEXPECTED_MESSAGE,
-                "REQUEST_OK for SUBSCRIBE_TRACKS received by the responder side",
-            ));
-        }
-        if is_update {
+                    "REQUEST_OK for SUBSCRIBE_TRACKS received by the responder side",
+                ));
+            }
+            if !is_update {
+                if entry.state != NamespaceRequestState::Pending {
+                    return Err(crate::session::types::SessionError::new(
+                        SESSION_UNEXPECTED_MESSAGE,
+                        "REQUEST_OK received for a SUBSCRIBE_TRACKS that is not pending",
+                    ));
+                }
+                entry.state = NamespaceRequestState::Established;
+                return Ok(());
+            }
             if entry.state != NamespaceRequestState::Established {
                 return Err(crate::session::types::SessionError::new(
                     SESSION_UNEXPECTED_MESSAGE,
@@ -1305,15 +1331,18 @@ impl Session {
                 ));
             }
             entry.outstanding_updates = entry.outstanding_updates.saturating_sub(1);
+        }
+        let Some(Some(prefix)) = self.pop_pending_prefix_update(request_id) else {
             return Ok(());
-        }
-        if entry.state != NamespaceRequestState::Pending {
-            return Err(crate::session::types::SessionError::new(
-                SESSION_UNEXPECTED_MESSAGE,
-                "REQUEST_OK received for a SUBSCRIBE_TRACKS that is not pending",
-            ));
-        }
-        entry.state = NamespaceRequestState::Established;
+        };
+        let replaced = {
+            let entry = self
+                .track_subscriptions
+                .get_mut(&request_id)
+                .expect("validated SUBSCRIBE_TRACKS must exist");
+            core::mem::replace(&mut entry.track_namespace, prefix)
+        };
+        self.push_track_prefix_history(request_id, replaced);
         Ok(())
     }
 
@@ -1340,16 +1369,19 @@ impl Session {
         &mut self,
         request_id: u64,
     ) -> Result<(), crate::session::types::SessionError> {
-        let entry = self
-            .namespace_subscriptions
-            .get_mut(&request_id)
-            .ok_or_else(|| {
-                crate::session::types::SessionError::new(
-                    SESSION_UNEXPECTED_MESSAGE,
-                    "REQUEST_ERROR received for unknown SUBSCRIBE_NAMESPACE",
-                )
-            })?;
-        entry.state = NamespaceRequestState::Terminated;
+        {
+            let entry = self
+                .namespace_subscriptions
+                .get_mut(&request_id)
+                .ok_or_else(|| {
+                    crate::session::types::SessionError::new(
+                        SESSION_UNEXPECTED_MESSAGE,
+                        "REQUEST_ERROR received for unknown SUBSCRIBE_NAMESPACE",
+                    )
+                })?;
+            entry.state = NamespaceRequestState::Terminated;
+        }
+        self.release_request_update_state(request_id);
         Ok(())
     }
 
@@ -1358,16 +1390,19 @@ impl Session {
         &mut self,
         request_id: u64,
     ) -> Result<(), crate::session::types::SessionError> {
-        let entry = self
-            .track_subscriptions
-            .get_mut(&request_id)
-            .ok_or_else(|| {
-                crate::session::types::SessionError::new(
-                    SESSION_UNEXPECTED_MESSAGE,
-                    "REQUEST_ERROR received for unknown SUBSCRIBE_TRACKS",
-                )
-            })?;
-        entry.state = NamespaceRequestState::Terminated;
+        {
+            let entry = self
+                .track_subscriptions
+                .get_mut(&request_id)
+                .ok_or_else(|| {
+                    crate::session::types::SessionError::new(
+                        SESSION_UNEXPECTED_MESSAGE,
+                        "REQUEST_ERROR received for unknown SUBSCRIBE_TRACKS",
+                    )
+                })?;
+            entry.state = NamespaceRequestState::Terminated;
+        }
+        self.release_request_update_state(request_id);
         Ok(())
     }
 
@@ -1546,23 +1581,41 @@ impl Session {
         let Some(request_id) = parameters.subscribe_tracks_id() else {
             return Ok(());
         };
-        let Some(entry) = self.track_subscriptions.get_mut(&request_id) else {
+        let Some(entry) = self.track_subscriptions.get(&request_id) else {
             // 要求を回収済み、または要求を送っていない PUBLISH は受理する
             return Ok(());
         };
-        if entry.my_role != TrackRole::Subscriber {
+        if entry.my_role != TrackRole::Subscriber
+            || entry.state == NamespaceRequestState::Terminated
+        {
             return Ok(());
         }
         // 要求の prefix で始まらない namespace の PUBLISH は、その SUBSCRIBE_TRACKS の
-        // 結果ではない (§3.6)
-        let prefix = entry.track_namespace.fields();
+        // 結果ではない (§3.6)。prefix 更新中は適用済み prefix に加えて、REQUEST_UPDATE_OK を
+        // 待つ確定待ち prefix と、置換前 prefix の履歴も照合対象にする (§9.5.2)。
         let fields = track_namespace.fields();
-        if !fields.starts_with(prefix) {
+        let mut matched = fields.starts_with(entry.track_namespace.fields());
+        if !matched && let Some(queue) = self.pending_prefix_updates.get(&request_id) {
+            matched = queue
+                .iter()
+                .flatten()
+                .any(|prefix| fields.starts_with(prefix.fields()));
+        }
+        if !matched && let Some(history) = self.track_prefix_history.get(&request_id) {
+            matched = history
+                .iter()
+                .any(|prefix| fields.starts_with(prefix.fields()));
+        }
+        if !matched {
             return Err(crate::session::types::SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "PUBLISH namespace does not match the SUBSCRIBE_TRACKS prefix",
             ));
         }
+        let entry = self
+            .track_subscriptions
+            .get_mut(&request_id)
+            .expect("checked above");
         let key = (fields.to_vec(), track_name.to_vec());
         if entry.received_skipped.contains(&key) {
             return Err(crate::session::types::SessionError::new(
@@ -1677,6 +1730,7 @@ impl Session {
                 alloc::collections::BTreeSet::new()
             }
         };
+        self.release_request_update_state(request_id);
         for fields in ended {
             let track_namespace = TrackNamespace::new(fields).map_err(|_| {
                 crate::session::types::SessionError::new(
@@ -1698,16 +1752,19 @@ impl Session {
         request_id: u64,
         end: RequestStreamEnd,
     ) -> Result<TerminationReason, crate::session::types::SessionError> {
-        let entry = self
-            .track_subscriptions
-            .get_mut(&request_id)
-            .ok_or_else(|| {
-                crate::session::types::SessionError::new(
-                    SESSION_PROTOCOL_VIOLATION,
-                    "request stream close for unknown SUBSCRIBE_TRACKS",
-                )
-            })?;
-        entry.state = NamespaceRequestState::Terminated;
+        {
+            let entry = self
+                .track_subscriptions
+                .get_mut(&request_id)
+                .ok_or_else(|| {
+                    crate::session::types::SessionError::new(
+                        SESSION_PROTOCOL_VIOLATION,
+                        "request stream close for unknown SUBSCRIBE_TRACKS",
+                    )
+                })?;
+            entry.state = NamespaceRequestState::Terminated;
+        }
+        self.release_request_update_state(request_id);
         Ok(terminationreason_from_end(end))
     }
 
@@ -1757,6 +1814,7 @@ impl Session {
                 "SUBSCRIBE_NAMESPACE not found for forget_namespace_subscription",
             ));
         }
+        self.release_request_update_state(request_id);
         self.request_streams.remove(&request_id);
         self.clear_control_message_deadline(request_id);
         Ok(())
@@ -1773,6 +1831,7 @@ impl Session {
                 "SUBSCRIBE_TRACKS not found for forget_track_subscription",
             ));
         }
+        self.release_request_update_state(request_id);
         self.request_streams.remove(&request_id);
         self.clear_control_message_deadline(request_id);
         Ok(())
