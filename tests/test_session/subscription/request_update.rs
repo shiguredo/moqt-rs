@@ -2546,14 +2546,17 @@ fn multiple_request_updates_are_coalesced() {
         Some(100)
     );
 
-    // send_request_ok で累積パラメータが subscription に適用される
-    server
-        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
-        .expect("テストフィクスチャの前提条件を満たす");
-    let (_, reqok) = take_send_on_stream(&mut server);
-    client
-        .recv_stream_message(rid, reqok)
-        .expect("テストフィクスチャの前提条件を満たす");
+    // send_request_ok で累積パラメータが subscription に適用される。
+    // 3 通の REQUEST_UPDATE に対する REQUEST_UPDATE_OK は 3 通返す MUST に従う。
+    for _ in 0..3 {
+        server
+            .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+            .expect("テストフィクスチャの前提条件を満たす");
+        let (_, reqok) = take_send_on_stream(&mut server);
+        client
+            .recv_stream_message(rid, reqok)
+            .expect("テストフィクスチャの前提条件を満たす");
+    }
 
     let sub = server
         .subscription(rid)
@@ -2948,9 +2951,27 @@ fn send_request_update_applies_valid_location_filter() {
         "正常な REQUEST_UPDATE で PAUSED=1 が適用されること"
     );
     assert_eq!(
+        sub.filter, None,
+        "REQUEST_UPDATE_OK を受信するまでは Location Filter を適用しないこと"
+    );
+    let (_, update_msg) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update_msg)
+        .expect("REQUEST_UPDATE を受信できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("REQUEST_UPDATE_OK を送信できること");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("REQUEST_UPDATE_OK を受信できること");
+    let sub = client
+        .subscription(rid)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
         sub.filter,
         Some(shiguredo_moqt::message_parameter::LocationFilter::NextObject),
-        "正常な REQUEST_UPDATE で指定した Location Filter が適用されること"
+        "REQUEST_UPDATE_OK で指定した Location Filter が確定すること"
     );
 }
 
@@ -2981,7 +3002,7 @@ fn send_request_update_no_filter_location_filter_removes_filter() {
         .recv_stream_message(rid, ok_msg)
         .expect("テストフィクスチャの前提条件を満たす");
 
-    // AbsoluteStart {5, 0} を適用する
+    // AbsoluteStart {5, 0} を送り、REQUEST_UPDATE_OK で確定する
     let start = Location {
         group_id: 5,
         object_id: 0,
@@ -2998,9 +3019,27 @@ fn send_request_update_no_filter_location_filter_removes_filter() {
         .subscription(rid)
         .expect("テストフィクスチャの前提条件を満たす");
     assert_eq!(
+        sub.filter, None,
+        "REQUEST_UPDATE_OK を受信するまではフィルタを適用しないこと"
+    );
+    let (_, update_msg) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update_msg)
+        .expect("REQUEST_UPDATE を受信できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("REQUEST_UPDATE_OK を送信できること");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("REQUEST_UPDATE_OK を受信できること");
+    let sub = client
+        .subscription(rid)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
         sub.filter,
         Some(LocationFilter::AbsoluteStart { start }),
-        "REQUEST_UPDATE で指定した Location Filter が適用されること"
+        "REQUEST_UPDATE_OK で指定した Location Filter が適用されること"
     );
     assert_eq!(
         sub.filter_start,
@@ -3021,6 +3060,17 @@ fn send_request_update_no_filter_location_filter_removes_filter() {
     client
         .send_request_update(rid, params)
         .expect("フィルタなしの REQUEST_UPDATE は送信できること");
+    let (_, update_msg) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update_msg)
+        .expect("REQUEST_UPDATE を受信できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("REQUEST_UPDATE_OK を送信できること");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("REQUEST_UPDATE_OK を受信できること");
     assert!(
         client
             .subscription(rid)
@@ -3039,6 +3089,17 @@ fn send_request_update_no_filter_location_filter_removes_filter() {
     client
         .send_request_update(rid, params)
         .expect("Type 0x00 (None) の REQUEST_UPDATE は送信できること");
+    let (_, update_msg) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update_msg)
+        .expect("REQUEST_UPDATE を受信できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("REQUEST_UPDATE_OK を送信できること");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("REQUEST_UPDATE_OK を受信できること");
     let sub = client
         .subscription(rid)
         .expect("テストフィクスチャの前提条件を満たす");
@@ -3060,8 +3121,8 @@ fn send_request_update_no_filter_location_filter_removes_filter() {
 /// フィルタが削除されること
 ///
 /// draft-ietf-moq-transport-23 §9.19.9 (LOCATION FILTER Parameter): Type 0x00 は no filter であり、
-/// REQUEST_UPDATE ではフィルタ削除になる。受信側は pending_update_params に合体し、
-/// REQUEST_OK 応答時に適用する。
+/// REQUEST_UPDATE ではフィルタ削除になる。LOCATION_FILTER を含む更新はグループ境界になり、
+/// 受信側の publisher は REQUEST_UPDATE_OK の Largest Object で個別に適用する。
 #[test]
 fn recv_request_update_no_filter_clears_on_request_ok() {
     use shiguredo_moqt::message_parameter::{
@@ -3083,52 +3144,71 @@ fn recv_request_update_no_filter_clears_on_request_ok() {
         .recv_stream_message(rid, ok_msg)
         .expect("テストフィクスチャの前提条件を満たす");
 
-    // AbsoluteStart {5, 0} を送り、Type 0x00 (None) で削除する
     let start = Location {
         group_id: 5,
         object_id: 0,
     };
-    let mut params = MessageParameters::new();
-    params.push(MessageParameter {
+    let mut set_params = MessageParameters::new();
+    set_params.push(MessageParameter {
         param_type: PARAM_LOCATION_FILTER,
         value: MessageParameterValue::LocationFilter(LocationFilter::AbsoluteStart { start }),
     });
-    client
-        .send_request_update(rid, params)
-        .expect("テストフィクスチャの前提条件を満たす");
-    let (_, upd_msg) = take_send_on_stream(&mut client);
-    server
-        .recv_stream_message(rid, upd_msg)
-        .expect("テストフィクスチャの前提条件を満たす");
-    // REQUEST_OK 応答前は合体のみで適用されない (defer semantics)
-    let sub = server
-        .subscription(rid)
-        .expect("テストフィクスチャの前提条件を満たす");
-    assert!(
-        sub.pending_update_parameters().is_some(),
-        "REQUEST_OK 応答前はパラメータが pending 蓄積されること"
-    );
-    assert_eq!(
-        sub.filter, None,
-        "REQUEST_OK 応答前はフィルタが適用されないこと"
-    );
-    let mut params = MessageParameters::new();
-    params.push(MessageParameter {
+    let mut remove_params = MessageParameters::new();
+    remove_params.push(MessageParameter {
         param_type: PARAM_LOCATION_FILTER,
         value: MessageParameterValue::LocationFilter(LocationFilter::NoFilter),
     });
-    client
-        .send_request_update(rid, params)
-        .expect("テストフィクスチャの前提条件を満たす");
-    let (_, upd_msg) = take_send_on_stream(&mut client);
+    // 2 通の LOCATION_FILTER 更新を remote peer から直接流し込む。ローカル送信 API は
+    // 未応答の LOCATION_FILTER 更新がある間の送信を拒否するため、受信側のグループ境界を
+    // 検証するには直接入力を与える。
     server
-        .recv_stream_message(rid, upd_msg)
-        .expect("テストフィクスチャの前提条件を満たす");
+        .recv_stream_message(
+            rid,
+            ControlMessage::RequestUpdate(shiguredo_moqt::message::RequestUpdate {
+                request_id: rid + 1000,
+                parameters: set_params,
+            }),
+        )
+        .expect("1 通目の REQUEST_UPDATE を受信できること");
+    server
+        .recv_stream_message(
+            rid,
+            ControlMessage::RequestUpdate(shiguredo_moqt::message::RequestUpdate {
+                request_id: rid + 1002,
+                parameters: remove_params,
+            }),
+        )
+        .expect("2 通目の REQUEST_UPDATE を受信できること");
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .pending_update_params
+            .len(),
+        2,
+        "LOCATION_FILTER を含む更新がグループ境界になること"
+    );
 
-    // REQUEST_OK 応答で合体済みパラメータが適用され、フィルタが削除される
+    // 1 通目の OK で AbsoluteStart が適用される
     server
         .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("1 通目の REQUEST_OK を送信できること");
+    let _ = take_send_on_stream(&mut server);
+    let sub = server
+        .subscription(rid)
         .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
+        sub.filter,
+        Some(LocationFilter::AbsoluteStart { start }),
+        "1 通目の Set が適用されること"
+    );
+    assert_eq!(sub.filter_start, Some(start));
+
+    // 2 通目の OK で Type 0x00 (None) が適用される
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("2 通目の REQUEST_OK を送信できること");
+    let _ = take_send_on_stream(&mut server);
     let sub = server
         .subscription(rid)
         .expect("テストフィクスチャの前提条件を満たす");
@@ -3146,16 +3226,19 @@ fn recv_request_update_no_filter_clears_on_request_ok() {
     );
 
     // LOCATION_FILTER 省略の追随更新では削除状態が維持される (unchanged)
-    client
-        .send_request_update(rid, MessageParameters::new())
-        .expect("テストフィクスチャの前提条件を満たす");
-    let (_, upd_msg) = take_send_on_stream(&mut client);
     server
-        .recv_stream_message(rid, upd_msg)
-        .expect("テストフィクスチャの前提条件を満たす");
+        .recv_stream_message(
+            rid,
+            ControlMessage::RequestUpdate(shiguredo_moqt::message::RequestUpdate {
+                request_id: rid + 1004,
+                parameters: MessageParameters::new(),
+            }),
+        )
+        .expect("3 通目の REQUEST_UPDATE を受信できること");
     server
         .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
-        .expect("テストフィクスチャの前提条件を満たす");
+        .expect("3 通目の REQUEST_OK を送信できること");
+    let _ = take_send_on_stream(&mut server);
     let sub = server
         .subscription(rid)
         .expect("テストフィクスチャの前提条件を満たす");
@@ -3195,40 +3278,64 @@ fn recv_request_update_set_after_removed_wins() {
         .recv_stream_message(rid, ok_msg)
         .expect("テストフィクスチャの前提条件を満たす");
 
-    // Type 0x00 (None) を送り、AbsoluteStart {5, 0} で上書きする
-    let mut params = MessageParameters::new();
-    params.push(MessageParameter {
-        param_type: PARAM_LOCATION_FILTER,
-        value: MessageParameterValue::LocationFilter(LocationFilter::NoFilter),
-    });
-    client
-        .send_request_update(rid, params)
-        .expect("テストフィクスチャの前提条件を満たす");
-    let (_, upd_msg) = take_send_on_stream(&mut client);
-    server
-        .recv_stream_message(rid, upd_msg)
-        .expect("テストフィクスチャの前提条件を満たす");
     let start = Location {
         group_id: 5,
         object_id: 0,
     };
-    let mut params = MessageParameters::new();
-    params.push(MessageParameter {
+    let mut remove_params = MessageParameters::new();
+    remove_params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::NoFilter),
+    });
+    let mut set_params = MessageParameters::new();
+    set_params.push(MessageParameter {
         param_type: PARAM_LOCATION_FILTER,
         value: MessageParameterValue::LocationFilter(LocationFilter::AbsoluteStart { start }),
     });
-    client
-        .send_request_update(rid, params)
-        .expect("テストフィクスチャの前提条件を満たす");
-    let (_, upd_msg) = take_send_on_stream(&mut client);
+    // 2 通の LOCATION_FILTER 更新を remote peer から直接流し込む。
     server
-        .recv_stream_message(rid, upd_msg)
-        .expect("テストフィクスチャの前提条件を満たす");
-
-    // REQUEST_OK 応答で後の Set が適用される
+        .recv_stream_message(
+            rid,
+            ControlMessage::RequestUpdate(shiguredo_moqt::message::RequestUpdate {
+                request_id: rid + 1000,
+                parameters: remove_params,
+            }),
+        )
+        .expect("1 通目の REQUEST_UPDATE を受信できること");
+    server
+        .recv_stream_message(
+            rid,
+            ControlMessage::RequestUpdate(shiguredo_moqt::message::RequestUpdate {
+                request_id: rid + 1002,
+                parameters: set_params,
+            }),
+        )
+        .expect("2 通目の REQUEST_UPDATE を受信できること");
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .pending_update_params
+            .len(),
+        2,
+        "LOCATION_FILTER を含む更新がグループ境界になること"
+    );
     server
         .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
-        .expect("テストフィクスチャの前提条件を満たす");
+        .expect("1 通目の REQUEST_OK を送信できること");
+    let _ = take_send_on_stream(&mut server);
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter,
+        None,
+        "1 通目の Type 0x00 (None) が適用されること"
+    );
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("2 通目の REQUEST_OK を送信できること");
+    let _ = take_send_on_stream(&mut server);
     let sub = server
         .subscription(rid)
         .expect("テストフィクスチャの前提条件を満たす");
@@ -4085,11 +4192,11 @@ fn send_request_error_by_subscribe_origin_subscriber_closes_session() {
     );
 }
 
-/// REQUEST_UPDATE の相対フィルタが更新時点の largest 基準で解決される
+/// REQUEST_UPDATE の相対フィルタが REQUEST_UPDATE_OK の largest 基準で解決される
 ///
-/// draft-ietf-moq-transport-23 §3.3.1 (Location Filters): 相対フィルタは解決時点の
-/// largest で 1 度だけ解決する。{0, 2} まで受信後に RelativeGroup{0} (Next Group) へ
-/// 更新すると filter_start は {1, 0} になる (先頭 {0, 0} ではない)。
+/// draft-ietf-moq-transport-23 §3.3.1 (Location Filters): 相対フィルタは
+/// REQUEST_UPDATE_OK の LARGEST_OBJECT で 1 度だけ解決する。{0, 2} まで公開後に
+/// RelativeGroup{0} (Next Group) を送ると、OK 到着時の filter_start は {1, 0} になる。
 #[test]
 fn request_update_relative_filter_resolves_with_current_largest() {
     use shiguredo_moqt::message::common::Location;
@@ -4119,6 +4226,9 @@ fn request_update_relative_filter_resolves_with_current_largest() {
         .recv_subgroup_header(stream_id, &header)
         .expect("テストフィクスチャの前提条件を満たす");
     for object_id in 0..=2 {
+        server
+            .send_subgroup_object(stream_id, object_id, None)
+            .expect("テストフィクスチャの前提条件を満たす");
         let obj = DecodedSubgroupObject {
             object_id,
             payload_length: 1,
@@ -4145,11 +4255,41 @@ fn request_update_relative_filter_resolves_with_current_largest() {
             .subscription(rid)
             .expect("テストフィクスチャの前提条件を満たす")
             .filter_start,
+        None,
+        "REQUEST_UPDATE_OK を受信するまではフィルタを確定しないこと"
+    );
+    let (_, update_msg) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update_msg)
+        .expect("REQUEST_UPDATE を受信できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("REQUEST_UPDATE_OK を送信できること");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("REQUEST_UPDATE_OK を受信できること");
+    assert_eq!(
+        client
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
         Some(Location {
             group_id: 1,
             object_id: 0,
         }),
-        "更新時点の largest 基準で Next Group に解決されること"
+        "REQUEST_UPDATE_OK の Largest Object 基準で Next Group に解決されること"
+    );
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(Location {
+            group_id: 1,
+            object_id: 0,
+        }),
+        "publisher 側の適用値も同じ値になること"
     );
 }
 
@@ -5385,12 +5525,16 @@ fn fill_update_is_not_coalesced_with_later_location_filter() {
     let mut first = fill_update_params();
     first.merge_from(&location_filter_update_params(filter_x));
     send_subscription_update(&mut client, &mut server, rid, first);
-    send_subscription_update(
-        &mut client,
-        &mut server,
-        rid,
-        location_filter_update_params(filter_y),
-    );
+    // 2 通目は、ローカル送信 API の LOCATION_FILTER 直列化条件を経由せずに直接流し込む。
+    server
+        .recv_stream_message(
+            rid,
+            ControlMessage::RequestUpdate(shiguredo_moqt::message::RequestUpdate {
+                request_id: rid + 1000,
+                parameters: location_filter_update_params(filter_y),
+            }),
+        )
+        .expect("2 通目の REQUEST_UPDATE を受信できること");
 
     let subscription = server
         .subscription(rid)
@@ -5618,5 +5762,457 @@ fn peer_cancel_discards_pending_updates() {
             error_code: Some(0x1)
         }),
         "cancel の理由が RequestTerminated で通知されること"
+    );
+}
+
+/// request_update の送信側は、LOCATION_FILTER 更新の直列化条件を守ること
+///
+/// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE): 受信側は処理を合体できるため、
+/// 未応答の LOCATION_FILTER 更新が 1 件だけになるよう送信側で直列化する。未応答の
+/// 更新がある間は LOCATION_FILTER を含む更新を送れず、LOCATION_FILTER 更新が未応答の
+/// 間は次の REQUEST_UPDATE を送れない。
+#[test]
+fn request_update_location_filter_is_serialized() {
+    use shiguredo_moqt::message_parameter::{
+        LocationFilter, MessageParameter, MessageParameterValue, PARAM_LOCATION_FILTER,
+        PARAM_PAUSED,
+    };
+    let (mut client, mut server, rid) = establish_subscribe_track(900);
+    let mut pending_filter = MessageParameters::new();
+    pending_filter.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::NextObject),
+    });
+    client
+        .send_request_update(rid, pending_filter)
+        .expect("REQUEST_UPDATE を送信できること");
+    let (_, update) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update)
+        .expect("REQUEST_UPDATE を受信できること");
+
+    // LOCATION_FILTER 更新が未応答の間は次の REQUEST_UPDATE を送れない
+    let mut next = MessageParameters::new();
+    next.push(MessageParameter {
+        param_type: PARAM_PAUSED,
+        value: MessageParameterValue::Uint8(1),
+    });
+    let err = client
+        .send_request_update(rid, next)
+        .expect_err("未応答の LOCATION_FILTER 更新中の送信は拒否されること");
+    assert_eq!(err.code, SESSION_PROTOCOL_VIOLATION);
+    assert!(
+        !client
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .paused,
+        "拒否された送信で PAUSED が適用されないこと"
+    );
+    assert_eq!(
+        client
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter,
+        None,
+        "拒否された送信でフィルタが適用されないこと"
+    );
+
+    // REQUEST_UPDATE_OK を受信するとフィルタが確定し、次の更新を送れる
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("REQUEST_UPDATE_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("REQUEST_UPDATE_OK を受信できること");
+    assert!(
+        client
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter
+            .is_some(),
+        "REQUEST_UPDATE_OK でフィルタが確定すること"
+    );
+
+    // 通常の更新が未応答の間に LOCATION_FILTER 更新は送れない
+    let mut normal = MessageParameters::new();
+    normal.push(MessageParameter {
+        param_type: PARAM_PAUSED,
+        value: MessageParameterValue::Uint8(0),
+    });
+    client
+        .send_request_update(rid, normal)
+        .expect("LOCATION_FILTER を含まない更新は送信できること");
+    let mut filter_again = MessageParameters::new();
+    filter_again.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::NoFilter),
+    });
+    let err = client
+        .send_request_update(rid, filter_again)
+        .expect_err("未応答の通常更新中の LOCATION_FILTER 更新は拒否されること");
+    assert_eq!(err.code, SESSION_PROTOCOL_VIOLATION);
+}
+
+/// LARGEST_OBJECT のない REQUEST_UPDATE_OK は既存の largest_location にフォールバックしない
+///
+/// draft-ietf-moq-transport-23 §3.3.1 / §9.19.17: 相対フィルタは OK の LARGEST_OBJECT で
+/// 解決する。SUBSCRIBE_OK で largest_location {5, 3} を保存していても、OK に
+/// LARGEST_OBJECT がなければ Largest Object なしの {0, 0} になる。
+#[test]
+fn request_update_ok_without_largest_does_not_fall_back_to_previous_largest() {
+    use shiguredo_moqt::message_parameter::{
+        LocationFilter, MessageParameter, MessageParameterValue, PARAM_LARGEST_OBJECT,
+        PARAM_LOCATION_FILTER,
+    };
+    let (mut client, mut server) = establish_pair();
+    let mut subscribe_ok_params = MessageParameters::new();
+    subscribe_ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 3,
+        },
+    });
+    let rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), MessageParameters::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, subscribe) = take_send_request(&mut client);
+    server
+        .recv_request(subscribe)
+        .expect("テストフィクスチャの前提条件を満たす");
+    server
+        .send_subscribe_ok(rid, 1, subscribe_ok_params, TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
+        client
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .largest_location,
+        Some(Location {
+            group_id: 5,
+            object_id: 3,
+        }),
+        "テスト前提: SUBSCRIBE_OK の LARGEST_OBJECT が保存されていること"
+    );
+
+    let mut update_params = MessageParameters::new();
+    update_params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 0,
+        }),
+    });
+    client
+        .send_request_update(rid, update_params)
+        .expect("REQUEST_UPDATE を送信できること");
+    let (_, update) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update)
+        .expect("REQUEST_UPDATE を受信できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("REQUEST_UPDATE_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("REQUEST_UPDATE_OK を受信できること");
+    assert_eq!(
+        client
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(Location {
+            group_id: 0,
+            object_id: 0,
+        }),
+        "LARGEST_OBJECT のない OK は既存の largest_location にフォールバックしないこと"
+    );
+}
+
+/// 合体グループの途中 OK 後に後続 REQUEST_UPDATE が届くと、新しいグループになる
+///
+/// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE): 合体グループは更新数分の OK を
+/// 返す MUST がある。最初の OK で適用済みになったグループに後続更新を合体させず、
+/// 残りの OK が揃うまで先行グループを維持する。
+#[test]
+fn partially_applied_group_starts_new_group() {
+    use shiguredo_moqt::message_parameter::{
+        MessageParameter, MessageParameterValue, PARAM_PAUSED,
+    };
+    let (mut client, mut server, rid) = establish_subscribe_track(910);
+    let mut first = MessageParameters::new();
+    first.push(MessageParameter {
+        param_type: PARAM_PAUSED,
+        value: MessageParameterValue::Uint8(1),
+    });
+    client
+        .send_request_update(rid, first)
+        .expect("1 通目の REQUEST_UPDATE を送信できること");
+    let (_, update1) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update1)
+        .expect("1 通目の REQUEST_UPDATE を受信できること");
+    let mut second = MessageParameters::new();
+    second.push(MessageParameter {
+        param_type: PARAM_PAUSED,
+        value: MessageParameterValue::Uint8(0),
+    });
+    client
+        .send_request_update(rid, second)
+        .expect("2 通目の REQUEST_UPDATE を送信できること");
+    let (_, update2) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update2)
+        .expect("2 通目の REQUEST_UPDATE を受信できること");
+
+    // 1 回目の OK で累積結果 PAUSED=0 が適用され、残数 1 のグループが残る
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("1 回目の REQUEST_UPDATE_OK を送信できること");
+    let (_, ok1) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok1)
+        .expect("1 回目の REQUEST_UPDATE_OK を受信できること");
+    assert!(
+        !server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .paused,
+        "1 回目の OK で累積結果が適用されること"
+    );
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .pending_update_params
+            .len(),
+        1,
+        "合体グループは残数があるためキューに残ること"
+    );
+
+    // 適用済みグループの残数がある間に 3 通目が届くと新しいグループになる
+    let mut third = MessageParameters::new();
+    third.push(MessageParameter {
+        param_type: PARAM_PAUSED,
+        value: MessageParameterValue::Uint8(1),
+    });
+    server
+        .recv_stream_message(
+            rid,
+            ControlMessage::RequestUpdate(shiguredo_moqt::message::RequestUpdate {
+                request_id: rid + 1000,
+                parameters: third,
+            }),
+        )
+        .expect("3 通目の REQUEST_UPDATE を受信できること");
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .pending_update_params
+            .len(),
+        2,
+        "適用済みグループに合体せず新しいグループが積まれること"
+    );
+
+    // 2 回目の OK は先行グループを完了させる。3 通目はまだ適用しない
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("2 回目の REQUEST_UPDATE_OK を送信できること");
+    let (_, ok2) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok2)
+        .expect("2 回目の REQUEST_UPDATE_OK を受信できること");
+    let sub = server
+        .subscription(rid)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert!(!sub.paused, "2 回目の OK では再適用されないこと");
+    assert_eq!(
+        sub.pending_update_params.len(),
+        1,
+        "先行グループだけがキューから取り除かれること"
+    );
+
+    // 3 回目の OK で 3 通目が適用される
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("3 回目の REQUEST_UPDATE_OK を送信できること");
+    let _ = take_send_on_stream(&mut server);
+    let sub = server
+        .subscription(rid)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert!(sub.paused, "3 回目の OK で後続更新が適用されること");
+    assert!(sub.pending_update_params.is_empty());
+}
+
+/// REQUEST_UPDATE_OK の LARGEST_OBJECT は、要求受信後、応答送信までの最大を使う
+///
+/// draft-ietf-moq-transport-23 §3.1.4 / §3.3.1: publisher が REQUEST_UPDATE を処理して
+/// REQUEST_UPDATE_OK を送る時点の Largest Object が基準になる。要求受信後に Object を
+/// 公開した場合、その後の OK に載る最新値で両端が解決しなければならない。
+#[test]
+fn request_update_ok_uses_largest_at_response_time() {
+    use shiguredo_moqt::message_parameter::{
+        LocationFilter, MessageParameter, MessageParameterValue, PARAM_LOCATION_FILTER,
+    };
+    use shiguredo_moqt::stream::subgroup::SubgroupIdMode;
+    let (mut client, mut server, rid) = establish_subscribe_track(920);
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 0,
+        }),
+    });
+    client
+        .send_request_update(rid, params)
+        .expect("REQUEST_UPDATE を送信できること");
+    let (_, update) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update)
+        .expect("REQUEST_UPDATE を受信できること");
+    // 要求受信後に Object {1, 0} を公開する
+    let stream_id = DataStreamId(220);
+    let header = SubgroupHeader {
+        track_alias: 920,
+        group_id: 1,
+        subgroup_id: SubgroupIdMode::Explicit(0),
+        publisher_priority: Some(1),
+        has_properties: false,
+        end_of_group: false,
+        first_object: false,
+    };
+    server
+        .send_subgroup_header(stream_id, rid, &header)
+        .expect("テストフィクスチャの前提条件を満たす");
+    server
+        .send_subgroup_object(stream_id, 0, None)
+        .expect("テストフィクスチャの前提条件を満たす");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("REQUEST_UPDATE_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("REQUEST_UPDATE_OK を受信できること");
+    let expected = Location {
+        group_id: 2,
+        object_id: 0,
+    };
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "送信側は応答時点の最新 Largest Object で解決すること"
+    );
+    assert_eq!(
+        client
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "受信側も OK の最新 LARGEST_OBJECT で同じ値に解決すること"
+    );
+}
+
+/// 合体グループの残り OK が揃うまで、後続の拒否グループの REQUEST_ERROR を送出しない
+///
+/// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE): 応答は受信順に返す MUST がある。
+/// 2 通の通常更新を合体させ、最初の OK の後に 3 通目が累積 Range Filter 超過で拒否された
+/// 場合でも、2 通目の OK を返すまでは後続の REQUEST_ERROR を送出してはならない。
+#[test]
+fn coalesced_group_delays_following_rejection_until_all_oks() {
+    use shiguredo_moqt::error::{PUBLISH_DONE_UPDATE_FAILED, REQUEST_INVALID_FILTER};
+    use shiguredo_moqt::message_parameter::{
+        MessageParameter, MessageParameterValue, PARAM_OBJECTID_FILTER, PARAM_PAUSED,
+        PARAM_SUBGROUP_FILTER,
+    };
+    let (mut client, mut server, rid) =
+        establish_subscribe_with_setup(SetupOptions::new(), opts_with(0x06, 1));
+
+    // 1 通目: 受理される SUBGROUP_FILTER、2 通目: PAUSED=1 (合体)
+    let mut first = MessageParameters::new();
+    first.push(range_filter(PARAM_SUBGROUP_FILTER, 0, 0, 1));
+    send_subscription_update(&mut client, &mut server, rid, first);
+    let mut second = MessageParameters::new();
+    second.push(MessageParameter {
+        param_type: PARAM_PAUSED,
+        value: MessageParameterValue::Uint8(1),
+    });
+    send_subscription_update(&mut client, &mut server, rid, second);
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .pending_update_params[0]
+            .remaining_updates,
+        2,
+        "2 通の通常更新が 1 グループに合体すること"
+    );
+
+    // 1 回目の OK で累積パラメータが適用されるが、グループは残数 1 で残る
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("1 回目の REQUEST_UPDATE_OK を送信できること");
+    let (_, ok1, _) = take_send_on_stream_with_fin(&mut server);
+    assert!(matches!(ok1, ControlMessage::RequestOk(_)));
+    let group = &server
+        .subscription(rid)
+        .expect("テストフィクスチャの前提条件を満たす")
+        .pending_update_params[0];
+    assert_eq!(group.remaining_updates, 1);
+    assert!(group.applied);
+
+    // 3 通目: 累積 Range Filter 2 個で MAX_FILTER_RANGES=1 を超えるため拒否される
+    let mut third = MessageParameters::new();
+    third.push(range_filter(PARAM_OBJECTID_FILTER, 0, 0, 1));
+    send_subscription_update(&mut client, &mut server, rid, third);
+    let subscription = server
+        .subscription(rid)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(subscription.pending_update_params.len(), 2);
+    assert!(subscription.pending_update_params[1].is_rejection());
+    // 先行グループの残り OK が未送出なので REQUEST_ERROR はまだ出ない
+    while let Some(event) = server.poll_event() {
+        if let SessionEvent::SendOnStream { message, .. } = event {
+            panic!("先行グループの残り OK 前に送信してはいけない: {message:?}");
+        }
+    }
+
+    // 2 回目の OK で先行グループが完了し、その後に REQUEST_ERROR が送出される
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
+        .expect("2 回目の REQUEST_UPDATE_OK を送信できること");
+    let (_, ok2, _) = take_send_on_stream_with_fin(&mut server);
+    assert!(matches!(ok2, ControlMessage::RequestOk(_)));
+    let (_, error, _) = take_send_on_stream_with_fin(&mut server);
+    match error {
+        ControlMessage::RequestError(err) => assert_eq!(
+            err.error_code, REQUEST_INVALID_FILTER,
+            "拒否理由は INVALID_FILTER であること"
+        ),
+        other => panic!("OK の次は REQUEST_ERROR であること: {other:?}"),
+    }
+    let (_, done, _) = take_send_on_stream_with_fin(&mut server);
+    match done {
+        ControlMessage::PublishDone(done) => assert_eq!(
+            done.status_code, PUBLISH_DONE_UPDATE_FAILED,
+            "拒否された更新で購読が UPDATE_FAILED で終端すること"
+        ),
+        other => panic!("REQUEST_ERROR の次は PUBLISH_DONE であること: {other:?}"),
+    }
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .state,
+        SubscriptionState::Terminated
     );
 }

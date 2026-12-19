@@ -758,3 +758,182 @@ fn notify_with_filter_end_group_overflow_closes_session() {
     assert_eq!(err.code, SESSION_ROLE_VIOLATION);
     assert_eq!(server.state(), SessionState::Closing);
 }
+
+/// PUBLISH_STATE_NOTIFY の相対 LOCATION_FILTER は、通知の LARGEST_OBJECT で解決される
+///
+/// draft-ietf-moq-transport-23 §9.10 / §9.19.17: 通知に載る LARGEST_OBJECT が
+/// フィルタ解決の基準になる。既に {2, 3} を公開済みの Track で RelativeGroup{0} を
+/// 通知すると、両端の start は {3, 0} になる。
+#[test]
+fn notify_relative_filter_resolves_with_notified_largest() {
+    let (mut client, mut server, sub_rid) = establish_sub_with_object(2, 3);
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 0,
+        }),
+    });
+    server
+        .send_publish_state_notify(sub_rid, params)
+        .expect("PUBLISH_STATE_NOTIFY を送信できること");
+    let (_, msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, msg)
+        .expect("PUBLISH_STATE_NOTIFY を受信できること");
+    let expected = Location {
+        group_id: 3,
+        object_id: 0,
+    };
+    assert_eq!(
+        server
+            .subscription(sub_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "送信側は通知に載せる LARGEST_OBJECT で解決すること"
+    );
+    assert_eq!(
+        client
+            .subscription(sub_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "受信側も通知の LARGEST_OBJECT で解決すること"
+    );
+    assert_eq!(
+        client
+            .subscription(sub_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_end,
+        None,
+        "RelativeGroup は open-ended であること"
+    );
+}
+
+/// LARGEST_OBJECT のない PUBLISH_STATE_NOTIFY では Largest Object なしで解決する
+///
+/// draft-ietf-moq-transport-23 §9.19.17: 通知に LARGEST_OBJECT がなければ、既存の
+/// largest_location にフォールバックせず Largest Object なしで解決する。
+#[test]
+fn notify_relative_filter_without_largest_resolves_from_origin() {
+    let (mut client, mut server) = establish_pair();
+    let sub_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), MessageParameters::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let mut subscribe_ok_params = MessageParameters::new();
+    subscribe_ok_params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 3,
+        },
+    });
+    server
+        .send_subscribe_ok(sub_rid, 1, subscribe_ok_params, TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
+        client
+            .subscription(sub_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .largest_location,
+        Some(Location {
+            group_id: 5,
+            object_id: 3,
+        }),
+        "テスト前提: SUBSCRIBE_OK の LARGEST_OBJECT が保存されていること"
+    );
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 0,
+        }),
+    });
+    server
+        .send_publish_state_notify(sub_rid, params)
+        .expect("PUBLISH_STATE_NOTIFY を送信できること");
+    let (_, msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, msg)
+        .expect("PUBLISH_STATE_NOTIFY を受信できること");
+    let expected = Location {
+        group_id: 0,
+        object_id: 0,
+    };
+    assert_eq!(
+        server
+            .subscription(sub_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "送信側は Largest Object なしで解決すること"
+    );
+    assert_eq!(
+        client
+            .subscription(sub_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "受信側は既存の largest_location にフォールバックしないこと"
+    );
+}
+
+/// アプリ指定 LARGEST_OBJECT が観測値より大きい場合、通知のフィルタは max で解決される
+///
+/// draft-ietf-moq-transport-23 §9.19.17: wire に載る LARGEST_OBJECT はアプリ指定値と
+/// 観測値の max である。{1, 1} を公開済みの Track に {5, 3} を指定して RelativeGroup{0}
+/// を通知すると、両端の start は {6, 0} になる。
+#[test]
+fn notify_relative_filter_uses_app_largest_over_observed() {
+    let (mut client, mut server, sub_rid) = establish_sub_with_object(1, 1);
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 3,
+        },
+    });
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 0,
+        }),
+    });
+    server
+        .send_publish_state_notify(sub_rid, params)
+        .expect("PUBLISH_STATE_NOTIFY を送信できること");
+    let (_, msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(sub_rid, msg)
+        .expect("PUBLISH_STATE_NOTIFY を受信できること");
+    let expected = Location {
+        group_id: 6,
+        object_id: 0,
+    };
+    assert_eq!(
+        server
+            .subscription(sub_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "送信側はアプリ指定値と観測値の max で解決すること"
+    );
+    assert_eq!(
+        client
+            .subscription(sub_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "受信側も同じ最終 LARGEST_OBJECT で解決すること"
+    );
+}

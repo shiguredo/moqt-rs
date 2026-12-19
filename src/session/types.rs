@@ -8,7 +8,9 @@ use crate::error::MessageError;
 use crate::message::{
     ControlMessage, ErrorDetails, ReasonPhrase, common::Location, common::TrackNamespace,
 };
-use crate::message_parameter::{LocationFilter, MessageParameters, RangeFilterSet};
+use crate::message_parameter::{
+    LocationFilter, LocationFilterUpdate, MessageParameters, RangeFilterSet,
+};
 use crate::msf::MsfCompression;
 use crate::object_properties::ObjectProperties;
 use crate::track_properties::TrackProperties;
@@ -1514,6 +1516,7 @@ mod tests {
             ended_groups: HashMap::new(),
             end_of_track: None,
             pending_update_params: VecDeque::new(),
+            pending_outgoing_update_filters: VecDeque::new(),
             pending_publish_done: None,
         };
         sub.publish_done
@@ -2040,12 +2043,15 @@ pub struct Subscription {
     /// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE): 受信側は REQUEST_UPDATE を
     /// 受信順に処理し、更新ごとに 1 つの REQUEST_UPDATE_OK / REQUEST_UPDATE_ERROR を返す。
     /// 処理を合体 (coalesce) して累積結果のみを適用することは許されるが、FILL_PARAMETERS を
-    /// 含む更新は合体できない (§9.19.15 (FILL PARAMETERS Parameter))。そのため通常の更新は
-    /// 末尾のグループへ累積し、FILL_PARAMETERS を含む更新の前後を境界としてグループを
-    /// 分割する。
+    /// 含む更新は合体できない (§9.19.15 (FILL PARAMETERS Parameter))。また受信者が publisher の
+    /// 場合、相対・絶対を問わず LOCATION_FILTER を含む更新を境界にする。
+    /// そのため通常の更新は末尾のグループへ累積し、FILL_PARAMETERS や LOCATION_FILTER を
+    /// 含む更新の前後を境界としてグループを分割する。
     ///
-    /// 先頭が最も古い未応答グループであり、`Session::send_request_ok` が先頭から 1 グループを
-    /// 適用して取り除く。これにより応答の返却順と適用順が受信順に一致する。
+    /// 先頭が最も古い未応答グループであり、`Session::send_request_ok` が先頭グループを
+    /// 処理する。最初の OK で未適用なら累積パラメータを適用し、残りの OK では再適用しない。
+    /// グループは含まれる更新数分の OK を返した時点で取り除く。これにより応答の返却順と
+    /// 適用順が受信順に一致する。
     /// FILL_PARAMETERS は運んできたメッセージにのみ適用され subscription 状態として保持されない
     /// (sticky 対象外) ため、グループのパラメータからは除去する。
     ///
@@ -2062,6 +2068,13 @@ pub struct Subscription {
     /// ため、[`MAX_PENDING_UPDATE_GROUPS`] を実装上限として設け、超過時はセッションを閉じる。
     /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
     pub pending_update_params: VecDeque<PendingUpdateGroup>,
+    /// 自側が送信して REQUEST_UPDATE_OK を待っている LOCATION_FILTER 更新 (送信順)
+    ///
+    /// 送信した REQUEST_UPDATE ごとに 1 件積み、REQUEST_UPDATE_OK の受信時に先頭から
+    /// 適用する。LOCATION_FILTER を含む更新は未応答の REQUEST_UPDATE がない状態でだけ
+    /// 送信できるため、このキューに Set/Removed が複数並ぶことはない。通常の更新の
+    /// Unchanged は REQUEST_UPDATE_OK の対応を取るために積む。
+    pub pending_outgoing_update_filters: VecDeque<LocationFilterUpdate>,
 }
 
 /// 未応答の REQUEST_UPDATE グループ数の実装上限
@@ -2069,7 +2082,8 @@ pub struct Subscription {
 /// draft-ietf-moq-transport-23 §9.1.7 (MAX_REQUEST_UPDATES): 既定値 0 は
 /// "the endpoint does not limit REQUEST_UPDATE concurrency" を意味する。しかし
 /// FILL_PARAMETERS を含む更新は合体できない (§9.19.15 (FILL PARAMETERS Parameter)) ため、
-/// 更新ごとに [`PendingUpdateGroup`] が 1 つ増える。アプリの応答が滞留した状態で peer が
+/// 更新ごとに [`PendingUpdateGroup`] が 1 つ増える。受信者が publisher の場合、LOCATION_FILTER を
+/// 含む更新も同様に境界となる。アプリの応答が滞留した状態で peer が
 /// 更新を送り続けると、未応答グループ数に上限が無くなる。
 ///
 /// そこで自側 MAX_REQUEST_UPDATES が 0 のときだけ本値を実装上限として適用する
@@ -2098,7 +2112,8 @@ pub struct PendingUpdateRejection {
 /// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE) は、受信側が複数の REQUEST_UPDATE を
 /// 合体して累積結果のみを適用することを許す。合体の単位が本構造体であり、通常の更新は
 /// 1 グループへ累積する。FILL_PARAMETERS を含む更新は合体できない (§9.19.15) ため、
-/// その更新だけを含むグループとして前後の更新から分離する。
+/// その更新だけを含むグループとして前後の更新から分離する。受信者が publisher の場合、
+/// LOCATION_FILTER を含む更新も同じく前後の更新から分離する。
 ///
 /// 拒否する更新は [`Self::rejection`] が `Some` のグループとして表し、`parameters` は空、
 /// `has_fill_parameters` は `false` になる。拒否グループはパラメータを適用しないため、
@@ -2121,6 +2136,17 @@ pub struct PendingUpdateGroup {
     /// fill fetch stream の開設は受信時点のメッセージに対して行うため、この値を
     /// 開設判定には使わない。拒否グループでは `false` になる。
     pub has_fill_parameters: bool,
+    /// このグループに含まれる未応答の REQUEST_UPDATE の数
+    ///
+    /// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE): 受信者は処理を合体しても、
+    /// 成功した各更新に REQUEST_UPDATE_OK を返さなければならない。合体グループは
+    /// 更新数分の OK を受け取るまでキューに残し、残数が 0 になった時点で取り除く。
+    pub remaining_updates: usize,
+    /// このグループのパラメータを適用済みかどうか
+    ///
+    /// 合体グループは最初の REQUEST_UPDATE_OK で累積結果を適用する。残りの OK では
+    /// 再適用しない。
+    pub applied: bool,
     /// REQUEST_ERROR で拒否する更新のとき `Some`
     ///
     /// `Some` のグループは `parameters` を適用せず、`send_request_ok` が拒否応答を送出する。
@@ -2141,6 +2167,8 @@ impl PendingUpdateGroup {
         Self {
             parameters: MessageParameters::new(),
             has_fill_parameters: false,
+            remaining_updates: 1,
+            applied: false,
             rejection: Some(rejection),
         }
     }
@@ -2316,9 +2344,10 @@ impl Subscription {
     /// 未応答の REQUEST_UPDATE のうち最も古いグループの累積パラメータを返す
     ///
     /// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE): 未応答の更新が無ければ `None`。
-    /// `Some` の場合、次に `Session::send_request_ok` を呼ぶとこの値が subscription 状態へ
-    /// 適用される (FILL_PARAMETERS は含まない)。更新の受信順のグループ一覧は
-    /// `pending_update_params` で参照できる。
+    /// 未適用のグループが先頭なら、次に `Session::send_request_ok` を呼ぶとこの値が
+    /// subscription 状態へ適用される (FILL_PARAMETERS は含まない)。合体グループが既に
+    /// 適用済みで残りの OK を待っている場合は、`Some` でも次以降の OK では再適用されない。
+    /// 更新の受信順のグループ一覧は `pending_update_params` で参照できる。
     ///
     /// 先頭が拒否待ちグループ (`PendingUpdateGroup::is_rejection`) の場合、その
     /// `parameters` は空であり、次に `send_request_ok` を呼ぶと REQUEST_ERROR が送出される

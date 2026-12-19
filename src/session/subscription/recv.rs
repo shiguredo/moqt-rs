@@ -258,21 +258,11 @@ impl Session {
         // 自側が send_subscribe_ok で発行するタイミングで DEFAULT_PUBLISHER_* を設定する。
         let default_publisher_priority = None;
         let default_publisher_group_order = None;
-        // draft §3.3.1 (Location Filters) / §3.3.2 (Range Filters): subscriber が SUBSCRIBE で
-        // 指定したフィルタを publisher 側の状態として取り込む。新規 subscription は解決時点の
-        // largest を持たないため、`publisher_track_largest` が返す Track 最大 (live な
-        // subscription の観測値と、Track 単位で保持した自側 publish 済み最大の大きい方。
-        // 未 publish なら先頭) で相対フィルタを解決する。
-        // 仕様の Largest Object は publisher がメッセージを処理する視点で定義されるため、
-        // 未配信 track では `None` 基準 (先頭から) になる。
-        // この節番号・規則は draft 由来であり将来 draft 改定で変わる可能性がある。
-        let track_largest =
-            self.publisher_track_largest(&subscribe.track_namespace, &subscribe.track_name);
-        let (filter_start, filter_end) = resolve_location_filter(
-            filter.as_ref(),
-            track_largest.as_ref(),
-            LocationFilterContext::Subscription,
-        );
+        // draft §3.3.1 / §3.3.2: subscriber が SUBSCRIBE で指定したフィルタを publisher 側の
+        // 状態として取り込む。相対フィルタは SUBSCRIBE_OK の LARGEST_OBJECT で確定するため、
+        // SUBSCRIBE の受信時点では解決しない。
+        let filter_start = None;
+        let filter_end = None;
         let range_filters = extract_range_filters(&subscribe.parameters);
         if let Some(order) = group_order {
             // draft §9.19.8 (GROUP ORDER Parameter): 値域外の受信はセッションを閉じる
@@ -341,6 +331,7 @@ impl Session {
             ended_groups: HashMap::new(),
             end_of_track: None,
             pending_update_params: VecDeque::new(),
+            pending_outgoing_update_filters: VecDeque::new(),
         };
         self.register_subscription(request_id, subscription);
         self.request_streams
@@ -588,12 +579,21 @@ impl Session {
         let default_publisher_priority = publish.track_properties.default_publisher_priority();
         let default_publisher_group_order =
             publish.track_properties.default_publisher_group_order();
-        // draft §3.3.1 (Location Filters): 解決済み値を求める。
-        // 新規 PUBLISH は解決時点の largest を持たないため、相対フィルタは
-        // 先頭から解決される。
+        // draft §3.3.1 (Location Filters): 相対フィルタは、この PUBLISH に載る
+        // LARGEST_OBJECT (省略時は Largest Object なし) で解決する。
         // この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
-        let (filter_start, filter_end) =
-            resolve_location_filter(filter.as_ref(), None, LocationFilterContext::Subscription);
+        let publish_largest = publish
+            .parameters
+            .largest_object()
+            .map(|(group_id, object_id)| Location {
+                group_id,
+                object_id,
+            });
+        let (filter_start, filter_end) = resolve_location_filter(
+            filter.as_ref(),
+            publish_largest.as_ref(),
+            LocationFilterContext::Subscription,
+        );
         let range_filters = SubscriptionRangeFilters::default();
         // draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter): GROUP_ORDER は
         // SUBSCRIBE / PUBLISH / SUBSCRIBE_TRACKS / FETCH に出現可能であり、PUBLISH にも
@@ -653,6 +653,7 @@ impl Session {
             ended_groups: HashMap::new(),
             end_of_track: None,
             pending_update_params: VecDeque::new(),
+            pending_outgoing_update_filters: VecDeque::new(),
         };
         self.register_subscription(request_id, subscription);
         self.request_streams
@@ -664,13 +665,10 @@ impl Session {
         self.register_peer_alias(publish.track_alias, request_id);
         // draft §3.1 (Subscriptions) / §9.19.17 (LARGEST OBJECT Parameter):
         // PUBLISH の parameters に LARGEST_OBJECT があれば広告値として保存する
-        if let Some((group_id, object_id)) = publish.parameters.largest_object()
+        if let Some(location) = publish_largest
             && let Some(sub) = self.subscriptions.get_mut(&request_id)
         {
-            sub.largest_location = Some(Location {
-                group_id,
-                object_id,
-            });
+            sub.largest_location = Some(location);
         }
         Ok(())
     }
@@ -825,12 +823,25 @@ impl Session {
         subscription.state = SubscriptionState::Established;
         // draft §3.1 (Subscriptions) / §9.19.17 (LARGEST OBJECT Parameter):
         // LARGEST_OBJECT parameter があれば広告値として保存する
-        if let Some((group_id, object_id)) = ok.parameters.largest_object() {
-            subscription.largest_location = Some(Location {
+        let ok_largest = ok
+            .parameters
+            .largest_object()
+            .map(|(group_id, object_id)| Location {
                 group_id,
                 object_id,
             });
+        if let Some(ref location) = ok_largest {
+            subscription.largest_location = Some(*location);
         }
+        // draft §3.3.1 (Location Filters): SUBSCRIBE の初期フィルタは SUBSCRIBE_OK の
+        // LARGEST_OBJECT (省略時は Largest Object なし) で確定する。
+        let (filter_start, filter_end) = resolve_location_filter(
+            subscription.filter.as_ref(),
+            ok_largest.as_ref(),
+            LocationFilterContext::Subscription,
+        );
+        subscription.filter_start = filter_start;
+        subscription.filter_end = filter_end;
         // draft-ietf-moq-transport-23 §10.6 (DYNAMIC GROUPS) / §9.19.19 (NEW GROUP REQUEST
         // Parameter): SUBSCRIBE_OK で peer publisher が発行した Track Properties から
         // DYNAMIC_GROUPS の対応状況を求める (自側が subscriber なので REQUEST_UPDATE 送信時の
@@ -1174,7 +1185,7 @@ impl Session {
     ///
     /// - 未応答グループが無い: 従来どおり即時に REQUEST_ERROR を送る。
     /// - 未応答グループがある: 拒否内容を [`PendingUpdateGroup`] としてキューへ積み、
-    ///   先行グループの OK が送出された時点 (`Session::send_request_ok`) で
+    ///   先行グループの全 OK が送出された時点 (`Session::send_request_ok`) で
     ///   REQUEST_ERROR を自動送出する。拒否した更新はアプリへ通知しない
     ///   (アプリは拒否された更新への応答を返さない)。
     ///
@@ -1387,8 +1398,10 @@ impl Session {
         // 受信順に処理し、更新ごとに 1 つの REQUEST_UPDATE_OK / REQUEST_UPDATE_ERROR を返す。
         // 処理の合体 (coalescing) は累積結果のみを適用する形で許されるが、FILL_PARAMETERS を
         // 含む更新は合体できない (§9.19.15 (FILL PARAMETERS Parameter))。そのため未応答の
-        // 更新は「受信順のグループ」として保持し、FILL_PARAMETERS を含む更新の前後を境界に
-        // する。先頭グループは `send_request_ok` が応答時に適用して取り除く。
+        // 更新は「受信順のグループ」として保持し、FILL_PARAMETERS を含む更新の前後と、
+        // 受信者が publisher の場合の LOCATION_FILTER を含む更新の前後を境界にする。
+        // 先頭グループは `send_request_ok` が応答時に処理し、更新数分の OK を返し終えた
+        // 時点で取り除く。
         //
         // `view` は未応答の全グループと今回のメッセージを先頭から合体した
         // 「受信順に処理した場合の累積表示」である。累積上限の検証と fill fetch stream の
@@ -1424,14 +1437,28 @@ impl Session {
         // 新しいグループを開始する。それ以外の通常更新は末尾グループへ累積する
         // (後の値が前を上書きする)。
         let has_fill_parameters = parameters.fill_parameters().is_some();
+        let has_location_filter_update = matches!(
+            parameters.location_filter_update(),
+            Ok(LocationFilterUpdate::Set(_) | LocationFilterUpdate::Removed)
+        );
         let start_new_group = {
             let subscription = self
                 .subscriptions
                 .get(&request_id)
                 .expect("locate_request guarantees key presence");
+            let receiver_is_publisher = subscription.my_role == TrackRole::Publisher;
             let tail = subscription.pending_update_params.back();
+            let tail_has_location_filter = tail.is_some_and(|group| {
+                matches!(
+                    group.parameters.location_filter_update(),
+                    Ok(LocationFilterUpdate::Set(_) | LocationFilterUpdate::Removed)
+                )
+            });
             has_fill_parameters
+                || (receiver_is_publisher
+                    && (has_location_filter_update || tail_has_location_filter))
                 || tail.is_some_and(|group| group.has_fill_parameters)
+                || tail.is_some_and(|group| group.applied)
                 || tail.is_some_and(PendingUpdateGroup::is_rejection)
                 || subscription.pending_update_params.is_empty()
         };
@@ -1447,6 +1474,8 @@ impl Session {
                 PendingUpdateGroup {
                     parameters: group_parameters,
                     has_fill_parameters,
+                    remaining_updates: 1,
+                    applied: false,
                     rejection: None,
                 },
             )?;
@@ -1457,6 +1486,7 @@ impl Session {
                 .expect("locate_request guarantees key presence");
             if let Some(tail) = subscription.pending_update_params.back_mut() {
                 tail.parameters.merge_from(&parameters);
+                tail.remaining_updates += 1;
             }
         }
         let subscription = self
@@ -1592,6 +1622,13 @@ impl Session {
         if locally_terminated {
             return Ok(());
         }
+        let notify_largest = notify
+            .parameters
+            .largest_object()
+            .map(|(group_id, object_id)| Location {
+                group_id,
+                object_id,
+            });
         let subscription = self
             .subscriptions
             .get_mut(&request_id)
@@ -1603,7 +1640,9 @@ impl Session {
             subscription.paused = validate_paused(value)?;
         }
         // draft-ietf-moq-transport-23 §3.3.1 (Location Filters) / §9.19.9 (LOCATION FILTER Parameter):
-        // Location Filter Type 0x00 (None) はフィルタ削除、省略時は値 unchanged。解決済み値もフィルタに追随させる。
+        // Location Filter Type 0x00 (None) はフィルタ削除、省略時は値 unchanged。
+        // フィルタを含む通知は、通知の LARGEST_OBJECT (省略時は Largest Object なし) で
+        // 解決する。含まない通知では既存の filter_start / filter_end を変更しない。
         match filter_update {
             LocationFilterUpdate::Unchanged => {}
             LocationFilterUpdate::Removed => {
@@ -1613,10 +1652,9 @@ impl Session {
             }
             LocationFilterUpdate::Set(filter) => {
                 subscription.filter = Some(filter);
-                let largest = subscription.largest_received_location;
                 let (start, end) = resolve_location_filter(
                     subscription.filter.as_ref(),
-                    largest.as_ref(),
+                    notify_largest.as_ref(),
                     LocationFilterContext::Subscription,
                 );
                 subscription.filter_start = start;
@@ -1625,11 +1663,8 @@ impl Session {
         }
         // draft-ietf-moq-transport-23 §9.19.17 (LARGEST OBJECT Parameter):
         // 通知された Largest Object を広告値として保存する。
-        if let Some((group_id, object_id)) = notify.parameters.largest_object() {
-            subscription.largest_location = Some(Location {
-                group_id,
-                object_id,
-            });
+        if let Some(location) = notify_largest {
+            subscription.largest_location = Some(location);
         }
         self.events
             .push_back(SessionEvent::PublishStateNotifyReceived {

@@ -531,3 +531,61 @@ fn subscribe_ok_uses_retained_largest_object_after_datagram_forget() {
         "datagram 経路でも forget 後に publish 済みの Track 最大が載ること"
     );
 }
+
+/// 2 本目の SUBSCRIBE の相対フィルタも Track 横断の Largest Object で解決される
+///
+/// draft-ietf-moq-transport-23 §3.1.4 / §9.19.9: 2 本目の subscription が観測値を持たなくても、
+/// 同じ Track の 1 本目で公開済みの最大 {3, 7} が SUBSCRIBE_OK に載り、NextObject は
+/// {3, 8} に解決される。subscription ごとの観測値だけを使う実装では {0, 0} になる。
+#[test]
+fn subscribe_relative_filter_uses_track_wide_largest_object() {
+    use shiguredo_moqt::message_parameter::{
+        LocationFilter, MessageParameter, MessageParameterValue, PARAM_LOCATION_FILTER,
+    };
+    let (mut client, mut server, first_rid) = establish_first_subscription_with_object(3, 7);
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::NextObject),
+    });
+    let second_rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, subscribe) = take_send_request(&mut client);
+    server
+        .recv_request(subscribe)
+        .expect("テストフィクスチャの前提条件を満たす");
+    server
+        .send_subscribe_ok(
+            second_rid,
+            2,
+            MessageParameters::new(),
+            TrackProperties::new(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(second_rid, ok)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let expected = Location {
+        group_id: 3,
+        object_id: 8,
+    };
+    assert_eq!(
+        server
+            .subscription(second_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "publisher は Track 横断の Largest Object で解決すること"
+    );
+    assert_eq!(
+        client
+            .subscription(second_rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "subscriber も SUBSCRIBE_OK の LARGEST_OBJECT で同じ値に解決すること"
+    );
+    assert_ne!(first_rid, second_rid);
+}

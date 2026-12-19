@@ -187,10 +187,10 @@ impl Session {
         // FILL 内側の Table 7 スコープと LOCATION_FILTER も送信前に検証し、
         // 不正値の送出と状態登録を防ぐ
         super::fill::validate_outgoing_fill_parameters(&parameters)?;
-        // draft §3.3.1 / §3.3.2: 自側が送ったフィルタを保持する。自側は subscriber なので
-        // Pass 評価には使わないが、状態として peer 側と対称に持つ。
-        let (filter_start, filter_end) =
-            resolve_location_filter(filter.as_ref(), None, LocationFilterContext::Subscription);
+        // draft §3.3.1 / §3.3.2: 自側が送ったフィルタを保持する。相対フィルタは
+        // SUBSCRIBE_OK の LARGEST_OBJECT で確定するため、ここでは解決しない。
+        let filter_start = None;
+        let filter_end = None;
         let range_filters = extract_range_filters(&parameters);
         let subscriber_priority = parameters.subscriber_priority();
         let group_order = parameters.group_order();
@@ -263,6 +263,7 @@ impl Session {
             ended_groups: HashMap::new(),
             end_of_track: None,
             pending_update_params: VecDeque::new(),
+            pending_outgoing_update_filters: VecDeque::new(),
         };
         // draft-ietf-moq-transport-23 §9.19.15 (FILL PARAMETERS Parameter): FILL_PARAMETERS は
         // 購読状態として保持されないため、publisher が開く fill fetch stream の暗黙 gap 判定に
@@ -466,14 +467,23 @@ impl Session {
         let default_publisher_group_order = track_properties.default_publisher_group_order();
         // draft-ietf-moq-transport-23 §9.8 (PUBLISH): PUBLISH の Parameters に現れる
         // subscription パラメータは初期状態として保持する (受信側と対称)。
-        // 解決時点の largest を持たないため、相対フィルタは先頭から解決される。
+        // 相対フィルタは、この PUBLISH に載せる最終 LARGEST_OBJECT で解決する。
         // delivery timeout の Parameters は保持しない。§5.2 の規則
         // (publisher は Track Property、subscriber は SUBSCRIBE / REQUEST_UPDATE の
         // Message Parameters で伝える) に従い、publisher 側値は Track Properties、
         // subscriber 側値は REQUEST_UPDATE 経路が担う。
         // この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
-        let (filter_start, filter_end) =
-            resolve_location_filter(filter.as_ref(), None, LocationFilterContext::Subscription);
+        let publish_largest = parameters
+            .largest_object()
+            .map(|(group_id, object_id)| Location {
+                group_id,
+                object_id,
+            });
+        let (filter_start, filter_end) = resolve_location_filter(
+            filter.as_ref(),
+            publish_largest.as_ref(),
+            LocationFilterContext::Subscription,
+        );
         let range_filters = SubscriptionRangeFilters::default();
         // draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter): GROUP_ORDER は
         // SUBSCRIBE / PUBLISH / SUBSCRIBE_TRACKS / FETCH に出現可能であり、PUBLISH にも
@@ -536,6 +546,7 @@ impl Session {
             ended_groups: HashMap::new(),
             end_of_track: None,
             pending_update_params: VecDeque::new(),
+            pending_outgoing_update_filters: VecDeque::new(),
         };
         self.register_subscription(request_id, subscription);
         self.request_streams
@@ -747,6 +758,21 @@ impl Session {
         if let Some(ref loc) = track_largest {
             update_largest_object_in_parameters(&mut parameters, loc);
         }
+        // draft §3.3.1 (Location Filters): SUBSCRIBE の初期フィルタは、応答に載せる
+        // 最終 LARGEST_OBJECT (アプリ指定値と Track 最大の max、省略時はなし) で確定する。
+        let ok_largest = parameters
+            .largest_object()
+            .map(|(group_id, object_id)| Location {
+                group_id,
+                object_id,
+            });
+        let (filter_start, filter_end) = resolve_location_filter(
+            subscription.filter.as_ref(),
+            ok_largest.as_ref(),
+            LocationFilterContext::Subscription,
+        );
+        subscription.filter_start = filter_start;
+        subscription.filter_end = filter_end;
         insert_alias_holder(
             &mut self.aliases.my_publisher_aliases,
             track_alias,
@@ -1018,32 +1044,66 @@ impl Session {
                 "NEW_GROUP_REQUEST in REQUEST_UPDATE for a track known not to support dynamic groups",
             ));
         }
+        // subscriber の LOCATION_FILTER 更新の直列化条件は、他の状態を変更する前に
+        // 検証する。未応答のフィルタ更新がある間は次の REQUEST_UPDATE を送れず、
+        // 未応答の REQUEST_UPDATE がある間は LOCATION_FILTER を含む更新を送れない。
+        if subscription.my_role == TrackRole::Subscriber {
+            let has_pending = !subscription.pending_outgoing_update_filters.is_empty();
+            let filter_in_flight = subscription
+                .pending_outgoing_update_filters
+                .iter()
+                .any(|update| !matches!(update, LocationFilterUpdate::Unchanged));
+            match filter_update {
+                LocationFilterUpdate::Unchanged => {
+                    if filter_in_flight {
+                        return Err(SessionError::new(
+                            SESSION_PROTOCOL_VIOLATION,
+                            "request_update cannot be sent while a LOCATION_FILTER update is outstanding",
+                        ));
+                    }
+                }
+                _ => {
+                    if has_pending {
+                        return Err(SessionError::new(
+                            SESSION_PROTOCOL_VIOLATION,
+                            "request_update with LOCATION_FILTER requires no outstanding REQUEST_UPDATE",
+                        ));
+                    }
+                }
+            }
+        }
         update_subscription_subscriber_delivery_timeouts_if_present(subscription, parameters);
         if let Some(new_paused) = new_paused {
             subscription.paused = new_paused;
         }
         // draft-ietf-moq-transport-23 §3.3.1 (Location Filters) / §9.19.9 (LOCATION FILTER Parameter):
-        // REQUEST_UPDATE に LOCATION_FILTER が含まれる場合は更新し、Type 0x00 (None) なら削除する。
-        // 省略時は値 unchanged。解決済み値もフィルタに追随させる。
-        match filter_update {
-            LocationFilterUpdate::Unchanged => {}
-            LocationFilterUpdate::Removed => {
-                subscription.filter = None;
-                subscription.filter_start = None;
-                subscription.filter_end = None;
-            }
-            LocationFilterUpdate::Set(filter) => {
-                subscription.filter = Some(filter);
-                // 解決済み値もフィルタに追随させる。相対フィルタは更新時点の largest で
-                // 解決する (REQUEST_UPDATE_OK 応答時の pending 適用と対称)。
-                let largest = subscription.largest_received_location;
-                let (start, end) = resolve_location_filter(
-                    subscription.filter.as_ref(),
-                    largest.as_ref(),
-                    LocationFilterContext::Subscription,
-                );
-                subscription.filter_start = start;
-                subscription.filter_end = end;
+        // subscriber が送る REQUEST_UPDATE のフィルタは、REQUEST_UPDATE_OK の
+        // LARGEST_OBJECT で確定するまでローカル状態へ反映しない。publisher が送る
+        // REQUEST_UPDATE は publisher 視点の Largest Object を要求メッセージで伝えられない
+        // ため、従来どおり送信時に解決する。
+        if subscription.my_role == TrackRole::Subscriber {
+            subscription
+                .pending_outgoing_update_filters
+                .push_back(filter_update);
+        } else {
+            match filter_update {
+                LocationFilterUpdate::Unchanged => {}
+                LocationFilterUpdate::Removed => {
+                    subscription.filter = None;
+                    subscription.filter_start = None;
+                    subscription.filter_end = None;
+                }
+                LocationFilterUpdate::Set(filter) => {
+                    subscription.filter = Some(filter);
+                    let largest = subscription.largest_received_location;
+                    let (start, end) = resolve_location_filter(
+                        subscription.filter.as_ref(),
+                        largest.as_ref(),
+                        LocationFilterContext::Subscription,
+                    );
+                    subscription.filter_start = start;
+                    subscription.filter_end = end;
+                }
             }
         }
         // draft-ietf-moq-transport-23 §9.19.7 (SUBSCRIBER PRIORITY Parameter): REQUEST_UPDATE に SUBSCRIBER_PRIORITY が含まれる場合は更新
@@ -1132,6 +1192,19 @@ impl Session {
                 ));
             }
         };
+        // draft-ietf-moq-transport-23 §9.10 (PUBLISH_STATE_NOTIFY) /
+        // §9.19.17 (LARGEST OBJECT Parameter): LARGEST_OBJECT は観測済みなら必須の
+        // ため、観測値がある場合は送出パラメータに補う (未公開なら省略可のまま残す)。
+        // フィルタ解決には、この補完とアプリ指定値の max を含む最終値を使う。
+        if let Some(ref loc) = track_largest {
+            update_largest_object_in_parameters(&mut parameters, loc);
+        }
+        let notify_largest = parameters
+            .largest_object()
+            .map(|(group_id, object_id)| Location {
+                group_id,
+                object_id,
+            });
         let subscription = self
             .subscriptions
             .get_mut(&request_id)
@@ -1141,7 +1214,7 @@ impl Session {
         }
         // draft-ietf-moq-transport-23 §3.3.1 (Location Filters) / §9.19.9 (LOCATION FILTER Parameter):
         // LOCATION_FILTER が含まれる場合は更新し、Type 0x00 (None) なら削除する。
-        // 省略時は値 unchanged。解決済み値もフィルタに追随させる。
+        // 省略時は値 unchanged であり、既存の解決値も変更しない。
         match filter_update {
             LocationFilterUpdate::Unchanged => {}
             LocationFilterUpdate::Removed => {
@@ -1151,21 +1224,14 @@ impl Session {
             }
             LocationFilterUpdate::Set(filter) => {
                 subscription.filter = Some(filter);
-                let largest = subscription.largest_received_location;
                 let (start, end) = resolve_location_filter(
                     subscription.filter.as_ref(),
-                    largest.as_ref(),
+                    notify_largest.as_ref(),
                     LocationFilterContext::Subscription,
                 );
                 subscription.filter_start = start;
                 subscription.filter_end = end;
             }
-        }
-        // draft-ietf-moq-transport-23 §9.10 (PUBLISH_STATE_NOTIFY) /
-        // §9.19.17 (LARGEST OBJECT Parameter): LARGEST_OBJECT は観測済みなら必須の
-        // ため、観測値がある場合は送出パラメータに補う (未公開なら省略可のまま残す)。
-        if let Some(ref loc) = track_largest {
-            update_largest_object_in_parameters(&mut parameters, loc);
         }
         let msg = ControlMessage::PublishStateNotify(PublishStateNotify { parameters });
         self.events.push_back(SessionEvent::SendOnStream {

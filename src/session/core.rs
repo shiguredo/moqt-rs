@@ -2908,6 +2908,7 @@ impl Session {
     pub(super) fn release_request_update_state(&mut self, request_id: u64) {
         if let Some(subscription) = self.subscriptions.get_mut(&request_id) {
             subscription.pending_update_params.clear();
+            subscription.pending_outgoing_update_filters.clear();
         }
         self.pending_prefix_updates.remove(&request_id);
         self.track_prefix_history.remove(&request_id);

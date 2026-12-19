@@ -721,6 +721,25 @@ fn subscribe_establishment_resolves_relative_filter_with_publisher_largest() {
     server
         .recv_request(sub_msg2)
         .expect("テストフィクスチャの前提条件を満たす");
+    // SUBSCRIBE 受信後、SUBSCRIBE_OK を送る前に Largest Object を進める。
+    server
+        .send_subgroup_object(stream_id, 2, None)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
+        server
+            .subscription(rid2)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        None,
+        "SUBSCRIBE_OK を送るまではフィルタを確定しないこと"
+    );
+    server
+        .send_subscribe_ok(rid2, 2, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_OK を送信できること");
+    let (_, ok_msg2) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid2, ok_msg2)
+        .expect("SUBSCRIBE_OK を受信できること");
     assert_eq!(
         server
             .subscription(rid2)
@@ -728,8 +747,178 @@ fn subscribe_establishment_resolves_relative_filter_with_publisher_largest() {
             .filter_start,
         Some(Location {
             group_id: 0,
-            object_id: 2,
+            object_id: 3,
         }),
-        "確立時は publisher 視点の Largest で解決されること"
+        "SUBSCRIBE_OK 送信時の最新の Largest で解決されること"
+    );
+    assert_eq!(
+        client
+            .subscription(rid2)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(Location {
+            group_id: 0,
+            object_id: 3,
+        }),
+        "SUBSCRIBE_OK 受信時の Largest で subscriber も同じ値に解決すること"
+    );
+}
+
+/// PUBLISH の相対 LOCATION_FILTER は、PUBLISH に載る最終 LARGEST_OBJECT で両端が解決する
+///
+/// draft-ietf-moq-transport-23 §3.3.1 (Location Filters): 相対フィルタは確定メッセージの
+/// Largest Object で 1 度だけ解決する。アプリ指定の LARGEST_OBJECT {5, 3} と
+/// RelativeGroup{0} の PUBLISH では start が {6, 0} になる。LARGEST_OBJECT がなければ
+/// Largest Object なしの {0, 0} になる。
+#[test]
+fn publish_relative_filter_resolves_with_final_largest() {
+    use shiguredo_moqt::message_parameter::{
+        LocationFilter, MessageParameter, MessageParameterValue, PARAM_LARGEST_OBJECT,
+        PARAM_LOCATION_FILTER,
+    };
+    let (mut client, mut server) = establish_pair();
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_LARGEST_OBJECT,
+        value: MessageParameterValue::Location {
+            group: 5,
+            object: 3,
+        },
+    });
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 0,
+        }),
+    });
+    let rid = client
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            71,
+            params,
+            TrackProperties::new(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, publish) = take_send_request(&mut client);
+    server
+        .recv_request(publish)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let expected = Location {
+        group_id: 6,
+        object_id: 0,
+    };
+    assert_eq!(
+        client
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "PUBLISH 送信側はアプリ指定 LARGEST_OBJECT で解決すること"
+    );
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "PUBLISH 受信側も同じ LARGEST_OBJECT で解決すること"
+    );
+
+    let (mut client2, mut server2) = establish_pair();
+    let mut params2 = MessageParameters::new();
+    params2.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 0,
+        }),
+    });
+    let rid2 = client2
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam2".to_vec(),
+            72,
+            params2,
+            TrackProperties::new(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, publish2) = take_send_request(&mut client2);
+    server2
+        .recv_request(publish2)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
+        client2
+            .subscription(rid2)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(Location {
+            group_id: 0,
+            object_id: 0,
+        }),
+        "LARGEST_OBJECT のない PUBLISH は Largest Object なしで解決すること"
+    );
+    assert_eq!(
+        server2
+            .subscription(rid2)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(Location {
+            group_id: 0,
+            object_id: 0,
+        }),
+        "受信側も同じ値に解決すること"
+    );
+}
+
+/// LARGEST_OBJECT のない SUBSCRIBE_OK では相対フィルタを Largest Object なしで解決する
+///
+/// draft-ietf-moq-transport-23 §9.19.17: SUBSCRIBE_OK に LARGEST_OBJECT がなければ、
+/// 相対フィルタは Largest Object なしで解決し、既存の largest_location を基準にしない。
+#[test]
+fn subscribe_ok_without_largest_resolves_relative_filter_from_origin() {
+    use shiguredo_moqt::message_parameter::{
+        LocationFilter, MessageParameter, MessageParameterValue, PARAM_LOCATION_FILTER,
+    };
+    let (mut client, mut server) = establish_pair();
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_LOCATION_FILTER,
+        value: MessageParameterValue::LocationFilter(LocationFilter::RelativeGroup {
+            start_group: 0,
+        }),
+    });
+    let rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), params)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, subscribe) = take_send_request(&mut client);
+    server
+        .recv_request(subscribe)
+        .expect("テストフィクスチャの前提条件を満たす");
+    server
+        .send_subscribe_ok(rid, 1, MessageParameters::new(), TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let expected = Location {
+        group_id: 0,
+        object_id: 0,
+    };
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "publisher は SUBSCRIBE_OK に LARGEST_OBJECT がなければ Largest Object なしで解決すること"
+    );
+    assert_eq!(
+        client
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .filter_start,
+        Some(expected),
+        "subscriber も同じ値に解決すること"
     );
 }

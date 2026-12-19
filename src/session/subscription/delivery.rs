@@ -402,6 +402,7 @@ mod tests {
             ended_groups: hashbrown::HashMap::new(),
             end_of_track: None,
             pending_update_params: VecDeque::new(),
+            pending_outgoing_update_filters: VecDeque::new(),
         }
     }
 

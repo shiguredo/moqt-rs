@@ -9,9 +9,7 @@ use crate::message::{
     ControlMessage, ErrorDetails, PUBLISH_OK_ALLOWED_PARAMS, PublishDone,
     REQUEST_UPDATE_OK_ALLOWED_PARAMS, ReasonPhrase, common::Location,
 };
-use crate::message_parameter::{
-    LocationFilterContext, LocationFilterUpdate, MessageParameters, PARAM_LARGEST_OBJECT,
-};
+use crate::message_parameter::{LocationFilterContext, LocationFilterUpdate, MessageParameters};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -138,6 +136,33 @@ impl Session {
             )?;
             return Ok(SubscriptionOkResponse::Rejected);
         }
+        // REQUEST_UPDATE_OK に載せる最終 LARGEST_OBJECT を先に確定する。LARGEST_OBJECT は
+        // アプリ指定値と Track 最大の max で決まり、受信者 publisher のフィルタ解決にも
+        // 同じ値を使う。Pending(Publisher) の PUBLISH_OK では LARGEST_OBJECT を扱わない。
+        let track_largest = self
+            .subscriptions
+            .get(&request_id)
+            .and_then(|subscription| {
+                if subscription.my_role == TrackRole::Publisher {
+                    self.publisher_track_largest(
+                        &subscription.track_namespace,
+                        &subscription.track_name,
+                    )
+                } else {
+                    effective_largest_object(subscription)
+                }
+            });
+        if state == SubscriptionState::Established
+            && let Some(ref loc) = track_largest
+        {
+            update_largest_object_in_parameters(parameters, loc);
+        }
+        let response_largest = parameters
+            .largest_object()
+            .map(|(group_id, object_id)| Location {
+                group_id,
+                object_id,
+            });
         // PAUSED 1→0 (購読の再開) の受理を検出したかどうか。`subscription` の可変借用が
         // 続いている間は `discard_outgoing_subgroup_cancel_tracking` を呼べないため、
         // 適用結果だけを退避し、借用が終わってから破棄する。
@@ -176,8 +201,17 @@ impl Session {
                 // 現状の draft では REQUEST_UPDATE に EXPIRES は許可されていないため、
                 // グループから EXPIRES が到達することはないが、将来の draft 変更に備えて
                 // 適用しておく。
-                if let Some(group) = subscription.pending_update_params.pop_front() {
-                    let pending_params = group.parameters;
+                let mut pending_params = None;
+                if let Some(group) = subscription.pending_update_params.front_mut() {
+                    if !group.applied {
+                        group.applied = true;
+                        pending_params = Some(group.parameters.clone());
+                    }
+                    if group.remaining_updates > 0 {
+                        group.remaining_updates -= 1;
+                    }
+                }
+                if let Some(pending_params) = pending_params {
                     update_subscription_subscriber_delivery_timeouts_if_present(
                         subscription,
                         &pending_params,
@@ -237,16 +271,41 @@ impl Session {
                     // パラメータに現れた型だけを差し替える。subscription に累積パラメータを
                     // 別途持つ案は、適用済みの `range_filters` と二重管理になるため採らない。
                     apply_range_filter_update(&mut subscription.range_filters, &pending_params);
-                    // draft §3.3.1 (Location Filters): 相対フィルタは更新時点の largest で解決する。
-                    // フィルタ不変 (Unchanged) の場合も応答時点の largest で再解決する (旧来挙動)。
-                    let largest = subscription.largest_received_location;
-                    let (start, end) = resolve_location_filter(
-                        subscription.filter.as_ref(),
-                        largest.as_ref(),
-                        LocationFilterContext::Subscription,
-                    );
-                    subscription.filter_start = start;
-                    subscription.filter_end = end;
+                    // draft §3.3.1 (Location Filters): 受信者が publisher の場合は、この
+                    // REQUEST_UPDATE_OK に載せる最終 LARGEST_OBJECT で相対フィルタを解決する。
+                    // LOCATION_FILTER を含まない更新や Removed では既存の解決値を変更しない。
+                    // 受信者が subscriber の publisher 発更新は範囲外であり、現行の
+                    // largest_received_location による再解決を維持する。
+                    if subscription.my_role == TrackRole::Publisher {
+                        if matches!(
+                            pending_params.location_filter_update(),
+                            Ok(LocationFilterUpdate::Set(_))
+                        ) {
+                            let (start, end) = resolve_location_filter(
+                                subscription.filter.as_ref(),
+                                response_largest.as_ref(),
+                                LocationFilterContext::Subscription,
+                            );
+                            subscription.filter_start = start;
+                            subscription.filter_end = end;
+                        }
+                    } else {
+                        let largest = subscription.largest_received_location;
+                        let (start, end) = resolve_location_filter(
+                            subscription.filter.as_ref(),
+                            largest.as_ref(),
+                            LocationFilterContext::Subscription,
+                        );
+                        subscription.filter_start = start;
+                        subscription.filter_end = end;
+                    }
+                }
+                if subscription
+                    .pending_update_params
+                    .front()
+                    .is_some_and(|group| group.remaining_updates == 0)
+                {
+                    subscription.pending_update_params.pop_front();
                 }
                 // REQUEST_OK / REQUEST_UPDATE_OK パラメータに EXPIRES が含まれれば更新し、
                 // 含まれなければ前回値を維持する。
@@ -265,37 +324,7 @@ impl Session {
             // 同じ契機で破棄する
             self.discard_outgoing_subgroup_cancel_tracking(request_id);
         }
-        // draft-ietf-moq-transport-23 §9.19.17 (LARGEST OBJECT Parameter): LARGEST_OBJECT は actual received 以上でなければならない
-        // draft-ietf-moq-transport-23 §9.19.17 (LARGEST OBJECT Parameter) /
-        // §3.1.4 (Largest Object): LARGEST_OBJECT は Track 単位の値である。
-        // 自側 publisher 役では `publisher_track_largest` が返す Track 最大 (live な
-        // subscription 群の最大値と、Track 単位で保持した自側 publish 済み最大の大きい方) を
-        // 使い、自側 subscriber 役では従来どおり当該 subscription の
-        // effective_largest_object を使う
-        // (subscriber 役は peer から受信した値を保持しており、購読横断の集約は対象外)。
-        // self の可変借用より前に求める (不変借用が必要なため)。
-        let track_largest = self
-            .subscriptions
-            .get(&request_id)
-            .and_then(|subscription| {
-                if subscription.my_role == TrackRole::Publisher {
-                    self.publisher_track_largest(
-                        &subscription.track_namespace,
-                        &subscription.track_name,
-                    )
-                } else {
-                    effective_largest_object(subscription)
-                }
-            });
         if let Some(subscription) = self.subscriptions.get_mut(&request_id) {
-            // LARGEST_OBJECT を許可する context (REQUEST_UPDATE_OK / TRACK_STATUS_OK 経路) でのみ
-            // max 合流を行う。PUBLISH_OK context では §9.19.17 (LARGEST OBJECT Parameter) が
-            // PUBLISH_OK を列挙していないため注入しない。
-            let context_allows_largest_object = allowed_params_for_context
-                .is_some_and(|(allowed, _)| allowed.contains(&PARAM_LARGEST_OBJECT));
-            if context_allows_largest_object && let Some(ref effective) = track_largest {
-                update_largest_object_in_parameters(parameters, effective);
-            }
             // LARGEST_OBJECT の保存は自側が subscriber の場合に限る
             // (旧称 Joining Location の publisher 側保存は draft-20 で廃止された)。
             // この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
@@ -624,6 +653,38 @@ impl Session {
             }
             // REQUEST_UPDATE への成功応答: state は維持
             SubscriptionState::Established => {
+                // subscriber が送った REQUEST_UPDATE の応答なら、送信順のフィルタ更新
+                // キュー先頭を OK の LARGEST_OBJECT で確定する。publisher initiator の
+                // 経路は範囲外であり、既存挙動を維持する。
+                let ok_largest =
+                    parameters
+                        .largest_object()
+                        .map(|(group_id, object_id)| Location {
+                            group_id,
+                            object_id,
+                        });
+                if subscription.my_role == TrackRole::Subscriber
+                    && let Some(update) = subscription.pending_outgoing_update_filters.pop_front()
+                {
+                    match update {
+                        LocationFilterUpdate::Unchanged => {}
+                        LocationFilterUpdate::Removed => {
+                            subscription.filter = None;
+                            subscription.filter_start = None;
+                            subscription.filter_end = None;
+                        }
+                        LocationFilterUpdate::Set(filter) => {
+                            subscription.filter = Some(filter);
+                            let (start, end) = resolve_location_filter(
+                                subscription.filter.as_ref(),
+                                ok_largest.as_ref(),
+                                LocationFilterContext::Subscription,
+                            );
+                            subscription.filter_start = start;
+                            subscription.filter_end = end;
+                        }
+                    }
+                }
                 // LARGEST_OBJECT の保存は自側が subscriber の場合に限る。
                 // publisher 側の保存は draft-20 で廃止された
                 // (draft-ietf-moq-transport-23 Appendix A.4 (Since draft-ietf-moq-transport-19))。
@@ -955,6 +1016,8 @@ mod tests {
         PendingUpdateGroup {
             parameters: MessageParameters::new(),
             has_fill_parameters: false,
+            remaining_updates: 1,
+            applied: false,
             rejection: None,
         }
     }

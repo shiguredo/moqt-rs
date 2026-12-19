@@ -527,13 +527,14 @@ fn forget_subscription_removes_all_indices() -> noprop::TestResult {
 /// processed in order" / "The receiver MUST still send a REQUEST_UPDATE_OK for each
 /// successful update" / "REQUEST_UPDATE_OKs MUST be returned in the order the
 /// REQUEST_UPDATEs were received". 通常の更新は合体 (coalesce) して累積結果のみを適用
-/// できるが、FILL_PARAMETERS を含む更新は合体できない (§9.19.15)。そのため受信順の
-/// グループ単位で状態が適用され、応答の個数は受信数と一致する。
+/// できるが、FILL_PARAMETERS を含む更新は合体できない (§9.19.15)。受信者が publisher の
+/// 場合、LOCATION_FILTER を含む更新も合体の境界になる。そのため受信順のグループ単位で
+/// 状態が適用され、応答の個数は受信数と一致する。
 ///
 /// 本性質は任意の更新列 (PAUSED / LOCATION_FILTER / FILL の組合せ) について次を検証する。
 ///
-/// - FILL の前後がグループ境界になり、グループ数が境界規則と一致する
-/// - 応答 k 回目の直後の paused / filter が、先頭から k グループ目までを適用した値になり、
+/// - FILL_PARAMETERS と LOCATION_FILTER の境界がグループ境界になり、グループ数が境界規則と一致する
+/// - 応答 k 回目の直後の paused / filter が、受信した更新に OK を返した位置までを適用した値になり、
 ///   未応答の後続グループの値が先に適用されない
 /// - 応答の個数が受信数と一致し、最後にキューが空になる
 #[test]
@@ -553,21 +554,22 @@ fn request_update_groups_apply_in_receive_order() -> noprop::TestResult {
 
     /// 更新列から受信順の coalescing グループを求める
     ///
-    /// FILL_PARAMETERS を含む更新は単独グループになり、その直後の通常更新も
-    /// 新しいグループを開始する。それ以外は直前のグループへ合体する。
+    /// FILL_PARAMETERS または LOCATION_FILTER を含む更新は単独グループになり、その直後の
+    /// 通常更新も新しいグループを開始する。それ以外は直前のグループへ合体する。
     fn group_indices(updates: &[SampledUpdate]) -> Vec<Vec<usize>> {
         let mut groups: Vec<Vec<usize>> = Vec::new();
-        let mut tail_is_fill = false;
+        let mut tail_is_boundary = false;
         for (index, update) in updates.iter().enumerate() {
-            if update.has_fill || groups.is_empty() || tail_is_fill {
+            let is_boundary = update.has_fill || update.filter.is_some();
+            if is_boundary || groups.is_empty() || tail_is_boundary {
                 groups.push(vec![index]);
-                tail_is_fill = update.has_fill;
             } else {
                 groups
                     .last_mut()
                     .expect("グループは 1 件以上ある")
                     .push(index);
             }
+            tail_is_boundary = is_boundary;
         }
         groups
     }
@@ -649,8 +651,10 @@ fn request_update_groups_apply_in_receive_order() -> noprop::TestResult {
             .recv_stream_message(rid, ok)
             .expect("テストフィクスチャの前提条件を満たす");
 
-        // 更新を応答を待たずに送受信する
-        for update in &updates {
+        // 更新を応答を待たずに受信側へ流し込む。LOCATION_FILTER を含む更新は
+        // ローカル送信 API の直列化条件で連続送信できないため、remote peer からの
+        // REQUEST_UPDATE として直接与える。
+        for (index, update) in updates.iter().enumerate() {
             let mut parameters = MessageParameters::new();
             if update.has_fill {
                 parameters.push(MessageParameter {
@@ -670,13 +674,16 @@ fn request_update_groups_apply_in_receive_order() -> noprop::TestResult {
                     value: MessageParameterValue::LocationFilter(filter),
                 });
             }
-            client
-                .send_request_update(rid, parameters)
-                .expect("テストフィクスチャの前提条件を満たす");
-            let (stream_rid, message) = take_send_on_stream(&mut client);
-            assert_eq!(stream_rid, rid, "購読の bidi stream に送ること");
             server
-                .recv_stream_message(rid, message)
+                .recv_stream_message(
+                    rid,
+                    shiguredo_moqt::message::ControlMessage::RequestUpdate(
+                        shiguredo_moqt::message::RequestUpdate {
+                            request_id: rid + 1000 + (index as u64) * 2,
+                            parameters,
+                        },
+                    ),
+                )
                 .expect("テストフィクスチャの前提条件を満たす");
         }
 
@@ -703,7 +710,7 @@ fn request_update_groups_apply_in_receive_order() -> noprop::TestResult {
         assert_eq!(
             subscription.pending_update_params.len(),
             groups.len(),
-            "FILL の前後を境界としたグループ数になること"
+            "FILL と LOCATION_FILTER を境界としたグループ数になること"
         );
         assert_eq!(
             subscription
@@ -718,8 +725,9 @@ fn request_update_groups_apply_in_receive_order() -> noprop::TestResult {
             "fill を含むグループだけが境界として印されること"
         );
 
-        // 応答ごとに先頭グループだけが適用される
-        for answered in 1..=groups.len() {
+        // REQUEST_UPDATE_OK は更新ごとに 1 通返す。合体されたグループは、そのグループの
+        // 先頭更新への応答で 1 度だけ適用され、残りの更新への応答では状態を変えない。
+        for answered in 1..=updates.len() {
             server
                 .send_request_ok(rid, MessageParameters::new(), TrackProperties::default())
                 .expect("REQUEST_UPDATE_OK の送信に成功すること");
@@ -729,11 +737,19 @@ fn request_update_groups_apply_in_receive_order() -> noprop::TestResult {
                 matches!(message, ControlMessage::RequestOk(_)),
                 "REQUEST_UPDATE_OK で応答すること: {message:?}"
             );
+            let applied_groups = groups
+                .iter()
+                .take_while(|group| group[0] < answered)
+                .count();
+            let remaining_groups = groups
+                .iter()
+                .filter(|group| group[0] + group.len() > answered)
+                .count();
             let subscription = server
                 .subscription(rid)
                 .expect("テストフィクスチャの前提条件を満たす");
             let (expected_paused, expected_filter) =
-                expected_state_after(&updates, &groups, answered);
+                expected_state_after(&updates, &groups, applied_groups);
             assert_eq!(
                 subscription.paused, expected_paused,
                 "応答したグループまでの PAUSED が適用されること"
@@ -744,8 +760,8 @@ fn request_update_groups_apply_in_receive_order() -> noprop::TestResult {
             );
             assert_eq!(
                 subscription.pending_update_params.len(),
-                groups.len() - answered,
-                "応答したグループだけがキューから取り除かれること"
+                remaining_groups,
+                "全ての更新に OK を返したグループだけがキューから取り除かれること"
             );
         }
         assert_eq!(
