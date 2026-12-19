@@ -53,7 +53,7 @@ jobs:
           # workspace 全体の clippy は crates のビルド依存が必要なため skip する
           PREK_SKIP: cargo-clippy
         with:
-          prek-version: "0.5.12"
+          prek-version: "0.6.1"
       # pbt が aws-lc-rs を有効にするため、default feature と pbt を分けて実行する
       - name: shiguredo_moqt の default feature のテストを実行する
         run: cargo test --locked -p shiguredo_moqt

@@ -2,7 +2,14 @@
 # https://prek.j178.dev
 #:schema https://www.schemastore.org/prek.json
 
-minimum_prek_version = "0.4.0"
+minimum_prek_version = "0.6.1"
+
+# 最初に失敗したフックで残りをスキップする
+fail_fast = true
+# stages 未指定のフックは pre-commit でだけ実行される
+default_stages = ["pre-commit"]
+# prek install で pre-commit と pre-push の両方の Git フックを入れる
+default_install_hook_types = ["pre-commit", "pre-push"]
 
 # refs/ は参照仕様書、Cargo.lock は cargo が生成・管理するためフック対象外
 # (target/ は .gitignore でステージされないため exclude 不要)
@@ -21,7 +28,7 @@ hooks = [
 # tombi: TOML のフォーマッタ・リンタ
 [[repos]]
 repo = "https://github.com/tombi-toml/tombi-pre-commit"
-rev = "v1.5.2"
+rev = "v1.12.1"
 hooks = [
   { id = "tombi-lint" },
   { id = "tombi-format" },
@@ -31,25 +38,38 @@ hooks = [
 # (設定は .markdownlint.jsonc を参照する)
 [[repos]]
 repo = "https://github.com/DavidAnson/markdownlint-cli2"
-rev = "v0.23.2"
+rev = "v0.25.0"
 hooks = [
   { id = "markdownlint-cli2" },
 ]
 
+# prek 組み込みフック (オフラインで動作する Rust ネイティブ実装)
 [[repos]]
 repo = "builtin"
 hooks = [
   { id = "trailing-whitespace" },
   { id = "end-of-file-fixer" },
+  { id = "fix-byte-order-marker" },
   { id = "check-toml" },
+  # GitHub Actions のワークフロー YAML を構文チェックする
+  { id = "check-yaml" },
+  # .markdownlint.jsonc は末尾カンマを含むため許可する
+  { id = "check-jsonc", args = ["--allow-trailing-commas"] },
   { id = "check-merge-conflict" },
+  { id = "check-case-conflict" },
+  # Windows で扱えないファイル名の混入を防ぐ
+  { id = "check-illegal-windows-names" },
   { id = "check-added-large-files" },
   { id = "detect-private-key" },
-  { id = "check-case-conflict" },
   { id = "mixed-line-ending", args = ["--fix=lf"] },
-  { id = "fix-byte-order-marker" },
+  # シンボリックリンクだったファイルが実体ファイルとしてコミットされるのを検出する
+  { id = "destroyed-symlinks" },
+  # shebang 付きスクリプトに実行権限があるか確認する
+  # Rust の inner attribute #![...] が shebang と誤判定されるため Rust ファイルは除外する
+  { id = "check-shebang-scripts-are-executable", exclude_types = ["rust"] },
 ]
 
+# プロジェクト固有のローカルフック
 [[repos]]
 repo = "local"
 hooks = [

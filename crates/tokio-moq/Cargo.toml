@@ -6,6 +6,13 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 
+[features]
+# in-process の peer harness (`peer_harness`) を他クレートへ公開する。
+#
+# `crates/moq-pub` / `crates/moq-sub` の `#[cfg(test)] mod tests` から参照するために使う。
+# 既定 off であり、本 crate は publish = false のため、テスト専用モジュールの公開例外とする。
+test-support = ["dep:rcgen"]
+
 [dependencies]
 # 時雨堂クレート
 
@@ -62,10 +69,3 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 # テストで tokio の時計を止める (start_paused / advance) ため test-util を有効にする。
 # full は通常依存で有効なため、ここでは足りない feature だけを足す
 tokio = { version = "1.54", features = ["test-util"] }
-
-[features]
-# in-process の peer harness (`peer_harness`) を他クレートへ公開する。
-#
-# `crates/moq-pub` / `crates/moq-sub` の `#[cfg(test)] mod tests` から参照するために使う。
-# 既定 off であり、本 crate は publish = false のため、テスト専用モジュールの公開例外とする。
-test-support = ["dep:rcgen"]

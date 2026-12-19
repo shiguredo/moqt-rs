@@ -9,18 +9,10 @@ repository = "https://github.com/shiguredo/moqt-rs"
 license = "Apache-2.0"
 include = ["/LICENSE", "/README.md", "/src/**"]
 
-[workspace]
-members = [
-  "crates/happy-eyeballs",
-  "crates/moq-cenc",
-  "crates/moq-codec",
-  "crates/moq-pub",
-  "crates/moq-sub",
-  "crates/tokio-moq",
-  "e2e-tests",
-  "pbt",
-]
-exclude = ["fuzz"]
+[features]
+# COSE の署名 / 検証に aws-lc-rs を使う
+# aws-lc-rs は no_std ターゲットではビルドできないため、既定では無効にする
+aws-lc-rs = ["dep:aws-lc-rs"]
 
 [dependencies]
 # COSE の署名 / 検証 (C4M: draft-ietf-moq-c4m-02)。optional feature "aws-lc-rs" で有効にする
@@ -42,7 +34,15 @@ noflate = "0.1"
 # nojson の default feature (std) を無効化して no_std ビルドを通す
 nojson = { version = "0.3", default-features = false }
 
-[features]
-# COSE の署名 / 検証に aws-lc-rs を使う
-# aws-lc-rs は no_std ターゲットではビルドできないため、既定では無効にする
-aws-lc-rs = ["dep:aws-lc-rs"]
+[workspace]
+members = [
+  "crates/happy-eyeballs",
+  "crates/moq-cenc",
+  "crates/moq-codec",
+  "crates/moq-pub",
+  "crates/moq-sub",
+  "crates/tokio-moq",
+  "e2e-tests",
+  "pbt",
+]
+exclude = ["fuzz"]
