@@ -18,7 +18,7 @@
 # - docs/ や issues/ などだけを変更した push / pull_request では workflow を起動しない。
 #   実 relay を必要とする E2E テストを実行する意味がないため
 # - e2e-tests の fmt / clippy / relay を必要としないテストは secret の有無にかかわらず実行する。
-#   relay を必要とする 16 テストだけを TEST_MOQT_URI がある場合に --ignored で実行する。
+#   relay を必要とする 18 テストだけを TEST_MOQT_URI がある場合に --ignored で実行する。
 #   e2e-tests は crates 配下の clippy の対象外なので、ここで lint する
 
 name: E2E Test
@@ -105,10 +105,13 @@ jobs:
             echo "::add-mask::${TEST_MOQT_URI#*#}"
           fi
 
+      # 複数の publisher / subscriber を同時に動かすと、macOS runner 上で映像 capture が
+      # 30 fps を大きく下回り、フレーム数の判定が不安定になる。リレーを使うテストは
+      # 直列実行して CPU 競合を避ける。
       - name: relay を介した PUBLISH / SUBSCRIBE を確認する
         if: env.TEST_MOQT_URI != ''
         env:
           MOQT_E2E_URL: ${{ secrets.TEST_MOQT_URI }}
           MOQT_E2E_TRANSPORT: ${{ vars.TEST_MOQT_TRANSPORT }}
           MOQT_E2E_INSECURE: ${{ vars.TEST_MOQT_INSECURE }}
-        run: cargo test --locked -p e2e-tests -- --ignored
+        run: cargo test --locked -p e2e-tests -- --ignored --test-threads=1
