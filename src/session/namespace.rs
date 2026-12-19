@@ -1675,6 +1675,54 @@ impl Session {
         Ok(())
     }
 
+    /// SUBSCRIBE_TRACKS の結果として PUBLISH を送る前の、状態を変更しない検証
+    ///
+    /// `SUBSCRIBE_TRACKS_ID` が対応する要求を指していない場合と自側が Publisher でない
+    /// 場合は `Ok(true)` を返す。Publisher の場合、prefix 一致・PUBLISH_SKIPPED 後の
+    /// PUBLISH・同じ Track の重複 PUBLISH を検証し、対象 TrackSubscription の
+    /// TRACK_PROPERTY_FILTER を通過するかを返す。
+    pub(crate) fn validate_outgoing_subscribe_tracks_publish(
+        &self,
+        parameters: &MessageParameters,
+        track_namespace: &TrackNamespace,
+        track_name: &[u8],
+        track_properties: &TrackProperties,
+    ) -> Result<bool, crate::session::types::SessionError> {
+        let Some(request_id) = parameters.subscribe_tracks_id() else {
+            return Ok(true);
+        };
+        let Some(entry) = self.track_subscriptions.get(&request_id) else {
+            return Ok(true);
+        };
+        if entry.my_role != TrackRole::Publisher {
+            return Ok(true);
+        }
+        let prefix = entry.track_namespace.fields();
+        let fields = track_namespace.fields();
+        if !fields.starts_with(prefix) {
+            return Err(crate::session::types::SessionError::new(
+                SESSION_PROTOCOL_VIOLATION,
+                "PUBLISH namespace does not match the SUBSCRIBE_TRACKS prefix",
+            ));
+        }
+        let key = (fields.to_vec(), track_name.to_vec());
+        if entry.sent_skipped.contains(&key) {
+            return Err(crate::session::types::SessionError::new(
+                SESSION_PROTOCOL_VIOLATION,
+                "PUBLISH cannot follow PUBLISH_SKIPPED for the same track",
+            ));
+        }
+        if entry.sent_published.contains(&key) {
+            return Err(crate::session::types::SessionError::new(
+                SESSION_PROTOCOL_VIOLATION,
+                "duplicate PUBLISH for the same SUBSCRIBE_TRACKS track",
+            ));
+        }
+        Ok(entry
+            .parameters
+            .track_property_filter_passes(track_properties))
+    }
+
     /// SUBSCRIBE_TRACKS の結果として PUBLISH を送る前の検証と記録
     ///
     /// draft-ietf-moq-transport-23 §9.18 (PUBLISH_SKIPPED) / §9.5.2: PUBLISH_SKIPPED を送った

@@ -38,6 +38,57 @@ fn fields_with_total_length(count: usize, total: usize) -> Vec<Vec<u8>> {
     fields
 }
 
+/// ローカル publisher 側の SUBSCRIBE_TRACKS を Established にする
+///
+/// 返り値の server が responder (publisher) で、`send_publish` の送信側になる。
+fn establish_publisher_subscribe_tracks(parameters: MessageParameters) -> (Session, Session, u64) {
+    let (mut client, mut server) =
+        establish_pair_with_options(SetupOptions::new(), max_filter_options());
+    let rid = client
+        .send_subscribe_tracks(ns(&[b"live"]), parameters)
+        .expect("SUBSCRIBE_TRACKS を送信できること");
+    let (_, message) = take_send_request(&mut client);
+    server
+        .recv_request(message)
+        .expect("SUBSCRIBE_TRACKS を受理できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_TRACKS_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("SUBSCRIBE_TRACKS_OK を受理できること");
+    let _ = drain_events(&mut client);
+    let _ = drain_events(&mut server);
+    (client, server, rid)
+}
+
+/// TRACK_PROPERTY_FILTER (SetID 0, Property Type 2, 0..=1) 付きパラメータを作る
+fn track_property_filter_params(include_properties: Option<u8>) -> MessageParameters {
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_TRACK_PROPERTY_FILTER,
+        value: MessageParameterValue::LengthPrefixed(vec![0x00, 0x02, 0x00, 0x01]),
+    });
+    if let Some(value) = include_properties {
+        params.push(MessageParameter {
+            param_type: PARAM_INCLUDE_PROPERTIES,
+            value: MessageParameterValue::Uint8(value),
+        });
+    }
+    params
+}
+
+/// プロパティ型 2 の値を持つ Track Properties を作る
+fn track_properties_with_type2(value: u64) -> TrackProperties {
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: 0x02,
+        value: TrackPropertyValue::VarInt(value),
+    });
+    props
+}
+
 /// SUBSCRIBE_NAMESPACE を Established にした client / server / request id を返す
 fn establish_established_subscribe_namespace(prefix: Vec<Vec<u8>>) -> (Session, Session, u64) {
     let (mut client, mut server) = establish_pair();
@@ -1969,4 +2020,505 @@ fn send_publish_skipped_rejects_full_track_name_without_state_change() {
         .expect("Full Track Name 4,096 バイトちょうどは送信できること");
     let (_, message) = take_send_on_stream(&mut server);
     assert!(matches!(message, ControlMessage::PublishSkipped(_)));
+}
+
+/// SUBSCRIBE_TRACKS の TRACK_PROPERTY_FILTER を通過しない PUBLISH は送信しない
+#[test]
+fn send_publish_rejects_track_property_filter_mismatch() {
+    use shiguredo_moqt::session::types::SendRequestError;
+
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(None));
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let err = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            track_properties_with_type2(5),
+        )
+        .expect_err("TRACK_PROPERTY_FILTER を満たさない PUBLISH は送信できないこと");
+    assert!(matches!(err, SendRequestError::LocalFilterMismatch));
+    assert!(
+        server.poll_event().is_none(),
+        "フィルタ不通過ではイベントを発行しないこと"
+    );
+    assert!(
+        server
+            .track_subscription(rid)
+            .expect("SUBSCRIBE_TRACKS が存在すること")
+            .sent_published
+            .is_empty(),
+        "フィルタ不通過では sent_published を更新しないこと"
+    );
+}
+
+/// SUBSCRIBE_TRACKS の TRACK_PROPERTY_FILTER を通過する PUBLISH は送出する
+#[test]
+fn send_publish_accepts_track_property_filter_match() {
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(None));
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let pub_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            track_properties_with_type2(1),
+        )
+        .expect("TRACK_PROPERTY_FILTER を満たす PUBLISH は送信できること");
+    let events = drain_events(&mut server);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::SendRequest { request_id, .. } if *request_id == pub_rid)),
+        "通過した PUBLISH の SendRequest を発行すること"
+    );
+    assert!(
+        server
+            .track_subscription(rid)
+            .expect("SUBSCRIBE_TRACKS が存在すること")
+            .sent_published
+            .contains(&(ns(&[b"live"]).fields().to_vec(), b"cam".to_vec())),
+        "通過した PUBLISH を sent_published に記録すること"
+    );
+}
+
+/// INCLUDE_PROPERTIES=0 でも空化前の Track Properties でフィルタを評価する
+#[test]
+fn send_publish_filter_uses_track_properties_before_include_properties_zero() {
+    use shiguredo_moqt::session::types::SendRequestError;
+
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(Some(0)));
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    // 空化前の値 0 はフィルタ (0..=1) を満たす
+    server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params.clone(),
+            track_properties_with_type2(0),
+        )
+        .expect("空化前の Track Properties がフィルタを満たせば送出できること");
+
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(Some(0)));
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let err = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            track_properties_with_type2(5),
+        )
+        .expect_err("空化前の値がフィルタを満たさなければ送出しないこと");
+    assert!(matches!(err, SendRequestError::LocalFilterMismatch));
+}
+
+/// 接続検証の違反は TRACK_PROPERTY_FILTER の不通過に置き換わらない
+#[test]
+fn send_publish_protocol_violation_precedes_track_property_filter() {
+    use shiguredo_moqt::error::SESSION_PROTOCOL_VIOLATION;
+
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(None));
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let first_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"ok".to_vec(),
+            1,
+            params.clone(),
+            track_properties_with_type2(1),
+        )
+        .expect("フィルタを満たす最初の PUBLISH は送信できること");
+    let _ = drain_events(&mut server);
+    let err = server
+        .send_publish(
+            ns(&[b"other"]),
+            b"bad".to_vec(),
+            2,
+            params,
+            track_properties_with_type2(5),
+        )
+        .expect_err("prefix が一致しない PUBLISH は送信できないこと");
+    assert_eq!(
+        err.as_session_error()
+            .expect("SessionError が返ること")
+            .code,
+        SESSION_PROTOCOL_VIOLATION,
+        "接続検証の違反は LocalFilterMismatch に置き換わらないこと"
+    );
+    let events = drain_events(&mut server);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::SendRequest { .. })),
+        "接続違反では PUBLISH の送信イベントを発行しないこと"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CloseSession(e) if e.code == SESSION_PROTOCOL_VIOLATION)),
+        "接続違反では SESSION_PROTOCOL_VIOLATION でセッションを閉じること"
+    );
+    assert!(
+        server.subscription(first_rid + 2).is_none(),
+        "接続違反では次の Request ID の subscription を作らないこと"
+    );
+    let sent = &server
+        .track_subscription(rid)
+        .expect("SUBSCRIBE_TRACKS が存在すること")
+        .sent_published;
+    assert!(sent.contains(&(ns(&[b"live"]).fields().to_vec(), b"ok".to_vec())));
+    assert!(!sent.contains(&(ns(&[b"other"]).fields().to_vec(), b"bad".to_vec())));
+}
+
+/// PUBLISH_SKIPPED 後の PUBLISH 違反はフィルタ不通過より優先する
+#[test]
+fn send_publish_after_skipped_violation_precedes_track_property_filter() {
+    use shiguredo_moqt::error::SESSION_PROTOCOL_VIOLATION;
+
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(None));
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let first_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"ok".to_vec(),
+            1,
+            params.clone(),
+            track_properties_with_type2(1),
+        )
+        .expect("フィルタを満たす最初の PUBLISH は送信できること");
+    let _ = drain_events(&mut server);
+    server
+        .send_publish_skipped(rid, ns(&[]), b"bad".to_vec())
+        .expect("PUBLISH_SKIPPED を送信できること");
+    let _ = drain_events(&mut server);
+    let err = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"bad".to_vec(),
+            2,
+            params,
+            track_properties_with_type2(5),
+        )
+        .expect_err("PUBLISH_SKIPPED 後の PUBLISH は拒否されること");
+    assert_eq!(
+        err.as_session_error()
+            .expect("SessionError が返ること")
+            .code,
+        SESSION_PROTOCOL_VIOLATION
+    );
+    let events = drain_events(&mut server);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::SendRequest { .. })),
+        "PUBLISH_SKIPPED 後の違反では PUBLISH を発行しないこと"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CloseSession(e) if e.code == SESSION_PROTOCOL_VIOLATION)),
+        "PUBLISH_SKIPPED 後の違反では SESSION_PROTOCOL_VIOLATION でセッションを閉じること"
+    );
+    assert!(
+        server.subscription(first_rid + 2).is_none(),
+        "PUBLISH_SKIPPED 後の違反では次の Request ID の subscription を作らないこと"
+    );
+    let sent = &server
+        .track_subscription(rid)
+        .expect("SUBSCRIBE_TRACKS が存在すること")
+        .sent_published;
+    assert!(sent.contains(&(ns(&[b"live"]).fields().to_vec(), b"ok".to_vec())));
+    assert!(!sent.contains(&(ns(&[b"live"]).fields().to_vec(), b"bad".to_vec())));
+}
+
+/// 重複 PUBLISH の違反はフィルタ不通過より優先する
+#[test]
+fn send_publish_duplicate_violation_precedes_track_property_filter() {
+    use shiguredo_moqt::error::SESSION_PROTOCOL_VIOLATION;
+
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(None));
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let first_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params.clone(),
+            track_properties_with_type2(1),
+        )
+        .expect("1 回目の PUBLISH は通過すること");
+    let _ = drain_events(&mut server);
+    let err = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            2,
+            params,
+            track_properties_with_type2(5),
+        )
+        .expect_err("同じ Track の重複 PUBLISH は拒否されること");
+    assert_eq!(
+        err.as_session_error()
+            .expect("SessionError が返ること")
+            .code,
+        SESSION_PROTOCOL_VIOLATION
+    );
+    assert!(
+        !drain_events(&mut server)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::SendRequest { .. })),
+        "重複 PUBLISH の違反では PUBLISH を発行しないこと"
+    );
+    assert_eq!(
+        server
+            .track_subscription(rid)
+            .expect("SUBSCRIBE_TRACKS が存在すること")
+            .sent_published
+            .len(),
+        1,
+        "重複 PUBLISH の違反では sent_published を増やさないこと"
+    );
+    assert!(
+        server.subscription(first_rid + 2).is_none(),
+        "重複 PUBLISH の違反では次の Request ID の subscription を作らないこと"
+    );
+}
+
+/// 自側が Subscriber の TrackSubscription ではフィルタを適用しない
+#[test]
+fn send_publish_for_subscriber_track_subscription_skips_track_property_filter() {
+    let (mut client, mut server) =
+        establish_pair_with_options(max_filter_options(), SetupOptions::new());
+    let rid = server
+        .send_subscribe_tracks(ns(&[b"live"]), track_property_filter_params(None))
+        .expect("SUBSCRIBE_TRACKS を送信できること");
+    let (_, message) = take_send_request(&mut server);
+    client
+        .recv_request(message)
+        .expect("SUBSCRIBE_TRACKS を受理できること");
+    client
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_TRACKS_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, ok)
+        .expect("SUBSCRIBE_TRACKS_OK を受理できること");
+    assert_eq!(
+        server
+            .track_subscription(rid)
+            .expect("TrackSubscription が存在すること")
+            .my_role,
+        TrackRole::Subscriber
+    );
+    let _ = drain_events(&mut server);
+
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let pub_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            track_properties_with_type2(5),
+        )
+        .expect("Subscriber の TrackSubscription にフィルタを適用しないこと");
+    let events = drain_events(&mut server);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::SendRequest { request_id, message } if *request_id == pub_rid
+                && matches!(message, ControlMessage::Publish(_))
+        )),
+        "Subscriber の TrackSubscription でも通常の PUBLISH を送出すること"
+    );
+}
+
+/// Track Properties の検証違反はフィルタ不通過より優先する
+#[test]
+fn send_publish_invalid_track_properties_precedes_track_property_filter() {
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(None));
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: 0x02,
+        value: TrackPropertyValue::VarInt(5),
+    });
+    props.push(TrackProperty {
+        prop_type: 0x02,
+        value: TrackPropertyValue::VarInt(6),
+    });
+    let err = server
+        .send_publish(ns(&[b"live"]), b"cam".to_vec(), 1, params, props)
+        .expect_err("Track Properties の検証違反は拒否されること");
+    assert!(
+        err.as_session_error().is_some(),
+        "フィルタ不通過ではなく Track Properties の検証エラーを返すこと: {err:?}"
+    );
+}
+
+/// 不正な PAUSED は TRACK_PROPERTY_FILTER の不通過より先に拒否する
+#[test]
+fn send_publish_invalid_paused_precedes_track_property_filter() {
+    use shiguredo_moqt::error::SESSION_INVALID_PARAMETER;
+
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(None));
+    let mut params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    params.push(MessageParameter {
+        param_type: PARAM_PAUSED,
+        value: MessageParameterValue::Uint8(2),
+    });
+    let err = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params,
+            track_properties_with_type2(5),
+        )
+        .expect_err("不正な PAUSED は拒否されること");
+    assert_eq!(
+        err.as_session_error()
+            .expect("SessionError が返ること")
+            .code,
+        SESSION_INVALID_PARAMETER
+    );
+}
+
+/// Track Properties の不正は接続違反より先に拒否する
+#[test]
+fn send_publish_invalid_track_properties_precedes_connection_violation() {
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(None));
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: 0x02,
+        value: TrackPropertyValue::VarInt(5),
+    });
+    props.push(TrackProperty {
+        prop_type: 0x02,
+        value: TrackPropertyValue::VarInt(6),
+    });
+    let err = server
+        .send_publish(ns(&[b"other"]), b"cam".to_vec(), 1, params, props)
+        .expect_err("Track Properties の不正は拒否されること");
+    assert_eq!(
+        err.as_session_error()
+            .expect("SessionError が返ること")
+            .reason,
+        "invalid track properties in PUBLISH",
+        "接続違反より Track Properties の検証を先に返すこと"
+    );
+}
+
+/// フィルタ不通過では Request ID、subscription、Track Alias を消費しない
+#[test]
+fn send_publish_filter_mismatch_keeps_request_id_and_alias_state() {
+    use shiguredo_moqt::session::types::SendRequestError;
+
+    let (_client, mut server, rid) =
+        establish_publisher_subscribe_tracks(track_property_filter_params(None));
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    let first_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"ok".to_vec(),
+            1,
+            params.clone(),
+            track_properties_with_type2(1),
+        )
+        .expect("フィルタを満たす最初の PUBLISH は送信できること");
+    let _ = drain_events(&mut server);
+
+    let err = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"bad".to_vec(),
+            2,
+            params.clone(),
+            track_properties_with_type2(5),
+        )
+        .expect_err("フィルタを満たさない PUBLISH は送信できないこと");
+    assert!(matches!(err, SendRequestError::LocalFilterMismatch));
+    assert!(
+        server.subscription(first_rid + 2).is_none(),
+        "フィルタ不通過では次の Request ID の subscription を作らないこと"
+    );
+    assert!(
+        !server
+            .track_subscription(rid)
+            .expect("SUBSCRIBE_TRACKS が存在すること")
+            .sent_published
+            .contains(&(ns(&[b"live"]).fields().to_vec(), b"bad".to_vec())),
+        "フィルタ不通過の Track を sent_published に記録しないこと"
+    );
+    assert!(
+        server.poll_event().is_none(),
+        "フィルタ不通過ではイベントを発行しないこと"
+    );
+
+    // 同じ Track Alias 2 を再利用できることと、Request ID が消費されていないこと
+    let next_rid = server
+        .send_publish(
+            ns(&[b"live"]),
+            b"after".to_vec(),
+            2,
+            params,
+            track_properties_with_type2(0),
+        )
+        .expect("失敗後に同じ Track Alias と次の Request ID を使えること");
+    assert_eq!(
+        next_rid,
+        first_rid + 2,
+        "フィルタ不通過で Request ID を消費しないこと"
+    );
 }

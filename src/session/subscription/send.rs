@@ -440,6 +440,13 @@ impl Session {
         if let Some(largest) = self.publisher_track_largest(&track_namespace, &track_name) {
             update_largest_object_in_parameters(&mut parameters, &largest);
         }
+        // draft-ietf-moq-transport-23 §9.19.18 (PAUSED Parameter): 送信前に値域を検証し、
+        // 不正値の送出と状態登録を防ぐ。PAUSED は Track Properties や接続検証より先に
+        // 検証し、不正値がフィルタ評価まで進まないようにする。
+        if let Some(value) = parameters.paused() {
+            validate_paused(value)?;
+        }
+        let paused = extract_paused_state(&parameters);
         // Track Properties の事前検証: `Publish::encode_message_body` の
         // `track_properties.encode(buf)?` と同一の検証を request_id 発行と状態登録より前に
         // 通す。検証がないと、subscription が Pending のまま登録され、Pending は
@@ -449,13 +456,27 @@ impl Session {
             &track_properties,
             "invalid track properties in PUBLISH",
         )?;
-        let request_id = self.request_ids.local_generator.next_id();
-        // draft-ietf-moq-transport-23 §9.19.18 (PAUSED Parameter): 送信前に値域を検証し、
-        // 不正値の送出と状態登録を防ぐ
-        if let Some(value) = parameters.paused() {
-            validate_paused(value)?;
+        // SUBSCRIBE_TRACKS の接続検証 (prefix 一致、PUBLISH_SKIPPED 後、重複 PUBLISH) と
+        // TRACK_PROPERTY_FILTER の評価を、request_id 発行と状態登録より前に行う。
+        // 接続検証の違反は既存どおり SESSION_PROTOCOL_VIOLATION を返し、フィルタ不通過は
+        // LocalFilterMismatch を返す。評価には INCLUDE_PROPERTIES=0 で Track Properties を
+        // 空化する前のアプリ入力を使う。
+        let track_property_filter_passes = match self.validate_outgoing_subscribe_tracks_publish(
+            &parameters,
+            &track_namespace,
+            &track_name,
+            &track_properties,
+        ) {
+            Ok(passes) => passes,
+            Err(err) => {
+                self.fail(err.clone());
+                return Err(err.into());
+            }
+        };
+        if !track_property_filter_passes {
+            return Err(SendRequestError::LocalFilterMismatch);
         }
-        let paused = extract_paused_state(&parameters);
+        let request_id = self.request_ids.local_generator.next_id();
         let publisher_object_delivery_timeout_ms = track_properties.object_delivery_timeout();
         let publisher_subgroup_delivery_timeout_ms = track_properties.subgroup_delivery_timeout();
         let expires = parameters
