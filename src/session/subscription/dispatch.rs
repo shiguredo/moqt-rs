@@ -12,6 +12,7 @@ use crate::message::{
 use crate::message_parameter::{
     LocationFilterContext, LocationFilterUpdate, MessageParameters, PARAM_LARGEST_OBJECT,
 };
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use super::super::core::Session;
@@ -311,15 +312,27 @@ impl Session {
         Ok(SubscriptionOkResponse::Ok)
     }
 
+    /// 応答待ちの REQUEST_UPDATE が「自動拒否でない 1 グループだけ」かを返す
+    ///
+    /// 自動拒否グループが先頭に単独で残る状態は、公開 API の受信処理では先行グループの
+    /// 応答時に flush されるため通常は作れない。条件を関数に切り出し、単体テストで固定する。
+    fn has_single_non_rejection_pending_group(pending: &VecDeque<PendingUpdateGroup>) -> bool {
+        pending.len() == 1
+            && !pending
+                .front()
+                .is_some_and(PendingUpdateGroup::is_rejection)
+    }
+
     /// subscription 用 REQUEST_ERROR の送信時状態遷移
     ///
     /// 戻り値:
-    /// - `Ok(Some(stream_count))`: Established から Terminated に遷移した。
+    /// - `Ok(Some(stream_count))`: Established の publisher から Terminated に遷移した。
     ///   呼出元は PUBLISH_DONE(UPDATE_FAILED) を送信する。open 中の outgoing subgroup
     ///   stream がある場合は §9.9 の MUST NOT に従い push を保留し、全 stream 終端後に
     ///   自動送信する (送信の実装は `send_request_error` 側)。
-    /// - `Ok(None)`: Pending から Terminated に遷移した。PUBLISH_DONE は不要。
-    /// - `Err(_)`: Terminated からの送信は不正。
+    /// - `Ok(None)`: Pending、または Established の PUBLISH 起点 subscriber から Terminated に
+    ///   遷移した。PUBLISH_DONE は不要。
+    /// - `Err(_)`: Terminated、または Established subscriber の呼び出し条件が不正。
     pub(crate) fn send_err_for_subscription(
         &mut self,
         request_id: u64,
@@ -331,11 +344,14 @@ impl Session {
         // draft §9.4 (REQUEST_ERROR) / §3.1 (Subscriptions): subscription 用 REQUEST_ERROR は
         //   - `Pending` → 初回 SUBSCRIBE / PUBLISH への失敗応答 (Terminated に遷移)
         //   - `Established` → REQUEST_UPDATE への失敗応答 (§9.5 (REQUEST_UPDATE))。
-        //     Established からの送信は本関数で Terminated に遷移し、呼出元が
-        //     PUBLISH_DONE(UPDATE_FAILED) を送信する
+        //     publisher は Terminated に遷移し、呼出元が PUBLISH_DONE(UPDATE_FAILED) を
+        //     送信する
         //     (draft §9.5.1 (Updating Subscriptions): "the publisher MUST also
         //     terminate the subscription by sending a PUBLISH_DONE with error
         //     code UPDATE_FAILED")
+        //     PUBLISH 起点の subscriber は Terminated に遷移し、PUBLISH_DONE を送らない
+        //     (REQUEST_ERROR 単独で FIN する)。SUBSCRIBE 起点の subscriber は
+        //     REQUEST_UPDATE を受け取れないため拒否する。
         // の 2 ケース。Terminated からの送信は不正。
         //
         // どちらの遷移でも request は終端するため、残っている適用待ちの
@@ -356,36 +372,61 @@ impl Session {
                 Ok(None)
             }
             SubscriptionState::Established => {
-                // draft §9.5.1: REQUEST_UPDATE 失敗時、publisher は
-                // PUBLISH_DONE(UPDATE_FAILED) を送り subscription を終了する MUST。
-                // draft §9.9 (PUBLISH_DONE) は "A publisher sends a PUBLISH_DONE message" と
-                // 規定するため、subscriber 側からの REQUEST_ERROR 応答 → PUBLISH_DONE 送出は
-                // ロール逆転 (draft §9 の MUST 違反) となる。ここで検出しないと release ビルド
-                // では debug_assert が消え、後続で subscriber 側から PUBLISH_DONE が誤送出される。
-                if subscription.my_role != TrackRole::Publisher {
-                    let err = SessionError::new(
-                        SESSION_PROTOCOL_VIOLATION,
-                        "REQUEST_ERROR on Established subscription requires publisher role",
-                    );
-                    self.fail(err.clone());
-                    return Err(err);
+                if subscription.my_role == TrackRole::Subscriber {
+                    // SUBSCRIBE 起点の subscriber は publisher から REQUEST_UPDATE を
+                    // 受け取れないため、REQUEST_ERROR の送信対象にならない。従来どおり
+                    // ロール違反としてセッションを閉じる。
+                    if subscription.is_initiator_self() {
+                        let err = SessionError::new(
+                            SESSION_PROTOCOL_VIOLATION,
+                            "REQUEST_ERROR on Established subscriber requires PUBLISH-originated subscription",
+                        );
+                        self.fail(err.clone());
+                        return Err(err);
+                    }
+                    // PUBLISH 起点の subscriber は、未応答の REQUEST_UPDATE がちょうど
+                    // 1 グループ存在し、かつ先頭が自動拒否グループでない場合だけ、
+                    // その更新への失敗応答として REQUEST_ERROR を送れる。FILL_PARAMETERS を
+                    // 含む更新と他の更新を 1 通にまとめると合体禁止の MUST に反する。
+                    // FILL_PARAMETERS を含まない複数グループも、失敗応答の合体の安全性を
+                    // 確保するため実装上の制約として受け付けない。自動拒否グループを
+                    // アプリのエラーで置き換えると応答順序が崩れるため、これもローカル API の
+                    // 誤用として状態を変えずに拒否する。
+                    if !Self::has_single_non_rejection_pending_group(
+                        &subscription.pending_update_params,
+                    ) {
+                        return Err(SessionError::new(
+                            SESSION_PROTOCOL_VIOLATION,
+                            "REQUEST_ERROR on Established subscriber requires exactly one pending REQUEST_UPDATE group",
+                        ));
+                    }
+                    // subscriber は PUBLISH_DONE を送らない。REQUEST_ERROR 単独が最終応答
+                    // になるため、呼出元 (send_request_error) が FIN を付ける。
+                    subscription.state = SubscriptionState::Terminated;
+                    Ok(None)
+                } else {
+                    // draft §9.5.1: REQUEST_UPDATE 失敗時、publisher は
+                    // PUBLISH_DONE(UPDATE_FAILED) を送り subscription を終了する MUST。
+                    // draft §9.9 (PUBLISH_DONE) は "A publisher sends a PUBLISH_DONE message" と
+                    // 規定するため、subscriber 側からの REQUEST_ERROR 応答 → PUBLISH_DONE 送出は
+                    // ロール逆転 (draft §9 の MUST 違反) となる。
+                    let stream_count = subscription.stream_counts.published_count;
+                    // 失敗応答では合体した複数の更新に単一の REQUEST_ERROR を返すため、
+                    // 未応答のグループをすべて破棄する (以後の REQUEST_UPDATE_OK は適用されない)
+                    subscription.pending_update_params.clear();
+                    subscription.state = SubscriptionState::Terminated;
+                    // draft-ietf-moq-transport-23 §3.4.1 (Opening and Closing Fill Fetch Streams):
+                    // subscription の終了時は open 中の fill fetch stream を reset する (MUST)。
+                    // PUBLISH_DONE push は send_request_error 側で行う (§9.9 の MUST NOT に
+                    // 従い、open 中の stream がある場合は保留される。fill stream も
+                    // `has_open_outgoing_data_streams_for_request` の対象に含まれる)。
+                    self.reset_open_fill_streams(request_id);
+                    // PUBLISH_DONE push は send_request_error 側で行う (§9.9 の MUST NOT に
+                    // 従い、open 中の outgoing data stream (subgroup / fill fetch) がある場合は
+                    // 保留される。ここで fill fetch stream を reset 済みのため、実際に残るのは
+                    // subgroup stream だけである)
+                    Ok(Some(stream_count))
                 }
-                let stream_count = subscription.stream_counts.published_count;
-                // 失敗応答では合体した複数の更新に単一の REQUEST_ERROR を返すため、
-                // 未応答のグループをすべて破棄する (以後の REQUEST_UPDATE_OK は適用されない)
-                subscription.pending_update_params.clear();
-                subscription.state = SubscriptionState::Terminated;
-                // draft-ietf-moq-transport-23 §3.4.1 (Opening and Closing Fill Fetch Streams):
-                // subscription の終了時は open 中の fill fetch stream を reset する (MUST)。
-                // PUBLISH_DONE push は send_request_error 側で行う (§9.9 の MUST NOT に
-                // 従い、open 中の stream がある場合は保留される。fill stream も
-                // `has_open_outgoing_data_streams_for_request` の対象に含まれる)。
-                self.reset_open_fill_streams(request_id);
-                // PUBLISH_DONE push は send_request_error 側で行う (§9.9 の MUST NOT に
-                // 従い、open 中の outgoing data stream (subgroup / fill fetch) がある場合は
-                // 保留される。ここで fill fetch stream を reset 済みのため、実際に残るのは
-                // subgroup stream だけである)
-                Ok(Some(stream_count))
             }
             SubscriptionState::Terminated => Err(SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
@@ -902,5 +943,57 @@ impl Session {
                 tracking: ResetTracking::Retained,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::types::PendingUpdateRejection;
+
+    fn normal_group() -> PendingUpdateGroup {
+        PendingUpdateGroup {
+            parameters: MessageParameters::new(),
+            has_fill_parameters: false,
+            rejection: None,
+        }
+    }
+
+    fn rejection_group() -> PendingUpdateGroup {
+        PendingUpdateGroup::rejected(PendingUpdateRejection {
+            error_code: SESSION_PROTOCOL_VIOLATION,
+            reason: "invalid filter",
+        })
+    }
+
+    /// subscriber の REQUEST_ERROR 受理条件は自動拒否でない 1 グループだけである
+    ///
+    /// 先頭が自動拒否グループの状態は公開 API の受信処理では先行グループの応答時に
+    /// flush されるため通常作れないが、条件判定を単体テストで固定する。
+    #[test]
+    fn subscriber_request_error_requires_single_non_rejection_group() {
+        let mut pending = VecDeque::new();
+        assert!(
+            !Session::has_single_non_rejection_pending_group(&pending),
+            "pending が空なら受理しないこと"
+        );
+
+        pending.push_back(normal_group());
+        assert!(
+            Session::has_single_non_rejection_pending_group(&pending),
+            "自動拒否でない 1 グループなら受理すること"
+        );
+
+        pending.push_back(normal_group());
+        assert!(
+            !Session::has_single_non_rejection_pending_group(&pending),
+            "2 グループ以上なら受理しないこと"
+        );
+
+        let only_rejection = VecDeque::from([rejection_group()]);
+        assert!(
+            !Session::has_single_non_rejection_pending_group(&only_rejection),
+            "先頭が自動拒否グループなら受理しないこと"
+        );
     }
 }

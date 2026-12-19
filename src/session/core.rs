@@ -2401,6 +2401,11 @@ impl Session {
     /// また、保留 PUBLISH_DONE が push されるまで bidi request stream を閉じないこと
     /// (§9.9 の "A publisher sends a PUBLISH_DONE message as the final message before
     /// closing the subscription's bidi stream"。遅延により REQUEST_ERROR から時間が空く)。
+    /// ただし PUBLISH 起点の Established subscriber は publisher からの REQUEST_UPDATE を
+    /// REQUEST_ERROR で拒否でき、PUBLISH_DONE を送らずに REQUEST_ERROR 単独で FIN する。
+    /// この経路は未応答の REQUEST_UPDATE がちょうど 1 グループで、先頭が自動拒否グループでは
+    /// ない場合にだけ受け付ける。条件を満たさない呼び出しはローカル API の誤用として
+    /// `PROTOCOL_VIOLATION` を返し、セッション状態を変更しない。
     /// subscriber 側は REQUEST_UPDATE 失敗応答の REQUEST_ERROR 受信で
     /// `handle_err_for_subscription` が `Terminated` に遷移させ (draft §3.1.2 の
     /// REQUEST_ERROR 受信で subscription state を終える帰結)、遷移後の

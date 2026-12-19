@@ -3688,14 +3688,9 @@ fn peer_request_update_with_invalid_paused_closes_session() {
     assert!(!got, "値域違反時に RequestUpdateReceived が発火しないこと");
 }
 
-/// draft-ietf-moq-transport-23 §9.9 (PUBLISH_DONE) は "A publisher sends a PUBLISH_DONE message"
-/// と規定するため、subscriber 側 (my_role != Publisher) からの Established subscription に対する
-/// send_request_error は role 逆転で PUBLISH_DONE を誤送出する経路となる。release ビルドでも捕捉して
-/// SESSION_PROTOCOL_VIOLATION でセッションを閉じることを検証する。
-#[test]
-fn send_request_error_from_subscriber_side_on_established_closes_session() {
+/// client=publisher、server=subscriber の PUBLISH 起点 Established subscription を作る
+fn establish_publish_origin_subscriber() -> (Session, Session, u64) {
     let (mut client, mut server) = establish_pair();
-    // client=publisher が PUBLISH を送信、server=subscriber が REQUEST_OK を返して Established
     let rid = client
         .send_publish(
             ns(&[b"live"]),
@@ -3716,15 +3711,139 @@ fn send_request_error_from_subscriber_side_on_established_closes_session() {
     client
         .recv_stream_message(rid, ok_msg)
         .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .state,
+        SubscriptionState::Established,
+        "PUBLISH 起点の subscription が Established であること"
+    );
+    (client, server, rid)
+}
 
-    // Established 確認、server 側 my_role == Subscriber であること
-    let s_sub = server
+/// PUBLISH 起点の subscriber は publisher からの REQUEST_UPDATE を REQUEST_ERROR で拒否できる
+///
+/// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE): publisher も PUBLISH 起点 subscription に
+/// REQUEST_UPDATE を送れ、その receiver は subscriber である。subscriber は REQUEST_ERROR を
+/// 送り、PUBLISH_DONE を送らない。REQUEST_ERROR 後に publisher が送る PUBLISH_DONE
+/// (UPDATE_FAILED) は subscriber が吸収する (§9.5.1 (Updating Subscriptions) / §3.1.2)。
+#[test]
+fn send_request_error_by_subscriber_on_publish_established_rejects_update() {
+    let (mut client, mut server, rid) = establish_publish_origin_subscriber();
+    client
+        .send_request_update(rid, MessageParameters::new())
+        .expect("publisher が REQUEST_UPDATE を送信できること");
+    let (_, update_msg) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update_msg)
+        .expect("subscriber が REQUEST_UPDATE を受信できること");
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("subscription が存在すること")
+            .pending_update_params
+            .len(),
+        1,
+        "受信した REQUEST_UPDATE が未応答グループとして保持されること"
+    );
+
+    server
+        .send_request_error(
+            rid,
+            0x01,
+            0,
+            shiguredo_moqt::message::ReasonPhrase::new("update failed".to_string())
+                .expect("テストフィクスチャの前提条件を満たす"),
+            ErrorDetails::new(),
+        )
+        .expect("subscriber が未応答の REQUEST_UPDATE を拒否できること");
+    let (error_rid, error_msg, fin) = take_send_on_stream_with_fin(&mut server);
+    assert_eq!(error_rid, rid);
+    assert!(
+        fin,
+        "subscriber の REQUEST_ERROR は FIN で最終応答になること"
+    );
+    let ControlMessage::RequestError(error) = &error_msg else {
+        panic!("REQUEST_ERROR が期待されたが {error_msg:?} が送出された");
+    };
+    assert_eq!(error.error_code, 0x01);
+
+    let mut saw_publish_done = false;
+    let mut saw_close = false;
+    while let Some(ev) = server.poll_event() {
+        match ev {
+            SessionEvent::SendOnStream {
+                message: ControlMessage::PublishDone(_),
+                ..
+            } => saw_publish_done = true,
+            SessionEvent::CloseSession(_) => saw_close = true,
+            _ => {}
+        }
+    }
+    assert!(
+        !saw_publish_done,
+        "subscriber の REQUEST_ERROR で PUBLISH_DONE を送ってはいけない"
+    );
+    assert!(!saw_close, "REQUEST_ERROR の拒否でセッションを閉じないこと");
+    let subscription = server
         .subscription(rid)
-        .expect("テストフィクスチャの前提条件を満たす");
-    assert_eq!(s_sub.state, SubscriptionState::Established);
-    assert_eq!(s_sub.my_role, TrackRole::Subscriber);
+        .expect("subscription が存在すること");
+    assert_eq!(subscription.state, SubscriptionState::Terminated);
+    assert!(
+        subscription.pending_update_params.is_empty(),
+        "終端時に未応答グループが解放されること"
+    );
 
-    // server (Subscriber 役) から Established subscription に対して send_request_error を呼ぶ
+    // publisher は REQUEST_ERROR を受けて PUBLISH_DONE(UPDATE_FAILED) を送る
+    client
+        .recv_stream_message(rid, error_msg)
+        .expect("publisher が REQUEST_ERROR を受信できること");
+    let (done_rid, done_msg, done_fin) = take_send_on_stream_with_fin(&mut client);
+    assert_eq!(done_rid, rid);
+    assert!(done_fin, "PUBLISH_DONE が最終応答として FIN されること");
+    let ControlMessage::PublishDone(done) = done_msg else {
+        panic!("PUBLISH_DONE が期待されたが {done_msg:?} が送出された");
+    };
+    assert_eq!(
+        done.status_code,
+        shiguredo_moqt::error::PUBLISH_DONE_UPDATE_FAILED,
+        "PUBLISH_DONE が UPDATE_FAILED であること"
+    );
+
+    // subscriber は遅延して届く PUBLISH_DONE をセッション終了なく吸収する
+    server
+        .recv_stream_message(rid, ControlMessage::PublishDone(done))
+        .expect("終端済み subscription が PUBLISH_DONE を吸収できること");
+    let mut saw_done_event = false;
+    while let Some(ev) = server.poll_event() {
+        if let SessionEvent::PublishDoneReceived { request_id, .. } = ev {
+            assert_eq!(request_id, rid);
+            saw_done_event = true;
+        }
+    }
+    assert!(
+        saw_done_event,
+        "PUBLISH_DONE の受信イベントが発行されること"
+    );
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("subscription が残ること")
+            .state,
+        SubscriptionState::Terminated,
+        "PUBLISH_DONE の受信で終端状態が変わらないこと"
+    );
+}
+
+/// PUBLISH 起点の subscriber でも未応答の REQUEST_UPDATE がなければ REQUEST_ERROR を拒否する
+///
+/// 応答対象の REQUEST_UPDATE がない `send_request_error` はローカル API の誤用であり、
+/// セッション状態・イベント・クレジットを変更せずに `PROTOCOL_VIOLATION` を返す。
+#[test]
+fn send_request_error_by_subscriber_without_pending_update_errors_without_closing() {
+    let (_client, mut server, rid) = establish_publish_origin_subscriber();
+    while server.poll_event().is_some() {}
     let err = server
         .send_request_error(
             rid,
@@ -3734,22 +3853,235 @@ fn send_request_error_from_subscriber_side_on_established_closes_session() {
                 .expect("テストフィクスチャの前提条件を満たす"),
             ErrorDetails::new(),
         )
-        .expect_err("subscriber 側の Established REQUEST_ERROR は PROTOCOL_VIOLATION になる");
+        .expect_err("未応答の REQUEST_UPDATE がない subscriber の REQUEST_ERROR は拒否される");
     assert_eq!(err.code, SESSION_PROTOCOL_VIOLATION);
-    // セッションが閉じていること (fail() 経由で Closing 遷移)
-    assert_eq!(server.state(), SessionState::Closing);
-    // PUBLISH_DONE が誤送出されていないこと
-    let mut saw_publish_done = false;
+    assert_eq!(
+        server.state(),
+        SessionState::Established,
+        "ローカル API の誤用でセッションを閉じないこと"
+    );
+    let events = drain_events(&mut server);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            SessionEvent::SendOnStream { .. } | SessionEvent::CloseSession(_)
+        )),
+        "イベントを発行しないこと"
+    );
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("subscription が残ること")
+            .state,
+        SubscriptionState::Established,
+        "subscription の state を変更しないこと"
+    );
+}
+
+/// FILL_PARAMETERS を含む更新が 1 グループだけなら、その更新への REQUEST_ERROR を送れる
+#[test]
+fn send_request_error_by_subscriber_with_single_fill_group_is_accepted() {
+    let (mut client, mut server, rid) = establish_publish_origin_subscriber();
+    client
+        .send_request_update(rid, fill_update_params())
+        .expect("publisher が FILL_PARAMETERS を含む REQUEST_UPDATE を送信できること");
+    let (_, update_msg) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, update_msg)
+        .expect("subscriber が FILL_PARAMETERS を含む REQUEST_UPDATE を受信できること");
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("subscription が存在すること")
+            .pending_update_params
+            .len(),
+        1,
+        "FILL_PARAMETERS を含む更新が単一グループとして保持されること"
+    );
+    server
+        .send_request_error(
+            rid,
+            0x01,
+            0,
+            shiguredo_moqt::message::ReasonPhrase::new("update failed".to_string())
+                .expect("テストフィクスチャの前提条件を満たす"),
+            ErrorDetails::new(),
+        )
+        .expect("単一の FILL_PARAMETERS 更新への REQUEST_ERROR を送れること");
+    let (_, error_msg, fin) = take_send_on_stream_with_fin(&mut server);
+    assert!(fin, "REQUEST_ERROR が FIN で最終応答になること");
+    assert!(
+        matches!(error_msg, ControlMessage::RequestError(_)),
+        "REQUEST_ERROR が送出されること"
+    );
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("subscription が存在すること")
+            .state,
+        SubscriptionState::Terminated,
+        "subscriber の REQUEST_ERROR で subscription が終端すること"
+    );
+}
+
+/// 1 グループに合体した複数の REQUEST_UPDATE は 1 通の REQUEST_ERROR にまとめられる
+#[test]
+fn send_request_error_by_subscriber_with_coalesced_updates_sends_single_error() {
+    let (mut client, mut server, rid) = establish_publish_origin_subscriber();
+    for _ in 0..2 {
+        client
+            .send_request_update(rid, MessageParameters::new())
+            .expect("publisher が REQUEST_UPDATE を送信できること");
+        let (_, update_msg) = take_send_on_stream(&mut client);
+        server
+            .recv_stream_message(rid, update_msg)
+            .expect("subscriber が REQUEST_UPDATE を受信できること");
+    }
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("subscription が存在すること")
+            .pending_update_params
+            .len(),
+        1,
+        "通常の REQUEST_UPDATE 2 通が 1 グループに合体すること"
+    );
+    server
+        .send_request_error(
+            rid,
+            0x01,
+            0,
+            shiguredo_moqt::message::ReasonPhrase::new("update failed".to_string())
+                .expect("テストフィクスチャの前提条件を満たす"),
+            ErrorDetails::new(),
+        )
+        .expect("合体した複数更新を 1 通の REQUEST_ERROR で拒否できること");
+    let mut error_count = 0;
+    let mut saw_close = false;
     while let Some(ev) = server.poll_event() {
-        if let SessionEvent::SendOnStream { message, .. } = ev
-            && matches!(message, ControlMessage::PublishDone(_))
-        {
-            saw_publish_done = true;
+        match ev {
+            SessionEvent::SendOnStream {
+                message: ControlMessage::RequestError(_),
+                ..
+            } => error_count += 1,
+            SessionEvent::CloseSession(_) => saw_close = true,
+            _ => {}
         }
     }
+    assert_eq!(error_count, 1, "REQUEST_ERROR は 1 通だけであること");
+    assert!(!saw_close, "拒否でセッションを閉じないこと");
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("subscription が存在すること")
+            .state,
+        SubscriptionState::Terminated,
+        "合体した更新の拒否で subscription が終端すること"
+    );
+}
+
+/// FILL_PARAMETERS の境界で 2 グループになっている場合は REQUEST_ERROR を拒否する
+///
+/// draft-ietf-moq-transport-23 §9.19.15 (FILL PARAMETERS Parameter): FILL_PARAMETERS を含む
+/// REQUEST_UPDATE は他の REQUEST_UPDATE と合体できない。2 グループを 1 通の
+/// REQUEST_ERROR にまとめることはできないため、ローカル API の誤用として拒否する。
+#[test]
+fn send_request_error_by_subscriber_with_multiple_pending_groups_errors() {
+    let (mut client, mut server, rid) = establish_publish_origin_subscriber();
+    client
+        .send_request_update(rid, MessageParameters::new())
+        .expect("publisher が 1 通目の REQUEST_UPDATE を送信できること");
+    let (_, first) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, first)
+        .expect("subscriber が 1 通目の REQUEST_UPDATE を受信できること");
+    client
+        .send_request_update(rid, fill_update_params())
+        .expect("publisher が FILL_PARAMETERS を含む 2 通目を送信できること");
+    let (_, second) = take_send_on_stream(&mut client);
+    server
+        .recv_stream_message(rid, second)
+        .expect("subscriber が 2 通目の REQUEST_UPDATE を受信できること");
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("subscription が存在すること")
+            .pending_update_params
+            .len(),
+        2,
+        "FILL_PARAMETERS の境界で 2 グループになること"
+    );
+    let err = server
+        .send_request_error(
+            rid,
+            0x01,
+            0,
+            shiguredo_moqt::message::ReasonPhrase::new("update failed".to_string())
+                .expect("テストフィクスチャの前提条件を満たす"),
+            ErrorDetails::new(),
+        )
+        .expect_err("複数グループへの REQUEST_ERROR は拒否される");
+    assert_eq!(err.code, SESSION_PROTOCOL_VIOLATION);
+    assert_eq!(
+        server.state(),
+        SessionState::Established,
+        "複数グループの拒否でセッションを閉じないこと"
+    );
+    let events = drain_events(&mut server);
     assert!(
-        !saw_publish_done,
-        "role 逆転検出時に PUBLISH_DONE を誤送出してはいけない"
+        !events.iter().any(|event| matches!(
+            *event,
+            SessionEvent::SendOnStream { .. } | SessionEvent::CloseSession(_)
+        )),
+        "REQUEST_ERROR を送らずイベントも発行しないこと"
+    );
+    assert_eq!(
+        server
+            .subscription(rid)
+            .expect("subscription が残ること")
+            .pending_update_params
+            .len(),
+        2,
+        "pending グループを変更しないこと"
+    );
+}
+
+/// SUBSCRIBE 起点の subscriber は Established でも REQUEST_ERROR を送れない
+///
+/// publisher から REQUEST_UPDATE を受け取れない subscriber が `send_request_error` を呼ぶと、
+/// 従来どおり `PROTOCOL_VIOLATION` でセッションを閉じる。
+#[test]
+fn send_request_error_by_subscribe_origin_subscriber_closes_session() {
+    let (mut client, mut server) = establish_pair();
+    let rid = client
+        .send_subscribe(ns(&[b"live"]), b"cam".to_vec(), MessageParameters::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, sub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(sub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    server
+        .send_subscribe_ok(rid, 1, MessageParameters::new(), TrackProperties::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let err = client
+        .send_request_error(
+            rid,
+            0x01,
+            0,
+            shiguredo_moqt::message::ReasonPhrase::new("update failed".to_string())
+                .expect("テストフィクスチャの前提条件を満たす"),
+            ErrorDetails::new(),
+        )
+        .expect_err("SUBSCRIBE 起点 subscriber の REQUEST_ERROR は拒否される");
+    assert_eq!(err.code, SESSION_PROTOCOL_VIOLATION);
+    assert_eq!(
+        client.state(),
+        SessionState::Closing,
+        "SUBSCRIBE 起点 subscriber の拒否は従来どおりセッションを閉じること"
     );
 }
 
