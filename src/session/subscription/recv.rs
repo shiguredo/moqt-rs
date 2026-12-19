@@ -1328,7 +1328,7 @@ impl Session {
     ///   self loop。Pending* / Terminated での受信は UNEXPECTED_MESSAGE
     /// - REQUEST_UPDATE を送れる側は (a) 元 request の initiator (自側は responder)、
     ///   (b) PUBLISH 経由の subscription の subscriber。自側が initiator かつ subscriber
-    ///   (SUBSCRIBE 経由で peer が publisher) での受信は ROLE_VIOLATION
+    ///   (SUBSCRIBE 経由で peer が publisher) での受信は UNEXPECTED_MESSAGE
     ///
     /// `locally_terminated` は送信方向を reset 済みの request を表す。応答を送れないため
     /// state 検証のみ緩める (role 検証は応答の有無に依存しないため常に行う)。
@@ -1357,7 +1357,7 @@ impl Session {
         }
         if is_initiator_self && my_role != TrackRole::Publisher {
             let err = SessionError::new(
-                SESSION_ROLE_VIOLATION,
+                SESSION_UNEXPECTED_MESSAGE,
                 "REQUEST_UPDATE cannot be received by subscriber initiator",
             );
             self.fail(err.clone());

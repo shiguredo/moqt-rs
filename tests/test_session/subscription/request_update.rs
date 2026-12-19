@@ -2736,7 +2736,7 @@ fn resume_allows_reopen_of_stopped_by_peer_subgroup() {
 
 /// 受信側対称性: SUBSCRIBE 経由 (peer=publisher, self=subscriber) で peer が
 /// REQUEST_UPDATE を送ってきた場合、publisher は draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE) の送信資格がないので
-/// PROTOCOL_VIOLATION でセッションを閉じる。
+/// UNEXPECTED_MESSAGE でセッションを閉じる。
 #[test]
 fn peer_request_update_from_publisher_on_subscribe_closes_session() {
     let (mut client, mut server) = establish_pair();
@@ -2762,7 +2762,7 @@ fn peer_request_update_from_publisher_on_subscribe_closes_session() {
         parameters: MessageParameters::new(),
     });
     let err = client.recv_stream_message(rid, update).unwrap_err();
-    assert_eq!(err.code, SESSION_ROLE_VIOLATION);
+    assert_eq!(err.code, SESSION_UNEXPECTED_MESSAGE);
     assert_eq!(client.state(), SessionState::Closing);
 }
 

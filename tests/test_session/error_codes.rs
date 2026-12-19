@@ -355,12 +355,12 @@ fn api_subscribe_ok_for_publisher_side_subscription_maps_to_role_violation() {
     );
 }
 
-/// publisher から REQUEST_UPDATE を直接渡すと ROLE_VIOLATION (0x304) になること
+/// publisher から REQUEST_UPDATE を直接渡すと UNEXPECTED_MESSAGE になること
 ///
 /// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE) は REQUEST_UPDATE を subscriber が
-/// 送るものとし、publisher からの受信は role 違反になる。
+/// 送るものとし、publisher からの受信は権限のない送信者として UNEXPECTED_MESSAGE になる。
 #[test]
-fn api_request_update_from_publisher_maps_to_role_violation() {
+fn api_request_update_from_publisher_maps_to_unexpected_message() {
     let (mut client, _server, rid) = establish_subscribe_track(711);
     // REQUEST_UPDATE は sender の Request ID を消費する (§6.4.2.1) ため、
     // server が送る場合は奇数 ID になる。ここでは role だけを不正にする。
@@ -372,8 +372,8 @@ fn api_request_update_from_publisher_maps_to_role_violation() {
         .recv_stream_message(rid, update)
         .expect_err("publisher からの REQUEST_UPDATE は拒否されること");
     assert_eq!(
-        err.code, SESSION_ROLE_VIOLATION,
-        "role 違反は ROLE_VIOLATION (0x304) であること"
+        err.code, SESSION_UNEXPECTED_MESSAGE,
+        "権限のない送信者の REQUEST_UPDATE は UNEXPECTED_MESSAGE であること"
     );
 }
 

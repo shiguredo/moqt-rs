@@ -561,14 +561,16 @@ fn request_error_update_failure_transitions_to_terminated_and_auto_resets_data_s
     assert_eq!(f.request_id, rid);
 }
 
-/// `Terminated` 遷移後の fetch への REQUEST_UPDATE 受信が `validate_fetch_request_update` で
-/// 拒否され、セッションが PROTOCOL_VIOLATION で閉じること
+/// `Terminated` の fetch に peer publisher から REQUEST_UPDATE が届くと、
+/// `validate_fetch_request_update` の role 判定で UNEXPECTED_MESSAGE になり、セッションが
+/// 閉じること
 ///
-/// draft-ietf-moq-transport-23 §9.5: "The sender of a request (SUBSCRIBE, PUBLISH, FETCH,
-/// ...) can later send a REQUEST_UPDATE on the same bidi stream as the request to modify
-/// it." の two cases の 1 つ目に FETCH が含まれるため、`Terminated` の fetch への再
-/// REQUEST_UPDATE は MUST close の対象外であり、非 `Established` での拒否は仕様が規定
-/// しないケースへの実装判断 (self.fail によるセッションクローズ)。
+/// draft-ietf-moq-transport-23 §9.5: REQUEST_UPDATE を送れるのは元 request の sender と
+/// PUBLISH 起点 subscription の subscriber である。FETCH の requester (subscriber) が
+/// publisher から受けるケースはこれに当てはまらない。`Terminated` の fetch に対する
+/// 有効な送信者からの state 検証は
+/// `tests/test_session/auth_token.rs` の
+/// `request_update_for_terminated_fetch_with_duplicate_tokens_closes_session` が担う。
 #[test]
 fn terminated_fetch_rejects_late_request_update() {
     use shiguredo_moqt::message::{ReasonPhrase, common::Location};
@@ -630,7 +632,7 @@ fn terminated_fetch_rejects_late_request_update() {
         .recv_stream_message(rid, err_msg)
         .expect("テストフィクスチャの前提条件を満たす");
     // Terminated の fetch にワイヤ REQUEST_UPDATE を直接注入する
-    // (validate_fetch_request_update が Established 要求で拒否し、self.fail でセッションを閉じる)
+    // (validate_fetch_request_update が role 判定で拒否し、self.fail でセッションを閉じる)
     let err = client
         .recv_stream_message(
             rid,
@@ -640,10 +642,10 @@ fn terminated_fetch_rejects_late_request_update() {
             }),
         )
         .expect_err("Terminated の fetch への REQUEST_UPDATE は拒否されること");
-    assert_eq!(err.code, SESSION_ROLE_VIOLATION);
+    assert_eq!(err.code, SESSION_UNEXPECTED_MESSAGE);
     match drain_until_close(&mut client) {
-        SessionEvent::CloseSession(e) => assert_eq!(e.code, SESSION_ROLE_VIOLATION),
-        other => panic!("CloseSession(ROLE_VIOLATION) が期待されたが {other:?}"),
+        SessionEvent::CloseSession(e) => assert_eq!(e.code, SESSION_UNEXPECTED_MESSAGE),
+        other => panic!("CloseSession(UNEXPECTED_MESSAGE) が期待されたが {other:?}"),
     }
 }
 
@@ -1090,4 +1092,68 @@ fn fetch_request_updates_return_ok_in_receive_order() {
         FetchState::Established,
         "応答後も FETCH は Established のままであること"
     );
+}
+
+/// Established の FETCH で local subscriber が peer publisher から REQUEST_UPDATE を受けると
+/// UNEXPECTED_MESSAGE でセッションを閉じる
+///
+/// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE): REQUEST_UPDATE を送れるのは元 request
+/// の sender だけで、FETCH の requester (subscriber) が publisher から受けるのは権限のない
+/// 送信者に当たる。Terminated の state 検証とは独立に role 判定を固定する。
+#[test]
+fn established_fetch_rejects_request_update_from_publisher() {
+    use shiguredo_moqt::error::SESSION_UNEXPECTED_MESSAGE;
+
+    use shiguredo_moqt::message::common::Location;
+    let (mut client, mut server) = establish_pair();
+    let rid = client
+        .send_fetch(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            fetch_range_params(
+                Location {
+                    group_id: 0,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 0,
+                    object_id: 5,
+                },
+            ),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, fetch_msg) = take_send_request(&mut client);
+    server
+        .recv_request(fetch_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    server
+        .send_fetch_ok(
+            rid,
+            fetch_ok_params(Some(Location {
+                group_id: 0,
+                object_id: 5,
+            })),
+            TrackProperties::new(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    let err = client
+        .recv_stream_message(
+            rid,
+            ControlMessage::RequestUpdate(shiguredo_moqt::message::RequestUpdate {
+                request_id: 1,
+                parameters: MessageParameters::new(),
+            }),
+        )
+        .expect_err(
+            "FETCH の requester が publisher から REQUEST_UPDATE を受けるのは拒否されること",
+        );
+    assert_eq!(err.code, SESSION_UNEXPECTED_MESSAGE);
+    match drain_until_close(&mut client) {
+        SessionEvent::CloseSession(e) => assert_eq!(e.code, SESSION_UNEXPECTED_MESSAGE),
+        other => panic!("CloseSession(UNEXPECTED_MESSAGE) が期待されたが {other:?}"),
+    }
 }

@@ -1050,14 +1050,19 @@ impl Session {
     /// UNEXPECTED_MESSAGE." の MUST を満たす。
     ///
     /// - 送信者: REQUEST_UPDATE を送れるのは元 FETCH の送信者だけであり、自側は publisher
-    ///   であること (§9.5 の 2 ケースの 1 つ目に FETCH が含まれる)
+    ///   であること (§9.5 の 2 ケースの 1 つ目に FETCH が含まれる)。自側が subscriber
+    ///   (requester) で peer publisher から受信した場合は、state 検証より先に
+    ///   UNEXPECTED_MESSAGE で拒否する。不正送信者の role 検証は
+    ///   tests/test_session/fetch/request_update.rs の
+    ///   `established_fetch_rejects_request_update_from_publisher` と同じ判断
     /// - 状態: Established であること。draft §3.2.4 (Fetch State Management) は fetch 状態の
     ///   保持期間と終端手順を定めるが、"Established" という状態は §3.1 (Subscriptions) の
     ///   購読にしか定義されていない。Established を要求する本検証は本実装の判断である。
     ///   Terminated の fetch には更新対象が無く、応答 (REQUEST_ERROR) も送れないため、
     ///   subscription と同様に UNEXPECTED_MESSAGE でセッションを閉じる
-    ///   (tests/test_session/fetch/request_update.rs の
-    ///   `terminated_fetch_rejects_late_request_update` と同じ判断)
+    ///   (有効な送信者による Terminated の state 検証は
+    ///   tests/test_session/auth_token.rs の
+    ///   `request_update_for_terminated_fetch_with_duplicate_tokens_closes_session` と同じ判断)
     ///
     /// `locally_terminated` は送信方向を reset 済みの request を表す。応答を送れないため
     /// state 検証のみ緩める (role 検証は応答の有無に依存しないため常に行う)。
@@ -1077,7 +1082,7 @@ impl Session {
         let state = fetch.state;
         if my_role != TrackRole::Publisher {
             let err = SessionError::new(
-                SESSION_ROLE_VIOLATION,
+                SESSION_UNEXPECTED_MESSAGE,
                 "REQUEST_UPDATE (fetch) received on subscriber side",
             );
             self.fail(err.clone());

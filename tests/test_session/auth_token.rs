@@ -557,7 +557,7 @@ fn request_update_from_publisher_with_duplicate_tokens_closes_session() {
     let err = client
         .recv_stream_message(rid, update)
         .expect_err("subscriber 起点 subscription への REQUEST_UPDATE は session error になること");
-    assert_eq!(err.code, SESSION_ROLE_VIOLATION);
+    assert_eq!(err.code, SESSION_UNEXPECTED_MESSAGE);
     assert!(
         matches!(client.state(), SessionState::Closing | SessionState::Closed),
         "§9.5 の MUST close でセッションが Closing に遷移すること"
@@ -570,7 +570,7 @@ fn request_update_from_publisher_with_duplicate_tokens_closes_session() {
 /// メッセージは吸収するが、送信者・自側の役割の検証は応答の有無に依存しない。
 /// 自側が SUBSCRIBE を送った subscription へ peer publisher が REQUEST_UPDATE を送るのは
 /// draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE) の 2 ケース外であり、重複トークンを
-/// 含んでいてもセッションを ROLE_VIOLATION で閉じる。
+/// 含んでいてもセッションを UNEXPECTED_MESSAGE で閉じる。
 ///
 /// ローカル終端は request stream 上の GOAWAY ではなく、malformed track の検出
 /// (draft-ietf-moq-transport-23 §12.1 (Malformed Tracks)) で発生させる。GOAWAY を
@@ -645,7 +645,7 @@ fn locally_terminated_subscription_update_with_duplicate_tokens_closes_session()
     let err = client
         .recv_stream_message(rid, update)
         .expect_err("ローカル終端済みでも正当でない送信者の REQUEST_UPDATE は session error");
-    assert_eq!(err.code, SESSION_ROLE_VIOLATION);
+    assert_eq!(err.code, SESSION_UNEXPECTED_MESSAGE);
     assert!(
         matches!(client.state(), SessionState::Closing | SessionState::Closed),
         "§9.5 の検証でセッションが Closing に遷移すること"
