@@ -1496,3 +1496,244 @@ fn msf_compression_object_property_roundtrip() {
     assert_eq!(decoded.msf_compression(), Some(1));
     assert_eq!(ObjectProperties::new().msf_compression(), None);
 }
+
+/// Object Properties の KVP 宣言 Length 超過は MALFORMED_KEY_VALUE として扱う
+///
+/// Properties Length で内側ブロックの境界が確定しているため、公開 decode でも
+/// decode_exact (ObjectPropertyTracker::observe_object) でも同じ分類になることを固定する。
+#[test]
+fn object_properties_inner_kvp_length_overflow_is_malformed_key_value() {
+    // Properties Length=2, inner=[delta=3 (未知の奇数 Type), Length=5 (残り 0 バイト)]
+    let mut kvps = Vec::new();
+    varint::encode(3, &mut kvps);
+    varint::encode(5, &mut kvps);
+    let block = object_properties_block(&kvps);
+
+    assert!(
+        matches!(
+            ObjectProperties::decode(&block),
+            Err(MessageError::MalformedKeyValue(_))
+        ),
+        "ObjectProperties::decode も宣言 Length 超過を MalformedKeyValue にすること"
+    );
+    let mut tracker = ObjectPropertyTracker::new();
+    assert!(
+        matches!(
+            tracker.observe_object(0, 0, Some(&block)),
+            Err(MessageError::MalformedKeyValue(_))
+        ),
+        "decode_exact を使う observe_object も MalformedKeyValue にすること"
+    );
+
+    // 既知の奇数 Type (IMMUTABLE_PROPERTIES) でも同じ
+    let mut kvps = Vec::new();
+    varint::encode(PROP_IMMUTABLE_PROPERTIES, &mut kvps);
+    varint::encode(5, &mut kvps);
+    let block = object_properties_block(&kvps);
+    assert!(matches!(
+        ObjectProperties::decode(&block),
+        Err(MessageError::MalformedKeyValue(_))
+    ));
+
+    // 同じ KVP バイト列を Track Properties として decode した場合と分類が一致する
+    let mut kvps = Vec::new();
+    varint::encode(3, &mut kvps);
+    varint::encode(5, &mut kvps);
+    assert!(matches!(
+        shiguredo_moqt::track_properties::TrackProperties::decode(&kvps),
+        Err(MessageError::MalformedKeyValue(_))
+    ));
+}
+
+/// 外側の Properties Length 不足・余分バイト・内側 varint 途中終端の既存分類を維持する
+#[test]
+fn object_properties_framing_errors_keep_existing_classification() {
+    // 外側 Properties Length=5 がバッファ (2 バイト) を超える
+    let outer_short = [0x05, 0x03, 0x01];
+    assert!(matches!(
+        ObjectProperties::decode(&outer_short),
+        Err(MessageError::UnexpectedEof)
+    ));
+    let mut tracker = ObjectPropertyTracker::new();
+    assert!(matches!(
+        tracker.observe_object(0, 0, Some(&outer_short)),
+        Err(MessageError::MalformedObject(_))
+    ));
+
+    // 有効な Properties Length=0 の後に余分な 1 バイト
+    let trailing = [0x00, 0xAA];
+    let mut tracker = ObjectPropertyTracker::new();
+    assert!(matches!(
+        tracker.observe_object(0, 0, Some(&trailing)),
+        Err(MessageError::MalformedObject(_))
+    ));
+
+    // 内側 KVP の宣言 Length 超過と外側の余分バイトが同時に当てはまる場合は
+    // 内側ブロックの KVP 検証を優先する
+    let priority = [0x02, 0x03, 0x05, 0xAA];
+    assert!(matches!(
+        ObjectProperties::decode(&priority),
+        Err(MessageError::MalformedKeyValue(_))
+    ));
+    let mut tracker = ObjectPropertyTracker::new();
+    assert!(matches!(
+        tracker.observe_object(0, 0, Some(&priority)),
+        Err(MessageError::MalformedKeyValue(_))
+    ));
+
+    // 偶数 Type の Value varint 途中終端
+    let even_truncated = [0x02, 0x3C, 0x80];
+    assert!(matches!(
+        ObjectProperties::decode(&even_truncated),
+        Err(MessageError::UnexpectedEof)
+    ));
+    let mut tracker = ObjectPropertyTracker::new();
+    assert!(matches!(
+        tracker.observe_object(0, 0, Some(&even_truncated)),
+        Err(MessageError::MalformedObject(_))
+    ));
+
+    // 奇数 Type の Length varint 途中終端
+    let odd_length_truncated = [0x02, 0x0B, 0x80];
+    assert!(matches!(
+        ObjectProperties::decode(&odd_length_truncated),
+        Err(MessageError::UnexpectedEof)
+    ));
+    let mut tracker = ObjectPropertyTracker::new();
+    assert!(matches!(
+        tracker.observe_object(0, 0, Some(&odd_length_truncated)),
+        Err(MessageError::MalformedObject(_))
+    ));
+
+    // Delta Type varint の途中終端
+    let delta_truncated = [0x01, 0x80];
+    assert!(matches!(
+        ObjectProperties::decode(&delta_truncated),
+        Err(MessageError::UnexpectedEof)
+    ));
+    let mut tracker = ObjectPropertyTracker::new();
+    assert!(matches!(
+        tracker.observe_object(0, 0, Some(&delta_truncated)),
+        Err(MessageError::MalformedObject(_))
+    ));
+}
+
+/// IMMUTABLE_PROPERTIES の内側 KVP Length 超過と Value Length 上限の分類
+#[test]
+fn object_properties_immutable_inner_length_and_field_limit() {
+    use shiguredo_moqt::track_properties::PROP_IMMUTABLE_PROPERTIES;
+
+    // 内側 KVP: delta=3 (奇数 Type), Length=5, 実体なし
+    let inner = vec![0x03, 0x05];
+    let mut kvps = Vec::new();
+    varint::encode(PROP_IMMUTABLE_PROPERTIES, &mut kvps);
+    varint::encode(inner.len() as u64, &mut kvps);
+    kvps.extend_from_slice(&inner);
+    let block = object_properties_block(&kvps);
+    assert!(
+        matches!(
+            ObjectProperties::decode(&block),
+            Err(MessageError::MalformedKeyValue(_))
+        ),
+        "IMMUTABLE_PROPERTIES 内側の KVP Length 超過も MalformedKeyValue にすること"
+    );
+    let mut tracker = ObjectPropertyTracker::new();
+    assert!(matches!(
+        tracker.observe_object(0, 0, Some(&block)),
+        Err(MessageError::MalformedKeyValue(_))
+    ));
+
+    // ローカル encode の内側検証も同じ分類になる
+    let mut props = ObjectProperties::new();
+    props.push(ObjectProperty {
+        prop_type: PROP_IMMUTABLE_PROPERTIES,
+        value: ObjectPropertyValue::Bytes(inner),
+    });
+    let mut buf = Vec::new();
+    let encode_err = props
+        .encode(&mut buf)
+        .expect_err("内側の KVP Length 超過は encode でも拒否されること");
+    assert!(
+        matches!(encode_err, MessageError::MalformedKeyValue(_)),
+        "内側の KVP Length 超過は MalformedKeyValue になること: {encode_err:?}"
+    );
+
+    // 値長 65,536 は FIELD_LENGTH_EXCEEDED のまま
+    let mut kvps = Vec::new();
+    varint::encode(3, &mut kvps);
+    varint::encode(65536, &mut kvps);
+    let block = object_properties_block(&kvps);
+    assert!(matches!(
+        ObjectProperties::decode(&block),
+        Err(MessageError::FieldLengthExceeded(_))
+    ));
+    let mut tracker = ObjectPropertyTracker::new();
+    assert!(matches!(
+        tracker.observe_object(0, 0, Some(&block)),
+        Err(MessageError::FieldLengthExceeded(_))
+    ));
+}
+
+/// encode ではトップレベルの Value Length 超過が内側 KVP の書式エラーより優先される
+#[test]
+fn object_properties_encode_prefers_top_level_field_length_exceeded() {
+    use shiguredo_moqt::track_properties::PROP_IMMUTABLE_PROPERTIES;
+
+    // 内側先頭は KVP Length 超過 (宣言 Length 65535 > 残り) かつ Bytes 全体が 65,536 バイト
+    let mut inner = vec![0x03];
+    varint::encode(65535, &mut inner);
+    inner.resize(65536, 0x00);
+    let mut props = ObjectProperties::new();
+    props.push(ObjectProperty {
+        prop_type: PROP_IMMUTABLE_PROPERTIES,
+        value: ObjectPropertyValue::Bytes(inner),
+    });
+    let mut buf = Vec::new();
+    assert!(matches!(
+        props.encode(&mut buf),
+        Err(MessageError::FieldLengthExceeded(_))
+    ));
+}
+
+/// 偶数 Type の Bytes 値は長さ超過ではなく型と値の不一致として拒否する
+#[test]
+fn object_properties_encode_even_type_bytes_is_protocol_violation() {
+    let mut props = ObjectProperties::new();
+    props.push(ObjectProperty {
+        prop_type: 0x3C,
+        value: ObjectPropertyValue::Bytes(vec![0x00; 65536]),
+    });
+    let mut buf = Vec::new();
+    assert!(matches!(
+        props.encode(&mut buf),
+        Err(MessageError::ProtocolViolation(_))
+    ));
+}
+
+/// Object Properties ブロックの wire 表現を作る
+fn object_properties_block(kvps: &[u8]) -> Vec<u8> {
+    let mut block = Vec::new();
+    varint::encode(kvps.len() as u64, &mut block);
+    block.extend_from_slice(kvps);
+    block
+}
+
+/// encode の IMMUTABLE_PROPERTIES 内側でも Value Length 65,536 は FieldLengthExceeded
+#[test]
+fn object_properties_encode_immutable_inner_length_limit() {
+    use shiguredo_moqt::track_properties::PROP_IMMUTABLE_PROPERTIES;
+
+    let mut inner = Vec::new();
+    varint::encode(3, &mut inner);
+    varint::encode(65536, &mut inner);
+    let mut props = ObjectProperties::new();
+    props.push(ObjectProperty {
+        prop_type: PROP_IMMUTABLE_PROPERTIES,
+        value: ObjectPropertyValue::Bytes(inner),
+    });
+    let mut buf = Vec::new();
+    assert!(matches!(
+        props.encode(&mut buf),
+        Err(MessageError::FieldLengthExceeded(_))
+    ));
+}

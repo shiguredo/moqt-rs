@@ -152,6 +152,8 @@ impl ObjectProperties {
     /// - Track 専用の既知 Property (MAX_CACHE_DURATION など) を含む: `ProtocolViolation`
     ///   (ローカル入力の検証であり、受信 Track の malformed 判定とは別)
     /// - IMMUTABLE_PROPERTIES の内側に IMMUTABLE_PROPERTIES を含む: `ProtocolViolation`
+    /// - IMMUTABLE_PROPERTIES の内側 KVP の宣言 Length が内側ブロックの残りを超える:
+    ///   `MalformedKeyValue` (ローカル入力の書式検証)
     /// - バイト列が 65535 バイトを超える: `FieldLengthExceeded`
     ///   (draft-ietf-moq-transport-23 §8.3 (Key-Value-Pair Structure) の値長上限 2^16-1)
     /// - CODEC_STRING (0x11) の値が不正な UTF-8、Audio Level (0x0C) の 8 bit 超過、
@@ -173,6 +175,29 @@ impl ObjectProperties {
             MessageError::MalformedTrack(reason) => MessageError::ProtocolViolation(reason),
             other => other,
         })?;
+        // §12.2 (Session Termination Codes) の FIELD_LENGTH_EXCEEDED 優先に従い、
+        // 奇数 Type のトップレベル Bytes 長超過を内側 KVP の書式検証より先に判定する。
+        // 偶数 Type の Bytes は長さではなく型と値の不一致 (ProtocolViolation) なので対象外。
+        for prop in &self.0 {
+            if prop.prop_type % 2 == 1
+                && let ObjectPropertyValue::Bytes(bytes) = &prop.value
+                && bytes.len() > 65535
+            {
+                return Err(MessageError::FieldLengthExceeded(
+                    "object property value length exceeds 65535",
+                ));
+            }
+        }
+        // IMMUTABLE_PROPERTIES の内側 KVP の宣言 Length 超過は、後段の共有走査でも
+        // MalformedKeyValue になるが、LOC 検証より先に Object Properties 自身の書式として
+        // 検証しておく。内側の Length varint 途中終端は従来どおり UnexpectedEof のまま。
+        for prop in &self.0 {
+            if prop.prop_type == PROP_IMMUTABLE_PROPERTIES
+                && let ObjectPropertyValue::Bytes(bytes) = &prop.value
+            {
+                decode_kv_pairs(bytes, false, KvpContext::Encode)?;
+            }
+        }
         // LOC の Audio Level / Video Frame Marking の値域も、送信前に検証する。
         crate::loc::validate_object_loc_properties(self)?;
 
@@ -200,6 +225,8 @@ impl ObjectProperties {
                     varint::encode(*v, &mut inner);
                 }
                 ObjectPropertyValue::Bytes(b) => {
+                    // トップレベルの奇数 Type は上の事前検証で判定済みだが、型と値の
+                    // 組み合わせをここでも防御的に確認する。
                     if b.len() > 65535 {
                         return Err(MessageError::FieldLengthExceeded(
                             "object property value length exceeds 65535",
@@ -238,8 +265,11 @@ impl ObjectProperties {
     ///
     /// # Errors
     ///
-    /// `decode` の失敗要因 (KVP 層の malformed、長さ超過、デルタ溢出など) は原因を保ったまま
-    /// 返す。**`MalformedTrack` は `ProtocolViolation` などへ畳まずそのまま透過する。**
+    /// 内側 KVP の宣言 Length が `Properties Length` で切り出したブロックの残りを超える
+    /// 場合は `MalformedKeyValue` を返す。`decode` の失敗要因 (KVP 層の malformed、長さ超過、
+    /// デルタ溢出など) は原因を保ったまま返す。**`MalformedTrack` は `ProtocolViolation` などへ
+    /// 畳まずそのまま透過する。** 外側の `Properties Length` がバッファを超える場合と、有効な
+    /// KVP 列の後に余分なバイトが残る場合は `MalformedObject` とする。
     /// draft-ietf-moq-transport-23 §12.1 (Malformed Tracks) はセッション終了ではなく購読・
     /// fetch の cancel を求めるため、呼び出し側 (`Session` の data plane) は戻り値の variant で
     /// セッション終了と cancel を分岐する。末尾に余分バイトが残る場合は、Properties Length が
@@ -248,9 +278,10 @@ impl ObjectProperties {
     /// (draft-ietf-moq-transport-23 §11.1.2 (Object Properties) / §12.2
     /// (Session Termination Codes))。
     pub(crate) fn decode_exact(buf: &[u8]) -> Result<Self, MessageError> {
-        // `buf` は Properties Length を含む完結したブロックであるため、内側の varint が
-        // 途中で切れることは「追加データ待ち」ではなく直列化の破損を意味する。
-        // データ不足の `UnexpectedEof` は MALFORMED_OBJECT に写す。
+        // `buf` は Properties Length を含む完結したブロックであるため、外側の
+        // `Properties Length` がバッファを超える場合や、内側の varint が途中で切れる場合は
+        // 「追加データ待ち」ではなく直列化の破損を意味する。内側 KVP の宣言 Length 超過は
+        // `decode_kv_pairs` が `MalformedKeyValue` を返すため、ここでは写さない。
         let (properties, consumed) = Self::decode(buf).map_err(|err| match err {
             MessageError::UnexpectedEof => MessageError::MalformedObject(
                 "object properties are shorter than their declared length",
@@ -282,7 +313,10 @@ impl ObjectProperties {
     ///   mutable リストと IMMUTABLE_PROPERTIES の内側の両方を検証する
     /// - 書式違反 (delta-key のオーバーフロー、宣言長超過、切り詰めなど):
     ///   `MalformedKeyValue` / `FieldLengthExceeded` / `DeltaEncodingOverflow` /
-    ///   `UnexpectedEof` (draft-ietf-moq-transport-23 §8.3 (Key-Value-Pair Structure))
+    ///   `UnexpectedEof` (draft-ietf-moq-transport-23 §8.3 (Key-Value-Pair Structure))。
+    ///   奇数 Type の宣言 Length が `Properties Length` で切り出した内側ブロックの残りを
+    ///   超える場合は `MalformedKeyValue`、外側の `Properties Length` がバッファを超える
+    ///   場合は追加データ待ちの `UnexpectedEof` とする。
     /// - §8.4 (Track and Object Properties) / §12.1 (Malformed Tracks) 条件 8 の
     ///   スコープ違反 (Track 専用の既知 Property を Object Properties で受信)、
     ///   §3.7 (Mandatory to Understand Track Properties) の Mandatory Track Property を
@@ -741,6 +775,14 @@ enum KvpContext {
 /// `allow_immutable` が false の場合、IMMUTABLE_PROPERTIES (0x0B) の出現を拒否する
 /// (入れ子 IMMUTABLE_PROPERTIES は draft-ietf-moq-transport-23 §10.7 (Immutable Properties) により
 /// 禁止)。拒否時の分類は `context` に従う ([`KvpContext`] の doc 参照)。
+///
+/// # Errors
+///
+/// - 奇数 Type の宣言 Length が内側ブロックの残りを超える: `MalformedKeyValue`
+///   (`Properties Length` で境界が確定しているため、追加データ待ちの `UnexpectedEof`
+///   にはしない)
+/// - 2^16-1 を超える Length: `FieldLengthExceeded`
+/// - Delta Type / Length / Value の varint が途中で切れる: `UnexpectedEof`
 fn decode_kv_pairs(
     inner: &[u8],
     allow_immutable: bool,
@@ -777,7 +819,19 @@ fn decode_kv_pairs(
                     "object property value length exceeds 65535",
                 ));
             }
-            let len = varint::checked_len(len, inner[inner_pos..].len())?;
+            // Properties Length で内側ブロックの境界は確定している。宣言 Length がその
+            // 残りを超える場合は追加データ待ちではなく KVP の書式違反である
+            // (draft-ietf-moq-transport-23 §8.3 (Key-Value-Pair Structure))。
+            let remaining = inner[inner_pos..].len();
+            let len = match varint::checked_len(len, remaining) {
+                Ok(len) => len,
+                Err(MessageError::UnexpectedEof) => {
+                    return Err(MessageError::MalformedKeyValue(
+                        "object property value length exceeds remaining bytes",
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
             let bytes = inner[inner_pos..inner_pos + len].to_vec();
             inner_pos += len;
 

@@ -6519,3 +6519,77 @@ fn reopen_blocked_includes_entries_from_other_requests_sharing_the_alias() {
         "別 request の停止エントリでも再オープン禁止と判定すること"
     );
 }
+
+/// Object Properties の内側 KVP の宣言 Length がブロック残りを超えるバイト列を作る
+fn object_properties_with_inner_kvp_length_overflow() -> Vec<u8> {
+    let mut kvps = Vec::new();
+    // delta=3 (未知の奇数 Type), Length=5, 実体なし
+    shiguredo_moqt::varint::encode(3, &mut kvps);
+    shiguredo_moqt::varint::encode(5, &mut kvps);
+    let mut block = Vec::new();
+    shiguredo_moqt::varint::encode(kvps.len() as u64, &mut block);
+    block.extend_from_slice(&kvps);
+    block
+}
+
+/// subgroup Object の Object Properties 内 KVP Length 超過は
+/// SESSION_MALFORMED_KEY_VALUE になる
+#[test]
+fn subgroup_object_with_inner_kvp_length_overflow_requires_malformed_key_value() {
+    use shiguredo_moqt::error::SESSION_MALFORMED_KEY_VALUE;
+
+    let alias = 845u64;
+    let (mut client, _server, _rid) = establish_subscribe_track(alias);
+    let stream_id = DataStreamId(76);
+    let header = SubgroupHeader {
+        track_alias: alias,
+        group_id: 0,
+        subgroup_id: SubgroupIdMode::Explicit(0),
+        publisher_priority: Some(10),
+        has_properties: true,
+        end_of_group: false,
+        first_object: true,
+    };
+    client
+        .recv_data_stream_type(stream_id, 0x15)
+        .expect("テストフィクスチャの前提条件を満たす");
+    client
+        .recv_subgroup_header(stream_id, &header)
+        .expect("テストフィクスチャの前提条件を満たす");
+
+    let err = client
+        .recv_subgroup_object(
+            stream_id,
+            &DecodedSubgroupObject {
+                object_id: 0,
+                payload_length: 4,
+                status: None,
+                properties_bytes: Some(object_properties_with_inner_kvp_length_overflow()),
+            },
+        )
+        .expect_err("内側 KVP Length 超過は MALFORMED_KEY_VALUE");
+    assert_eq!(err.code, SESSION_MALFORMED_KEY_VALUE);
+    assert_eq!(client.state(), SessionState::Established);
+}
+
+/// datagram の Object Properties 内 KVP Length 超過は SESSION_MALFORMED_KEY_VALUE になる
+#[test]
+fn datagram_with_inner_kvp_length_overflow_requires_malformed_key_value() {
+    use shiguredo_moqt::error::SESSION_MALFORMED_KEY_VALUE;
+
+    let alias = 846u64;
+    let (mut client, _server, _rid) = establish_subscribe_track(alias);
+    let err = client
+        .recv_object_datagram(&ObjectDatagram {
+            track_alias: alias,
+            group_id: 0,
+            object_id: 0,
+            publisher_priority: Some(50),
+            properties_data: Some(object_properties_with_inner_kvp_length_overflow()),
+            end_of_group: false,
+            status: None,
+        })
+        .expect_err("datagram の内側 KVP Length 超過は MALFORMED_KEY_VALUE");
+    assert_eq!(err.code, SESSION_MALFORMED_KEY_VALUE);
+    assert_eq!(client.state(), SessionState::Established);
+}

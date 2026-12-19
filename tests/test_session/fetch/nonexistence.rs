@@ -1767,3 +1767,55 @@ fn empty_fetch_response_over_a_received_object_cancels_track_requests() {
         SubscriptionState::Terminated
     );
 }
+
+/// FETCH 応答の Object Properties 内 KVP Length 超過は
+/// SESSION_MALFORMED_KEY_VALUE になる
+#[test]
+fn fetch_object_with_inner_kvp_length_overflow_requires_malformed_key_value() {
+    use shiguredo_moqt::error::SESSION_MALFORMED_KEY_VALUE;
+
+    let (mut client, mut server) = establish_pair();
+    let fetch_rid = establish_fetch(
+        &mut client,
+        &mut server,
+        fetch_range_params(
+            Location {
+                group_id: 0,
+                object_id: 5,
+            },
+            Location {
+                group_id: 0,
+                object_id: 5,
+            },
+        ),
+        Location {
+            group_id: 0,
+            object_id: 5,
+        },
+    );
+    let mut kvps = Vec::new();
+    shiguredo_moqt::varint::encode(3, &mut kvps);
+    shiguredo_moqt::varint::encode(5, &mut kvps);
+    let mut properties_bytes = Vec::new();
+    shiguredo_moqt::varint::encode(kvps.len() as u64, &mut properties_bytes);
+    properties_bytes.extend_from_slice(&kvps);
+
+    let fetch_stream = DataStreamId(214);
+    open_fetch_stream(&mut client, fetch_rid, fetch_stream);
+    let err = client
+        .recv_fetch_entry(
+            fetch_stream,
+            &DecodedFetchEntry::Object(DecodedFetchObject {
+                group_id: 0,
+                subgroup_id: 0,
+                object_id: 5,
+                publisher_priority: 128,
+                is_datagram_origin: false,
+                payload_length: 0,
+                properties_bytes: Some(properties_bytes),
+            }),
+        )
+        .expect_err("FETCH 応答の内側 KVP Length 超過は MALFORMED_KEY_VALUE");
+    assert_eq!(err.code, SESSION_MALFORMED_KEY_VALUE);
+    assert_eq!(client.state(), SessionState::Established);
+}
