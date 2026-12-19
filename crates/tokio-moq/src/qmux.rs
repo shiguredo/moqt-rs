@@ -1169,15 +1169,18 @@ mod tests {
         // shutdown を行わない
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("証明書を生成できること");
-        let mut tls_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certified.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    certified.signing_key.serialize_der().into(),
-                ),
-            )
-            .expect("証明書を設定できること");
+        let mut tls_config =
+            rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("既定の TLS プロトコルバージョンを構成できること")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certified.cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        certified.signing_key.serialize_der().into(),
+                    ),
+                )
+                .expect("証明書を設定できること");
         tls_config.alpn_protocols = vec![crate::MOQT_PROTOCOL.as_bytes().to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1259,15 +1262,18 @@ mod tests {
     async fn spawn_tls_peer(alpn_protocols: Vec<Vec<u8>>) -> SocketAddr {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("証明書を生成できること");
-        let mut tls_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certified.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    certified.signing_key.serialize_der().into(),
-                ),
-            )
-            .expect("証明書を設定できること");
+        let mut tls_config =
+            rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("既定の TLS プロトコルバージョンを構成できること")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certified.cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        certified.signing_key.serialize_der().into(),
+                    ),
+                )
+                .expect("証明書を設定できること");
         tls_config.alpn_protocols = alpn_protocols;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

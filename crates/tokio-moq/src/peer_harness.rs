@@ -244,15 +244,22 @@ impl QmuxTestPeerServer {
             })?;
         // ALPN は client と同じ MOQT のプロトコル識別子を広告する。QMux は ALPN を定義せず、
         // 下位トランスポートを接続そのもので区別するためである
-        let mut tls_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certified.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    certified.signing_key.serialize_der().into(),
-                ),
-            )
-            .map_err(|e| TransportError::Internal(format!("failed to set certificate: {e}")))?;
+        let mut tls_config =
+            rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| {
+                    TransportError::Internal(format!(
+                        "failed to configure the TLS protocol versions: {e}"
+                    ))
+                })?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certified.cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        certified.signing_key.serialize_der().into(),
+                    ),
+                )
+                .map_err(|e| TransportError::Internal(format!("failed to set certificate: {e}")))?;
         tls_config.alpn_protocols = vec![crate::MOQT_PROTOCOL.as_bytes().to_vec()];
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

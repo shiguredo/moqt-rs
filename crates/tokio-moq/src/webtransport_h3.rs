@@ -3081,7 +3081,9 @@ mod tests {
         let cert = certified.cert.der().clone();
         let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
             .expect("秘密鍵を変換できること");
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("既定の TLS プロトコルバージョンを構成できること")
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .expect("サーバーの TLS 設定を構築できること");
@@ -3107,9 +3109,12 @@ mod tests {
             roots
                 .add(cert)
                 .expect("クライアントにテスト用の証明書を登録できること");
-            let mut client_tls = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let mut client_tls =
+                rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .expect("既定の TLS プロトコルバージョンを構成できること")
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
             client_tls.alpn_protocols = vec![H3_ALPN.to_vec()];
             let client = Client::builder()
                 .with_tls(ClientTlsConfig::new(Arc::new(client_tls)))

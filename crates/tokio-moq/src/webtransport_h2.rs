@@ -2241,7 +2241,9 @@ mod tests {
         let cert = certified.cert.der().clone();
         let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
             .expect("秘密鍵の変換に成功すること");
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("既定の TLS プロトコルバージョンを構成できること")
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .expect("TLS サーバー設定の構築に成功すること");

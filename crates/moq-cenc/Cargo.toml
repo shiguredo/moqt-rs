@@ -9,6 +9,6 @@ publish = false
 
 [dependencies]
 # CENC の AES-128-CTR と IV の乱数生成
-aws-lc-rs = "1.19"
+aws-lc-rs = "1.20"
 # CENC のボックスと sample entry の組み立て
 shiguredo_mp4 = "2026.6.0-canary.3"

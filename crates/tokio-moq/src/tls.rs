@@ -10,6 +10,11 @@ use rustls_platform_verifier::BuilderVerifierExt;
 
 use crate::error::{Result, TransportError};
 
+/// rustls の暗号プロバイダ (aws-lc-rs) を返す
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// rustls のクライアント設定を構築する
 ///
 /// 証明書の検証方法は次の順で決める。
@@ -33,7 +38,13 @@ pub(crate) fn build_client_config(
     insecure: bool,
     alpn: &[u8],
 ) -> Result<Arc<rustls::ClientConfig>> {
-    let builder = rustls::ClientConfig::builder();
+    let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
+            TransportError::Internal(format!(
+                "failed to configure the TLS protocol versions: {e}"
+            ))
+        })?;
     let builder = if insecure {
         if ca_cert_pem.is_some() {
             tracing::warn!(
@@ -118,7 +129,7 @@ struct NoCertificateVerification(Arc<rustls::crypto::CryptoProvider>);
 
 impl NoCertificateVerification {
     fn new() -> Self {
-        Self(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        Self(crypto_provider())
     }
 }
 
@@ -186,7 +197,9 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
             Base64::encode_string(certified.cert.der().as_ref())
         );
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("既定の TLS プロトコルバージョンを構成できること")
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],

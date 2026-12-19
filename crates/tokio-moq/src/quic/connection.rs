@@ -524,7 +524,13 @@ pub(crate) async fn start_server_with_multipath(
     bind_addr: SocketAddr,
     multipath: &MultipathOptions,
 ) -> Result<Server> {
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
+            TransportError::Internal(format!(
+                "failed to configure the TLS protocol versions: {e}"
+            ))
+        })?
         .with_no_client_auth()
         .with_single_cert(
             vec![rustls::pki_types::CertificateDer::from(tls.cert_der)],
