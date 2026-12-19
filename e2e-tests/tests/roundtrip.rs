@@ -40,11 +40,16 @@ fn init_tracing() {
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// subscriber を起動し直す間隔
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
-/// 1 回の起動試行で最初の映像フレームを待つ時間
+/// 1 回の起動試行で最初のフレームまたは録画ファイルを待つ時間
 ///
 /// 映像 Group の長さ (既定 2 秒) より長くしないと、最初の group の位相によっては
 /// フレームが届かない。
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+/// 起動に失敗した試行のタスクを待つ猶予
+///
+/// SUBSCRIBE の応答待ちのまま残ったタスクは、client の control message timeout (30 秒)
+/// まで終わらないことがある。次の試行へ進めるよう、短い猶予で打ち切って中断する。
+const ATTEMPT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// 映像を受け取り続ける時間
 const STREAM_DURATION: Duration = Duration::from_secs(5);
 /// 受け取り続けたとみなす最小フレーム数 (30 fps の 1 秒分)
@@ -1628,9 +1633,10 @@ enum TestTrack {
 
 /// subscriber を起動し、最初のフレームが届くまで待つ
 ///
-/// publisher が catalog を PUBLISH する前に起動すると、subscriber は catalog を取得できず
-/// 終了する。そのため終了した場合は理由を残して少し待ち、起動し直す。namespace は
-/// `--namespace` ではなく `--url` の MSF fragment から渡し、省略時の解決も E2E で確かめる。
+/// publisher が catalog を PUBLISH する前に起動すると、subscriber は catalog を取得できず、
+/// SUBSCRIBE の応答待ちのまま残ることがある。その試行は短い猶予で打ち切って再試行する。
+/// namespace は `--namespace` ではなく `--url` の MSF fragment から渡し、省略時の解決も
+/// E2E で確かめる。
 async fn start_subscriber(
     url: &str,
     transport: &str,
@@ -1695,7 +1701,7 @@ async fn start_subscriber_inner(
         let target_latency_ms = Arc::new(AtomicI64::new(-1));
         // 再生を行わないため音声だけの購読の判定も使わない。初期値のまま (映像あり) にする
         let video_subscribed = Arc::new(AtomicBool::new(true));
-        let task = tokio::spawn(moq_sub::pipeline::run(
+        let mut task = tokio::spawn(moq_sub::pipeline::run(
             config,
             moq_sub::pipeline::PipelineIo {
                 frame_tx,
@@ -1761,16 +1767,22 @@ async fn start_subscriber_inner(
                 };
             }
             Err(_) => {
-                // catalog がまだ無いか、接続に失敗している。止めて理由を残す
-                tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown.shutdown())
+                // catalog がまだ無いか、接続に失敗している。SUBSCRIBE の応答待ちのまま
+                // 残るタスクは短い猶予で中断し、理由を残して再試行する
+                tokio::time::timeout(ATTEMPT_SHUTDOWN_TIMEOUT, shutdown.shutdown())
                     .await
                     .ok();
-                let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, task).await;
-                let last_error = match result {
+                let attempt_result =
+                    tokio::time::timeout(ATTEMPT_SHUTDOWN_TIMEOUT, &mut task).await;
+                let last_error = match attempt_result {
                     Ok(Ok(Err(e))) => e.to_string(),
                     Ok(Err(e)) => format!("タスクが失敗しました: {e}"),
                     Ok(Ok(Ok(()))) => "フレームが届かないまま終了しました".to_string(),
-                    Err(_) => "タスクが終了しませんでした".to_string(),
+                    Err(_) => {
+                        task.abort();
+                        let _ = task.await;
+                        format!("起動試行が {ATTEMPT_SHUTDOWN_TIMEOUT:?} 以内に終了しませんでした")
+                    }
                 };
                 // publisher が先に終了していれば subscriber 側の問題ではない
                 if publisher.is_finished() {
@@ -1795,6 +1807,8 @@ async fn start_subscriber_inner(
 /// ことは `--mp4` の出力ファイルが作られたことで判定する。録画ファイルは、録画する全 track
 /// の最初の chunk が届いてから作られる。`track` は購読する保護された track であり、購読
 /// しない側の track を `--no-video` / `--no-audio` で無効にする。
+/// publisher が catalog を PUBLISH する前に起動した場合は、短い猶予で試行を中断して
+/// 起動し直す。
 async fn start_protected_subscriber(
     url: &str,
     transport: &str,
@@ -1831,7 +1845,7 @@ async fn start_protected_subscriber(
         let backlog = Arc::new(AtomicI64::new(0));
         let target_latency_ms = Arc::new(AtomicI64::new(-1));
         let video_subscribed = Arc::new(AtomicBool::new(true));
-        let task = tokio::spawn(moq_sub::pipeline::run(
+        let mut task = tokio::spawn(moq_sub::pipeline::run(
             config,
             moq_sub::pipeline::PipelineIo {
                 frame_tx,
@@ -1845,8 +1859,9 @@ async fn start_protected_subscriber(
             shutdown.subscribe(),
         ));
 
+        let attempt_deadline = Instant::now() + ATTEMPT_TIMEOUT;
         let mut ready = false;
-        while Instant::now() < deadline {
+        while Instant::now() < attempt_deadline {
             if std::fs::metadata(mp4_path.as_str())
                 .map(|metadata| metadata.len() > 0)
                 .unwrap_or(false)
@@ -1877,16 +1892,21 @@ async fn start_protected_subscriber(
             };
         }
 
-        // 起動に失敗した理由を残して再試行する
-        tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown.shutdown())
+        // 起動に失敗した理由を残して再試行する。SUBSCRIBE の応答待ちのまま残るタスクは
+        // 短い猶予で中断する
+        tokio::time::timeout(ATTEMPT_SHUTDOWN_TIMEOUT, shutdown.shutdown())
             .await
             .ok();
-        let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, task).await;
-        let last_error = match result {
+        let attempt_result = tokio::time::timeout(ATTEMPT_SHUTDOWN_TIMEOUT, &mut task).await;
+        let last_error = match attempt_result {
             Ok(Ok(Err(e))) => e.to_string(),
             Ok(Err(e)) => format!("タスクが失敗しました: {e}"),
             Ok(Ok(Ok(()))) => "録画ファイルが作られないまま終了しました".to_string(),
-            Err(_) => "タスクが終了しませんでした".to_string(),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                format!("起動試行が {ATTEMPT_SHUTDOWN_TIMEOUT:?} 以内に終了しませんでした")
+            }
         };
         if publisher.is_finished() {
             let result = publisher.take_result().await;
