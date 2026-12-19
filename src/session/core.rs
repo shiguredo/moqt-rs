@@ -1126,6 +1126,30 @@ impl Session {
         Ok(())
     }
 
+    /// 未知の単方向ストリーム型を受信したことを Session に通知する
+    ///
+    /// draft §6.4.1 (Unidirectional Streams) は、未知のストリーム型を受信した peer が
+    /// `INVALID_STREAM_HEADER` (0x200) でセッションを閉じることを MUST とする。
+    /// I/O 層が `classify_data_stream_type` で未知と判定したストリーム型を渡す。
+    /// 制御ストリーム型の検証 (`recv_control_stream_type`) と同じ終了経路を使うが、
+    /// 0x2F00 以外の既知データストリーム型は呼び出し側が別途判定してから本 API を呼ぶ。
+    ///
+    /// クローズ処理中 / クローズ済みの呼び出しは no-op。
+    pub fn recv_unknown_unidirectional_stream_type(
+        &mut self,
+        stream_type: u64,
+    ) -> Result<(), SessionError> {
+        if matches!(self.state, SessionState::Closing | SessionState::Closed) {
+            return Ok(());
+        }
+        let err = SessionError::new(
+            SESSION_INVALID_STREAM_HEADER,
+            alloc::format!("unknown unidirectional stream type {stream_type:#x}"),
+        );
+        self.fail(err.clone());
+        Err(err)
+    }
+
     /// peer control stream の終端 (FIN / RESET_STREAM) を session に通知する
     ///
     /// draft-ietf-moq-transport-23 §6.3 (Session initialization): control stream は

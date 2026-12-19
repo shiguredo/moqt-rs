@@ -2002,7 +2002,12 @@ impl WtSession {
             message: truncate_close_session_message(reason).to_string(),
         };
         let mut buf = Vec::new();
-        capsule.encode(&mut buf);
+        // CONNECT ストリーム上の capsule は Capsule Protocol に従い HTTP/3 の DATA フレームで
+        // 運ぶ (RFC 9297 §3.2 (The Capsule Protocol) / draft-ietf-webtrans-http3-16 §2.1.2
+        // (Capsule-Based WebTransport over HTTP/3))。カプセル本体だけを書くと、ピアの h3 層は
+        // 先頭バイトを未知のフレーム種別として扱い capsule を解釈できない。`encode_as_data_frame`
+        // は DATA フレームの種別と長さを前置する。
+        capsule.encode_as_data_frame(&mut buf);
         self.connect_send
             .send_all(&buf)
             .await
@@ -3426,6 +3431,681 @@ mod tests {
         assert!(
             result.is_ok(),
             "双方の MOQT SETUP が完了すること。クライアント: {}、サーバー: {}",
+            client_phase.get(),
+            peer_phase.get()
+        );
+    }
+
+    /// WebTransport over HTTP/3 のループバックテストで、サーバー側のハンドシェイクと
+    /// クライアント MOQT SETUP の受信までを済ませた状態
+    ///
+    /// 既存の `wt_h3_client_sends_moqt_setup_before_peer_setup` と同じ手順で、HTTP/3 の
+    /// SETTINGS 交換と Extended CONNECT の受理、クライアント MOQT 制御ストリームの SETUP
+    /// 受信までを行う。クライアントが先に SETUP を送る既存の取り決めを保つため、
+    /// サーバーの MOQT 制御ストリームを開いて `setup_bytes` を送るのは、この状態を
+    /// 受け取った後にする。
+    struct H3LoopbackPeer {
+        /// QUIC 接続の操作ハンドル (接続終了と STOP_SENDING の観測に使う)
+        handle: tobi_quic::Connection,
+        /// HTTP/3 サーバーの状態機械
+        h3: shiguredo_http3::ServerConnection,
+        /// CONNECT ストリーム ID (= WebTransport セッション ID)
+        session_id: u64,
+        /// サーバーの MOQT SETUP をエンコードしたバイト列
+        setup_bytes: Vec<u8>,
+        /// クライアントの CONNECT ストリームを受信する半 (終了 capsule の観測に使う)
+        connect_recv: tobi_quic::ReceiveStream,
+        /// HTTP/3 の制御ストリーム (テスト終了まで開いたままにする)
+        _h3_send: tobi_quic::SendStream,
+        /// HTTP/3 の初期ストリームの受信半 (テスト終了まで開いたままにする)
+        _h3_recvs: Vec<tobi_quic::ReceiveStream>,
+        /// クライアントの MOQT 制御ストリームの受信半 (テスト終了まで開いたままにする)
+        _setup_recv: tobi_quic::ReceiveStream,
+        /// CONNECT ストリームの送信半 (テスト終了まで開いたままにする)
+        _connect_send: tobi_quic::SendStream,
+    }
+
+    /// サーバー側で HTTP/3 のハンドシェイクとクライアント MOQT SETUP の受信までを進める
+    ///
+    /// 制御ストリームより先にデータストリームを送るテストが、実 QUIC / HTTP/3 の接続を
+    /// 手動で立ち上げるための補助である。クライアントの MOQT 制御ストリームは必ず
+    /// サーバーの制御ストリームより先に読む。
+    async fn accept_wt_h3_loopback_peer(server: &mut tobi_quic::Server) -> H3LoopbackPeer {
+        use shiguredo_http3::ServerConnection;
+        use shiguredo_http3::webtransport::ConnectResponse;
+        use shiguredo_moqt::decoder::MessageDecoder;
+        use shiguredo_moqt::message::ControlMessage;
+        use shiguredo_moqt::parameter::SetupOptions;
+        use shiguredo_moqt::session::core::Session;
+        use shiguredo_moqt::session::types::{SessionEvent, SessionState, Transport};
+        use shiguredo_moqt::stream::encode_control_stream_setup;
+
+        let (handle, acceptor) = server
+            .accept()
+            .await
+            .expect("QUIC 接続を受理できること")
+            .split();
+        let mut h3 =
+            ServerConnection::new(H3Settings::new().enable_webtransport_server(wt_h3_settings()));
+        h3.set_webtransport_transport_verified(
+            handle.max_datagram_size().await.is_some(),
+            handle.peer_supports_reset_stream_at().await,
+        )
+        .expect("WebTransport の QUIC 前提条件を満たすこと");
+
+        // 双方の HTTP/3 SETTINGS を交換する。クライアントから制御・QPACK encoder / decoder の
+        // 3 本の単方向ストリームが届くので、種別を確認して h3 層へ渡す。
+        let mut h3_send = handle
+            .open_send_stream_wait()
+            .await
+            .expect("HTTP/3 の制御ストリームを開けること");
+        h3.set_control_stream_id(h3_send.id())
+            .expect("制御ストリームを登録できること");
+        let (settings, _) = h3
+            .take_stream_data(h3_send.id())
+            .expect("サーバーの SETTINGS が生成されること");
+        h3_send
+            .send_all(&settings)
+            .await
+            .expect("サーバーの SETTINGS を送れること");
+        let mut h3_recvs = Vec::new();
+        let mut h3_stream_types = Vec::new();
+        for _ in 0..3 {
+            let mut recv = acceptor
+                .accept_receive_stream()
+                .await
+                .expect("HTTP/3 の初期ストリームを受け取れること");
+            let data = recv_h3_loopback_chunk(&mut recv).await;
+            let Ok(ClassifiedUniStream::Http3 { stream_type, .. }) =
+                classify_uni_stream_checked(&data)
+            else {
+                panic!("HTTP/3 の初期ストリームの種別が届くこと");
+            };
+            h3_stream_types.push(stream_type);
+            h3.feed_stream(recv.id(), &data, false)
+                .expect("HTTP/3 の初期ストリームを受理できること");
+            if stream_type == 0x00 {
+                while h3.peer_settings().is_none() {
+                    feed_h3_loopback(&mut h3, &mut recv).await;
+                }
+            }
+            h3_recvs.push(recv);
+        }
+        h3_stream_types.sort_unstable();
+        assert_eq!(
+            h3_stream_types,
+            [0x00, 0x02, 0x03],
+            "制御・QPACK encoder / decoder の 3 種類が届くこと"
+        );
+
+        // Extended CONNECT を受理し、クライアントが MOQT を提示していることを確認して 200 を返す。
+        let (mut connect_send, mut connect_recv) = acceptor
+            .accept_bidirectional_stream()
+            .await
+            .expect("CONNECT ストリームを受け取れること")
+            .split();
+        let session_id = connect_send.id();
+        let mut fields = Vec::new();
+        'headers: loop {
+            for event in feed_h3_loopback(&mut h3, &mut connect_recv).await {
+                match event {
+                    Event::Header { name, value, .. } => fields.push((name, value)),
+                    Event::HeadersEnd { .. } => break 'headers,
+                    _ => {}
+                }
+            }
+        }
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+            .collect();
+        let request = ConnectRequest::from_headers(&fields)
+            .expect("WebTransport の Extended CONNECT が届くこと");
+        assert_eq!(
+            request.available_protocols,
+            [crate::MOQT_PROTOCOL],
+            "クライアントが MOQT を提示すること"
+        );
+        let response = ConnectResponse::new(200)
+            .with_protocol(crate::MOQT_PROTOCOL)
+            .to_headers()
+            .expect("成功レスポンスのヘッダーを作れること");
+        h3.send_response(session_id, &response, false)
+            .expect("WebTransport セッションを受理できること");
+        while let Some((data, _)) = h3.take_stream_data(session_id) {
+            connect_send
+                .send_all(&data)
+                .await
+                .expect("CONNECT レスポンスを送れること");
+        }
+
+        // クライアントが先に送る MOQT SETUP を制御ストリームから受信する。
+        let mut moqt = Session::new_server(Transport::WebTransport, SetupOptions::new())
+            .expect("サーバーの MOQT 状態機械を作れること");
+        let mut setup_recv = acceptor
+            .accept_receive_stream()
+            .await
+            .expect("MOQT の制御ストリームを受け取れること");
+        let mut decoder = MessageDecoder::new(moqt.local_max_control_message_size());
+        let mut stream_type_read = false;
+        loop {
+            for event in feed_h3_loopback(&mut h3, &mut setup_recv).await {
+                match event {
+                    Event::WebTransport(WebTransportEvent::UniStreamOpen {
+                        session_id: actual,
+                        ..
+                    }) => assert_eq!(actual, session_id, "SETUP は確立したセッションに届くこと"),
+                    Event::WebTransport(WebTransportEvent::UniStreamData { data, .. }) => {
+                        decoder.push(&data);
+                    }
+                    _ => {}
+                }
+            }
+            // 先頭 varint は SETUP メッセージの Type が stream type を兼ねる。
+            // peek して検証するだけなので、続く try_decode_message が同じ varint を
+            // SETUP の Type として読む。
+            if !stream_type_read
+                && let Some(stream_type) = decoder
+                    .try_peek_varint()
+                    .expect("先頭 varint を peek できること")
+            {
+                moqt.recv_control_stream_type(stream_type)
+                    .expect("MOQT の制御ストリームであること");
+                stream_type_read = true;
+            }
+            if stream_type_read
+                && let Some(message) = decoder
+                    .try_decode_message()
+                    .expect("制御メッセージを復号できること")
+            {
+                assert!(
+                    matches!(message, ControlMessage::Setup(_)),
+                    "先頭は MOQT SETUP であること"
+                );
+                moqt.recv_control(message)
+                    .expect("クライアントの SETUP を受理できること");
+                break;
+            }
+        }
+        assert_eq!(
+            moqt.state(),
+            SessionState::Established,
+            "サーバー側の MOQT セッションが確立すること"
+        );
+        let Some(SessionEvent::SendControl(setup)) = moqt.poll_event() else {
+            panic!("サーバーの SETUP が生成されること");
+        };
+        let setup_bytes =
+            encode_control_stream_setup(&setup, moqt.peer_control_message_size_limit().bytes())
+                .expect("MOQT SETUP をエンコードできること");
+
+        H3LoopbackPeer {
+            handle,
+            h3,
+            session_id,
+            setup_bytes,
+            connect_recv,
+            _h3_send: h3_send,
+            _h3_recvs: h3_recvs,
+            _setup_recv: setup_recv,
+            _connect_send: connect_send,
+        }
+    }
+
+    /// サーバーから WebTransport の単方向ストリームを 1 本開き、ストリームヘッダーと
+    /// ペイロードを同じ書き込みで送る
+    ///
+    /// 返した送信ハンドルを drop するとストリームが終端するため、クライアントが読み終わるまで
+    /// 保持する。FIN を送るかどうかは呼び出し側が決める。
+    async fn send_wt_h3_uni_stream(
+        handle: &tobi_quic::Connection,
+        h3: &mut shiguredo_http3::ServerConnection,
+        session_id: u64,
+        payload: &[u8],
+    ) -> tobi_quic::SendStream {
+        let mut send = handle
+            .open_send_stream_wait()
+            .await
+            .expect("単方向ストリームを開けること");
+        h3.register_local_wt_stream(session_id, send.id())
+            .expect("ローカルの WebTransport ストリームを登録できること");
+        let mut data = Vec::new();
+        StreamHeader::new(session_id)
+            .expect("CONNECT の ID が有効であること")
+            .encode_unidirectional(&mut data);
+        data.extend_from_slice(payload);
+        send.send_all(&data)
+            .await
+            .expect("WebTransport の単方向ストリームを送れること");
+        send
+    }
+
+    /// クライアントが送った CONNECT ストリームを読み、`WT_CLOSE_SESSION` の終了コードと理由を返す
+    ///
+    /// クライアントが WebTransport セッションを閉じると CONNECT ストリームの DATA フレームに
+    /// `WT_CLOSE_SESSION` capsule を書いて FIN する。FIN とデータが同じ読み取りで届くことが
+    /// あるため、FIN を h3 層へ渡しながら `SessionClosed` イベントを待つ。
+    async fn recv_wt_close_session(
+        h3: &mut shiguredo_http3::ServerConnection,
+        recv: &mut tobi_quic::ReceiveStream,
+    ) -> (u32, String) {
+        loop {
+            let chunk = recv
+                .receive_vec(crate::qmux::READ_BUFFER_SIZE)
+                .await
+                .expect("CONNECT ストリームを読み取れること");
+            let feed_result = h3.feed_stream(recv.id(), &chunk.data, chunk.fin);
+            let events = h3
+                .drain_events()
+                .expect("HTTP/3 のイベントを取得できること");
+            for event in events {
+                if let Event::WebTransport(WebTransportEvent::SessionClosed {
+                    close_error_code,
+                    close_message,
+                    ..
+                }) = event
+                {
+                    return (close_error_code, close_message);
+                }
+            }
+            feed_result.expect("HTTP/3 の状態機械が CONNECT ストリームの入力を受理すること");
+            assert!(
+                !chunk.fin,
+                "CONNECT ストリームの FIN までに WT_CLOSE_SESSION が届くこと"
+            );
+        }
+    }
+
+    /// 受信ストリームを終端まで読み、バイト列を返す
+    async fn recv_stream_bytes(stream: &mut crate::transport::RecvStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            match stream
+                .receive_chunk()
+                .await
+                .expect("受信ストリームを読めること")
+            {
+                crate::transport::RecvChunk::Data(data) => bytes.extend_from_slice(&data),
+                crate::transport::RecvChunk::End(_) => return bytes,
+            }
+        }
+    }
+
+    /// FETCH_HEADER ストリームの先頭に置くバイト列を作る
+    ///
+    /// 型 varint (0x05) と Request ID (0x01)、後続バイトを同じ書き込みに含める。
+    fn fetch_header_stream_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        shiguredo_moqt::varint::encode(shiguredo_moqt::stream::FETCH_HEADER_TYPE, &mut bytes);
+        shiguredo_moqt::varint::encode(0x01, &mut bytes);
+        bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        bytes
+    }
+
+    /// SUBGROUP ストリームの先頭に置くバイト列を作る
+    ///
+    /// 型 varint (0x10) と後続バイトを同じ書き込みに含める。
+    fn subgroup_stream_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        shiguredo_moqt::varint::encode(0x10, &mut bytes);
+        bytes.extend_from_slice(b"subgroup-body");
+        bytes
+    }
+
+    /// PADDING ストリームの先頭に置くバイト列を作る
+    fn padding_stream_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        shiguredo_moqt::varint::encode(shiguredo_moqt::stream::PADDING_STREAM_TYPE, &mut bytes);
+        bytes.push(0x00);
+        bytes
+    }
+
+    /// 未知の単方向ストリーム型 (制御でも既知のデータストリームでもない 0x2F01) のバイト列を作る
+    fn unknown_stream_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        shiguredo_moqt::varint::encode(0x2F01, &mut bytes);
+        bytes.push(0x00);
+        bytes
+    }
+
+    /// 制御ストリームより先に到着した FETCH_HEADER / SUBGROUP を SETUP まで保持する
+    ///
+    /// draft-ietf-moq-transport-23 §6.3 (Session Initialization) は Object を含む単方向
+    /// ストリームが制御ストリームより先に到着し得るとし、実装は SETUP 完了までデータを
+    /// バッファできると定める。§6.4.1 (Unidirectional Streams) が `INVALID_STREAM_HEADER`
+    /// を要求するのは未知のストリーム型の場合であり、既知のデータストリームが先に届いても
+    /// セッションを閉じないこと、型 varint と同じチャンクで届いた後続バイトを欠落させずに
+    /// 到着順で `StreamAcceptor::accept_recv_stream` から取り出せることを、実 QUIC /
+    /// HTTP/3 / WebTransport で確認する。
+    #[tokio::test]
+    async fn wt_h3_early_data_streams_before_control_stream_are_held_until_setup() {
+        use crate::moqt_client::MoqtClient;
+
+        let client_phase = std::cell::Cell::new("WebTransport の接続");
+        let peer_phase = std::cell::Cell::new("QUIC の受理");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (mut server, _cert) = start_h3_loopback_server();
+            let config = ClientConfig::new(server.local_addr(), "localhost")
+                .enable_webtransport(wt_h3_settings())
+                .insecure();
+            let client = async {
+                let wt = WtClient::connect(config, "/moq")
+                    .await
+                    .expect("クライアントが WebTransport に接続できること");
+                client_phase.set("MOQT SETUP の交換");
+                MoqtClient::establish_wt(
+                    wt,
+                    "tokio-moq test",
+                    &[],
+                    &tokio_metrics::TaskMonitor::new(),
+                )
+                .await
+                .expect("データストリームが先に届いてもセッションが確立すること")
+            };
+            let peer = async {
+                let mut peer = accept_wt_h3_loopback_peer(&mut server).await;
+
+                // 制御ストリームを開く前に、型 varint と後続バイトを同じ書き込みで送る。
+                // FETCH_HEADER は Request ID と後続バイトを型 varint に続ける。
+                peer_phase.set("FETCH_HEADER の送信");
+                let fetch_bytes = fetch_header_stream_bytes();
+                let mut fetch_send = send_wt_h3_uni_stream(
+                    &peer.handle,
+                    &mut peer.h3,
+                    peer.session_id,
+                    &fetch_bytes,
+                )
+                .await;
+                fetch_send
+                    .finish()
+                    .await
+                    .expect("FETCH_HEADER ストリームを終端できること");
+
+                peer_phase.set("SUBGROUP の送信");
+                let subgroup_bytes = subgroup_stream_bytes();
+                let mut subgroup_send = send_wt_h3_uni_stream(
+                    &peer.handle,
+                    &mut peer.h3,
+                    peer.session_id,
+                    &subgroup_bytes,
+                )
+                .await;
+                subgroup_send
+                    .finish()
+                    .await
+                    .expect("SUBGROUP ストリームを終端できること");
+
+                peer_phase.set("MOQT SETUP の送信");
+                let setup_bytes = peer.setup_bytes.clone();
+                let control_send = send_wt_h3_uni_stream(
+                    &peer.handle,
+                    &mut peer.h3,
+                    peer.session_id,
+                    &setup_bytes,
+                )
+                .await;
+                (peer, control_send, fetch_send, subgroup_send)
+            };
+            let (client, (peer, _control_send, _fetch_send, _subgroup_send)) =
+                tokio::join!(client, peer);
+            let (_client, mut acceptor) = client;
+            client_phase.set("保持したストリームの取得");
+
+            // 保持したストリームは到着順に返り、型 varint より後ろのバイトも欠落しない。
+            let mut fetch = acceptor
+                .accept_recv_stream()
+                .await
+                .expect("FETCH_HEADER ストリームを受理できること")
+                .expect("FETCH_HEADER ストリームが保持されていること");
+            assert_eq!(
+                recv_stream_bytes(&mut fetch).await,
+                fetch_header_stream_bytes(),
+                "FETCH_HEADER の型 varint と後続バイトが欠落せず、到着順の先頭で返ること"
+            );
+
+            let mut subgroup = acceptor
+                .accept_recv_stream()
+                .await
+                .expect("SUBGROUP ストリームを受理できること")
+                .expect("SUBGROUP ストリームが保持されていること");
+            assert_eq!(
+                recv_stream_bytes(&mut subgroup).await,
+                subgroup_stream_bytes(),
+                "SUBGROUP の型 varint と後続バイトが欠落せず、到着順の次で返ること"
+            );
+
+            peer.handle
+                .close_application(H3ErrorCode::NoError as u64, &[])
+                .await
+                .expect("QUIC 接続を閉じられること");
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "先行データストリームがあっても双方の MOQT SETUP が完了すること。クライアント: {}、サーバー: {}",
+            client_phase.get(),
+            peer_phase.get()
+        );
+    }
+
+    /// 制御ストリームより先に届いた PADDING は保持せず `STREAM_CANCELLED` で cancel する
+    ///
+    /// draft-ietf-moq-transport-23 §11.5.1 (Padding Streams) は受信側が PADDING のデータを
+    /// すべて破棄し、送受信のどちらの端点もいつでも cancel できると定める。§6.3 のとおり
+    /// セッションを閉じずに制御ストリームの受理を続け、PADDING を `StreamAcceptor` に保持せず、
+    /// peer が STOP_SENDING を `STREAM_CANCELLED` (0x1) に対応するコードで観測できることを、
+    /// 実 QUIC / HTTP/3 / WebTransport で確認する。
+    #[tokio::test]
+    async fn wt_h3_early_padding_stream_is_cancelled_before_control_stream() {
+        use crate::moqt_client::MoqtClient;
+        use shiguredo_moqt::error::STREAM_CANCELLED;
+
+        let client_phase = std::cell::Cell::new("WebTransport の接続");
+        let peer_phase = std::cell::Cell::new("QUIC の受理");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (mut server, _cert) = start_h3_loopback_server();
+            let config = ClientConfig::new(server.local_addr(), "localhost")
+                .enable_webtransport(wt_h3_settings())
+                .insecure();
+            let client = async {
+                let wt = WtClient::connect(config, "/moq")
+                    .await
+                    .expect("クライアントが WebTransport に接続できること");
+                client_phase.set("MOQT SETUP の交換");
+                MoqtClient::establish_wt(
+                    wt,
+                    "tokio-moq test",
+                    &[],
+                    &tokio_metrics::TaskMonitor::new(),
+                )
+                .await
+                .expect("PADDING を cancel してセッションが確立すること")
+            };
+            let peer = async {
+                let mut peer = accept_wt_h3_loopback_peer(&mut server).await;
+
+                // 制御ストリームより先に PADDING を送る。クライアントが cancel するまで
+                // 送信ハンドルは drop しない (FIN を送らない)。
+                peer_phase.set("PADDING の送信");
+                let padding_bytes = padding_stream_bytes();
+                let padding_send = send_wt_h3_uni_stream(
+                    &peer.handle,
+                    &mut peer.h3,
+                    peer.session_id,
+                    &padding_bytes,
+                )
+                .await;
+                let padding_stream_id = padding_send.id();
+
+                // PADDING が処理されたことを STOP_SENDING で確認してから制御ストリームを
+                // 開く。これにより PADDING が制御ストリームより先に受理される順序を固定する。
+                peer_phase.set("PADDING の STOP_SENDING の観測");
+                let (observed_stream_id, wire_error_code) = peer
+                    .handle
+                    .accept_stop_sending()
+                    .await
+                    .expect("PADDING の STOP_SENDING を観測できること");
+                assert_eq!(
+                    observed_stream_id, padding_stream_id,
+                    "PADDING ストリームが STOP_SENDING の対象になること"
+                );
+                // クライアントが送る wire のコードは WebTransport over HTTP/3 §4.4 の remap 後
+                // であり、受信側で MOQT のコードへ戻して STREAM_CANCELLED と照合する。
+                assert_eq!(
+                    wt_stop_sending_error_code(wire_error_code),
+                    Some(STREAM_CANCELLED),
+                    "STOP_SENDING のエラーコードが STREAM_CANCELLED (0x1) に戻ること (wire コード {wire_error_code:#x})"
+                );
+
+                peer_phase.set("MOQT SETUP の送信");
+                let setup_bytes = peer.setup_bytes.clone();
+                let control_send = send_wt_h3_uni_stream(
+                    &peer.handle,
+                    &mut peer.h3,
+                    peer.session_id,
+                    &setup_bytes,
+                )
+                .await;
+
+                // PADDING が保持されていないことを確かめるため、SETUP 後に新しい
+                // FETCH_HEADER ストリームを送る。保持されていれば最初の accept で PADDING が
+                // 返り、この FETCH_HEADER と一致しない。
+                peer_phase.set("SETUP 後の FETCH_HEADER の送信");
+                let fetch_bytes = fetch_header_stream_bytes();
+                let mut fetch_send = send_wt_h3_uni_stream(
+                    &peer.handle,
+                    &mut peer.h3,
+                    peer.session_id,
+                    &fetch_bytes,
+                )
+                .await;
+                fetch_send
+                    .finish()
+                    .await
+                    .expect("FETCH_HEADER ストリームを終端できること");
+                (
+                    peer,
+                    control_send,
+                    padding_send,
+                    fetch_send,
+                )
+            };
+            let (client, (peer, _control_send, _padding_send, _fetch_send)) =
+                tokio::join!(client, peer);
+            let (_client, mut acceptor) = client;
+            client_phase.set("保持されていない PADDING の確認");
+
+            let mut fetch = acceptor
+                .accept_recv_stream()
+                .await
+                .expect("FETCH_HEADER ストリームを受理できること")
+                .expect("SETUP 後の FETCH_HEADER が受理できること");
+            assert_eq!(
+                recv_stream_bytes(&mut fetch).await,
+                fetch_header_stream_bytes(),
+                "PADDING を保持せず、SETUP 後の FETCH_HEADER が最初に返ること"
+            );
+
+            peer.handle
+                .close_application(H3ErrorCode::NoError as u64, &[])
+                .await
+                .expect("QUIC 接続を閉じられること");
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "PADDING を cancel して双方の MOQT SETUP が完了すること。クライアント: {}、サーバー: {}",
+            client_phase.get(),
+            peer_phase.get()
+        );
+    }
+
+    /// 制御ストリームより先に届いた未知のストリーム型は `INVALID_STREAM_HEADER` で閉じる
+    ///
+    /// draft-ietf-moq-transport-23 §6.4.1 (Unidirectional Streams) は未知の単方向ストリーム型を
+    /// 受信した peer が `INVALID_STREAM_HEADER` (0x200) でセッションを閉じることを MUST と
+    /// 定める。制御ストリームを開く前に未知の型 (0x2F01) を送り、クライアントの
+    /// `establish_wt` が未知のストリーム型として失敗し、peer が `SessionClosed` で
+    /// `INVALID_STREAM_HEADER` と終了理由を観測することを、実 QUIC / HTTP/3 /
+    /// WebTransport で確認する。
+    #[tokio::test]
+    async fn wt_h3_unknown_stream_type_before_control_stream_closes_with_invalid_stream_header() {
+        use crate::moqt_client::MoqtClient;
+        use shiguredo_moqt::error::SESSION_INVALID_STREAM_HEADER;
+
+        let client_phase = std::cell::Cell::new("WebTransport の接続");
+        let peer_phase = std::cell::Cell::new("QUIC の受理");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (mut server, _cert) = start_h3_loopback_server();
+            let config = ClientConfig::new(server.local_addr(), "localhost")
+                .enable_webtransport(wt_h3_settings())
+                .insecure();
+            let client = async {
+                let wt = WtClient::connect(config, "/moq")
+                    .await
+                    .expect("クライアントが WebTransport に接続できること");
+                client_phase.set("未知のストリーム型の受信");
+                let result = MoqtClient::establish_wt(
+                    wt,
+                    "tokio-moq test",
+                    &[],
+                    &tokio_metrics::TaskMonitor::new(),
+                )
+                .await;
+                let Err(error) = result else {
+                    panic!("未知のストリーム型を受けたらセッション確立が失敗すること");
+                };
+                error
+            };
+            let peer = async {
+                let mut peer = accept_wt_h3_loopback_peer(&mut server).await;
+
+                // 制御ストリームは開かず、未知のストリーム型だけを送る。
+                peer_phase.set("未知のストリーム型の送信");
+                let unknown_bytes = unknown_stream_bytes();
+                let unknown_send = send_wt_h3_uni_stream(
+                    &peer.handle,
+                    &mut peer.h3,
+                    peer.session_id,
+                    &unknown_bytes,
+                )
+                .await;
+
+                peer_phase.set("クライアントの INVALID_STREAM_HEADER 終了の観測");
+                let (close_error_code, close_message) =
+                    recv_wt_close_session(&mut peer.h3, &mut peer.connect_recv).await;
+                (peer, unknown_send, close_error_code, close_message)
+            };
+            let (client_error, (peer, _unknown_send, close_error_code, close_message)) =
+                tokio::join!(client, peer);
+            client_phase.set("終了コードと理由の確認");
+            assert_eq!(
+                u64::from(close_error_code),
+                SESSION_INVALID_STREAM_HEADER,
+                "クライアントが INVALID_STREAM_HEADER (0x200) でセッションを閉じること"
+            );
+            assert!(
+                close_message.contains("unknown unidirectional stream type 0x2f01"),
+                "peer が観測した終了理由が未知のストリーム型であること: {close_message:?}"
+            );
+            assert!(
+                matches!(&client_error, TransportError::Internal(_)),
+                "未知のストリーム型でセッション確立が失敗すること: {client_error:?}"
+            );
+            assert!(
+                client_error
+                    .to_string()
+                    .contains("unknown unidirectional stream type 0x2f01"),
+                "失敗理由が未知のストリーム型であること: {client_error}"
+            );
+
+            // クライアントが接続を閉じるため、サーバーからは close を送らず終了を待つ。
+            let _ = peer.handle.closed().await;
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "未知のストリーム型でクライアントが INVALID_STREAM_HEADER で閉じること。クライアント: {}、サーバー: {}",
             client_phase.get(),
             peer_phase.get()
         );

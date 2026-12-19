@@ -25,6 +25,7 @@
 //! - datagram の送受信 (`send_datagram` / `recv_datagrams`)
 //! - QMux 接続のテストサーバー (`QmuxTestPeerServer`) と QMux の close 観測
 //!   (`wait_qmux_closed`)
+//! - peer が受信した STOP_SENDING の観測 (`recv_stop_sending`)
 //!
 //! 対象は QUIC 直接接続 (`MoqtClient::establish_quic`) と QMux (`MoqtClient::establish_qmux`)
 //! である。QMux は TCP + TLS を待ち受ける `QmuxTestPeerServer` を使う。WebTransport over
@@ -37,10 +38,7 @@
 //! PUBLISH_DONE による応答、client 起点 request stream への request stream GOAWAY の送信、
 //! client 起点 request stream の後続メッセージ / 終端の読み出し、client が開いた uni data
 //! stream の内容と終端種別 (FIN / RESET_STREAM) の読み出し、client が送る終了コード
-//! (CONNECTION_CLOSE) の観測である。次は提供しない (必要になった時点で拡張する)。
-//!
-//! - peer が送る STOP_SENDING の観測 (QMux 経路は `QmuxTestPeerServer` と `qmux` モジュールの
-//!   テストで観測する)
+//! (CONNECTION_CLOSE) の観測である。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -356,6 +354,8 @@ pub struct TestPeer {
     bidi_acceptor: BidiStreamAcceptor,
     /// 単方向ストリームを受理する側
     recv_acceptor: StreamAcceptor,
+    /// peer が受信した STOP_SENDING の観測
+    stop_sending_rx: crate::quic::StopSendingReceiver,
     /// 自側 control stream (uni) の送信半
     ///
     /// SETUP の送信後に保持し、`send_goaway` / `send_control_message` による追加 control
@@ -385,8 +385,7 @@ impl TestPeer {
             handle,
             uni_rx,
             bi_rx,
-            // peer 側は client の STOP_SENDING を観測しない (観測するのは client 側)
-            stop_sending_rx: _,
+            stop_sending_rx,
         } = session;
         let session = Session::new_server(MoqtTransport::Qmux, SetupOptions::new())?;
         Ok(Self {
@@ -394,6 +393,7 @@ impl TestPeer {
             handle: StreamHandle::Qmux(handle),
             bidi_acceptor: BidiStreamAcceptor::Qmux { bi_rx },
             recv_acceptor: StreamAcceptor::Qmux { uni_rx },
+            stop_sending_rx,
             control_send: None,
             control_recv: None,
             opened_requests: Vec::new(),
@@ -407,6 +407,7 @@ impl TestPeer {
         // (`start_server` が `with_background_driver(true)` を渡す)。テストは peer の
         // 受信ループを常に poll するわけではないため、これが無いと接続終了の観測
         // (`recv_close_code`) が止まる
+        let stop_sending_rx = connection.spawn_stop_sending_observer();
         let (handle, acceptor) = connection.split();
         // tobi-quic の `StreamAcceptor` は単方向と双方向の両方を受け付けるため `Arc` で共有する
         let acceptor = Arc::new(acceptor);
@@ -416,6 +417,7 @@ impl TestPeer {
             handle: StreamHandle::Quic(handle),
             bidi_acceptor: BidiStreamAcceptor::Quic(Arc::clone(&acceptor)),
             recv_acceptor: StreamAcceptor::Quic(acceptor),
+            stop_sending_rx,
             control_send: None,
             control_recv: None,
             opened_requests: Vec::new(),
@@ -1032,6 +1034,23 @@ impl TestPeer {
             match stream.receive_chunk().await? {
                 crate::transport::RecvChunk::Data(data) => buf.extend_from_slice(&data),
                 crate::transport::RecvChunk::End(end) => return Ok((buf, end)),
+            }
+        }
+    }
+
+    /// peer が受信した STOP_SENDING を待ち、指定したストリームのエラーコードを返す
+    ///
+    /// 接続単位で届く観測から対象ストリームのものを選ぶ。他のストリームに対する
+    /// STOP_SENDING が先に届いても読み飛ばす。
+    pub async fn recv_stop_sending(&mut self, stream_id: u64) -> u64 {
+        loop {
+            let observed = self
+                .stop_sending_rx
+                .recv()
+                .await
+                .expect("STOP_SENDING の観測が届くこと");
+            if observed.stream_id == stream_id {
+                return observed.error_code;
             }
         }
     }
@@ -1889,6 +1908,24 @@ mod tests {
     /// [`connect_pair`] と違い peer 側の SETUP 送信はテストが決める。client の establish は
     /// 相手の SETUP を待つため、タスクとして起動して返す。
     async fn connect_handshake() -> (TestPeer, tokio::task::JoinHandle<Result<MoqtClient>>) {
+        let (peer, establish) = connect_handshake_with_acceptor().await;
+        let establish = tokio::spawn(async move {
+            establish
+                .await
+                .expect("establish タスクが終了すること")
+                .map(|(client, _acceptor)| client)
+        });
+        (peer, establish)
+    }
+
+    /// peer と client を接続し、client の SETUP 交換と acceptor の取得を開始した状態にする
+    ///
+    /// 制御ストリームより先にデータストリームを送り、SETUP 後の acceptor から保持した
+    /// ストリームを取り出すテストが使う。
+    async fn connect_handshake_with_acceptor() -> (
+        TestPeer,
+        tokio::task::JoinHandle<Result<(MoqtClient, crate::transport::StreamAcceptor)>>,
+    ) {
         let mut server = TestPeerServer::start()
             .await
             .expect("サーバーを起動できること");
@@ -1916,9 +1953,177 @@ mod tests {
                 &task_monitor,
             )
             .await
-            .map(|(client, _acceptor)| client)
         });
         (peer, establish)
+    }
+
+    /// 受信ストリームを終端まで読み、バイト列を返す
+    async fn recv_stream_bytes(stream: &mut crate::transport::RecvStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            match stream
+                .receive_chunk()
+                .await
+                .expect("受信ストリームを読めること")
+            {
+                crate::transport::RecvChunk::Data(data) => bytes.extend_from_slice(&data),
+                crate::transport::RecvChunk::End(_) => return bytes,
+            }
+        }
+    }
+
+    /// 制御ストリームより先に到着した既知のデータストリームを保持し、SETUP 後に処理する
+    ///
+    /// FETCH_HEADER と SUBGROUP を制御ストリームより先に送り、型 varint と後続バイトが
+    /// 同じ書き込みで届いても欠落しないこと、PADDING は保持せず STOP_SENDING すること、
+    /// 保持したストリームが到着順に返ることを確認する。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn data_streams_before_control_stream_are_buffered_until_setup() {
+        run_with_timeout(async {
+            let (mut peer, establish) = connect_handshake_with_acceptor().await;
+
+            // PADDING ストリームは保持せず STOP_SENDING される
+            let mut padding = peer
+                .open_uni_send_stream()
+                .await
+                .expect("PADDING ストリームを開けること");
+            let padding_stream_id = padding.stream_id();
+            let mut padding_bytes = Vec::new();
+            shiguredo_moqt::varint::encode(
+                shiguredo_moqt::stream::PADDING_STREAM_TYPE,
+                &mut padding_bytes,
+            );
+            padding_bytes.push(0);
+            padding
+                .send(Bytes::from(padding_bytes))
+                .await
+                .expect("PADDING データを送れること");
+
+            // FETCH_HEADER は型 varint と Request ID 以降を同じ書き込みで送る
+            let mut fetch_stream = peer
+                .open_uni_send_stream()
+                .await
+                .expect("FETCH_HEADER ストリームを開けること");
+            let mut fetch_bytes = Vec::new();
+            shiguredo_moqt::varint::encode(
+                shiguredo_moqt::stream::FETCH_HEADER_TYPE,
+                &mut fetch_bytes,
+            );
+            fetch_bytes.extend_from_slice(&[0x01, 0xAA, 0xBB]);
+            fetch_stream
+                .send(Bytes::from(fetch_bytes.clone()))
+                .await
+                .expect("FETCH_HEADER の先頭を送れること");
+            fetch_stream
+                .finish()
+                .await
+                .expect("FETCH_HEADER ストリームを終端できること");
+
+            // SUBGROUP は型 varint とヘッダの後続バイトを同じ書き込みで送る
+            let mut subgroup_stream = peer
+                .open_uni_send_stream()
+                .await
+                .expect("SUBGROUP ストリームを開けること");
+            let mut subgroup_bytes = Vec::new();
+            shiguredo_moqt::varint::encode(0x10, &mut subgroup_bytes);
+            subgroup_bytes.extend_from_slice(b"subgroup-body");
+            subgroup_stream
+                .send(Bytes::from(subgroup_bytes.clone()))
+                .await
+                .expect("SUBGROUP の先頭を送れること");
+            subgroup_stream
+                .finish()
+                .await
+                .expect("SUBGROUP ストリームを終端できること");
+
+            // データストリームを送った後に制御ストリームを開いて SETUP を交換する
+            peer.establish().await.expect("SETUP を交換できること");
+            let (_client, mut acceptor) = establish
+                .await
+                .expect("establish タスクが終了すること")
+                .expect("client を確立できること");
+
+            assert_eq!(
+                peer.recv_stop_sending(padding_stream_id).await,
+                shiguredo_moqt::error::STREAM_CANCELLED,
+                "PADDING は STREAM_CANCELLED で cancel されること"
+            );
+            drop(padding);
+
+            // 保持したストリームは到着順に返り、型 varint より後ろのバイトも欠落しない
+            let mut fetch = acceptor
+                .accept_recv_stream()
+                .await
+                .expect("FETCH_HEADER ストリームを受理できること")
+                .expect("FETCH_HEADER ストリームが保持されていること");
+            assert_eq!(
+                recv_stream_bytes(&mut fetch).await,
+                fetch_bytes,
+                "FETCH_HEADER の型と後続バイトが欠落しないこと"
+            );
+            let mut subgroup = acceptor
+                .accept_recv_stream()
+                .await
+                .expect("SUBGROUP ストリームを受理できること")
+                .expect("SUBGROUP ストリームが保持されていること");
+            assert_eq!(
+                recv_stream_bytes(&mut subgroup).await,
+                subgroup_bytes,
+                "SUBGROUP の型と後続バイトが欠落しないこと"
+            );
+        })
+        .await;
+    }
+
+    /// 保持したデータストリームの後に未知のストリーム型が到着しても INVALID_STREAM_HEADER で閉じる
+    ///
+    /// 制御ストリーム前に既知のデータストリームを受理していても、未知の型は
+    /// §6.4.1 に従ってセッションを閉じる。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unknown_stream_after_known_data_stream_closes_with_invalid_stream_header() {
+        run_with_timeout(async {
+            let (mut peer, establish) = connect_handshake().await;
+
+            let mut known = peer
+                .open_uni_send_stream()
+                .await
+                .expect("既知のデータストリームを開けること");
+            let mut known_bytes = Vec::new();
+            shiguredo_moqt::varint::encode(
+                shiguredo_moqt::stream::FETCH_HEADER_TYPE,
+                &mut known_bytes,
+            );
+            known_bytes.push(0x01);
+            known
+                .send(Bytes::from(known_bytes))
+                .await
+                .expect("既知のデータストリームを送れること");
+
+            let mut unknown = peer
+                .open_uni_send_stream()
+                .await
+                .expect("未知のストリームを開けること");
+            let mut unknown_bytes = Vec::new();
+            shiguredo_moqt::varint::encode(0x2F01, &mut unknown_bytes);
+            unknown
+                .send(Bytes::from(unknown_bytes))
+                .await
+                .expect("未知のストリーム型を送れること");
+
+            establish
+                .await
+                .expect("establish タスクが終了すること")
+                .err()
+                .expect("未知のストリーム型で確立が失敗すること");
+            assert_eq!(
+                peer.recv_close_code()
+                    .await
+                    .expect("終了コードを観測できること"),
+                SESSION_INVALID_STREAM_HEADER,
+                "未知のストリーム型は INVALID_STREAM_HEADER (0x200) であること"
+            );
+        })
+        .await;
     }
 
     /// 初回 SETUP のトークン構造の decode 失敗で MALFORMED_AUTH_TOKEN を送ること

@@ -2919,6 +2919,502 @@ mod tests {
             .expect("サーバーがエラーなく終了すること");
     }
 
+    // -----------------------------------------------------------------------
+    // MOQT クライアント確立時の単方向ストリーム分類
+    // -----------------------------------------------------------------------
+
+    /// 制御ストリームより前に送る単方向ストリームのシナリオ
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EarlyUniStreamScenario {
+        /// FETCH_HEADER と SUBGROUP の既知データストリームを 2 本送る
+        KnownDataStreams,
+        /// PADDING ストリームを送り、client の STOP_SENDING を待ってから制御ストリームを送る
+        PaddingBeforeControl,
+        /// 未知のストリーム型を送る (制御ストリームは送らない)
+        UnknownStreamType,
+    }
+
+    /// テストサーバーが client から観測したもの
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EarlyUniStreamObservation {
+        /// PADDING ストリームへの STOP_SENDING の Application Error Code
+        StopSending { error_code: u64 },
+        /// client のセッション終了 (WT_CLOSE_SESSION) の Application Error Code
+        SessionClosed { error_code: u32 },
+    }
+
+    /// 制御ストリームより前に送る FETCH_HEADER ストリームのバイト列
+    ///
+    /// 型 varint (0x05) と Request ID (0x01)、後続バイト (0xAA 0xBB) を同じ WT_STREAM
+    /// capsule で送る。型判定で読み取ったチャンクに後続バイトが含まれても欠落しないことを
+    /// 確認するためである。
+    fn early_fetch_header_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        shiguredo_moqt::varint::encode(shiguredo_moqt::stream::FETCH_HEADER_TYPE, &mut bytes);
+        bytes.extend_from_slice(&[0x01, 0xAA, 0xBB]);
+        bytes
+    }
+
+    /// 制御ストリームより前に送る SUBGROUP ストリームのバイト列
+    ///
+    /// 型 varint (0x10) と後続バイトを同じ WT_STREAM capsule で送る。
+    fn early_subgroup_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        shiguredo_moqt::varint::encode(0x10, &mut bytes);
+        bytes.extend_from_slice(b"subgroup-body");
+        bytes
+    }
+
+    /// サーバー側の制御ストリーム SETUP をエンコードする
+    ///
+    /// WebTransport 使用時は PATH / AUTHORITY を送信してはならない
+    /// (draft-ietf-moq-transport-23 §9.1.1 / §9.1.2)。SETUP 本文が空にならないよう
+    /// MOQT_IMPLEMENTATION を 1 つだけ載せる。これにより型 varint と同じチャンクで届いた
+    /// SETUP 本文が欠落なく読めることも確認できる。
+    fn server_setup_bytes() -> std::result::Result<Vec<u8>, String> {
+        use shiguredo_moqt::message::{ControlMessage, Setup};
+        use shiguredo_moqt::parameter::{
+            DEFAULT_MAX_CONTROL_MESSAGE_SIZE, SETUP_OPTION_MOQT_IMPLEMENTATION, SetupOption,
+            SetupOptionValue, SetupOptions,
+        };
+        let mut options = SetupOptions::new();
+        options.push(SetupOption {
+            option_type: SETUP_OPTION_MOQT_IMPLEMENTATION,
+            value: SetupOptionValue::Bytes(b"tokio-moq test server".to_vec()),
+        });
+        let setup = ControlMessage::Setup(Setup { options });
+        shiguredo_moqt::stream::encode_control_stream_setup(
+            &setup,
+            DEFAULT_MAX_CONTROL_MESSAGE_SIZE,
+        )
+        .map_err(|e| format!("failed to encode the server SETUP: {e}"))
+    }
+
+    /// サーバー側の制御ストリームを開いて SETUP を送る
+    async fn send_server_control_setup<S>(
+        io: &mut H2Io<S>,
+        wt: &mut WtSession,
+        connect_stream: StreamId,
+    ) -> std::result::Result<(), String>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let control = wt
+            .open_uni_stream()
+            .map_err(|e| format!("failed to open the server control stream: {e}"))?;
+        let setup = server_setup_bytes()?;
+        wt.send_stream_data(control, &setup, false)
+            .map_err(|e| format!("failed to send the server SETUP: {e}"))?;
+        pump_server_output(io, wt, connect_stream).await
+    }
+
+    /// MOQT クライアント確立中の単方向ストリーム分類を検証するテストサーバー
+    ///
+    /// WebTransport CONNECT を受理した直後、制御ストリームより前にシナリオの単方向ストリームを
+    /// 送る。PADDING シナリオでは client の STOP_SENDING を観測してから制御ストリームを送り、
+    /// さらに PADDING が保持されていないことを client が確認できるよう制御ストリームの後に
+    /// SUBGROUP ストリームを送る。未知ストリーム型シナリオでは制御ストリームを送らず、
+    /// client のセッション終了を待つ。
+    async fn run_early_uni_stream_server(
+        listener: tokio::net::TcpListener,
+        tls: tokio_rustls::TlsAcceptor,
+        scenario: EarlyUniStreamScenario,
+        mut observed: Option<oneshot::Sender<EarlyUniStreamObservation>>,
+    ) -> std::result::Result<(), String> {
+        let (tcp, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("accept failed: {e}"))?;
+        let stream = tls
+            .accept(tcp)
+            .await
+            .map_err(|e| format!("TLS accept failed: {e}"))?;
+
+        let wt_config = WtConfig::default();
+        let limits = build_limits(&wt_config).map_err(|e| format!("limits failed: {e}"))?;
+        let mut io = H2Io::server(stream, limits);
+        io.send_preface()
+            .await
+            .map_err(|e| format!("failed to send server SETTINGS: {e}"))?;
+
+        let mut wt: Option<WtSession> = None;
+        let mut connect_stream: Option<StreamId> = None;
+        // PADDING シナリオで開いた PADDING ストリームの ID
+        let mut padding_stream: Option<WtStreamId> = None;
+        // PADDING シナリオで client の STOP_SENDING を観測した後に制御ストリームを送ったか
+        let mut sent_control = false;
+        // client が WT_CLOSE_SESSION を送って終了したか
+        let mut client_closed = false;
+
+        loop {
+            let event = match io.next_event().await {
+                Ok(event) => event,
+                Err(e) => {
+                    // client の終了処理後に接続が閉じた場合は正常終了とする
+                    if client_closed {
+                        break;
+                    }
+                    return Err(format!("server next_event failed: {e}"));
+                }
+            };
+            match event {
+                Event::HeadersReceived {
+                    stream_id, headers, ..
+                } if connect_stream.is_none() => {
+                    let mut session =
+                        accept_wt_connect(&mut io, &wt_config, stream_id, &headers).await?;
+                    connect_stream = Some(stream_id);
+                    match scenario {
+                        EarlyUniStreamScenario::KnownDataStreams => {
+                            let fetch = session.open_uni_stream().map_err(|e| {
+                                format!("failed to open the FETCH_HEADER stream: {e}")
+                            })?;
+                            // 型 varint と後続バイトを同じ WT_STREAM capsule で送る
+                            session
+                                .send_stream_data(fetch, &early_fetch_header_bytes(), true)
+                                .map_err(|e| {
+                                    format!("failed to send the FETCH_HEADER stream: {e}")
+                                })?;
+                            let subgroup = session
+                                .open_uni_stream()
+                                .map_err(|e| format!("failed to open the SUBGROUP stream: {e}"))?;
+                            session
+                                .send_stream_data(subgroup, &early_subgroup_bytes(), true)
+                                .map_err(|e| format!("failed to send the SUBGROUP stream: {e}"))?;
+                            send_server_control_setup(&mut io, &mut session, stream_id).await?;
+                            sent_control = true;
+                        }
+                        EarlyUniStreamScenario::PaddingBeforeControl => {
+                            let padding = session
+                                .open_uni_stream()
+                                .map_err(|e| format!("failed to open the PADDING stream: {e}"))?;
+                            padding_stream = Some(padding);
+                            let mut padding_bytes = Vec::new();
+                            shiguredo_moqt::varint::encode(
+                                shiguredo_moqt::stream::PADDING_STREAM_TYPE,
+                                &mut padding_bytes,
+                            );
+                            // PADDING ストリームのデータは受信側が破棄する (§11.5.1)
+                            padding_bytes.push(0);
+                            session
+                                .send_stream_data(padding, &padding_bytes, false)
+                                .map_err(|e| format!("failed to send the PADDING stream: {e}"))?;
+                            pump_server_output(&mut io, &mut session, stream_id).await?;
+                        }
+                        EarlyUniStreamScenario::UnknownStreamType => {
+                            let unknown = session
+                                .open_uni_stream()
+                                .map_err(|e| format!("failed to open the unknown stream: {e}"))?;
+                            let mut unknown_bytes = Vec::new();
+                            shiguredo_moqt::varint::encode(0x2F01, &mut unknown_bytes);
+                            session
+                                .send_stream_data(unknown, &unknown_bytes, true)
+                                .map_err(|e| format!("failed to send the unknown stream: {e}"))?;
+                            pump_server_output(&mut io, &mut session, stream_id).await?;
+                        }
+                    }
+                    wt = Some(session);
+                }
+                Event::DataReceived {
+                    stream_id,
+                    data,
+                    end_stream,
+                } if Some(stream_id) == connect_stream => {
+                    let session = wt.as_mut().ok_or("session is not established")?;
+                    session
+                        .feed(&data)
+                        .map_err(|e| format!("wt feed failed: {e}"))?;
+                    session
+                        .process()
+                        .map_err(|e| format!("wt process failed: {e}"))?;
+                    let mut padding_stopped = false;
+                    while let Some(event) = session.poll_event() {
+                        match event {
+                            WtEvent::StopSending {
+                                stream_id,
+                                error_code,
+                            } => {
+                                if Some(stream_id) != padding_stream {
+                                    return Err(format!(
+                                        "STOP_SENDING arrived for an unexpected stream: {stream_id}"
+                                    ));
+                                }
+                                // PADDING は client から STREAM_CANCELLED で cancel される
+                                // (draft-ietf-moq-transport-23 §11.5.1)
+                                padding_stopped = true;
+                                if let Some(observed) = observed.take() {
+                                    let _ = observed.send(EarlyUniStreamObservation::StopSending {
+                                        error_code,
+                                    });
+                                }
+                            }
+                            WtEvent::SessionClosed { error_code, .. } => {
+                                client_closed = true;
+                                if scenario == EarlyUniStreamScenario::UnknownStreamType
+                                    && let Some(observed) = observed.take()
+                                {
+                                    let _ =
+                                        observed.send(EarlyUniStreamObservation::SessionClosed {
+                                            error_code,
+                                        });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // PADDING の STOP_SENDING を観測してから制御ストリームを送る。client が
+                    // PADDING を保持していないことを確認できるよう、制御ストリームの後に
+                    // SUBGROUP ストリームを送る
+                    if padding_stopped
+                        && !client_closed
+                        && scenario == EarlyUniStreamScenario::PaddingBeforeControl
+                        && !sent_control
+                    {
+                        send_server_control_setup(&mut io, session, stream_id).await?;
+                        let subgroup = session
+                            .open_uni_stream()
+                            .map_err(|e| format!("failed to open the SUBGROUP stream: {e}"))?;
+                        session
+                            .send_stream_data(subgroup, &early_subgroup_bytes(), true)
+                            .map_err(|e| format!("failed to send the SUBGROUP stream: {e}"))?;
+                        pump_server_output(&mut io, session, stream_id).await?;
+                        sent_control = true;
+                    }
+                    if client_closed {
+                        break;
+                    }
+                    if end_stream {
+                        break;
+                    }
+                }
+                Event::StreamReset { stream_id, .. } | Event::StreamClosed { stream_id }
+                    if Some(stream_id) == connect_stream =>
+                {
+                    break;
+                }
+                Event::ConnectionError { .. } => break,
+                _ => {}
+            }
+        }
+
+        if scenario == EarlyUniStreamScenario::PaddingBeforeControl && !sent_control {
+            return Err("the server control stream was not sent after STOP_SENDING".to_string());
+        }
+        Ok(())
+    }
+
+    /// 制御ストリームより前の単方向ストリームを検証するテストサーバーを起動する
+    async fn spawn_early_uni_stream_server(
+        scenario: EarlyUniStreamScenario,
+    ) -> (
+        SocketAddr,
+        oneshot::Receiver<EarlyUniStreamObservation>,
+        tokio::task::JoinHandle<std::result::Result<(), String>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind に成功すること");
+        let addr = listener
+            .local_addr()
+            .expect("local_addr の取得に成功すること");
+        let (observed_tx, observed_rx) = oneshot::channel();
+        let server = tokio::spawn(run_early_uni_stream_server(
+            listener,
+            test_server_tls(),
+            scenario,
+            Some(observed_tx),
+        ));
+        (addr, observed_rx, server)
+    }
+
+    /// テストサーバーへ WebTransport over HTTP/2 で接続する
+    async fn connect_wt_h2_session(addr: SocketAddr) -> WtH2Session {
+        let config = ClientConfig::new(addr, "localhost")
+            .authority(format!("localhost:{}", addr.port()))
+            .insecure();
+        WtH2Client::connect(config, "/test")
+            .await
+            .expect("WebTransport セッションの確立に成功すること")
+    }
+
+    /// 受信ストリームを終端まで読み、バイト列を返す
+    async fn recv_stream_bytes(stream: &mut crate::transport::RecvStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            match stream
+                .receive_chunk()
+                .await
+                .expect("受信ストリームを読めること")
+            {
+                crate::transport::RecvChunk::Data(data) => bytes.extend_from_slice(&data),
+                crate::transport::RecvChunk::End(_) => return bytes,
+            }
+        }
+    }
+
+    /// 制御ストリームより先に到着した既知のデータストリームを保持し、SETUP 後に到着順で返す
+    ///
+    /// draft-ietf-moq-transport-23 §6.3 (Session initialization): Object を含む単方向ストリームは
+    /// 制御ストリームより先に到着し得る。§6.4.1 (Unidirectional Streams): 既知のストリーム型は
+    /// セッションを閉じずに SETUP 完了まで保持する。FETCH_HEADER と SUBGROUP を制御ストリームより
+    /// 先に送り、型 varint と後続バイトが同じ WT_STREAM capsule で届いても欠落せず、保持した
+    /// ストリームが到着順に返ることを確認する。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wt_h2_known_data_streams_before_control_stream_are_buffered_until_setup() {
+        let (addr, _observed, server) =
+            spawn_early_uni_stream_server(EarlyUniStreamScenario::KnownDataStreams).await;
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let session = connect_wt_h2_session(addr).await;
+            let (mut client, mut acceptor) = crate::moqt_client::MoqtClient::establish_wt_h2(
+                session,
+                "tokio-moq test",
+                &[],
+                &tokio_metrics::TaskMonitor::new(),
+            )
+            .await
+            .expect("制御ストリームより前のデータストリームがあっても確立できること");
+
+            // 保持したストリームは到着順 (FETCH_HEADER → SUBGROUP) に返り、型 varint と
+            // 後続バイトが欠落しない
+            let mut fetch = acceptor
+                .accept_recv_stream()
+                .await
+                .expect("FETCH_HEADER ストリームを受理できること")
+                .expect("FETCH_HEADER ストリームが保持されていること");
+            assert_eq!(
+                recv_stream_bytes(&mut fetch).await,
+                early_fetch_header_bytes(),
+                "FETCH_HEADER の型 varint と Request ID 以降のバイトが欠落しないこと"
+            );
+            let mut subgroup = acceptor
+                .accept_recv_stream()
+                .await
+                .expect("SUBGROUP ストリームを受理できること")
+                .expect("SUBGROUP ストリームが保持されていること");
+            assert_eq!(
+                recv_stream_bytes(&mut subgroup).await,
+                early_subgroup_bytes(),
+                "SUBGROUP の型 varint と後続バイトが欠落しないこと"
+            );
+
+            client.close(0, "done").await.expect("close に成功すること");
+        })
+        .await;
+        assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
+
+        server
+            .await
+            .expect("サーバータスクの join に成功すること")
+            .expect("サーバーがエラーなく終了すること");
+    }
+
+    /// 制御ストリームより先に到着した PADDING ストリームを保持せず STOP_SENDING する
+    ///
+    /// draft-ietf-moq-transport-23 §11.5.1 (Padding Streams): 受信側は PADDING ストリームの
+    /// データをすべて破棄しなければならず、送受信のどちらの端点もいつでも cancel できる。
+    /// client は PADDING を保持せず STREAM_CANCELLED (0x1) で STOP_SENDING し、セッションを
+    /// 閉じずに制御ストリームを受理する。PADDING が保持されていないことは、制御ストリームの
+    /// 後に送った SUBGROUP ストリームが最初に受理されることで確認する。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wt_h2_padding_before_control_stream_is_cancelled_with_stream_cancelled() {
+        let (addr, observed, server) =
+            spawn_early_uni_stream_server(EarlyUniStreamScenario::PaddingBeforeControl).await;
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let session = connect_wt_h2_session(addr).await;
+            let (mut client, mut acceptor) = crate::moqt_client::MoqtClient::establish_wt_h2(
+                session,
+                "tokio-moq test",
+                &[],
+                &tokio_metrics::TaskMonitor::new(),
+            )
+            .await
+            .expect("PADDING ストリームが先に到着しても確立できること");
+
+            let observation = observed.await.expect("STOP_SENDING の観測が届くこと");
+            assert_eq!(
+                observation,
+                EarlyUniStreamObservation::StopSending {
+                    error_code: shiguredo_moqt::error::STREAM_CANCELLED,
+                },
+                "PADDING は STREAM_CANCELLED (0x1) で cancel されること"
+            );
+
+            // PADDING は保持されないため、制御ストリームの後に送った SUBGROUP ストリームが
+            // 最初に受理される
+            let mut subgroup = acceptor
+                .accept_recv_stream()
+                .await
+                .expect("SUBGROUP ストリームを受理できること")
+                .expect("SUBGROUP ストリームが届いていること");
+            assert_eq!(
+                recv_stream_bytes(&mut subgroup).await,
+                early_subgroup_bytes(),
+                "保持されていない PADDING ではなく SUBGROUP が最初に返ること"
+            );
+
+            client.close(0, "done").await.expect("close に成功すること");
+        })
+        .await;
+        assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
+
+        server
+            .await
+            .expect("サーバータスクの join に成功すること")
+            .expect("サーバーがエラーなく終了すること");
+    }
+
+    /// 制御ストリームより先に到着した未知のストリーム型は INVALID_STREAM_HEADER で閉じる
+    ///
+    /// draft-ietf-moq-transport-23 §6.4.1 (Unidirectional Streams): 未知の単方向ストリーム型を
+    /// 受信した端点は INVALID_STREAM_HEADER (0x200) でセッションを閉じる (MUST)。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wt_h2_unknown_stream_type_before_control_stream_closes_with_invalid_stream_header() {
+        let (addr, observed, server) =
+            spawn_early_uni_stream_server(EarlyUniStreamScenario::UnknownStreamType).await;
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let session = connect_wt_h2_session(addr).await;
+            let error = crate::moqt_client::MoqtClient::establish_wt_h2(
+                session,
+                "tokio-moq test",
+                &[],
+                &tokio_metrics::TaskMonitor::new(),
+            )
+            .await
+            .err()
+            .expect("未知のストリーム型で確立が失敗すること");
+            assert!(
+                matches!(&error, TransportError::Internal(_)),
+                "未知のストリーム型でセッション確立が失敗すること: {error:?}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("unknown unidirectional stream type"),
+                "失敗理由が未知のストリーム型であること: {error}"
+            );
+
+            let observation = observed.await.expect("セッション終了の観測が届くこと");
+            assert_eq!(
+                observation,
+                EarlyUniStreamObservation::SessionClosed {
+                    error_code: u32::try_from(shiguredo_moqt::error::SESSION_INVALID_STREAM_HEADER)
+                        .expect("INVALID_STREAM_HEADER は 32 ビットに収まること"),
+                },
+                "未知のストリーム型は INVALID_STREAM_HEADER (0x200) で閉じること"
+            );
+        })
+        .await;
+        assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
+
+        server
+            .await
+            .expect("サーバータスクの join に成功すること")
+            .expect("サーバーがエラーなく終了すること");
+    }
+
     /// CONNECT への応答だけを行うテストサーバー
     ///
     /// `enable_webtransport` が false のときは SETTINGS で WebTransport の対応を宣言しない。

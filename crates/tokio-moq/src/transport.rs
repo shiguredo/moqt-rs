@@ -6,6 +6,7 @@
 //! publisher (送信側) と subscriber (受信側) の双方が利用する union API を提供し、
 //! 各バイナリは必要なメソッドだけを呼び出す。
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::quic::QuicError;
@@ -166,6 +167,19 @@ pub enum RecvStream {
         /// 読み出し用のバッファ (初回の読み出しまで確保しない)
         buf: Option<Box<[u8]>>,
     },
+    /// 型判定で読み取ったバイト列を再供給する受信ストリーム
+    ///
+    /// SETUP 完了前に制御ストリームより先に到着したデータストリームを保持するときに使う。
+    /// 先頭の stream type varint だけでなく、同じチャンクで読み取った後続バイトも `prefix` に
+    /// 入れておき、利用側が改めて型とヘッダを読めるようにする。
+    Prefetched {
+        /// 型判定で読み取ったバイト列
+        prefix: Vec<u8>,
+        /// `prefix` の何バイト目まで再生したか
+        offset: usize,
+        /// 本来の受信ストリーム
+        stream: Box<RecvStream>,
+    },
 }
 
 impl RecvStream {
@@ -181,6 +195,16 @@ impl RecvStream {
     pub(crate) fn new_qmux(stream: shiguredo_tokio_qmux::RecvStream) -> Self {
         Self::Qmux { stream, buf: None }
     }
+
+    /// 型判定で読み取ったバイト列を保持する受信ストリームを作る
+    pub(crate) fn new_prefetched(prefix: Vec<u8>, stream: RecvStream) -> Self {
+        Self::Prefetched {
+            prefix,
+            offset: 0,
+            stream: Box::new(stream),
+        }
+    }
+
     /// データまたは終端を受信する
     pub async fn receive_chunk(&mut self) -> Result<RecvChunk, TransportError> {
         match self {
@@ -235,6 +259,19 @@ impl RecvStream {
                     Err(e) => Err(TransportError::from_qmux(e)),
                 }
             }
+            RecvStream::Prefetched {
+                prefix,
+                offset,
+                stream,
+            } => {
+                if *offset < prefix.len() {
+                    let data = Bytes::copy_from_slice(&prefix[*offset..]);
+                    *offset = prefix.len();
+                    Ok(RecvChunk::Data(data))
+                } else {
+                    Box::pin(stream.receive_chunk()).await
+                }
+            }
         }
     }
 
@@ -260,6 +297,9 @@ impl RecvStream {
                 .stop_sending(error_code)
                 .await
                 .map_err(TransportError::from_qmux),
+            RecvStream::Prefetched { stream, .. } => {
+                Box::pin(stream.stop_sending(error_code)).await
+            }
         }
     }
 
@@ -270,6 +310,7 @@ impl RecvStream {
             RecvStream::WtH3(s) => s.stream_id(),
             RecvStream::WtH2(s) => s.stream_id(),
             RecvStream::Qmux { stream, .. } => stream.id().as_u64(),
+            RecvStream::Prefetched { stream, .. } => stream.stream_id(),
         }
     }
 }
@@ -653,9 +694,31 @@ pub enum StreamAcceptor {
         /// 単方向受信ストリームの receiver
         uni_rx: mpsc::UnboundedReceiver<RecvStream>,
     },
+    /// SETUP 完了前に受理して保持したデータストリームを持つ acceptor
+    ///
+    /// control stream を探す間に既知のデータストリームが届いた場合、通常の
+    /// トランスポートキューより先に保持分を返す。
+    Prefetched {
+        /// SETUP 完了まで保持したデータストリーム
+        pending: VecDeque<RecvStream>,
+        /// 保持分を返し終えた後に使う本来の acceptor
+        inner: Box<StreamAcceptor>,
+    },
 }
 
 impl StreamAcceptor {
+    /// SETUP 完了前に保持したデータストリームを先に返す acceptor を作る
+    pub(crate) fn with_prefetched(self, pending: VecDeque<RecvStream>) -> Self {
+        if pending.is_empty() {
+            self
+        } else {
+            Self::Prefetched {
+                pending,
+                inner: Box::new(self),
+            }
+        }
+    }
+
     /// 単方向ストリーム (data stream) を 1 つ受け入れる
     ///
     /// QUIC では接続が閉じた場合に `Ok(None)` を返す。WebTransport では接続が閉じた場合も
@@ -715,6 +778,13 @@ impl StreamAcceptor {
                 // accept タスクが終了した = QMux 接続が閉じた
                 None => Err(TransportError::ConnectionClosed),
             },
+            StreamAcceptor::Prefetched { pending, inner } => {
+                if let Some(stream) = pending.pop_front() {
+                    Ok(Some(stream))
+                } else {
+                    Box::pin(inner.accept_recv_stream()).await
+                }
+            }
         }
     }
 }

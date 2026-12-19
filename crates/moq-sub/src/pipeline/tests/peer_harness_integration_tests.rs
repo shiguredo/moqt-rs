@@ -131,6 +131,18 @@ fn catalog_delta_json(track_name: &str) -> Vec<u8> {
 /// client の接続と peer の受理は並行に進める (どちらも相手の SETUP を待つため、
 /// 直列に await すると停止する)。
 async fn connect_pair() -> (TestPeer, MoqtClient, StreamAcceptor) {
+    connect_pair_with_early_uni_streams(Vec::new()).await
+}
+
+/// テスト用サーバーを立て、制御ストリーム前に指定したデータストリームを送ってから
+/// client を接続し、SETUP 交換まで終える
+///
+/// `early_streams` の各要素を 1 本の単方向ストリームとして、peer の制御ストリームを
+/// 開く前に送る。制御ストリームより前のデータストリームが SETUP 後にデータプレーンへ
+/// 渡ることを確認するテストが使う。
+async fn connect_pair_with_early_uni_streams(
+    early_streams: Vec<Vec<u8>>,
+) -> (TestPeer, MoqtClient, StreamAcceptor) {
     let mut server = TestPeerServer::start()
         .await
         .expect("テスト用サーバーを起動できること");
@@ -153,11 +165,86 @@ async fn connect_pair() -> (TestPeer, MoqtClient, StreamAcceptor) {
             .accept()
             .await
             .expect("client の接続を受理できること");
+        for bytes in early_streams {
+            let mut send = peer
+                .open_uni_send_stream()
+                .await
+                .expect("制御ストリーム前の単方向ストリームを開けること");
+            send.send(Bytes::from(bytes))
+                .await
+                .expect("制御ストリーム前の単方向ストリームを送れること");
+            send.finish()
+                .await
+                .expect("制御ストリーム前の単方向ストリームを終端できること");
+        }
         peer.establish().await.expect("SETUP を交換できること");
         peer
     },);
     let (client, acceptor) = connected.expect("client を確立できること");
     (peer, client, acceptor)
+}
+
+/// 制御ストリーム前に到着したデータストリームを `moq-sub` のデータプレーンで扱える
+///
+/// SETUP 後に保持ストリームを `accept_recv_stream` から取得し、既存の
+/// `stream_reader::peek_stream_type` と `DataPlaneHandle::recv_data_stream_type` に
+/// 通す。型 varint の再読出しと、FETCH_HEADER / SUBGROUP ヘッダの復号が成立する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_uni_streams_before_control_are_registered_in_data_plane() {
+    use shiguredo_moqt::stream::fetch::FetchHeader;
+    use shiguredo_moqt::stream::subgroup::{SubgroupHeader, SubgroupIdMode};
+
+    run_with_timeout(async {
+        let fetch_bytes = FetchHeader { request_id: 1 }.encode();
+        let subgroup_bytes = SubgroupHeader {
+            track_alias: 7,
+            group_id: 1,
+            subgroup_id: SubgroupIdMode::Zero,
+            publisher_priority: None,
+            has_properties: false,
+            end_of_group: false,
+            first_object: false,
+        }
+        .encode();
+        let (_peer, client, mut acceptor) =
+            connect_pair_with_early_uni_streams(vec![fetch_bytes, subgroup_bytes]).await;
+        let data_plane = client.data_plane();
+
+        let (_fetch_id, mut fetch_stream, mut fetch_buf) =
+            accept_data_stream(&mut acceptor, &data_plane).await;
+        drain_stream_into(&mut fetch_stream, &mut fetch_buf).await;
+        let (fetch_header, _) =
+            FetchHeader::decode(&fetch_buf).expect("FETCH_HEADER を復号できること");
+        assert_eq!(
+            fetch_header.request_id, 1,
+            "FETCH_HEADER の Request ID が保持されること"
+        );
+
+        let (_subgroup_id, mut subgroup_stream, mut subgroup_buf) =
+            accept_data_stream(&mut acceptor, &data_plane).await;
+        drain_stream_into(&mut subgroup_stream, &mut subgroup_buf).await;
+        let (subgroup_header, _) =
+            SubgroupHeader::decode(&subgroup_buf).expect("SUBGROUP_HEADER を復号できること");
+        assert_eq!(
+            subgroup_header.track_alias, 7,
+            "SUBGROUP_HEADER の Track Alias が保持されること"
+        );
+    })
+    .await;
+}
+
+/// 登録済みの受信ストリームから残りのデータを読み、バッファへ追加する
+async fn drain_stream_into(stream: &mut transport::RecvStream, buf: &mut Vec<u8>) {
+    loop {
+        match stream
+            .receive_chunk()
+            .await
+            .expect("受信ストリームを読めること")
+        {
+            transport::RecvChunk::Data(data) => buf.extend_from_slice(&data),
+            transport::RecvChunk::End(_) => return,
+        }
+    }
 }
 
 /// client の SUBSCRIBE を peer が受理し、SUBSCRIBE_OK を返す

@@ -65,6 +65,15 @@ impl Drop for CloseGuard {
 }
 
 impl Connected {
+    /// 接続で受信した STOP_SENDING の観測を開始する
+    ///
+    /// サーバー側の接続は `accept` で観測タスクを起動していないため、テストで
+    /// peer が受信した STOP_SENDING を確かめるときに使う。
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn spawn_stop_sending_observer(&self) -> StopSendingReceiver {
+        tobi::spawn_connection_observer(&self.inner)
+    }
+
     /// 接続を操作ハンドルとストリーム受理ハンドルに分割する
     pub(crate) fn split(self) -> (Connection, StreamAcceptor) {
         let Self { inner, close_guard } = self;

@@ -141,12 +141,12 @@ impl QmuxHandle {
 
 /// 接続確立済みの QMux 接続と、そこから生まれる受け入れ口
 ///
-/// `connect` が作り、`MoqtClient::establish_qmux` が制御ストリームを取り出してから
+/// `connect` が作り、`MoqtClient::establish_qmux` が制御ストリームを分類してから
 /// 残りを `StreamAcceptor` / `BidiStreamAcceptor` へ渡す。
 pub struct QmuxSession {
     /// ストリームの open と DATAGRAM、close に使うハンドル
     pub(crate) handle: Arc<QmuxHandle>,
-    /// peer 起動の単方向ストリーム (先頭が制御ストリーム)
+    /// peer 起動の単方向ストリーム (制御ストリームとデータストリームを含む)
     pub(crate) uni_rx: mpsc::UnboundedReceiver<RecvStream>,
     /// peer 起動の双方向ストリーム
     pub(crate) bi_rx: mpsc::UnboundedReceiver<(SendStream, RecvStream)>,
@@ -646,6 +646,179 @@ mod tests {
             "peer 側 session が Established になること"
         );
         (peer, client, acceptor, handle)
+    }
+
+    /// QMux のテスト peer と client を接続し、client の SETUP 交換と acceptor の取得を開始する
+    async fn connect_handshake_with_acceptor() -> (
+        TestPeer,
+        tokio::task::JoinHandle<Result<(MoqtClient, StreamAcceptor)>>,
+    ) {
+        let mut server = QmuxTestPeerServer::start()
+            .await
+            .expect("サーバーを起動できること");
+        let addr = server.local_addr();
+
+        let connect = tokio::spawn(async move {
+            let task_monitor = tokio_metrics::TaskMonitor::new();
+            let session = connect(addr, "localhost", None, true, &task_monitor).await?;
+            MoqtClient::establish_qmux(session, "/", "localhost", "test-peer", &[], &task_monitor)
+                .await
+        });
+        let peer = server.accept().await.expect("接続を受理できること");
+        (peer, connect)
+    }
+
+    /// 受信ストリームを終端まで読み、バイト列を返す
+    async fn recv_stream_bytes(stream: &mut crate::transport::RecvStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            match stream
+                .receive_chunk()
+                .await
+                .expect("受信ストリームを読めること")
+            {
+                RecvChunk::Data(data) => bytes.extend_from_slice(&data),
+                RecvChunk::End(_) => return bytes,
+            }
+        }
+    }
+
+    /// 制御ストリームより先に到着した既知のデータストリームを保持し、SETUP 後に処理する
+    ///
+    /// QMux 経路でも FETCH_HEADER と SUBGROUP を制御ストリームより先に送り、PADDING は
+    /// STOP_SENDING で cancel されることを確認する。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qmux_data_streams_before_control_stream_are_buffered_until_setup() {
+        let (mut peer, establish) = connect_handshake_with_acceptor().await;
+
+        let mut padding = peer
+            .open_uni_send_stream()
+            .await
+            .expect("PADDING ストリームを開けること");
+        let padding_stream_id = padding.stream_id();
+        let mut padding_bytes = Vec::new();
+        shiguredo_moqt::varint::encode(
+            shiguredo_moqt::stream::PADDING_STREAM_TYPE,
+            &mut padding_bytes,
+        );
+        padding_bytes.push(0);
+        padding
+            .send(Bytes::from(padding_bytes))
+            .await
+            .expect("PADDING データを送れること");
+
+        let mut fetch_stream = peer
+            .open_uni_send_stream()
+            .await
+            .expect("FETCH_HEADER ストリームを開けること");
+        let mut fetch_bytes = Vec::new();
+        shiguredo_moqt::varint::encode(shiguredo_moqt::stream::FETCH_HEADER_TYPE, &mut fetch_bytes);
+        fetch_bytes.extend_from_slice(&[0x01, 0xAA, 0xBB]);
+        fetch_stream
+            .send(Bytes::from(fetch_bytes.clone()))
+            .await
+            .expect("FETCH_HEADER の先頭を送れること");
+        fetch_stream
+            .finish()
+            .await
+            .expect("FETCH_HEADER ストリームを終端できること");
+
+        let mut subgroup_stream = peer
+            .open_uni_send_stream()
+            .await
+            .expect("SUBGROUP ストリームを開けること");
+        let mut subgroup_bytes = Vec::new();
+        shiguredo_moqt::varint::encode(0x10, &mut subgroup_bytes);
+        subgroup_bytes.extend_from_slice(b"subgroup-body");
+        subgroup_stream
+            .send(Bytes::from(subgroup_bytes.clone()))
+            .await
+            .expect("SUBGROUP の先頭を送れること");
+        subgroup_stream
+            .finish()
+            .await
+            .expect("SUBGROUP ストリームを終端できること");
+
+        peer.establish().await.expect("SETUP を交換できること");
+        let (_client, mut acceptor) = establish
+            .await
+            .expect("接続タスクが終了すること")
+            .expect("client を確立できること");
+
+        assert_eq!(
+            peer.recv_stop_sending(padding_stream_id).await,
+            shiguredo_moqt::error::STREAM_CANCELLED,
+            "PADDING は STREAM_CANCELLED で cancel されること"
+        );
+        drop(padding);
+
+        let mut fetch = acceptor
+            .accept_recv_stream()
+            .await
+            .expect("FETCH_HEADER ストリームを受理できること")
+            .expect("FETCH_HEADER ストリームが保持されていること");
+        assert_eq!(
+            recv_stream_bytes(&mut fetch).await,
+            fetch_bytes,
+            "FETCH_HEADER の型と後続バイトが欠落しないこと"
+        );
+        let mut subgroup = acceptor
+            .accept_recv_stream()
+            .await
+            .expect("SUBGROUP ストリームを受理できること")
+            .expect("SUBGROUP ストリームが保持されていること");
+        assert_eq!(
+            recv_stream_bytes(&mut subgroup).await,
+            subgroup_bytes,
+            "SUBGROUP の型と後続バイトが欠落しないこと"
+        );
+    }
+
+    /// 制御ストリームより前の未知のストリーム型で INVALID_STREAM_HEADER を送る
+    ///
+    /// draft-ietf-moq-transport-23 §6.4.1 (Unidirectional Streams): 未知のストリーム型は
+    /// INVALID_STREAM_HEADER (0x200) でセッションを閉じる (MUST)。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qmux_unknown_stream_type_before_control_stream_closes_with_invalid_stream_header() {
+        let (mut peer, establish) = connect_handshake_with_acceptor().await;
+
+        let mut unknown = peer
+            .open_uni_send_stream()
+            .await
+            .expect("未知のストリームを開けること");
+        let mut unknown_bytes = Vec::new();
+        shiguredo_moqt::varint::encode(0x2F01, &mut unknown_bytes);
+        unknown
+            .send(Bytes::from(unknown_bytes))
+            .await
+            .expect("未知のストリーム型を送れること");
+
+        let error = establish
+            .await
+            .expect("接続タスクが終了すること")
+            .err()
+            .expect("未知のストリーム型で確立が失敗すること");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown unidirectional stream type"),
+            "失敗理由が未知のストリーム型であること: {error}"
+        );
+        match peer.wait_qmux_closed().await.expect("QMux 接続であること") {
+            shiguredo_qmux::event::CloseReason::Peer {
+                application,
+                error_code,
+                ..
+            } => {
+                assert!(application, "アプリケーションエラーとして観測されること");
+                assert_eq!(
+                    error_code,
+                    shiguredo_moqt::error::SESSION_INVALID_STREAM_HEADER,
+                    "未知のストリーム型は INVALID_STREAM_HEADER (0x200) であること"
+                );
+            }
+            other => panic!("Peer として観測されること: {other:?}"),
+        }
     }
 
     /// DATAGRAM フレームの大きさが Type と Length を含む

@@ -21,6 +21,8 @@ use bytes::Bytes;
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, oneshot, watch};
 
 use shiguredo_moqt::decoder::MessageDecoder;
+use shiguredo_moqt::error::{SESSION_INVALID_STREAM_HEADER, STREAM_CANCELLED};
+use shiguredo_moqt::parameter::DEFAULT_MAX_CONTROL_MESSAGE_SIZE;
 use shiguredo_moqt::session::pending_fetch_headers::{
     PendingFetchHeader as PendingFetchHeaderEntry, PendingFetchHeaders,
 };
@@ -31,6 +33,7 @@ use shiguredo_moqt::session::types::{
 };
 use shiguredo_moqt::stream::decoder::DecodedFetchEntry;
 use shiguredo_moqt::stream::encode_control_stream_setup;
+use shiguredo_moqt::stream::{DataStreamType, SETUP_STREAM_TYPE, classify_data_stream_type};
 use shiguredo_moqt::{
     error::SESSION_PROTOCOL_VIOLATION, message::ControlMessage, message::ErrorDetails,
     message::ReasonPhrase, message::common::Location, message::common::TrackNamespace,
@@ -517,6 +520,20 @@ impl ControlStream {
             stream,
             decoder: MessageDecoder::new(max_control_message_size),
         }
+    }
+
+    /// 先頭 varint を含む読み取り済みバイト列を最初に持つ制御ストリームリーダーを作る
+    ///
+    /// I/O 層が stream type の判定のために読んだバイト列を戻し、`read_stream_type` と
+    /// `recv_message` がワイヤと同じ順序でデコードできるようにする。
+    pub(crate) fn with_initial_bytes(
+        stream: RecvStream,
+        max_control_message_size: u64,
+        initial_bytes: &[u8],
+    ) -> Self {
+        let mut control = Self::new(stream, max_control_message_size);
+        control.decoder.push(initial_bytes);
+        control
     }
 
     /// 制御ストリーム先頭の varint を peek して返す
@@ -1849,16 +1866,23 @@ impl MoqtClient {
         .await?;
         tracing::info!("Sent SETUP message");
 
-        // peer uni stream を受信して stream type を検証
-        let recv_stream = acceptor
-            .accept_receive_stream()
-            .await
-            .map_err(|e| TransportError::Quic(format!("failed to accept control stream: {e}")))?;
-        let mut control_recv = ControlStream::new(
-            RecvStream::new_quic(recv_stream),
-            session.local_max_control_message_size(),
-        );
-        recv_control_stream_type(&mut session, &handle, &mut control_recv).await?;
+        // 制御ストリームを受理するまで peer uni stream を分類し、既知のデータストリームは
+        // SETUP 完了まで保持する
+        let max_control_message_size = session.local_max_control_message_size();
+        let mut prefetched = VecDeque::new();
+        let control_recv = loop {
+            let recv_stream = acceptor.accept_receive_stream().await.map_err(|e| {
+                TransportError::Quic(format!("failed to accept unidirectional stream: {e}"))
+            })?;
+            let stream = RecvStream::new_quic(recv_stream);
+            match accept_early_uni_stream(&mut session, &handle, max_control_message_size, stream)
+                .await?
+            {
+                EarlyUniStream::Control(control) => break control,
+                EarlyUniStream::Data(stream) => prefetched.push_back(stream),
+                EarlyUniStream::Continue => {}
+            }
+        };
 
         let client = Self::finish_handshake(
             session,
@@ -1874,7 +1898,10 @@ impl MoqtClient {
             task_monitor,
         )
         .await?;
-        Ok((client, StreamAcceptor::Quic(acceptor)))
+        Ok((
+            client,
+            StreamAcceptor::Quic(acceptor).with_prefetched(prefetched),
+        ))
     }
 
     /// QMux (draft-ietf-quic-qmux-02) 接続で MOQT client を確立する
@@ -1933,15 +1960,29 @@ impl MoqtClient {
         .await?;
         tracing::info!("Sent SETUP message");
 
-        // peer uni stream の先頭が制御ストリームである。受理は接続を共有した別タスクが
-        // 行っているため、ここでは流れてきた先頭を取り出す
-        let recv_stream = uni_rx
-            .recv()
-            .await
-            .ok_or(TransportError::ConnectionClosed)?;
-        let mut control_recv =
-            ControlStream::new(recv_stream, session.local_max_control_message_size());
-        recv_control_stream_type(&mut session, &handle, &mut control_recv).await?;
+        // 制御ストリームを受理するまで peer uni stream を分類し、既知のデータストリームは
+        // SETUP 完了まで保持する。受理は接続を共有した別タスクが行っているため、ここでは
+        // 流れてきた順に取り出す
+        let max_control_message_size = session.local_max_control_message_size();
+        let mut prefetched = VecDeque::new();
+        let control_recv = loop {
+            let recv_stream = uni_rx
+                .recv()
+                .await
+                .ok_or(TransportError::ConnectionClosed)?;
+            match accept_early_uni_stream(
+                &mut session,
+                &handle,
+                max_control_message_size,
+                recv_stream,
+            )
+            .await?
+            {
+                EarlyUniStream::Control(control) => break control,
+                EarlyUniStream::Data(stream) => prefetched.push_back(stream),
+                EarlyUniStream::Continue => {}
+            }
+        };
 
         let client = Self::finish_handshake(
             session,
@@ -1957,7 +1998,10 @@ impl MoqtClient {
             task_monitor,
         )
         .await?;
-        Ok((client, StreamAcceptor::Qmux { uni_rx }))
+        Ok((
+            client,
+            StreamAcceptor::Qmux { uni_rx }.with_prefetched(prefetched),
+        ))
     }
 
     /// WebTransport over HTTP/3 接続で MOQT client を確立する
@@ -2004,10 +2048,10 @@ impl MoqtClient {
         .await?;
         tracing::info!("Sent SETUP message");
 
-        // 制御ストリームは session 側で受け取り、残りの受信を acceptor へ渡す。
-        let (wt_uni_rx, wt_bi_rx, stop_sending_rx, session_state, wt_recv) = {
+        // 受信ストリームの receiver を先に取り出し、制御ストリームを探す間もロックを
+        // 保持しないようにする。双方向受信とセッション状態の receiver もここで取り出す。
+        let (mut wt_uni_rx, wt_bi_rx, stop_sending_rx, session_state) = {
             let mut s = shared.lock().await;
-            let wt_recv = s.accept_uni_stream().await?;
             // 受信ストリームの receiver は acceptor が持ち、accept の待機中に
             // session のロックを保持しないようにする (`WtSession::take_uni_receiver`)。
             // セッション状態の receiver も同じ理由でここで取り出す (セッション終了を
@@ -2020,14 +2064,29 @@ impl MoqtClient {
             })?;
             let stop_sending_rx = s.take_stop_sending_receiver();
             let session_state = s.session_state_receiver();
-            (uni_rx, bi_rx, stop_sending_rx, session_state, wt_recv)
+            (uni_rx, bi_rx, stop_sending_rx, session_state)
         };
 
-        let mut control_recv = ControlStream::new(
-            RecvStream::WtH3(wt_recv),
-            session.local_max_control_message_size(),
-        );
-        recv_control_stream_type(&mut session, &handle, &mut control_recv).await?;
+        let max_control_message_size = session.local_max_control_message_size();
+        let mut prefetched = VecDeque::new();
+        let control_recv = loop {
+            let stream = wt_uni_rx
+                .recv()
+                .await
+                .ok_or(TransportError::ConnectionClosed)?;
+            match accept_early_uni_stream(
+                &mut session,
+                &handle,
+                max_control_message_size,
+                RecvStream::WtH3(stream),
+            )
+            .await?
+            {
+                EarlyUniStream::Control(control) => break control,
+                EarlyUniStream::Data(stream) => prefetched.push_back(stream),
+                EarlyUniStream::Continue => {}
+            }
+        };
 
         let client = Self::finish_handshake(
             session,
@@ -2053,7 +2112,8 @@ impl MoqtClient {
                 session: shared,
                 uni_rx: wt_uni_rx,
                 session_state,
-            },
+            }
+            .with_prefetched(prefetched),
         ))
     }
 
@@ -2098,23 +2158,9 @@ impl MoqtClient {
         .await?;
         tracing::info!("Sent SETUP message");
 
-        let wt_recv = {
-            let mut s = shared.lock().await;
-            s.accept_uni_stream().await?
-        };
-        let mut control_recv = ControlStream::new(
-            RecvStream::WtH2(wt_recv),
-            session.local_max_control_message_size(),
-        );
-        recv_control_stream_type(&mut session, &handle, &mut control_recv).await?;
-
-        // 受信ストリームの receiver は acceptor が持ち、accept の待機中に
-        // session のロックを保持しないようにする (`WtH2Session::take_uni_receiver`)。
-        // セッション状態の receiver も同じ理由でここで取り出す (セッション終了を
-        // accept の待機中に観測し、受信ループを待たせないため)。
-        // ハンドシェイク中の peer 制御ストリームの受理は `accept_uni_stream` が
-        // session 側の receiver を使うため、取り出しはハンドシェイク完了後に行う。
-        let (wt_uni_rx, wt_bi_rx, stop_sending_rx, session_state) = {
+        // 受信ストリームの receiver を先に取り出し、制御ストリームを探す間もロックを
+        // 保持しないようにする。
+        let (mut wt_uni_rx, wt_bi_rx, stop_sending_rx, session_state) = {
             let mut s = shared.lock().await;
             let uni_rx = s.take_uni_receiver().ok_or_else(|| {
                 TransportError::Internal("uni stream receiver already taken".into())
@@ -2125,6 +2171,26 @@ impl MoqtClient {
             let stop_sending_rx = s.take_stop_sending_receiver();
             let session_state = s.session_state_receiver();
             (uni_rx, bi_rx, stop_sending_rx, session_state)
+        };
+        let max_control_message_size = session.local_max_control_message_size();
+        let mut prefetched = VecDeque::new();
+        let control_recv = loop {
+            let stream = wt_uni_rx
+                .recv()
+                .await
+                .ok_or(TransportError::ConnectionClosed)?;
+            match accept_early_uni_stream(
+                &mut session,
+                &handle,
+                max_control_message_size,
+                RecvStream::WtH2(stream),
+            )
+            .await?
+            {
+                EarlyUniStream::Control(control) => break control,
+                EarlyUniStream::Data(stream) => prefetched.push_back(stream),
+                EarlyUniStream::Continue => {}
+            }
         };
 
         let client = Self::finish_handshake(
@@ -2151,7 +2217,8 @@ impl MoqtClient {
                 session: shared,
                 uni_rx: wt_uni_rx,
                 session_state,
-            },
+            }
+            .with_prefetched(prefetched),
         ))
     }
 
@@ -4298,6 +4365,107 @@ fn take_close_session(session: &mut Session) -> Option<SessionError> {
     None
 }
 
+/// SETUP 完了前に受理した単方向ストリームの分類結果
+enum EarlyUniStream {
+    /// 制御ストリームとして SETUP の受信へ進む
+    Control(ControlStream),
+    /// SETUP 完了まで保持するデータストリーム
+    Data(RecvStream),
+    /// PADDING を cancel したので次のストリームを受理する
+    Continue,
+}
+
+/// 単方向ストリームの先頭 varint を読み、読み取ったチャンク全体を返す
+///
+/// 先頭 varint と後続のヘッダや本文が同じチャンクに含まれることがあるため、
+/// `bytes` には varint より後ろの未消費バイトも含める。呼び出し側はこのバイト列を
+/// 制御ストリームまたはデータストリームの再生用に使う。
+async fn read_uni_stream_type(stream: &mut RecvStream) -> Result<StreamRead<(u64, Vec<u8>)>> {
+    let mut decoder = MessageDecoder::new(DEFAULT_MAX_CONTROL_MESSAGE_SIZE);
+    let mut bytes = Vec::new();
+    loop {
+        if let Some(stream_type) = decoder.try_decode_varint()? {
+            return Ok(StreamRead::Value((stream_type, bytes)));
+        }
+        match stream.receive_chunk().await? {
+            RecvChunk::Data(data) => {
+                bytes.extend_from_slice(&data);
+                decoder.push(&data);
+            }
+            RecvChunk::End(end) => return Ok(StreamRead::Closed(end)),
+        }
+    }
+}
+
+/// SETUP 完了前に単方向ストリームを受理し、制御・保持・PADDING cancel・未知型のいずれかへ分類する
+///
+/// 制御ストリームを受理するまでこの関数を繰り返し呼ぶ。既知のデータストリームは
+/// SETUP 完了まで保持し、PADDING は受信データを破棄するために cancel する。未知の型は
+/// `INVALID_STREAM_HEADER` でセッションを閉じる。
+async fn accept_early_uni_stream(
+    session: &mut Session,
+    handle: &StreamHandle,
+    max_control_message_size: u64,
+    mut stream: RecvStream,
+) -> Result<EarlyUniStream> {
+    let (stream_type, bytes) = match read_uni_stream_type(&mut stream).await {
+        Ok(StreamRead::Value(value)) => value,
+        Ok(StreamRead::Closed(end)) => {
+            let _ = session.recv_control_stream_closed(end);
+            close_handshake_session(
+                session,
+                handle,
+                SESSION_PROTOCOL_VIOLATION,
+                "unidirectional stream closed before stream type",
+            )
+            .await;
+            return Err(TransportError::Internal(
+                "unidirectional stream closed before stream type".into(),
+            ));
+        }
+        Err(e) => {
+            close_handshake_session_on_message_error(session, handle, &e).await;
+            return Err(e);
+        }
+    };
+
+    if stream_type == SETUP_STREAM_TYPE {
+        let mut control =
+            ControlStream::with_initial_bytes(stream, max_control_message_size, &bytes);
+        recv_control_stream_type(session, handle, &mut control).await?;
+        return Ok(EarlyUniStream::Control(control));
+    }
+
+    match classify_data_stream_type(stream_type) {
+        Some(DataStreamType::Fetch | DataStreamType::Subgroup) => Ok(EarlyUniStream::Data(
+            RecvStream::new_prefetched(bytes, stream),
+        )),
+        Some(DataStreamType::Padding) => {
+            // draft-ietf-moq-transport-23 §11.5.1 (Padding Streams): 受信側は PADDING の
+            // データをすべて破棄しなければならず、送受信どちらの端点もいつでも cancel
+            // できる。SETUP 完了まで保持すると flow control を消費するため、ここで cancel する。
+            stream.stop_sending(STREAM_CANCELLED).await?;
+            Ok(EarlyUniStream::Continue)
+        }
+        None => {
+            let result = session.recv_unknown_unidirectional_stream_type(stream_type);
+            close_handshake_session(
+                session,
+                handle,
+                SESSION_INVALID_STREAM_HEADER,
+                "unknown unidirectional stream type",
+            )
+            .await;
+            match result {
+                Err(e) => Err(e.into()),
+                Ok(()) => Err(TransportError::Internal(
+                    "unknown unidirectional stream type".into(),
+                )),
+            }
+        }
+    }
+}
+
 /// peer の control stream の先頭 varint を peek して stream type を検証する
 ///
 /// SETUP 交換中の失敗は終了コード付きで閉じる。control stream の先頭 varint は
@@ -4307,8 +4475,8 @@ fn take_close_session(session: &mut Session) -> Option<SessionError> {
 /// 読む前に終端した場合も同じである。検証する値は [`ControlStream::read_stream_type`] が
 /// peek したものであり、バッファは消費されない。したがって直後の
 /// [`ControlStream::recv_message`] が同じ varint を SETUP の Type としてデコードする。
-/// 既知だが control stream でない型を先頭に置く peer は、本 example が
-/// 最初の uni stream を control stream として受理するため同じ経路で閉じる。
+/// 呼び出し側は既知のデータストリームを `accept_early_uni_stream` で別経路に分類した後、
+/// 制御ストリームと判定したストリームについて本関数を呼ぶ。
 async fn recv_control_stream_type(
     session: &mut Session,
     handle: &StreamHandle,
