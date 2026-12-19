@@ -39,6 +39,20 @@ fn validate_outgoing_goaway_uri(role: Role, uri: &[u8]) -> Result<(), SessionErr
     Ok(())
 }
 
+/// 追跡中でない request の Request ID の偶奇と自側 role から receiver かを判定する
+///
+/// draft-ietf-moq-transport-23 §6.4.2.1 (Request ID) は client が偶数、server が奇数を
+/// 生成すると定める。自側がその request の initiator なら自側が sender、peer が initiator
+/// なら自側が receiver である。§9.2 (GOAWAY) の receiver 判定に使う。
+fn is_request_receiver_from_parity(role: Role, request_id: u64) -> bool {
+    let even = request_id.is_multiple_of(2);
+    let initiated_by_self = match role {
+        Role::Client => even,
+        Role::Server => !even,
+    };
+    !initiated_by_self
+}
+
 /// GOAWAY URI の検証ヘルパー (受信側)
 ///
 /// draft-ietf-moq-transport-23 §9.2 (GOAWAY) の URI 長制限と Client の非空 URI 制限を検証する。
@@ -637,14 +651,14 @@ impl Session {
         // GOAWAY は正当である。自側が受信側の場合は peer が送信側であり、§9.2 の MUST に
         // 従って PROTOCOL_VIOLATION (0x3) で閉じる。
         //
-        // 自側 state に request が無い場合は receiver かどうかを判定できないため受理する。
-        // §9.2 の MUST は「request の受信側が受け取った場合」にだけ掛かる条件であり、判定材料が
-        // 無い状態は条件不成立である。request を破棄した側は、cancel / close を終えた request の
-        // 送信側であることが多く、その場合は receiver (responder) から送られた正当な GOAWAY を
-        // 受け取る立場にある。判定できないことを理由に閉じると、この正当な GOAWAY でセッションを
-        // 落とすことになる。Request ID はセッション内で再利用されない (§6.4.2.1) ため、破棄済みの
-        // id を別の request と取り違えることもない。移行の判断はアプリに委ねる。
-        if self.is_request_receiver(request_id) == Some(true) {
+        // 追跡中の request は request 種別ごとの role 判定を維持する。追跡中でない request
+        // (拒否済み・forget 済みなど) は、Request ID の偶奇と自側 role から initiator が
+        // 決まるため、receiver かどうかを判定できる。request ID はセッション内で再利用されない
+        // (§6.4.2.1) ため、破棄済みの id を別の request と取り違えることもない。
+        let is_receiver = self
+            .is_request_receiver(request_id)
+            .unwrap_or_else(|| is_request_receiver_from_parity(self.role, request_id));
+        if is_receiver {
             let err = SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "GOAWAY received on a request stream from the sender of the request",

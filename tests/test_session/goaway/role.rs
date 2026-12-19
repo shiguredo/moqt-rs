@@ -19,6 +19,49 @@ fn goaway_on_request_stream() -> ControlMessage {
     })
 }
 
+/// 追跡中でない request の GOAWAY が自側 sender として受理されることを確認する
+fn assert_unknown_request_goaway_accepted(session: &mut Session, request_id: u64) {
+    session
+        .recv_stream_message(request_id, goaway_on_request_stream())
+        .expect("request の sender となる偶奇の GOAWAY は受理すること");
+    assert_eq!(
+        session.state(),
+        SessionState::Established,
+        "受理した GOAWAY でセッションを閉じないこと"
+    );
+    let mut received = false;
+    while let Some(event) = session.poll_event() {
+        if let SessionEvent::GoawayReceived {
+            on_request_stream, ..
+        } = event
+        {
+            assert_eq!(
+                on_request_stream,
+                Some(request_id),
+                "request stream 上の GOAWAY として通知すること"
+            );
+            received = true;
+        }
+    }
+    assert!(received, "GoawayReceived が発行されること");
+
+    // 同じ request stream への 2 回目の GOAWAY は UNEXPECTED_MESSAGE (§9.2)
+    let err = session
+        .recv_stream_message(request_id, goaway_on_request_stream())
+        .expect_err("同一 request stream への 2 回目の GOAWAY は拒否されること");
+    assert_eq!(err.code, SESSION_UNEXPECTED_MESSAGE);
+    assert_eq!(session.state(), SessionState::Closing);
+}
+
+/// 追跡中でない request の GOAWAY が自側 receiver として拒否されることを確認する
+fn assert_unknown_request_goaway_rejected(session: &mut Session, request_id: u64) {
+    let err = session
+        .recv_stream_message(request_id, goaway_on_request_stream())
+        .expect_err("request の receiver となる偶奇の GOAWAY は拒否すること");
+    assert_eq!(err.code, SESSION_PROTOCOL_VIOLATION);
+    assert_eq!(session.state(), SessionState::Closing);
+}
+
 /// request の sender からの GOAWAY 送信が、イベントも期限 state も作らずに拒否されること
 fn assert_send_goaway_rejected(s: &mut Session, request_id: u64) {
     let err = s
@@ -356,45 +399,99 @@ fn track_status_receiver_recv_goaway_from_sender_closes_session() {
     assert_eq!(server.state(), SessionState::Closing);
 }
 
-/// 自側 state に無い request stream 上の GOAWAY 受信は受理してイベントを発行する
+/// 追跡中でない request で自側が sender となる偶奇の GOAWAY は受理する
 ///
-/// draft-ietf-moq-transport-23 §9.2 (GOAWAY) の MUST は「request の受信側が受け取った場合」に
-/// だけ掛かる条件である。自側 state に request が無い場合は受信側かどうかを判定できないため、
-/// 条件不成立として受理する (判定できないことを理由に閉じると、正当な GOAWAY でセッションを
-/// 落とすことになる)。
+/// draft-ietf-moq-transport-23 §6.4.2.1: client は偶数、server は奇数を生成する。
+/// 自側が initiator なら peer が receiver であり、peer からの GOAWAY は正当である。
 #[test]
-fn unknown_request_recv_goaway_is_accepted() {
+fn unknown_request_recv_goaway_with_sender_parity_is_accepted() {
+    // client (偶数 0 の initiator) が send 側
+    let (mut client, _server) = establish_pair();
+    assert_unknown_request_goaway_accepted(&mut client, 0);
+
+    // server (奇数 1 の initiator) が send 側
+    let (_client, mut server) = establish_pair();
+    assert_unknown_request_goaway_accepted(&mut server, 1);
+}
+
+/// 追跡中でない request で自側が receiver となる偶奇の GOAWAY は拒否する
+///
+/// draft-ietf-moq-transport-23 §9.2: request の receiver が GOAWAY を受信した場合は
+/// PROTOCOL_VIOLATION でセッションを閉じる。
+#[test]
+fn unknown_request_recv_goaway_with_receiver_parity_closes_session() {
+    // client は奇数 (server initiator) の request の receiver
+    let (mut client, _server) = establish_pair();
+    assert_unknown_request_goaway_rejected(&mut client, 1);
+
+    // server は偶数 (client initiator) の request の receiver
+    let (_client, mut server) = establish_pair();
+    assert_unknown_request_goaway_rejected(&mut server, 0);
+}
+
+/// control GOAWAY 後の GOING_AWAY 拒否で未登録になった request への GOAWAY も拒否する
+///
+/// 拒否済み request は request テーブルに登録されず、追跡中でない request として
+/// Request ID の偶奇から receiver を判定する。
+#[test]
+fn goaway_rejected_request_recv_goaway_closes_session() {
     let (_client, mut server) = establish_pair();
     server
-        .recv_stream_message(0, goaway_on_request_stream())
-        .expect("request を特定できない GOAWAY も受理すること");
-    assert_eq!(
-        server.state(),
-        SessionState::Established,
-        "判定できない GOAWAY でセッションを閉じないこと"
-    );
-    let mut received = false;
-    while let Some(event) = server.poll_event() {
-        if let SessionEvent::GoawayReceived {
-            on_request_stream, ..
-        } = event
-        {
-            assert_eq!(
-                on_request_stream,
-                Some(0),
-                "request stream 上の GOAWAY として通知すること"
-            );
-            received = true;
-        }
-    }
-    assert!(received, "GoawayReceived が発行されること");
+        .send_goaway(Vec::new(), 10_000)
+        .expect("server が control GOAWAY を送信できること");
+    let _ = take_send_control(&mut server);
 
-    // 同じ request stream への 2 回目の GOAWAY は UNEXPECTED_MESSAGE (§9.2)
-    let err = server
-        .recv_stream_message(0, goaway_on_request_stream())
-        .expect_err("同一 request stream への 2 回目の GOAWAY は拒否されること");
-    assert_eq!(err.code, SESSION_UNEXPECTED_MESSAGE);
-    assert_eq!(server.state(), SessionState::Closing);
+    server
+        .recv_request(ControlMessage::Subscribe(
+            shiguredo_moqt::message::Subscribe {
+                track_namespace: ns(&[b"live"]),
+                track_name: b"cam".to_vec(),
+                request_id: 0,
+                parameters: MessageParameters::new(),
+            },
+        ))
+        .expect("control GOAWAY 後の新規 request は GOING_AWAY で拒否されること");
+    let (rejected_rid, reject_msg) = take_send_on_stream(&mut server);
+    assert_eq!(rejected_rid, 0);
+    let ControlMessage::RequestError(error) = reject_msg else {
+        panic!("REQUEST_ERROR が期待されたが {reject_msg:?} を受け取った");
+    };
+    assert_eq!(error.error_code, REQUEST_GOING_AWAY);
+    assert!(
+        server.subscription(0).is_none(),
+        "GOING_AWAY で拒否された request は追跡されないこと"
+    );
+
+    assert_unknown_request_goaway_rejected(&mut server, 0);
+}
+
+/// receiver 側で forget した request への GOAWAY も拒否する
+///
+/// 確立済みの subscription を publisher 側の receiver が終端して forget した後、
+/// request テーブルから除去されていても、偶奇から receiver と判定できる。
+#[test]
+fn forgotten_receiver_request_recv_goaway_closes_session() {
+    let (_client, mut server, rid) = establish_subscribe_track(409);
+    server
+        .send_publish_done(
+            rid,
+            0,
+            0,
+            shiguredo_moqt::message::ReasonPhrase::new("done")
+                .expect("正当な reason phrase である"),
+        )
+        .expect("受信側が PUBLISH_DONE を送信できること");
+    let _ = take_send_on_stream(&mut server);
+    assert!(
+        server.forget_subscription(rid).is_some(),
+        "終端済み subscription を破棄できること"
+    );
+    assert!(
+        server.subscription(rid).is_none(),
+        "forget 後に subscription が残らないこと"
+    );
+
+    assert_unknown_request_goaway_rejected(&mut server, rid);
 }
 
 /// request を forget した sender が receiver からの正当な GOAWAY を受信できる
