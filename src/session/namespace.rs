@@ -17,8 +17,8 @@
 use alloc::vec::Vec;
 
 use crate::error::{
-    REQUEST_DOES_NOT_EXIST, SESSION_INVALID_PARAMETER, SESSION_INVALID_TRACK_NAMESPACE,
-    SESSION_PROTOCOL_VIOLATION, SESSION_UNEXPECTED_MESSAGE,
+    REQUEST_DOES_NOT_EXIST, SESSION_FIELD_LENGTH_EXCEEDED, SESSION_INVALID_PARAMETER,
+    SESSION_INVALID_TRACK_NAMESPACE, SESSION_PROTOCOL_VIOLATION, SESSION_UNEXPECTED_MESSAGE,
 };
 use crate::message::common::TrackNamespace;
 use crate::message::{
@@ -41,20 +41,50 @@ use crate::track_properties::TrackProperties;
 ///
 /// draft-ietf-moq-transport-23 §9.15 (NAMESPACE) / §9.16 (NAMESPACE_DONE) / §9.18
 /// (PUBLISH_SKIPPED) の Suffix は、対応する要求の Track Namespace Prefix の後ろに付く。
-/// 結合結果が §8.7 (Track Namespace Structure) の上限 (32 フィールド / 4,096 バイト) を
-/// 超える場合は INVALID_TRACK_NAMESPACE でセッションを閉じる。
+/// 結合結果が §8.7 (Track Namespace Structure) の上限を超える場合は、4,096 バイト超過を
+/// FIELD_LENGTH_EXCEEDED、32 フィールド超または空フィールドを INVALID_TRACK_NAMESPACE で
+/// セッションを閉じる。
 fn combine_namespace(
     prefix: &TrackNamespace,
     suffix: &TrackNamespace,
 ) -> Result<TrackNamespace, crate::session::types::SessionError> {
     let mut fields = prefix.fields().to_vec();
     fields.extend_from_slice(suffix.fields());
-    TrackNamespace::new(fields).map_err(|_| {
-        crate::session::types::SessionError::new(
+    match TrackNamespace::new(fields) {
+        Ok(namespace) => Ok(namespace),
+        Err(crate::error::MessageError::FieldLengthExceeded(_)) => {
+            Err(crate::session::types::SessionError::new(
+                SESSION_FIELD_LENGTH_EXCEEDED,
+                "combined Track Namespace exceeds 4096 bytes",
+            ))
+        }
+        Err(_) => Err(crate::session::types::SessionError::new(
             SESSION_INVALID_TRACK_NAMESPACE,
             "namespace suffix does not form a valid Track Namespace",
-        )
-    })
+        )),
+    }
+}
+
+/// PUBLISH_SKIPPED の Full Track Name の長さを、namespace の構造検証より前に判定する
+///
+/// draft-ietf-moq-transport-23 §8.7 (Track Namespace Structure): Full Track Name の長さは
+/// Track Namespace の各フィールドの値バイト数と Track Name の値バイト数の合計であり、
+/// 4,096 バイトを超えると `FIELD_LENGTH_EXCEEDED` で閉じる。§12.2 (Session Termination
+/// Codes) は、複数のコードが当てはまる場合に `FIELD_LENGTH_EXCEEDED` を他のコードより
+/// 優先するため、合成 namespace が 33 フィールド以上でも先に長さを判定する。
+fn validate_publish_skipped_full_track_name(
+    prefix: &TrackNamespace,
+    suffix: &TrackNamespace,
+    track_name: &[u8],
+) -> Result<(), crate::session::types::SessionError> {
+    let total = prefix.byte_length() + suffix.byte_length() + track_name.len();
+    if total > crate::message::common::MAX_TRACK_NAME_LENGTH {
+        return Err(crate::session::types::SessionError::new(
+            SESSION_FIELD_LENGTH_EXCEEDED,
+            "full track name exceeds 4096 bytes",
+        ));
+    }
+    Ok(())
 }
 
 /// 送信する namespace prefix の予約名前空間を検証する
@@ -468,7 +498,13 @@ impl Session {
             }
             entry.track_namespace.clone()
         };
+        // Full Track Name の長さを namespace の構造検証より前に判定する。33 フィールド以上
+        // でも長さ超過を優先する (§12.2)。
+        validate_publish_skipped_full_track_name(&prefix, &track_namespace, &track_name)?;
         let full = combine_namespace(&prefix, &track_namespace)?;
+        // 構造が確定した Full Track Name についても送信 API の共通検証を再度通し、
+        // 事前判定と実体の名前がずれていないことを確認する。
+        Self::validate_outgoing_full_track_name(&full, &track_name)?;
         let key = (full.fields().to_vec(), track_name.clone());
         {
             let entry = self
@@ -1537,6 +1573,13 @@ impl Session {
             }
             entry.track_namespace.clone()
         };
+        // Full Track Name の長さを namespace の構造検証より前に判定する。33 フィールド以上
+        // でも長さ超過を優先する (§12.2)。
+        validate_publish_skipped_full_track_name(
+            &prefix,
+            &msg.track_namespace_suffix,
+            &msg.track_name,
+        )?;
         let full = combine_namespace(&prefix, &msg.track_namespace_suffix)?;
         let key = (full.fields().to_vec(), msg.track_name.clone());
         let entry = self

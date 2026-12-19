@@ -5,8 +5,8 @@
 
 use super::*;
 use shiguredo_moqt::error::{
-    REQUEST_DOES_NOT_EXIST, SESSION_INVALID_PARAMETER, SESSION_PROTOCOL_VIOLATION,
-    SESSION_UNEXPECTED_MESSAGE,
+    REQUEST_DOES_NOT_EXIST, SESSION_FIELD_LENGTH_EXCEEDED, SESSION_INVALID_PARAMETER,
+    SESSION_INVALID_TRACK_NAMESPACE, SESSION_PROTOCOL_VIOLATION, SESSION_UNEXPECTED_MESSAGE,
 };
 use shiguredo_moqt::message::{
     Namespace, NamespaceDone, Publish, PublishNamespace, PublishSkipped, RequestOk, RequestUpdate,
@@ -27,6 +27,65 @@ fn params_with(param_type: u64, value: MessageParameterValue) -> MessageParamete
     let mut parameters = MessageParameters::new();
     parameters.push(MessageParameter { param_type, value });
     parameters
+}
+
+/// 指定数のフィールドで合計バイト長が total になる Track Namespace のフィールド列を作る
+fn fields_with_total_length(count: usize, total: usize) -> Vec<Vec<u8>> {
+    assert!(count > 0);
+    assert!(total >= count);
+    let mut fields = vec![vec![b'a'; 1]; count];
+    fields[count - 1] = vec![b'a'; total - (count - 1)];
+    fields
+}
+
+/// SUBSCRIBE_NAMESPACE を Established にした client / server / request id を返す
+fn establish_established_subscribe_namespace(prefix: Vec<Vec<u8>>) -> (Session, Session, u64) {
+    let (mut client, mut server) = establish_pair();
+    let rid = client
+        .send_subscribe_namespace(
+            TrackNamespace::new(prefix).expect("テストフィクスチャの prefix は正当である"),
+            MessageParameters::new(),
+        )
+        .expect("SUBSCRIBE_NAMESPACE を送信できること");
+    let (_, message) = take_send_request(&mut client);
+    server
+        .recv_request(message)
+        .expect("SUBSCRIBE_NAMESPACE を受理できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_NAMESPACE_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("SUBSCRIBE_NAMESPACE_OK を受理できること");
+    let _ = drain_events(&mut client);
+    let _ = drain_events(&mut server);
+    (client, server, rid)
+}
+
+/// SUBSCRIBE_TRACKS を Established にした client / server / request id を返す
+fn establish_established_subscribe_tracks(prefix: Vec<Vec<u8>>) -> (Session, Session, u64) {
+    let (mut client, mut server) = establish_pair();
+    let rid = client
+        .send_subscribe_tracks(
+            TrackNamespace::new(prefix).expect("テストフィクスチャの prefix は正当である"),
+            MessageParameters::new(),
+        )
+        .expect("SUBSCRIBE_TRACKS を送信できること");
+    let (_, message) = take_send_request(&mut client);
+    server
+        .recv_request(message)
+        .expect("SUBSCRIBE_TRACKS を受理できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_TRACKS_OK を送信できること");
+    let (_, ok) = take_send_on_stream(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("SUBSCRIBE_TRACKS_OK を受理できること");
+    let _ = drain_events(&mut client);
+    let _ = drain_events(&mut server);
+    (client, server, rid)
 }
 
 /// SUBSCRIBE_NAMESPACE が NAMESPACE / NAMESPACE_DONE を往復し、prefix と suffix が
@@ -1502,4 +1561,412 @@ fn subscribe_tracks_include_properties_zero_keeps_publish_msf_compression() {
         None,
         "MSF_COMPRESSION 以外の Track Property は空化されること"
     );
+}
+
+/// NAMESPACE 受信エラー時に受信状態とイベントが変化しないことを確認する
+fn assert_namespace_receive_error(
+    client: &mut Session,
+    rid: u64,
+    suffix: TrackNamespace,
+    expected: u64,
+) {
+    let err = client
+        .recv_stream_message(
+            rid,
+            ControlMessage::Namespace(Namespace {
+                track_namespace_suffix: suffix,
+                parameters: MessageParameters::new(),
+            }),
+        )
+        .expect_err("NAMESPACE の長さまたは構造エラーが返ること");
+    assert_eq!(err.code, expected);
+    assert!(
+        !drain_events(client)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::NamespaceReceived { .. })),
+        "受信エラー時に NamespaceReceived を発行しないこと"
+    );
+    assert!(
+        client
+            .namespace_subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .received_namespaces
+            .is_empty(),
+        "受信エラー時に received_namespaces を更新しないこと"
+    );
+}
+
+/// NAMESPACE_DONE 受信エラー時に既存の受信状態を保持しイベントを発行しない
+fn assert_namespace_done_receive_error(
+    client: &mut Session,
+    rid: u64,
+    valid_suffix: TrackNamespace,
+    invalid_suffix: TrackNamespace,
+    expected: u64,
+) {
+    client
+        .recv_stream_message(
+            rid,
+            ControlMessage::Namespace(Namespace {
+                track_namespace_suffix: valid_suffix.clone(),
+                parameters: MessageParameters::new(),
+            }),
+        )
+        .expect("対応する NAMESPACE を先に受理できること");
+    let registered = client
+        .namespace_subscription(rid)
+        .expect("テストフィクスチャの前提条件を満たす")
+        .received_namespaces
+        .clone();
+    assert_eq!(registered.len(), 1);
+    let _ = drain_events(client);
+    let err = client
+        .recv_stream_message(
+            rid,
+            ControlMessage::NamespaceDone(NamespaceDone {
+                track_namespace_suffix: invalid_suffix,
+            }),
+        )
+        .expect_err("NAMESPACE_DONE の長さまたは構造エラーが返ること");
+    assert_eq!(err.code, expected);
+    assert!(
+        !drain_events(client)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::NamespaceDoneReceived { .. })),
+        "受信エラー時に NamespaceDoneReceived を発行しないこと"
+    );
+    assert_eq!(
+        client
+            .namespace_subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .received_namespaces,
+        registered,
+        "受信エラー時に既存の受信済み namespace を保持すること"
+    );
+}
+
+/// NAMESPACE 受信で合成後の長さとフィールド数の優先順位を守る
+#[test]
+fn namespace_receive_rejects_combined_length_with_field_priority() {
+    // 4,096 バイト超過だけのケース
+    let (mut client, _server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(1, 4095));
+    assert_namespace_receive_error(
+        &mut client,
+        rid,
+        ns(&[b"xx"]),
+        SESSION_FIELD_LENGTH_EXCEEDED,
+    );
+
+    // 33 フィールドかつ 4,096 バイト超では長さ超過を優先する
+    let (mut client, _server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(32, 4096));
+    assert_namespace_receive_error(&mut client, rid, ns(&[b"x"]), SESSION_FIELD_LENGTH_EXCEEDED);
+
+    // 33 フィールドだが 4,096 バイト以下なら構造エラー
+    let (mut client, _server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(32, 32));
+    assert_namespace_receive_error(
+        &mut client,
+        rid,
+        ns(&[b"x"]),
+        SESSION_INVALID_TRACK_NAMESPACE,
+    );
+}
+
+/// NAMESPACE 受信で 4,096 バイトちょうどは受理する
+#[test]
+fn namespace_receive_accepts_combined_length_boundary() {
+    let (mut client, _server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(1, 4095));
+    client
+        .recv_stream_message(
+            rid,
+            ControlMessage::Namespace(Namespace {
+                track_namespace_suffix: ns(&[b"a"]),
+                parameters: MessageParameters::new(),
+            }),
+        )
+        .expect("合成後 4,096 バイトちょうどは受理すること");
+    assert!(
+        drain_events(&mut client)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::NamespaceReceived { .. })),
+        "受理時に NamespaceReceived を発行すること"
+    );
+    assert_eq!(
+        client
+            .namespace_subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .received_namespaces
+            .len(),
+        1
+    );
+}
+
+/// NAMESPACE_DONE 受信でも合成後の長さとフィールド数の優先順位を守る
+#[test]
+fn namespace_done_receive_rejects_combined_length_with_field_priority() {
+    let (mut client, _server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(1, 4095));
+    assert_namespace_done_receive_error(
+        &mut client,
+        rid,
+        ns(&[b"a"]),
+        ns(&[b"xx"]),
+        SESSION_FIELD_LENGTH_EXCEEDED,
+    );
+
+    // 32 フィールド 4,096 バイトの prefix に空 suffix を受信し、33 フィールドかつ
+    // 4,097 バイトの NAMESPACE_DONE を拒否する。
+    let (mut client, _server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(32, 4096));
+    assert_namespace_done_receive_error(
+        &mut client,
+        rid,
+        ns(&[]),
+        ns(&[b"x"]),
+        SESSION_FIELD_LENGTH_EXCEEDED,
+    );
+
+    // 31 フィールドの prefix に 1 フィールドの NAMESPACE、続けて 2 フィールドの
+    // NAMESPACE_DONE を受信し、33 フィールドの構造エラーを返す。
+    let (mut client, _server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(31, 31));
+    assert_namespace_done_receive_error(
+        &mut client,
+        rid,
+        ns(&[b"a"]),
+        ns(&[b"x", b"y"]),
+        SESSION_INVALID_TRACK_NAMESPACE,
+    );
+}
+
+/// NAMESPACE_DONE 受信で 4,096 バイトちょうどは受理する
+#[test]
+fn namespace_done_receive_accepts_combined_length_boundary() {
+    let (mut client, _server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(1, 4095));
+    client
+        .recv_stream_message(
+            rid,
+            ControlMessage::Namespace(Namespace {
+                track_namespace_suffix: ns(&[b"a"]),
+                parameters: MessageParameters::new(),
+            }),
+        )
+        .expect("対応する NAMESPACE を受理できること");
+    let _ = drain_events(&mut client);
+    client
+        .recv_stream_message(
+            rid,
+            ControlMessage::NamespaceDone(NamespaceDone {
+                track_namespace_suffix: ns(&[b"a"]),
+            }),
+        )
+        .expect("合成後 4,096 バイトちょうどの NAMESPACE_DONE は受理すること");
+    assert!(
+        drain_events(&mut client)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::NamespaceDoneReceived { .. })),
+        "受理時に NamespaceDoneReceived を発行すること"
+    );
+    assert!(
+        client
+            .namespace_subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .received_namespaces
+            .is_empty()
+    );
+}
+
+/// NAMESPACE の送信で長さエラー時に状態とイベントを変更しない
+#[test]
+fn send_namespace_rejects_combined_length_without_state_change() {
+    let (mut _client, mut server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(1, 4095));
+    let err = server
+        .send_namespace(rid, ns(&[b"xx"]), MessageParameters::new())
+        .expect_err("合成後 4,097 バイトは送信できないこと");
+    assert_eq!(err.code, SESSION_FIELD_LENGTH_EXCEEDED);
+    assert!(
+        server
+            .namespace_subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .sent_suffixes
+            .is_empty(),
+        "失敗時に sent_suffixes を更新しないこと"
+    );
+    assert!(
+        server.poll_event().is_none(),
+        "失敗時にイベントを発行しないこと"
+    );
+
+    let (mut _client, mut server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(32, 32));
+    let err = server
+        .send_namespace(rid, ns(&[b"x"]), MessageParameters::new())
+        .expect_err("33 フィールドは送信できないこと");
+    assert_eq!(err.code, SESSION_INVALID_TRACK_NAMESPACE);
+    assert!(
+        server
+            .namespace_subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .sent_suffixes
+            .is_empty()
+    );
+    assert!(server.poll_event().is_none());
+
+    // 33 フィールドかつ 4,097 バイトでは長さ超過を優先する
+    let (mut _client, mut server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(32, 4096));
+    let err = server
+        .send_namespace(rid, ns(&[b"x"]), MessageParameters::new())
+        .expect_err("33 フィールドでも 4,097 バイトは送信できないこと");
+    assert_eq!(err.code, SESSION_FIELD_LENGTH_EXCEEDED);
+    assert!(
+        server
+            .namespace_subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .sent_suffixes
+            .is_empty()
+    );
+    assert!(server.poll_event().is_none());
+
+    // 4,096 バイトちょうどは受理する
+    let (mut _client, mut server, rid) =
+        establish_established_subscribe_namespace(fields_with_total_length(1, 4095));
+    server
+        .send_namespace(rid, ns(&[b"x"]), MessageParameters::new())
+        .expect("4,096 バイトちょうどは送信できること");
+    let (_, message) = take_send_on_stream(&mut server);
+    assert!(matches!(message, ControlMessage::Namespace(_)));
+}
+
+/// PUBLISH_SKIPPED 受信で Full Track Name の長さとフィールド数の優先順位を守る
+#[test]
+fn publish_skipped_receive_rejects_full_track_name_with_priority() {
+    // 33 フィールドかつ Full Track Name 4,097 バイト
+    let (mut client, _server, rid) =
+        establish_established_subscribe_tracks(fields_with_total_length(32, 32));
+    let err = client
+        .recv_stream_message(
+            rid,
+            ControlMessage::PublishSkipped(PublishSkipped {
+                track_namespace_suffix: ns(&[b"x"]),
+                track_name: vec![b'a'; 4064],
+            }),
+        )
+        .expect_err("33 フィールドでも Full Track Name 4,097 バイトは拒否すること");
+    assert_eq!(err.code, SESSION_FIELD_LENGTH_EXCEEDED);
+    let events = drain_events(&mut client);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::PublishSkippedReceived { .. })),
+        "受信エラー時に PublishSkippedReceived を発行しないこと"
+    );
+    assert!(
+        client
+            .track_subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .received_skipped
+            .is_empty()
+    );
+
+    // 33 フィールドかつ Full Track Name が 4,096 バイト以下
+    let (mut client, _server, rid) =
+        establish_established_subscribe_tracks(fields_with_total_length(32, 32));
+    let err = client
+        .recv_stream_message(
+            rid,
+            ControlMessage::PublishSkipped(PublishSkipped {
+                track_namespace_suffix: ns(&[b"x"]),
+                track_name: vec![b'a'; 1],
+            }),
+        )
+        .expect_err("33 フィールドは拒否すること");
+    assert_eq!(err.code, SESSION_INVALID_TRACK_NAMESPACE);
+
+    // namespace は 4,096 バイトで Full Track Name が 4,097 バイトの場合も長さ超過
+    let (mut client, _server, rid) =
+        establish_established_subscribe_tracks(fields_with_total_length(1, 4095));
+    let err = client
+        .recv_stream_message(
+            rid,
+            ControlMessage::PublishSkipped(PublishSkipped {
+                track_namespace_suffix: ns(&[b"x"]),
+                track_name: vec![b'a'; 1],
+            }),
+        )
+        .expect_err("Full Track Name 4,097 バイトは拒否すること");
+    assert_eq!(err.code, SESSION_FIELD_LENGTH_EXCEEDED);
+
+    // 4,096 バイトちょうどは受理する
+    let (mut client, _server, rid) =
+        establish_established_subscribe_tracks(fields_with_total_length(1, 4094));
+    client
+        .recv_stream_message(
+            rid,
+            ControlMessage::PublishSkipped(PublishSkipped {
+                track_namespace_suffix: ns(&[b"x"]),
+                track_name: vec![b'a'; 1],
+            }),
+        )
+        .expect("Full Track Name 4,096 バイトちょうどは受理すること");
+    let events = drain_events(&mut client);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::PublishSkippedReceived { .. })),
+        "受理時に PublishSkippedReceived を発行すること"
+    );
+}
+
+/// PUBLISH_SKIPPED の送信で長さエラー時に状態とイベントを変更しない
+#[test]
+fn send_publish_skipped_rejects_full_track_name_without_state_change() {
+    // 33 フィールドかつ Full Track Name 4,097 バイト
+    let (mut _client, mut server, rid) =
+        establish_established_subscribe_tracks(fields_with_total_length(32, 32));
+    let err = server
+        .send_publish_skipped(rid, ns(&[b"x"]), vec![b'a'; 4064])
+        .expect_err("33 フィールドでも Full Track Name 4,097 バイトは送信できないこと");
+    assert_eq!(err.code, SESSION_FIELD_LENGTH_EXCEEDED);
+    assert!(
+        server
+            .track_subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .sent_skipped
+            .is_empty()
+    );
+    assert!(
+        server.poll_event().is_none(),
+        "失敗時にイベントを発行しないこと"
+    );
+
+    // 33 フィールドかつ Full Track Name が 4,096 バイト以下
+    let (mut _client, mut server, rid) =
+        establish_established_subscribe_tracks(fields_with_total_length(32, 32));
+    let err = server
+        .send_publish_skipped(rid, ns(&[b"x"]), vec![b'a'; 1])
+        .expect_err("33 フィールドは送信できないこと");
+    assert_eq!(err.code, SESSION_INVALID_TRACK_NAMESPACE);
+    assert!(
+        server
+            .track_subscription(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .sent_skipped
+            .is_empty()
+    );
+    assert!(server.poll_event().is_none());
+
+    // 4,096 バイトちょうどは受理する
+    let (mut _client, mut server, rid) =
+        establish_established_subscribe_tracks(fields_with_total_length(1, 4094));
+    server
+        .send_publish_skipped(rid, ns(&[b"x"]), vec![b'a'; 1])
+        .expect("Full Track Name 4,096 バイトちょうどは送信できること");
+    let (_, message) = take_send_on_stream(&mut server);
+    assert!(matches!(message, ControlMessage::PublishSkipped(_)));
 }
