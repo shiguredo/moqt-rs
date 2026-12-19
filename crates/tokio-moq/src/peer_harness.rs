@@ -662,6 +662,38 @@ impl TestPeer {
         }
     }
 
+    /// 受理した request stream の受信方向へ STOP_SENDING を送る
+    ///
+    /// peer が client の namespace request を cancel する経路をテストする。
+    pub async fn stop_sending_accepted_request(
+        &mut self,
+        request_id: u64,
+        error_code: u64,
+    ) -> Result<()> {
+        let request = self
+            .accepted_requests
+            .iter_mut()
+            .find(|request| request.request_id == request_id)
+            .ok_or_else(|| {
+                TransportError::Internal(format!("accepted request not found: {request_id}"))
+            })?;
+        request.reader.stop_sending(error_code).await
+    }
+
+    /// 受理した request stream の送信方向を RESET_STREAM で終端する
+    ///
+    /// STOP_SENDING と RESET_STREAM の二重通知をテストする。
+    pub async fn reset_accepted_request(&mut self, request_id: u64, error_code: u64) -> Result<()> {
+        let request = self
+            .accepted_requests
+            .iter_mut()
+            .find(|request| request.request_id == request_id)
+            .ok_or_else(|| {
+                TransportError::Internal(format!("accepted request not found: {request_id}"))
+            })?;
+        request.send.reset(error_code, None).await
+    }
+
     /// 受理した request に REQUEST_OK で応答する
     ///
     /// `Session::send_request_ok` は応答を `SessionEvent::SendOnStream` として積むため、該当する
@@ -1848,6 +1880,131 @@ mod tests {
             peer.finish_request_stream(request_id)
                 .await
                 .expect("request stream を終端できること");
+        })
+        .await;
+    }
+
+    /// namespace request の STOP_SENDING が Session に届き、request を終端する
+    ///
+    /// PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS の 3 種で、peer からの
+    /// STOP_SENDING が `SessionDriver::handle_stop_sending` を経由して Session の request
+    /// state を `Terminated` にすることを確認する。STOP_SENDING 起因の RequestTerminated は
+    /// アプリへ配送されない既存方針のため、テスト用の状態参照 helper で確認する。
+    /// STOP_SENDING → RESET_STREAM と RESET_STREAM → STOP_SENDING の両順序で、二重通知でも
+    /// セッションが閉じないことを確認する。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn namespace_request_stop_sending_terminates_request() {
+        run_with_timeout(async {
+            for reset_first in [false, true] {
+                for kind in 0..3 {
+                    let (mut peer, mut client) = connect_pair().await;
+                    let namespace = || {
+                        TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること")
+                    };
+                    let (resolved, request_id) = tokio::join!(
+                        async {
+                            match kind {
+                                0 => {
+                                    client
+                                        .publish_namespace(namespace(), MessageParameters::new())
+                                        .await
+                                }
+                                1 => {
+                                    client
+                                        .subscribe_namespace(namespace(), MessageParameters::new())
+                                        .await
+                                }
+                                _ => {
+                                    client
+                                        .subscribe_tracks(namespace(), MessageParameters::new())
+                                        .await
+                                }
+                            }
+                        },
+                        async {
+                            let message = peer
+                                .recv_request_start()
+                                .await
+                                .expect("namespace request を受理できること");
+                            let request_id = match message {
+                                ControlMessage::PublishNamespace(message) => message.request_id,
+                                ControlMessage::SubscribeNamespace(message) => message.request_id,
+                                ControlMessage::SubscribeTracks(message) => message.request_id,
+                                other => {
+                                    panic!("namespace request が期待されたが {other:?} が届いた")
+                                }
+                            };
+                            peer.send_request_ok(request_id)
+                                .await
+                                .expect("namespace request に REQUEST_OK を返せること");
+                            request_id
+                        }
+                    );
+                    let resolved = resolved.expect("namespace request が確立できること");
+                    assert_eq!(
+                        resolved, request_id,
+                        "client が返した Request ID と peer が受理した Request ID が一致すること"
+                    );
+
+                    if reset_first {
+                        peer.reset_accepted_request(request_id, 0x1)
+                            .await
+                            .expect("peer が RESET_STREAM を送れること");
+                    } else {
+                        peer.stop_sending_accepted_request(request_id, 0x1)
+                            .await
+                            .expect("peer が STOP_SENDING を送れること");
+                    }
+                    client
+                        .pump_once_for_test()
+                        .await
+                        .expect("1 回目の終端通知を処理できること");
+                    let state = match kind {
+                        0 => client.publish_namespace_request_state(request_id),
+                        1 => client.namespace_subscription_state(request_id),
+                        _ => client.track_subscription_state(request_id),
+                    };
+                    assert_eq!(
+                        state,
+                        Some(shiguredo_moqt::session::types::NamespaceRequestState::Terminated),
+                        "1 回目の終端通知で namespace request が Terminated になること"
+                    );
+                    assert_eq!(
+                        client.session_state_for_test(),
+                        SessionState::Established,
+                        "1 回目の終端通知でセッションを閉じないこと"
+                    );
+
+                    if reset_first {
+                        peer.stop_sending_accepted_request(request_id, 0x1)
+                            .await
+                            .expect("peer が STOP_SENDING を送れること");
+                    } else {
+                        peer.reset_accepted_request(request_id, 0x1)
+                            .await
+                            .expect("peer が RESET_STREAM を送れること");
+                    }
+                    client
+                        .pump_once_for_test()
+                        .await
+                        .expect("2 回目の終端通知を処理できること");
+                    let state = match kind {
+                        0 => client.publish_namespace_request_state(request_id),
+                        1 => client.namespace_subscription_state(request_id),
+                        _ => client.track_subscription_state(request_id),
+                    };
+                    assert_eq!(
+                        state,
+                        Some(shiguredo_moqt::session::types::NamespaceRequestState::Terminated),
+                        "2 回目の終端通知でも namespace request が Terminated のままであること"
+                    );
+                    assert_eq!(
+                        client.session_state_for_test(),
+                        SessionState::Established,
+                        "STOP_SENDING と RESET_STREAM の二重通知でセッションを閉じないこと"
+                    );
+                }
+            }
         })
         .await;
     }

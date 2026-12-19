@@ -3345,6 +3345,51 @@ impl MoqtClient {
         Ok(())
     }
 
+    /// namespace request の状態を参照する (テスト専用)
+    #[cfg(test)]
+    pub(crate) fn publish_namespace_request_state(
+        &self,
+        request_id: u64,
+    ) -> Option<NamespaceRequestState> {
+        lock_session(&self.session)
+            .publish_namespace_request(request_id)
+            .map(|request| request.state)
+    }
+
+    /// namespace subscription の状態を参照する (テスト専用)
+    #[cfg(test)]
+    pub(crate) fn namespace_subscription_state(
+        &self,
+        request_id: u64,
+    ) -> Option<NamespaceRequestState> {
+        lock_session(&self.session)
+            .namespace_subscription(request_id)
+            .map(|request| request.state)
+    }
+
+    /// track subscription の状態を参照する (テスト専用)
+    #[cfg(test)]
+    pub(crate) fn track_subscription_state(
+        &self,
+        request_id: u64,
+    ) -> Option<NamespaceRequestState> {
+        lock_session(&self.session)
+            .track_subscription(request_id)
+            .map(|request| request.state)
+    }
+
+    /// Session の状態を参照する (テスト専用)
+    #[cfg(test)]
+    pub(crate) fn session_state_for_test(&self) -> SessionState {
+        lock_session(&self.session).state()
+    }
+
+    /// ドライバーを 1 回だけ駆動する (テスト専用)
+    #[cfg(test)]
+    pub(crate) async fn pump_once_for_test(&mut self) -> Result<()> {
+        self.pump_once().await
+    }
+
     fn idle_driver(&mut self) -> &mut SessionDriver {
         match self.driver.as_mut() {
             Some(DriverSlot::Idle(driver)) => driver,
@@ -3871,6 +3916,9 @@ impl SessionDriver {
             session.subscription(request_id).is_some()
                 || session.fetch(request_id).is_some()
                 || session.track_status_request(request_id).is_some()
+                || session.publish_namespace_request(request_id).is_some()
+                || session.namespace_subscription(request_id).is_some()
+                || session.track_subscription(request_id).is_some()
         };
         if !known {
             return Ok(());

@@ -1689,16 +1689,21 @@ impl Session {
         request_id: u64,
         end: RequestStreamEnd,
     ) -> Result<TerminationReason, crate::session::types::SessionError> {
-        let entry = self
-            .publish_namespaces
-            .get_mut(&request_id)
-            .ok_or_else(|| {
-                crate::session::types::SessionError::new(
-                    SESSION_PROTOCOL_VIOLATION,
-                    "request stream close for unknown PUBLISH_NAMESPACE",
-                )
-            })?;
-        entry.state = NamespaceRequestState::Terminated;
+        {
+            let entry = self
+                .publish_namespaces
+                .get_mut(&request_id)
+                .ok_or_else(|| {
+                    crate::session::types::SessionError::new(
+                        SESSION_PROTOCOL_VIOLATION,
+                        "request stream close for unknown PUBLISH_NAMESPACE",
+                    )
+                })?;
+            entry.state = NamespaceRequestState::Terminated;
+        }
+        self.request_streams.remove(&request_id);
+        self.peer_fin_received.remove(&request_id);
+        self.local_fin_sent.remove(&request_id);
         Ok(terminationreason_from_end(end))
     }
 
@@ -1731,6 +1736,9 @@ impl Session {
             }
         };
         self.release_request_update_state(request_id);
+        self.request_streams.remove(&request_id);
+        self.peer_fin_received.remove(&request_id);
+        self.local_fin_sent.remove(&request_id);
         for fields in ended {
             let track_namespace = TrackNamespace::new(fields).map_err(|_| {
                 crate::session::types::SessionError::new(
@@ -1765,6 +1773,9 @@ impl Session {
             entry.state = NamespaceRequestState::Terminated;
         }
         self.release_request_update_state(request_id);
+        self.request_streams.remove(&request_id);
+        self.peer_fin_received.remove(&request_id);
+        self.local_fin_sent.remove(&request_id);
         Ok(terminationreason_from_end(end))
     }
 

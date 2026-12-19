@@ -615,6 +615,83 @@ fn namespace_request_can_be_cancelled() {
     );
 }
 
+/// namespace request の close は 1 回だけ RequestTerminated を発行する
+///
+/// RESET_STREAM と STOP_SENDING の両方を観測しても、2 回目の close が二重終端にならないことを
+/// PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS の 3 種で確認する。
+#[test]
+fn namespace_request_close_is_idempotent() {
+    for kind in 0..3 {
+        let (mut client, mut server) = establish_pair();
+        let rid = match kind {
+            0 => client.send_publish_namespace(ns(&[b"live"]), MessageParameters::new()),
+            1 => client.send_subscribe_namespace(ns(&[b"live"]), MessageParameters::new()),
+            _ => client.send_subscribe_tracks(ns(&[b"live"]), MessageParameters::new()),
+        }
+        .expect("namespace request を送信できること");
+        let (_, message) = take_send_request(&mut client);
+        server
+            .recv_request(message)
+            .expect("namespace request を受理できること");
+        let reset = RequestStreamEnd::Reset {
+            error_code: Some(0x1),
+            reliable_size: None,
+        };
+        client
+            .recv_request_stream_closed(rid, reset)
+            .expect("1 回目の close を受理できること");
+        let first_events = drain_events(&mut client);
+        assert_eq!(
+            first_events
+                .iter()
+                .filter(|event| matches!(event, SessionEvent::RequestTerminated { .. }))
+                .count(),
+            1,
+            "1 回目の close で RequestTerminated が 1 回発行されること"
+        );
+        client
+            .recv_request_stream_closed(rid, reset)
+            .expect("2 回目の close は no-op で受理されること");
+        let second_events = drain_events(&mut client);
+        assert!(
+            !second_events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::RequestTerminated { .. })),
+            "2 回目の close で RequestTerminated を追加発行しないこと"
+        );
+        assert_eq!(
+            client.state(),
+            SessionState::Established,
+            "close でセッションを閉じないこと"
+        );
+        let state = match kind {
+            0 => {
+                client
+                    .publish_namespace_request(rid)
+                    .expect("PUBLISH_NAMESPACE が残ること")
+                    .state
+            }
+            1 => {
+                client
+                    .namespace_subscription(rid)
+                    .expect("SUBSCRIBE_NAMESPACE が残ること")
+                    .state
+            }
+            _ => {
+                client
+                    .track_subscription(rid)
+                    .expect("SUBSCRIBE_TRACKS が残ること")
+                    .state
+            }
+        };
+        assert_eq!(
+            state,
+            NamespaceRequestState::Terminated,
+            "namespace request が Terminated になること"
+        );
+    }
+}
+
 /// response-only のメッセージが Session API へ来ると UNEXPECTED_MESSAGE で閉じる
 ///
 /// NAMESPACE / NAMESPACE_DONE / PUBLISH_SKIPPED は request stream の先頭に置けない。
