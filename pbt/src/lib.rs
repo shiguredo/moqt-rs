@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! pbt クレートの共有ライブラリ
 //!
 //! integration test (`tests/` 配下の各ターゲット) から使う共通サンプラーを提供する。

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! moq-pub / moq-sub の example が共有する codec デコーダと ISO BMFF の box 補助
 //!
 //! AV1 / H.264 / H.265 / Opus のデコード処理と、設定レコード (avcC / hvcC) のパースで

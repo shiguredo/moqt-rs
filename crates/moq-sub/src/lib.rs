@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! MOQT サブスクライバーの中核 (lib ターゲット)
 //!
 //! バイナリ (`main.rs`) と E2E テストの双方から使う。tracing の初期化、終了シグナルの

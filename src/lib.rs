@@ -1,5 +1,6 @@
 // no_std 環境向けライブラリ
 #![no_std]
+#![forbid(unsafe_code)]
 
 //! shiguredo_moqt: draft-ietf-moq-transport-23 に基づく sans I/O な MoQ ライブラリ
 //!

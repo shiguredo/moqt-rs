@@ -1,4 +1,5 @@
 #![no_std]
+#![forbid(unsafe_code)]
 
 //! Happy Eyeballs v3 の接続候補スケジューラ
 //!

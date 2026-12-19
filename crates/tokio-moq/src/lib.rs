@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! crates 配下で共有するトランスポート crate
 //!
 //! `moq-pub` / `moq-sub` の両バイナリが共通で利用する QUIC / WebTransport over HTTP/3 /

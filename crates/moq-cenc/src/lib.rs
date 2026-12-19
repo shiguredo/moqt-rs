@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! moq-pub と moq-sub が共有する CENC の暗号化と復号
 //!
 //! ClearKey の鍵を表す [`crate::key::ClearKey`]、AES-128-CTR によるサンプルの暗号化と復号、
