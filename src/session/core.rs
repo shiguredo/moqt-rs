@@ -762,6 +762,19 @@ impl RequestTable {
             RequestKind::SubscribeTracks => Self::TrackSubscription,
         }
     }
+
+    /// namespace-scoped request の state テーブルかを返す
+    ///
+    /// draft-ietf-moq-transport-23 §9.4.2.1 (REDIRECT) は namespace-scoped request
+    /// (SUBSCRIBE_NAMESPACE / PUBLISH_NAMESPACE / SUBSCRIBE_TRACKS) の Redirect target で
+    /// Track Name が空であることを求める。track-scoped request は SUBSCRIBE / PUBLISH /
+    /// FETCH / TRACK_STATUS である。
+    pub(super) fn is_namespace_scoped(self) -> bool {
+        matches!(
+            self,
+            Self::PublishNamespace | Self::NamespaceSubscription | Self::TrackSubscription
+        )
+    }
 }
 
 impl Session {
@@ -1335,7 +1348,7 @@ impl Session {
         }
     }
 
-    /// 自側が送る Track を名指す要求の Track Name を検証する
+    /// 自側が送る track-scoped request の Track Name を検証する
     ///
     /// draft-ietf-moq-transport-23 §2.4.1 (Track Naming) により、長さ 0 の Track Name を
     /// 受信した peer は PROTOCOL_VIOLATION でセッションを閉じる (MUST)。送信 API は
@@ -1345,6 +1358,29 @@ impl Session {
         match crate::message::common::validate_track_name(track_name) {
             Ok(()) => Ok(()),
             Err(err) => Err(SessionError::new(SESSION_PROTOCOL_VIOLATION, err.reason())),
+        }
+    }
+
+    /// request 種別に応じて REDIRECT の Track Name を検証する
+    ///
+    /// draft-ietf-moq-transport-23 §9.4.2.1 (REDIRECT) は namespace-scoped request の
+    /// Redirect target で Track Name が空であることを求め、track-scoped request では
+    /// §2.4.1 (Track Naming) により 1 バイト以上を求める。
+    pub(super) fn validate_outgoing_redirect_track_name(
+        kind: RequestTable,
+        track_name: &[u8],
+    ) -> Result<(), SessionError> {
+        if kind.is_namespace_scoped() {
+            if track_name.is_empty() {
+                Ok(())
+            } else {
+                Err(SessionError::new(
+                    SESSION_INVALID_FIELD,
+                    "namespace-scoped request redirect track name must be empty",
+                ))
+            }
+        } else {
+            Self::validate_outgoing_track_name(track_name)
         }
     }
 
@@ -1934,14 +1970,22 @@ impl Session {
     /// - 同節: "If a server receives a Redirect with a non-zero Connect URI Length it MUST
     ///   close the session with ROLE_VIOLATION."
     ///
+    /// namespace-scoped request への REDIRECT では Track Name が空であることを検証し、
+    /// 空でなければ `INVALID_FIELD` で閉じる (§9.4.2.1 (REDIRECT))。track-scoped request
+    /// では空の Track Name を `PROTOCOL_VIOLATION` で拒否する (§2.4.1 (Track Naming))。
+    /// request 種別が追跡されていない場合は Track Name を検証しない。
+    ///
     /// 適用されない Error Code の Detail は無視する (draft-ietf-moq-transport-23 §9.4.2)。
     /// この検証は request の state に依存しないため、応答を通常処理する経路と、応答を吸収する
     /// 経路の両方から呼ぶ。decode 済みメッセージを直接受け取る API 経路でも、ワイヤの decode が
     /// 検出するのと同じ不正 (必須 Detail の欠落) をここで検出する。
-    /// 本クレートのセッション終了コードは細分類に未対応のため、ROLE_VIOLATION は従来どおり
-    /// PROTOCOL_VIOLATION で閉じる。
+    /// Connect URI の role 違反は `SESSION_ROLE_VIOLATION` で閉じる。
     /// 節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
-    fn validate_peer_redirect(&mut self, err: &RequestError) -> Result<(), SessionError> {
+    fn validate_peer_redirect(
+        &mut self,
+        err: &RequestError,
+        kind: Option<RequestTable>,
+    ) -> Result<(), SessionError> {
         if err.error_code != REQUEST_REDIRECT {
             return Ok(());
         }
@@ -1967,19 +2011,28 @@ impl Session {
             self.fail(e.clone());
             return Err(e);
         }
-        // draft-ietf-moq-transport-23 §2.4.1 (Track Naming): Redirect target はリダイレクト
-        // 先の要求が使う Full Track Name であり、Track Name は 1 バイト以上でなければならない。
-        // 本ライブラリが送る request は SUBSCRIBE / PUBLISH / FETCH / TRACK_STATUS の
-        // track-scoped 4 種だけである。namespace-scoped request 向けに空の Track Name を
-        // 要求する規則 (§9.4.2.1 (REDIRECT)) は、本ライブラリが namespace-scoped request を
-        // 送らないため、正当な応答としては観測されない。よって空の Track Name は
-        // PROTOCOL_VIOLATION で閉じる。
-        if let Some(redirect) = err.error_details.redirect()
-            && let Err(e) = crate::message::common::validate_track_name(&redirect.track_name)
+        // draft-ietf-moq-transport-23 §9.4.2.1 (REDIRECT): namespace-scoped request の
+        // Redirect target は Track Name が空でなければならず、空でなければ INVALID_FIELD。
+        // track-scoped request では §2.4.1 (Track Naming) により 1 バイト以上必要である。
+        // 追跡されていない request では種別が取れないため Track Name を検証しない。
+        if let Some(kind) = kind
+            && let Some(redirect) = err.error_details.redirect()
         {
-            let e = session_error_from_message(&e, SESSION_PROTOCOL_VIOLATION);
-            self.fail(e.clone());
-            return Err(e);
+            if kind.is_namespace_scoped() {
+                if !redirect.track_name.is_empty() {
+                    let e = SessionError::new(
+                        SESSION_INVALID_FIELD,
+                        "namespace-scoped request redirect track name must be empty",
+                    );
+                    self.fail(e.clone());
+                    return Err(e);
+                }
+            } else if let Err(e) = crate::message::common::validate_track_name(&redirect.track_name)
+            {
+                let e = session_error_from_message(&e, SESSION_PROTOCOL_VIOLATION);
+                self.fail(e.clone());
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -2338,6 +2391,10 @@ impl Session {
     /// REDIRECT Detail を必ず含めること (§9.4.2.1)。適用外の Detail や REDIRECT Detail の
     /// 欠落は `ControlMessage::RequestError` のエンコード検証で拒否されるため、本関数は
     /// そのままイベントへ載せる。
+    ///
+    /// REDIRECT の Track Name は request 種別に応じて検証する。track-scoped request では
+    /// 1 バイト以上、namespace-scoped request では空でなければならず、違反は状態遷移より前に
+    /// 拒否する (§2.4.1 (Track Naming) / §9.4.2.1 (REDIRECT))。
     pub fn send_request_error(
         &mut self,
         request_id: u64,
@@ -2354,24 +2411,22 @@ impl Session {
         } else {
             error_code
         };
-        // draft-ietf-moq-transport-23 §2.4.1 (Track Naming): Redirect target の Track Name は
-        // リダイレクト先の要求が使う Full Track Name の一部であり、1 バイト以上でなければ
-        // ならない。本ライブラリが応答する request は track-scoped 4 種だけなので、空の
-        // Track Name を送ると peer は §2.4.1 (Track Naming) の PROTOCOL_VIOLATION で
-        // セッションを閉じる (§9.4.2.1 (REDIRECT) が空を MUST とする namespace-scoped
-        // request は本ライブラリが送らない)。
-        // 状態遷移 (購読の終端 / fetch の reset) より前に拒否し、自身の状態だけが進むのを防ぐ。
+        // request 種別に応じて REDIRECT の Track Name を検証する。状態遷移 (購読の終端 /
+        // fetch の reset) より前に拒否し、自身の状態だけが進むのを防ぐ。request_id が
+        // 追跡されていない場合は Track Name を検証せず、後段の not found エラーに任せる。
+        let kind = self.locate_request(request_id);
         if error_code == REQUEST_REDIRECT
             && let Some(redirect) = error_details.redirect()
+            && let Some(kind) = kind
         {
-            Self::validate_outgoing_track_name(&redirect.track_name)?;
+            Self::validate_outgoing_redirect_track_name(kind, &redirect.track_name)?;
         }
         // subscription の Established 分岐で PUBLISH_DONE(UPDATE_FAILED) 自動送信、
         // fetch の Established 分岐で FETCH data stream の RESET_STREAM 自動発火が
         // 必要になるため、それぞれのスナップショットを受け取る
         let mut publish_done_stream_count: Option<u64> = None;
         let mut fetch_reset_stream_id: Option<super::types::DataStreamId> = None;
-        match self.locate_request(request_id) {
+        match kind {
             Some(RequestTable::Subscription) => {
                 publish_done_stream_count = self.send_err_for_subscription(request_id)?;
             }
@@ -2503,8 +2558,8 @@ impl Session {
         self.clear_control_message_deadline(request_id);
         // draft-ietf-moq-transport-23 §9.1.7 (MAX_REQUEST_UPDATES): 応答受信でクレジット回復
         self.restore_outgoing_request_update_credit(request_id);
-        self.validate_peer_redirect(&err)?;
         let kind = self.locate_request(request_id);
+        self.validate_peer_redirect(&err, kind)?;
         // `handle_err_for_*` はローカル終端済みの request では状態遷移せず `Ok` を返す
         // (遅延した正当な応答を受理する)。この場合も `RequestErrorReceived` は
         // イベントとして通知する (アプリは `Terminated` 済みの request として扱うこと)。

@@ -1645,12 +1645,12 @@ fn redirect_details(connect_uri: &[u8], track_name: &[u8]) -> ErrorDetails {
     details
 }
 
-/// Server が非ゼロ Connect URI の REDIRECT Error Detail を受信したら PROTOCOL_VIOLATION
+/// Server が非ゼロ Connect URI の REDIRECT Error Detail を受信したら SESSION_ROLE_VIOLATION
 ///
 /// draft-ietf-moq-transport-23 §9.4.2.1 (REDIRECT):
 /// "If a server receives a Redirect with a non-zero Connect URI Length
 /// it MUST close the session with ROLE_VIOLATION."
-/// 本クレートのセッション終了コードは細分類に未対応のため PROTOCOL_VIOLATION になる。
+/// ROLE_VIOLATION は `SESSION_ROLE_VIOLATION` で閉じる。
 #[test]
 fn server_receives_redirect_nonzero_connect_uri_closes_session() {
     let (_client, mut server, rid) = establish_subscribe_track(1);
@@ -1844,8 +1844,8 @@ fn redirect_nonempty_track_name_for_subscribe_accepted() {
 ///
 /// draft-ietf-moq-transport-23 §9.4.2.1 (REDIRECT) は namespace-scoped request
 /// (SUBSCRIBE_NAMESPACE / PUBLISH_NAMESPACE / SUBSCRIBE_TRACKS) 向けの Redirect target に
-/// 空の Track Name を MUST で要求する。本ライブラリが送る request は track-scoped 4 種だけなので、
-/// 空の Track Name は §2.4.1 (Track Naming) に反し PROTOCOL_VIOLATION でセッションを閉じる。
+/// 空の Track Name を MUST で要求する。SUBSCRIBE は track-scoped request であり、空の
+/// Track Name は §2.4.1 (Track Naming) に反し PROTOCOL_VIOLATION でセッションを閉じる。
 /// メッセージの decode は応答先の種別を知らないため空を受理し、request の種別を知っている
 /// Session 層が拒否する。
 #[test]
@@ -1876,10 +1876,10 @@ fn redirect_empty_track_name_for_subscribe_closes_session() {
 
 /// REQUEST_ERROR で空の Track Name の Redirect target を送ろうとすると状態遷移前に拒否される
 ///
-/// draft-ietf-moq-transport-23 §2.4.1 (Track Naming): 本ライブラリが応答する request は
-/// track-scoped 4 種だけであり、Redirect target の Track Name は 1 バイト以上でなければ
-/// ならない。送信 API は subscription の終端 (状態遷移) より前に拒否し、自側の状態だけが
-/// 進んで peer が PROTOCOL_VIOLATION で閉じる事故を防ぐ。
+/// draft-ietf-moq-transport-23 §2.4.1 (Track Naming): SUBSCRIBE は track-scoped request
+/// であり、Redirect target の Track Name は 1 バイト以上でなければならない。送信 API は
+/// subscription の終端 (状態遷移) より前に拒否し、自側の状態だけが進んで peer が
+/// PROTOCOL_VIOLATION で閉じる事故を防ぐ。
 #[test]
 fn send_request_error_redirect_empty_track_name_rejected() {
     let (_client, mut server, rid) = establish_subscribe_track(700);
@@ -1939,7 +1939,8 @@ fn redirect_nonempty_track_name_for_fetch_accepted() {
     server
         .recv_request(msg)
         .expect("テストフィクスチャの前提条件を満たす");
-    // track-scoped request には Track Name 制約がないため通常処理される
+    // FETCH は track-scoped であり、Redirect target の Track Name は 1 バイト以上必要である。
+    // non-empty はこの条件を満たすため通常処理される。
     let result = client.recv_stream_message(
         rid,
         ControlMessage::RequestError(RequestError {

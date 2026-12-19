@@ -626,9 +626,7 @@ const MAX_ERROR_DETAIL_LENGTH: u64 = 65_535;
 ///
 /// この型自体は空の Track Name を表現できる。ワイヤの decode は REQUEST_ERROR の応答先が
 /// track-scoped か namespace-scoped かを知らないため、空の可否を一律には判定できない。
-/// 応答先の request を知っている Session 層が検証する。本ライブラリが送信する request は
-/// track-scoped 4 種 (SUBSCRIBE / PUBLISH / FETCH / TRACK_STATUS) だけなので、Session 層は
-/// track-scoped の規則 (1 バイト以上) を適用する。
+/// 応答先の request を知っている Session 層が request 種別に応じて検証する。
 /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Redirect {
