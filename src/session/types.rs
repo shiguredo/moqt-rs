@@ -2349,15 +2349,19 @@ pub enum FetchState {
     Pending,
     /// FETCH_OK 送信 or 受信後
     ///
-    /// subscriber 側はデータストリームの FIN 後に FETCH_OK を受信した場合も state が
-    /// `Terminated` のまま維持されるため、`Established` は FIN 前に FETCH_OK を受信した
-    /// 場合のみ。publisher 側は `send_fetch_ok` で `Established` になり、データストリームの
-    /// FIN 送信後も維持される。
+    /// subscriber 側は FETCH データストリームの FIN 後に FETCH_OK を受信した場合も state が
+    /// `Terminated` のまま維持されるため、`Established` はデータストリームの FIN 前に
+    /// FETCH_OK を受信した場合のみ。bidi request stream の responder FIN は FETCH_OK
+    /// 受信後ならデータストリームの終端まで `Established` を維持する
+    /// (draft-ietf-moq-transport-23 §3.2.4 (Fetch State Management))。publisher 側は
+    /// `send_fetch_ok` で `Established` になり、データストリームの FIN 送信後も維持される。
     Established,
-    /// REQUEST_ERROR / STOP_SENDING / FIN / RESET_STREAM、または request stream 上の
-    /// GOAWAY の deadline 満了 ([`TerminationReason::GoawayTimeout`]) で終了
+    /// REQUEST_ERROR、STOP_SENDING、FETCH データストリームの FIN / RESET_STREAM、
+    /// subscriber が FETCH_OK を受信する前の bidi request stream FIN、または
+    /// request stream 上の GOAWAY の deadline 満了
+    /// ([`TerminationReason::GoawayTimeout`]) で終了
     ///
-    /// draft-ietf-moq-transport-23 §3.2 (Fetch) により、FIN 後に
+    /// draft-ietf-moq-transport-23 §3.2 (Fetch) により、FETCH データストリームの FIN 後に
     /// FETCH_OK / REQUEST_ERROR が届いても `Terminated` のまま受理する
     /// (FETCH_OK 受理時は終端情報を保存する。REQUEST_ERROR 受理時はフラグ設定と
     /// イベント発行のみ)。`Established` に戻すと fetch が回収不能になるため。

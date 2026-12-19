@@ -207,15 +207,16 @@ impl Session {
 
     /// bidi request stream 終端時の FETCH 側の処理
     ///
-    /// draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection) に従い、bidi
-    /// request stream の終端で Fetch の state を `Terminated` に遷移させる。FETCH データ
-    /// stream (uni) の終端とは別で、request 自体の打ち切り処理である。
+    /// draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection) に従い、
+    /// cancel された FETCH と、subscriber が FETCH_OK を受信する前に bidi request stream が
+    /// 終端した FETCH の state を `Terminated` に遷移させる。subscriber が FETCH_OK を
+    /// 受信済みなら、bidi request stream の responder FIN では FETCH state を終端させず、
+    /// FETCH データストリーム (uni) の FIN / reset まで `Established` を維持する
+    /// (draft-ietf-moq-transport-23 §3.2.4 (Fetch State Management))。
     ///
     /// 到達しうるのは `RequestStreamEnd::Reset` (cancel) と、自側が requester のときの
     /// responder の FIN (要求の完了通知) である。自側が responder の FETCH では peer FIN を
     /// 終端として扱わないため、呼び出し元 (`recv_request_stream_closed`) が先に分岐する。
-    /// subscriber 役の fetch は応答 (FETCH_OK / REQUEST_ERROR) もデータストリームも送信せず、
-    /// fill fetch stream のような付随 stream も持たないため、state の遷移だけで足りる。
     pub(super) fn close_fetch_on_stream_end(
         &mut self,
         request_id: u64,
@@ -227,7 +228,16 @@ impl Session {
                 "bidi request stream close for unknown FETCH request id",
             ));
         };
-        fetch.state = FetchState::Terminated;
+        // draft-ietf-moq-transport-23 §3.2.4 (Fetch State Management): subscriber は
+        // FETCH_OK を受信済みなら、bidi request stream の responder FIN では FETCH state を
+        // 終端させない。FIN 後も FETCH データストリームの FETCH_HEADER / Object が届き、
+        // そのデータストリームの FIN / reset で終端する。
+        let keep_fetch_state = fetch.my_role == TrackRole::Subscriber
+            && fetch.state == FetchState::Established
+            && matches!(end, RequestStreamEnd::Fin);
+        if !keep_fetch_state {
+            fetch.state = FetchState::Terminated;
+        }
         // draft-ietf-moq-transport-23 §3.2.4 (Fetch State Management): "The Publisher can
         // remove fetch state as soon as it has received a STOP_SENDING. It MUST reset the bidi
         // request stream and unidirectional data stream associated with the FETCH."
@@ -239,14 +249,18 @@ impl Session {
         if matches!(end, RequestStreamEnd::Reset { .. }) {
             self.reset_open_outgoing_fetch_streams(request_id);
         }
-        // 応答 (FETCH_OK) が来ないまま request が終端したため、応答終端を待つ gap 判定を
-        // 破棄する。
-        self.pending_fetch_tails.remove(&request_id);
+        if !keep_fetch_state {
+            // request stream が終端して FETCH_OK の到着を待てなくなった、または cancel
+            // された。応答終端を待つ gap 判定は成立しないため破棄する。
+            self.pending_fetch_tails.remove(&request_id);
+        }
         // cancel (§6.4.2.3 (Request Cancellation and Rejection)) または requester 側の
-        // 完了通知 (§6.4.2.2 (Graceful Request Stream Closure)) で request が終端したため、
-        // REQUEST_UPDATE のクレジット会計を解放する。FETCH の REQUEST_UPDATE は
-        // subscriber 役だけが送信でき (draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE))、
-        // 受信側の適用待ちキューは subscription にしか無い。
+        // 完了通知 (§6.4.2.2 (Graceful Request Stream Closure)) で bidi request stream が
+        // 終了したため、REQUEST_UPDATE のクレジット会計を解放する。FETCH_OK 受信後に
+        // responder FIN を受けた場合も request stream は閉じるため、以後の
+        // REQUEST_UPDATE は送れない。FETCH の REQUEST_UPDATE は subscriber 役だけが送信
+        // でき (draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE))、受信側の適用待ちキューは
+        // subscription にしか無い。
         self.remove_request_update_credit_entries(request_id);
         Ok(terminationreason_from_end(end))
     }

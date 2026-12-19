@@ -485,10 +485,15 @@ fn forget_fetch_cleans_request_update_credit_entries() {
     client.outgoing_request_updates.insert(9999, 1);
     client.incoming_request_updates.insert(9999, 1);
 
-    // bidi request stream を閉じて Terminated にして forget する
+    // bidi request stream の FIN は FETCH_OK 受信後の FETCH state を終端させない
+    // (draft-ietf-moq-transport-23 §3.2.4)。FETCH データストリームの FIN で
+    // Terminated にしてから forget する。
     client
-        .recv_request_stream_closed(rid, crate::session::types::RequestStreamEnd::Fin)
-        .expect("テストフィクスチャの前提条件を満たす");
+        .recv_request_stream_closed(rid, RequestStreamEnd::Fin)
+        .expect("bidi request stream を閉じられること");
+    client
+        .recv_fetch_data_stream_closed(rid, RequestStreamEnd::Fin)
+        .expect("FETCH データストリームを閉じられること");
     let fetch = client
         .forget_fetch(rid)
         .expect("Terminated な fetch は forget できること");

@@ -15,6 +15,8 @@ mod fill;
 mod nonexistence;
 #[path = "fetch/range_filters.rs"]
 mod range_filters;
+#[path = "fetch/request_stream_fin.rs"]
+mod request_stream_fin;
 #[path = "fetch/request_update.rs"]
 mod request_update;
 #[path = "fetch/unified.rs"]
