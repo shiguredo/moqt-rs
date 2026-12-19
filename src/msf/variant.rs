@@ -20,7 +20,7 @@
 //!
 //! CMSF-02 §3.6 は cmaf の `keyframeSpacing` が Group 内の MOQT Object 数であることと、
 //! 各 Group がちょうどその数の Object を持つことを MUST とする。
-//! [`validate_multi_variant_packaging`] は入力メタデータの Group ごとの Object 数でこれを
+//! [`validate_multi_variant_packaging`](crate::msf::variant::validate_multi_variant_packaging) は入力メタデータの Group ごとの Object 数でこれを
 //! 検証する。altGroup 内の全 Object の media duration の一致は入力メタデータにもカタログにも
 //! 現れないため検証しない。
 

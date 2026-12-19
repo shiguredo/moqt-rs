@@ -999,7 +999,7 @@ pub struct MsfTrack {
     /// Content Protection の参照 ID 一覧
     /// (draft-ietf-moq-cmsf-02 §5.2.2 (Content Protection Reference IDs))
     ///
-    /// CMSF の track-level フィールド。値がある track は Common Encryption [CENC] で
+    /// CMSF の track-level フィールド。値がある track は Common Encryption \[CENC\] で
     /// 暗号化されている。キーがない状態と空配列は別であり、cmaf / locmaf の track の
     /// 空配列は拒否する。cmaf の track は、このフィールドが無くても `encryptionScheme` が
     /// あれば object-level encryption で保護されている。
@@ -3840,7 +3840,7 @@ pub struct CmsfSapTypeRecord {
     pub sap_type: u8,
     /// media presentation time (ms 単位の floor)
     ///
-    /// SAP type が 1〜3 のときは T_SAP ([ISOBMFF] Annex I)、SAP type が 0 のときは
+    /// SAP type が 1〜3 のときは T_SAP (\[ISOBMFF\] Annex I)、SAP type が 0 のときは
     /// Object 内のすべての media sample の最も早い presentation time である
     /// (draft-ietf-moq-cmsf-02 §3.8.1)。
     pub time_ms: i64,
