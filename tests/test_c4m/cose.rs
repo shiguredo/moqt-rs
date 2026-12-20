@@ -3,7 +3,8 @@
 use shiguredo_moqt::c4m::cbor::{self, Value};
 use shiguredo_moqt::c4m::cose::{
     Algorithm, AlgorithmClass, C4M_DRAFT_HMAC_SHA256_ALGORITHM_ID, CoseEncodingOptions, CoseError,
-    CoseMac0, CoseMessage, CoseSign1, Header, KeyId, TAG_COSE_MAC0, TAG_COSE_SIGN1, TAG_CWT,
+    CoseMac0, CoseMessage, CoseSign1, Header, KeyId, MAX_CRITICAL_HEADERS, MAX_HEADER_PARAMETERS,
+    TAG_COSE_MAC0, TAG_COSE_SIGN1, TAG_CWT,
 };
 use shiguredo_moqt::c4m::crypto::{
     COSE_KEY_ALG, COSE_KEY_BASE_IV, COSE_KEY_CURVE, COSE_KEY_KID, COSE_KEY_OPS, COSE_KEY_PRIVATE,
@@ -576,6 +577,100 @@ fn crit_must_only_list_understood_parameters() {
     );
 }
 
+/// `crit` の重複ラベルと件数上限を拒否すること
+#[test]
+fn crit_rejects_duplicate_labels_and_excess_entries() {
+    // 理解できるラベルでも `crit` 内で重複させると拒否する
+    let value = Value::Map(vec![
+        (Value::Unsigned(1), Value::integer(5)),
+        (
+            Value::Unsigned(2),
+            Value::Array(vec![Value::Unsigned(1), Value::Unsigned(1)]),
+        ),
+    ]);
+    assert_eq!(
+        Header::decode_protected(&value),
+        Err(CoseError::DuplicateCriticalHeader(1)),
+        "crit の重複ラベルを受理した"
+    );
+
+    // 理解できないラベルが先に現れる場合は従来のエラーを返す
+    let value = Value::Map(vec![
+        (Value::Unsigned(1), Value::integer(5)),
+        (
+            Value::Unsigned(2),
+            Value::Array(vec![Value::Unsigned(99), Value::Unsigned(99)]),
+        ),
+    ]);
+    assert_eq!(
+        Header::decode_protected(&value),
+        Err(CoseError::UnsupportedCriticalHeader),
+        "未知の crit ラベルのエラーを重複判定で上書きした"
+    );
+
+    // 上限を超える crit のラベル数は拒否する
+    let labels = vec![Value::Unsigned(1); MAX_CRITICAL_HEADERS + 1];
+    let value = Value::Map(vec![
+        (Value::Unsigned(1), Value::integer(5)),
+        (Value::Unsigned(2), Value::Array(labels)),
+    ]);
+    assert_eq!(
+        Header::decode_protected(&value),
+        Err(CoseError::CriticalHeaderLimitExceeded),
+        "上限を超える crit のラベル数を受理した"
+    );
+
+    // encode でも重複と件数上限を拒否する
+    let header = Header {
+        algorithm: Some(Algorithm::HmacSha256),
+        algorithm_identifier: Some(5),
+        critical: vec![Value::Unsigned(1), Value::Unsigned(1)],
+        ..Header::default()
+    };
+    assert_eq!(
+        header.encode(),
+        Err(CoseError::DuplicateCriticalHeader(1)),
+        "重複した crit をエンコードした"
+    );
+    let header = Header {
+        algorithm: Some(Algorithm::HmacSha256),
+        algorithm_identifier: Some(5),
+        critical: vec![Value::Unsigned(1); MAX_CRITICAL_HEADERS + 1],
+        ..Header::default()
+    };
+    assert_eq!(
+        header.encode(),
+        Err(CoseError::CriticalHeaderLimitExceeded),
+        "上限を超える crit をエンコードした"
+    );
+}
+
+/// ヘッダパラメータの数が上限を超える場合を拒否すること
+#[test]
+fn header_parameter_limit_is_enforced() {
+    let entries: Vec<(Value, Value)> = (0..=MAX_HEADER_PARAMETERS)
+        .map(|index| (Value::integer(10_000 + index as i64), Value::Unsigned(1)))
+        .collect();
+    assert_eq!(
+        Header::decode_protected(&Value::Map(entries)),
+        Err(CoseError::HeaderParameterLimitExceeded),
+        "上限を超えるヘッダパラメータを受理した"
+    );
+
+    // encode でも同じ上限を適用する
+    let header = Header {
+        raw: (0..=MAX_HEADER_PARAMETERS)
+            .map(|index| (Value::integer(10_000 + index as i64), Value::Unsigned(1)))
+            .collect(),
+        ..Header::default()
+    };
+    assert_eq!(
+        header.encode(),
+        Err(CoseError::HeaderParameterLimitExceeded),
+        "上限を超えるヘッダパラメータをエンコードした"
+    );
+}
+
 #[test]
 fn unprotected_header_must_not_carry_alg_or_typ() {
     // alg は protected ヘッダで認証されなければならない (RFC 9052 §3.1)
@@ -917,6 +1012,33 @@ fn duplicate_parameters_across_buckets_are_rejected() {
     assert_eq!(
         CoseMessage::decode(&bytes).map(|_| ()),
         Err(CoseError::DuplicateHeaderParameter(3))
+    );
+}
+
+/// 整数でないヘッダラベルが protected と unprotected の両方にある場合も拒否すること
+#[test]
+fn duplicate_text_parameters_across_buckets_are_rejected() {
+    let protected = cbor::encode(&Value::Map(vec![(
+        Value::TextString(String::from("x")),
+        Value::integer(1),
+    )]))
+    .expect("エンコードできる");
+    let unprotected = vec![(Value::TextString(String::from("x")), Value::integer(2))];
+    let bytes = cbor::encode(&Value::Array(vec![
+        Value::ByteString(protected),
+        Value::Map(unprotected),
+        Value::ByteString(b"p".to_vec()),
+        Value::ByteString(b"s".to_vec()),
+    ]))
+    .expect("エンコードできる");
+    assert!(
+        matches!(
+            CoseMessage::decode(&bytes),
+            Err(CoseError::InvalidStructure(
+                "the same header parameter label is present in both buckets"
+            ))
+        ),
+        "protected と unprotected に同じテキストラベルを持つメッセージを受理した"
     );
 }
 

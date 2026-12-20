@@ -16,6 +16,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use hashbrown::HashSet;
+
 use super::cbor::{self, CborError, Value};
 
 /// CWT の CBOR タグ (RFC 8392 §6)
@@ -57,6 +59,20 @@ pub const HEADER_KCCS: i64 = 14;
 /// 検証では両方を HMAC-SHA256 として扱い、発行は 5 を使う
 /// ([`crate::c4m::cat::CatTokenBuilder::build_compact`])。
 pub const C4M_DRAFT_HMAC_SHA256_ALGORITHM_ID: i64 = -4;
+
+/// 1 つの COSE ヘッダマップに置けるパラメータの最大数
+///
+/// RFC 9052 §3.1 のヘッダは `alg` / `crit` / `content type` / `kid` / `typ` / `kccs`
+/// といった少数のパラメータと拡張パラメータで構成される。正当なメッセージで 1024 個を
+/// 超えるヘッダパラメータを持つことは現実的ではない。上限を設けることで、巨大な
+/// ヘッダを送られたときのメモリ消費と重複検査のコストを抑える。
+pub const MAX_HEADER_PARAMETERS: usize = 1024;
+
+/// `crit` ヘッダパラメータに列挙できるラベルの最大数
+///
+/// `crit` は通常 1〜2 個のラベルしか列挙しない。64 個は正当な利用を十分に許容する値
+/// であり、巨大な配列を `crit` として送る増幅攻撃を防ぐ。
+pub const MAX_CRITICAL_HEADERS: usize = 64;
 
 /// COSE のアルゴリズム (RFC 9053 §2 / §3 のレジストリ値)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -269,17 +285,50 @@ enum HeaderBucket {
     Unprotected,
 }
 
+/// ヘッダラベルの重複判定に使う正規化表現
+///
+/// RFC 9052 §3.1 のヘッダラベルは整数またはテキスト文字列である。整数は `i64` に
+/// 正規化し、テキスト文字列はそのまま保持する。それ以外の型は RFC 上ラベルに
+/// ならないが、従来どおり [`Header::raw`] に保持するため、決定論的な CBOR 表現を
+/// キーにして重複判定を続ける。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum HeaderLabel {
+    /// 整数ラベル (`i64` の範囲に収まるもの)
+    Integer(i64),
+    /// テキスト文字列のラベル
+    Text(String),
+    /// 整数でもテキスト文字列でもないラベル (決定論的 CBOR 表現)
+    Other(Vec<u8>),
+}
+
+/// ヘッダのキーを重複判定用の正規化ラベルへ変換する
+///
+/// 整数でもテキスト文字列でもないキーは CBOR としてエンコードして比較する。
+/// エンコードできないキーは CBOR のエラーとして返す。
+fn header_label(key: &Value) -> Result<HeaderLabel, CoseError> {
+    if let Some(label) = key.as_int() {
+        return Ok(HeaderLabel::Integer(label));
+    }
+    match key {
+        Value::TextString(text) => Ok(HeaderLabel::Text(text.clone())),
+        _ => Ok(HeaderLabel::Other(cbor::encode(key)?)),
+    }
+}
+
 impl Header {
     /// protected ヘッダのマップからデコードする
     ///
     /// `crit` の各ラベルが同じ protected ヘッダに存在し、かつ理解できることを検証する
     /// (RFC 9052 §3.1 は「protected ヘッダに無いラベルを `crit` が指す場合は致命的
-    /// エラー」と定める)。解釈できない `alg` もエラーにする。
+    /// エラー」と定める)。解釈できない `alg` もエラーにする。ヘッダパラメータの数と
+    /// `crit` のラベル数には上限を設け、超える場合は
+    /// [`CoseError::HeaderParameterLimitExceeded`] /
+    /// [`CoseError::CriticalHeaderLimitExceeded`] を返す。
     pub fn decode_protected(value: &Value) -> Result<Self, CoseError> {
         let entries = value
             .as_map()
             .ok_or(CoseError::UnexpectedType("header map"))?;
-        Self::decode_entries(entries, HeaderBucket::Protected)
+        Self::decode_entries(entries, HeaderBucket::Protected).map(|(header, _)| header)
     }
 
     /// unprotected ヘッダのマップからデコードする
@@ -292,16 +341,28 @@ impl Header {
         let entries = value
             .as_map()
             .ok_or(CoseError::UnexpectedType("unprotected header map"))?;
-        Self::decode_entries(entries, HeaderBucket::Unprotected)
+        Self::decode_entries(entries, HeaderBucket::Unprotected).map(|(header, _)| header)
     }
 
-    fn decode_entries(entries: &[(Value, Value)], bucket: HeaderBucket) -> Result<Self, CoseError> {
+    /// ヘッダのマップをデコードし、重複判定に使ったラベル集合も返す
+    ///
+    /// 呼び出し側は protected ヘッダのラベル集合を unprotected ヘッダとの重複検査に
+    /// 使う。重複検査を `HashSet` で行うため、ヘッダのパラメータ数に対する総当たりの
+    /// 走査は行わない。
+    fn decode_entries(
+        entries: &[(Value, Value)],
+        bucket: HeaderBucket,
+    ) -> Result<(Self, HashSet<HeaderLabel>), CoseError> {
+        if entries.len() > MAX_HEADER_PARAMETERS {
+            return Err(CoseError::HeaderParameterLimitExceeded);
+        }
         // RFC 9052 §3.1: "Labels in each of the maps MUST be unique. When processing
         // messages, if a label appears multiple times, the message MUST be rejected as
         // malformed." ワイヤ経由では cbor::decode が重複キーを拒否するが、公開 API に
         // 手組みの Value を渡す経路でも同じ契約を守る。
-        for (index, (key, _)) in entries.iter().enumerate() {
-            if entries[..index].iter().any(|(previous, _)| previous == key) {
+        let mut labels = HashSet::new();
+        for (key, _) in entries {
+            if !labels.insert(header_label(key)?) {
                 return Err(match key.as_int() {
                     Some(label) => CoseError::DuplicateHeaderParameter(label),
                     None => CoseError::InvalidStructure("duplicate header label"),
@@ -336,11 +397,41 @@ impl Header {
                     if bucket == HeaderBucket::Unprotected {
                         return Err(CoseError::UnprotectedCriticalHeader);
                     }
-                    let labels = entry.as_array().ok_or(CoseError::UnexpectedType("crit"))?;
-                    if labels.is_empty() {
+                    let critical_labels =
+                        entry.as_array().ok_or(CoseError::UnexpectedType("crit"))?;
+                    if critical_labels.is_empty() {
                         return Err(CoseError::EmptyCriticalHeader);
                     }
-                    header.critical = labels.to_vec();
+                    if critical_labels.len() > MAX_CRITICAL_HEADERS {
+                        return Err(CoseError::CriticalHeaderLimitExceeded);
+                    }
+                    // `crit` のラベルは protected ヘッダに実在し、理解できる必要がある
+                    // (RFC 9052 §3.1)。ラベルの存在確認はヘッダのラベル集合との照合で
+                    // 行い、ラベルの重複は集合で判定する。検証が終わるまで
+                    // `header.critical` へ複製しない。
+                    let mut seen_critical: HashSet<i64> = HashSet::new();
+                    let mut critical = Vec::new();
+                    for label in critical_labels {
+                        if !is_understood_critical_label(label) {
+                            // counter signature (ラベル 7) は RFC 9052 §3.1 が新実装の
+                            // 理解を求めるが、本実装は検証しないため fail-closed として
+                            // 拒否する
+                            return Err(CoseError::UnsupportedCriticalHeader);
+                        }
+                        let Some(label_int) = label.as_int() else {
+                            // is_understood_critical_label は整数ラベルだけを理解済みと
+                            // するため、ここには来ない。念のため fail-closed にする。
+                            return Err(CoseError::UnsupportedCriticalHeader);
+                        };
+                        if !labels.contains(&HeaderLabel::Integer(label_int)) {
+                            return Err(CoseError::CriticalHeaderNotPresent);
+                        }
+                        if !seen_critical.insert(label_int) {
+                            return Err(CoseError::DuplicateCriticalHeader(label_int));
+                        }
+                        critical.push(label.clone());
+                    }
+                    header.critical = critical;
                 }
                 Some(HEADER_KEY_ID) => {
                     header.key_id = Some(match entry {
@@ -368,18 +459,7 @@ impl Header {
                 _ => header.raw.push((key.clone(), entry.clone())),
             }
         }
-        // `crit` のラベルは protected ヘッダに実在し、理解できる必要がある
-        for label in &header.critical {
-            if !is_understood_critical_label(label) {
-                // counter signature (ラベル 7) は RFC 9052 §3.1 が新実装の理解を求めるが、
-                // 本実装は検証しないため fail-closed として拒否する
-                return Err(CoseError::UnsupportedCriticalHeader);
-            }
-            if !entries.iter().any(|(key, _)| key == label) {
-                return Err(CoseError::CriticalHeaderNotPresent);
-            }
-        }
-        Ok(header)
+        Ok((header, labels))
     }
 
     /// ヘッダを CBOR のマップへエンコードする
@@ -406,18 +486,38 @@ impl Header {
             entries.push((Value::integer(HEADER_KCCS), kccs.clone()));
         }
         entries.extend(self.raw.iter().cloned());
+        // decode と同じく、crit を含めたヘッダパラメータの数に上限を設ける
+        let critical_count = if self.critical.is_empty() { 0 } else { 1 };
+        if entries.len() + critical_count > MAX_HEADER_PARAMETERS {
+            return Err(CoseError::HeaderParameterLimitExceeded);
+        }
         if !self.critical.is_empty() {
+            if self.critical.len() > MAX_CRITICAL_HEADERS {
+                return Err(CoseError::CriticalHeaderLimitExceeded);
+            }
             // デコード側と同じ規則: crit のラベルは理解でき、保護されるマップに実在
             // すること (RFC 9052 §3.1)
+            let mut labels: HashSet<HeaderLabel> = HashSet::new();
+            for (key, _) in &entries {
+                labels.insert(header_label(key)?);
+            }
+            // crit 自身 (ラベル 2) はこの直後に追加される
+            labels.insert(HeaderLabel::Integer(HEADER_CRITICAL));
+            let mut seen_critical: HashSet<i64> = HashSet::new();
             for label in &self.critical {
                 if !is_understood_critical_label(label) {
                     return Err(CoseError::UnsupportedCriticalHeader);
                 }
-                // crit 自身 (ラベル 2) はこの直後に追加される
-                if label.as_int() != Some(HEADER_CRITICAL)
-                    && !entries.iter().any(|(key, _)| key == label)
-                {
+                let Some(label_int) = label.as_int() else {
+                    // is_understood_critical_label は整数ラベルだけを理解済みとする
+                    // ため、ここには来ない。念のため fail-closed にする。
+                    return Err(CoseError::UnsupportedCriticalHeader);
+                };
+                if !labels.contains(&HeaderLabel::Integer(label_int)) {
                     return Err(CoseError::CriticalHeaderNotPresent);
+                }
+                if !seen_critical.insert(label_int) {
+                    return Err(CoseError::DuplicateCriticalHeader(label_int));
                 }
             }
             entries.push((
@@ -500,8 +600,25 @@ impl CoseMessage {
         Self::decode_value(&value)
     }
 
+    /// CBOR のバイト列からデコードし、ヘッダの解析結果も返す
+    ///
+    /// [`CoseMessage::decode`] と同じ検証を行い、統合ヘッダを 1 回だけ解析して返す。
+    /// crate 内部の呼び出し側が `decode` の後に
+    /// [`CoseMessage::header`] を呼んで protected ヘッダを再デコードするのを避ける
+    /// ために使う。公開 API では [`CoseMessage::decode`] と
+    /// [`CoseMessage::header`] を使う。
+    pub(crate) fn decode_with_header(bytes: &[u8]) -> Result<(Self, Header), CoseError> {
+        let value = cbor::decode(bytes)?;
+        Self::decode_value_with_header(&value)
+    }
+
     /// CBOR のデータ項目からデコードする
     pub fn decode_value(value: &Value) -> Result<Self, CoseError> {
+        Self::decode_value_with_header(value).map(|(message, _)| message)
+    }
+
+    /// CBOR のデータ項目からデコードし、ヘッダの解析結果も返す
+    fn decode_value_with_header(value: &Value) -> Result<(Self, Header), CoseError> {
         let mut cwt_tagged = false;
         let mut current = value;
         if let Value::Tag(TAG_CWT, inner) = current {
@@ -524,7 +641,7 @@ impl CoseMessage {
                 if header.algorithm.is_some_and(Algorithm::is_mac) {
                     return Err(CoseError::AlgorithmClassMismatch);
                 }
-                Ok(Self::Sign1(parts.into_sign1(true, cwt_tagged)))
+                Ok((Self::Sign1(parts.into_sign1(true, cwt_tagged)), header))
             }
             Value::Tag(TAG_COSE_MAC0, inner) => {
                 let parts = CoseArray::decode(inner)?;
@@ -535,16 +652,16 @@ impl CoseMessage {
                 {
                     return Err(CoseError::AlgorithmClassMismatch);
                 }
-                Ok(Self::Mac0(parts.into_mac0(true, cwt_tagged)))
+                Ok((Self::Mac0(parts.into_mac0(true, cwt_tagged)), header))
             }
             Value::Array(_) => {
                 let parts = CoseArray::decode(current)?;
                 let header = parts.header()?;
                 let algorithm = header.algorithm.ok_or(CoseError::MissingAlgorithm)?;
                 if algorithm.is_mac() {
-                    Ok(Self::Mac0(parts.into_mac0(false, cwt_tagged)))
+                    Ok((Self::Mac0(parts.into_mac0(false, cwt_tagged)), header))
                 } else {
-                    Ok(Self::Sign1(parts.into_sign1(false, cwt_tagged)))
+                    Ok((Self::Sign1(parts.into_sign1(false, cwt_tagged)), header))
                 }
             }
             _ => Err(CoseError::UnexpectedType("COSE message")),
@@ -730,6 +847,12 @@ pub enum CoseError {
     CriticalHeaderNotPresent,
     /// `crit` の配列が空である (RFC 9052 §3.1)
     EmptyCriticalHeader,
+    /// `crit` に同じラベルが複数回現れた
+    DuplicateCriticalHeader(i64),
+    /// `crit` のラベル数が上限 ([`MAX_CRITICAL_HEADERS`]) を超えた
+    CriticalHeaderLimitExceeded,
+    /// ヘッダパラメータの数が上限 ([`MAX_HEADER_PARAMETERS`]) を超えた
+    HeaderParameterLimitExceeded,
     /// `crit` が unprotected ヘッダにある (RFC 9052 §3.1)
     UnprotectedCriticalHeader,
     /// `typ` が unprotected ヘッダにある (RFC 9596 §2)
@@ -792,6 +915,21 @@ impl fmt::Display for CoseError {
                 )
             }
             Self::EmptyCriticalHeader => write!(f, "crit array must not be empty"),
+            Self::DuplicateCriticalHeader(label) => {
+                write!(f, "crit lists header parameter {label} more than once")
+            }
+            Self::CriticalHeaderLimitExceeded => {
+                write!(
+                    f,
+                    "crit lists more than {MAX_CRITICAL_HEADERS} header parameters"
+                )
+            }
+            Self::HeaderParameterLimitExceeded => {
+                write!(
+                    f,
+                    "header map has more than {MAX_HEADER_PARAMETERS} parameters"
+                )
+            }
             Self::UnprotectedCriticalHeader => {
                 write!(f, "crit must be in the protected header (RFC 9052 §3.1)")
             }
@@ -870,20 +1008,19 @@ fn decode_header(protected: &[u8], unprotected: &[(Value, Value)]) -> Result<Hea
     } else {
         Some(cbor::decode(protected)?)
     };
-    let mut header = match &protected_value {
-        Some(value) => Header::decode_protected(value)?,
-        None => Header::default(),
+    let (mut header, protected_labels) = match &protected_value {
+        Some(value) => {
+            let entries = value
+                .as_map()
+                .ok_or(CoseError::UnexpectedType("header map"))?;
+            Header::decode_entries(entries, HeaderBucket::Protected)?
+        }
+        None => (Header::default(), HashSet::new()),
     };
-    let empty: &[(Value, Value)] = &[];
-    let protected_entries = protected_value
-        .as_ref()
-        .and_then(Value::as_map)
-        .unwrap_or(empty);
+    // protected と unprotected の両方に同じラベルがある場合は拒否する。protected
+    // ヘッダの解析時に作ったラベル集合を使い、unprotected の各キーを O(1) で照合する。
     for (key, _) in unprotected {
-        if protected_entries
-            .iter()
-            .any(|(protected_key, _)| protected_key == key)
-        {
+        if protected_labels.contains(&header_label(key)?) {
             if let Some(label) = key.as_int() {
                 return Err(CoseError::DuplicateHeaderParameter(label));
             }
@@ -892,7 +1029,7 @@ fn decode_header(protected: &[u8], unprotected: &[(Value, Value)]) -> Result<Hea
             ));
         }
     }
-    let unprotected_header = Header::decode_entries(unprotected, HeaderBucket::Unprotected)?;
+    let (unprotected_header, _) = Header::decode_entries(unprotected, HeaderBucket::Unprotected)?;
     // `alg` は protected ヘッダで認証されなければならない (RFC 9052 §3.1)
     if unprotected_header.algorithm.is_some() {
         return Err(CoseError::UnprotectedAlgorithm);

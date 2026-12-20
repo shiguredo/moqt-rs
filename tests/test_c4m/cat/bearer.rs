@@ -4,7 +4,9 @@
 //! 再利用でき、別の接続ではトークンが受理され得る間ずっと拒否する「単一接続」の
 //! 意味で検証する。
 
-use shiguredo_moqt::c4m::cat::{BearerReplayCache, BearerReplayError};
+use shiguredo_moqt::c4m::cat::{
+    BearerReplayCache, BearerReplayError, MAX_BEARER_REPLAY_BINDINGS, MAX_BEARER_REPLAY_CTI_LENGTH,
+};
 
 #[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::cat::{
@@ -203,6 +205,106 @@ fn bearer_replay_cache_rejects_empty_identifiers() {
     assert_eq!(
         cache.check_and_bind(b"cti-1", b"conn-b", 1100.0, 1000.0),
         Err(BearerReplayError::ConnectionMismatch)
+    );
+}
+
+/// 上限を超える `cti` を拒否し、拒否した入力で期限切れの記録を解放しないこと
+#[test]
+fn bearer_replay_cache_rejects_oversized_cti() {
+    let mut cache = BearerReplayCache::new(10.0).expect("cache を構築できる");
+    cache
+        .check_and_bind(b"cti-1", b"conn-a", 1100.0, 1000.0)
+        .expect("束縛を登録できる");
+
+    // 参照時刻 2000 では cti-1 が期限切れだが、cti 長の検証で拒否するため解放しない
+    let too_long = vec![b'x'; MAX_BEARER_REPLAY_CTI_LENGTH + 1];
+    assert_eq!(
+        cache.check_and_bind(&too_long, b"conn-a", 1100.0, 2000.0),
+        Err(BearerReplayError::CtiTooLong),
+        "上限を超える cti を受理した"
+    );
+    assert_eq!(cache.len(), 1, "拒否した入力で期限切れの記録を解放した");
+
+    // 上限ちょうどの cti は束縛できる
+    let mut cache = BearerReplayCache::new(10.0).expect("cache を構築できる");
+    let max_length = vec![b'y'; MAX_BEARER_REPLAY_CTI_LENGTH];
+    cache
+        .check_and_bind(&max_length, b"conn-a", 1100.0, 1000.0)
+        .expect("上限ちょうどの cti は束縛できる");
+    assert_eq!(cache.len(), 1);
+}
+
+/// 束縛数が上限に達したら新しい `cti` を拒否し、再利用と期限切れの解放は維持すること
+#[test]
+fn bearer_replay_cache_rejects_new_bindings_when_full() {
+    let mut cache = BearerReplayCache::new(10.0).expect("cache を構築できる");
+    for index in 0..MAX_BEARER_REPLAY_BINDINGS {
+        let cti = format!("cti-{index}");
+        cache
+            .check_and_bind(cti.as_bytes(), b"conn-a", 1100.0, 1000.0)
+            .expect("上限までは束縛できる");
+    }
+    assert_eq!(cache.len(), MAX_BEARER_REPLAY_BINDINGS);
+
+    // 未失効の束縛が上限にある状態で新しい cti は拒否する
+    assert_eq!(
+        cache.check_and_bind(b"new", b"conn-a", 1100.0, 1000.0),
+        Err(BearerReplayError::CacheFull),
+        "上限を超えて新しい cti を束縛した"
+    );
+    assert_eq!(cache.len(), MAX_BEARER_REPLAY_BINDINGS);
+
+    // 上限に達していても、同じ cti を同じ接続で再利用して保持期限を延ばせる
+    cache
+        .check_and_bind(b"cti-0", b"conn-a", 1200.0, 1050.0)
+        .expect("同じ接続なら上限に達していても再利用できる");
+    assert_eq!(cache.len(), MAX_BEARER_REPLAY_BINDINGS);
+    assert_eq!(
+        cache.check_and_bind(b"cti-0", b"conn-b", 1200.0, 1150.0),
+        Err(BearerReplayError::ConnectionMismatch),
+        "延長した保持期限を別接続へ反映しなかった"
+    );
+
+    // 保持期限 (1100 と延長した cti-0 の 1200) を過ぎれば解放されて記録できる
+    cache
+        .check_and_bind(b"new", b"conn-a", 1300.0, 1200.001)
+        .expect("期限切れの記録を解放して束縛できる");
+    assert_eq!(cache.len(), 1);
+}
+
+/// 挿入順と保持期限の順序が一致しなくても、期限切れの記録だけを解放すること
+#[test]
+fn bearer_replay_cache_expires_entries_in_deadline_order() {
+    let mut cache = BearerReplayCache::new(0.0).expect("cache を構築できる");
+    // late の保持期限は 500、early の保持期限は 400 であり、挿入順と期限の順序が逆
+    cache
+        .check_and_bind(b"late", b"conn-a", 500.0, 100.0)
+        .expect("late を束縛できる");
+    cache
+        .check_and_bind(b"early", b"conn-a", 400.0, 100.0)
+        .expect("early を束縛できる");
+
+    // 参照時刻 400.001 では early だけが期限切れである
+    assert_eq!(
+        cache.check_and_bind(b"late", b"conn-b", 500.0, 400.001),
+        Err(BearerReplayError::ConnectionMismatch),
+        "late を早期に解放した"
+    );
+    // early は期限切れなので別接続で束縛し直せる
+    cache
+        .check_and_bind(b"early", b"conn-b", 700.0, 400.001)
+        .expect("期限切れの early を別接続で束縛できる");
+    assert_eq!(cache.len(), 2);
+    assert_eq!(
+        cache.check_and_bind(b"early", b"conn-a", 700.0, 400.001),
+        Err(BearerReplayError::ConnectionMismatch),
+        "期限切れの early を別接続へ束縛し直していない"
+    );
+    // late は保持期限と等しい間は残る
+    assert_eq!(
+        cache.check_and_bind(b"late", b"conn-b", 500.0, 500.0),
+        Err(BearerReplayError::ConnectionMismatch),
+        "保持期限と等しい時刻で late を解放した"
     );
 }
 

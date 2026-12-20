@@ -28,6 +28,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use hashbrown::{HashMap, HashSet};
+
 use super::cbor::{self, CborError, Value};
 use super::cose::{
     Algorithm, CoseEncodingOptions, CoseError, CoseMac0, CoseMessage, CoseSign1, HEADER_ALGORITHM,
@@ -494,19 +496,29 @@ impl CatClaims {
     /// 未知のクレームとして raw に保持し、型付きフィールドへは写さない。
     /// `catreplay` は整数の 0 / 1 / 2 だけを型付きで解釈し、整数でない値とそれ以外の
     /// 整数はエラーにする。
+    /// 整数キーとテキスト文字列キーの重複は、どちらを採用するかで意味が変わるため拒否する。
     pub fn decode(value: &Value) -> Result<Self, CatError> {
         let entries = value.as_map().ok_or(CatError::UnexpectedType("claims"))?;
         // RFC 8392 §3 / RFC 8949 §5.6.1: map のキーは一意でなければならない。
-        // 型付きで解釈する整数キーの重複は、どちらを採用するかで意味が変わるため拒否する
+        // 型付きで解釈する整数キーとテキスト文字列キーの重複は、どちらを採用するかで
+        // 意味が変わるため拒否する
         // (ワイヤ経由では cbor::decode が先に拒否するが、公開 API の防御として残す)。
-        let mut seen_int_keys: Vec<i64> = Vec::new();
+        let mut seen_int_keys: HashSet<i64> = HashSet::new();
+        let mut seen_text_keys: HashSet<&str> = HashSet::new();
         for (key, _) in entries {
-            if let Some(key) = key.as_int()
-                && seen_int_keys.contains(&key)
-            {
-                return Err(CatError::DuplicateClaim(key));
-            } else if let Some(key) = key.as_int() {
-                seen_int_keys.push(key);
+            match key {
+                Value::TextString(text) => {
+                    if !seen_text_keys.insert(text.as_str()) {
+                        return Err(CatError::DuplicateTextClaim);
+                    }
+                }
+                _ => {
+                    if let Some(key) = key.as_int()
+                        && !seen_int_keys.insert(key)
+                    {
+                        return Err(CatError::DuplicateClaim(key));
+                    }
+                }
             }
         }
         let mut claims = Self::default();
@@ -937,6 +949,19 @@ impl fmt::Display for ClaimValidationError {
 
 impl core::error::Error for ClaimValidationError {}
 
+/// bearer リプレイキャッシュに同時に保持できる束縛の最大数
+///
+/// 1 つの受信者が保持期間 (通常 300 秒程度) 内に受理する bearer トークンの束縛数と
+/// して 100,000 件は十分な余裕がある。上限を超えた場合は未失効の束縛を追い出さず、
+/// 新しい束縛を [`BearerReplayError::CacheFull`] で拒否する。
+pub const MAX_BEARER_REPLAY_BINDINGS: usize = 100_000;
+
+/// bearer リプレイキャッシュのキー (`cti`) の最大長 (バイト)
+///
+/// CWT の `cti` は通常 16〜32 バイトの識別子であり、UUID や base64url 表記を含めても
+/// 256 バイトは正当な値を十分に許容する。上限を超える `cti` は記録せずに拒否する。
+pub const MAX_BEARER_REPLAY_CTI_LENGTH: usize = 256;
+
 /// bearer トークンの cti と接続の束縛のエラー
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BearerReplayError {
@@ -952,6 +977,10 @@ pub enum BearerReplayError {
     EmptyCti,
     /// 接続識別子が空である
     EmptyConnectionId,
+    /// `cti` の長さが上限 ([`MAX_BEARER_REPLAY_CTI_LENGTH`]) を超えている
+    CtiTooLong,
+    /// 未失効の束縛が上限 ([`MAX_BEARER_REPLAY_BINDINGS`]) に達している
+    CacheFull,
 }
 
 impl fmt::Display for BearerReplayError {
@@ -965,6 +994,18 @@ impl fmt::Display for BearerReplayError {
             }
             Self::EmptyCti => write!(f, "cti must not be empty"),
             Self::EmptyConnectionId => write!(f, "connection identifier must not be empty"),
+            Self::CtiTooLong => {
+                write!(
+                    f,
+                    "cti must not be longer than {MAX_BEARER_REPLAY_CTI_LENGTH} bytes"
+                )
+            }
+            Self::CacheFull => {
+                write!(
+                    f,
+                    "bearer replay cache already holds {MAX_BEARER_REPLAY_BINDINGS} unexpired bindings"
+                )
+            }
         }
     }
 }
@@ -978,6 +1019,27 @@ struct BearerReplayBinding {
     connection_id: Vec<u8>,
     /// この時刻を超えるまで記録を保持する (`exp` + leeway)
     retain_until: f64,
+}
+
+/// 期限の昇順で比較するための `f64` ラッパー
+///
+/// 期限は検証済みの有限値だけを格納する。`f64` は `Ord` を実装しないため
+/// `total_cmp` で全順序を与え、`BTreeMap` のキーに使う。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Deadline(f64);
+
+impl Eq for Deadline {}
+
+impl Ord for Deadline {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for Deadline {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// bearer トークンの cti を接続に束縛するリプレイキャッシュ
@@ -998,9 +1060,11 @@ struct BearerReplayBinding {
 ///   超えたときにだけ記録を解放する。§3 は「接続が終了した後も、トークンが受理され
 ///   得る間 (許容される期限の leeway を含む) はリプレイ状態を保持する MUST」を
 ///   定めている
-/// - 未失効の記録を追い出して別接続での再利用を許すことはしない。記録数の上限は
-///   持たないため、肥大化を防ぐ必要がある場合は token の発行者が発行する cti の
-///   長さや受理するトークン数を制限すること
+/// - 未失効の記録を追い出して別接続での再利用を許すことはしない。束縛数が
+///   [`MAX_BEARER_REPLAY_BINDINGS`] に達している場合は新しい束縛を
+///   [`BearerReplayError::CacheFull`] で拒否する。`cti` の長さが
+///   [`MAX_BEARER_REPLAY_CTI_LENGTH`] を超える場合は
+///   [`BearerReplayError::CtiTooLong`] で拒否する
 /// - 許容 leeway は構築時に固定し、[`CatToken::verify_bearer`] の `exp` 検証と保持期限の
 ///   両方に同じ値を使う
 ///
@@ -1009,8 +1073,10 @@ struct BearerReplayBinding {
 /// まま 1 つの受信者が持つ状態だけを扱う。プロセスをまたぐ永続化も行わないため、
 /// 再起動すると保持期限前の束縛も失われる。
 ///
-/// [`BearerReplayCache::check_and_bind`] が成功するたびに全記録を走査するため、記録数に
-/// 対して O(n) のコストがかかる。
+/// 期限切れの記録の解放は保持期限をキーにした順序木で行うため、更新のたびに全記録を
+/// 走査しない。記録の追加・更新・解放は記録数に対して対数時間で行う。保持期限は
+/// トークンの `exp` に依存し、到着順に単調とは限らないため、挿入順キューではなく
+/// 保持期限の昇順索引で管理する。
 ///
 /// 参照時刻は単調増加を前提とする。期限切れの記録は参照時刻が保持期限を超えた時点で
 /// 解放されるため、時計が巻き戻ると解放済みの `cti` が再び受理され得る。
@@ -1022,7 +1088,9 @@ pub struct BearerReplayCache {
     /// 通常の期限検証と保持期限に使う許容 leeway (秒)
     leeway_seconds: f64,
     /// cti → (接続識別子, 保持期限)
-    bindings: BTreeMap<Vec<u8>, BearerReplayBinding>,
+    bindings: HashMap<Vec<u8>, BearerReplayBinding>,
+    /// (保持期限, cti) の昇順索引。期限切れの解放を先頭からのみ行うために使う
+    deadlines: BTreeMap<(Deadline, Vec<u8>), ()>,
 }
 
 impl BearerReplayCache {
@@ -1036,7 +1104,8 @@ impl BearerReplayCache {
         }
         Ok(Self {
             leeway_seconds,
-            bindings: BTreeMap::new(),
+            bindings: HashMap::new(),
+            deadlines: BTreeMap::new(),
         })
     }
 
@@ -1066,6 +1135,12 @@ impl BearerReplayCache {
     ///
     /// `retain_until` と `reference_time_seconds` が有限でない場合はエラーを返し、
     /// 記録を変更しない。
+    ///
+    /// `cti` の長さが [`MAX_BEARER_REPLAY_CTI_LENGTH`] を超える場合は
+    /// [`BearerReplayError::CtiTooLong`] を返す。未失効の束縛が
+    /// [`MAX_BEARER_REPLAY_BINDINGS`] に達している場合は、新しい `cti` の束縛を
+    /// [`BearerReplayError::CacheFull`] で拒否する。同じ `cti` を同じ接続で再利用する
+    /// 場合は、上限に達していても保持期限を更新できる。
     pub fn check_and_bind(
         &mut self,
         cti: &[u8],
@@ -1087,6 +1162,9 @@ impl BearerReplayCache {
         if !retain_until.is_finite() {
             return Err(BearerReplayError::NonFiniteRetention);
         }
+        if cti.len() > MAX_BEARER_REPLAY_CTI_LENGTH {
+            return Err(BearerReplayError::CtiTooLong);
+        }
         // 未失効の束縛が別の接続にある場合は、他の記録も含めて何も変更せずに拒否する
         if let Some(binding) = self.bindings.get(cti)
             && binding.connection_id != connection_id
@@ -1095,26 +1173,49 @@ impl BearerReplayCache {
             return Err(BearerReplayError::ConnectionMismatch);
         }
         // ここから先は束縛が成功する経路である。参照時刻が保持期限を超えた記録だけを
-        // 解放する (等しい間は保持する)
-        self.bindings
-            .retain(|_, binding| reference_time_seconds <= binding.retain_until);
+        // 解放する (等しい間は保持する)。期限の昇順索引の先頭から、保持期限を過ぎた
+        // 記録だけを pop する。
+        loop {
+            let expired = match self.deadlines.first_key_value() {
+                Some(((deadline, _), _)) => reference_time_seconds > deadline.0,
+                None => false,
+            };
+            if !expired {
+                break;
+            }
+            let Some(((_, expired_cti), _)) = self.deadlines.pop_first() else {
+                break;
+            };
+            self.bindings.remove(&expired_cti);
+        }
         match self.bindings.get_mut(cti) {
-            // 期限切れの記録は上の retain で消えているため、残っているのは同じ接続の
+            // 期限切れの記録は上の解放処理で消えているため、残っているのは同じ接続の
             // 記録だけである
             Some(binding) => {
                 if retain_until > binding.retain_until {
+                    let previous = binding.retain_until;
                     binding.retain_until = retain_until;
+                    // 保持期限が延びたら索引のキーも差し替える。古いキーを残すと
+                    // 期限切れの判定で別の記録として扱われるため削除する
+                    self.deadlines.remove(&(Deadline(previous), cti.to_vec()));
+                    self.deadlines
+                        .insert((Deadline(retain_until), cti.to_vec()), ());
                 }
                 Ok(())
             }
             None => {
+                if self.bindings.len() >= MAX_BEARER_REPLAY_BINDINGS {
+                    return Err(BearerReplayError::CacheFull);
+                }
+                let key = cti.to_vec();
                 self.bindings.insert(
-                    cti.to_vec(),
+                    key.clone(),
                     BearerReplayBinding {
                         connection_id: connection_id.to_vec(),
                         retain_until,
                     },
                 );
+                self.deadlines.insert((Deadline(retain_until), key), ());
                 Ok(())
             }
         }
@@ -1277,8 +1378,9 @@ impl CatToken {
 
     /// COSE 形式 (CBOR) をデコードする
     pub fn decode_cose(bytes: &[u8]) -> Result<Self, CatError> {
-        let message = CoseMessage::decode(bytes)?;
-        let header = message.header()?;
+        // decode がヘッダを検証するときに解析した結果を受け取り、protected ヘッダの
+        // 再デコードを避ける
+        let (message, header) = CoseMessage::decode_with_header(bytes)?;
         if header.algorithm.is_none() {
             return Err(CatError::MissingAlgorithm);
         }
@@ -1794,6 +1896,8 @@ pub enum CatError {
     UnexpectedType(&'static str),
     /// 同じ claim key が型付きフィールドと raw の両方にある
     DuplicateClaim(i64),
+    /// テキスト文字列の claim key が重複している
+    DuplicateTextClaim,
     /// COSE ヘッダに `alg` が無い
     MissingAlgorithm,
     /// トークンの `typ` が期待する値と一致しない
@@ -1840,6 +1944,7 @@ impl fmt::Display for CatError {
             Self::InvalidTokenFormat => write!(f, "invalid CAT token format"),
             Self::UnexpectedType(expected) => write!(f, "expected {expected}"),
             Self::DuplicateClaim(key) => write!(f, "duplicate claim key: {key}"),
+            Self::DuplicateTextClaim => write!(f, "duplicate text claim key"),
             Self::MissingAlgorithm => write!(f, "COSE header has no alg parameter"),
             Self::TypeMismatch => write!(f, "token typ does not match the expected type"),
             Self::AlgorithmMismatch { token, expected } => write!(

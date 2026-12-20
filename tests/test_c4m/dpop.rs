@@ -4,6 +4,7 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use shiguredo_moqt::c4m::MoqtAction;
 use shiguredo_moqt::c4m::dpop::{
     AuthorizationContext, DEFAULT_MAX_WINDOW_SECONDS, DpopError, DpopProof, DpopReplayCache,
+    MAX_DPOP_REPLAY_CACHE_ENTRIES, MAX_DPOP_REPLAY_CACHE_KEY_LENGTH,
     MOQT_AUTHORIZATION_CONTEXT_TYPE,
 };
 use shiguredo_moqt::message::common::TrackNamespace;
@@ -828,6 +829,97 @@ fn replay_cache_with_max_window() {
     assert_eq!(
         large.check_and_record("b", f64::MAX, f64::MAX, 0.0),
         Err(DpopError::NonFiniteNumber("replay retention"))
+    );
+}
+
+/// 上限を超える `jti` を拒否し、拒否した入力で期限切れの記録を解放しないこと
+#[test]
+fn replay_cache_rejects_oversized_jti() {
+    let mut cache = DpopReplayCache::with_max_window(60.0).expect("キャッシュを作れる");
+    cache
+        .check_and_record("first", 1_000.0, 60.0, 1_000.0)
+        .expect("記録できる");
+
+    // 参照時刻 2_000 では first が期限切れだが、キー長の検証で拒否するため解放しない
+    let too_long = "x".repeat(MAX_DPOP_REPLAY_CACHE_KEY_LENGTH + 1);
+    assert_eq!(
+        cache.check_and_record(&too_long, 2_000.0, 60.0, 2_000.0),
+        Err(DpopError::ReplayKeyTooLong),
+        "上限を超える jti を受理した"
+    );
+    assert_eq!(cache.len(), 1, "拒否した入力で期限切れの記録を解放した");
+
+    // 上限ちょうどの jti は記録できる
+    let mut cache = DpopReplayCache::new();
+    let max_length = "y".repeat(MAX_DPOP_REPLAY_CACHE_KEY_LENGTH);
+    cache
+        .check_and_record(&max_length, 100.0, 60.0, 100.0)
+        .expect("上限ちょうどの jti は記録できる");
+    assert_eq!(cache.len(), 1);
+}
+
+/// 記録数が上限に達したら新しい `jti` を拒否し、既存の記録と期限切れの解放は維持すること
+#[test]
+fn replay_cache_rejects_new_entries_when_full() {
+    let mut cache = DpopReplayCache::new();
+    for index in 0..MAX_DPOP_REPLAY_CACHE_ENTRIES {
+        let jti = format!("jti-{index}");
+        cache
+            .check_and_record(&jti, 100.0, 60.0, 100.0)
+            .expect("上限までは記録できる");
+    }
+    assert_eq!(cache.len(), MAX_DPOP_REPLAY_CACHE_ENTRIES);
+
+    // 未失効の記録が上限にある状態で新しい jti は拒否する
+    assert_eq!(
+        cache.check_and_record("new", 100.0, 60.0, 100.0),
+        Err(DpopError::ReplayCacheFull),
+        "上限を超えて新しい jti を記録した"
+    );
+    assert_eq!(cache.len(), MAX_DPOP_REPLAY_CACHE_ENTRIES);
+
+    // 上限に達していても、既に記録した jti は Replayed を返す
+    assert_eq!(
+        cache.check_and_record("jti-0", 100.0, 60.0, 100.0),
+        Err(DpopError::Replayed),
+        "上限到達時に既存の jti の再送を検出しなかった"
+    );
+
+    // 保持期限 (100 + 300 = 400) を過ぎれば解放されて新しい jti を記録できる
+    cache
+        .check_and_record("new", 100.0, 60.0, 400.001)
+        .expect("期限切れの記録を解放して記録できる");
+    assert_eq!(cache.len(), 1);
+}
+
+/// 挿入順と保持期限の順序が一致しなくても、期限切れの記録だけを解放すること
+#[test]
+fn replay_cache_expires_entries_in_deadline_order() {
+    let mut cache = DpopReplayCache::new();
+    // late の保持期限は 500、early の保持期限は 400 であり、挿入順と期限の順序が逆
+    cache
+        .check_and_record("late", 200.0, 60.0, 100.0)
+        .expect("late を記録できる");
+    cache
+        .check_and_record("early", 100.0, 60.0, 100.0)
+        .expect("early を記録できる");
+
+    // 参照時刻 400.001 では early だけが期限切れである
+    assert_eq!(
+        cache.check_and_record("late", 200.0, 60.0, 400.001),
+        Err(DpopError::Replayed),
+        "late を早期に解放した"
+    );
+    cache
+        .check_and_record("early", 400.0, 60.0, 400.001)
+        .expect("期限切れの early を再記録できる");
+    assert_eq!(cache.len(), 2);
+
+    // late は保持期限と等しい間は残る
+    assert_eq!(
+        cache.check_and_record("late", 200.0, 60.0, 500.0),
+        Err(DpopError::Replayed),
+        "保持期限と等しい時刻で late を解放した"
     );
 }
 

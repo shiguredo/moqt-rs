@@ -24,6 +24,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use hashbrown::HashMap;
 use nojson::{RawJson, RawJsonValue};
 
 use super::MoqtAction;
@@ -53,6 +54,20 @@ pub const DPOP_PROOF_CWT_TYPE: &str = "dpop-proof+cwt";
 /// 長い `catdpop` ウィンドウの proof を受け入れる場合は
 /// [`DpopReplayCache::with_max_window`] でより大きい値を設定したキャッシュを使う。
 pub const DEFAULT_MAX_WINDOW_SECONDS: f64 = 300.0;
+
+/// DPoP のリプレイキャッシュに同時に保持できる記録の最大数
+///
+/// 既定ウィンドウ 300 秒で 100,000 件は毎秒約 333 件の proof に相当し、1 つの検証
+/// 主体が保持期間内に処理する正当な proof 数を十分に上回る。上限を超えた場合は
+/// 未失効の記録を追い出さず、新しい記録を [`DpopError::ReplayCacheFull`] で拒否する。
+pub const MAX_DPOP_REPLAY_CACHE_ENTRIES: usize = 100_000;
+
+/// DPoP のリプレイキャッシュのキー (`jti` / `cti`) の最大長 (バイト)
+///
+/// DPoP の `jti` や CWT の `cti` は通常 16〜32 バイトのランダムな識別子であり、
+/// UUID や base64url 表記でも 64 バイト未満に収まる。256 バイトは正当な識別子を
+/// 十分に許容しつつ、巨大なキーでキャッシュを肥大化させる入力を拒否する。
+pub const MAX_DPOP_REPLAY_CACHE_KEY_LENGTH: usize = 256;
 
 /// MOQT の Authorization Context の `type` (draft-nandakumar-moq-generic-dpop-proof-00 §5.1)
 pub const MOQT_AUTHORIZATION_CONTEXT_TYPE: &str = "moqt";
@@ -791,6 +806,27 @@ impl DpopProof {
     }
 }
 
+/// 期限の昇順で比較するための `f64` ラッパー
+///
+/// 期限は検証済みの有限値だけを格納する。`f64` は `Ord` を実装しないため
+/// `total_cmp` で全順序を与え、`BTreeMap` のキーに使う。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Deadline(f64);
+
+impl Eq for Deadline {}
+
+impl Ord for Deadline {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for Deadline {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// jti によるリプレイ保護のキャッシュ
 ///
 /// アプリケーションが 1 つの主体 (トークンの有効期間や検証主体) ごとに保持する。
@@ -805,11 +841,15 @@ impl DpopProof {
 ///   古い記録を破棄しない**。そのため、小さいウィンドウの proof を処理した後でも、
 ///   既に記録した `jti` が大きいウィンドウ内に残っていれば再送を
 ///   [`DpopError::Replayed`] で拒否できる
-/// - 未失効の記録を追い出して別の `jti` を記録することはしない。エントリ数と jti 長の
-///   上限は持たないため、肥大化を防ぐ必要がある場合は主体ごとのレート制限や jti の
-///   長さ制限を行うこと (RFC 9449 §11.1 は大きすぎる jti の拒否やハッシュ化を推奨する)
-/// - [`DpopReplayCache::check_and_record`] が成功するたびに全記録を走査するため、記録数
-///   に対して O(n) のコストがかかる
+/// - 未失効の記録を追い出して別の `jti` を記録することはしない。記録数が
+///   [`MAX_DPOP_REPLAY_CACHE_ENTRIES`] に達している場合は新しい記録を
+///   [`DpopError::ReplayCacheFull`] で拒否する。`jti` の長さが
+///   [`MAX_DPOP_REPLAY_CACHE_KEY_LENGTH`] を超える場合は
+///   [`DpopError::ReplayKeyTooLong`] で拒否する
+/// - 期限切れの記録の解放は保持期限をキーにした順序木で行うため、更新のたびに全記録を
+///   走査しない。記録の追加と解放は記録数に対して対数時間で行う。保持期限は proof の
+///   `iat` に依存し、到着順に単調とは限らないため、挿入順キューではなく保持期限の
+///   昇順索引で管理する
 /// - 参照時刻は単調増加を前提とする。時計が巻き戻ると、解放済みの `jti` が再び受理され
 ///   得る
 #[derive(Debug, Clone)]
@@ -817,7 +857,9 @@ pub struct DpopReplayCache {
     /// 記録の保持期間の上限 (秒)。構築時に固定する
     max_window_seconds: f64,
     /// `jti` → 保持期限 (`iat` + `max_window_seconds`)
-    entries: Vec<(String, f64)>,
+    entries: HashMap<String, f64>,
+    /// (保持期限, jti) の昇順索引。期限切れの解放を先頭からのみ行うために使う
+    deadlines: BTreeMap<(Deadline, String), ()>,
 }
 
 impl Default for DpopReplayCache {
@@ -831,7 +873,8 @@ impl DpopReplayCache {
     pub fn new() -> Self {
         Self {
             max_window_seconds: DEFAULT_MAX_WINDOW_SECONDS,
-            entries: Vec::new(),
+            entries: HashMap::new(),
+            deadlines: BTreeMap::new(),
         }
     }
 
@@ -845,7 +888,8 @@ impl DpopReplayCache {
         }
         Ok(Self {
             max_window_seconds,
-            entries: Vec::new(),
+            entries: HashMap::new(),
+            deadlines: BTreeMap::new(),
         })
     }
 
@@ -866,13 +910,17 @@ impl DpopReplayCache {
     /// 3. `window_seconds <= max_window_seconds` であること。超える場合は
     ///    [`DpopError::ReplayWindowTooLarge`] を返す
     /// 4. 保持期限 (`iat` + `max_window_seconds`) が有限であること
-    /// 5. 参照時刻が保持期限を超えた記録だけを解放する (等しい間は保持する)
-    /// 6. 同じ jti が残っていれば [`DpopError::Replayed`] を返す
-    /// 7. 記録する
+    /// 5. `jti` のバイト長が [`MAX_DPOP_REPLAY_CACHE_KEY_LENGTH`] 以下であること
+    /// 6. 参照時刻が保持期限を超えた記録だけを解放する (等しい間は保持する)
+    /// 7. 同じ jti が残っていれば [`DpopError::Replayed`] を返す
+    /// 8. 記録数が [`MAX_DPOP_REPLAY_CACHE_ENTRIES`] に達していれば
+    ///    [`DpopError::ReplayCacheFull`] を返す
+    /// 9. 記録する
     ///
-    /// 1 〜 4 で拒否した場合は新しい jti を記録せず、解放もしない。6 で拒否した場合も
-    /// 記録しないが、5 の解放は 6 の判定より前に行うため、期限切れの記録は解放され得る。
-    /// いずれも受理の可否には影響しない。
+    /// 1 〜 5 で拒否した場合は新しい jti を記録せず、解放もしない。7 / 8 で拒否した
+    /// 場合も記録しないが、6 の解放は 7 の判定より前に行うため、期限切れの記録は解放
+    /// され得る。いずれも受理の可否には影響しない。記録数が上限に達していても、同じ
+    /// jti が残っている場合は 7 を先に判定するため [`DpopError::Replayed`] を返す。
     ///
     /// [`DpopProof::verify_against_token`] は、`catdpop` が replay detection を要求して
     /// いる場合にだけこの関数を呼ぶ。要求していない proof は記録しない。
@@ -902,14 +950,34 @@ impl DpopReplayCache {
         if !retain_until.is_finite() {
             return Err(DpopError::NonFiniteNumber("replay retention"));
         }
+        if jti.len() > MAX_DPOP_REPLAY_CACHE_KEY_LENGTH {
+            return Err(DpopError::ReplayKeyTooLong);
+        }
         // 参照時刻が保持期限と等しい間は記録を保持し、超えた後だけ解放する。現在の
         // proof のウィンドウではなく、キャッシュに固定した最大ウィンドウで判定する
-        self.entries
-            .retain(|(_, retain_until)| reference_time_seconds <= *retain_until);
-        if self.entries.iter().any(|(recorded, _)| recorded == jti) {
+        // 期限の昇順索引の先頭から、保持期限を過ぎた記録だけを pop する
+        loop {
+            let expired = match self.deadlines.first_key_value() {
+                Some(((deadline, _), _)) => reference_time_seconds > deadline.0,
+                None => false,
+            };
+            if !expired {
+                break;
+            }
+            let Some(((_, expired_jti), _)) = self.deadlines.pop_first() else {
+                break;
+            };
+            self.entries.remove(&expired_jti);
+        }
+        if self.entries.contains_key(jti) {
             return Err(DpopError::Replayed);
         }
-        self.entries.push((String::from(jti), retain_until));
+        if self.entries.len() >= MAX_DPOP_REPLAY_CACHE_ENTRIES {
+            return Err(DpopError::ReplayCacheFull);
+        }
+        let key = String::from(jti);
+        self.entries.insert(key.clone(), retain_until);
+        self.deadlines.insert((Deadline(retain_until), key), ());
         Ok(())
     }
 
@@ -1268,13 +1336,17 @@ pub struct CwtDpopVerification<'a> {
 ///   古い記録を破棄しない**。そのため、小さいウィンドウの proof を処理した後でも、既に
 ///   記録した `cti` が大きいウィンドウ内に残っていれば再送を [`DpopError::Replayed`] で
 ///   拒否できる
-/// - 未失効の記録を追い出して別の `cti` を記録することはしない。記録数の上限は持たない
-///   ため、肥大化を防ぐ必要がある場合は受理する proof 数を制限すること
+/// - 未失効の記録を追い出して別の `cti` を記録することはしない。記録数が
+///   [`MAX_DPOP_REPLAY_CACHE_ENTRIES`] に達している場合は新しい記録を
+///   [`DpopError::ReplayCacheFull`] で拒否する
 /// - `cti` は proof のクレーム (RFC 8392 §3.1.7) のバイト列をそのままキーにする。`cti` は
-///   発行者をまたいで一意であることを前提とする。`cti` の長さに上限は設けないため、
-///   肥大化を防ぐ必要がある場合は `cti` 長と受理する proof 数を制限すること
-/// - [`CwtDpopReplayCache::check_and_record`] が成功するたびに全記録を走査するため、
-///   記録数に対して O(n) のコストがかかる
+///   発行者をまたいで一意であることを前提とする。`cti` の長さが
+///   [`MAX_DPOP_REPLAY_CACHE_KEY_LENGTH`] を超える場合は
+///   [`DpopError::ReplayKeyTooLong`] で拒否する
+/// - 期限切れの記録の解放は保持期限をキーにした順序木で行うため、更新のたびに全記録を
+///   走査しない。記録の追加と解放は記録数に対して対数時間で行う。保持期限は proof の
+///   `iat` に依存し、到着順に単調とは限らないため、挿入順キューではなく保持期限の
+///   昇順索引で管理する
 /// - 参照時刻は単調増加を前提とする。時計が巻き戻ると、解放済みの `cti` が再び受理され
 ///   得る
 ///
@@ -1287,7 +1359,9 @@ pub struct CwtDpopReplayCache {
     /// 記録の保持期間の上限 (秒)。構築時に固定する
     max_window_seconds: f64,
     /// `cti` → 保持期限 (`iat` + `max_window_seconds`)
-    entries: BTreeMap<Vec<u8>, f64>,
+    entries: HashMap<Vec<u8>, f64>,
+    /// (保持期限, cti) の昇順索引。期限切れの解放を先頭からのみ行うために使う
+    deadlines: BTreeMap<(Deadline, Vec<u8>), ()>,
 }
 
 impl CwtDpopReplayCache {
@@ -1301,7 +1375,8 @@ impl CwtDpopReplayCache {
         }
         Ok(Self {
             max_window_seconds,
-            entries: BTreeMap::new(),
+            entries: HashMap::new(),
+            deadlines: BTreeMap::new(),
         })
     }
 
@@ -1318,14 +1393,19 @@ impl CwtDpopReplayCache {
     ///    `window_seconds` が 0 以上であること
     /// 2. `window_seconds <= max_window_seconds` であること。超える場合は
     ///    [`DpopError::ReplayWindowTooLarge`] を返す
-    /// 3. 参照時刻が保持期限 (`iat` + `max_window_seconds`) を超えた記録だけを解放する
+    /// 3. 保持期限 (`iat` + `max_window_seconds`) が有限であること
+    /// 4. `cti` のバイト長が [`MAX_DPOP_REPLAY_CACHE_KEY_LENGTH`] 以下であること
+    /// 5. 参照時刻が保持期限 (`iat` + `max_window_seconds`) を超えた記録だけを解放する
     ///    (等しい間は保持する)
-    /// 4. 同じ `cti` が残っていれば [`DpopError::Replayed`] を返す
-    /// 5. 記録する
+    /// 6. 同じ `cti` が残っていれば [`DpopError::Replayed`] を返す
+    /// 7. 記録数が [`MAX_DPOP_REPLAY_CACHE_ENTRIES`] に達していれば
+    ///    [`DpopError::ReplayCacheFull`] を返す
+    /// 8. 記録する
     ///
-    /// 1 / 2 / 4 で拒否した場合は新しい `cti` を記録せず、解放もしない。3 の解放は
-    /// 4 の判定より前に行うが、保持期限を超えた記録を残さないための処理であり、
-    /// 受理の可否には影響しない。
+    /// 1 〜 4 / 6 / 7 で拒否した場合は新しい `cti` を記録しない。1 〜 4 では解放も
+    /// しない。5 の解放は 6 の判定より前に行うが、保持期限を超えた記録を残さないための
+    /// 処理であり、受理の可否には影響しない。記録数が上限に達していても、同じ `cti` が
+    /// 残っている場合は 6 を先に判定するため [`DpopError::Replayed`] を返す。
     ///
     /// [`CwtDpopProof::verify_against_cat_token`] は、`catdpop` が replay detection を
     /// 要求している場合にだけこの関数を呼ぶ。要求していない proof は記録しない。
@@ -1352,14 +1432,34 @@ impl CwtDpopReplayCache {
         if !retain_until.is_finite() {
             return Err(DpopError::NonFiniteNumber("replay retention"));
         }
+        if cti.len() > MAX_DPOP_REPLAY_CACHE_KEY_LENGTH {
+            return Err(DpopError::ReplayKeyTooLong);
+        }
         // 参照時刻が保持期限と等しい間は記録を保持し、超えた後だけ解放する。現在の
         // proof のウィンドウではなく、キャッシュに固定した最大ウィンドウで判定する
-        self.entries
-            .retain(|_, retain_until| reference_time_seconds <= *retain_until);
+        // 期限の昇順索引の先頭から、保持期限を過ぎた記録だけを pop する
+        loop {
+            let expired = match self.deadlines.first_key_value() {
+                Some(((deadline, _), _)) => reference_time_seconds > deadline.0,
+                None => false,
+            };
+            if !expired {
+                break;
+            }
+            let Some(((_, expired_cti), _)) = self.deadlines.pop_first() else {
+                break;
+            };
+            self.entries.remove(&expired_cti);
+        }
         if self.entries.contains_key(cti) {
             return Err(DpopError::Replayed);
         }
-        self.entries.insert(cti.to_vec(), retain_until);
+        if self.entries.len() >= MAX_DPOP_REPLAY_CACHE_ENTRIES {
+            return Err(DpopError::ReplayCacheFull);
+        }
+        let key = cti.to_vec();
+        self.entries.insert(key.clone(), retain_until);
+        self.deadlines.insert((Deadline(retain_until), key), ());
         Ok(())
     }
 
@@ -1853,11 +1953,12 @@ impl CwtDpopProofCodec {
     /// 理解済みとして受理する。理解していない critical label は
     /// [`CoseError::UnsupportedCriticalHeader`] で拒否する。
     pub fn decode(&self, bytes: &[u8]) -> Result<CwtDpopProof, DpopError> {
-        let message = CoseMessage::decode(bytes)?;
+        // decode がヘッダを検証するときに解析した結果を受け取り、protected ヘッダの
+        // 再デコードを避ける
+        let (message, header) = CoseMessage::decode_with_header(bytes)?;
         let CoseMessage::Sign1(sign1) = &message else {
             return Err(DpopError::NotCoseSign1);
         };
-        let header = message.header()?;
         let algorithm = header.algorithm.ok_or(DpopError::MissingHeader("alg"))?;
         let typ = match &header.typ {
             Some(Value::TextString(typ)) => typ.clone(),
@@ -2234,6 +2335,10 @@ pub enum DpopError {
     InvalidReplayWindow,
     /// proof の鮮度ウィンドウがリプレイキャッシュの最大ウィンドウを超えている
     ReplayWindowTooLarge,
+    /// 未失効の記録がリプレイキャッシュの上限に達している
+    ReplayCacheFull,
+    /// リプレイキャッシュのキー (`jti` / `cti`) が長すぎる
+    ReplayKeyTooLong,
     /// proof のクレームが指定された claim label 設定と矛盾する
     ClaimLabelMismatch,
     /// `cnf` による鍵束縛と `catreplay` の接続束縛が併存している
@@ -2319,6 +2424,18 @@ impl fmt::Display for DpopError {
             }
             Self::ReplayWindowTooLarge => {
                 write!(f, "freshness window exceeds the maximum replay window")
+            }
+            Self::ReplayCacheFull => {
+                write!(
+                    f,
+                    "replay cache already holds {MAX_DPOP_REPLAY_CACHE_ENTRIES} unexpired entries"
+                )
+            }
+            Self::ReplayKeyTooLong => {
+                write!(
+                    f,
+                    "replay cache key must not be longer than {MAX_DPOP_REPLAY_CACHE_KEY_LENGTH} bytes"
+                )
             }
             Self::ClaimLabelMismatch => {
                 write!(f, "proof claims do not match the configured claim labels")

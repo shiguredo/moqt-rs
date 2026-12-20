@@ -566,6 +566,31 @@ fn claims_duplicate_raw_key_is_rejected_on_encode() {
     );
 }
 
+/// テキスト文字列のクレームキーが重複する場合は拒否すること
+///
+/// RFC 8392 §3 のクレームセットは CBOR map であり、RFC 8949 §5.6.1 によりキーは一意で
+/// なければならない。整数キーだけでなくテキスト文字列キーの重複も拒否する。
+#[test]
+fn claims_reject_duplicate_text_keys() {
+    let value = Value::Map(vec![
+        (Value::TextString(String::from("ext")), Value::integer(1)),
+        (Value::TextString(String::from("ext")), Value::integer(2)),
+    ]);
+    assert_eq!(
+        CatClaims::decode(&value),
+        Err(CatError::DuplicateTextClaim),
+        "テキストクレームキーの重複を受理した"
+    );
+
+    // 異なるテキストキーは重複として扱わない
+    let value = Value::Map(vec![
+        (Value::TextString(String::from("a")), Value::integer(1)),
+        (Value::TextString(String::from("b")), Value::integer(2)),
+    ]);
+    let claims = CatClaims::decode(&value).expect("異なるテキストキーをデコードできる");
+    assert_eq!(claims.raw.len(), 2, "テキストキーのクレームを保持した");
+}
+
 #[test]
 fn claims_raw_round_trip_and_get() {
     // 付録 A.2 の catv / catu は型付きで解釈せず raw に保持する

@@ -7,7 +7,8 @@
 use shiguredo_moqt::c4m::cat::{CLAIM_CWT_ID, CLAIM_ISSUED_AT};
 use shiguredo_moqt::c4m::cbor::{self, CborError, Value};
 use shiguredo_moqt::c4m::dpop::{
-    CwtAuthorizationContext, CwtDpopProofClaims, CwtDpopProofCodec, DpopError,
+    CwtAuthorizationContext, CwtDpopProofClaims, CwtDpopProofCodec, CwtDpopReplayCache, DpopError,
+    MAX_DPOP_REPLAY_CACHE_ENTRIES, MAX_DPOP_REPLAY_CACHE_KEY_LENGTH,
     MOQT_AUTHORIZATION_CONTEXT_TYPE,
 };
 
@@ -1737,5 +1738,85 @@ fn build_rejects_actx_targets_inconsistent_with_action() {
         codec.build(&crypto, &key, &unknown_action),
         Err(DpopError::ActionMismatch),
         "未知の action を持つ proof を発行しないこと"
+    );
+}
+
+/// CWT 形式のリプレイキャッシュが `cti` の長さ上限と記録数上限を適用すること
+#[test]
+fn cwt_replay_cache_enforces_key_length_and_entry_limits() {
+    let mut cache = CwtDpopReplayCache::new(60.0).expect("キャッシュを作れる");
+    cache
+        .check_and_record(b"first", 1_000.0, 1_000.0, 60.0)
+        .expect("記録できる");
+
+    // 参照時刻 2_000 では first が期限切れだが、キー長の検証で拒否するため解放しない
+    let too_long = vec![b'x'; MAX_DPOP_REPLAY_CACHE_KEY_LENGTH + 1];
+    assert_eq!(
+        cache.check_and_record(&too_long, 2_000.0, 2_000.0, 60.0),
+        Err(DpopError::ReplayKeyTooLong),
+        "上限を超える cti を受理した"
+    );
+    assert_eq!(cache.len(), 1, "拒否した入力で期限切れの記録を解放した");
+
+    // 上限ちょうどの cti は記録できる
+    let mut cache = CwtDpopReplayCache::new(300.0).expect("キャッシュを作れる");
+    let max_length = vec![b'y'; MAX_DPOP_REPLAY_CACHE_KEY_LENGTH];
+    cache
+        .check_and_record(&max_length, 100.0, 100.0, 60.0)
+        .expect("上限ちょうどの cti は記録できる");
+    assert_eq!(cache.len(), 1);
+
+    // 記録数が上限に達したら新しい cti を拒否する
+    let mut cache = CwtDpopReplayCache::new(300.0).expect("キャッシュを作れる");
+    for index in 0..MAX_DPOP_REPLAY_CACHE_ENTRIES {
+        let cti = format!("cti-{index}");
+        cache
+            .check_and_record(cti.as_bytes(), 100.0, 100.0, 60.0)
+            .expect("上限までは記録できる");
+    }
+    assert_eq!(cache.len(), MAX_DPOP_REPLAY_CACHE_ENTRIES);
+    assert_eq!(
+        cache.check_and_record(b"new", 100.0, 100.0, 60.0),
+        Err(DpopError::ReplayCacheFull),
+        "上限を超えて新しい cti を記録した"
+    );
+    assert_eq!(
+        cache.check_and_record(b"cti-0", 100.0, 100.0, 60.0),
+        Err(DpopError::Replayed),
+        "上限到達時に既存の cti の再送を検出しなかった"
+    );
+    // 保持期限 (100 + 300 = 400) を過ぎれば解放されて新しい cti を記録できる
+    cache
+        .check_and_record(b"new", 100.0, 400.001, 60.0)
+        .expect("期限切れの記録を解放して記録できる");
+    assert_eq!(cache.len(), 1);
+}
+
+/// CWT 形式のリプレイキャッシュが保持期限の順序で期限切れを解放すること
+#[test]
+fn cwt_replay_cache_expires_entries_in_deadline_order() {
+    let mut cache = CwtDpopReplayCache::new(300.0).expect("キャッシュを作れる");
+    // late の保持期限は 500、early の保持期限は 400 であり、挿入順と期限の順序が逆
+    cache
+        .check_and_record(b"late", 200.0, 100.0, 60.0)
+        .expect("late を記録できる");
+    cache
+        .check_and_record(b"early", 100.0, 100.0, 60.0)
+        .expect("early を記録できる");
+
+    // 参照時刻 400.001 では early だけが期限切れである
+    assert_eq!(
+        cache.check_and_record(b"late", 200.0, 400.001, 60.0),
+        Err(DpopError::Replayed),
+        "late を早期に解放した"
+    );
+    cache
+        .check_and_record(b"early", 400.0, 400.001, 60.0)
+        .expect("期限切れの early を再記録できる");
+    assert_eq!(cache.len(), 2);
+    assert_eq!(
+        cache.check_and_record(b"late", 200.0, 500.0, 60.0),
+        Err(DpopError::Replayed),
+        "保持期限と等しい時刻で late を解放した"
     );
 }
