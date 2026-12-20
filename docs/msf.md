@@ -492,6 +492,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 - 送信側は `LocmafGroupState::encode_full` / `encode_delta` で `LocmafObject` を作り、`LocmafObject::encode` で Object のバイト列にする。`has_reference` が偽のとき `encode_delta` は `LocmafError::DeltaWithoutReference` を返す
 - BMDT の導出と合わない chunk では `encode_delta` が `LocmafError::ChunkMismatch` を返すため、full header に切り替える。rawBoxes は `LocmafObject::new_raw_boxes` で作る
 - frame interface 用に `LocmafChunk::sample_byte_range` / `sample_duration_at` / `sample_flags_at` / `sample_composition_time_offset` / `sample_initialization_vector` / `sample_subsample_range` がある (§16)
+- 全 sample を順に扱う場合は `sample_byte_ranges` / `sample_subsample_ranges` の iterator を使う (個別 accessor は index に比例するコストを持つ)
 - 型は `shiguredo_moqt::locmaf` から import する (`LOCMAF_VERSION` / `LocmafObject` / `LocmafGroupState` / `LocmafChunk` / `LocmafTrackDefaults` / `LocmafError` など)
 
 ## Log / Metrics payload
@@ -537,6 +538,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 
 - `msf::catalog_builder` が publisher 側のカタログ組み立て (`build_catalog_json`) を持つ。サンプル側は送信だけを行う
 - `msf::receiver::MsfCatalogReceiver` が受信したカタログ Object の適用状態を持つ。Group / Object の配置規則と Location の重複・逆戻りの判定を 1 箇所に閉じる
+  - `MsfCatalogReceiver::apply` は `MsfCatalogObject` を所有権で受け取り、カタログ全体を複製せずに適用する。呼び出し側が Object を再利用する場合は必要に応じて複製を渡す
 - `msf::selection` が loc / locmaf / cmaf の packaging、予約 role、namespace 継承、renderGroup と targetLatency の規則を持つ。保護された cmaf (`contentProtectionRefIDs` を持つ track) も候補に含め、復号できるかどうかは呼び出し側が判定する
 - `msf::delivery_order` が受信した音声 / 映像 Object の配送順と購読境界の判定を持つ。`AudioDeliveryOrder` は重複、購読境界以下、送出済みの位置と TIMESTAMP からの古い音声 Object を、`VideoDeliveryOrder` は購読境界以下を判定する。どちらも時計と I/O を持たない状態機械である
 - `msf::variant` が §4.3 の packaging 検証と §6.3 の switch point 判定を持つ

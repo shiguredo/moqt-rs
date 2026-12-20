@@ -1371,7 +1371,7 @@ impl MsfCatalogObject {
 impl MsfCatalogReceiver {
     pub fn new(catalog_namespace: TrackNamespace) -> Self
     pub fn catalog(&self) -> Option<&MsfCatalog>
-    pub fn apply(&mut self, object: &MsfCatalogObject)
+    pub fn apply(&mut self, object: MsfCatalogObject)
         -> Result<MsfCatalogApplyOutcome, MessageError>
 }
 ```
@@ -1498,11 +1498,13 @@ fn LocmafGroupState::encode_delta(&mut self, chunk: &LocmafChunk)
 fn LocmafChunk::reconstruct(&self, track_defaults: &LocmafTrackDefaults)
     -> Result<Vec<u8>, LocmafError>
 fn LocmafChunk::sample_byte_range(&self, index: usize) -> Option<Range<usize>>
+fn LocmafChunk::sample_byte_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_
 fn LocmafChunk::sample_duration_at(&self, index: usize) -> Option<u32>
 fn LocmafChunk::sample_flags_at(&self, index: usize) -> Option<u32>
 fn LocmafChunk::sample_composition_time_offset(&self, index: usize) -> Option<i32>
 fn LocmafChunk::sample_initialization_vector(&self, index: usize) -> Option<&[u8]>
 fn LocmafChunk::sample_subsample_range(&self, index: usize) -> Option<Range<usize>>
+fn LocmafChunk::sample_subsample_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_
 ```
 
 | 定数 | 値 |
