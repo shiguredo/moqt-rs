@@ -21,8 +21,8 @@
 //! 任意の操作列に対する性質は `pbt/tests/prop_pending_subgroup_buffer.rs` が固定する。
 
 use shiguredo_moqt::pending_subgroup_buffer::{
-    DEFAULT_PENDING_SUBGROUP_BUFFER_OPTIONS, PendingNotifyReason, PendingSubgroupBuffer,
-    PendingSubgroupBufferOptions,
+    DEFAULT_PENDING_SUBGROUP_BUFFER_OPTIONS, MAX_PENDING_SUBGROUP_ENTRIES, PendingNotifyReason,
+    PendingSubgroupBuffer, PendingSubgroupBufferOptions,
 };
 
 /// テスト用の設定を作る (`timeout_us` は既定で十分に長くし、明示したときだけ期限切れさせる)
@@ -881,4 +881,80 @@ fn take_ready_for_returns_overflow_reason_for_discarded_entry() {
     );
     buffer.remove(ready.id);
     assert_eq!(buffer.stream_count(), 0, "remove で entry が消える");
+}
+
+/// entry 数が上限を超えたら最も古い entry から削除すること
+///
+/// バイト上限はチャンクの合計だけを制限するため、チャンクを持たない entry が増え続けると
+/// 管理領域が無制限に増える。上限超過時は古い識別子の entry を削除し、削除した entry の
+/// チャンクも集計から外す。
+#[test]
+fn entry_count_is_bounded_and_the_oldest_entries_are_evicted() {
+    let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
+    let first = buffer.add(1, 0);
+    buffer.push(first, &[1, 2, 3, 4, 5]);
+    assert_eq!(buffer.total_bytes(), 5, "保持したチャンクが集計される");
+
+    // 上限まで entry を埋めた後、さらに 1 件追加して最も古い entry を押し出す
+    let mut ids = Vec::new();
+    for i in 0..MAX_PENDING_SUBGROUP_ENTRIES {
+        ids.push(buffer.add(2 + i as u64, 0));
+    }
+    assert_eq!(
+        buffer.stream_count(),
+        MAX_PENDING_SUBGROUP_ENTRIES,
+        "entry 数は上限に収まること"
+    );
+    assert_eq!(
+        buffer.total_bytes(),
+        0,
+        "削除した entry のチャンクは集計から外れること"
+    );
+    assert!(
+        buffer.take_ready_for(first, 0).is_none(),
+        "削除した entry は未知の識別子として扱うこと"
+    );
+
+    // 残った entry は通常どおり引き取れる
+    buffer.note_subscriber(2);
+    let ready = buffer
+        .take_ready_for(ids[0], 0)
+        .expect("残った entry は引き取れること");
+    assert_eq!(ready.track_alias, 2, "引き取った entry の Track Alias");
+    assert_eq!(
+        ready.reason,
+        PendingNotifyReason::Subscriber,
+        "引き取った理由が購読確立であること"
+    );
+    buffer.remove(ready.id);
+    assert_eq!(
+        buffer.stream_count(),
+        MAX_PENDING_SUBGROUP_ENTRIES - 1,
+        "削除した分だけ件数が減ること"
+    );
+}
+
+/// 同じ Track Alias に上限まで並べた entry を任意の順に削除できること
+///
+/// Track Alias ごとの一覧からの削除が挿入順の走査に依存しないことを、上限件数で
+/// 削除して確認する。
+#[test]
+fn entries_of_one_alias_can_be_removed_in_reverse_order() {
+    let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
+    let ids: Vec<_> = (0..MAX_PENDING_SUBGROUP_ENTRIES)
+        .map(|_| buffer.add(7, 0))
+        .collect();
+    assert_eq!(
+        buffer.stream_count(),
+        MAX_PENDING_SUBGROUP_ENTRIES,
+        "上限まで同じ alias の entry を保持できること"
+    );
+    for id in ids.into_iter().rev() {
+        buffer.remove(id);
+    }
+    assert_eq!(buffer.stream_count(), 0, "全件削除できること");
+    assert_eq!(buffer.total_bytes(), 0, "集計が 0 に戻ること");
+    // alias の一覧も空になっているため、通知しても何も起きない
+    buffer.note_subscriber(7);
+    assert_eq!(buffer.stream_count(), 0, "通知で entry が増えないこと");
 }

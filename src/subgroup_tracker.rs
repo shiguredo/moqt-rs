@@ -24,7 +24,7 @@
 //! 本仕様は draft 由来であり、将来の改訂で例外条件 (prematurely reset, out-of-order
 //! upstream) の具体的な許容範囲が変更される可能性がある。
 
-use alloc::vec::Vec;
+use alloc::collections::BTreeSet;
 use hashbrown::HashMap;
 
 use crate::error::MessageError;
@@ -102,16 +102,17 @@ type SubgroupKey = (u64, u64, u64);
 /// 長寿命の subscription では Group が進むたびに `(track_alias, group_id, subgroup_id)` の
 /// キーが増える。追跡キー数がこの上限を超えたら、当該 Track Alias の終端済みキー
 /// (`SubgroupStreamState::Open` 以外のキーと、状態エントリの無い優先度 / FIN 記録) を
-/// まとめて破棄する。`Open` のキーは破棄しない。
+/// 古い順に破棄し、それでも上限を超える場合は `Open` のキーも古い順に破棄する。
 ///
-/// 1 キーあたりの保持量はキー 3 つの `u64` と enum / `Option<u64>` であり、10 万件でも
-/// 数十 MB に収まる。30 fps で 1 Group あたり 1 Subgroup なら約 1 時間分の検出窓になる。
-/// 値は既存の datagram 追跡エントリ上限
+/// 1 キーあたりの保持量はキー 3 つの `u64` と enum / `Option<u64>`、それに順序索引の
+/// 1 エントリであり、10 万件でも数十 MB に収まる。30 fps で 1 Group あたり 1 Subgroup なら
+/// 約 1 時間分の検出窓になる。値は既存の datagram 追跡エントリ上限
 /// (`MAX_DATAGRAM_TRACKING_ENTRIES_PER_SUBSCRIPTION`) と同じ 100,000 とする。
 ///
 /// 破棄されたキーは未知キーとして扱われるため、破棄後の再オープンは成功し、
 /// `check_object_after_fin` / `record_priority` / `mark_fin` の条件 1〜3 の検出は
-/// 行われない (検出漏れに倒す known limitation)。
+/// 行われない (検出漏れに倒す known limitation)。全件が `Open` のまま上限を超えた場合も
+/// 古い `Open` キーを破棄して保持量を有界にする。
 pub const MAX_TRACKED_SUBGROUP_KEYS_PER_TRACK_ALIAS: usize = 100_000;
 
 /// Subgroup ストリームのライフサイクル追跡
@@ -125,10 +126,11 @@ pub const MAX_TRACKED_SUBGROUP_KEYS_PER_TRACK_ALIAS: usize = 100_000;
 /// # 追跡キーの上限
 ///
 /// `track_alias` ごとの追跡キー数が [`MAX_TRACKED_SUBGROUP_KEYS_PER_TRACK_ALIAS`] を
-/// 超えると、当該 alias の終端済みキーを 3 つの表からまとめて破棄する。`Open` のキーは
-/// 破棄しない。破棄されたキーは未知キーとして扱われるため、再オープンは成功し、
-/// 条件 1〜3 の検出はそのキーについては行われない (known limitation)。上限は
-/// `track_alias` ごとであり、`remove_track_alias` で件数も削除する。
+/// 超えると、当該 alias の終端済みキーを古い順に破棄し、それでも上限を超える場合は
+/// `Open` のキーも古い順に破棄する。破棄されたキーは未知キーとして扱われるため、
+/// 再オープンは成功し、条件 1〜3 の検出はそのキーについては行われない
+/// (known limitation)。上限は `track_alias` ごとであり、`remove_track_alias` で
+/// 件数と順序索引も削除する。
 #[derive(Debug, Default, Clone)]
 pub struct SubgroupTracker {
     entries: HashMap<SubgroupKey, SubgroupStreamState>,
@@ -151,6 +153,37 @@ pub struct SubgroupTracker {
     /// 同じキーが複数の表にあっても 1 と数える。上限判定を全走査せずに行うために保持し、
     /// キーが和集合に新規に加わったときだけ増やし、破棄したときに減らす。
     counts: HashMap<u64, usize>,
+    /// Track Alias ごとの `Open` 状態のキー (`(group_id, subgroup_id)` の昇順)
+    ///
+    /// 上限超過時に古いキーから O(log n) で破棄するための順序索引である。`entries` の
+    /// 状態が `Open` のキーだけを保持する。
+    open_keys: HashMap<u64, BTreeSet<(u64, u64)>>,
+    /// Track Alias ごとの終端済みキーの `(group_id, subgroup_id)` の昇順集合
+    ///
+    /// 終端済みキーとは `entries` の状態が `Open` 以外のキーと、`entries` に存在しない
+    /// 優先度 / FIN 記録のキーである。上限超過時はこの集合から古い順に破棄する。
+    terminal_keys: HashMap<u64, BTreeSet<(u64, u64)>>,
+}
+
+/// Track Alias の順序索引から最小のキーを取り出す
+///
+/// `sets` は `Open` または終端済みの順序索引である。集合が空になったら表から削除する。
+/// 最小のキーを取り出す処理は `BTreeSet::pop_first` により O(log n) で行う。
+fn pop_oldest_key(
+    sets: &mut HashMap<u64, BTreeSet<(u64, u64)>>,
+    track_alias: u64,
+) -> Option<SubgroupKey> {
+    let (sub_key, empty) = match sets.get_mut(&track_alias) {
+        Some(keys) => match keys.pop_first() {
+            Some(sub_key) => (sub_key, keys.is_empty()),
+            None => return None,
+        },
+        None => return None,
+    };
+    if empty {
+        sets.remove(&track_alias);
+    }
+    Some((track_alias, sub_key.0, sub_key.1))
 }
 
 impl SubgroupTracker {
@@ -189,50 +222,109 @@ impl SubgroupTracker {
         if count <= limit {
             return;
         }
-        self.prune_terminal(track_alias);
+        let mut excess = count - limit;
+        // まず終端済みキーを古い順に破棄する。3 つの表の全体を走査せず、順序索引の
+        // 最小要素を O(log n) で取り出す。
+        while excess > 0 {
+            let Some(key) = pop_oldest_key(&mut self.terminal_keys, track_alias) else {
+                break;
+            };
+            self.remove_tracked_key(key);
+            excess -= 1;
+        }
+        // 終端済みキーだけで上限内に収まらない場合は、Open のキーも古い順に破棄して
+        // 全件 Open でも保持量を有界にする。
+        while excess > 0 {
+            let Some(key) = pop_oldest_key(&mut self.open_keys, track_alias) else {
+                break;
+            };
+            self.remove_tracked_key(key);
+            excess -= 1;
+        }
     }
 
-    /// Track Alias の終端済みキーを 3 つの表からまとめて破棄する
+    /// キーを 3 つの表と順序索引から削除し、件数カウンタを減らす
     ///
-    /// 終端済みキーとは、`entries` の値が `Open` 以外のキーと、`entries` に存在しない
-    /// `priorities` / `fin_last_object_ids` のキーである。`Open` のキーは破棄しない。
-    /// 和集合の件数カウンタは、破棄したキー数だけ減らす。
-    fn prune_terminal(&mut self, track_alias: u64) {
-        let mut terminal: Vec<SubgroupKey> = Vec::new();
-        for (key, state) in &self.entries {
-            if key.0 == track_alias && !matches!(state, SubgroupStreamState::Open) {
-                terminal.push(*key);
+    /// 呼び出し側はキーが和集合に存在することを前提にする。順序索引からの削除も行うため、
+    /// 破棄直後に同じキーが再挿入されても古い順序索引が残らない。
+    fn remove_tracked_key(&mut self, key: SubgroupKey) {
+        self.entries.remove(&key);
+        self.priorities.remove(&key);
+        self.fin_last_object_ids.remove(&key);
+        let track_alias = key.0;
+        let sub_key = (key.1, key.2);
+        let open_empty = match self.open_keys.get_mut(&track_alias) {
+            Some(keys) => {
+                keys.remove(&sub_key);
+                keys.is_empty()
             }
+            None => false,
+        };
+        if open_empty {
+            self.open_keys.remove(&track_alias);
         }
-        for key in self.priorities.keys() {
-            if key.0 == track_alias && !self.entries.contains_key(key) {
-                terminal.push(*key);
+        let terminal_empty = match self.terminal_keys.get_mut(&track_alias) {
+            Some(keys) => {
+                keys.remove(&sub_key);
+                keys.is_empty()
             }
+            None => false,
+        };
+        if terminal_empty {
+            self.terminal_keys.remove(&track_alias);
         }
-        for key in self.fin_last_object_ids.keys() {
-            if key.0 == track_alias
-                && !self.entries.contains_key(key)
-                && !self.priorities.contains_key(key)
-            {
-                terminal.push(*key);
+        let remaining = self.counts.get(&track_alias).copied().unwrap_or(0);
+        debug_assert!(remaining > 0, "tracked key must be counted");
+        let remaining = remaining.saturating_sub(1);
+        if remaining == 0 {
+            self.counts.remove(&track_alias);
+        } else {
+            self.counts.insert(track_alias, remaining);
+        }
+    }
+
+    /// キーを `Open` として順序索引へ記録する
+    ///
+    /// 終端済みキーから再オープンする場合は、終端済みの集合から外して `Open` の集合へ移す。
+    fn mark_open(&mut self, key: SubgroupKey) {
+        let track_alias = key.0;
+        let sub_key = (key.1, key.2);
+        let terminal_empty = match self.terminal_keys.get_mut(&track_alias) {
+            Some(keys) => {
+                keys.remove(&sub_key);
+                keys.is_empty()
             }
+            None => false,
+        };
+        if terminal_empty {
+            self.terminal_keys.remove(&track_alias);
         }
-        for key in &terminal {
-            self.entries.remove(key);
-            self.priorities.remove(key);
-            self.fin_last_object_ids.remove(key);
-        }
-        if !terminal.is_empty() {
-            let removed = terminal.len();
-            let remaining = self.counts.get(&track_alias).copied().unwrap_or(0);
-            debug_assert!(remaining >= removed);
-            let remaining = remaining - removed;
-            if remaining == 0 {
-                self.counts.remove(&track_alias);
-            } else {
-                self.counts.insert(track_alias, remaining);
+        self.open_keys
+            .entry(track_alias)
+            .or_default()
+            .insert(sub_key);
+    }
+
+    /// キーを終端済みとして順序索引へ記録する
+    ///
+    /// `Open` の集合から外して終端済みの集合へ移す。既に終端済みなら何もしない。
+    fn mark_terminal(&mut self, key: SubgroupKey) {
+        let track_alias = key.0;
+        let sub_key = (key.1, key.2);
+        let open_empty = match self.open_keys.get_mut(&track_alias) {
+            Some(keys) => {
+                keys.remove(&sub_key);
+                keys.is_empty()
             }
+            None => false,
+        };
+        if open_empty {
+            self.open_keys.remove(&track_alias);
         }
+        self.terminal_keys
+            .entry(track_alias)
+            .or_default()
+            .insert(sub_key);
     }
 
     /// 新しい Subgroup ストリームのオープンを記録する
@@ -255,6 +347,7 @@ impl SubgroupTracker {
             Some(state) if state.can_reopen() => {
                 // 既存キーの状態だけを変えるため、追跡キー数は変わらない
                 self.entries.insert(key, SubgroupStreamState::Open);
+                self.mark_open(key);
                 self.enforce_limit(track_alias);
                 Ok(())
             }
@@ -268,6 +361,7 @@ impl SubgroupTracker {
                 // 状態エントリの無いキーでも、優先度 / FIN 記録があれば和集合には既にある
                 self.note_inserted_key(key);
                 self.entries.insert(key, SubgroupStreamState::Open);
+                self.mark_open(key);
                 self.enforce_limit(track_alias);
                 Ok(())
             }
@@ -312,6 +406,8 @@ impl SubgroupTracker {
         if let Some(state) = self.entries.get_mut(&key) {
             *state = SubgroupStreamState::ClosedFin;
         }
+        // FIN 済みのキーは終端済みとして扱う (状態エントリが無い FIN 記録も含む)
+        self.mark_terminal(key);
         self.enforce_limit(track_alias);
         Ok(())
     }
@@ -337,6 +433,7 @@ impl SubgroupTracker {
             && *state != SubgroupStreamState::ClosedFin
         {
             *state = SubgroupStreamState::Reset { reliable_size };
+            self.mark_terminal(key);
             // Open から終端状態へ変わったことで破棄できるキーが増える
             self.enforce_limit(track_alias);
         }
@@ -356,6 +453,7 @@ impl SubgroupTracker {
             && *state != SubgroupStreamState::ClosedFin
         {
             *state = SubgroupStreamState::StoppedByPeer;
+            self.mark_terminal(key);
             // Open から終端状態へ変わったことで破棄できるキーが増える
             self.enforce_limit(track_alias);
         }
@@ -391,6 +489,8 @@ impl SubgroupTracker {
             .retain(|(alias, _, _), _| *alias != track_alias);
         // alias 再利用時に以前の件数が残らないようカウンタも削除する
         self.counts.remove(&track_alias);
+        self.open_keys.remove(&track_alias);
+        self.terminal_keys.remove(&track_alias);
     }
 
     /// Subgroup の Publisher Priority を記録し、既存記録と不一致なら条件 1 として検出する
@@ -420,6 +520,11 @@ impl SubgroupTracker {
                 // 優先度だけを保持するキーは終端済みキーであり、新規なら和集合に加わる
                 self.note_inserted_key(key);
                 self.priorities.insert(key, publisher_priority);
+                // 状態エントリが Open のキーは Open のまま、それ以外 (終端済みの状態か
+                // 状態エントリなし) は終端済みキーとして順序索引へ記録する。
+                if !matches!(self.entries.get(&key), Some(SubgroupStreamState::Open)) {
+                    self.mark_terminal(key);
+                }
                 self.enforce_limit(track_alias);
                 Ok(())
             }
@@ -588,9 +693,12 @@ mod tests {
         assert_eq!(union_count(&tracker, 1), 1);
     }
 
-    /// Open のキーだけで上限を超える場合は破棄しないこと
+    /// Open のキーだけで上限を超える場合も古いキーから破棄して有界にすること
+    ///
+    /// 全件が Open のまま増え続けると、上限を超えても保持量が減らない。終端済みキーが
+    /// 無い場合は `(group_id, subgroup_id)` の小さい Open キーから破棄する。
     #[test]
-    fn prune_keeps_all_keys_when_every_key_is_open() {
+    fn open_keys_are_evicted_when_the_limit_is_exceeded() {
         let mut tracker = SubgroupTracker::new();
         for subgroup_id in 0..3 {
             tracker
@@ -599,8 +707,25 @@ mod tests {
         }
         assert_eq!(tracker.counts.get(&1).copied(), Some(3));
         tracker.enforce_limit_with(1, 1);
-        assert_eq!(tracker.counts.get(&1).copied(), Some(3));
-        assert_eq!(union_count(&tracker, 1), 3);
+        assert_eq!(
+            tracker.counts.get(&1).copied(),
+            Some(1),
+            "Open のキーだけでも上限に収まること"
+        );
+        assert_eq!(union_count(&tracker, 1), 1);
+        assert_eq!(tracker.get(1, 0, 0), None, "古い Open キーから破棄すること");
+        assert_eq!(tracker.get(1, 0, 1), None, "古い Open キーから破棄すること");
+        assert_eq!(
+            tracker.get(1, 0, 2),
+            Some(&SubgroupStreamState::Open),
+            "新しい Open キーを残すこと"
+        );
+        // 破棄された Open キーは未知キーとして再オープンできる
+        tracker.enforce_limit_with(1, 2);
+        tracker
+            .open(1, 0, 0)
+            .expect("破棄された Open キーは未知キーとして再オープンできること");
+        assert_eq!(tracker.get(1, 0, 0), Some(&SubgroupStreamState::Open));
     }
 
     /// 破棄されたキーは未知キーとして扱われること
@@ -672,6 +797,14 @@ mod tests {
         tracker.remove_track_alias(1);
 
         assert_eq!(tracker.counts.get(&1), None);
+        assert!(
+            !tracker.open_keys.contains_key(&1),
+            "alias 削除で Open の順序索引も消えること"
+        );
+        assert!(
+            !tracker.terminal_keys.contains_key(&1),
+            "alias 削除で終端済みの順序索引も消えること"
+        );
         assert_eq!(union_count(&tracker, 1), 0);
         assert_eq!(
             tracker.counts.get(&2).copied(),

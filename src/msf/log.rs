@@ -52,6 +52,28 @@ const MAX_TIMESTAMP_OFFSET_NS: u64 = 999_999_999;
 /// from 0 to 23."
 const MAX_FACILITY: u64 = 23;
 
+/// 1 つの Log Record が持てる Attribute の数の実装上限
+///
+/// draft-jennings-moq-log-04 §5.3 (Log Record) は Number of Attributes の上限を定めない。
+/// 入力由来の件数をそのまま `Vec<LogRecordAttribute>` にすると、空の key / value を並べる
+/// だけで 1 件あたり 2 バイトの入力が `String` 2 つと `Vec` の要素 (48 バイト以上) に
+/// 増幅される。Attribute はログの構造化データであり 1,024 件を超える実用例は無いため、
+/// 実装の防御的上限として 1,024 件を置き、超える payload は decode で拒否する。
+const MAX_LOG_ATTRIBUTES: u64 = 1_024;
+
+/// 1 つの Attribute の key / value の長さの実装上限 (バイト)
+///
+/// 仕様に上限は無い。1 つの Attribute の文字列を 16 KiB に抑えることで、少数の巨大な
+/// 文字列に起因する保持量の偏りを防ぐ。通常のログ属性 (識別子や短い値) には十分な余裕がある。
+const MAX_LOG_ATTRIBUTE_FIELD_BYTES: usize = 16 * 1024;
+
+/// 1 つの Log Record の Attribute の key / value の合計バイト数の実装上限
+///
+/// 件数と 1 件あたりの長さだけを制限すると、1,024 件 × 16 KiB × 2 で 32 MiB まで保持し得る。
+/// 保持する文字列の総量を 1 MiB に抑えることで、入力の長さに対する保持量の増幅を
+/// 定数倍 (要素の管理領域を除けばほぼ 1 倍) に収める。
+const MAX_LOG_ATTRIBUTE_TOTAL_BYTES: usize = 1024 * 1024;
+
 /// MOQLOG の severity level
 ///
 /// draft-jennings-moq-log-04 §5.1 (Track Naming) の Table 1。severity は 1 桁の ASCII
@@ -265,6 +287,10 @@ impl LogRecord {
     /// - Message / Attribute の key / value が UTF-8 でない:
     ///   [`MessageError::InvalidMsfPayload`]
     /// - 定義済みフィールドの途中で payload が終わる: [`MessageError::InvalidMsfPayload`]
+    /// - Attribute が `MAX_LOG_ATTRIBUTES` 件を超える、key / value が
+    ///   `MAX_LOG_ATTRIBUTE_FIELD_BYTES` バイトを超える、または合計が
+    ///   `MAX_LOG_ATTRIBUTE_TOTAL_BYTES` バイトを超える:
+    ///   [`MessageError::InvalidMsfPayload`]
     pub fn decode(buf: &[u8]) -> Result<Self, MessageError> {
         let mut pos = 0;
         let timestamp_offset = crate::msf::decode_payload_varint(buf, &mut pos)?;
@@ -277,12 +303,43 @@ impl LogRecord {
         let msg_id = decode_ascii_field(buf, &mut pos, "msg id")?;
         let message = decode_utf8_field(buf, &mut pos, "message")?;
         let attribute_count = crate::msf::decode_payload_varint(buf, &mut pos)?;
+        // 件数の上限は Attribute を 1 件も読む前に判定する。入力長を超える件数でも
+        // ループを回さずに拒否でき、管理領域の増幅を防げる。
+        if attribute_count > MAX_LOG_ATTRIBUTES {
+            return Err(MessageError::InvalidMsfPayload(format!(
+                "log record has too many attributes (limit {MAX_LOG_ATTRIBUTES})"
+            )));
+        }
         // Number of Attributes は入力由来の u64 であり、極端に大きい値でも入力長までしか
         // 読み進められないため、Vec の事前確保は行わない (破損入力による過大な確保を防ぐ)。
         let mut attributes = Vec::new();
+        let mut total_bytes: usize = 0;
         for _ in 0..attribute_count {
-            let key = decode_utf8_field(buf, &mut pos, "attribute key")?;
-            let value = decode_utf8_field(buf, &mut pos, "attribute value")?;
+            let key = decode_utf8_field_limited(
+                buf,
+                &mut pos,
+                "attribute key",
+                MAX_LOG_ATTRIBUTE_FIELD_BYTES,
+            )?;
+            let value = decode_utf8_field_limited(
+                buf,
+                &mut pos,
+                "attribute value",
+                MAX_LOG_ATTRIBUTE_FIELD_BYTES,
+            )?;
+            total_bytes = total_bytes
+                .checked_add(key.len())
+                .and_then(|total| total.checked_add(value.len()))
+                .ok_or_else(|| {
+                    MessageError::InvalidMsfPayload(
+                        "log record attribute total length overflowed usize".to_string(),
+                    )
+                })?;
+            if total_bytes > MAX_LOG_ATTRIBUTE_TOTAL_BYTES {
+                return Err(MessageError::InvalidMsfPayload(format!(
+                    "log record attributes exceed {MAX_LOG_ATTRIBUTE_TOTAL_BYTES} bytes"
+                )));
+            }
             attributes.push(LogRecordAttribute { key, value });
         }
         Ok(Self {
@@ -352,6 +409,27 @@ fn decode_utf8_field(
     field: &'static str,
 ) -> Result<String, MessageError> {
     let bytes = crate::msf::decode_length_prefixed_bytes(buf, pos)?;
+    core::str::from_utf8(bytes)
+        .map(|text| text.to_string())
+        .map_err(|_| MessageError::InvalidMsfPayload(format!("{field} MUST be valid UTF-8")))
+}
+
+/// 長さの上限を設けて length-prefixed の UTF-8 文字列フィールドを読み出す
+///
+/// `String` へ複製する前に長さを判定し、上限を超える入力で管理領域を含む保持量が
+/// 増えないようにする。UTF-8 の検証は上限判定の後で行う (長すぎる入力は複製せずに拒否する)。
+fn decode_utf8_field_limited(
+    buf: &[u8],
+    pos: &mut usize,
+    field: &'static str,
+    max_bytes: usize,
+) -> Result<String, MessageError> {
+    let bytes = crate::msf::decode_length_prefixed_bytes(buf, pos)?;
+    if bytes.len() > max_bytes {
+        return Err(MessageError::InvalidMsfPayload(format!(
+            "{field} exceeds {max_bytes} bytes"
+        )));
+    }
     core::str::from_utf8(bytes)
         .map(|text| text.to_string())
         .map_err(|_| MessageError::InvalidMsfPayload(format!("{field} MUST be valid UTF-8")))

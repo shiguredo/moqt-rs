@@ -12,7 +12,8 @@
 //! > the sender waits for flow control to send the message.
 //!
 //! この節の "buffer it briefly" を実装するためのバッファである。無制限に保持すると
-//! メモリを圧迫するため、per-stream / per-session のバイト上限とタイムアウトを備える。
+//! メモリを圧迫するため、per-stream / per-session のバイト上限とタイムアウト、entry 数の
+//! 上限 ([`MAX_PENDING_SUBGROUP_ENTRIES`]) を備える。
 //! 上限を超えた entry のチャンクはその場で捨てる。保持したままにすると、破棄したはずの
 //! バイトが session の集計に残り、無関係な stream を巻き添えで上限超過させる。
 //!
@@ -52,10 +53,11 @@
 //!
 //! 根拠の節番号・規則はドラフト由来であり、将来の改訂で変わる可能性がある。
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 use core::mem;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 
 /// [`PendingSubgroupBuffer`] の設定
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +92,18 @@ pub const DEFAULT_PENDING_SUBGROUP_BUFFER_OPTIONS: PendingSubgroupBufferOptions 
         per_session_max_bytes: 16 << 20,
         timeout_us: 5_000_000,
     };
+
+/// バッファが同時に保持する entry の数の実装上限
+///
+/// バイト上限はチャンクの合計だけを制限し、チャンクを 1 つも持たない entry の管理領域は
+/// 制限しない。Track Alias 未確立の stream が増え続けると entry 数が無制限に増えるため、
+/// 実装の防御的上限として 4,096 件を置く。1 entry の管理領域は 100 バイト程度であり、
+/// 上限時の保持量は 1 MiB 未満に収まる。同時に Track Alias の確立を待つ stream 数として
+/// 4,096 は十分に大きい。
+///
+/// 上限を超えたら最も古く追加した entry を削除する。削除された entry の識別子は未知の
+/// 識別子として扱われ、`take_ready_for` は `None`、`remove` は no-op になる。
+pub const MAX_PENDING_SUBGROUP_ENTRIES: usize = 4_096;
 
 /// entry を引き取る理由
 ///
@@ -187,10 +201,15 @@ impl PendingEntry {
 /// [`PendingSubgroupBuffer::take_ready_for`] はバッファ全体で 1 つの entry を返すため、
 /// 1 つの待ち手だけが使う場合の API である。
 pub struct PendingSubgroupBuffer {
-    /// 識別子から entry を引く表
-    entries: HashMap<PendingSubgroupEntryId, PendingEntry>,
-    /// Track Alias から entry の識別子を引く表 (追加順)
-    entries_by_alias: HashMap<u64, Vec<PendingSubgroupEntryId>>,
+    /// 識別子から entry を引く表 (識別子の昇順 = 追加順)
+    ///
+    /// 識別子は追加のたびに単調に増えるため、最小の識別子が最も古い entry になる。
+    /// 上限超過時に最も古い entry を O(log n) で取り除くために `BTreeMap` を使う。
+    entries: BTreeMap<PendingSubgroupEntryId, PendingEntry>,
+    /// Track Alias から entry の識別子を引く表
+    ///
+    /// 削除を O(1) にするため `HashSet` を使う。反復順序は API に現れない。
+    entries_by_alias: HashMap<u64, HashSet<PendingSubgroupEntryId>>,
     /// 次に払い出す識別子
     next_id: u64,
     /// 保持しているチャンクの合計バイト数
@@ -203,7 +222,7 @@ impl PendingSubgroupBuffer {
     /// 設定を指定してバッファを作る
     pub fn new(options: PendingSubgroupBufferOptions) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
             entries_by_alias: HashMap::new(),
             next_id: 0,
             total_bytes: 0,
@@ -227,7 +246,15 @@ impl PendingSubgroupBuffer {
         // ずれないよう、同じ識別子の entry が残っていれば先に削除する
         self.next_id = self.next_id.saturating_add(1);
         if self.entries.contains_key(&id) {
-            self.remove(id);
+            self.remove_entry(id);
+        }
+        // entry 数の上限を超える前に、最も古い識別子の entry を削除する。
+        // チャンクの集計も削除した entry の分だけ減らす。
+        while self.entries.len() >= MAX_PENDING_SUBGROUP_ENTRIES {
+            let Some((&oldest, _)) = self.entries.first_key_value() else {
+                break;
+            };
+            self.remove_entry(oldest);
         }
         let entry = PendingEntry {
             track_alias,
@@ -242,7 +269,7 @@ impl PendingSubgroupBuffer {
         self.entries_by_alias
             .entry(track_alias)
             .or_default()
-            .push(id);
+            .insert(id);
         id
     }
 
@@ -348,7 +375,9 @@ impl PendingSubgroupBuffer {
         let Some(ids) = self.entries_by_alias.get(&track_alias) else {
             return;
         };
-        for id in ids.clone() {
+        // 反復中に entries を可変参照しないよう、識別子の一覧を取り出してから更新する
+        let ids: Vec<PendingSubgroupEntryId> = ids.iter().copied().collect();
+        for id in ids {
             if let Some(entry) = self.entries.get_mut(&id)
                 && entry.reason.is_none()
             {
@@ -430,19 +459,24 @@ impl PendingSubgroupBuffer {
     /// 所有者は [`PendingSubgroupBuffer::take_ready_for`] または
     /// [`PendingSubgroupBuffer::take_ready_for`] で引き取ったあと、必ずこれを呼ぶこと。
     pub fn remove(&mut self, id: PendingSubgroupEntryId) {
+        self.remove_entry(id);
+    }
+
+    /// entry を削除し、チャンクの集計と alias の一覧を更新する
+    ///
+    /// 未登録または削除済みの識別子に対する呼び出しは no-op。
+    fn remove_entry(&mut self, id: PendingSubgroupEntryId) {
         let Some(entry) = self.entries.remove(&id) else {
             return;
         };
         self.total_bytes = self.total_bytes.saturating_sub(entry.total_bytes);
         // alias の一覧からも外す。空になった一覧は表から消す
-        let empty = {
-            let Some(ids) = self.entries_by_alias.get_mut(&entry.track_alias) else {
-                return;
-            };
-            if let Some(position) = ids.iter().position(|candidate| *candidate == id) {
-                ids.remove(position);
+        let empty = match self.entries_by_alias.get_mut(&entry.track_alias) {
+            Some(ids) => {
+                ids.remove(&id);
+                ids.is_empty()
             }
-            ids.is_empty()
+            None => false,
         };
         if empty {
             self.entries_by_alias.remove(&entry.track_alias);
@@ -479,7 +513,7 @@ impl PendingSubgroupBuffer {
 impl fmt::Debug for PendingSubgroupBuffer {
     /// チャンクの中身は出さず、entry ごとのバイト数と状態だけを出す
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        struct Entries<'a>(&'a HashMap<PendingSubgroupEntryId, PendingEntry>);
+        struct Entries<'a>(&'a BTreeMap<PendingSubgroupEntryId, PendingEntry>);
 
         impl fmt::Debug for Entries<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

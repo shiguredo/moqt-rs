@@ -11,8 +11,8 @@ use super::fetch::{
 use super::subgroup::{SubgroupHeader, SubgroupIdMode, SubgroupObject};
 use crate::decode_buffer::DecodeBuffer;
 use crate::{error::MessageError, object_properties::ObjectProperties};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use hashbrown::HashMap;
 
 /// デコード済み Subgroup オブジェクトの情報
 ///
@@ -503,7 +503,77 @@ struct FetchActualObjectState {
 #[derive(Debug, Clone, Default)]
 struct FetchValidationState {
     last_object: Option<FetchActualObjectState>,
-    subgroup_priorities: HashMap<(u64, u64), u8>,
+    subgroup_priorities: SubgroupPriorityTracker,
+}
+
+/// FETCH 応答で追跡する (Group ID, Subgroup ID) の数の実装上限
+///
+/// draft-ietf-moq-transport-23 §12.1 (Malformed Tracks) 条件 1 の検出には、同じ
+/// Subgroup の Publisher Priority を前回値と比較する必要がある。1 つの Group に含まれる
+/// Subgroup 数は実用上数十〜数百であり、4,096 件 (キー 16 バイト + 値 1 バイト +
+/// 索引の管理領域で約 150 KiB) を超える正当な応答は想定しにくい。上限を超えたら最も古く
+/// 挿入した Subgroup の記録を破棄し、記録量を有界にする。破棄した Subgroup の Priority
+/// 変化は検出できない (検出漏れに倒す known limitation)。
+const MAX_TRACKED_FETCH_SUBGROUPS: usize = 4_096;
+
+/// Subgroup ごとの Publisher Priority を保持する有界な表
+///
+/// Group が前進したときは過去 Group の記録を削除する。Group 内の Subgroup 数が上限を
+/// 超えたときは、最も古く挿入した記録から破棄する。どちらも `BTreeMap` の範囲削除と
+/// `VecDeque` の先頭削除で行い、表全体の走査を避ける。
+#[derive(Debug, Clone, Default)]
+struct SubgroupPriorityTracker {
+    /// (Group ID, Subgroup ID) ごとの Publisher Priority
+    priorities: BTreeMap<(u64, u64), u8>,
+    /// 挿入順のキー (上限超過時に古い記録から破棄するため)
+    ///
+    /// Group の prune で `priorities` から消えたキーも残るため、上限超過時と prune 時に
+    /// 存在しないキーを詰める。
+    insertion_order: VecDeque<(u64, u64)>,
+}
+
+impl SubgroupPriorityTracker {
+    /// キーの記録済み Priority を返す
+    fn get(&self, key: &(u64, u64)) -> Option<u8> {
+        self.priorities.get(key).copied()
+    }
+
+    /// キーの Priority を記録する (既存キーは値だけを更新する)
+    fn insert(&mut self, key: (u64, u64), publisher_priority: u8) {
+        if let Some(existing) = self.priorities.get_mut(&key) {
+            *existing = publisher_priority;
+            return;
+        }
+        self.priorities.insert(key, publisher_priority);
+        self.insertion_order.push_back(key);
+        // 上限を超えた分だけ古い記録を捨てる。insert のたびに 1 件だけ超えるため、
+        // 通常はこのループが 1 回で終わる。
+        while self.priorities.len() > MAX_TRACKED_FETCH_SUBGROUPS {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            self.priorities.remove(&oldest);
+        }
+    }
+
+    /// 現在の Group より過去の Group の記録を削除する
+    ///
+    /// `ascending` が真なら `current_group` 未満、偽なら `current_group` 超過の Group を
+    /// 削除する。Group は要求順に送られ再出現しないため (draft-ietf-moq-transport-23
+    /// §3.2.1 (Fetch Object Delivery))、過去 Group の記録は安全に削除できる。
+    fn prune_past_groups(&mut self, ascending: bool, current_group: u64) {
+        if ascending {
+            // current_group 未満の group を削除する
+            let kept = self.priorities.split_off(&(current_group, 0));
+            self.priorities = kept;
+        } else if current_group < u64::MAX {
+            // current_group 超過の group を削除する
+            let _removed = self.priorities.split_off(&(current_group + 1, 0));
+        }
+        let priorities = &self.priorities;
+        self.insertion_order
+            .retain(|key| priorities.contains_key(key));
+    }
 }
 
 const FETCH_GROUP_ORDER_ASCENDING: u8 = 0x01;
@@ -611,17 +681,9 @@ impl FetchStreamDecoder {
     /// group は要求順で送られるため過去 group が再出現することはなく、
     /// per-group エントリを安全に削除できる。
     fn prune_past_group_state(&mut self, ascending: bool, current_group: u64) {
-        if ascending {
-            // current_group 未満の group を削除
-            self.validation
-                .subgroup_priorities
-                .retain(|&(g, _), _| g >= current_group);
-        } else {
-            // current_group 超過の group を削除
-            self.validation
-                .subgroup_priorities
-                .retain(|&(g, _), _| g <= current_group);
-        }
+        self.validation
+            .subgroup_priorities
+            .prune_past_groups(ascending, current_group);
     }
 
     /// バッファにデータを追加する
@@ -1092,7 +1154,7 @@ impl FetchStreamDecoder {
         if !obj.is_datagram_origin {
             let key = (obj.group_id, obj.subgroup_id);
             if let Some(previous_priority) = self.validation.subgroup_priorities.get(&key)
-                && *previous_priority != obj.publisher_priority
+                && previous_priority != obj.publisher_priority
             {
                 return Err(MessageError::MalformedTrack(
                     "publisher priority changed within the same subgroup in a FETCH response",
@@ -1270,5 +1332,107 @@ mod tests {
         let mut decoder = SubgroupStreamDecoder::new();
         decode_header(&mut decoder, SubgroupIdMode::FirstObjectId);
         assert_eq!(decoder.resolved_subgroup_id(), None);
+    }
+
+    /// Group が前進したとき過去 Group の Priority 記録だけを削除すること
+    ///
+    /// 昇順では現在 Group 未満、降順では現在 Group 超過の記録を削除し、現在 Group の
+    /// 記録と挿入順の索引を残す。
+    #[test]
+    fn subgroup_priority_tracker_prunes_past_groups() {
+        let mut tracker = SubgroupPriorityTracker::default();
+        tracker.insert((1, 0), 10);
+        tracker.insert((2, 0), 20);
+        tracker.insert((1, 1), 30);
+
+        tracker.prune_past_groups(true, 2);
+        assert_eq!(
+            tracker.get(&(1, 0)),
+            None,
+            "昇順では現在 Group 未満の記録を削除すること"
+        );
+        assert_eq!(
+            tracker.get(&(1, 1)),
+            None,
+            "昇順では同じ過去 Group の別 Subgroup も削除すること"
+        );
+        assert_eq!(
+            tracker.get(&(2, 0)),
+            Some(20),
+            "現在 Group の記録を残すこと"
+        );
+        assert_eq!(
+            tracker.insertion_order.len(),
+            1,
+            "削除したキーを挿入順の索引からも外すこと"
+        );
+
+        let mut tracker = SubgroupPriorityTracker::default();
+        tracker.insert((3, 0), 10);
+        tracker.insert((2, 0), 20);
+        tracker.insert((1, 0), 30);
+        tracker.prune_past_groups(false, 2);
+        assert_eq!(
+            tracker.get(&(3, 0)),
+            None,
+            "降順では現在 Group 超過の記録を削除すること"
+        );
+        assert_eq!(
+            tracker.get(&(2, 0)),
+            Some(20),
+            "現在 Group の記録を残すこと"
+        );
+        assert_eq!(
+            tracker.get(&(1, 0)),
+            Some(30),
+            "未到達の過去 Group の記録を残すこと"
+        );
+    }
+
+    /// 単一 Group でも Subgroup の Priority 記録が上限に収まること
+    ///
+    /// 上限を超えたら最も古く挿入した記録から破棄し、既存キーの更新では件数も
+    /// 挿入順も増やさない。
+    #[test]
+    fn subgroup_priority_tracker_is_bounded() {
+        let mut tracker = SubgroupPriorityTracker::default();
+        let total = MAX_TRACKED_FETCH_SUBGROUPS as u64 + 10;
+        for subgroup_id in 0..total {
+            tracker.insert((0, subgroup_id), 7);
+        }
+        assert_eq!(
+            tracker.priorities.len(),
+            MAX_TRACKED_FETCH_SUBGROUPS,
+            "記録数は上限に収まること"
+        );
+        assert_eq!(tracker.get(&(0, 0)), None, "古い記録から破棄すること");
+        assert_eq!(tracker.get(&(0, 9)), None, "古い記録から破棄すること");
+        assert_eq!(
+            tracker.get(&(0, 10)),
+            Some(7),
+            "上限内の新しい記録を残すこと"
+        );
+        assert_eq!(
+            tracker.get(&(0, total - 1)),
+            Some(7),
+            "最後に挿入した記録を残すこと"
+        );
+
+        tracker.insert((0, 10), 9);
+        assert_eq!(
+            tracker.get(&(0, 10)),
+            Some(9),
+            "既存キーは値だけを更新すること"
+        );
+        assert_eq!(
+            tracker.priorities.len(),
+            MAX_TRACKED_FETCH_SUBGROUPS,
+            "既存キーの更新で件数が増えないこと"
+        );
+        assert_eq!(
+            tracker.insertion_order.len(),
+            MAX_TRACKED_FETCH_SUBGROUPS,
+            "挿入順の索引も上限に収まること"
+        );
     }
 }

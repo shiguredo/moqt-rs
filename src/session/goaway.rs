@@ -82,6 +82,10 @@ impl Session {
     // ─── クエリ API ─────────────────────────────────────────
 
     /// GOAWAY sender 側の drain blocker snapshot
+    ///
+    /// 呼び出し側が個々の blocker を確認するための一覧である。各一覧の順序は保証しない
+    /// (内部の表の反復順になる)。tick のたびに呼ばれる [`Session::goaway_drain_ready`] は
+    /// 一覧を作らずに直接判定する (Vec 化を避ける)。
     pub fn goaway_drain_snapshot(&self) -> GoawayDrainSnapshot {
         let mut snapshot = GoawayDrainSnapshot::default();
         snapshot
@@ -109,15 +113,26 @@ impl Session {
                     (!super::track_status::is_track_status_discardable(ts)).then_some(request_id)
                 }),
         );
-        snapshot.blocking_subscription_request_ids.sort_unstable();
-        snapshot.blocking_fetch_request_ids.sort_unstable();
-        snapshot.blocking_track_status_request_ids.sort_unstable();
         snapshot
     }
 
     /// GOAWAY sender 側の drain が完了しているか
+    ///
+    /// blocker の一覧 (`GoawayDrainSnapshot`) を作らず、各表を直接走査して判定する。
+    /// tick から毎回呼ばれるため、Vec の確保とソートを行わない。
     pub fn goaway_drain_ready(&self) -> bool {
-        self.goaway_drain_snapshot().ready()
+        !self
+            .subscriptions
+            .values()
+            .any(|subscription| !subscription.cleanup_ready())
+            && !self
+                .fetches
+                .keys()
+                .any(|request_id| self.fetch_cleanup_ready(*request_id) == Some(false))
+            && !self
+                .track_status_requests
+                .values()
+                .any(|entry| !super::track_status::is_track_status_discardable(entry))
     }
 
     /// peer から受信した GOAWAY の情報を返す

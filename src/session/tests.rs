@@ -1,6 +1,9 @@
 use super::auth_token_cache::AuthTokenCache;
 use super::core::Session;
-use super::request_id::{RequestIdGenerator, RequestIdTracker};
+use super::request_id::{
+    BoundedRequestIdSet, MAX_TRACKED_REQUEST_ID_GAPS, MAX_TRACKED_REQUEST_IDS, RequestIdGenerator,
+    RequestIdTracker,
+};
 use super::subscription::validation::extract_paused_state;
 use super::types::*;
 use alloc::vec;
@@ -880,46 +883,111 @@ fn datagram_tracking_evicts_oldest_group_over_subscription_cap() {
     );
 }
 
-/// RequestIdTracker は未到達 Request ID の保持数に上限を設けない
+/// RequestIdTracker は飛び ID の保持数を上限に収め、前縁に近い ID の重複検出を維持する
 ///
 /// draft-ietf-moq-transport-23 §6.4.2.1 (Request ID) が INVALID_REQUEST_ID でのセッション
-/// 終了を MUST とするのは parity 違反と重複の 2 条件だけである。前縁より先の Request ID を
-/// 大量に受け取っても受理し、前縁が埋まったら吸収して重複判定を維持する。
+/// 終了を MUST とするのは parity 違反と重複の 2 条件だけである。上限超過時もセッションを
+/// 閉じず、最も遠い index の記録だけを捨てる。前縁に近い index は残るため、前縁が埋まった
+/// ときに連続分を吸収でき、重複判定も維持される。
 #[test]
-fn peer_request_tracker_accepts_unbounded_out_of_order_ids() {
-    // 旧実装の上限 (1024) を大きく超える 4096 件を、front を確定させず受理する
-    const COUNT: u64 = 4096;
+fn peer_request_tracker_bounds_out_of_order_ids_and_detects_duplicates() {
+    const CAP: u64 = MAX_TRACKED_REQUEST_ID_GAPS as u64;
+    // 上限を超える数の飛び ID を、front を確定させずに受理する
+    let total = CAP + 64;
     let mut tracker = RequestIdTracker::new(Role::Client);
-    for i in 1..=COUNT {
+    for i in 1..=total {
         tracker
             .accept(i * 2)
-            .expect("上限を設けず未到達 request_id を受理すること");
+            .expect("上限を超えても未到達 request_id は受理されること");
     }
-    assert_eq!(tracker.seen_count(), COUNT as usize);
+    assert_eq!(
+        tracker.tracked_gap_count(),
+        MAX_TRACKED_REQUEST_ID_GAPS,
+        "飛び ID の保持数は上限に収まること"
+    );
+    assert_eq!(
+        tracker.seen_count(),
+        total as usize,
+        "上限超過で記録を捨てても累計受理数は維持されること"
+    );
 
-    // 同じ id の再受信は重複として拒否される (保持しているため検出できる)
+    // 前縁に近い id (index 1) は残っており、再受信を重複として拒否する
     let err = tracker
-        .accept(COUNT * 2)
-        .expect_err("保持済み id の再受信は重複として拒否されること");
+        .accept(2)
+        .expect_err("保持している id の再受信は重複として拒否されること");
     assert_eq!(err.code, SESSION_INVALID_REQUEST_ID);
+
+    // 最も遠い id は上限超過で記録が捨てられており、再受信は新しい受理になる
+    tracker
+        .accept(total * 2)
+        .expect("記録を捨てた id の再受信は未記録として受理されること");
+    assert_eq!(
+        tracker.seen_count(),
+        total as usize + 1,
+        "捨てた id の再受信は累計受理数に数えること"
+    );
 
     // parity 違反は従来どおり拒否される
     let err = tracker.accept(1).expect_err("parity 違反は拒否されること");
     assert_eq!(err.code, SESSION_INVALID_REQUEST_ID);
 
-    // id=0 の受理で front が確定し above が全件吸収され、累計受理数は維持される
+    // id=0 の受理で front が確定し、残っている連続分を吸収する
     tracker.accept(0).expect("front 確定の受理に成功すること");
-    assert_eq!(tracker.seen_count(), COUNT as usize + 1);
+    assert_eq!(
+        tracker.tracked_gap_count(),
+        0,
+        "前縁から連続する保持分は吸収されること"
+    );
+    assert_eq!(
+        tracker.seen_count(),
+        total as usize + 2,
+        "吸収しても累計受理数は維持されること"
+    );
 
-    // 吸収後も重複判定は変わらない
+    // 吸収後は前縁以下の id が重複として拒否される
     let err = tracker
         .accept(2)
         .expect_err("吸収済み id の再受信は重複として拒否されること");
     assert_eq!(err.code, SESSION_INVALID_REQUEST_ID);
     // 前縁より先の新しい id は受理できる
     tracker
-        .accept((COUNT + 1) * 2)
-        .expect("新しい未到達 id は受理されること");
+        .accept((CAP + 1) * 2)
+        .expect("前縁より先の新しい id は受理されること");
+}
+
+/// セッション寿命まで保持する Request ID 集合は古い id から捨てて有界に保つ
+///
+/// 終端済み / 拒否済み request の遅延通知を吸収する集合が増え続けないことを確認する。
+/// 新しい id ほど遅延通知が届く可能性が高いため、上限超過時は小さい id から捨てる。
+#[test]
+fn bounded_request_id_set_evicts_the_oldest_ids() {
+    let mut set = BoundedRequestIdSet::new();
+    let total = MAX_TRACKED_REQUEST_IDS as u64 + 10;
+    for id in 0..total {
+        set.insert(id);
+    }
+    assert_eq!(
+        set.len(),
+        MAX_TRACKED_REQUEST_IDS,
+        "保持件数は上限に収まること"
+    );
+    assert!(!set.contains(&0), "最も古い id は上限超過で捨てられること");
+    assert!(
+        !set.contains(&9),
+        "上限を超えた分の古い id は捨てられること"
+    );
+    assert!(set.contains(&10), "上限内の新しい id は残ること");
+    assert!(set.contains(&(total - 1)), "最後に追加した id は残ること");
+    assert!(set.remove(&10), "記録済みの id は削除できること");
+    assert!(!set.remove(&10), "削除済みの id は二重に削除できないこと");
+    assert!(!set.contains(&10), "削除した id は引けないこと");
+    // 同じ id の再挿入は件数を増やさない
+    set.insert(total - 1);
+    assert_eq!(
+        set.len(),
+        MAX_TRACKED_REQUEST_IDS - 1,
+        "重複挿入で件数が増えないこと"
+    );
 }
 
 /// 購読索引の登録・削除ヘルパの契約を検証する

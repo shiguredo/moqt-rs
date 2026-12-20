@@ -52,7 +52,7 @@ use crate::stream::SETUP_STREAM_TYPE;
 
 use super::auth_token_cache::AuthTokenCache;
 use super::data::{IncomingDataStream, OutgoingDataStream, TerminatedOutgoingSubgroup};
-use super::request_id::{RequestIdGenerator, RequestIdTracker};
+use super::request_id::{BoundedRequestIdSet, RequestIdGenerator, RequestIdTracker};
 use super::subscription::dispatch::SubscriptionOkResponse;
 use super::types::{
     DataStreamId, DeadlineTimer, Fetch, NamespaceRequestState, NamespaceSubscription,
@@ -349,22 +349,23 @@ pub(super) struct GoawayState {
     ///
     /// 送信済み判定 (再送の拒否) に加え、遅延して届く data stream を破棄対象として扱う
     /// 判定 (`Session::tolerates_late_data_stream`) にも使う。後者の用途では peer の close
-    /// 通知後も必要になるため、request の破棄時にあわせて除去しない (request 数に比例する
-    /// 有界の集合であり、セッション寿命まで保持する)。
+    /// 通知後も必要になるため、request の破棄時にあわせて除去しない (セッション寿命まで
+    /// 保持するが、`MAX_TRACKED_REQUEST_IDS` で件数を抑え、上限超過時は古い id から捨てる)。
     ///
     /// 遅延 data stream の許容は「GOAWAY を送った request」全体に及び、GOAWAY の deadline
     /// 満了以外の理由で `Terminated` になった request も含む。どの理由であっても、reset を
     /// 観測する前に peer が開いた stream は正当に届くため、個別に区別しない
     /// (`RequestKind` ごとの終端理由は `TerminationReason` としてアプリへ通知される)。
-    pub(super) request_stream_sent: HashSet<u64>,
+    pub(super) request_stream_sent: BoundedRequestIdSet,
     /// 自側が request stream 上の GOAWAY を受信した request id
     ///
     /// draft-ietf-moq-transport-23 §9.2 (GOAWAY): "The endpoint MUST close the session with
     /// UNEXPECTED_MESSAGE (Section 12.2) if it receives more than one GOAWAY on the control
     /// stream or on a single request stream." の重複判定に使う。request の sender / receiver を
     /// 判定できなかった場合も、受理した GOAWAY の記録として残す (2 回目は重複として閉じる)。
-    /// request 数に比例する有界の集合であり、セッション寿命まで保持する。
-    pub(super) request_stream_received: HashSet<u64>,
+    /// セッション寿命まで保持するが、`MAX_TRACKED_REQUEST_IDS` で件数を抑え、上限超過時は
+    /// 古い id から捨てる。
+    pub(super) request_stream_received: BoundedRequestIdSet,
     pub(super) peer: Option<PeerGoawayInfo>,
     pub(super) local_deadline_ms: Option<u64>,
     pub(super) local_pending_timeout_ms: Option<u64>,
@@ -590,8 +591,10 @@ pub struct Session {
     /// 抑止する必要はない。
     ///
     /// 記録はセッション終了まで保持するため、id 数はセッション中に終端した request 数に
-    /// 比例する。`forget_*` で state を破棄した後の遅延 close も吸収できる。
-    pub(super) terminated_request_streams: HashSet<u64>,
+    /// 比例する。`forget_*` で state を破棄した後の遅延 close も吸収できる。件数は
+    /// `MAX_TRACKED_REQUEST_IDS` で抑え、上限超過時は古い id から捨てる
+    /// ([`BoundedRequestIdSet`] 参照)。
+    pub(super) terminated_request_streams: BoundedRequestIdSet,
     /// REQUEST_ERROR で拒否した、peer のクローズ通知前に状態を破棄した、または drain 中の
     /// malformed 終端で request stream を残したまま終端した request id の集合 (`request_streams`
     /// 未登録のものと、drain 中の malformed 終端で登録したものを含む)
@@ -634,7 +637,7 @@ pub struct Session {
     /// 残り、セッション終了まで保持される (いずれも malformed 異常系でのみ発生する)。
     /// サイズは「拒否後・破棄済みのうち未クローズの id 数」と「drain 中の malformed 終端を
     /// 経て close 済みの id 数」の合計に比例する (`terminate_malformed_track` 参照)。
-    pub(super) rejected_request_ids: HashSet<u64>,
+    pub(super) rejected_request_ids: BoundedRequestIdSet,
     /// 自側が responder の request で peer の FIN を受信済みの request id の集合
     ///
     /// draft-ietf-moq-transport-23 §6.4.2.2 (Graceful Request Stream Closure): "A FIN only
@@ -886,14 +889,14 @@ impl Session {
             peer_subgroups: SubgroupTracker::new(),
             my_subgroups: SubgroupTracker::new(),
             request_streams: HashMap::new(),
-            terminated_request_streams: HashSet::new(),
-            rejected_request_ids: HashSet::new(),
+            terminated_request_streams: BoundedRequestIdSet::new(),
+            rejected_request_ids: BoundedRequestIdSet::new(),
             peer_fin_received: HashSet::new(),
             local_fin_sent: HashSet::new(),
             goaway: GoawayState {
                 local_sent: false,
-                request_stream_sent: HashSet::new(),
-                request_stream_received: HashSet::new(),
+                request_stream_sent: BoundedRequestIdSet::new(),
+                request_stream_received: BoundedRequestIdSet::new(),
                 peer: None,
                 local_deadline_ms: None,
                 local_pending_timeout_ms: None,

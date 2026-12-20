@@ -13,9 +13,10 @@
 //!
 //! Sans I/O である。現在時刻は [`MediaCache::tick`](crate::fetch_cache::MediaCache::tick) で呼び出し側から渡す。
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 use hashbrown::HashMap;
 
@@ -113,25 +114,22 @@ pub enum FetchPlan<'a> {
 }
 
 /// 1 つの Group の保持内容
+///
+/// Group の保持期限は最初の Object を保持した時刻から測るため、その時刻は
+/// [`MediaCache::expirations`] の索引が持つ (ここでは重複して保持しない)。
 #[derive(Debug)]
 struct GroupCache {
-    /// この Group の最初の Object を保持した時刻 (ミリ秒)
-    ///
-    /// Group 単位で evict するため、Group の保持期限はここから測る。最後の Object の
-    /// 保持時刻から測ると、Group の先頭の Object が自身の `MAX_CACHE_DURATION` を超えて
-    /// 配られる (draft-ietf-moq-transport-23 §10.3 (MAX CACHE DURATION))。最初の Object
-    /// から測れば、Group 内のどの Object も自身の保持から窓を超えて配られない。後続の
-    /// Object は窓より早く evict され得るが、同節は配布できる上限だけを定めるため許容される。
-    first_retained_at_ms: u64,
     /// Object ID ごとの保持 Object (Object ID の昇順)
     objects: BTreeMap<u64, CachedObject>,
 }
 
-/// 1 つの track の保持内容
+/// 1 つの track の publish 実績
+///
+/// evict で Group が無くなっても、publish 実績 (Largest Object / 最初に publish した
+/// Location / 最後に evict した Location) は FETCH 応答の判断に必要であるため保持する。
+/// Group の保持内容だけを [`MediaCache::active_groups`] から消す (空 track の削除)。
 #[derive(Debug, Default)]
-struct TrackCache {
-    /// Group ID ごとの保持内容 (Group ID の昇順)
-    groups: BTreeMap<u64, GroupCache>,
+struct TrackMetadata {
     /// publish 済みの Largest Object
     ///
     /// evict 後も保持する。FETCH の End Location の決定と、要求 range 全体が evict 済みの
@@ -205,11 +203,30 @@ pub struct MediaCache {
     duration_ms: u64,
     /// 呼び出し側から渡された現在時刻 (単調増加ミリ秒)
     now_ms: u64,
-    /// namespace ごとの track の保持内容
+    /// namespace / track 名から track ID を引く表
     ///
     /// namespace で分けてから track 名で引く。参照 (`&TrackNamespace` / `&[u8]`) で
     /// 引けるようにするため、`(TrackNamespace, Vec<u8>)` を 1 つのキーにはしない。
-    tracks: HashMap<TrackNamespace, HashMap<Vec<u8>, TrackCache>>,
+    /// track ID は track の作成時に一度だけ払い出し、publish 実績を evict 後も残す間は
+    /// 再利用しない。これにより期限切れ索引から track を直接引ける。
+    track_ids: HashMap<TrackNamespace, HashMap<Vec<u8>, u64>>,
+    /// track ID ごとの publish 実績
+    ///
+    /// Group をすべて evict した後も FETCH の応答判断 (End of Unknown Range と
+    /// NoPublishedObjects の区別) に必要であるため、track 自体は削除しない。
+    metadata: HashMap<u64, TrackMetadata>,
+    /// track ID ごとの保持中の Group (Group ID の昇順)
+    ///
+    /// Group が 1 つも残っていない track は表から削除する。期限切れの処理は
+    /// [`MediaCache::expirations`] の索引で行うため、全 track を走査しない。
+    active_groups: HashMap<u64, BTreeMap<u64, GroupCache>>,
+    /// 期限切れを判定するための索引 (`(最初の Object を保持した時刻, track ID, Group ID)`)
+    ///
+    /// 最小要素が最も古い Group になるよう逆順で積む。Group の保持期限は最初の Object を
+    /// 保持した時刻から測るため、期限切れの判定に必要な値はこの 3 つで足りる。
+    expirations: BinaryHeap<Reverse<(u64, u64, u64)>>,
+    /// 次に払い出す track ID
+    next_track_id: u64,
 }
 
 impl MediaCache {
@@ -222,7 +239,11 @@ impl MediaCache {
         Self {
             duration_ms,
             now_ms: 0,
-            tracks: HashMap::new(),
+            track_ids: HashMap::new(),
+            metadata: HashMap::new(),
+            active_groups: HashMap::new(),
+            expirations: BinaryHeap::new(),
+            next_track_id: 0,
         }
     }
 
@@ -309,21 +330,41 @@ impl MediaCache {
         self.evict_expired();
 
         let now = self.now_ms;
-        let track = self
-            .tracks
-            .entry(namespace.clone())
-            .or_default()
-            .entry(track_name.to_vec())
-            .or_default();
+        // track ID は track を初めて保持した時点で払い出す。publish 実績は evict 後も
+        // 残すため、track の entry 自体はセッション中ずっと維持する。
+        let track_id = match self.track_id(namespace, track_name) {
+            Some(track_id) => track_id,
+            None => {
+                let track_id = self.next_track_id;
+                self.next_track_id = self
+                    .next_track_id
+                    .checked_add(1)
+                    .expect("media cache track ID overflowed u64");
+                self.track_ids
+                    .entry(namespace.clone())
+                    .or_default()
+                    .insert(track_name.to_vec(), track_id);
+                self.metadata.insert(track_id, TrackMetadata::default());
+                track_id
+            }
+        };
+        let groups = self.active_groups.entry(track_id).or_default();
         // Group の保持期限は最初に保持した時刻から測る。既存 Group の期限を延ばすと、
         // その Group の先頭の Object が自身の保持期限を超えて配られる。
-        let group = track
-            .groups
-            .entry(location.group_id)
-            .or_insert_with(|| GroupCache {
-                first_retained_at_ms: now,
-                objects: BTreeMap::new(),
-            });
+        let group = match groups.get_mut(&location.group_id) {
+            Some(group) => group,
+            None => {
+                // 新しい Group の保持期限を索引へ積む。既存 Group の期限は延ばさないため、
+                // ここで積むのは Group を新規に作るときだけである。
+                self.expirations
+                    .push(Reverse((now, track_id, location.group_id)));
+                groups
+                    .entry(location.group_id)
+                    .or_insert_with(|| GroupCache {
+                        objects: BTreeMap::new(),
+                    })
+            }
+        };
         group.objects.insert(
             location.object_id,
             CachedObject {
@@ -333,24 +374,34 @@ impl MediaCache {
                 payload: payload.to_vec(),
             },
         );
-        track.largest = Some(match track.largest {
+        let metadata = self
+            .metadata
+            .get_mut(&track_id)
+            .expect("active track metadata must exist");
+        metadata.largest = Some(match metadata.largest {
             Some(largest) => largest.max(location),
             None => location,
         });
-        track.first_published = Some(match track.first_published {
+        metadata.first_published = Some(match metadata.first_published {
             Some(first) => first.min(location),
             None => location,
         });
+    }
+
+    /// namespace / track 名に対応する track ID を返す
+    fn track_id(&self, namespace: &TrackNamespace, track_name: &[u8]) -> Option<u64> {
+        self.track_ids
+            .get(namespace)
+            .and_then(|tracks| tracks.get(track_name))
+            .copied()
     }
 
     /// publish 済みの Largest Object を返す (1 件も publish していなければ `None`)
     ///
     /// evict 後も保持する。FETCH の要求 range を Largest Object でクランプするために使う。
     pub fn largest(&self, namespace: &TrackNamespace, track_name: &[u8]) -> Option<Location> {
-        self.tracks
-            .get(namespace)
-            .and_then(|tracks| tracks.get(track_name))
-            .and_then(|track| track.largest)
+        let track_id = self.track_id(namespace, track_name)?;
+        self.metadata.get(&track_id)?.largest
     }
 
     /// FETCH への応答内容を決める
@@ -384,14 +435,13 @@ impl MediaCache {
         // 呼び出し側は配信中の track だけを渡す。cache に一度も入っていない track は
         // 「Object が publish されていない」ため、GROUP_ORDER より先に INVALID_RANGE の
         // 判断にする (draft-ietf-moq-transport-23 §3.2 (Fetch))。
-        let Some(track) = self
-            .tracks
-            .get(namespace)
-            .and_then(|tracks| tracks.get(track_name))
-        else {
+        let Some(track_id) = self.track_id(namespace, track_name) else {
             return FetchPlan::NoPublishedObjects;
         };
-        let Some(first_published) = track.first_published else {
+        let Some(metadata) = self.metadata.get(&track_id) else {
+            return FetchPlan::NoPublishedObjects;
+        };
+        let Some(first_published) = metadata.first_published else {
             return FetchPlan::NoPublishedObjects;
         };
 
@@ -437,10 +487,29 @@ impl MediaCache {
             return FetchPlan::EmptyRange;
         }
 
+        // 要求 range と交差する Group と Object だけを BTreeMap の範囲走査で取り出す。
+        // 全 Object を走査すると、保持件数に比例して FETCH のたびに時間がかかる。
         let mut objects = Vec::new();
-        for group in track.groups.values() {
-            for object in group.objects.values() {
-                if object.location >= start && object.location <= end {
+        if start <= end
+            && let Some(groups) = self.active_groups.get(&track_id)
+        {
+            for (&group_id, group) in groups.range(start.group_id..=end.group_id) {
+                // 要求 range の端の Group だけ Object ID で絞る。中間の Group は全件が
+                // 要求 range に含まれる。
+                let lower = if group_id == start.group_id {
+                    start.object_id
+                } else {
+                    0
+                };
+                let upper = if group_id == end.group_id {
+                    end.object_id
+                } else {
+                    u64::MAX
+                };
+                if lower > upper {
+                    continue;
+                }
+                for object in group.objects.range(lower..=upper).map(|(_, object)| object) {
                     objects.push(object);
                 }
             }
@@ -450,7 +519,7 @@ impl MediaCache {
         // 下限より前の last_evicted は、要求範囲内に evict 済み Object が無いことを意味する
         // ため、その場合は EmptyRange の判定に残す。
         let evicted_lower = start.max(first_published);
-        let evicted_end = track
+        let evicted_end = metadata
             .last_evicted
             .filter(|evicted| *evicted >= evicted_lower)
             .map(|evicted| evicted.min(end));
@@ -495,26 +564,40 @@ impl MediaCache {
     /// Group だけを落とす。時間窓で evict されるのは古い側だけであるため、期限切れでない
     /// Group に当たった時点で止める (保持範囲の内部に欠落を作らない)。
     fn evict_expired(&mut self) {
-        for tracks in self.tracks.values_mut() {
-            for track in tracks.values_mut() {
-                while let Some((&group_id, group)) = track.groups.first_key_value() {
-                    if self.now_ms.saturating_sub(group.first_retained_at_ms) < self.duration_ms {
-                        break;
-                    }
-                    // evict した Group の最後 (最も大きい) Location を覚える
-                    let last_object_id = group.objects.keys().next_back().copied();
-                    track.groups.remove(&group_id);
-                    if let Some(object_id) = last_object_id {
-                        let location = Location {
-                            group_id,
-                            object_id,
-                        };
-                        track.last_evicted = Some(match track.last_evicted {
-                            Some(evicted) => evicted.max(location),
-                            None => location,
-                        });
-                    }
+        // 索引の最小要素が最も古い Group である。期限切れでない Group に当たった時点で
+        // 止める (時間窓で evict されるのは古い側だけであり、保持範囲の内部に欠落を作らない)。
+        while let Some(Reverse((first_retained_at_ms, track_id, group_id))) =
+            self.expirations.peek().copied()
+        {
+            // 期限の判定は従来どおり「最初の Object を保持してからの経過時間」で行う。
+            // 索引の順序はこの判定と矛盾しない (最初の保持時刻が小さいほど先に期限切れになる)。
+            if self.now_ms.saturating_sub(first_retained_at_ms) < self.duration_ms {
+                break;
+            }
+            self.expirations.pop();
+            let mut track_empty = false;
+            if let Some(groups) = self.active_groups.get_mut(&track_id)
+                && let Some(group) = groups.remove(&group_id)
+            {
+                // evict した Group の最後 (最も大きい) Location を覚える
+                if let Some(object_id) = group.objects.keys().next_back().copied()
+                    && let Some(metadata) = self.metadata.get_mut(&track_id)
+                {
+                    let location = Location {
+                        group_id,
+                        object_id,
+                    };
+                    metadata.last_evicted = Some(match metadata.last_evicted {
+                        Some(evicted) => evicted.max(location),
+                        None => location,
+                    });
                 }
+                // Group が 1 つも残らない track は保持表から消す。publish 実績
+                // (`metadata`) は FETCH の応答判断に必要なので残す。
+                track_empty = groups.is_empty();
+            }
+            if track_empty {
+                self.active_groups.remove(&track_id);
             }
         }
     }
@@ -599,6 +682,26 @@ mod tests {
                 payload,
             )
             .expect("Object を保持できること");
+    }
+
+    /// テスト対象の track の保持中 Group を引く
+    fn track_groups<'a>(
+        cache: &'a MediaCache,
+        namespace: &TrackNamespace,
+        track_name: &[u8],
+    ) -> Option<&'a BTreeMap<u64, GroupCache>> {
+        let track_id = cache.track_id(namespace, track_name)?;
+        cache.active_groups.get(&track_id)
+    }
+
+    /// テスト対象の track の publish 実績を引く
+    fn track_metadata<'a>(
+        cache: &'a MediaCache,
+        namespace: &TrackNamespace,
+        track_name: &[u8],
+    ) -> Option<&'a TrackMetadata> {
+        let track_id = cache.track_id(namespace, track_name)?;
+        cache.metadata.get(&track_id)
     }
 
     /// `Serve` の内容を取り出す (他の結果はテストの失敗として扱う)
@@ -1102,18 +1205,12 @@ mod tests {
         insert(&mut cache, loc(1, 0), b"a");
         insert(&mut cache, loc(2, 0), b"b");
 
-        let track = cache
-            .tracks
-            .get(&namespace())
-            .and_then(|tracks| tracks.get(TRACK))
-            .expect("保持した track があること");
+        let groups = track_groups(&cache, &namespace(), TRACK).expect("保持した track があること");
+        assert_eq!(groups.len(), 1, "追加時に窓を過ぎた Group を落とすこと");
+        let metadata = track_metadata(&cache, &namespace(), TRACK)
+            .expect("保持した track の publish 実績があること");
         assert_eq!(
-            track.groups.len(),
-            1,
-            "追加時に窓を過ぎた Group を落とすこと"
-        );
-        assert_eq!(
-            track.last_evicted,
+            metadata.last_evicted,
             Some(loc(1, 0)),
             "evict した Group の最後の Location を覚えること"
         );
@@ -1124,31 +1221,24 @@ mod tests {
     ///
     /// 最後の Object の保持時刻で期限を延ばすと、Group の先頭の Object が自身の保持から
     /// 時間窓を超えて FETCH で配られる (draft-ietf-moq-transport-23 §10.3 (MAX CACHE
-    /// DURATION))。Group の最初の Object を保持した時刻を保持し続けることを内部状態で
-    /// 固定する。
+    /// DURATION))。Group の最初の Object を保持した時刻 (0 ms) から窓 (250 ms) が経過した
+    /// 時点で Group が evict されることを、保持状態ではなく FETCH の応答で固定する。
     #[test]
     fn insert_does_not_extend_a_group_retention_with_later_objects() {
         let mut cache = MediaCache::new(SHORT_WINDOW_MS);
         insert(&mut cache, loc(1, 0), b"a");
-        let first = cache
-            .tracks
-            .get(&namespace())
-            .and_then(|tracks| tracks.get(TRACK))
-            .and_then(|track| track.groups.get(&1))
-            .map(|group| group.first_retained_at_ms)
-            .expect("Group があること");
 
         // 窓より短い時刻まで進めてから同じ Group の Object を追加する
         cache.tick(50);
         insert(&mut cache, loc(1, 1), b"b");
-        let after = cache
-            .tracks
-            .get(&namespace())
-            .and_then(|tracks| tracks.get(TRACK))
-            .and_then(|track| track.groups.get(&1))
-            .map(|group| group.first_retained_at_ms)
-            .expect("Group があること");
-        assert_eq!(after, first, "後続の Object で保持期限を延ばさないこと");
+        // 最初の Object から窓ちょうどの時刻へ進める。後続の Object (50 ms) を基準に
+        // していると、まだ窓に収まってしまい evict されない。
+        cache.tick(SHORT_WINDOW_MS);
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 1), false);
+        assert!(
+            matches!(plan, FetchPlan::AllUnknown { end_location } if end_location == loc(1, 1)),
+            "後続の Object で保持期限を延ばさず最初の Object から窓で evict すること: {plan:?}"
+        );
     }
 
     /// 保持する Properties が Properties Length varint を含む生バイト列であること
@@ -1422,6 +1512,165 @@ mod tests {
         assert!(
             matches!(plan, FetchPlan::EmptyRange),
             "先頭境界が無く保持も Unknown も無い場合は空応答にすること: {plan:?}"
+        );
+    }
+
+    /// 全 Group を evict した track は保持表から消し、publish 実績だけを残すこと
+    ///
+    /// Group を 1 つも持たない track を `active_groups` に残すと、期限切れのたびに
+    /// 不要な保持が積み上がる。一方で publish 実績 (`metadata`) を消すと、FETCH が
+    /// `NoPublishedObjects` になって End of Unknown Range を返せなくなるため、実績は残す。
+    #[test]
+    fn evict_removes_the_empty_track_but_keeps_publish_metadata() {
+        let mut cache = MediaCache::new(SHORT_WINDOW_MS);
+        insert(&mut cache, loc(1, 0), b"a");
+        insert(&mut cache, loc(1, 1), b"b");
+
+        // 窓を過ぎた Group を evict する
+        cache.tick(SHORT_WINDOW_MS);
+
+        assert!(
+            track_groups(&cache, &namespace(), TRACK).is_none(),
+            "Group が 1 つも残らない track は保持表から消すこと"
+        );
+        let metadata =
+            track_metadata(&cache, &namespace(), TRACK).expect("publish 実績は evict 後も残ること");
+        assert_eq!(
+            metadata.largest,
+            Some(loc(1, 1)),
+            "Largest Object は evict 後も残ること"
+        );
+        assert_eq!(
+            metadata.last_evicted,
+            Some(loc(1, 1)),
+            "最後に evict した Location を残すこと"
+        );
+        assert_eq!(
+            cache.largest(&namespace(), TRACK),
+            Some(loc(1, 1)),
+            "largest は実績から引けること"
+        );
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 1), false);
+        assert!(
+            matches!(plan, FetchPlan::AllUnknown { end_location } if end_location == loc(1, 1)),
+            "evict 後も NoPublishedObjects ではなく不明として応答すること: {plan:?}"
+        );
+    }
+
+    /// 同じ track に新しい Group を再び保持できること
+    ///
+    /// 空 track を保持表から消した後も、track ID と publish 実績は残るため、
+    /// 同じ track への Object 追加で Group の保持を再開できる。
+    #[test]
+    fn insert_restarts_retention_after_the_track_becomes_empty() {
+        let mut cache = MediaCache::new(SHORT_WINDOW_MS);
+        insert(&mut cache, loc(1, 0), b"a");
+        cache.tick(SHORT_WINDOW_MS);
+        assert!(
+            track_groups(&cache, &namespace(), TRACK).is_none(),
+            "Group が空になった時点で保持表から消えること"
+        );
+
+        insert(&mut cache, loc(2, 0), b"b");
+        let groups =
+            track_groups(&cache, &namespace(), TRACK).expect("新しい Group の保持が作られること");
+        assert_eq!(groups.len(), 1, "新しい Group だけを保持すること");
+        let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(2, 0), false);
+        let (_, leading_unknown, objects) = serve_parts(plan);
+        assert_eq!(
+            leading_unknown,
+            Some(loc(1, 0)),
+            "evict 済みの範囲は不明として残ること"
+        );
+        assert_eq!(
+            locations(&objects),
+            vec![loc(2, 0)],
+            "再開後の Object を返すこと"
+        );
+    }
+
+    /// 期限切れの判定は track ごとの最初の保持時刻に従い、他の track を巻き込まないこと
+    ///
+    /// 期限切れの索引が最初の保持時刻の昇順で並んでいるため、古い Group だけを落とし、
+    /// まだ窓に収まっている別 track の Group は保持したままにする。
+    #[test]
+    fn evict_expired_only_removes_groups_past_the_window_across_tracks() {
+        const AUDIO: &[u8] = b"audio";
+        let mut cache = MediaCache::new(SHORT_WINDOW_MS);
+        insert(&mut cache, loc(1, 0), b"video");
+        cache.tick(100);
+        cache
+            .insert(&namespace(), AUDIO, loc(1, 0), &properties(0), b"audio")
+            .expect("audio track の Object を保持できること");
+
+        // video の最初の保持 (0 ms) からは窓を過ぎ、audio の最初の保持 (100 ms) からは
+        // まだ窓に収まっている時刻である。
+        cache.tick(SHORT_WINDOW_MS);
+        assert!(
+            track_groups(&cache, &namespace(), TRACK).is_none(),
+            "窓を過ぎた video track の Group は evict されること"
+        );
+        assert!(
+            track_groups(&cache, &namespace(), AUDIO).is_some(),
+            "まだ窓に収まっている audio track の Group は残ること"
+        );
+        let video_plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0), false);
+        assert!(
+            matches!(video_plan, FetchPlan::AllUnknown { .. }),
+            "evict された video は不明として応答すること: {video_plan:?}"
+        );
+        let audio_plan = cache.plan(&namespace(), AUDIO, None, loc(1, 0), loc(1, 0), false);
+        let (_, _, objects) = serve_parts(audio_plan);
+        assert_eq!(
+            locations(&objects),
+            vec![loc(1, 0)],
+            "audio の保持 Object を返すこと"
+        );
+    }
+
+    /// 要求 range の外にある Group と Object を返さないこと
+    ///
+    /// 要求 range と交差する Group だけを範囲走査し、端の Group では Object ID の範囲で
+    /// 絞る。Group の前後と Object の前後に余分な保持があっても、要求 range 内の Object
+    /// だけを Location の昇順で返す。
+    #[test]
+    fn plan_returns_only_objects_inside_the_range_across_groups() {
+        let mut cache = MediaCache::new(60_000);
+        for group_id in 1..=5 {
+            for object_id in 0..3 {
+                insert(&mut cache, loc(group_id, object_id), b"x");
+            }
+        }
+
+        // 複数 Group にまたがる範囲
+        let plan = cache.plan(&namespace(), TRACK, None, loc(2, 1), loc(4, 2), false);
+        let (_, leading_unknown, objects) = serve_parts(plan);
+        assert_eq!(
+            leading_unknown, None,
+            "要求 range の先頭に evict が無ければ Unknown を置かないこと"
+        );
+        assert_eq!(
+            locations(&objects),
+            vec![
+                loc(2, 1),
+                loc(2, 2),
+                loc(3, 0),
+                loc(3, 1),
+                loc(3, 2),
+                loc(4, 0),
+                loc(4, 1),
+                loc(4, 2),
+            ],
+            "要求 range 内の Object だけを Location の昇順で返すこと"
+        );
+
+        // 単一 Group 内の 1 件だけの範囲
+        let plan = cache.plan(&namespace(), TRACK, None, loc(3, 1), loc(3, 1), false);
+        let (_, _, objects) = serve_parts(plan);
+        assert_eq!(
+            locations(&objects),
+            vec![loc(3, 1)],
+            "同じ Group 内でも Object ID の範囲で絞ること"
         );
     }
 }

@@ -9,6 +9,77 @@ use crate::error::SESSION_INVALID_REQUEST_ID;
 
 use super::types::{Role, SessionError};
 
+/// 飛び飛びに受信した Request ID (`above`) の保持件数の実装上限
+///
+/// draft-ietf-moq-transport-23 §6.4.2.1 (Request ID) は Request ID の到着順を規定せず、
+/// 前縁の Request ID が届くまで飛び ID を記録しておく必要がある。仕様に準拠した peer は
+/// Request ID を 2 ずつ連番で使うため前縁が埋まるたびに `above` から吸収され、保持数は
+/// 同時に未到達な request 数で抑えられる。一方、前縁が埋まらないまま飛び ID を送り続ける
+/// 非準拠 peer では `above` が増え続けるため、実装の防御的上限として 16,384 件を置く。
+/// 1 件あたり `BTreeSet` のノードを含めて数十バイトであり、上限時の保持量は 1 MiB 未満である。
+/// 同時に開く request 数としても十分に大きい。
+///
+/// 上限を超えたら最も遠い (大きい) index から捨てる。前縁に近い記録を残すことで、
+/// 前縁が後から埋まったときに連続分を吸収しやすい。捨てた index の重複検出は失われるが、
+/// 前縁が確定した後に同じ index が再受信されれば `front` 以下として重複検出される。
+pub const MAX_TRACKED_REQUEST_ID_GAPS: usize = 16_384;
+
+/// セッション寿命まで保持する Request ID 集合の件数上限
+///
+/// 終端済み / 拒否済み request stream の遅延通知を吸収するために保持する集合で、
+/// request ID はセッション中に再利用されないため、件数は処理した request 数に比例して
+/// 増える。実装の防御的上限として 16,384 件を置き、上限を超えたら最も古い (小さい) ID から
+/// 捨てる。新しい ID ほど遅延通知が届く可能性が高いためである。捨てた ID への遅延通知は
+/// 未知 ID として扱われる (known limitation)。
+pub const MAX_TRACKED_REQUEST_IDS: usize = 16_384;
+
+/// 上限付きで Request ID を保持する集合
+///
+/// `HashSet` の代わりに `BTreeSet` を使い、上限超過時に最小の ID を O(log n) で捨てる。
+/// `insert` / `remove` / `contains` の呼び出し側は通常の集合と同じように扱える。
+#[derive(Debug, Clone, Default)]
+pub(super) struct BoundedRequestIdSet {
+    /// 保持中の Request ID
+    ids: BTreeSet<u64>,
+}
+
+impl BoundedRequestIdSet {
+    /// 空の集合を作る
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request ID を記録する
+    ///
+    /// 既に記録済みなら何もしない。上限を超えたら最も古い (小さい) ID から捨てる。
+    pub(super) fn insert(&mut self, id: u64) {
+        if !self.ids.insert(id) {
+            return;
+        }
+        while self.ids.len() > MAX_TRACKED_REQUEST_IDS {
+            self.ids.pop_first();
+        }
+    }
+
+    /// Request ID を削除する
+    ///
+    /// 記録されていた場合だけ真を返す。
+    pub(super) fn remove(&mut self, id: &u64) -> bool {
+        self.ids.remove(id)
+    }
+
+    /// Request ID が記録されているかを返す
+    pub(super) fn contains(&self, id: &u64) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// 保持している件数を返す (単体テスト用)
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
+
 /// Request ID 採番器 (自側)
 ///
 /// draft-ietf-moq-transport-23 §6.4.2.1 (Request ID):
@@ -62,11 +133,9 @@ impl RequestIdGenerator {
 /// 比例し、累計受信総数には比例しない。
 ///
 /// §6.4.2.1 (Request ID) が `INVALID_REQUEST_ID` でのセッション終了を MUST とするのは
-/// parity 違反と重複の 2 条件だけであり、`above` の件数に上限を設けて超過時にセッションを
-/// 閉じることは同節に無い。仕様に準拠した peer は Request ID を 2 ずつ連番で使うため前縁が
-/// 埋まるたびに `above` から吸収され、保持数は同時に未到達な request 数で抑えられる。
-/// 前縁が埋まらないまま飛び ID を送り続ける非準拠 peer では `above` が増え続けるが、
-/// 上限超過で正当な peer を落とす方が interop への影響が大きいため、この増加は許容する。
+/// parity 違反と重複の 2 条件だけであり、`above` の件数超過でセッションを閉じることは
+/// 同節に無い。そのため上限超過時もセッションは閉じず、最も遠い index の記録を捨てる。
+/// 上限値と破棄方針は [`MAX_TRACKED_REQUEST_ID_GAPS`] を参照すること。
 #[derive(Debug, Clone)]
 pub struct RequestIdTracker {
     peer_role: Role,
@@ -156,7 +225,7 @@ impl RequestIdTracker {
                     self.absorb_above();
                 } else {
                     // 飛び飛びの初回: above に入れる
-                    self.above.insert(idx);
+                    self.insert_above(idx);
                 }
             }
             Some(front) => {
@@ -167,7 +236,7 @@ impl RequestIdTracker {
                     self.absorb_above();
                 } else {
                     // 飛び飛び: above に入れる
-                    self.above.insert(idx);
+                    self.insert_above(idx);
                 }
             }
         }
@@ -190,10 +259,25 @@ impl RequestIdTracker {
         }
     }
 
+    /// 飛び ID を `above` に記録し、上限を超えたら最も遠い index から捨てる
+    fn insert_above(&mut self, idx: u64) {
+        self.above.insert(idx);
+        while self.above.len() > MAX_TRACKED_REQUEST_ID_GAPS {
+            // `pop_last` は最大の index を O(log n) で取り除く
+            self.above.pop_last();
+        }
+    }
+
     /// 受信済み Request ID の数 (診断用)
     ///
     /// 重複を除いた累計受理数を返す (front/above の保持数とは異なる)。
     pub fn seen_count(&self) -> usize {
         self.accepted_total
+    }
+
+    /// 飛び飛びに受信した ID (`above`) の保持件数を返す (単体テスト用)
+    #[cfg(test)]
+    pub(super) fn tracked_gap_count(&self) -> usize {
+        self.above.len()
     }
 }

@@ -634,3 +634,60 @@ fn msf_catalog_requirement_values() {
         "catalog の namespace が MOQMETRICS-03 §5.1 の tuple の写像であること"
     );
 }
+
+/// Catalog Header の Attribute の件数・長さ・合計バイトの実装上限を decode で適用すること
+///
+/// 仕様は上限を定めないが、入力由来の件数をそのまま保持すると空の属性を並べるだけで
+/// 管理領域が増幅される。上限を超える payload は拒否し、上限内は受理する。
+#[test]
+fn catalog_attribute_limits_are_enforced_on_decode() {
+    // 件数上限 (1,024 件) ちょうどは受理し、1,025 件は拒否する
+    let at_limit = vec![(b"".as_slice(), b"".as_slice()); 1_024];
+    let valid = catalog_header_wire(1, &at_limit);
+    assert!(
+        CatalogHeader::decode(&valid).is_ok(),
+        "属性 1,024 件は上限内として受理されること"
+    );
+    let too_many = vec![(b"".as_slice(), b"".as_slice()); 1_025];
+    let invalid = catalog_header_wire(1, &too_many);
+    assert!(
+        matches!(
+            CatalogHeader::decode(&invalid),
+            Err(MessageError::InvalidMsfPayload(_))
+        ),
+        "属性 1,025 件は上限超過として拒否されること"
+    );
+
+    // key / value の長さ上限 (16 KiB) を超えると拒否する
+    let long_key = vec![b'k'; 16 * 1024 + 1];
+    let invalid = catalog_header_wire(1, &[(&long_key, b"v")]);
+    assert!(
+        matches!(
+            CatalogHeader::decode(&invalid),
+            Err(MessageError::InvalidMsfPayload(_))
+        ),
+        "長さ上限を超える key は拒否されること"
+    );
+    let long_value = vec![b'v'; 16 * 1024 + 1];
+    let invalid = catalog_header_wire(1, &[(b"k", &long_value)]);
+    assert!(
+        matches!(
+            CatalogHeader::decode(&invalid),
+            Err(MessageError::InvalidMsfPayload(_))
+        ),
+        "長さ上限を超える value は拒否されること"
+    );
+
+    // 1 件ずつは上限内でも、合計が 1 MiB を超えると拒否する
+    let key = vec![b'k'; 8 * 1024];
+    let value = vec![b'v'; 8 * 1024];
+    let too_large_total = vec![(key.as_slice(), value.as_slice()); 65];
+    let invalid = catalog_header_wire(1, &too_large_total);
+    assert!(
+        matches!(
+            CatalogHeader::decode(&invalid),
+            Err(MessageError::InvalidMsfPayload(_))
+        ),
+        "合計 1 MiB を超える属性は拒否されること"
+    );
+}
