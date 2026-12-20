@@ -150,6 +150,36 @@ path = "fuzz_targets/fuzz_msf_template.rs"
 
 [[bin]]
 doc = false
+name = "fuzz_msf_catalog_structured"
+path = "fuzz_targets/fuzz_msf_catalog_structured.rs"
+
+[[bin]]
+doc = false
+name = "fuzz_msf_receiver_stateful"
+path = "fuzz_targets/fuzz_msf_receiver_stateful.rs"
+
+[[bin]]
+doc = false
+name = "fuzz_msf_clone_remove"
+path = "fuzz_targets/fuzz_msf_clone_remove.rs"
+
+[[bin]]
+doc = false
+name = "fuzz_property_filter_structured"
+path = "fuzz_targets/fuzz_property_filter_structured.rs"
+
+[[bin]]
+doc = false
+name = "fuzz_cose_header_structured"
+path = "fuzz_targets/fuzz_cose_header_structured.rs"
+
+[[bin]]
+doc = false
+name = "fuzz_cat_claims_structured"
+path = "fuzz_targets/fuzz_cat_claims_structured.rs"
+
+[[bin]]
+doc = false
 name = "fuzz_object_trackers"
 path = "fuzz_targets/fuzz_object_trackers.rs"
 
