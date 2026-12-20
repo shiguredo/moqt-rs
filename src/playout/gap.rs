@@ -41,6 +41,21 @@ use crate::playout::splice_fade::smooth_splice_head;
 /// である。短すぎると段差が残り、長すぎると隙間の音 (補間した音) を削りすぎる。
 pub const AUDIO_GAP_FADE_US: i64 = 2_000;
 
+/// 材料化する隙間の 1 チャンネルあたりの sample 数の上限
+///
+/// 48 kHz で 10 秒に当たる。`gap_us` は呼び出し側が渡す値であり、隙間の長さに上限を
+/// 置かないと `gap_us` と `sample_rate` から決まる sample 数だけチャンネルごとに
+/// メモリを確保してしまう。これを超える隙間は音声の欠落として長すぎ、無音を積むだけでも
+/// 再生の遅れを広げるため、材料化しない ([`materialize`] は空を返す)。
+pub const AUDIO_GAP_MAX_SAMPLES: usize = 480_000;
+
+/// 材料化する隙間の全チャンネル合計の sample 数の上限
+///
+/// 8 チャンネル × 48 kHz で 10 秒に当たる。チャンネル数は呼び出し側が渡す値であるため、
+/// 1 チャンネルあたりの上限だけでは `channels × samples` の確保を抑えきれない。合計も
+/// 上限で抑え、これを超える隙間は [`materialize`] が空を返す。
+pub const AUDIO_GAP_MAX_TOTAL_SAMPLES: usize = 3_840_000;
+
 /// 隙間を埋めた結果
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MaterializedGap {
@@ -251,6 +266,11 @@ fn fade_expansion_tail(expansion: &mut [Vec<f32>], fade: usize) {
 /// 隙間の音と、補間できた長さ、予測で埋めたサンプル数、今回の音の先頭で書き換えたサンプル数。
 /// `gap_us` が 0 以下、`sample_rate` が 0、`current` が空のときは、空の
 /// [`MaterializedGap`] を返す (`current` も書き換えない)。
+///
+/// 隙間の音は `channels × samples` の大きさになるため、1 チャンネルあたり
+/// [`AUDIO_GAP_MAX_SAMPLES`] sample、全チャンネル合計で
+/// [`AUDIO_GAP_MAX_TOTAL_SAMPLES`] sample を超える隙間は作らない。その場合も空の
+/// [`MaterializedGap`] を返し、`current` を書き換えない。
 pub fn materialize(
     previous: Option<&[Vec<f32>]>,
     current: &mut [&mut [f32]],
@@ -265,6 +285,14 @@ pub fn materialize(
         return MaterializedGap::default();
     }
     let channels = current.len();
+    // 隙間の音を確保する前に sample 数を上限で抑える。上限を超える隙間は作れない入力と
+    // して扱い、予測の作成や Vec の確保を行わずに空を返す
+    let total_samples = length.checked_mul(channels);
+    if length > AUDIO_GAP_MAX_SAMPLES
+        || total_samples.is_none_or(|total| total > AUDIO_GAP_MAX_TOTAL_SAMPLES)
+    {
+        return MaterializedGap::default();
+    }
     let fade = fade_samples(sample_rate);
     // 補間しない要求 (conceal_us <= 0) のときは続き音を作らない
     let conceal_us = conceal_us.min(gap_us);

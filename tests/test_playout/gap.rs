@@ -5,7 +5,9 @@
 //! こと、予測できないときは直前の音の最終サンプルから 0 へ 2 ms で落ちること、予測の末尾を
 //! 減衰させてから写すため、続き音の終わりと今回の音への復帰が段差にならないことを確かめる。
 
-use shiguredo_moqt::playout::gap::{AUDIO_GAP_FADE_US, materialize};
+use shiguredo_moqt::playout::gap::{
+    AUDIO_GAP_FADE_US, AUDIO_GAP_MAX_SAMPLES, AUDIO_GAP_MAX_TOTAL_SAMPLES, materialize,
+};
 use shiguredo_moqt::playout::stretch;
 
 /// 1 極フィルタを通した有色雑音を作る (周期を推定できない音)
@@ -682,6 +684,88 @@ fn materialize_uses_the_long_history_when_the_short_window_fails() {
             "{index} 番目が周期ぶん後の音と一致すること: {difference}"
         );
     }
+}
+
+/// 確保する sample 数が上限を超える隙間は作らず、今回の音も書き換えないこと
+///
+/// `gap_us` とサンプルレートから決まる sample 数に上限を置き、`channels × samples` の
+/// 巨大な確保を防ぐ。上限ちょうどは作り、1 sample でも超えたら空を返す。
+#[test]
+fn materialize_rejects_gaps_over_the_allocation_limit() {
+    let sample_rate = 48_000;
+    // 1 チャンネルあたりの上限ちょうど (48 kHz で 10 秒) は作る
+    let max_gap_us = (AUDIO_GAP_MAX_SAMPLES as i64) * 1_000_000 / i64::from(sample_rate);
+    let mut current = [vec![0.5f32; 16]];
+    let mut channel_slices: Vec<&mut [f32]> = current
+        .iter_mut()
+        .map(|channel| channel.as_mut_slice())
+        .collect();
+    let gap = materialize(None, &mut channel_slices, sample_rate, max_gap_us, 0);
+    assert_eq!(gap.channels.len(), 1, "上限ちょうどの隙間を作ること");
+    assert_eq!(
+        gap.channels[0].len(),
+        AUDIO_GAP_MAX_SAMPLES,
+        "上限ちょうどの sample 数で作ること"
+    );
+
+    // 1 チャンネルあたりの上限を超えたら空を返し、今回の音を書き換えない
+    let mut current = [vec![0.5f32; 16]];
+    let mut channel_slices: Vec<&mut [f32]> = current
+        .iter_mut()
+        .map(|channel| channel.as_mut_slice())
+        .collect();
+    let gap = materialize(
+        None,
+        &mut channel_slices,
+        sample_rate,
+        max_gap_us + 1_000,
+        0,
+    );
+    assert!(
+        gap.channels.is_empty(),
+        "1 チャンネルあたりの上限を超える隙間は空を返すこと"
+    );
+    assert_eq!(gap.concealed_us, 0);
+    assert_eq!(gap.predicted_samples, 0);
+    assert_eq!(gap.merged_head_samples, 0);
+    assert_eq!(
+        current[0],
+        vec![0.5f32; 16],
+        "空を返すときは今回の音を書き換えないこと"
+    );
+
+    // サンプルレートが極端に大きくても、sample 数の上限で確保を抑える
+    let mut current = [vec![0.5f32; 16]];
+    let mut channel_slices: Vec<&mut [f32]> = current
+        .iter_mut()
+        .map(|channel| channel.as_mut_slice())
+        .collect();
+    let gap = materialize(None, &mut channel_slices, u32::MAX, 1_000_000, 0);
+    assert!(
+        gap.channels.is_empty(),
+        "サンプルレートが大きくても上限を超える隙間は空を返すこと"
+    );
+    assert_eq!(
+        current[0],
+        vec![0.5f32; 16],
+        "空を返すときは今回の音を書き換えないこと"
+    );
+
+    // チャンネル数との積が全チャンネル合計の上限を超える場合も空を返す
+    let mut current: Vec<Vec<f32>> = (0..9).map(|_| Vec::new()).collect();
+    let mut channel_slices: Vec<&mut [f32]> = current
+        .iter_mut()
+        .map(|channel| channel.as_mut_slice())
+        .collect();
+    let gap = materialize(None, &mut channel_slices, sample_rate, max_gap_us, 0);
+    assert!(
+        gap.channels.is_empty(),
+        "9 チャンネル x 上限 sample 数は合計の上限を超えるので空を返すこと"
+    );
+    assert!(
+        (AUDIO_GAP_MAX_SAMPLES as u64) * 9 > AUDIO_GAP_MAX_TOTAL_SAMPLES as u64,
+        "テストの前提: 9 チャンネル分は合計の上限を超えること"
+    );
 }
 
 /// 周波数 `frequency_hz` の正弦波を作る

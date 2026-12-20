@@ -40,6 +40,14 @@ use crate::playout::window::TimedWindow;
 /// 読み出しの揺らぎは数 ms であり、最小値はほぼ一定になる。
 pub const AUDIO_TIMESTAMP_OFFSET_WINDOW_US: i64 = 2_000_000;
 
+/// 観測の窓に残す件数の上限
+///
+/// 60 秒の窓には 20 ms の音声フレームで約 3,000 件入る。窓の時刻は呼び出し側が渡すため、
+/// 同じ時刻や極端に短い間隔で記録されると件数が無制限に増え、確保するメモリと走査の
+/// 時間が入力の数だけ増える。上限を超えたら古い観測から捨てる。16,384 件は 60 秒の窓を
+/// 約 3.7 ms 間隔で埋めた件数であり、音声フレームの間隔としては十分な余裕がある。
+pub const AUDIO_TIMESTAMP_MAX_OBSERVATIONS: usize = 16_384;
+
 /// 段差とみなす、適用中の補正からの上振れ (マイクロ秒)
 ///
 /// ドリフトでも「直近の窓の最小値」は「補正の窓の最小値」より大きくなる。その差は
@@ -89,6 +97,20 @@ struct OffsetWindow {
     count: usize,
 }
 
+/// 記録時に参照する 3 つの窓の最小値と観測の数
+///
+/// 補正の窓 (直近 2 秒)、段差を見る直近の窓 (直近 0.5 秒)、床の上がり方を見る前の窓
+/// (直近の窓より前の 2 秒) を 1 回の走査でまとめて求めるために使う。
+#[derive(Debug, Clone, Copy)]
+struct RecordWindows {
+    /// 補正の窓の最小値と観測の数
+    offset: OffsetWindow,
+    /// 段差を見る直近の窓の最小値と観測の数
+    recent: Option<OffsetWindow>,
+    /// 床の上がり方を見る前の窓の最小値
+    previous_min_us: Option<i64>,
+}
+
 /// 音声の TIMESTAMP を壁時計へ合わせる (配信の音声トラックごとに 1 つ持つ)
 ///
 /// 音声フレームを読むたびに [`AudioTimestampClock::record`] を呼び、符号化した chunk の
@@ -106,6 +128,8 @@ pub struct AudioTimestampClock {
     rise_hold_since_us: Option<i64>,
     /// 観測した数 (セッション中)
     sample_count: u64,
+    /// 観測の窓に残している件数 (`observations` の長さと一致させる)
+    retained_count: usize,
 }
 
 impl AudioTimestampClock {
@@ -118,6 +142,7 @@ impl AudioTimestampClock {
             max_offset_us: None,
             rise_hold_since_us: None,
             sample_count: 0,
+            retained_count: 0,
         }
     }
 
@@ -130,10 +155,22 @@ impl AudioTimestampClock {
     /// 観測は「読み出した壁時計 - メディア時刻」であり、「音声の時計と壁時計のずれ」と
     /// 「撮ってから読むまでの遅れ (0 以上)」の和である。遅れの最小値を窓で取ることで、
     /// ずれに最小の遅れを足した値を推定する。
+    ///
+    /// 観測の窓は 60 秒であり、件数は [`AUDIO_TIMESTAMP_MAX_OBSERVATIONS`] を超えない。
+    /// 上限を超えた分は古い観測から捨てる。
     pub fn record(&mut self, read_wall_clock_us: i64, audio_timestamp_us: i64) {
-        let offset_us = read_wall_clock_us.saturating_sub(audio_timestamp_us);
+        // 窓 (補正の 2 秒・段差の 0.5 秒・傾きの 60 秒) のどれにも入らない古い観測を捨てる。
+        // 残すと観測の数だけが増えて走査が遅くなる
+        let observation_window_us =
+            AUDIO_TIMESTAMP_SLOPE_LONG_WINDOW_US.max(AUDIO_TIMESTAMP_OFFSET_STEP_WINDOW_US);
+        self.prune(read_wall_clock_us.saturating_sub(observation_window_us));
+        // 件数の上限に達していたら、追加の前に古い観測を捨てて空きを作る。追加の後に
+        // 上限を判定すると、同じ時刻の観測だけが並ぶ場合に追加した観測まで消えてしまう
+        self.drop_oldest_observations_for_limit();
 
+        let offset_us = read_wall_clock_us.saturating_sub(audio_timestamp_us);
         self.observations.push(read_wall_clock_us, offset_us);
+        self.retained_count += 1;
         self.sample_count = self.sample_count.saturating_add(1);
         self.min_offset_us = Some(
             self.min_offset_us
@@ -143,12 +180,6 @@ impl AudioTimestampClock {
             self.max_offset_us
                 .map_or(offset_us, |max_offset_us| max_offset_us.max(offset_us)),
         );
-
-        // 窓 (補正の 2 秒・段差の 0.5 秒・傾きの 60 秒) のどれにも入らない古い観測を捨てる。
-        // 残すと観測の数だけが増えて走査が遅くなる
-        let observation_window_us =
-            AUDIO_TIMESTAMP_SLOPE_LONG_WINDOW_US.max(AUDIO_TIMESTAMP_OFFSET_STEP_WINDOW_US);
-        self.prune(read_wall_clock_us.saturating_sub(observation_window_us));
 
         self.update_applied_offset(read_wall_clock_us);
     }
@@ -195,6 +226,7 @@ impl AudioTimestampClock {
         self.max_offset_us = None;
         self.rise_hold_since_us = None;
         self.sample_count = 0;
+        self.retained_count = 0;
     }
 
     /// 補正を窓の最小値へ合わせる。段差なら窓を取り直し、速すぎる上昇は保留する
@@ -210,15 +242,12 @@ impl AudioTimestampClock {
     /// 下がる方向 (より早く読めた) は待たずに合わせる。補正が実際より大きくなる (TIMESTAMP が
     /// 実際より新しくなる) と、受信側の再生の目標が過去になって音が捨てられるためである。
     fn update_applied_offset(&mut self, read_wall_clock_us: i64) {
-        let Some(window) = self.offset_window(read_wall_clock_us, AUDIO_TIMESTAMP_OFFSET_WINDOW_US)
-        else {
+        let Some(windows) = self.record_windows(read_wall_clock_us) else {
             return;
         };
         if let Some(applied_us) = self.applied_offset_us {
             // 段差かどうか。直近の窓がすべて適用中の値より上にあるときだけ取り直す
-            let recent =
-                self.offset_window(read_wall_clock_us, AUDIO_TIMESTAMP_OFFSET_STEP_WINDOW_US);
-            if let Some(recent) = recent
+            if let Some(recent) = windows.recent
                 && recent.count >= AUDIO_TIMESTAMP_OFFSET_STEP_MIN_SAMPLES
                 && recent.min_us.saturating_sub(applied_us) >= AUDIO_TIMESTAMP_OFFSET_STEP_US
             {
@@ -232,14 +261,16 @@ impl AudioTimestampClock {
             }
             // 床が上がるとき。ドリフトならゆっくりであり、読み出しの遅れの増加なら一過性で
             // ある。速すぎる上昇は読み出しの遅れとみなし、保留して待つ
-            if window.min_us > applied_us {
+            if windows.offset.min_us > applied_us {
                 if let Some(rise_hold_since_us) = self.rise_hold_since_us {
                     if read_wall_clock_us.saturating_sub(rise_hold_since_us)
                         < AUDIO_TIMESTAMP_OFFSET_RISE_HOLD_US
                     {
                         return;
                     }
-                } else if self.rise_is_too_fast_for_clock(read_wall_clock_us, window.min_us) {
+                } else if self
+                    .rise_is_too_fast_for_clock(windows.offset.min_us, windows.previous_min_us)
+                {
                     self.rise_hold_since_us = Some(read_wall_clock_us);
                     return;
                 }
@@ -248,7 +279,7 @@ impl AudioTimestampClock {
 
         // 床へ合わせる。下がる方向は待たずに合わせる
         self.rise_hold_since_us = None;
-        self.applied_offset_us = Some(window.min_us);
+        self.applied_offset_us = Some(windows.offset.min_us);
     }
 
     /// 床の上がり方が、時計のドリフトとして速すぎるかどうか
@@ -257,44 +288,76 @@ impl AudioTimestampClock {
     /// [`AUDIO_TIMESTAMP_OFFSET_MAX_CLOCK_RISE_US_PER_SECOND`] から求めた上限と比べる。
     /// 超えるなら読み出しの遅れが増えたのであり、時計が飛んだのではない。前の窓が無ければ
     /// 速くないものとする (比べる相手が無い)。
-    fn rise_is_too_fast_for_clock(&self, read_wall_clock_us: i64, window_min_us: i64) -> bool {
-        let until_us = read_wall_clock_us.saturating_sub(AUDIO_TIMESTAMP_OFFSET_RISE_CHECK_US);
-        let since_us = until_us.saturating_sub(AUDIO_TIMESTAMP_OFFSET_WINDOW_US);
-        let Some(previous) = self.offset_window_between(since_us, until_us) else {
+    fn rise_is_too_fast_for_clock(&self, window_min_us: i64, previous_min_us: Option<i64>) -> bool {
+        let Some(previous_min_us) = previous_min_us else {
             return false;
         };
         let limit_us = AUDIO_TIMESTAMP_OFFSET_MAX_CLOCK_RISE_US_PER_SECOND
             .saturating_mul(AUDIO_TIMESTAMP_OFFSET_RISE_CHECK_US)
             / 1_000_000;
-        window_min_us.saturating_sub(previous.min_us) > limit_us
+        window_min_us.saturating_sub(previous_min_us) > limit_us
     }
 
-    /// 直近の窓の最小値と観測の数
-    fn offset_window(&self, read_wall_clock_us: i64, window_us: i64) -> Option<OffsetWindow> {
-        self.offset_window_between(
-            read_wall_clock_us.saturating_sub(window_us),
-            read_wall_clock_us,
-        )
-    }
-
-    /// 指定した範囲 (マイクロ秒、両端を含む) の最小値と観測の数
+    /// 記録時に参照する 3 つの窓の最小値と観測の数を 1 回の走査で求める
     ///
-    /// 新しい方から走査し、窓より古い観測に達したら打ち切る。観測は時刻の昇順に入るため、
-    /// それより前の観測もすべて窓の外である。
-    fn offset_window_between(&self, since_us: i64, until_us: i64) -> Option<OffsetWindow> {
-        let mut min_us: Option<i64> = None;
-        let mut count = 0usize;
-        for (read_wall_clock_us, offset_us) in self.observations.iter().rev() {
-            if read_wall_clock_us < since_us {
+    /// 補正の窓は `[now - 2s, now]`、段差の窓は `[now - 0.5s, now]`、床の上がり方を見る
+    /// 前の窓は `[now - 2.5s, now - 0.5s]` (いずれも両端を含む) である。観測は読み出した
+    /// 壁時計の昇順に入るため、新しい方から古い方へ 1 回走査し、前の窓の外へ出た時点で
+    /// 打ち切る。補正の窓の観測が無ければ `None` を返す。
+    fn record_windows(&self, read_wall_clock_us: i64) -> Option<RecordWindows> {
+        let window_since_us = read_wall_clock_us.saturating_sub(AUDIO_TIMESTAMP_OFFSET_WINDOW_US);
+        let recent_since_us =
+            read_wall_clock_us.saturating_sub(AUDIO_TIMESTAMP_OFFSET_STEP_WINDOW_US);
+        let previous_until_us =
+            read_wall_clock_us.saturating_sub(AUDIO_TIMESTAMP_OFFSET_RISE_CHECK_US);
+        let previous_since_us = previous_until_us.saturating_sub(AUDIO_TIMESTAMP_OFFSET_WINDOW_US);
+        // 3 つの窓のうち最も古い端まで走査する。定数の関係が変わっても窓を取りこぼさない
+        let scan_since_us = previous_since_us.min(window_since_us).min(recent_since_us);
+
+        let mut offset: Option<OffsetWindow> = None;
+        let mut recent: Option<OffsetWindow> = None;
+        let mut previous_min_us: Option<i64> = None;
+        for (observation_us, offset_us) in self.observations.iter().rev() {
+            if observation_us < scan_since_us {
                 break;
             }
-            if read_wall_clock_us > until_us {
+            if observation_us > read_wall_clock_us {
                 continue;
             }
-            min_us = Some(min_us.map_or(offset_us, |min_us| min_us.min(offset_us)));
-            count += 1;
+            if observation_us >= window_since_us {
+                offset = Some(match offset {
+                    Some(window) => OffsetWindow {
+                        min_us: window.min_us.min(offset_us),
+                        count: window.count + 1,
+                    },
+                    None => OffsetWindow {
+                        min_us: offset_us,
+                        count: 1,
+                    },
+                });
+            }
+            if observation_us >= recent_since_us {
+                recent = Some(match recent {
+                    Some(window) => OffsetWindow {
+                        min_us: window.min_us.min(offset_us),
+                        count: window.count + 1,
+                    },
+                    None => OffsetWindow {
+                        min_us: offset_us,
+                        count: 1,
+                    },
+                });
+            }
+            if observation_us >= previous_since_us && observation_us <= previous_until_us {
+                previous_min_us =
+                    Some(previous_min_us.map_or(offset_us, |min_us| min_us.min(offset_us)));
+            }
         }
-        min_us.map(|min_us| OffsetWindow { min_us, count })
+        offset.map(|offset| RecordWindows {
+            offset,
+            recent,
+            previous_min_us,
+        })
     }
 
     /// 窓の中の最小の観測。無ければ `None`
@@ -349,7 +412,35 @@ impl AudioTimestampClock {
     /// 古い観測は `VecDeque::pop_front` で捨てる (moqt-js の head インデックスは配列を
     /// 詰め直さないための工夫であり、`VecDeque` が同じ役割を果たす)。
     fn prune(&mut self, oldest_us: i64) {
+        let removed = self
+            .observations
+            .iter()
+            .take_while(|(at_us, _)| *at_us < oldest_us)
+            .count();
         self.observations.prune(oldest_us);
+        self.retained_count = self.retained_count.saturating_sub(removed);
+    }
+
+    /// 観測の件数が上限に達していたら、古い観測をまとめて捨てて空きを作る
+    ///
+    /// [`AudioTimestampClock::record`] が新しい観測を追加する前に呼ぶ。同じ時刻の観測が
+    /// 複数あるときは、その時刻の観測をまとめて捨てる (`TimedWindow` は先頭から時刻で
+    /// 切るため)。すべての観測が同じ時刻ならすべてを捨て、直後の追加で 1 件になる。
+    fn drop_oldest_observations_for_limit(&mut self) {
+        while self.retained_count >= AUDIO_TIMESTAMP_MAX_OBSERVATIONS {
+            let Some((oldest_us, _)) = self.observations.oldest() else {
+                // 観測が無いのに件数が残っていることは無いが、念のため 0 に揃える
+                self.retained_count = 0;
+                return;
+            };
+            let removed = self
+                .observations
+                .iter()
+                .take_while(|(at_us, _)| *at_us <= oldest_us)
+                .count();
+            self.observations.prune_excluding(oldest_us);
+            self.retained_count = self.retained_count.saturating_sub(removed);
+        }
     }
 }
 
@@ -377,4 +468,83 @@ pub struct AudioTimestampOffsetStats {
     pub applied_us: Option<i64>,
     /// 観測した数
     pub samples: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 観測が上限を超えたら古い観測を捨て、残す件数と実体が一致すること
+    #[test]
+    fn retained_observations_are_bounded_by_the_limit() {
+        let mut clock = AudioTimestampClock::new();
+        let base_us = 1_000_000i64;
+        let total = AUDIO_TIMESTAMP_MAX_OBSERVATIONS + 10;
+        for index in 0..total {
+            // 1 ms 間隔で記録する。60 秒の窓には収まるが件数の上限を超える
+            let read_us = base_us + index as i64 * 1_000;
+            clock.record(read_us, read_us - 5_000);
+        }
+        assert_eq!(
+            clock.retained_count, AUDIO_TIMESTAMP_MAX_OBSERVATIONS,
+            "残す件数が上限であること"
+        );
+        assert_eq!(
+            clock.observations.iter().count(),
+            clock.retained_count,
+            "残す件数と窓の実体が一致すること"
+        );
+        let (oldest_us, _) = clock.observations.oldest().expect("観測が残っていること");
+        assert_eq!(oldest_us, base_us + 10 * 1_000, "古い観測から捨てること");
+        let (latest_us, _) = clock.observations.latest().expect("観測が残っていること");
+        assert_eq!(
+            latest_us,
+            base_us + (total as i64 - 1) * 1_000,
+            "直近の観測が残ること"
+        );
+    }
+
+    /// すべての観測が同じ時刻でも、上限を超えたら古い観測を捨てて直近の 1 件を残すこと
+    #[test]
+    fn duplicate_timestamps_keep_the_newest_observation() {
+        let mut clock = AudioTimestampClock::new();
+        let read_us = 1_000_000i64;
+        let total = AUDIO_TIMESTAMP_MAX_OBSERVATIONS * 2 + 1;
+        for _ in 0..total {
+            clock.record(read_us, read_us - 5_000);
+        }
+        assert_eq!(
+            clock.retained_count, 1,
+            "同じ時刻の古い観測をまとめて捨て、直近の 1 件だけを残すこと"
+        );
+        assert_eq!(
+            clock.observations.latest(),
+            Some((read_us, 5_000)),
+            "直近の観測が残ること"
+        );
+        assert_eq!(
+            clock.sample_count, total as u64,
+            "観測数は記録した全件を数えること"
+        );
+    }
+
+    /// 時刻で窓の外へ出た観測を捨てても、残す件数が実体と一致すること
+    #[test]
+    fn pruning_old_observations_keeps_the_retained_count() {
+        let mut clock = AudioTimestampClock::new();
+        // 30 秒間隔で記録し、60 秒の窓をまたがせる
+        for index in 0..5 {
+            let read_us = 1_000_000 + index as i64 * 30_000_000;
+            clock.record(read_us, read_us - 5_000);
+        }
+        assert_eq!(
+            clock.retained_count, 3,
+            "60 秒の窓に残る 3 件だけが残ること"
+        );
+        assert_eq!(
+            clock.observations.iter().count(),
+            clock.retained_count,
+            "残す件数と窓の実体が一致すること"
+        );
+    }
 }

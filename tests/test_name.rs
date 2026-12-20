@@ -160,6 +160,41 @@ mod parse_errors {
         );
     }
 
+    /// 事前検証でもエラーの優先順位が従来どおりであること
+    ///
+    /// 全フィールドを Vec に確保する前に長さとフィールド数を検証するようになっても、
+    /// 先に現れるデコードエラーを優先し、長さ超過はフィールド数超過より優先する。
+    #[test]
+    fn prevalidation_preserves_error_precedence() {
+        // track name のデコードエラーを namespace の合計長より先に返す
+        let long_track_invalid = format!("{}--.2E", "a".repeat(4097));
+        assert_eq!(
+            parse_name(&long_track_invalid),
+            Err(NameParseError::UppercaseHex)
+        );
+        // namespace のデコードエラーを合計長より先に返す
+        let long_namespace_invalid = format!("{}-.2E--y", "a".repeat(4097));
+        assert_eq!(
+            parse_name(&long_namespace_invalid),
+            Err(NameParseError::UppercaseHex)
+        );
+        // 長さ超過とフィールド数超過が同時なら長さ超過を優先する
+        let long_and_many = format!("{}-{}--y", vec!["a"; 32].join("-"), "a".repeat(4097));
+        assert_eq!(
+            parse_name(&long_and_many),
+            Err(NameParseError::FullNameTooLong)
+        );
+        // 空フィールドは合計長より先に検査する
+        let empty_and_long = format!("-{}--y", "a".repeat(4097));
+        assert_eq!(
+            parse_name(&empty_and_long),
+            Err(NameParseError::EmptyNamespaceField)
+        );
+        // 長大な入力も確保せずに長さ超過として拒否する
+        let huge = format!("{}--x", "a".repeat(100_000));
+        assert_eq!(parse_name(&huge), Err(NameParseError::FullNameTooLong));
+    }
+
     #[test]
     fn too_many_namespace_fields_rejected() {
         // 33 フィールド (> 32)
@@ -378,6 +413,35 @@ mod namespace_only {
         );
         assert_eq!(parse_track_name("-"), Err(NameParseError::InvalidEscape));
         assert_eq!(parse_track_name("a.2E"), Err(NameParseError::UppercaseHex));
+    }
+
+    /// namespace の事前検証でもエラーの優先順位が従来どおりであること
+    #[test]
+    fn namespace_prevalidation_preserves_error_precedence() {
+        // デコードエラーを合計長より先に返す
+        let long_invalid = format!("{}-.2E", "a".repeat(4097));
+        assert_eq!(
+            parse_namespace(&long_invalid),
+            Err(NameParseError::UppercaseHex)
+        );
+        // 長さ超過とフィールド数超過が同時なら長さ超過を優先する
+        let long_and_many = format!("{}-{}", vec!["a"; 32].join("-"), "a".repeat(4097));
+        assert_eq!(
+            parse_namespace(&long_and_many),
+            Err(NameParseError::NamespaceTooLong)
+        );
+        // 空フィールドは合計長より先に検査する
+        let empty_and_long = format!("-{}", "a".repeat(4097));
+        assert_eq!(
+            parse_namespace(&empty_and_long),
+            Err(NameParseError::EmptyNamespaceField)
+        );
+        // 長大な入力も確保せずに長さ超過として拒否する
+        let huge = "a".repeat(100_000);
+        assert_eq!(
+            parse_namespace(&huge),
+            Err(NameParseError::NamespaceTooLong)
+        );
     }
 
     #[test]

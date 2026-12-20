@@ -45,8 +45,9 @@ impl AltGroupGroupIds {
     /// `group_index` 番目の Group ID を返す
     ///
     /// 開始 Group ID から 1 ずつ増える (§4.3)。variant ごとの Group ID は同一である。
-    pub fn group_id(&self, group_index: u64) -> u64 {
-        self.start_group_id + group_index
+    /// `start_group_id + group_index` が u64 を超える場合は `None` を返す。
+    pub fn group_id(&self, group_index: u64) -> Option<u64> {
+        self.start_group_id.checked_add(group_index)
     }
 }
 
@@ -146,7 +147,9 @@ pub fn validate_multi_variant_packaging(variants: &[VariantPackaging]) -> Result
                              (group={previous}, keyframeSpacing={spacing}, objects={objects_in_group})"
                         )));
                     }
-                    if object.group_id != previous + 1 {
+                    // Group ID は u64 の上限で折り返さず、オーバーフローは不正な並びとする。
+                    // `previous + 1` は release で 0 へラップして検証を通過し、debug でパニックする
+                    if previous.checked_add(1) != Some(object.group_id) {
                         return Err(MessageError::InvalidCatalog(
                             "group IDs in a variant MUST increase by 1".to_string(),
                         ));
@@ -388,8 +391,27 @@ mod tests {
         let ids = allocate_alt_group_group_ids(100, 3);
         assert_eq!(ids.start_group_id, 100);
         assert_eq!(ids.variant_start_group_ids, vec![100, 100, 100]);
-        assert_eq!(ids.group_id(0), 100);
-        assert_eq!(ids.group_id(2), 102);
+        assert_eq!(ids.group_id(0), Some(100));
+        assert_eq!(ids.group_id(2), Some(102));
+    }
+
+    /// Group ID の加算が u64 を超える場合は None を返すこと
+    ///
+    /// オーバーフローをラップさせると、存在しない Group ID を有効な値として扱ってしまう。
+    #[test]
+    fn group_id_returns_none_on_overflow() {
+        let ids = allocate_alt_group_group_ids(u64::MAX - 1, 2);
+        assert_eq!(ids.group_id(0), Some(u64::MAX - 1));
+        assert_eq!(ids.group_id(1), Some(u64::MAX));
+        assert_eq!(
+            ids.group_id(2),
+            None,
+            "u64 を超える Group ID は None であること"
+        );
+
+        let ids = allocate_alt_group_group_ids(u64::MAX, 1);
+        assert_eq!(ids.group_id(0), Some(u64::MAX));
+        assert_eq!(ids.group_id(1), None, "u64::MAX の次は None であること");
     }
 
     #[test]
@@ -435,6 +457,39 @@ mod tests {
             objects: vec![object(100, 0, true), object(102, 0, true)],
         };
         assert!(validate_multi_variant_packaging(&[variant]).is_err());
+    }
+
+    /// u64::MAX の次の Group ID が 0 へ折り返す並びを拒否すること
+    ///
+    /// `previous + 1` は debug でパニックし、release で 0 へラップして検証を通過する。
+    /// checked_add でどちらのビルドでも同じエラーにすること。
+    #[test]
+    fn rejects_group_id_wrap_around() {
+        let variant = VariantPackaging {
+            keyframe_spacing: Some(1),
+            start_group_id: u64::MAX,
+            objects: vec![object(u64::MAX, 0, true), object(0, 0, true)],
+        };
+        let error = validate_multi_variant_packaging(&[variant])
+            .expect_err("u64::MAX の次に 0 が来る並びはエラーになること");
+        assert!(
+            error.to_string().contains("increase by 1"),
+            "Group ID の増加違反として分かること: {error}"
+        );
+    }
+
+    /// u64::MAX の Group が 1 つだけで終わる並びは受理すること
+    #[test]
+    fn accepts_group_id_at_u64_max() {
+        let variant = VariantPackaging {
+            keyframe_spacing: Some(1),
+            start_group_id: u64::MAX,
+            objects: vec![object(u64::MAX, 0, true)],
+        };
+        assert!(
+            validate_multi_variant_packaging(&[variant]).is_ok(),
+            "u64::MAX の Group は単独なら正当であること"
+        );
     }
 
     #[test]

@@ -33,6 +33,12 @@ use crate::message::{common::MAX_TRACK_NAME_LENGTH, common::TrackNamespace};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// Track Namespace のフィールド数の上限 (draft-ietf-moq-transport-23 §2.4.1 (Track Naming))
+///
+/// `TrackNamespace::new` と同じ上限である。全フィールドを Vec に確保する前にフィールド数を
+/// 検証するため、ここでも同じ値を持つ。
+const MAX_NAMESPACE_FIELDS: usize = 32;
+
 /// `parse_name` のエラー (draft-ietf-moq-transport-23 §8.8 (Representing Namespace and Track Names))
 ///
 /// draft-ietf-moq-transport-23 §8.8 (Representing Namespace and Track Names) のパース失敗は application-defined であり protocol violation ではない。呼び出し側が
@@ -189,20 +195,34 @@ pub fn serialize_name(namespace: &TrackNamespace, track_name: &[u8]) -> String {
 /// 適用する。空文字列は 0 フィールドの namespace になる。
 pub fn parse_namespace(s: &str) -> Result<TrackNamespace, NameParseError> {
     let bytes = s.as_bytes();
-    let mut fields = Vec::new();
+    // フィールドを Vec に確保する前に、デコードせずにフィールド数と合計長を検証する。
+    // 長大な入力で全フィールドを Vec 化してから拒否するのを避けるためである。
+    // エラーの優先順位は従来どおり (空フィールド・デコードエラー → 合計長 → フィールド数)
+    let mut total_len = 0usize;
+    let mut field_count = 0usize;
     if !bytes.is_empty() {
         for field_bytes in bytes.split(|&b| b == b'-') {
             if field_bytes.is_empty() {
                 return Err(NameParseError::EmptyNamespaceField);
             }
-            fields.push(decode_field(field_bytes, PercentEncoding::Forbidden)?);
+            total_len += decoded_field_len(field_bytes, PercentEncoding::Forbidden)?;
+            field_count += 1;
         }
     }
     // 合計長を先に検査する。長さ超過とフィールド数超過が同時に起きた場合は
     // 長さ超過を優先し、利用者が原因を判別できるようにする。
-    let total_len: usize = fields.iter().map(Vec::len).sum();
     if total_len > MAX_TRACK_NAME_LENGTH {
         return Err(NameParseError::NamespaceTooLong);
+    }
+    // TrackNamespace::new のフィールド数の上限を、確保の前に検証する
+    if field_count > MAX_NAMESPACE_FIELDS {
+        return Err(NameParseError::InvalidNamespace);
+    }
+    let mut fields = Vec::new();
+    if !bytes.is_empty() {
+        for field_bytes in bytes.split(|&b| b == b'-') {
+            fields.push(decode_field(field_bytes, PercentEncoding::Forbidden)?);
+        }
     }
     TrackNamespace::new(fields).map_err(|_| NameParseError::InvalidNamespace)
 }
@@ -251,57 +271,83 @@ fn is_uri_data_byte(b: u8) -> bool {
     )
 }
 
-/// pct-encoded の hex 1 桁を値へ変換する (大文字小文字は問わない)
+/// フィールドの先頭にある 1 単位をデコードする
 ///
-/// draft-ietf-moq-transport-23 §8.8 (Representing Namespace and Track Names) 表現の単一フィールドを binary バイト列へデコードする (同節の MUST を厳格に適用)
+/// draft-ietf-moq-transport-23 §8.8 (Representing Namespace and Track Names) 表現の
+/// 1 単位 (リテラル 1 バイト、`.` + 小文字 hex 2 桁、`%XX`、または URI 層が許す生の
+/// 1 バイト) を読み、デコードしたバイトと消費した入力バイト数を返す。
 ///
 /// `percent` が [`PercentEncoding::Allowed`] のときは、URI 層の `%XX` を 1 パスで
 /// データバイトとして取り出す。`.` + hex と `%XX` は別の層の表現であり、`%XX` の octet は
 /// リテラルであっても `RedundantEncoding` にしない (`%61` は 0x61 のデータバイト)。
-fn decode_field(bytes: &[u8], percent: PercentEncoding) -> Result<Vec<u8>, NameParseError> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if is_literal(b) {
-            out.push(b);
-            i += 1;
-        } else if b == b'.' {
-            // ピリオドの直後は必ず小文字 hex 2 桁
-            if i + 2 >= bytes.len() {
-                return Err(NameParseError::InvalidEscape);
-            }
-            let decoded = (decode_hex(bytes[i + 1])? << 4) | decode_hex(bytes[i + 2])?;
-            // リテラル表現可能バイトの hex 化は冗長 (例 `.61`)
-            if is_literal(decoded) {
-                return Err(NameParseError::RedundantEncoding);
-            }
-            out.push(decoded);
-            i += 3;
-        } else if percent == PercentEncoding::Allowed && b == b'%' {
-            // pct-encoded = "%" HEXDIG HEXDIG (大文字小文字は等価)
-            if i + 2 >= bytes.len() {
-                return Err(NameParseError::InvalidEscape);
-            }
-            // RFC 3986 §2.1 (Percent-Encoding) は `pct-encoded` の hex について
-            // 大文字小文字を等価とするため、`UppercaseHex` は適用しない。
-            let (Some(high), Some(low)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-            else {
-                return Err(NameParseError::InvalidEscape);
-            };
-            out.push((high << 4) | low);
-            i += 3;
-        } else if percent == PercentEncoding::Allowed && is_uri_data_byte(b) {
-            // ABNF が生のまま許す非リテラル文字 (`.` エスケープの対象外)
-            out.push(b);
-            i += 1;
-        } else {
-            // リテラル / `.` + 小文字 hex / (Allowed なら) `%XX` と ABNF の生文字の
-            // いずれでもないバイト (裸の `-`、`?`、`&`、非 ASCII、制御文字など)
+/// 検証だけを行う [`decoded_field_len`] と、実際にバイト列を作る [`decode_field`] で
+/// 規則が食い違わないよう、1 単位の処理をここに集約する。
+fn decode_field_unit(
+    bytes: &[u8],
+    percent: PercentEncoding,
+) -> Result<(u8, usize), NameParseError> {
+    let b = *bytes.first().ok_or(NameParseError::InvalidEscape)?;
+    if is_literal(b) {
+        return Ok((b, 1));
+    }
+    if b == b'.' {
+        // ピリオドの直後は必ず小文字 hex 2 桁
+        if bytes.len() < 3 {
             return Err(NameParseError::InvalidEscape);
         }
+        let decoded = (decode_hex(bytes[1])? << 4) | decode_hex(bytes[2])?;
+        // リテラル表現可能バイトの hex 化は冗長 (例 `.61`)
+        if is_literal(decoded) {
+            return Err(NameParseError::RedundantEncoding);
+        }
+        return Ok((decoded, 3));
+    }
+    if percent == PercentEncoding::Allowed && b == b'%' {
+        // pct-encoded = "%" HEXDIG HEXDIG (大文字小文字は等価)
+        if bytes.len() < 3 {
+            return Err(NameParseError::InvalidEscape);
+        }
+        // RFC 3986 §2.1 (Percent-Encoding) は `pct-encoded` の hex について
+        // 大文字小文字を等価とするため、`UppercaseHex` は適用しない。
+        let (Some(high), Some(low)) = (hex_nibble(bytes[1]), hex_nibble(bytes[2])) else {
+            return Err(NameParseError::InvalidEscape);
+        };
+        return Ok(((high << 4) | low, 3));
+    }
+    if percent == PercentEncoding::Allowed && is_uri_data_byte(b) {
+        // ABNF が生のまま許す非リテラル文字 (`.` エスケープの対象外)
+        return Ok((b, 1));
+    }
+    // リテラル / `.` + 小文字 hex / (Allowed なら) `%XX` と ABNF の生文字の
+    // いずれでもないバイト (裸の `-`、`?`、`&`、非 ASCII、制御文字など)
+    Err(NameParseError::InvalidEscape)
+}
+
+/// draft-ietf-moq-transport-23 §8.8 (Representing Namespace and Track Names) 表現の
+/// 単一フィールドを binary バイト列へデコードする (同節の MUST を厳格に適用)
+fn decode_field(bytes: &[u8], percent: PercentEncoding) -> Result<Vec<u8>, NameParseError> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (decoded, consumed) = decode_field_unit(rest, percent)?;
+        out.push(decoded);
+        rest = &rest[consumed..];
     }
     Ok(out)
+}
+
+/// 単一フィールドをデコードした結果のバイト長を、バイト列を確保せずに求める
+///
+/// 合計長の事前検証に使う。デコードの規則とエラーは [`decode_field`] と同じである。
+fn decoded_field_len(bytes: &[u8], percent: PercentEncoding) -> Result<usize, NameParseError> {
+    let mut len = 0usize;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (_, consumed) = decode_field_unit(rest, percent)?;
+        len += 1;
+        rest = &rest[consumed..];
+    }
+    Ok(len)
 }
 
 /// draft-ietf-moq-transport-23 §8.8 (Representing Namespace and Track Names) の MUST を厳格に適用してシリアライズ文字列を namespace タプル + track name へパースする
@@ -363,18 +409,24 @@ fn parse_name_inner(
     let ns_part = &bytes[..boundary];
     let track_part = &bytes[boundary + 2..];
 
-    // track name 部をデコードする (裸の `-` を含む想定外バイトは decode_field が InvalidEscape で弾く)
-    let track_name = decode_field(track_part, percent)?;
+    // バイト列を確保する前に、デコードせずに track name と namespace の合計長と
+    // フィールド数を検証する。長大な入力で全フィールドを Vec 化してから拒否するのを
+    // 避けるためである。エラーの優先順位は従来どおり (構造 → track name のデコード →
+    // namespace の空フィールド・デコード → 合計長 → フィールド数)
+    // 裸の `-` を含む想定外バイトは decoded_field_len が InvalidEscape で弾く
+    let track_len = decoded_field_len(track_part, percent)?;
 
-    // namespace 部を `-` で分割して各フィールドをデコードする。
+    // namespace 部を `-` で分割して各フィールドの長さを数える。
     // ns_part が空文字列なら 0 フィールド (空フィールド 1 個と混同しない)。
-    let mut fields = Vec::new();
+    let mut ns_len = 0usize;
+    let mut field_count = 0usize;
     if !ns_part.is_empty() {
         for field_bytes in ns_part.split(|&b| b == b'-') {
             if field_bytes.is_empty() {
                 return Err(NameParseError::EmptyNamespaceField);
             }
-            fields.push(decode_field(field_bytes, percent)?);
+            ns_len += decoded_field_len(field_bytes, percent)?;
+            field_count += 1;
         }
     }
 
@@ -384,9 +436,22 @@ fn parse_name_inner(
     // 必ず満たす)、Full Track Name 制約の範囲内で動作する。合計長は `TrackNamespace::new` が見ない
     // (namespace 単独しか見ない) ため、ここで合計を検証する。`new` の namespace 単独 4096 検査は、この
     // 合計検査を通過した時点で namespace 単独も 4096 以下が保証されるため発火しない。
-    let ns_len: usize = fields.iter().map(Vec::len).sum();
-    if ns_len + track_name.len() > MAX_TRACK_NAME_LENGTH {
+    if ns_len + track_len > MAX_TRACK_NAME_LENGTH {
         return Err(NameParseError::FullNameTooLong);
+    }
+
+    // フィールド数の上限を、確保の前に検証する
+    if field_count > MAX_NAMESPACE_FIELDS {
+        return Err(NameParseError::InvalidNamespace);
+    }
+
+    // 検証済みなので、ここからのデコードは必ず成功する
+    let track_name = decode_field(track_part, percent)?;
+    let mut fields = Vec::new();
+    if !ns_part.is_empty() {
+        for field_bytes in ns_part.split(|&b| b == b'-') {
+            fields.push(decode_field(field_bytes, percent)?);
+        }
     }
 
     // フィールド数 (<=32) を TrackNamespace::new で検証する。空フィールドと合計長は上で検証済みのため、

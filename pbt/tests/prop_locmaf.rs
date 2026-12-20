@@ -477,6 +477,38 @@ fn full_chunk_roundtrip() -> noprop::TestResult {
             );
             start += applied.sample_sizes[index] as usize;
         }
+        // 全 sample を順に返す iterator が、個別 accessor と同じ範囲を同じ順で返すこと
+        let byte_ranges: Vec<_> = applied.sample_byte_ranges().collect();
+        assert_eq!(
+            byte_ranges.len(),
+            applied.sample_count as usize,
+            "sample_byte_ranges が全 sample の範囲を返すこと"
+        );
+        for (index, range) in byte_ranges.iter().enumerate() {
+            assert_eq!(
+                applied.sample_byte_range(index),
+                Some(range.clone()),
+                "sample {index} の byte range が iterator と accessor で一致すること"
+            );
+        }
+        let subsample_ranges: Vec<_> = applied.sample_subsample_ranges().collect();
+        let subsample_count = applied
+            .cenc
+            .as_ref()
+            .and_then(|cenc| cenc.subsample_map.as_ref())
+            .map_or(0, |map| map.counts.len());
+        assert_eq!(
+            subsample_ranges.len(),
+            subsample_count,
+            "sample_subsample_ranges が sub-sample map の全 sample の範囲を返すこと"
+        );
+        for (index, range) in subsample_ranges.iter().enumerate() {
+            assert_eq!(
+                applied.sample_subsample_range(index),
+                Some(range.clone()),
+                "sample {index} の sub-sample range が iterator と accessor で一致すること"
+            );
+        }
         assert_eq!(
             applied.sample_byte_range(applied.sample_count as usize),
             None,

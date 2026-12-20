@@ -472,7 +472,9 @@ impl LocmafChunk {
     /// sample の mdat payload 内におけるバイト範囲を返す
     ///
     /// frame interface (§16) が mdat payload を sample 単位に切り出すために使う。
-    /// `index` が sample 数を超える場合は `None` を返す。計算量は `O(index)` である。
+    /// `index` が sample 数を超える場合は `None` を返す。計算量は `O(index)` であり、
+    /// 全 sample を順に処理すると `O(N²)` になる。全 sample を走査する場合は
+    /// [`LocmafChunk::sample_byte_ranges`] を使う。
     pub fn sample_byte_range(&self, index: usize) -> Option<Range<usize>> {
         if index >= self.sample_count as usize || index >= self.sample_sizes.len() {
             return None;
@@ -483,6 +485,34 @@ impl LocmafChunk {
         }
         let end = start.checked_add(self.sample_sizes[index] as usize)?;
         Some(start..end)
+    }
+
+    /// 全 sample の mdat payload 内におけるバイト範囲を先頭から順に返す
+    ///
+    /// [`LocmafChunk::sample_byte_range`] を全 sample に対して呼ぶと、1 sample ごとに
+    /// 先頭から size を足すため全体が `O(N²)` になる。本メソッドは累積の位置を保ちながら
+    /// 進むため、全体が `O(N)`、1 sample あたり `O(1)` である。frame interface (§16) が
+    /// 全 sample を走査するときは本メソッドを使う。
+    ///
+    /// 範囲を表せない sample (sample_sizes が sample_count に足りない、または size の
+    /// 累積が usize を超える) に達したら、そこで終了する。個別の sample の結果だけが
+    /// 必要な場合は [`LocmafChunk::sample_byte_range`] を使う。
+    pub fn sample_byte_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let sizes = self.sample_sizes.as_slice();
+        let sample_count = self.sample_count as usize;
+        let mut index = 0usize;
+        let mut next_start: Option<usize> = Some(0);
+        core::iter::from_fn(move || {
+            if index >= sample_count {
+                return None;
+            }
+            let size = *sizes.get(index)? as usize;
+            let start = next_start?;
+            let end = start.checked_add(size)?;
+            next_start = Some(end);
+            index += 1;
+            Some(start..end)
+        })
     }
 
     /// sample の duration を返す
@@ -537,6 +567,7 @@ impl LocmafChunk {
     /// 返した `Range<usize>` は [`LocmafCenc::subsample_map`] の
     /// `bytes_of_clear_data` / `bytes_of_protected_data` に共通で使う。sub-sample map が
     /// 無い場合と `index` が範囲外の場合は `None` を返す。計算量は `O(index)` である。
+    /// 全 sample を走査する場合は [`LocmafChunk::sample_subsample_ranges`] を使う。
     pub fn sample_subsample_range(&self, index: usize) -> Option<Range<usize>> {
         let cenc = self.cenc.as_ref()?;
         let map = cenc.subsample_map.as_ref()?;
@@ -549,6 +580,34 @@ impl LocmafChunk {
         }
         let end = start.checked_add(map.counts[index] as usize)?;
         Some(start..end)
+    }
+
+    /// 全 sample の sub-sample 情報が占める flatten 済みリストの範囲を先頭から順に返す
+    ///
+    /// [`LocmafChunk::sample_subsample_range`] を全 sample に対して呼ぶと、1 sample ごとに
+    /// 先頭から count を足すため全体が `O(N²)` になる。本メソッドは累積の位置を保ちながら
+    /// 進むため、全体が `O(N)`、1 sample あたり `O(1)` である。frame interface (§16) が
+    /// 全 sample を走査するときは本メソッドを使う。
+    ///
+    /// CENC 情報または sub-sample map が無い場合は空になる。範囲を表せない sample
+    /// (counts の累積が usize を超える) に達したら、そこで終了する。個別の sample の
+    /// 結果だけが必要な場合は [`LocmafChunk::sample_subsample_range`] を使う。
+    pub fn sample_subsample_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let counts = self
+            .cenc
+            .as_ref()
+            .and_then(|cenc| cenc.subsample_map.as_ref())
+            .map_or(&[][..], |map| map.counts.as_slice());
+        let mut index = 0usize;
+        let mut next_start: Option<usize> = Some(0);
+        core::iter::from_fn(move || {
+            let count = *counts.get(index)? as usize;
+            let start = next_start?;
+            let end = start.checked_add(count)?;
+            next_start = Some(end);
+            index += 1;
+            Some(start..end)
+        })
     }
 }
 

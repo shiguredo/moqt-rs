@@ -13,9 +13,17 @@ use alloc::{
 };
 
 use base64ct::{Base64, Base64Unpadded, Base64Url, Base64UrlUnpadded, Encoding};
+use hashbrown::HashSet;
 
 use crate::message::common::TrackNamespace;
 use crate::msf::uri::{MsfFragment, parse_msf_fragment};
+
+/// [`parse_url`] が受け付ける URL の最大バイト長
+///
+/// GOAWAY の New Session URI の上限 (draft-ietf-moq-transport-23 §9.2 (GOAWAY)、8,192
+/// バイト) と同じ値にする。CLI の `--url` もこの上限を超える入力は受け付けず、長大な URL で
+/// authority / path / fragment の分解やパーセントデコードに時間とメモリを使わないようにする。
+pub const MAX_MOQT_URL_LENGTH: usize = 8192;
 
 /// MOQT URI のパースで発生するエラー
 ///
@@ -66,6 +74,8 @@ pub enum MoqtUriError {
     /// 値は [`authority_parts`] が組み立てたメッセージである。userinfo を含む authority では
     /// ユーザー名・パスワードをメッセージに含めない。
     InvalidAuthority(String),
+    /// URL が [`MAX_MOQT_URL_LENGTH`] バイトを超える
+    UrlTooLong,
 }
 
 impl core::fmt::Display for MoqtUriError {
@@ -101,6 +111,9 @@ impl core::fmt::Display for MoqtUriError {
                 f.write_str("invalid cat parameter: not a non-empty Base64 token")
             }
             Self::InvalidAuthority(message) => f.write_str(message),
+            Self::UrlTooLong => {
+                write!(f, "URL is too long (max {MAX_MOQT_URL_LENGTH} bytes)")
+            }
         }
     }
 }
@@ -304,6 +317,7 @@ impl core::fmt::Debug for ServerUrl {
 /// - fragment が `<type>:<value>` でない / type の文字種が §6.1.1 に一致しない: `invalid moqt URI fragment`
 /// - `msf` fragment が MSF §11.1 の ABNF に一致しない: `invalid MSF fragment`
 /// - `cat` の値が Base64 でない / 空: `invalid cat parameter`
+/// - URL が [`MAX_MOQT_URL_LENGTH`] バイトを超える: `URL is too long`
 ///
 /// query と fragment は認可トークンを含み得て (connection URI のパラメータは
 /// draft-ietf-moq-msf-02 §11.5.2、fragment の `cat` は §11.1.1)、解析エラーはログや CLI の
@@ -312,6 +326,11 @@ impl core::fmt::Debug for ServerUrl {
 /// track-identifier、パラメータ名、パラメータ位置 (いずれも機密値でない) だけを示し、
 /// fragment type の値は示さない。
 pub fn parse_url(url: &str) -> Result<ServerUrl, MoqtUriError> {
+    // 長大な URL で分解やパーセントデコードに時間とメモリを使わないよう、先頭で長さを
+    // 検証する。GOAWAY の New Session URI の上限 (8,192 バイト) と揃える
+    if url.len() > MAX_MOQT_URL_LENGTH {
+        return Err(MoqtUriError::UrlTooLong);
+    }
     // RFC 3986 §3 (`URI = scheme ":" hier-part`) が scheme を `:` の前に置くことを定め、
     // §3.1 (Scheme) が比較の大文字小文字非区別を定める。エラーメッセージの生成は 1 箇所に集約する。
     let Some((scheme, rest)) = url.split_once(':') else {
@@ -511,11 +530,14 @@ fn parse_msf_value(fragment_value: &str) -> Result<MsfFragment, MoqtUriError> {
 /// エラーメッセージには `cat` の実値を含めない (認可トークンそのものであるため)。
 fn parse_cat_tokens(msf: &MsfFragment) -> Result<Vec<Vec<u8>>, MoqtUriError> {
     let mut tokens: Vec<Vec<u8>> = Vec::new();
+    // 重複の判定を `tokens.contains` の線形探索にすると cat の数で O(T²) になるため、
+    // `HashSet` で O(1) にする。返す順序は出現順を保つため Vec にも積む
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
     for text in msf.cat_tokens() {
         let token = decode_cat_token(text)?;
         // draft-ietf-moq-transport-23 §8.9 (Authorization Token Compression):
         // alias 解決後の (Token Type, Token Value) の重複は送れないため、同一トークンは畳む
-        if !tokens.contains(&token) {
+        if seen.insert(token.clone()) {
             tokens.push(token);
         }
     }
@@ -1004,6 +1026,42 @@ mod tests {
             assert!(!err.contains("bar=baz"), "query を含めないこと: {err}");
             assert!(!err.contains("AQID"), "token を反射しないこと: {err}");
         }
+    }
+
+    /// 上限ちょうどの URL は受理し、上限を超える URL は実値を出さずに拒否する
+    ///
+    /// GOAWAY の New Session URI の上限 (draft-ietf-moq-transport-23 §9.2、8,192 バイト) と
+    /// 揃え、公開の `parse_url` へ長大な入力を渡しても分解やパーセントデコードをさせない。
+    #[test]
+    fn parse_url_rejects_url_longer_than_the_limit() {
+        let prefix = "moqt://example.com/";
+        let max_url = format!("{prefix}{}", "a".repeat(MAX_MOQT_URL_LENGTH - prefix.len()));
+        assert_eq!(max_url.len(), MAX_MOQT_URL_LENGTH);
+        assert!(
+            parse_url(&max_url).is_ok(),
+            "上限ちょうどの URL は受理すること"
+        );
+
+        let too_long = format!("{max_url}a");
+        let err = parse_url(&too_long).expect_err("上限を超える URL はエラーになること");
+        assert_eq!(err, MoqtUriError::UrlTooLong);
+        let message = err.to_string();
+        assert!(
+            message.contains("URL is too long"),
+            "長さ超過として分かること: {message}"
+        );
+        assert!(
+            !message.contains("aaaa"),
+            "入力の URL 全体はエラーに含めないこと: {message}"
+        );
+
+        // 長さの検証を最初に行うため、未対応 scheme でも長すぎる入力は長さ超過として拒否する
+        let long_https = format!("https://example.com/{}", "a".repeat(MAX_MOQT_URL_LENGTH));
+        assert_eq!(
+            parse_url(&long_https).expect_err("上限を超える URL はエラーになること"),
+            MoqtUriError::UrlTooLong,
+            "上限を超える URL は scheme の解釈より先に拒否すること"
+        );
     }
 
     /// `//` が無い、または `//` の直後の authority が空の URL は authority の欠落として報告する

@@ -6,9 +6,9 @@
 //! それぞれで、補正の動きを固定する。
 
 use shiguredo_moqt::audio_clock::{
-    AUDIO_TIMESTAMP_OFFSET_RISE_HOLD_US, AUDIO_TIMESTAMP_OFFSET_STEP_MIN_SAMPLES,
-    AUDIO_TIMESTAMP_OFFSET_STEP_US, AUDIO_TIMESTAMP_OFFSET_STEP_WINDOW_US,
-    AUDIO_TIMESTAMP_OFFSET_WINDOW_US, AudioTimestampClock,
+    AUDIO_TIMESTAMP_MAX_OBSERVATIONS, AUDIO_TIMESTAMP_OFFSET_RISE_HOLD_US,
+    AUDIO_TIMESTAMP_OFFSET_STEP_MIN_SAMPLES, AUDIO_TIMESTAMP_OFFSET_STEP_US,
+    AUDIO_TIMESTAMP_OFFSET_STEP_WINDOW_US, AUDIO_TIMESTAMP_OFFSET_WINDOW_US, AudioTimestampClock,
 };
 
 /// 2026-09-25 付近の壁時計 (マイクロ秒)。`performance.timeOrigin + performance.now()` に相当する
@@ -571,4 +571,35 @@ fn reset_clears_observations_and_offset() {
     assert_eq!(clock.snapshot(), None, "消したら統計が無いこと");
     assert_eq!(clock.apply(0), None, "消したら換算できないこと");
     assert_eq!(clock.applied_us(), None, "消したら補正が無いこと");
+}
+
+/// 同じ時刻の観測が上限を超えても、直近の観測と補正と観測数は失われないこと
+///
+/// 窓に残す件数は上限で抑えるが、統計の観測数は記録した全件を数え、補正は直近の観測から
+/// 決まる。上限を超えた後も統計と換算が同じ規則で動くことを確かめる。
+#[test]
+fn record_bounds_retained_observations_at_the_limit() {
+    let mut clock = AudioTimestampClock::new();
+    let read_us = EPOCH_US;
+    let offset_us = CLOCK_LAG_US + MIN_READ_DELAY_US;
+    let total = AUDIO_TIMESTAMP_MAX_OBSERVATIONS * 2 + 1;
+    for _ in 0..total {
+        clock.record(read_us, read_us - offset_us);
+    }
+
+    let stats = clock.snapshot().expect("観測があるので統計があること");
+    assert_eq!(stats.samples, total as u64, "観測数は全件を数えること");
+    assert_eq!(stats.current_us, offset_us, "現在値が直近の観測であること");
+    assert_eq!(stats.min_us, offset_us, "最小値が観測した値であること");
+    assert_eq!(stats.max_us, offset_us, "最大値が観測した値であること");
+    assert_eq!(
+        clock.applied_us(),
+        Some(offset_us),
+        "補正が直近の観測から決まること"
+    );
+    assert_eq!(
+        clock.apply(0),
+        Some(offset_us),
+        "上限を超えた後も補正を当てて換算できること"
+    );
 }
