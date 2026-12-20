@@ -679,5 +679,5 @@ fn full_header_accepts_the_maximum_sample_count() {
 }
 
 // 4 GiB 超の mdat payload / genBox を必要とする 32 bit 上限 (MdatTooLarge /
-// BoxSizeOverflow) は cargo test では実行できない。境界比較は src/locmaf.rs の
-// validate_chunk と LocmafGenBox::reconstructed_len をレビューで確認する。
+// BoxSizeOverflow) は cargo test では実行できない。境界比較は src/locmaf/reconstruct.rs の
+// validate_chunk と src/locmaf.rs の LocmafGenBox::reconstructed_len をレビューで確認する。
