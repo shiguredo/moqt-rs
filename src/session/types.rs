@@ -15,7 +15,7 @@ use crate::msf::MsfCompression;
 use crate::object_properties::ObjectProperties;
 use crate::track_properties::TrackProperties;
 use alloc::borrow::Cow;
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use hashbrown::HashMap;
 
@@ -1122,6 +1122,348 @@ pub struct PublishNamespaceRequest {
     pub outstanding_updates: u64,
 }
 
+/// namespace / track の状態集合 1 つあたりの件数上限
+///
+/// SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS の受信・送信済み namespace / track の記録は
+/// request の破棄まで残るため、件数と総バイト数を上限で有界化する。上限超過時は辞書順で
+/// 先頭の記録から破棄する (古い記録を優先して残す順序情報は持たない)。破棄した記録は
+/// 重複・矛盾検出に使えなくなる既知の制限であり、検出漏れに倒す。
+const MAX_NAMESPACE_TRACKING_ENTRIES: usize = 100_000;
+
+/// namespace / track の状態集合 1 つあたりの総バイト上限 (1 MiB)
+///
+/// フィールドのバイト列と `Vec` ヘッダの概算で数える。prefix は bucket ごとに 1 回だけ
+/// 保持するため、同じ prefix に属する多数の suffix で prefix のバイト数が重複しない。
+const MAX_NAMESPACE_TRACKING_BYTES: usize = 1024 * 1024;
+
+/// namespace のフィールド列の概算バイト数
+fn namespace_fields_bytes(fields: &[Vec<u8>]) -> usize {
+    fields
+        .iter()
+        .map(|field| field.len().saturating_add(core::mem::size_of::<Vec<u8>>()))
+        .fold(core::mem::size_of::<Vec<Vec<u8>>>(), usize::saturating_add)
+}
+
+/// track 名の概算バイト数
+fn track_name_bytes(track_name: &[u8]) -> usize {
+    track_name
+        .len()
+        .saturating_add(core::mem::size_of::<Vec<u8>>())
+}
+
+/// track key (suffix と track name) の概算バイト数
+fn track_key_bytes(suffix: &[Vec<u8>], track_name: &[u8]) -> usize {
+    namespace_fields_bytes(suffix).saturating_add(track_name_bytes(track_name))
+}
+
+/// 件数と総バイト数に上限を持つ namespace suffix の集合
+///
+/// `NamespaceSubscription::sent_suffixes` のように suffix だけを保持する集合で使う。
+/// prefix は保持しない。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundedSuffixSet {
+    /// 保持している suffix の集合
+    suffixes: BTreeSet<Vec<Vec<u8>>>,
+    /// 保持している suffix の概算バイト数
+    total_bytes: usize,
+}
+
+impl BoundedSuffixSet {
+    /// 集合が空かどうかを返す
+    pub fn is_empty(&self) -> bool {
+        self.suffixes.is_empty()
+    }
+
+    /// 保持している suffix 数を返す
+    pub fn len(&self) -> usize {
+        self.suffixes.len()
+    }
+
+    /// 指定 suffix が含まれるか
+    pub fn contains(&self, suffix: &[Vec<u8>]) -> bool {
+        self.suffixes.contains(suffix)
+    }
+
+    /// suffix を追加する
+    ///
+    /// 既に含まれる場合は `false` を返す。上限を超える場合は辞書順で先頭の既存要素を
+    /// 破棄してから追加し、追加できた場合は `true` を返す。
+    pub fn insert(&mut self, suffix: Vec<Vec<u8>>) -> bool {
+        if self.suffixes.contains(suffix.as_slice()) {
+            return false;
+        }
+        let bytes = namespace_fields_bytes(&suffix);
+        self.enforce_capacity(bytes);
+        self.suffixes.insert(suffix);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        true
+    }
+
+    /// suffix を削除する
+    pub fn remove(&mut self, suffix: &[Vec<u8>]) -> bool {
+        let Some(removed) = self.suffixes.take(suffix) else {
+            return false;
+        };
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(namespace_fields_bytes(&removed));
+        true
+    }
+
+    /// すべての suffix を破棄する
+    pub fn clear(&mut self) {
+        self.suffixes.clear();
+        self.total_bytes = 0;
+    }
+
+    /// 追加分を含めて上限に収まるよう、辞書順で先頭の要素から破棄する
+    fn enforce_capacity(&mut self, additional_bytes: usize) {
+        while !self.suffixes.is_empty()
+            && (self.suffixes.len() >= MAX_NAMESPACE_TRACKING_ENTRIES
+                || self.total_bytes.saturating_add(additional_bytes) > MAX_NAMESPACE_TRACKING_BYTES)
+        {
+            let Some(oldest) = self.suffixes.pop_first() else {
+                break;
+            };
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(namespace_fields_bytes(&oldest));
+        }
+    }
+
+    /// すべての suffix を取り出して空にする
+    fn take_all(&mut self) -> BTreeSet<Vec<Vec<u8>>> {
+        self.total_bytes = 0;
+        core::mem::take(&mut self.suffixes)
+    }
+}
+
+/// prefix を共有して suffix だけを保持する受信済み namespace の集合
+///
+/// `NamespaceSubscription::received_namespaces` で使う。完全な namespace は prefix と suffix を
+/// 結合して必要な時だけ構築する。prefix は `NamespaceSubscription::track_namespace` と
+/// 同期して保持し、prefix 更新時は [`ReceivedNamespaceSet::rekey`] で suffix を付け替える。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReceivedNamespaceSet {
+    /// 完全な namespace を組み立てるための現在の prefix
+    prefix: Vec<Vec<u8>>,
+    /// 受信済みの suffix
+    suffixes: BoundedSuffixSet,
+}
+
+impl ReceivedNamespaceSet {
+    /// 指定 prefix の空集合を作る
+    pub(crate) fn new(prefix: &[Vec<u8>]) -> Self {
+        Self {
+            prefix: prefix.to_vec(),
+            suffixes: BoundedSuffixSet::default(),
+        }
+    }
+
+    /// 集合が空かどうかを返す
+    pub fn is_empty(&self) -> bool {
+        self.suffixes.is_empty()
+    }
+
+    /// 受信済み namespace 数を返す
+    pub fn len(&self) -> usize {
+        self.suffixes.len()
+    }
+
+    /// 完全な namespace (prefix + suffix) が含まれるか
+    pub fn contains(&self, full_fields: &[Vec<u8>]) -> bool {
+        full_fields
+            .strip_prefix(self.prefix.as_slice())
+            .is_some_and(|suffix| self.suffixes.contains(suffix))
+    }
+
+    /// 完全な namespace (prefix + suffix) を追加する
+    ///
+    /// prefix で始まらない場合は何もせず `false` を返す。
+    pub fn insert(&mut self, full_fields: &[Vec<u8>]) -> bool {
+        let Some(suffix) = full_fields.strip_prefix(self.prefix.as_slice()) else {
+            return false;
+        };
+        self.suffixes.insert(suffix.to_vec())
+    }
+
+    /// 完全な namespace (prefix + suffix) を削除する
+    pub fn remove(&mut self, full_fields: &[Vec<u8>]) -> bool {
+        let Some(suffix) = full_fields.strip_prefix(self.prefix.as_slice()) else {
+            return false;
+        };
+        self.suffixes.remove(suffix)
+    }
+
+    /// prefix を差し替え、新しい prefix と一致しなくなった完全な namespace を返す
+    ///
+    /// 一致し続ける namespace は新しい prefix 基準の suffix へ付け替える。
+    pub(crate) fn rekey(&mut self, new_prefix: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
+        let old_prefix = core::mem::replace(&mut self.prefix, new_prefix.to_vec());
+        let old_suffixes = self.suffixes.take_all();
+        let mut ended = Vec::new();
+        for suffix in old_suffixes {
+            let full: Vec<Vec<u8>> = old_prefix.iter().cloned().chain(suffix).collect();
+            if let Some(new_suffix) = full.strip_prefix(new_prefix) {
+                self.suffixes.insert(new_suffix.to_vec());
+            } else {
+                ended.push(full);
+            }
+        }
+        ended
+    }
+
+    /// 完全な namespace をすべて取り出して空にする
+    pub(crate) fn take_full(&mut self) -> Vec<Vec<Vec<u8>>> {
+        let prefix = self.prefix.clone();
+        self.suffixes
+            .take_all()
+            .into_iter()
+            .map(|suffix| prefix.iter().cloned().chain(suffix).collect())
+            .collect()
+    }
+}
+
+/// prefix ごとに「suffix -> track name の集合」を保持する入れ子
+type TrackKeyBuckets = BTreeMap<Vec<Vec<u8>>, BTreeMap<Vec<Vec<u8>>, BTreeSet<Vec<u8>>>>;
+
+/// prefix を共有して suffix と track name だけを保持する track の集合
+///
+/// `TrackSubscription` の受信・送信済み track の記録で使う。prefix は bucket ごとに 1 回だけ
+/// 保持し、同じ prefix に属する多数の track で prefix のバイト数が重複しない。完全な
+/// Track Namespace は照合時に呼び出し側が持つ値をそのまま使う。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackKeySet {
+    /// prefix -> suffix -> track name の集合
+    buckets: TrackKeyBuckets,
+    /// 保持している track 数
+    entries: usize,
+    /// 保持している prefix / suffix / track name の概算バイト数
+    total_bytes: usize,
+}
+
+impl TrackKeySet {
+    /// 集合が空かどうかを返す
+    pub fn is_empty(&self) -> bool {
+        self.entries == 0
+    }
+
+    /// 保持している track 数を返す
+    pub fn len(&self) -> usize {
+        self.entries
+    }
+
+    /// 完全な Track Namespace と track name の組が含まれるか
+    ///
+    /// 既存の公開フィールド利用側 (テストを含む) との互換のための入口である。
+    pub fn contains(&self, key: &(Vec<Vec<u8>>, Vec<u8>)) -> bool {
+        self.contains_full(&key.0, &key.1)
+    }
+
+    /// 完全な Track Namespace と track name の組が含まれるか
+    pub fn contains_full(&self, full_fields: &[Vec<u8>], track_name: &[u8]) -> bool {
+        self.buckets.iter().any(|(prefix, suffixes)| {
+            full_fields
+                .strip_prefix(prefix.as_slice())
+                .and_then(|suffix| suffixes.get(suffix))
+                .is_some_and(|names| names.contains(track_name))
+        })
+    }
+
+    /// 完全な Track Namespace と track name の組を追加する
+    ///
+    /// `prefix` は `full_fields` の先頭と一致する Track Namespace prefix である。既に同じ
+    /// 完全名が含まれる場合は `false` を返す。上限を超える場合は辞書順で先頭の既存要素を
+    /// 破棄してから追加し、追加できた場合は `true` を返す。
+    pub fn insert(
+        &mut self,
+        full_fields: &[Vec<u8>],
+        track_name: &[u8],
+        prefix: &[Vec<u8>],
+    ) -> bool {
+        let Some(suffix) = full_fields.strip_prefix(prefix) else {
+            return false;
+        };
+        if self.contains_full(full_fields, track_name) {
+            return false;
+        }
+        let entry_bytes = track_key_bytes(suffix, track_name);
+        let new_bucket_bytes = if self.buckets.contains_key(prefix) {
+            0
+        } else {
+            namespace_fields_bytes(prefix)
+        };
+        self.enforce_capacity(entry_bytes, new_bucket_bytes);
+        // 既存 bucket への登録で prefix の大きなバイト列を毎回複製しない
+        let suffixes = match self.buckets.get_mut(prefix) {
+            Some(suffixes) => suffixes,
+            None => self.buckets.entry(prefix.to_vec()).or_default(),
+        };
+        let names = suffixes.entry(suffix.to_vec()).or_default();
+        if names.insert(track_name.to_vec()) {
+            self.entries = self.entries.saturating_add(1);
+        }
+        self.total_bytes = self
+            .total_bytes
+            .saturating_add(entry_bytes)
+            .saturating_add(new_bucket_bytes);
+        true
+    }
+
+    /// 追加分を含めて上限に収まるよう、辞書順で先頭の要素から破棄する
+    fn enforce_capacity(&mut self, additional_bytes: usize, additional_bucket_bytes: usize) {
+        while !self.is_empty()
+            && (self.len() >= MAX_NAMESPACE_TRACKING_ENTRIES
+                || self
+                    .total_bytes
+                    .saturating_add(additional_bytes)
+                    .saturating_add(additional_bucket_bytes)
+                    > MAX_NAMESPACE_TRACKING_BYTES)
+        {
+            self.evict_first();
+        }
+    }
+
+    /// 辞書順で先頭の (prefix, suffix, track name) を 1 件破棄する
+    fn evict_first(&mut self) {
+        let Some((prefix_key, suffix_key, track_name)) =
+            self.buckets.iter().find_map(|(prefix, suffixes)| {
+                suffixes.iter().find_map(|(suffix, names)| {
+                    names
+                        .iter()
+                        .next()
+                        .map(|name| (prefix.clone(), suffix.clone(), name.clone()))
+                })
+            })
+        else {
+            return;
+        };
+        let entry_bytes = track_key_bytes(&suffix_key, &track_name);
+        let bucket_empty = if let Some(suffixes) = self.buckets.get_mut(&prefix_key) {
+            let mut suffix_empty = false;
+            if let Some(names) = suffixes.get_mut(&suffix_key) {
+                if names.remove(&track_name) {
+                    self.entries = self.entries.saturating_sub(1);
+                }
+                suffix_empty = names.is_empty();
+            }
+            if suffix_empty {
+                suffixes.remove(&suffix_key);
+            }
+            suffixes.is_empty()
+        } else {
+            false
+        };
+        if bucket_empty {
+            self.buckets.remove(&prefix_key);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(namespace_fields_bytes(&prefix_key));
+        }
+        self.total_bytes = self.total_bytes.saturating_sub(entry_bytes);
+    }
+}
+
 /// SUBSCRIBE_NAMESPACE request の状態 (draft-ietf-moq-transport-23 §9.14 (SUBSCRIBE_NAMESPACE))
 ///
 /// `my_role` が Subscriber なら requester (発見を要求する側)、Publisher なら responder
@@ -1147,16 +1489,19 @@ pub struct NamespaceSubscription {
     pub state: NamespaceRequestState,
     /// 自側が送信して未応答の REQUEST_UPDATE 数
     pub outstanding_updates: u64,
-    /// requester 側で受信済みの完全な namespace (prefix + suffix)
+    /// requester 側で受信済みの namespace
     ///
     /// draft §9.16 (NAMESPACE_DONE): "The publisher MUST NOT send NAMESPACE_DONE for a namespace
     /// suffix before the corresponding NAMESPACE." の受信側検証と、prefix 更新時の暗黙
     /// NAMESPACE_DONE (§9.5.2) に使う。
-    pub received_namespaces: BTreeSet<Vec<Vec<u8>>>,
+    ///
+    /// prefix を共有し、集合には suffix だけを保持する。完全な namespace は照合・イベント
+    /// 発行時にだけ組み立てる。
+    pub received_namespaces: ReceivedNamespaceSet,
     /// responder 側で送信済みの suffix
     ///
     /// NAMESPACE を送る前の NAMESPACE_DONE を API で拒否するために使う。
-    pub sent_suffixes: BTreeSet<Vec<Vec<u8>>>,
+    pub sent_suffixes: BoundedSuffixSet,
 }
 
 /// SUBSCRIBE_TRACKS request の状態 (draft-ietf-moq-transport-23 §9.17 (SUBSCRIBE_TRACKS))
@@ -1184,19 +1529,19 @@ pub struct TrackSubscription {
     pub state: NamespaceRequestState,
     /// 自側が送信して未応答の REQUEST_UPDATE 数
     pub outstanding_updates: u64,
-    /// requester 側で PUBLISH を受信済みの track ((完全な Track Namespace, track name))
+    /// requester 側で PUBLISH を受信済みの track (prefix を共有した suffix と track name)
     ///
     /// draft §9.5.2 (Updating Namespace Subscriptions): publisher は同じ SUBSCRIBE_TRACKS に
     /// 対して同じ track の PUBLISH を 2 回送ってはならない。同じく §3.6.3 (Skipped Tracks):
     /// PUBLISH_SKIPPED を送った track には PUBLISH を送ってはならない。受信側で両者を
     /// PROTOCOL_VIOLATION として検出するために使う。
-    pub received_published: BTreeSet<(Vec<Vec<u8>>, Vec<u8>)>,
-    /// requester 側で PUBLISH_SKIPPED を受信済みの track ((完全な Track Namespace, track name))
-    pub received_skipped: BTreeSet<(Vec<Vec<u8>>, Vec<u8>)>,
-    /// responder 側で PUBLISH を送信済みの track ((完全な Track Namespace, track name))
-    pub sent_published: BTreeSet<(Vec<Vec<u8>>, Vec<u8>)>,
-    /// responder 側で PUBLISH_SKIPPED を送信済みの track ((完全な Track Namespace, track name))
-    pub sent_skipped: BTreeSet<(Vec<Vec<u8>>, Vec<u8>)>,
+    pub received_published: TrackKeySet,
+    /// requester 側で PUBLISH_SKIPPED を受信済みの track (prefix を共有した suffix と track name)
+    pub received_skipped: TrackKeySet,
+    /// responder 側で PUBLISH を送信済みの track (prefix を共有した suffix と track name)
+    pub sent_published: TrackKeySet,
+    /// responder 側で PUBLISH_SKIPPED を送信済みの track (prefix を共有した suffix と track name)
+    pub sent_skipped: TrackKeySet,
 }
 
 /// request が終端した原因 (draft-ietf-moq-transport-23 §3.1 (Subscriptions) / §6.4.2.3 (Request Cancellation and Rejection) / §9.2 (GOAWAY) / §12.1 (Malformed Tracks))
@@ -1463,9 +1808,10 @@ impl DeadlineTimer {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeadlineTimer, DeliveryTimeoutState, DynamicGroupsSupport, HashMap, StreamCountState,
+        BTreeMap, BoundedSuffixSet, DeadlineTimer, DeliveryTimeoutState, DynamicGroupsSupport,
+        HashMap, MAX_ENDED_GROUPS_PER_SUBSCRIPTION, ReceivedNamespaceSet, StreamCountState,
         Subscription, SubscriptionInitiator, SubscriptionPublishDone, SubscriptionRangeFilters,
-        SubscriptionState, TrackNamespace, TrackRole,
+        SubscriptionState, TrackKeySet, TrackNamespace, TrackRole,
     };
     use crate::message::ReasonPhrase;
     use crate::track_properties::TrackProperties;
@@ -1524,7 +1870,7 @@ mod tests {
             filter_start: None,
             filter_end: None,
             range_filters: SubscriptionRangeFilters::default(),
-            ended_groups: HashMap::new(),
+            ended_groups: BTreeMap::new(),
             end_of_track: None,
             pending_update_params: VecDeque::new(),
             pending_outgoing_update_filters: VecDeque::new(),
@@ -1644,6 +1990,179 @@ mod tests {
         assert_eq!(timer.since_ms, None);
         assert_eq!(timer.deadline_ms, None);
         assert!(!timer.expired);
+    }
+
+    /// `ended_groups` は上限を超えると最も古い Group (最小の Group ID) から破棄されること
+    #[test]
+    fn ended_groups_are_capped_and_oldest_is_evicted() {
+        let mut sub = terminated_subscription_with_publish_done(true, false, 0);
+        // 同じ Group への再記録は小さい方 (手前の終端) を残す
+        sub.record_ended_group(5, 10);
+        sub.record_ended_group(5, 3);
+        sub.record_ended_group(5, 8);
+        assert_eq!(
+            sub.ended_groups.get(&5),
+            Some(&3),
+            "同じ Group では最も小さい終端位置を残すこと"
+        );
+
+        let mut sub = terminated_subscription_with_publish_done(true, false, 0);
+        for group_id in 0..=MAX_ENDED_GROUPS_PER_SUBSCRIPTION as u64 {
+            sub.record_ended_group(group_id, 0);
+        }
+        assert_eq!(
+            sub.ended_groups.len(),
+            MAX_ENDED_GROUPS_PER_SUBSCRIPTION,
+            "保持する Group 数は上限に収まること"
+        );
+        assert!(
+            !sub.ended_groups.contains_key(&0),
+            "最も古い Group (最小の Group ID) は破棄されること"
+        );
+        assert!(
+            sub.ended_groups
+                .contains_key(&(MAX_ENDED_GROUPS_PER_SUBSCRIPTION as u64)),
+            "新しい Group は保持されること"
+        );
+    }
+
+    /// 受信済み namespace は suffix だけを保持し、prefix 更新で新しい prefix 基準へ付け替わること
+    #[test]
+    fn received_namespace_set_rekeys_suffixes_on_prefix_update() {
+        let mut set = ReceivedNamespaceSet::new(&[b"live".to_vec(), b"mic".to_vec()]);
+        assert!(set.insert(&[b"live".to_vec(), b"mic".to_vec(), b"cam".to_vec()]));
+        assert!(set.insert(&[
+            b"live".to_vec(),
+            b"mic".to_vec(),
+            b"mic2".to_vec(),
+            b"cam".to_vec(),
+        ]));
+        assert_eq!(set.len(), 2);
+        assert!(
+            set.contains(&[b"live".to_vec(), b"mic".to_vec(), b"cam".to_vec()]),
+            "完全な namespace で照合できること"
+        );
+
+        // prefix を [live, mic, mic2] へ広げる。cam は新 prefix と一致しないため終了する
+        let ended = set.rekey(&[b"live".to_vec(), b"mic".to_vec(), b"mic2".to_vec()]);
+        assert_eq!(
+            ended,
+            vec![vec![b"live".to_vec(), b"mic".to_vec(), b"cam".to_vec()]],
+            "新しい prefix と一致しない namespace だけが完全名で返ること"
+        );
+        assert_eq!(set.len(), 1, "一致する namespace だけが残ること");
+        assert!(
+            set.contains(&[
+                b"live".to_vec(),
+                b"mic".to_vec(),
+                b"mic2".to_vec(),
+                b"cam".to_vec(),
+            ]),
+            "一致する namespace は新しい prefix 基準でも照合できること"
+        );
+        assert!(
+            !set.contains(&[b"live".to_vec(), b"mic".to_vec(), b"cam".to_vec()]),
+            "終了した namespace は含まれないこと"
+        );
+        assert_eq!(
+            set.take_full(),
+            vec![vec![
+                b"live".to_vec(),
+                b"mic".to_vec(),
+                b"mic2".to_vec(),
+                b"cam".to_vec(),
+            ]],
+            "終端処理で完全な namespace を組み立てられること"
+        );
+        assert!(set.is_empty(), "取り出した後は空になること");
+    }
+
+    /// track の集合は prefix を共有しつつ完全名で照合でき、別 prefix からの重複も検出すること
+    #[test]
+    fn track_key_set_detects_duplicates_across_prefixes() {
+        let mut set = TrackKeySet::default();
+        let full = vec![b"alpha".to_vec(), b"cam".to_vec()];
+        assert!(
+            set.insert(&full, b"video", &[b"alpha".to_vec()]),
+            "初回の登録は成功すること"
+        );
+        assert!(
+            !set.insert(&full, b"video", &[b"alpha".to_vec()]),
+            "同じ prefix からの重複は拒否されること"
+        );
+        assert!(
+            !set.insert(&full, b"video", &[b"alpha".to_vec(), b"cam".to_vec()]),
+            "より長い prefix で分割しても同じ完全名の重複を検出すること"
+        );
+        assert_eq!(set.len(), 1);
+        assert!(
+            set.contains(&(full.clone(), b"video".to_vec())),
+            "完全名で照合できること"
+        );
+        assert!(
+            !set.contains(&(full, b"audio".to_vec())),
+            "track name が異なる場合は含まれないこと"
+        );
+
+        // 別 prefix の track は追加できる
+        assert!(set.insert(
+            &[b"beta".to_vec(), b"cam".to_vec()],
+            b"video",
+            &[b"beta".to_vec()]
+        ));
+        assert_eq!(set.len(), 2);
+    }
+
+    /// track の集合は総バイト上限を超えると古い要素から破棄されること
+    #[test]
+    fn track_key_set_is_bounded_by_total_bytes() {
+        let mut set = TrackKeySet::default();
+        let prefix = vec![b"p".to_vec()];
+        let full = vec![b"p".to_vec(), b"s".to_vec()];
+        let entries = 300_u32;
+        for index in 0..entries {
+            // 4,096 バイトの track name を 300 件登録すると 1 MiB を超える
+            let mut track_name = vec![b'x'; 4096];
+            track_name[..4].copy_from_slice(&index.to_be_bytes());
+            assert!(
+                set.insert(&full, &track_name, &prefix),
+                "上限内に収まる間は登録できること"
+            );
+        }
+        assert!(
+            set.len() < entries as usize,
+            "総バイト上限により全件は保持されないこと"
+        );
+        // 最後に登録した要素は残り、最初に登録した要素は破棄される
+        let mut latest = vec![b'x'; 4096];
+        latest[..4].copy_from_slice(&(entries - 1).to_be_bytes());
+        assert!(
+            set.contains_full(&full, &latest),
+            "最後に登録した要素は保持されること"
+        );
+        let mut oldest = vec![b'x'; 4096];
+        oldest[..4].copy_from_slice(&0_u32.to_be_bytes());
+        assert!(
+            !set.contains_full(&full, &oldest),
+            "最初に登録した要素は破棄されること"
+        );
+    }
+
+    /// suffix 集合の追加・削除・全消去の基本動作
+    #[test]
+    fn bounded_suffix_set_inserts_and_removes() {
+        let mut set = BoundedSuffixSet::default();
+        let suffix = vec![b"cam".to_vec()];
+        assert!(set.insert(suffix.clone()));
+        assert!(!set.insert(suffix.clone()), "重複は false を返すこと");
+        assert!(set.contains(&suffix));
+        assert_eq!(set.len(), 1);
+        assert!(set.remove(&suffix));
+        assert!(!set.remove(&suffix), "削除済みは false を返すこと");
+        assert!(set.is_empty());
+        assert!(set.insert(suffix));
+        set.clear();
+        assert!(set.is_empty(), "clear で空になること");
     }
 }
 
@@ -2039,7 +2558,10 @@ pub struct Subscription {
     /// Malformed のままになる (有効な Object ID 1 点だけの既知の限界)。
     /// Object 0 個の Subgroup は `record_group_end_after` を通らず 0 を直接記録するため、
     /// この限界の対象外である。
-    pub ended_groups: HashMap<u64, u64>,
+    ///
+    /// Group ID 順の `BTreeMap` で保持し、上限超過時は最小の Group ID (最も古いとみなす)
+    /// を O(log N) で破棄する。破棄した Group の終端検証は行われない (既知の制限)。
+    pub ended_groups: BTreeMap<u64, u64>,
     /// Track の終端位置 (draft §11.1.1 (Object Status))
     ///
     /// 値は終端を宣言した Object 自身の Location (存在しない最小の Location ではない)。
@@ -2276,12 +2798,37 @@ impl SubscriptionRangeFilters {
 /// §10.4: "If omitted, the Default Publisher Priority is 128."
 pub const PUBLISHER_PRIORITY_DEFAULT: u8 = 128;
 
+/// 1 subscription が `ended_groups` に保持する Group 数の上限
+///
+/// `ended_groups` は購読破棄まで残るため、Group 数に上限を設けて保持量を有界化する。
+/// 上限超過時は Group ID が最小の Group (draft-ietf-moq-transport-23 §2.3.1 (Group IDs)
+/// が Group ID は時間とともに増加する SHOULD と定めるため最も古いとみなす) から破棄する。
+/// 破棄した Group の終端検証は行われない (既知の制限)。
+const MAX_ENDED_GROUPS_PER_SUBSCRIPTION: usize = 100_000;
+
 /// DEFAULT_PUBLISHER_GROUP_ORDER の既定値 Ascending (draft-ietf-moq-transport-23 §10.5 (DEFAULT PUBLISHER GROUP ORDER))
 ///
 /// §10.5: "If omitted, the publisher's preference is Ascending (0x1)."
 pub const DEFAULT_PUBLISHER_GROUP_ORDER_ASCENDING: u8 = 0x1;
 
 impl Subscription {
+    /// Group の終端位置 (存在しない最小の Object ID) を記録する
+    ///
+    /// 同じ Group に複数の終端宣言があれば、より手前の終端 (小さい Object ID) を残す。
+    /// 未登録の Group が上限に達している場合は、最も古い Group (最小の Group ID) を
+    /// 破棄してから登録する。
+    pub(crate) fn record_ended_group(&mut self, group_id: u64, end_object_id: u64) {
+        if let Some(existing) = self.ended_groups.get_mut(&group_id) {
+            *existing = (*existing).min(end_object_id);
+            return;
+        }
+        if self.ended_groups.len() >= MAX_ENDED_GROUPS_PER_SUBSCRIPTION {
+            // 最小の Group ID (最も古いとみなす) を O(log N) で破棄する
+            self.ended_groups.pop_first();
+        }
+        self.ended_groups.insert(group_id, end_object_id);
+    }
+
     /// peer が PUBLISH / SUBSCRIBE_OK で送った MSF_COMPRESSION を解決する
     ///
     /// draft-ietf-moq-msf-02 §12.1.1 (Compression Signaling): subscriber は Track

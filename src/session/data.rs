@@ -3940,8 +3940,7 @@ impl Session {
                 // Malformed のままになる既知の限界がある (`Subscription::ended_groups` の doc)。
                 let end = object_id.saturating_add(1);
                 // 既にもっと手前で終端宣言されている場合は狭い方 (小さい方) を残す
-                let entry = subscription.ended_groups.entry(group_id).or_insert(end);
-                *entry = (*entry).min(end);
+                subscription.record_ended_group(group_id, end);
             }
             OBJECT_STATUS_END_OF_TRACK => {
                 let location = Location {
@@ -3974,8 +3973,7 @@ impl Session {
             return;
         };
         let end = last_object_id.saturating_add(1);
-        let entry = subscription.ended_groups.entry(group_id).or_insert(end);
-        *entry = (*entry).min(end);
+        subscription.record_ended_group(group_id, end);
     }
 
     /// Malformed Track を検出したときに同じ Track の全 request を終端する (draft §12.1 (Malformed Tracks))
@@ -4551,7 +4549,7 @@ impl Session {
                         if let Some(subscription) =
                             self.subscriptions.get_mut(&attributed_request_id)
                         {
-                            subscription.ended_groups.insert(stream.group_id, 0);
+                            subscription.record_ended_group(stream.group_id, 0);
                         }
                     }
                 }

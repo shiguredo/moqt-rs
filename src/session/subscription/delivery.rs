@@ -399,7 +399,7 @@ mod tests {
             filter_start: None,
             filter_end: None,
             range_filters: SubscriptionRangeFilters::default(),
-            ended_groups: hashbrown::HashMap::new(),
+            ended_groups: alloc::collections::BTreeMap::new(),
             end_of_track: None,
             pending_update_params: VecDeque::new(),
             pending_outgoing_update_filters: VecDeque::new(),

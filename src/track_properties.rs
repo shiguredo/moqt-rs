@@ -43,7 +43,9 @@
 // 直接 import しない (LOC の定数はスコープ表 `crate::property_scope` 経由で参照する)。
 use crate::property::{CODEC_STRING_TYPE as PROP_CODEC_STRING, validate_codec_string_utf8};
 use crate::{error::MessageError, varint};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use hashbrown::HashMap;
 
 /// OBJECT_DELIVERY_TIMEOUT プロパティ (Property Type 0x02, draft-ietf-moq-transport-23 §10.2 (OBJECT_DELIVERY_TIMEOUT))
 pub const PROP_OBJECT_DELIVERY_TIMEOUT: u64 = 0x02;
@@ -134,33 +136,130 @@ pub struct TrackProperty {
 ///
 /// カウントプレフィックスなし。エンコード時に `prop_type` の昇順にソートして
 /// デルタエンコードを適用する。空の場合は 0 バイトにエンコードされる。
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct TrackProperties(Vec<TrackProperty>);
+///
+/// decode 時と [`TrackProperties::push`] 時に IMMUTABLE_PROPERTIES (0x0B) の内側の KVP 列と
+/// prop_type ごとの最初の値を索引化する。`find_varint` / `find_bytes` / `validate` は索引を
+/// 参照するため、呼び出しのたびに内側を再デコードしない。
+#[derive(Clone, Default)]
+pub struct TrackProperties {
+    /// 最上位 (mutable) の Property 列
+    properties: Vec<TrackProperty>,
+    /// 導出した索引
+    ///
+    /// 索引を持たないと `ControlMessage` 等のメッセージ型のサイズが大きく増えるため、
+    /// `Box` に置いて 1 ポインタだけを持たせる。索引は最初の `push` で作る。
+    cache: Option<Box<TrackPropertiesCache>>,
+}
+
+/// `TrackProperties` の検索用索引
+#[derive(Clone, Default)]
+struct TrackPropertiesCache {
+    /// IMMUTABLE_PROPERTIES (0x0B) の内側をデコードしたもの
+    ///
+    /// 最初の 0x0B (Bytes) の内側だけを保持し、破損していれば空にする。
+    immutable_inner: Vec<TrackProperty>,
+    /// IMMUTABLE_PROPERTIES (0x0B) として最初に現れた要素の位置
+    immutable_index: Option<usize>,
+    /// mutable リストで最初に現れた偶数型 Property の varint 値
+    mutable_varint_index: HashMap<u64, u64>,
+    /// IMMUTABLE_PROPERTIES の内側で最初に現れた偶数型 Property の varint 値
+    inner_varint_index: HashMap<u64, u64>,
+    /// mutable リストで最初に現れた奇数型 Property の位置
+    mutable_bytes_index: HashMap<u64, usize>,
+    /// IMMUTABLE_PROPERTIES の内側で最初に現れた奇数型 Property の位置
+    inner_bytes_index: HashMap<u64, usize>,
+}
+
+impl core::fmt::Debug for TrackProperties {
+    /// 従来の `TrackProperties([...])` 形式を保ち、導出した索引を表示しない
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("TrackProperties")
+            .field(&self.properties)
+            .finish()
+    }
+}
+
+impl PartialEq for TrackProperties {
+    /// 最上位の Property 列だけで比較する (索引は列から一意に導出される)
+    fn eq(&self, other: &Self) -> bool {
+        self.properties == other.properties
+    }
+}
 
 impl TrackProperties {
     /// 空のコレクションを作成する
     pub fn new() -> Self {
-        Self(Vec::new())
+        Self::default()
     }
 
     /// プロパティを末尾に追加する
     pub fn push(&mut self, p: TrackProperty) {
-        self.0.push(p);
+        let index = self.properties.len();
+        let is_first_immutable = p.prop_type == PROP_IMMUTABLE_PROPERTIES
+            && self
+                .cache
+                .as_deref()
+                .is_none_or(|cache| cache.immutable_index.is_none());
+        self.properties.push(p);
+        let cache = self
+            .cache
+            .get_or_insert_with(|| Box::new(TrackPropertiesCache::default()));
+        let p = &self.properties[index];
+        // mutable リストの索引を更新する (同じ型は最初の値だけを覚える)
+        match &p.value {
+            TrackPropertyValue::VarInt(v) => {
+                cache.mutable_varint_index.entry(p.prop_type).or_insert(*v);
+            }
+            TrackPropertyValue::Bytes(_) => {
+                cache
+                    .mutable_bytes_index
+                    .entry(p.prop_type)
+                    .or_insert(index);
+            }
+        }
+        // 最初の 0x0B だけを IMMUTABLE_PROPERTIES の対象にする
+        if is_first_immutable {
+            cache.immutable_index = Some(index);
+            // 内側のデコードは 1 回だけ行う。破損していれば空扱いにする (既存の挙動)
+            let inner = match &self.properties[index].value {
+                TrackPropertyValue::Bytes(bytes) => {
+                    decode_track_kv_pairs(bytes, false, false).unwrap_or_default()
+                }
+                TrackPropertyValue::VarInt(_) => Vec::new(),
+            };
+            for (inner_index, inner_prop) in inner.iter().enumerate() {
+                match &inner_prop.value {
+                    TrackPropertyValue::VarInt(v) => {
+                        cache
+                            .inner_varint_index
+                            .entry(inner_prop.prop_type)
+                            .or_insert(*v);
+                    }
+                    TrackPropertyValue::Bytes(_) => {
+                        cache
+                            .inner_bytes_index
+                            .entry(inner_prop.prop_type)
+                            .or_insert(inner_index);
+                    }
+                }
+            }
+            cache.immutable_inner = inner;
+        }
     }
 
     /// プロパティ数を返す
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.properties.len()
     }
 
     /// コレクションが空かどうかを返す
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.properties.is_empty()
     }
 
     /// 内部のプロパティスライスを返す
     pub fn as_slice(&self) -> &[TrackProperty] {
-        &self.0
+        &self.properties
     }
 
     /// Track Properties をバッファにエンコードする (draft-ietf-moq-transport-23 §8.4 (Track and Object Properties))
@@ -194,7 +293,7 @@ impl TrackProperties {
     ///   `FieldLengthExceeded` / 内側の delta-key のオーバーフロー: `DeltaEncodingOverflow`
     ///   (内側の走査エラーをそのまま透過する)
     pub fn encode(&self, buf: &mut Vec<u8>) -> Result<(), MessageError> {
-        let mut sorted = self.0.clone();
+        let mut sorted = self.properties.clone();
         sorted.sort_by_key(|p| p.prop_type);
 
         // ローカル入力の多重可否を検証する (draft-ietf-moq-transport-23 §8.4 (Track and
@@ -335,7 +434,13 @@ impl TrackProperties {
     /// 持たないため、[`TrackProperties::validate`] を Request ID と Full Track Name を持つ
     /// `Session` の受信ハンドラが呼ぶ (構造と意味の分離)。
     pub fn decode(buf: &[u8]) -> Result<Self, MessageError> {
-        Ok(Self(decode_track_kv_pairs(buf, true, true)?))
+        let props = decode_track_kv_pairs(buf, true, true)?;
+        // decode 結果を 1 回だけ索引化する。以降の検証・getter は再デコードしない
+        let mut properties = Self::default();
+        for prop in props {
+            properties.push(prop);
+        }
+        Ok(properties)
     }
 
     /// Track Properties に Object 専用の既知 Property が含まれていないかを検証する
@@ -362,7 +467,7 @@ impl TrackProperties {
     /// Object 専用の既知 Property を含む場合に `MalformedTrack`。
     pub fn validate_scope(&self) -> Result<(), MessageError> {
         let inner = self.immutable_inner_properties();
-        for p in self.0.iter().chain(inner.iter()) {
+        for p in self.properties.iter().chain(inner.iter()) {
             if crate::property_scope::is_object_only(p.prop_type) {
                 return Err(MessageError::MalformedTrack(OBJECT_ONLY_IN_TRACK_SCOPE));
             }
@@ -421,7 +526,10 @@ impl TrackProperties {
     fn has_duplicate_single_property(&self) -> bool {
         let inner = self.immutable_inner_properties();
         crate::property_scope::has_duplicate_single_property(
-            self.0.iter().chain(inner.iter()).map(|p| p.prop_type),
+            self.properties
+                .iter()
+                .chain(inner.iter())
+                .map(|p| p.prop_type),
         )
     }
 
@@ -441,17 +549,21 @@ impl TrackProperties {
     ///
     /// この探索規則は draft 由来であり、将来の draft 改版で変わる可能性がある。
     pub fn find_varint(&self, prop_type: u64) -> Option<u64> {
-        match self.find_property(prop_type, FindValue::VarInt)? {
-            TrackPropertyValueRef::VarInt(v) => Some(v),
-            TrackPropertyValueRef::Bytes(_) => None,
-        }
+        // mutable リストを先に、続けて IMMUTABLE_PROPERTIES の内側を探索する (mutable 優先)
+        let cache = self.cache.as_deref()?;
+        cache
+            .mutable_varint_index
+            .get(&prop_type)
+            .or_else(|| cache.inner_varint_index.get(&prop_type))
+            .copied()
     }
 
     /// 奇数型 Track Property から生バイト列を取得する
     ///
     /// draft-ietf-moq-transport-23 §10.7 (Immutable Properties)"MUST search both"に従い、
     /// mutable リストを先に、無ければ IMMUTABLE_PROPERTIES (0x0B) の内側も探索する。内側から
-    /// 取得する場合も外側の `Bytes` を借用したまま返すため、値のバイト列を `Vec` にコピーしない。
+    /// 取得する場合も decode 時または `push` 時にデコードしたキャッシュを借用して返すため、
+    /// 呼び出しのたびに値のバイト列を `Vec` にコピーしない。
     ///
     /// draft-ietf-moq-loc-05 §6.1 (MOQ Properties Registry) Table 1 は 0x0D (VIDEO_CONFIG) /
     /// 0x0F (AUDIO_CONFIG) / 0x11 (CODEC_STRING) の Scope を "Track, Object" と定める。
@@ -474,9 +586,18 @@ impl TrackProperties {
     ///
     /// この探索規則と LOC の節番号は draft 由来であり、将来の draft 改版で変わる可能性がある。
     pub fn find_bytes(&self, prop_type: u64) -> Option<&[u8]> {
-        match self.find_property(prop_type, FindValue::Bytes)? {
-            TrackPropertyValueRef::VarInt(_) => None,
-            TrackPropertyValueRef::Bytes(b) => Some(b),
+        // mutable リストを先に探索する (mutable 優先)。内側の値はキャッシュを借用して返す
+        let cache = self.cache.as_deref()?;
+        if let Some(&index) = cache.mutable_bytes_index.get(&prop_type)
+            && let Some(prop) = self.properties.get(index)
+            && let TrackPropertyValue::Bytes(bytes) = &prop.value
+        {
+            return Some(bytes.as_slice());
+        }
+        let index = *cache.inner_bytes_index.get(&prop_type)?;
+        match &cache.immutable_inner.get(index)?.value {
+            TrackPropertyValue::Bytes(bytes) => Some(bytes.as_slice()),
+            TrackPropertyValue::VarInt(_) => None,
         }
     }
 
@@ -514,40 +635,6 @@ impl TrackProperties {
             Some(bytes) => validate_codec_string_utf8(bytes).map(Some),
             None => Ok(None),
         }
-    }
-
-    /// mutable リストと IMMUTABLE_PROPERTIES の内側から、prop_type と値形式が一致する最初の
-    /// インスタンスを探す
-    ///
-    /// draft-ietf-moq-transport-23 §10.7 (Immutable Properties)"MUST search both"の
-    /// 共通探索であり、[`TrackProperties::find_varint`] / [`TrackProperties::find_bytes`] は
-    /// `wanted` を変えて呼ぶだけである。mutable リストを優先し、型が一致しても値形式が
-    /// 一致しないインスタンスは読み飛ばす。IMMUTABLE_PROPERTIES の内側が破損している場合と
-    /// 多重検証を行わない点の扱いは、公開メソッド側の doc を参照。
-    fn find_property(
-        &self,
-        prop_type: u64,
-        wanted: FindValue,
-    ) -> Option<TrackPropertyValueRef<'_>> {
-        // mutable リストを先に探索する (mutable 優先)
-        for p in &self.0 {
-            if p.prop_type == prop_type {
-                let value = match &p.value {
-                    TrackPropertyValue::VarInt(v) => TrackPropertyValueRef::VarInt(*v),
-                    TrackPropertyValue::Bytes(b) => TrackPropertyValueRef::Bytes(b.as_slice()),
-                };
-                if value.matches(wanted) {
-                    return Some(value);
-                }
-            }
-        }
-        // IMMUTABLE_PROPERTIES の内側を探索する。内側の値は外側の Bytes への借用のまま返す。
-        let inner = self.immutable_properties()?;
-        let props = walk_track_kv_pairs(inner, false, false).ok()?;
-        props
-            .into_iter()
-            .find(|p| p.prop_type == prop_type && p.value.matches(wanted))
-            .map(|p| p.value)
     }
 
     /// DYNAMIC_GROUPS (Property Type 0x30) の値を返す
@@ -633,7 +720,7 @@ impl TrackProperties {
     pub fn unknown_mandatory_types(&self) -> Vec<u64> {
         let inner = self.immutable_inner_properties();
         let mut types: Vec<u64> = self
-            .0
+            .properties
             .iter()
             .chain(inner.iter())
             .map(|p| p.prop_type)
@@ -664,55 +751,23 @@ impl TrackProperties {
             && !crate::grease::is_grease(prop_type)
     }
 
-    /// IMMUTABLE_PROPERTIES (0x0B) の内側の生バイト列を返す
-    ///
-    /// 中身は入れ子の KVP 列 (draft-ietf-moq-transport-23 §10.7 (Immutable Properties))。
-    /// [`TrackProperties::find_bytes`] はこのバイト列を借用したまま内側の値のスライスを返す。
-    ///
-    /// 最初の IMMUTABLE_PROPERTIES (0x0B) のみを対象とする。0x0B は単一に限られるため、
-    /// `decode` が保持した重複や `push` で積んだ重複は [`TrackProperties::validate_multiplicity`]
-    /// が malformed Track として拒否する。その前提が破れた入力に対する防御として、先頭の
-    /// 0x0B がバイト列でない場合も後続の 0x0B を探索せず `None` を返す。本メソッド自体は
-    /// 多重検証を行わない点に注意すること。
-    ///
-    /// `ObjectProperties::immutable_properties` と同名だが、本メソッドは private であり、
-    /// 外部に公開するのは型と値の解釈を持つ [`TrackProperties::find_varint`] /
-    /// [`TrackProperties::find_bytes`] に限る (`TrackProperties` の公開 API を増やさない)。
-    fn immutable_properties(&self) -> Option<&[u8]> {
-        for p in &self.0 {
-            if p.prop_type == PROP_IMMUTABLE_PROPERTIES {
-                // 0x0B は単一に限られる。先頭の 0x0B がバイト列でない場合は前提が破れた入力で
-                // あるため、後続の 0x0B を探索せず打ち切る。
-                return match &p.value {
-                    TrackPropertyValue::Bytes(b) => Some(b.as_slice()),
-                    TrackPropertyValue::VarInt(_) => None,
-                };
-            }
-        }
-        None
-    }
-
-    /// IMMUTABLE_PROPERTIES (0x0B) の内側 Track Property 列をデコードして返す
+    /// IMMUTABLE_PROPERTIES (0x0B) の内側 Track Property 列のキャッシュを返す
     ///
     /// スコープ検証 ([`TrackProperties::validate_scope`])・多重可否の検証
     /// ([`TrackProperties::has_duplicate_single_property`])・未知の必須型の列挙
     /// ([`TrackProperties::unknown_mandatory_types`]) のために、mutable リストと内側を
-    /// 合わせて列挙する。値の取得は借用走査の [`walk_track_kv_pairs`] を直接使う
-    /// ([`TrackProperties::find_property`]) ため、本メソッドは値のコピーを伴ってよい。
+    /// 合わせて列挙する。内側の列は decode 時または `push` 時に 1 回だけデコードして保持する。
     ///
     /// IMMUTABLE_PROPERTIES が無い場合や、内側が破損している (例: `push` で積んだ不正値)
-    /// 場合は空 `Vec` を返す。decode 経由で構築された値の内側は decode 時に検証済みのため
+    /// 場合は空スライスを返す。decode 経由で構築された値の内側は decode 時に検証済みのため
     /// 妥当である。
     ///
-    /// 最初の IMMUTABLE_PROPERTIES (0x0B) のみを対象とする理由は
-    /// [`immutable_properties`](Self::immutable_properties) を参照。
-    fn immutable_inner_properties(&self) -> Vec<TrackProperty> {
-        let Some(bytes) = self.immutable_properties() else {
-            return Vec::new();
-        };
-        // UTF-8 は encode / decode / codec_string が検証する。ここで検証すると、in-memory の
-        // 不正 UTF-8 が内側全体を空にしてスコープ・多重・未知必須の診断まで落としてしまう。
-        decode_track_kv_pairs(bytes, false, false).unwrap_or_default()
+    /// 最初の IMMUTABLE_PROPERTIES (0x0B) のみを対象とし、先頭の 0x0B がバイト列でない
+    /// 場合は後続の 0x0B を探索せず内側を空として扱う。
+    fn immutable_inner_properties(&self) -> &[TrackProperty] {
+        self.cache
+            .as_deref()
+            .map_or(&[], |cache| cache.immutable_inner.as_slice())
     }
 }
 
@@ -751,18 +806,6 @@ fn validate_track_property_value_range(
     }
 }
 
-/// [`TrackProperties::find_property`] が探す値の形式
-///
-/// 偶数型は varint 値、奇数型は長さ付きバイト列という Property の値形式を表す。型と値形式の
-/// 両方が一致するインスタンスだけを探索結果として扱うために使う。
-#[derive(Debug, Clone, Copy)]
-enum FindValue {
-    /// 偶数型の varint 値
-    VarInt,
-    /// 奇数型の長さ付きバイト列
-    Bytes,
-}
-
 /// 借用した Track Property 値
 ///
 /// KVP 列の走査結果を保持する内部表現であり、奇数型の値は元のバッファへの借用のまま持つ。
@@ -786,14 +829,6 @@ impl TrackPropertyValueRef<'_> {
             Self::VarInt(v) => Some(v),
             Self::Bytes(_) => None,
         }
-    }
-
-    /// 値の形式が `wanted` と一致するかを返す
-    fn matches(self, wanted: FindValue) -> bool {
-        matches!(
-            (self, wanted),
-            (Self::VarInt(_), FindValue::VarInt) | (Self::Bytes(_), FindValue::Bytes)
-        )
     }
 }
 

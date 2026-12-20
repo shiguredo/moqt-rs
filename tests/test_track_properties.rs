@@ -1809,3 +1809,37 @@ mod msf_compression {
         assert_eq!(props.msf_compression(), None);
     }
 }
+
+/// IMMUTABLE_PROPERTIES の後に push した mutable の値が varint / bytes とも優先されること
+///
+/// 索引を push 順で上書きすると、後から積んだ mutable が内側の値に負ける退行が起きる。
+/// mutable リスト優先の規則 (draft-ietf-moq-transport-23 §10.7) を固定する。
+#[test]
+fn mutable_property_pushed_after_immutable_takes_precedence() {
+    // 内側 KVP: 0x02 (OBJECT_DELIVERY_TIMEOUT) = 5、0x0D (VIDEO_CONFIG) = [0xAA, 0xBB]
+    let inner = vec![0x02, 0x05, 0x0B, 0x02, 0xAA, 0xBB];
+    let mut props = TrackProperties::new();
+    props.push(TrackProperty {
+        prop_type: shiguredo_moqt::track_properties::PROP_IMMUTABLE_PROPERTIES,
+        value: TrackPropertyValue::Bytes(inner),
+    });
+    // 後から mutable 側へ同じ型の値を積む
+    props.push(TrackProperty {
+        prop_type: 0x02,
+        value: TrackPropertyValue::VarInt(9),
+    });
+    props.push(TrackProperty {
+        prop_type: 0x0D,
+        value: TrackPropertyValue::Bytes(vec![0xCC]),
+    });
+    assert_eq!(
+        props.find_varint(0x02),
+        Some(9),
+        "push 順に関係なく mutable リストの varint 値を優先すること"
+    );
+    assert_eq!(
+        props.find_bytes(0x0D),
+        Some(&[0xCC][..]),
+        "push 順に関係なく mutable リストの bytes 値を優先すること"
+    );
+}

@@ -23,9 +23,8 @@
 use crate::error::MessageError;
 use crate::message::common::{Location, TrackNamespace};
 use crate::object_properties::{ObjectProperties, ObjectPropertyTracker, RangeSet};
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
-use hashbrown::HashMap;
 
 /// Full Track Name (namespace と name)
 pub(super) type TrackKey = (TrackNamespace, Vec<u8>);
@@ -61,7 +60,10 @@ struct ObjectLocationSet {
     /// Group 全域が対象の区間
     groups: RangeSet,
     /// Group ごとの Object ID 区間
-    objects: HashMap<u64, RangeSet>,
+    ///
+    /// Group ID の区間検索 (`MissingRange::Groups` との重なり判定) を O(log N) で
+    /// 行うため、Group ID をキーにした `BTreeMap` で保持する。
+    objects: BTreeMap<u64, RangeSet>,
 }
 
 impl ObjectLocationSet {
@@ -89,11 +91,11 @@ impl ObjectLocationSet {
                         .is_some_and(|ranges| ranges.overlaps(start, end))
             }
             MissingRange::Groups { start, end } => {
-                self.groups.overlaps(start, end)
-                    || self
-                        .objects
-                        .keys()
-                        .any(|&group_id| start <= group_id && group_id <= end)
+                // `BTreeMap::range` は start > end でパニックするため、先に空区間を除く
+                if start > end {
+                    return false;
+                }
+                self.groups.overlaps(start, end) || self.objects.range(start..=end).next().is_some()
             }
         }
     }
@@ -251,7 +253,7 @@ impl PeerTrackHistory {
     /// 未保持の Group を追加する前に、上限に達していれば保持中で最も古い Group を破棄する。
     /// 破棄対象は `existing` / `missing` の Group 内区間と、Prior Gap の Group 単位の
     /// 検証状態である。Group 区間のまま保持する `missing.groups` は容量が区間数に
-    /// 比例するため対象外とする。
+    /// 比例するため対象外とするが、区間数は `RangeSet` の上限で有界化される。
     fn prepare_group(&mut self, group_id: u64) {
         if self.retained_groups.contains(&group_id) {
             return;
@@ -909,6 +911,41 @@ mod tests {
         history.acquire();
         assert!(!history.release());
         assert!(history.release());
+    }
+
+    /// `missing.groups` の区間数が上限を超えると、最も古い区間から破棄されること
+    ///
+    /// FETCH の End of Non-Existent Range が非隣接な Group 区間を大量に生成しても、
+    /// `RangeSet` の区間数上限で保持量が有界化されることを固定する。
+    #[test]
+    fn missing_group_ranges_are_bounded_and_oldest_is_evicted() {
+        use crate::object_properties::MAX_RANGE_SET_ENTRIES;
+
+        let mut history = PeerTrackHistory::new();
+        // 非隣接な単一 Group 区間を上限 + 1 個記録する (0, 2, 4, ...)
+        for index in 0..=MAX_RANGE_SET_ENTRIES as u64 {
+            let group_id = index * 2;
+            history
+                .observe_missing(MissingRange::Groups {
+                    start: group_id,
+                    end: group_id,
+                })
+                .expect("既出 Object と重ならない不存在の記録は成功する");
+        }
+        assert_eq!(
+            history.missing.groups.len(),
+            MAX_RANGE_SET_ENTRIES,
+            "missing.groups の区間数は上限に収まること"
+        );
+        // 最も古い区間は破棄され、その Group の Object は照合できず受理される (既知の制限)
+        history
+            .observe_object(loc(0, 0), None)
+            .expect("破棄済みの不存在区間は照合できない");
+        // 残っている新しい区間の Object は拒否される
+        let err = history
+            .observe_object(loc(MAX_RANGE_SET_ENTRIES as u64 * 2, 0), None)
+            .expect_err("保持中の不存在区間内の Object は拒否される");
+        assert!(matches!(err, MessageError::MalformedTrack(_)));
     }
 }
 

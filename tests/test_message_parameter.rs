@@ -3053,6 +3053,81 @@ mod track_property_filter_evaluation {
             "空のフィルタは通すこと"
         );
     }
+
+    /// merge_from で TRACK_PROPERTY_FILTER を置き換えた後、コンパイル済みキャッシュが
+    /// 新しいフィルタで評価されること
+    #[test]
+    fn merge_from_rebuilds_compiled_filter_cache() {
+        let mut parameters = parameters_with_filter(0, 0x02, 5);
+        assert!(parameters.track_property_filter_passes(&track_with(0x02, 9)));
+
+        // フィルタを 10 以上へ置き換える
+        let replacement = parameters_with_filter(0, 0x02, 10);
+        parameters.merge_from(&replacement);
+        assert!(
+            !parameters.track_property_filter_passes(&track_with(0x02, 9)),
+            "merge_from 後のフィルタ (10 以上) では 9 が落ちること"
+        );
+        assert!(
+            parameters.track_property_filter_passes(&track_with(0x02, 10)),
+            "merge_from 後のフィルタでは 10 が通ること"
+        );
+    }
+
+    /// 同じ SetID のフィルタは AND、異なる SetID は OR で評価されること
+    ///
+    /// SetID の昇順に並べ替えて評価するキャッシュの境界条件を固定する。
+    #[test]
+    fn set_ids_are_and_within_or_across() {
+        // SetID=0: 0x02 >= 5 かつ 0x04 >= 10
+        let mut parameters = parameters_with_filter(0, 0x02, 5);
+        parameters.push(MessageParameter {
+            param_type: PARAM_TRACK_PROPERTY_FILTER,
+            value: MessageParameterValue::LengthPrefixed(filter_bytes(0, 0x04, 10)),
+        });
+        // SetID=1: 0x06 >= 20 (入力順は SetID=0 の後だが、SetID=1 を先に積む場合も検査する)
+        parameters.push(MessageParameter {
+            param_type: PARAM_TRACK_PROPERTY_FILTER,
+            value: MessageParameterValue::LengthPrefixed(filter_bytes(1, 0x06, 20)),
+        });
+        assert!(
+            !parameters.track_property_filter_passes(&track_with(0x02, 5)),
+            "SetID=0 は AND なので 0x02 だけでは通らないこと"
+        );
+        assert!(
+            parameters.track_property_filter_passes(&track_with(0x06, 20)),
+            "SetID=1 の条件を満たす Track は通ること"
+        );
+        // 同じ SetID の両条件を満たす Track は通る
+        let mut both = TrackProperties::new();
+        both.push(TrackProperty {
+            prop_type: 0x02,
+            value: TrackPropertyValue::VarInt(5),
+        });
+        both.push(TrackProperty {
+            prop_type: 0x04,
+            value: TrackPropertyValue::VarInt(10),
+        });
+        assert!(
+            parameters.track_property_filter_passes(&both),
+            "同じ SetID の全条件を満たす Track は通ること"
+        );
+
+        // SetID=1 を先に、SetID=0 を後に積んだ場合も評価結果が同じこと
+        let mut reversed = parameters_with_filter(1, 0x06, 20);
+        reversed.push(MessageParameter {
+            param_type: PARAM_TRACK_PROPERTY_FILTER,
+            value: MessageParameterValue::LengthPrefixed(filter_bytes(0, 0x02, 5)),
+        });
+        assert!(
+            reversed.track_property_filter_passes(&track_with(0x02, 5)),
+            "SetID の入力順に関係なく SetID=0 の条件で通ること"
+        );
+        assert!(
+            !reversed.track_property_filter_passes(&track_with(0x02, 4)),
+            "SetID の入力順に関係なく条件外の Track は落ちること"
+        );
+    }
 }
 
 /// AuthorizationToken の Debug が認可トークンの実値を表示しないこと

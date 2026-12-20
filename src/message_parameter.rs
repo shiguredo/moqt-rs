@@ -37,6 +37,7 @@ use crate::{
     track_properties::TrackProperties,
     varint,
 };
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use hashbrown::HashSet;
 use range_filter::{
@@ -378,33 +379,83 @@ pub struct MessageParameter {
 ///
 /// カウントプレフィックス付き。エンコード時に `param_type` の昇順にソートして
 /// デルタエンコードを適用する。
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct MessageParameters(Vec<MessageParameter>);
+#[derive(Clone, Default)]
+pub struct MessageParameters {
+    /// パラメータ列
+    params: Vec<MessageParameter>,
+    /// TRACK_PROPERTY_FILTER (0x29) のコンパイル結果 (set_id 昇順)
+    ///
+    /// 同じパラメータ列を複数の PUBLISH で評価する経路 (SUBSCRIBE_TRACKS 由来の
+    /// TRACK_PROPERTY_FILTER) で、評価のたびに全インスタンスを再デコードしないために保持する。
+    track_property_filters: Option<Box<MessageParametersCache>>,
+}
+
+/// `MessageParameters` の導出キャッシュ
+///
+/// パラメータ列を含むメッセージ型のサイズを増やさないよう、`Box` 越しに保持する。
+#[derive(Clone, Default)]
+struct MessageParametersCache {
+    /// TRACK_PROPERTY_FILTER (0x29) のコンパイル結果 (set_id 昇順)
+    track_property_filters: Vec<RangeFilterSet>,
+}
+
+impl core::fmt::Debug for MessageParameters {
+    /// 従来の `MessageParameters([...])` 形式を保ち、導出したキャッシュを表示しない
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("MessageParameters")
+            .field(&self.params)
+            .finish()
+    }
+}
+
+impl PartialEq for MessageParameters {
+    /// パラメータ列だけで比較する (キャッシュは列から一意に導出される)
+    fn eq(&self, other: &Self) -> bool {
+        self.params == other.params
+    }
+}
 
 impl MessageParameters {
     /// 空のパラメータリストを作成する
     pub fn new() -> Self {
-        Self(Vec::new())
+        Self::default()
     }
 
     /// パラメータを末尾に追加する
     pub fn push(&mut self, p: MessageParameter) {
-        self.0.push(p);
+        // TRACK_PROPERTY_FILTER ならコンパイル結果も同時に更新する
+        if p.param_type == PARAM_TRACK_PROPERTY_FILTER
+            && let MessageParameterValue::LengthPrefixed(bytes) = &p.value
+            && let Some(set) = decode_range_filter_set(PARAM_TRACK_PROPERTY_FILTER, bytes)
+            && !set.ranges.is_empty()
+        {
+            // set_id 昇順を保つため、同じ set_id の後ろに挿入する
+            let filters = self
+                .track_property_filters
+                .get_or_insert_with(|| Box::new(MessageParametersCache::default()));
+            let position = filters
+                .track_property_filters
+                .iter()
+                .position(|existing| existing.set_id > set.set_id)
+                .unwrap_or(filters.track_property_filters.len());
+            filters.track_property_filters.insert(position, set);
+        }
+        self.params.push(p);
     }
 
     /// パラメータ数を返す
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.params.len()
     }
 
     /// パラメータが空かどうかを返す
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.params.is_empty()
     }
 
     /// 内部のパラメータスライスを返す
     pub fn as_slice(&self) -> &[MessageParameter] {
-        &self.0
+        &self.params
     }
 
     /// LARGEST_OBJECT パラメータを取り除く
@@ -413,7 +464,7 @@ impl MessageParameters {
     /// あるときだけそこへ切り詰められる (draft-ietf-moq-transport-23 §3.2 (Fetch) /
     /// §3.2.2 (Gaps in a Fetch Stream)) ため、範囲外の値を載せないために使う。
     pub fn remove_largest_object(&mut self) {
-        self.0.retain(|p| p.param_type != PARAM_LARGEST_OBJECT);
+        self.params.retain(|p| p.param_type != PARAM_LARGEST_OBJECT);
     }
 
     /// LARGEST_OBJECT パラメータを設定する
@@ -421,7 +472,7 @@ impl MessageParameters {
     /// 既存の LARGEST_OBJECT があれば置き換え、なければ追加する。
     pub fn set_largest_object(&mut self, group_id: u64, object_id: u64) {
         if let Some(existing) = self
-            .0
+            .params
             .iter_mut()
             .find(|p| p.param_type == PARAM_LARGEST_OBJECT)
         {
@@ -430,7 +481,7 @@ impl MessageParameters {
                 object: object_id,
             };
         } else {
-            self.0.push(MessageParameter {
+            self.params.push(MessageParameter {
                 param_type: PARAM_LARGEST_OBJECT,
                 value: MessageParameterValue::Location {
                     group: group_id,
@@ -462,7 +513,7 @@ impl MessageParameters {
     pub fn encode(&self, buf: &mut Vec<u8>) -> Result<(), MessageError> {
         // 同一 Parameter Type が複数ある場合、安定ソートにより push 順が保たれたまま隣接し、
         // 2 件目以降は delta=0 でエンコードされる
-        let mut sorted = self.0.clone();
+        let mut sorted = self.params.clone();
         sorted.sort_by_key(|p| p.param_type);
 
         // draft-ietf-moq-transport-23 §9.19 (Control Message Parameters): "Senders MUST NOT repeat the same
@@ -623,7 +674,21 @@ impl MessageParameters {
         // 送れなくなるため、`MessageParameters::validate_auth_token_uniqueness` (alias 解決を
         // 要さない範囲) または `Session::validate_peer_message_auth_token_uniqueness`
         // (alias 解決後まで含む) で検証する。
-        Ok((Self(params), pos))
+        // TRACK_PROPERTY_FILTER のコンパイル結果を 1 回だけ作る
+        let track_property_filters = compile_track_property_filters(&params);
+        Ok((
+            Self {
+                params,
+                track_property_filters: if track_property_filters.is_empty() {
+                    None
+                } else {
+                    Some(Box::new(MessageParametersCache {
+                        track_property_filters,
+                    }))
+                },
+            },
+            pos,
+        ))
     }
 
     // ─── アクセサ ──────────────────────────────────────────────
@@ -657,7 +722,7 @@ impl MessageParameters {
     /// (Table 7) であり、subscription 状態として保持されない。
     /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
     pub fn fill_parameters(&self) -> Option<&MessageParameters> {
-        for p in &self.0 {
+        for p in &self.params {
             if p.param_type == PARAM_FILL_PARAMETERS
                 && let MessageParameterValue::FillParameters(ref inner) = p.value
             {
@@ -674,14 +739,17 @@ impl MessageParameters {
     /// 保持されない (sticky 対象外) ため、適用待ちグループの累積パラメータ
     /// (`Subscription::pending_update_params`) への保持から除外する用途に使う。
     pub(crate) fn remove_type(&mut self, param_type: u64) {
-        self.0.retain(|p| p.param_type != param_type);
+        self.params.retain(|p| p.param_type != param_type);
+        if param_type == PARAM_TRACK_PROPERTY_FILTER {
+            self.track_property_filters = None;
+        }
     }
 
     /// すべての AUTHORIZATION_TOKEN (type 0x03) を返す
     ///
     /// draft-ietf-moq-transport-23 §8.9 (Authorization Token Compression): AUTHORIZATION_TOKEN は同一メッセージ内で複数回出現できる
     pub fn authorization_tokens(&self) -> Vec<&AuthorizationToken> {
-        self.0
+        self.params
             .iter()
             .filter_map(|p| {
                 if p.param_type == PARAM_AUTHORIZATION_TOKEN
@@ -702,7 +770,7 @@ impl MessageParameters {
     /// (EXPIRES=0 のとき)。
     /// draft-ietf-moq-transport-23 §9.19.16 (将来の draft で変更される可能性がある)
     pub fn has_expires(&self) -> bool {
-        self.0.iter().any(|p| p.param_type == PARAM_EXPIRES)
+        self.params.iter().any(|p| p.param_type == PARAM_EXPIRES)
     }
 
     /// EXPIRES (type 0x08) の値を返す
@@ -718,7 +786,7 @@ impl MessageParameters {
 
     /// LARGEST_OBJECT (type 0x09) の値を (group, object) として返す
     pub fn largest_object(&self) -> Option<(u64, u64)> {
-        for p in &self.0 {
+        for p in &self.params {
             if p.param_type == PARAM_LARGEST_OBJECT
                 && let MessageParameterValue::Location { group, object } = &p.value
             {
@@ -781,7 +849,7 @@ impl MessageParameters {
     /// 起こりうる) 場合は `InvalidParameter`、`StartGroup + EndGroupDelta` が 2^64 - 1 を
     /// 超える場合は `DeltaEncodingOverflow` を返す。
     pub fn location_filter_update(&self) -> Result<LocationFilterUpdate, MessageError> {
-        for p in &self.0 {
+        for p in &self.params {
             if p.param_type != PARAM_LOCATION_FILTER {
                 continue;
             }
@@ -810,7 +878,7 @@ impl MessageParameters {
 
     /// TRACK_NAMESPACE_PREFIX (type 0x34) の値を返す (draft-ietf-moq-transport-23 §9.19.20 (TRACK_NAMESPACE_PREFIX Parameter))
     pub fn track_namespace_prefix(&self) -> Option<&TrackNamespace> {
-        for p in &self.0 {
+        for p in &self.params {
             if p.param_type == PARAM_TRACK_NAMESPACE_PREFIX
                 && let MessageParameterValue::TrackNamespacePrefix(ref ns) = p.value
             {
@@ -851,7 +919,7 @@ impl MessageParameters {
         if !is_range_filter_type(param_type) {
             return Vec::new();
         }
-        self.0
+        self.params
             .iter()
             .filter_map(|p| {
                 if p.param_type == param_type
@@ -893,23 +961,38 @@ impl MessageParameters {
     /// Property を持たない Track は条件を満たせない (AND が落ちる)。
     /// 節番号・規則は draft 由来であり将来 draft 改版で変わる可能性がある。
     pub fn track_property_filter_passes(&self, track_properties: &TrackProperties) -> bool {
-        let sets = self.range_filter_sets(PARAM_TRACK_PROPERTY_FILTER);
+        // コンパイル済みのキャッシュを参照する (呼び出しのたびに再デコードしない)
+        let sets = self
+            .track_property_filters
+            .as_deref()
+            .map_or(&[][..], |cache| cache.track_property_filters.as_slice());
         if sets.is_empty() {
             return true;
         }
-        let mut set_ids: Vec<u8> = sets.iter().map(|set| set.set_id).collect();
-        set_ids.sort_unstable();
-        set_ids.dedup();
-        set_ids.into_iter().any(|set_id| {
-            sets.iter()
-                .filter(|set| set.set_id == set_id)
-                .all(|set| match set.property_type {
+        // set_id 昇順に並んでいるため、同じ SetID の連続区間ごとに AND を評価し、
+        // いずれかの SetID が満たせば true を返す (§3.3.2)
+        let mut index = 0;
+        while index < sets.len() {
+            let set_id = sets[index].set_id;
+            let mut all_pass = true;
+            while index < sets.len() && sets[index].set_id == set_id {
+                let set = &sets[index];
+                let pass = match set.property_type {
                     Some(property_type) => track_properties
                         .find_varint(property_type)
                         .is_some_and(|value| set.contains(value)),
                     None => false,
-                })
-        })
+                };
+                if !pass {
+                    all_pass = false;
+                }
+                index += 1;
+            }
+            if all_pass {
+                return true;
+            }
+        }
+        false
     }
 
     /// SUBSCRIBE_TRACKS の Parameters から resulting PUBLISH に載せる    /// SUBSCRIBE_TRACKS の Parameters から resulting PUBLISH に載せる
@@ -930,7 +1013,7 @@ impl MessageParameters {
     /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
     pub fn resulting_publish_parameters(&self) -> MessageParameters {
         let mut result = MessageParameters::new();
-        for p in &self.0 {
+        for p in &self.params {
             if p.param_type == PARAM_AUTHORIZATION_TOKEN {
                 continue;
             }
@@ -940,7 +1023,7 @@ impl MessageParameters {
                 continue;
             }
             if crate::message::PUBLISH_ALLOWED_PARAMS.contains(&p.param_type) {
-                result.0.push(p.clone());
+                result.params.push(p.clone());
             }
         }
         result
@@ -980,7 +1063,7 @@ impl MessageParameters {
                 reset_types.push(p.param_type);
             }
         }
-        self.0.retain(|e| !reset_types.contains(&e.param_type));
+        self.params.retain(|e| !reset_types.contains(&e.param_type));
 
         // 追加パス: Range Filter は非ゼロ Length のみ追加し、それ以外は従来どおり型ごとに上書きする
         for p in other.as_slice() {
@@ -991,17 +1074,29 @@ impl MessageParameters {
                 {
                     continue;
                 }
-                self.0.push(p.clone());
+                self.params.push(p.clone());
                 continue;
             }
             if p.param_type != PARAM_AUTHORIZATION_TOKEN
-                && let Some(existing) = self.0.iter_mut().find(|e| e.param_type == p.param_type)
+                && let Some(existing) = self
+                    .params
+                    .iter_mut()
+                    .find(|e| e.param_type == p.param_type)
             {
                 existing.value = p.value.clone();
                 continue;
             }
-            self.0.push(p.clone());
+            self.params.push(p.clone());
         }
+        // 追加・置換した TRACK_PROPERTY_FILTER をまとめてコンパイルし直す
+        let track_property_filters = compile_track_property_filters(&self.params);
+        self.track_property_filters = if track_property_filters.is_empty() {
+            None
+        } else {
+            Some(Box::new(MessageParametersCache {
+                track_property_filters,
+            }))
+        };
     }
 
     // ─── スコープ検証 ──────────────────────────────────────────
@@ -1011,7 +1106,7 @@ impl MessageParameters {
     /// draft-ietf-moq-transport-23 §9.19.1 (Parameter Scope): 許可されていないメッセージ種別に出現した場合は
     /// PROTOCOL_VIOLATION を返す。
     pub fn validate_scope(&self, allowed: &[u64]) -> Result<(), MessageError> {
-        for p in &self.0 {
+        for p in &self.params {
             if !allowed.contains(&p.param_type) {
                 return Err(MessageError::InvalidParameter);
             }
@@ -1030,7 +1125,7 @@ impl MessageParameters {
     /// decode 済みメッセージを直接受け取る session API 経路でも同じ検証を行う。
     pub(crate) fn validate_fill_parameters_scope(&self) -> Result<(), MessageError> {
         let mut seen = false;
-        for p in &self.0 {
+        for p in &self.params {
             if p.param_type != PARAM_FILL_PARAMETERS {
                 continue;
             }
@@ -1077,7 +1172,7 @@ impl MessageParameters {
     /// `Session::validate_peer_message_auth_token_uniqueness` で判定する。本メソッドの呼び出し元は
     /// [`MessageParameters::encode`] の送信値検証である。
     pub fn validate_auth_token_uniqueness(&self) -> Result<(), MessageError> {
-        validate_auth_token_uniqueness(self.0.iter().filter_map(|p| {
+        validate_auth_token_uniqueness(self.params.iter().filter_map(|p| {
             if p.param_type == PARAM_AUTHORIZATION_TOKEN
                 && let MessageParameterValue::AuthorizationToken(ref token) = p.value
             {
@@ -1101,7 +1196,9 @@ impl MessageParameters {
     ///
     /// この節番号・規則は draft-ietf-moq-transport-23 由来であり将来の draft 改版で変わる可能性がある。
     pub fn has_range_filters(&self) -> bool {
-        self.0.iter().any(|p| is_range_filter_type(p.param_type))
+        self.params
+            .iter()
+            .any(|p| is_range_filter_type(p.param_type))
     }
 
     /// Range Filter パラメータ (0x25-0x29) に含まれる Range の総数を返す
@@ -1110,7 +1207,7 @@ impl MessageParameters {
     /// 全 Range Filter パラメータ内の Range 総数を制限する。
     /// 内部構造のパースに失敗した場合は 0 を返す (パースエラーは別途検証する)。
     pub fn count_range_filters(&self) -> u64 {
-        self.0
+        self.params
             .iter()
             .filter(|p| is_range_filter_type(p.param_type))
             .filter_map(|p| match &p.value {
@@ -1133,7 +1230,7 @@ impl MessageParameters {
     /// なる (`parse_range_filter_header` が Property Type に `None` を返す)。
     pub fn validate_range_filters(&self) -> Result<(), MessageError> {
         let mut seen: alloc::vec::Vec<(u64, u8, Option<u64>)> = alloc::vec::Vec::new();
-        for p in &self.0 {
+        for p in &self.params {
             if !is_range_filter_type(p.param_type) {
                 continue;
             }
@@ -1173,7 +1270,7 @@ impl MessageParameters {
 
     /// uint8 型パラメータの値を検索する
     fn find_uint8(&self, param_type: u64) -> Option<u8> {
-        for p in &self.0 {
+        for p in &self.params {
             if p.param_type == param_type
                 && let MessageParameterValue::Uint8(v) = p.value
             {
@@ -1185,7 +1282,7 @@ impl MessageParameters {
 
     /// varint 型パラメータの値を検索する
     fn find_varint(&self, param_type: u64) -> Option<u64> {
-        for p in &self.0 {
+        for p in &self.params {
             if p.param_type == param_type
                 && let MessageParameterValue::VarInt(v) = p.value
             {
@@ -1194,6 +1291,29 @@ impl MessageParameters {
         }
         None
     }
+}
+
+/// TRACK_PROPERTY_FILTER (0x29) を評価用にコンパイルする
+///
+/// `LengthPrefixed` でない値、パースできない値、Range を 1 つも持たない値
+/// (Length=0 の削除指示や SetID のみ) は除外する。評価を set_id ごとの連続走査で
+/// 行えるよう set_id 昇順に並べる (同じ set_id 内の順序は入力順を保つ)。
+fn compile_track_property_filters(params: &[MessageParameter]) -> Vec<RangeFilterSet> {
+    let mut sets: Vec<RangeFilterSet> = params
+        .iter()
+        .filter_map(|p| {
+            if p.param_type == PARAM_TRACK_PROPERTY_FILTER
+                && let MessageParameterValue::LengthPrefixed(bytes) = &p.value
+            {
+                decode_range_filter_set(PARAM_TRACK_PROPERTY_FILTER, bytes)
+            } else {
+                None
+            }
+        })
+        .filter(|set| !set.ranges.is_empty())
+        .collect();
+    sets.sort_by_key(|set| set.set_id);
+    sets
 }
 
 // ─── 値のエンコード/デコード ───────────────────────────────────

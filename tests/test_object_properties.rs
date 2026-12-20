@@ -1737,3 +1737,52 @@ fn object_properties_encode_immutable_inner_length_limit() {
         Err(MessageError::FieldLengthExceeded(_))
     ));
 }
+
+/// IMMUTABLE_PROPERTIES の後に push した mutable の値が優先されること
+///
+/// 索引を push 順で上書きすると、後から積んだ mutable が内側の値に負ける退行が起きる。
+/// mutable リスト優先の規則 (draft-ietf-moq-transport-23 §10.7) を固定する。
+#[test]
+fn mutable_property_pushed_after_immutable_takes_precedence() {
+    // 内側 KVP: PROP_PRIOR_GROUP_ID_GAP (0x3C) = 7
+    let inner = vec![0x3C, 0x07];
+    let mut props = ObjectProperties::new();
+    props.push(ObjectProperty {
+        prop_type: PROP_IMMUTABLE_PROPERTIES,
+        value: ObjectPropertyValue::Bytes(inner),
+    });
+    // 後から mutable 側へ同じ型の値を積む
+    props.push(ObjectProperty {
+        prop_type: PROP_PRIOR_GROUP_ID_GAP,
+        value: ObjectPropertyValue::VarInt(9),
+    });
+    assert_eq!(
+        props.prior_group_id_gap(),
+        Some(9),
+        "push 順に関係なく mutable リストの値を優先すること"
+    );
+}
+
+/// IMMUTABLE_PROPERTIES が複数ある場合、最初の 0x0B の内側だけを探索すること
+///
+/// 0x0B は単一に限られるが、push で重複を積んだ防御的な入力でも最初の内側だけを使う
+/// (decode は重複を MalformedTrack で拒否する)。
+#[test]
+fn find_varint_uses_only_first_immutable_properties() {
+    let first_inner = vec![0x3C, 0x07];
+    let second_inner = vec![0x3C, 0x09];
+    let mut props = ObjectProperties::new();
+    props.push(ObjectProperty {
+        prop_type: PROP_IMMUTABLE_PROPERTIES,
+        value: ObjectPropertyValue::Bytes(first_inner),
+    });
+    props.push(ObjectProperty {
+        prop_type: PROP_IMMUTABLE_PROPERTIES,
+        value: ObjectPropertyValue::Bytes(second_inner),
+    });
+    assert_eq!(
+        props.prior_group_id_gap(),
+        Some(7),
+        "最初の IMMUTABLE_PROPERTIES の内側だけを探索すること"
+    );
+}

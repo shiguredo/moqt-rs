@@ -31,9 +31,9 @@ use crate::session::subscription::validation::{
     validate_group_order, validate_include_properties, validate_paused,
 };
 use crate::session::types::{
-    NamespaceRequestState, NamespaceSubscription, PublishNamespaceRequest, RequestKind,
-    RequestStreamEnd, SendRequestError, SessionEvent, TerminationReason, TrackRole,
-    TrackSubscription, terminationreason_from_end,
+    BoundedSuffixSet, NamespaceRequestState, NamespaceSubscription, PublishNamespaceRequest,
+    ReceivedNamespaceSet, RequestKind, RequestStreamEnd, SendRequestError, SessionEvent,
+    TerminationReason, TrackKeySet, TrackRole, TrackSubscription, terminationreason_from_end,
 };
 use crate::track_properties::TrackProperties;
 
@@ -235,8 +235,8 @@ impl Session {
                 parameters: parameters.clone(),
                 state: NamespaceRequestState::Pending,
                 outstanding_updates: 0,
-                received_namespaces: alloc::collections::BTreeSet::new(),
-                sent_suffixes: alloc::collections::BTreeSet::new(),
+                received_namespaces: ReceivedNamespaceSet::new(track_namespace.fields()),
+                sent_suffixes: BoundedSuffixSet::default(),
             },
         );
         self.request_streams
@@ -319,10 +319,10 @@ impl Session {
                 parameters: parameters.clone(),
                 state: NamespaceRequestState::Pending,
                 outstanding_updates: 0,
-                received_published: alloc::collections::BTreeSet::new(),
-                received_skipped: alloc::collections::BTreeSet::new(),
-                sent_published: alloc::collections::BTreeSet::new(),
-                sent_skipped: alloc::collections::BTreeSet::new(),
+                received_published: TrackKeySet::default(),
+                received_skipped: TrackKeySet::default(),
+                sent_published: TrackKeySet::default(),
+                sent_skipped: TrackKeySet::default(),
             },
         );
         self.request_streams
@@ -505,7 +505,6 @@ impl Session {
         // 構造が確定した Full Track Name についても送信 API の共通検証を再度通し、
         // 事前判定と実体の名前がずれていないことを確認する。
         Self::validate_outgoing_full_track_name(&full, &track_name)?;
-        let key = (full.fields().to_vec(), track_name.clone());
         {
             let entry = self
                 .track_subscriptions
@@ -513,7 +512,13 @@ impl Session {
                 .expect("checked above");
             // 同じ track の PUBLISH を送った後に PUBLISH_SKIPPED を送るのも、
             // 同じ track の PUBLISH_SKIPPED を 2 回送るのも §3.6.3 の目的に反する
-            if entry.sent_published.contains(&key) || !entry.sent_skipped.insert(key) {
+            if entry
+                .sent_published
+                .contains_full(full.fields(), &track_name)
+                || !entry
+                    .sent_skipped
+                    .insert(full.fields(), &track_name, prefix.fields())
+            {
                 return Err(crate::session::types::SessionError::new(
                     SESSION_PROTOCOL_VIOLATION,
                     "PUBLISH_SKIPPED conflicts with the state of the SUBSCRIBE_TRACKS",
@@ -1107,8 +1112,8 @@ impl Session {
                 parameters: msg.parameters.clone(),
                 state: NamespaceRequestState::Pending,
                 outstanding_updates: 0,
-                received_namespaces: alloc::collections::BTreeSet::new(),
-                sent_suffixes: alloc::collections::BTreeSet::new(),
+                received_namespaces: ReceivedNamespaceSet::new(msg.track_namespace.fields()),
+                sent_suffixes: BoundedSuffixSet::default(),
             },
         );
         self.request_streams
@@ -1181,10 +1186,10 @@ impl Session {
                 parameters: msg.parameters.clone(),
                 state: NamespaceRequestState::Pending,
                 outstanding_updates: 0,
-                received_published: alloc::collections::BTreeSet::new(),
-                received_skipped: alloc::collections::BTreeSet::new(),
-                sent_published: alloc::collections::BTreeSet::new(),
-                sent_skipped: alloc::collections::BTreeSet::new(),
+                received_published: TrackKeySet::default(),
+                received_skipped: TrackKeySet::default(),
+                sent_published: TrackKeySet::default(),
+                sent_skipped: TrackKeySet::default(),
             },
         );
         self.request_streams
@@ -1292,23 +1297,17 @@ impl Session {
         let Some(Some(prefix)) = self.pop_pending_prefix_update(request_id) else {
             return Ok(());
         };
-        let mut ended = Vec::new();
-        {
+        let ended = {
             let entry = self
                 .namespace_subscriptions
                 .get_mut(&request_id)
                 .expect("validated SUBSCRIBE_NAMESPACE must exist");
             entry.track_namespace = prefix;
-            let mut still_advertised = alloc::collections::BTreeSet::new();
-            for fields in core::mem::take(&mut entry.received_namespaces) {
-                if fields.starts_with(entry.track_namespace.fields()) {
-                    still_advertised.insert(fields);
-                } else {
-                    ended.push(fields);
-                }
-            }
-            entry.received_namespaces = still_advertised;
-        }
+            // prefix を差し替え、新しい prefix に一致しない namespace だけを完全名へ戻す
+            entry
+                .received_namespaces
+                .rekey(entry.track_namespace.fields())
+        };
         for fields in ended {
             let track_namespace = TrackNamespace::new(fields).map_err(|_| {
                 crate::session::types::SessionError::new(
@@ -1482,7 +1481,7 @@ impl Session {
             .namespace_subscriptions
             .get_mut(&request_id)
             .expect("checked above");
-        entry.received_namespaces.insert(full.fields().to_vec());
+        entry.received_namespaces.insert(full.fields());
         self.events.push_back(SessionEvent::NamespaceReceived {
             request_id,
             track_namespace: full,
@@ -1581,7 +1580,6 @@ impl Session {
             &msg.track_name,
         )?;
         let full = combine_namespace(&prefix, &msg.track_namespace_suffix)?;
-        let key = (full.fields().to_vec(), msg.track_name.clone());
         let entry = self
             .track_subscriptions
             .get_mut(&request_id)
@@ -1589,7 +1587,10 @@ impl Session {
         // PUBLISH_SKIPPED を送った後に同じ track の PUBLISH を送るのは §3.6.3 (Skipped
         // Tracks) の MUST NOT に反する。PUBLISH を受けた後の PUBLISH_SKIPPED も同じ
         // 矛盾であり、PROTOCOL_VIOLATION でセッションを閉じる。
-        if entry.received_published.contains(&key) {
+        if entry
+            .received_published
+            .contains_full(full.fields(), &msg.track_name)
+        {
             return Err(crate::session::types::SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "PUBLISH_SKIPPED conflicts with a received PUBLISH",
@@ -1597,7 +1598,10 @@ impl Session {
         }
         // 同じ track の PUBLISH_SKIPPED の重複は仕様違反ではない。状態は冪等に保ち、
         // 2 回目以降のイベントは発行しない。
-        if !entry.received_skipped.insert(key) {
+        if !entry
+            .received_skipped
+            .insert(full.fields(), &msg.track_name, prefix.fields())
+        {
             return Ok(());
         }
         self.events.push_back(SessionEvent::PublishSkippedReceived {
@@ -1637,36 +1641,47 @@ impl Session {
         // 結果ではない (§3.6)。prefix 更新中は適用済み prefix に加えて、REQUEST_UPDATE_OK を
         // 待つ確定待ち prefix と、置換前 prefix の履歴も照合対象にする (§9.5.2)。
         let fields = track_namespace.fields();
-        let mut matched = fields.starts_with(entry.track_namespace.fields());
-        if !matched && let Some(queue) = self.pending_prefix_updates.get(&request_id) {
-            matched = queue
+        let mut matched_prefix: Option<Vec<Vec<u8>>> = None;
+        if fields.starts_with(entry.track_namespace.fields()) {
+            matched_prefix = Some(entry.track_namespace.fields().to_vec());
+        }
+        if matched_prefix.is_none()
+            && let Some(queue) = self.pending_prefix_updates.get(&request_id)
+            && let Some(prefix) = queue
                 .iter()
                 .flatten()
-                .any(|prefix| fields.starts_with(prefix.fields()));
+                .find(|prefix| fields.starts_with(prefix.fields()))
+        {
+            matched_prefix = Some(prefix.fields().to_vec());
         }
-        if !matched && let Some(history) = self.track_prefix_history.get(&request_id) {
-            matched = history
+        if matched_prefix.is_none()
+            && let Some(history) = self.track_prefix_history.get(&request_id)
+            && let Some(prefix) = history
                 .iter()
-                .any(|prefix| fields.starts_with(prefix.fields()));
+                .find(|prefix| fields.starts_with(prefix.fields()))
+        {
+            matched_prefix = Some(prefix.fields().to_vec());
         }
-        if !matched {
+        let Some(matched_prefix) = matched_prefix else {
             return Err(crate::session::types::SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "PUBLISH namespace does not match the SUBSCRIBE_TRACKS prefix",
             ));
-        }
+        };
         let entry = self
             .track_subscriptions
             .get_mut(&request_id)
             .expect("checked above");
-        let key = (fields.to_vec(), track_name.to_vec());
-        if entry.received_skipped.contains(&key) {
+        if entry.received_skipped.contains_full(fields, track_name) {
             return Err(crate::session::types::SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "PUBLISH received after PUBLISH_SKIPPED for the same track",
             ));
         }
-        if !entry.received_published.insert(key) {
+        if !entry
+            .received_published
+            .insert(fields, track_name, &matched_prefix)
+        {
             return Err(crate::session::types::SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "duplicate PUBLISH for the same SUBSCRIBE_TRACKS track",
@@ -1705,14 +1720,13 @@ impl Session {
                 "PUBLISH namespace does not match the SUBSCRIBE_TRACKS prefix",
             ));
         }
-        let key = (fields.to_vec(), track_name.to_vec());
-        if entry.sent_skipped.contains(&key) {
+        if entry.sent_skipped.contains_full(fields, track_name) {
             return Err(crate::session::types::SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "PUBLISH cannot follow PUBLISH_SKIPPED for the same track",
             ));
         }
-        if entry.sent_published.contains(&key) {
+        if entry.sent_published.contains_full(fields, track_name) {
             return Err(crate::session::types::SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "duplicate PUBLISH for the same SUBSCRIBE_TRACKS track",
@@ -1744,26 +1758,25 @@ impl Session {
         if entry.my_role != TrackRole::Publisher {
             return Ok(());
         }
-        let prefix = entry.track_namespace.fields();
+        let prefix = entry.track_namespace.fields().to_vec();
         let fields = track_namespace.fields();
-        if !fields.starts_with(prefix) {
+        if !fields.starts_with(&prefix) {
             return Err(crate::session::types::SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "PUBLISH namespace does not match the SUBSCRIBE_TRACKS prefix",
             ));
         }
-        let key = (fields.to_vec(), track_name.to_vec());
         let entry = self
             .track_subscriptions
             .get_mut(&request_id)
             .expect("checked above");
-        if entry.sent_skipped.contains(&key) {
+        if entry.sent_skipped.contains_full(fields, track_name) {
             return Err(crate::session::types::SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "PUBLISH cannot follow PUBLISH_SKIPPED for the same track",
             ));
         }
-        if !entry.sent_published.insert(key) {
+        if !entry.sent_published.insert(fields, track_name, &prefix) {
             return Err(crate::session::types::SessionError::new(
                 SESSION_PROTOCOL_VIOLATION,
                 "duplicate PUBLISH for the same SUBSCRIBE_TRACKS track",
@@ -1821,9 +1834,10 @@ impl Session {
                 })?;
             entry.state = NamespaceRequestState::Terminated;
             if entry.my_role == TrackRole::Subscriber {
-                core::mem::take(&mut entry.received_namespaces)
+                // 保持している suffix と現在の prefix から完全な namespace を組み立てる
+                entry.received_namespaces.take_full()
             } else {
-                alloc::collections::BTreeSet::new()
+                Vec::new()
             }
         };
         self.release_request_update_state(request_id);

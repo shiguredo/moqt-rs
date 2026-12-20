@@ -23,7 +23,7 @@ use crate::message_parameter::{
     LocationFilterContext, LocationFilterUpdate, MessageParameters, PARAM_FILL_PARAMETERS,
 };
 use crate::track_properties::TrackProperties;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use hashbrown::HashMap;
 
 use super::super::core::{
@@ -328,7 +328,7 @@ impl Session {
             filter_start,
             filter_end,
             range_filters,
-            ended_groups: HashMap::new(),
+            ended_groups: BTreeMap::new(),
             end_of_track: None,
             pending_update_params: VecDeque::new(),
             pending_outgoing_update_filters: VecDeque::new(),
@@ -665,7 +665,7 @@ impl Session {
             filter_start,
             filter_end,
             range_filters,
-            ended_groups: HashMap::new(),
+            ended_groups: BTreeMap::new(),
             end_of_track: None,
             pending_update_params: VecDeque::new(),
             pending_outgoing_update_filters: VecDeque::new(),

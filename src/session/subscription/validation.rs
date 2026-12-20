@@ -222,40 +222,49 @@ pub(crate) fn range_filters_pass(
     if filters.is_empty() {
         return true;
     }
-    filters.set_ids().into_iter().any(|set_id| {
+    // SetID は 8 ビットの全領域 (0..=255) なので、SetID ごとの AND 結果と出現有無を
+    // 固定長配列に持ち、全フィルタを 1 パスで評価する。SetID の列挙とフィルタごとの
+    // 再走査を避け、フィルタ数に比例した計算量に抑えられる。
+    let mut set_present = [false; 256];
+    let mut set_passed = [true; 256];
+
+    for set in &filters.subgroup {
         // SUBGROUP_FILTER: datagram には Subgroup ID フィールドが無いので評価しない
-        let subgroup_ok = filters
-            .subgroup
-            .iter()
-            .filter(|set| set.set_id == set_id)
-            .all(|set| match input.subgroup_id {
-                Some(subgroup_id) => set.contains(subgroup_id),
-                None => true,
-            });
-        let object_id_ok = filters
-            .object_id
-            .iter()
-            .filter(|set| set.set_id == set_id)
-            .all(|set| set.contains(input.location.object_id));
-        let priority_ok = filters
-            .priority
-            .iter()
-            .filter(|set| set.set_id == set_id)
-            .all(|set| set.contains(u64::from(input.publisher_priority)));
+        let passed = match input.subgroup_id {
+            Some(subgroup_id) => set.contains(subgroup_id),
+            None => true,
+        };
+        let index = usize::from(set.set_id);
+        set_present[index] = true;
+        set_passed[index] = set_passed[index] && passed;
+    }
+    for set in &filters.object_id {
+        let index = usize::from(set.set_id);
+        set_present[index] = true;
+        set_passed[index] = set_passed[index] && set.contains(input.location.object_id);
+    }
+    for set in &filters.priority {
+        let index = usize::from(set.set_id);
+        set_present[index] = true;
+        set_passed[index] = set_passed[index] && set.contains(u64::from(input.publisher_priority));
+    }
+    for set in &filters.object_property {
         // OBJECT_PROPERTY_FILTER: 指定 Property Type の値が範囲に入っていること。
         // Property が付いていない Object はその条件を満たせないので AND が落ちる。
-        let property_ok = filters
-            .object_property
-            .iter()
-            .filter(|set| set.set_id == set_id)
-            .all(|set| match (set.property_type, object_properties) {
-                (Some(prop_type), Some(props)) => props
-                    .find_varint(prop_type)
-                    .is_some_and(|v| set.contains(v)),
-                _ => false,
-            });
-        subgroup_ok && object_id_ok && priority_ok && property_ok
-    })
+        let passed = match (set.property_type, object_properties) {
+            (Some(prop_type), Some(props)) => props
+                .find_varint(prop_type)
+                .is_some_and(|value| set.contains(value)),
+            _ => false,
+        };
+        let index = usize::from(set.set_id);
+        set_present[index] = true;
+        set_passed[index] = set_passed[index] && passed;
+    }
+    set_present
+        .iter()
+        .zip(set_passed.iter())
+        .any(|(&present, &passed)| present && passed)
 }
 
 /// Location Filter を評価する

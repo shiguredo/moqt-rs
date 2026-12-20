@@ -59,6 +59,8 @@ use crate::track_properties::{
     PROP_IMMUTABLE_PROPERTIES, PROP_OBJECT_DELIVERY_TIMEOUT, PROP_SUBGROUP_DELIVERY_TIMEOUT,
 };
 use crate::{error::MessageError, varint};
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use hashbrown::HashMap;
 
@@ -112,28 +114,114 @@ pub struct ObjectProperty {
 /// Object-scoped Properties のコレクション
 ///
 /// `encode()` / `decode()` は先頭の Properties Length varint を含む完全なブロックを扱う。
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct ObjectProperties(Vec<ObjectProperty>);
+///
+/// decode 時と [`ObjectProperties::push`] 時に IMMUTABLE_PROPERTIES (0x0B) の内側の KVP 列と
+/// prop_type ごとの最初の varint 値を索引化する。`find_varint` や `validate` などの
+/// getter / 検証は索引を参照するため、呼び出しのたびに内側を再デコードしない。
+#[derive(Clone, Default)]
+pub struct ObjectProperties {
+    /// 最上位 (mutable) の Property 列
+    properties: Vec<ObjectProperty>,
+    /// 導出した索引
+    ///
+    /// 索引を持たないと `TrackProperties` 等の値を含むメッセージ型のサイズが大きく増える
+    /// ため、`Box` に置いて 1 ポインタだけを持たせる。索引は最初の `push` で作る。
+    cache: Option<Box<ObjectPropertiesCache>>,
+}
+
+/// `ObjectProperties` の検索用索引
+#[derive(Clone, Default)]
+struct ObjectPropertiesCache {
+    /// IMMUTABLE_PROPERTIES (0x0B) の内側をデコードしたもの
+    ///
+    /// 最初の 0x0B (Bytes) の内側だけを保持し、破損していれば空にする。
+    immutable_inner: Vec<ObjectProperty>,
+    /// IMMUTABLE_PROPERTIES (0x0B) の生バイト列を持つ最初の要素の位置
+    immutable_index: Option<usize>,
+    /// mutable リストで最初に現れた偶数型 Property の varint 値
+    mutable_varint_index: HashMap<u64, u64>,
+    /// IMMUTABLE_PROPERTIES の内側で最初に現れた偶数型 Property の varint 値
+    inner_varint_index: HashMap<u64, u64>,
+    /// mutable リストと IMMUTABLE_PROPERTIES の内側を合わせた prop_type ごとの出現数
+    counts: HashMap<u64, usize>,
+}
+
+impl core::fmt::Debug for ObjectProperties {
+    /// 従来の `ObjectProperties([...])` 形式を保ち、導出した索引を表示しない
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("ObjectProperties")
+            .field(&self.properties)
+            .finish()
+    }
+}
+
+impl PartialEq for ObjectProperties {
+    /// 最上位の Property 列だけで比較する (索引は列から一意に導出される)
+    fn eq(&self, other: &Self) -> bool {
+        self.properties == other.properties
+    }
+}
 
 impl ObjectProperties {
     /// 空のコレクションを作成する
     pub fn new() -> Self {
-        Self(Vec::new())
+        Self::default()
     }
 
     /// プロパティを末尾に追加する
     pub fn push(&mut self, prop: ObjectProperty) {
-        self.0.push(prop);
+        let index = self.properties.len();
+        let is_first_immutable = prop.prop_type == PROP_IMMUTABLE_PROPERTIES
+            && self
+                .cache
+                .as_deref()
+                .is_none_or(|cache| cache.immutable_index.is_none());
+        self.properties.push(prop);
+        let cache = self
+            .cache
+            .get_or_insert_with(|| Box::new(ObjectPropertiesCache::default()));
+        let prop = &self.properties[index];
+        // mutable リストの索引を更新する (同じ型は最初の varint だけを覚える)
+        if let ObjectPropertyValue::VarInt(v) = &prop.value {
+            cache
+                .mutable_varint_index
+                .entry(prop.prop_type)
+                .or_insert(*v);
+        }
+        *cache.counts.entry(prop.prop_type).or_insert(0) += 1;
+        // 最初の 0x0B だけを内側キャッシュの対象にする。最初の 0x0B が Bytes でない場合も
+        // 「最初の 0x0B を観測した」として記録し、後続の 0x0B を内側として解釈しない。
+        // 0x0B は単一に限られるため、重複は validate が malformed として拒否する。
+        if is_first_immutable {
+            cache.immutable_index = Some(index);
+            // 内側のデコードは 1 回だけ行う。破損していれば空扱いにする (既存の挙動)
+            let inner = match &self.properties[index].value {
+                ObjectPropertyValue::Bytes(bytes) => {
+                    decode_kv_pairs(bytes, false, KvpContext::Decode).unwrap_or_default()
+                }
+                ObjectPropertyValue::VarInt(_) => Vec::new(),
+            };
+            for inner_prop in &inner {
+                *cache.counts.entry(inner_prop.prop_type).or_insert(0) += 1;
+                if let ObjectPropertyValue::VarInt(v) = &inner_prop.value {
+                    cache
+                        .inner_varint_index
+                        .entry(inner_prop.prop_type)
+                        .or_insert(*v);
+                }
+            }
+            cache.immutable_inner = inner;
+        }
     }
 
     /// コレクションが空かどうかを返す
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.properties.is_empty()
     }
 
     /// 内部のプロパティスライスを返す
     pub fn as_slice(&self) -> &[ObjectProperty] {
-        &self.0
+        &self.properties
     }
 
     /// Object Properties ブロック全体を `buf` に追記する
@@ -162,7 +250,7 @@ impl ObjectProperties {
     ///   draft-ietf-moq-transport-23 §8.3 (Key-Value-Pair Structure) の MALFORMED_KEY_VALUE。
     ///   最上位と IMMUTABLE_PROPERTIES の内側)
     pub fn encode(&self, buf: &mut Vec<u8>) -> Result<(), MessageError> {
-        if self.0.is_empty() {
+        if self.properties.is_empty() {
             varint::encode(0, buf);
             return Ok(());
         }
@@ -178,7 +266,7 @@ impl ObjectProperties {
         // §12.2 (Session Termination Codes) の FIELD_LENGTH_EXCEEDED 優先に従い、
         // 奇数 Type のトップレベル Bytes 長超過を内側 KVP の書式検証より先に判定する。
         // 偶数 Type の Bytes は長さではなく型と値の不一致 (ProtocolViolation) なので対象外。
-        for prop in &self.0 {
+        for prop in &self.properties {
             if prop.prop_type % 2 == 1
                 && let ObjectPropertyValue::Bytes(bytes) = &prop.value
                 && bytes.len() > 65535
@@ -191,7 +279,7 @@ impl ObjectProperties {
         // IMMUTABLE_PROPERTIES の内側 KVP の宣言 Length 超過は、後段の共有走査でも
         // MalformedKeyValue になるが、LOC 検証より先に Object Properties 自身の書式として
         // 検証しておく。内側の Length varint 途中終端は従来どおり UnexpectedEof のまま。
-        for prop in &self.0 {
+        for prop in &self.properties {
             if prop.prop_type == PROP_IMMUTABLE_PROPERTIES
                 && let ObjectPropertyValue::Bytes(bytes) = &prop.value
             {
@@ -201,7 +289,7 @@ impl ObjectProperties {
         // LOC の Audio Level / Video Frame Marking の値域も、送信前に検証する。
         crate::loc::validate_object_loc_properties(self)?;
 
-        let mut sorted = self.0.clone();
+        let mut sorted = self.properties.clone();
         sorted.sort_by_key(|p| p.prop_type);
 
         let mut inner = Vec::new();
@@ -338,7 +426,11 @@ impl ObjectProperties {
         pos += prop_len;
 
         let props = decode_kv_pairs(inner, true, KvpContext::Decode)?;
-        let properties = Self(props);
+        // decode 結果を 1 回だけ索引化する。以降の検証・getter は再デコードしない
+        let mut properties = Self::default();
+        for prop in props {
+            properties.push(prop);
+        }
         properties.validate()?;
         crate::loc::validate_object_loc_properties(&properties)?;
         Ok((properties, pos))
@@ -369,13 +461,16 @@ impl ObjectProperties {
     /// 上記のいずれかに該当する場合に `MalformedTrack`。
     pub fn validate(&self) -> Result<(), MessageError> {
         let inner = self.immutable_inner_properties();
-        for p in self.0.iter().chain(inner.iter()) {
+        for p in self.properties.iter().chain(inner.iter()) {
             validate_object_property_type(p.prop_type)?;
         }
         // draft-ietf-moq-transport-23 §8.4 (Track and Object Properties) / §12.1
         // (Malformed Tracks) 条件 9: 単一に限られる既知 Property は 1 インスタンスまで。
         if crate::property_scope::has_duplicate_single_property(
-            self.0.iter().chain(inner.iter()).map(|p| p.prop_type),
+            self.properties
+                .iter()
+                .chain(inner.iter())
+                .map(|p| p.prop_type),
         ) {
             return Err(MessageError::MalformedTrack(DUPLICATE_OBJECT_PROPERTY));
         }
@@ -415,14 +510,11 @@ impl ObjectProperties {
     /// 中身は入れ子 K-V ペア列 (draft-ietf-moq-transport-23 §10.7 (Immutable Properties))。
     /// 検証はデコード時に済んでいるため、生バイト列の解釈は application 層の責務。
     pub fn immutable_properties(&self) -> Option<&[u8]> {
-        for p in &self.0 {
-            if p.prop_type == PROP_IMMUTABLE_PROPERTIES
-                && let ObjectPropertyValue::Bytes(ref b) = p.value
-            {
-                return Some(b);
-            }
+        let index = self.cache.as_deref()?.immutable_index?;
+        match &self.properties.get(index)?.value {
+            ObjectPropertyValue::Bytes(bytes) => Some(bytes.as_slice()),
+            ObjectPropertyValue::VarInt(_) => None,
         }
-        None
     }
 
     /// IMMUTABLE_PROPERTIES (0x0B) の内側 KVP をデコードして返す
@@ -432,11 +524,10 @@ impl ObjectProperties {
     /// 保持した重複や `push` で積んだ重複は [`ObjectProperties::validate`] が malformed Track
     /// として拒否する。2 つ目以降の内側を探索しないのは、その前提が破れた入力に対する防御で
     /// ある。
-    fn immutable_inner_properties(&self) -> Vec<ObjectProperty> {
-        let Some(bytes) = self.immutable_properties() else {
-            return Vec::new();
-        };
-        decode_kv_pairs(bytes, false, KvpContext::Decode).unwrap_or_default()
+    fn immutable_inner_properties(&self) -> &[ObjectProperty] {
+        self.cache
+            .as_deref()
+            .map_or(&[], |cache| cache.immutable_inner.as_slice())
     }
 
     /// 偶数型 Object Property から varint 値を取得する
@@ -449,15 +540,12 @@ impl ObjectProperties {
     /// 同じ型が複数インスタンスある場合 (未知の型で許される重複) は最初のインスタンスを返す。
     pub fn find_varint(&self, prop_type: u64) -> Option<u64> {
         // mutable リストを先に、続けて IMMUTABLE_PROPERTIES の内側を探索する (mutable 優先)
-        let inner = self.immutable_inner_properties();
-        for p in self.0.iter().chain(inner.iter()) {
-            if p.prop_type == prop_type
-                && let ObjectPropertyValue::VarInt(v) = p.value
-            {
-                return Some(v);
-            }
-        }
-        None
+        let cache = self.cache.as_deref()?;
+        cache
+            .mutable_varint_index
+            .get(&prop_type)
+            .or_else(|| cache.inner_varint_index.get(&prop_type))
+            .copied()
     }
 
     /// 指定 prop_type のインスタンス数を mutable リストと IMMUTABLE_PROPERTIES 内側の両方で数える
@@ -471,29 +559,40 @@ impl ObjectProperties {
     /// 数えられない。wire 経路では decode 時に破損が拒否されるため、この制約が観測されるのは
     /// `push` で組み立てた入力だけである。
     fn count_instances(&self, prop_type: u64) -> usize {
-        let inner = self.immutable_inner_properties();
-        self.0
-            .iter()
-            .chain(inner.iter())
-            .filter(|p| p.prop_type == prop_type)
-            .count()
+        self.cache
+            .as_deref()
+            .and_then(|cache| cache.counts.get(&prop_type))
+            .copied()
+            .unwrap_or(0)
     }
 }
 
+/// 1 つの [`RangeSet`] が保持する区間数の上限
+///
+/// 非隣接な Group / Object ID を大量に通知されても保持量が無限に増えないよう、区間数を
+/// 有界化する。上限超過時は最も start が小さい区間 (Group ID / Object ID は時間とともに
+/// 増加する SHOULD があるため最も古いとみなす) から破棄する。破棄した区間は以後照合
+/// できない既知の制限であり、誤検出ではなく検出漏れに倒す。
+pub(crate) const MAX_RANGE_SET_ENTRIES: usize = 100_000;
+
 /// 数値の閉区間集合
 ///
-/// 追加時に隣接する区間を併合するため、連続した範囲を 1 区間で保持する。
+/// start -> end の `BTreeMap` で保持し、追加時に隣接・重複する区間を併合するため、
+/// 連続した範囲を 1 区間で保持する。contains / overlaps / insert は O(log N) で行う。
 /// 不存在区間と既出 Object 位置の照合 (draft-ietf-moq-transport-23 §2.1.2 (Object States)) に
 /// `Session` の Track 履歴からも使う。
+///
+/// 保持する区間数は [`MAX_RANGE_SET_ENTRIES`] で有界化する。
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RangeSet(Vec<(u64, u64)>);
+pub(crate) struct RangeSet(BTreeMap<u64, u64>);
 
 impl RangeSet {
     /// 指定値が区間に含まれるか
     pub(crate) fn contains(&self, value: u64) -> bool {
         self.0
-            .iter()
-            .any(|&(start, end)| start <= value && value <= end)
+            .range(..=value)
+            .next_back()
+            .is_some_and(|(_, &end)| end >= value)
     }
 
     /// 指定区間と重なる区間があるか
@@ -502,8 +601,9 @@ impl RangeSet {
             return false;
         }
         self.0
-            .iter()
-            .any(|&(existing_start, existing_end)| !(end < existing_start || existing_end < start))
+            .range(..=end)
+            .next_back()
+            .is_some_and(|(_, &existing_end)| existing_end >= start)
     }
 
     /// 単一値を区間として追加する
@@ -517,23 +617,38 @@ impl RangeSet {
             return;
         }
 
-        let mut idx = 0;
-        while idx < self.0.len() {
-            let (existing_start, existing_end) = self.0[idx];
-            if end.saturating_add(1) < existing_start {
-                break;
-            }
-            if existing_end.saturating_add(1) < start {
-                idx += 1;
-                continue;
-            }
-
-            start = start.min(existing_start);
-            end = end.max(existing_end);
-            self.0.remove(idx);
+        // 直前の区間が隣接・重複するなら併合する
+        if let Some((&previous_start, &previous_end)) = self.0.range(..start).next_back()
+            && previous_end.saturating_add(1) >= start
+        {
+            start = previous_start;
+            end = end.max(previous_end);
+            self.0.remove(&previous_start);
         }
 
-        self.0.insert(idx, (start, end));
+        // end と隣接・重複する後続区間を順に併合する
+        while let Some((&next_start, &next_end)) =
+            self.0.range(start..=end.saturating_add(1)).next()
+        {
+            end = end.max(next_end);
+            self.0.remove(&next_start);
+        }
+
+        self.0.insert(start, end);
+
+        // 区間数の上限を超えたら最も古い (start が最小の) 区間から破棄する
+        while self.0.len() > MAX_RANGE_SET_ENTRIES {
+            let Some((&oldest, _)) = self.0.iter().next() else {
+                break;
+            };
+            self.0.remove(&oldest);
+        }
+    }
+
+    /// 保持している区間数を返す (テスト用)
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -543,6 +658,11 @@ impl RangeSet {
 /// 検証しきれないため、受信済み object 列に対する状態を保持する。
 /// 呼び出し側は track ごとに 1 つ保持し、Subgroup / Datagram / FETCH で受けた
 /// object を到着順に `observe_object*` へ渡す。
+///
+/// `seen_groups` / `prior_group_gaps` のような Group 区間と、Group ごとの
+/// `seen_objects` / `prior_object_gaps` の Object ID 区間は、それぞれ [`RangeSet`] の
+/// 区間数上限 ([`MAX_RANGE_SET_ENTRIES`]) で有界化する。上限超過時は最も古い区間を
+/// 破棄するため、破棄した区間に対する検証は行われない (既知の制限)。
 #[derive(Debug, Clone, Default)]
 pub struct ObjectPropertyTracker {
     seen_groups: RangeSet,
@@ -703,7 +823,8 @@ impl ObjectPropertyTracker {
     ///
     /// Track 単位の履歴が Group 数の上限に達したとき、最も古い Group の状態だけを O(1) で
     /// 破棄するために使う。`seen_groups` / `prior_group_gaps` の Group 区間は、将来の
-    /// PRIOR_GROUP_ID_GAP 検証に必要な cross-group の情報であるため残す。
+    /// PRIOR_GROUP_ID_GAP 検証に必要な cross-group の情報であるため残す。これらの区間は
+    /// [`RangeSet`] の区間数上限で有界化される。
     pub(crate) fn remove_group(&mut self, group_id: u64) {
         self.group_gap_values.remove(&group_id);
         self.seen_objects.remove(&group_id);
@@ -1392,6 +1513,53 @@ mod tests {
                 .observe_object_fields(2, 0, DeliveryMode::Subgroup, Some(0), 9)
                 .is_ok(),
             "破棄された過去 group の Object は比較されないこと"
+        );
+    }
+
+    /// 隣接・重複する区間を併合し、contains / overlaps が閉区間として正しいこと
+    #[test]
+    fn range_set_merges_adjacent_and_overlapping_intervals() {
+        let mut ranges = RangeSet::default();
+        ranges.insert(1, 2);
+        ranges.insert(4, 5);
+        // 3 は隙間なので併合されない
+        assert_eq!(ranges.len(), 2, "隙間のある区間は別々に保持すること");
+        assert!(!ranges.contains(3), "隙間の値は含まれないこと");
+        assert!(!ranges.overlaps(3, 3), "隙間の区間とは重ならないこと");
+
+        // 隙間を埋める値は両側の区間と隣接するため 1 区間に併合される
+        ranges.insert(3, 3);
+        assert_eq!(ranges.len(), 1, "隣接する区間は 1 つに併合されること");
+        assert!(!ranges.contains(0), "範囲外の値は含まれないこと");
+        for value in 1..=5 {
+            assert!(ranges.contains(value), "{value} は区間に含まれること");
+        }
+        assert!(ranges.overlaps(0, 1), "端を含む重なりを検出すること");
+        assert!(ranges.overlaps(5, 9), "端を含む重なりを検出すること");
+        assert!(!ranges.overlaps(6, 9), "範囲外とは重ならないこと");
+        assert!(!ranges.overlaps(5, 4), "start > end は重ならないこと");
+    }
+
+    /// 区間数が上限を超えると、start が最小の区間 (最も古いとみなす) から破棄されること
+    #[test]
+    fn range_set_evicts_oldest_interval_at_capacity() {
+        let mut ranges = RangeSet::default();
+        // 非隣接な点を上限 + 1 個追加する (0, 2, 4, ...)
+        for index in 0..=MAX_RANGE_SET_ENTRIES as u64 {
+            ranges.insert_point(index * 2);
+        }
+        assert_eq!(
+            ranges.len(),
+            MAX_RANGE_SET_ENTRIES,
+            "区間数は上限に収まること"
+        );
+        assert!(
+            !ranges.contains(0),
+            "最も古い区間 (start が最小) は破棄されること"
+        );
+        assert!(
+            ranges.contains(MAX_RANGE_SET_ENTRIES as u64 * 2),
+            "新しい区間は保持されること"
         );
     }
 }
