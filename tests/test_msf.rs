@@ -126,3 +126,6 @@ mod content_protection;
 
 #[path = "test_msf/delivery_order.rs"]
 mod delivery_order;
+
+#[path = "test_msf/limits.rs"]
+mod limits;

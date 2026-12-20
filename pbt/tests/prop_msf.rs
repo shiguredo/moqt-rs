@@ -1490,3 +1490,137 @@ fn catalog_namespace_roundtrip() -> noprop::TestResult {
     })?;
     Ok(())
 }
+
+/// Media Timeline の depends 規則を単純な参照モデルで判定する
+///
+/// 各 renderGroup について、source 自身を除いた所属トラックを名前で参照した集合を調べ、
+/// 「全所属を個別名で参照していて renderGroup を参照していない」場合と、
+/// 「renderGroup を参照していて所属の一部を個別名で参照している」場合に違反とする。
+fn media_timeline_rule_violated(tracks: &[MsfTrack]) -> bool {
+    let mut groups: Vec<u64> = tracks
+        .iter()
+        .filter_map(|track| track.render_group)
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    for (source_index, source) in tracks.iter().enumerate() {
+        if source.packaging != MsfPackaging::MediaTimeline {
+            continue;
+        }
+        let referenced_names: std::collections::HashSet<&str> = source
+            .depends
+            .iter()
+            .filter_map(|dependency| match dependency {
+                MsfDependency::TrackName(name) => Some(name.as_str()),
+                MsfDependency::RenderGroup(_) => None,
+            })
+            .collect();
+        let referenced_groups: std::collections::HashSet<u64> = source
+            .depends
+            .iter()
+            .filter_map(|dependency| match dependency {
+                MsfDependency::RenderGroup(group) => Some(*group),
+                MsfDependency::TrackName(_) => None,
+            })
+            .collect();
+        for group in &groups {
+            let members: Vec<usize> = tracks
+                .iter()
+                .enumerate()
+                .filter(|(index, track)| {
+                    *index != source_index && track.render_group == Some(*group)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let all_members_referenced = members
+                .iter()
+                .all(|index| referenced_names.contains(tracks[*index].name.as_str()));
+            let any_member_referenced = members
+                .iter()
+                .any(|index| referenced_names.contains(tracks[*index].name.as_str()));
+            let group_referenced = referenced_groups.contains(group);
+            if (all_members_referenced && !group_referenced)
+                || (group_referenced && any_member_referenced)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Media Timeline の depends 検証が参照モデルと一致すること
+///
+/// 索引化した検証が、renderGroup の全所属を個別名で列挙する違反と、renderGroup 参照と
+/// 個別名参照を併存させる違反を、単純な参照モデルと同じく検出することを検証する。
+/// 生成する catalog は依存先の名前と group が必ず解決できるようにする。
+#[test]
+fn media_timeline_dependency_validation_matches_reference_model() -> noprop::TestResult {
+    let mut runner = test_runner()?;
+    runner.run(256, |ctx| {
+        let mut tracks: Vec<MsfTrack> = Vec::new();
+        let group_count = noprop::sample_usize_in(ctx, 0..=4);
+        let mut group_ids: Vec<u64> = Vec::new();
+        let mut group_track_names: Vec<String> = Vec::new();
+        for group in 0..group_count {
+            let group_id = noprop::sample_u64(ctx) % 1_000;
+            group_ids.push(group_id);
+            let member_count = noprop::sample_usize_in(ctx, 1..=3);
+            for member in 0..member_count {
+                let name = format!("g{group}_{member}");
+                let mut track = MsfTrack::new(name.clone(), MsfPackaging::Loc, true);
+                track.render_group = Some(group_id);
+                tracks.push(track);
+                group_track_names.push(name);
+            }
+        }
+        // 依存先が存在しない場合は timeline を作らない (依存解決の検証は別の規則のため)
+        if !tracks.is_empty() {
+            let timeline_count = noprop::sample_usize_in(ctx, 1..=2);
+            for timeline in 0..timeline_count {
+                let mut depends: Vec<MsfDependency> = Vec::new();
+                for name in &group_track_names {
+                    if noprop::sample_bool(ctx) {
+                        depends.push(MsfDependency::TrackName(name.clone()));
+                    }
+                }
+                for group in &group_ids {
+                    if noprop::sample_bool(ctx) {
+                        depends.push(MsfDependency::RenderGroup(*group));
+                    }
+                }
+                // media timeline は depends が必須。空なら先頭の group を参照する
+                if depends.is_empty() {
+                    depends.push(MsfDependency::RenderGroup(group_ids[0]));
+                }
+                let mut track =
+                    MsfTrack::new(format!("tl{timeline}"), MsfPackaging::MediaTimeline, true);
+                track.depends = depends;
+                tracks.push(track);
+            }
+        }
+        let expected_violation = media_timeline_rule_violated(&tracks);
+        let mut catalog = MsfCatalog::new();
+        catalog.tracks = tracks;
+        let result = MsfCatalogDocument::Full(catalog).encode(MsfCompression::None);
+        assert_eq!(
+            result.is_err(),
+            expected_violation,
+            "Media Timeline の depends 検証が参照モデルと一致すること: {result:?}"
+        );
+        if let Err(error) = result {
+            assert!(
+                matches!(
+                    error,
+                    shiguredo_moqt::error::MessageError::InvalidCatalog(_)
+                ),
+                "違反は InvalidCatalog になること: {error:?}"
+            );
+        }
+        Ok(())
+    })?;
+    Ok(())
+}

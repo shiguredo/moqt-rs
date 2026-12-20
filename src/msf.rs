@@ -2778,10 +2778,43 @@ impl DisplayJson for MsfCatalog {
 pub struct MsfCatalogTracker {
     /// 一度でも isComplete=true を受信したか
     is_complete: bool,
-    /// これまでに観測した Full Track Name
-    seen_tracks: hashbrown::HashSet<(Option<TrackNamespace>, Vec<u8>)>,
-    /// isLive=false または削除で終了した Full Track Name
-    ended_tracks: hashbrown::HashSet<(Option<TrackNamespace>, Vec<u8>)>,
+    /// これまでに観測した Full Track Name と、その終了状態
+    ///
+    /// 観測済み (Seen) と、isLive=false または削除で終了した (Ended) を 1 つの写像で持つ。
+    /// 終了状態は一度付いたら解除しない。2 つの集合に同じキーを重複保持しないことで、
+    /// 履歴のメモリを減らす。
+    history: hashbrown::HashMap<(Option<TrackNamespace>, Vec<u8>), TrackLifecycle>,
+    /// `history` のキーが保持するバイト数の概算
+    history_bytes: usize,
+}
+
+/// トラッカーが保持する履歴の最大件数
+///
+/// 防御的上限であり、仕様で規定された値ではない。上限を超えた場合は履歴を破棄して
+/// 検証を続けるのではなく、カタログを拒否する。破棄すると isComplete / isLive の MUST を
+/// 検証できなくなるためである。
+const MAX_TRACK_HISTORY_ENTRIES: usize = 65_536;
+
+/// トラッカーが保持する履歴キーの最大バイト数 (16 MiB)
+///
+/// Full Track Name は 4,096 バイト以下だが、件数上限だけではキー長の合計を抑えられない
+/// ため、概算バイト数でも制限する。防御的上限であり、仕様で規定された値ではない。
+const MAX_TRACK_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+
+/// 履歴に記録した Full Track Name の状態
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackLifecycle {
+    /// 観測済みだが終了していない
+    Seen,
+    /// isLive=false または削除で終了した
+    Ended,
+}
+
+/// 履歴キーの保持バイト数の概算
+fn track_key_retained_bytes(key: &(Option<TrackNamespace>, Vec<u8>)) -> usize {
+    key.0.as_ref().map_or(0, |namespace| {
+        namespace.fields().iter().map(Vec::len).sum::<usize>()
+    }) + key.1.len()
 }
 
 impl MsfCatalogTracker {
@@ -2802,38 +2835,21 @@ impl MsfCatalogTracker {
     /// - `isComplete=true` の後に新しい track が現れた: `InvalidCatalog`
     /// - `isLive=false` だった Full Track Name が `isLive=true` で再登場した: `InvalidCatalog`
     /// - track の namespace / name が §5.2.2 / §5.2.3 の制約に違反する: `InvalidCatalog`
+    /// - 履歴の件数またはバイト数が実装上限を超えた: `InvalidCatalog`
     pub fn observe(
         &mut self,
         catalog: &MsfCatalog,
         catalog_namespace: Option<&TrackNamespace>,
     ) -> Result<(), MessageError> {
-        // 失敗時に履歴を変更しないよう、複製へ適用してから差し替える
-        let mut working = self.clone();
-        working.observe_in_place(catalog, catalog_namespace)?;
-        *self = working;
-        Ok(())
-    }
-
-    fn observe_in_place(
-        &mut self,
-        catalog: &MsfCatalog,
-        catalog_namespace: Option<&TrackNamespace>,
-    ) -> Result<(), MessageError> {
+        // 失敗時に履歴を変更しないよう、検証をすべて済ませてから更新する。
+        // 履歴全体を複製すると観測回数に対して二乗のコストになるため複製はしない。
         if self.is_complete && !catalog.is_complete {
             return Err(MessageError::InvalidCatalog(
                 "isComplete MUST NOT be removed once it has been added".to_string(),
             ));
         }
 
-        // delta で削除済みの track も履歴に含める。削除時点で isLive=false だった track は
-        // 以後 isLive=true で再登場してはならない (§5.2.8)。
-        for (key, track) in &catalog.removed_tracks {
-            if !track.is_live {
-                self.ended_tracks.insert(key.clone());
-            }
-            self.seen_tracks.insert(key.clone());
-        }
-
+        // track のキー解決は失敗し得るため、履歴を変更する前にすべて解決する
         let mut current = Vec::new();
         for track in catalog.tracks.iter().chain(catalog.publish_tracks.iter()) {
             current.push((
@@ -2844,7 +2860,8 @@ impl MsfCatalogTracker {
 
         if self.is_complete {
             for (key, _) in &current {
-                if !self.seen_tracks.contains(key) {
+                // delta で削除済みの track も「観測済み」として扱う (§5.2.8)
+                if !self.history.contains_key(key) && !catalog.removed_tracks.contains_key(key) {
                     return Err(MessageError::InvalidCatalog(
                         "new track MUST NOT be added after isComplete is true".to_string(),
                     ));
@@ -2852,16 +2869,67 @@ impl MsfCatalogTracker {
             }
         }
 
-        for (key, is_live) in current {
-            if is_live && self.ended_tracks.contains(&key) {
+        // isLive=false だった Full Track Name は isLive=true で再登場してはならない (§5.2.8)。
+        // 削除履歴の track も「削除時点で isLive=false なら終了済み」として扱う。
+        for (key, is_live) in &current {
+            if *is_live
+                && (self.history.get(key) == Some(&TrackLifecycle::Ended)
+                    || catalog
+                        .removed_tracks
+                        .get(key)
+                        .is_some_and(|track| !track.is_live))
+            {
                 return Err(MessageError::InvalidCatalog(
                     "isLive=true MUST NOT follow isLive=false for the same track".to_string(),
                 ));
             }
-            if !is_live {
-                self.ended_tracks.insert(key.clone());
+        }
+
+        // 新規に履歴へ追加するキーを集め、件数とバイト数の上限を先に検査する。
+        // 上限超過時は履歴を変更せずエラーにする。
+        let mut new_keys: hashbrown::HashSet<&(Option<TrackNamespace>, Vec<u8>)> =
+            hashbrown::HashSet::new();
+        for key in catalog.removed_tracks.keys() {
+            if !self.history.contains_key(key) {
+                new_keys.insert(key);
             }
-            self.seen_tracks.insert(key);
+        }
+        for (key, _) in &current {
+            if !self.history.contains_key(key) {
+                new_keys.insert(key);
+            }
+        }
+        let new_bytes: usize = new_keys
+            .iter()
+            .map(|key| track_key_retained_bytes(key))
+            .sum();
+        if self.history.len() + new_keys.len() > MAX_TRACK_HISTORY_ENTRIES
+            || self.history_bytes + new_bytes > MAX_TRACK_HISTORY_BYTES
+        {
+            return Err(MessageError::InvalidCatalog(
+                "track history exceeds implementation limit".to_string(),
+            ));
+        }
+        // `new_keys` は `current` を借用しているため、`current` を move する前に破棄する
+        drop(new_keys);
+
+        // delta で削除済みの track も履歴に含める。削除時点で isLive=false だった track は
+        // 以後 isLive=true で再登場してはならない (§5.2.8)。
+        for (key, track) in &catalog.removed_tracks {
+            let lifecycle = if track.is_live {
+                TrackLifecycle::Seen
+            } else {
+                TrackLifecycle::Ended
+            };
+            self.record_lifecycle(key, lifecycle);
+        }
+        for (key, is_live) in current {
+            let lifecycle = if is_live {
+                TrackLifecycle::Seen
+            } else {
+                TrackLifecycle::Ended
+            };
+            self.record_lifecycle(&key, lifecycle);
         }
 
         if catalog.is_complete {
@@ -2869,9 +2937,65 @@ impl MsfCatalogTracker {
         }
         Ok(())
     }
+
+    /// 履歴へ 1 件記録する
+    ///
+    /// Ended は一度付いたら Seen へ戻さない。既存キーでは終了状態を維持し、新規キーのときだけ
+    /// バイト数の概算を加算する。
+    fn record_lifecycle(
+        &mut self,
+        key: &(Option<TrackNamespace>, Vec<u8>),
+        lifecycle: TrackLifecycle,
+    ) {
+        match self.history.entry(key.clone()) {
+            hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                if lifecycle == TrackLifecycle::Ended {
+                    *entry.get_mut() = TrackLifecycle::Ended;
+                }
+            }
+            hashbrown::hash_map::Entry::Vacant(entry) => {
+                self.history_bytes += track_key_retained_bytes(key);
+                entry.insert(lifecycle);
+            }
+        }
+    }
 }
 
 impl MsfCatalog {
+    /// このカタログが保持するバイト数の概算
+    ///
+    /// live な track・削除履歴・initDataList・contentProtections を含む。上限判定のための
+    /// 安全側の見積もりであり、厳密なアロケータの使用量ではない。
+    fn retained_bytes(&self) -> usize {
+        let mut bytes = core::mem::size_of::<MsfCatalog>() + self.version.len();
+        bytes += self
+            .tracks
+            .iter()
+            .map(msf_track_retained_bytes)
+            .sum::<usize>();
+        bytes += self
+            .publish_tracks
+            .iter()
+            .map(msf_track_retained_bytes)
+            .sum::<usize>();
+        bytes += self
+            .removed_tracks
+            .iter()
+            .map(|(key, track)| track_key_retained_bytes(key) + msf_track_retained_bytes(track))
+            .sum::<usize>();
+        bytes += self
+            .init_data_list
+            .iter()
+            .map(init_data_retained_bytes)
+            .sum::<usize>();
+        bytes += self
+            .content_protections
+            .iter()
+            .map(content_protection_retained_bytes)
+            .sum::<usize>();
+        bytes
+    }
+
     /// デルタ更新をこのカタログへ適用する
     ///
     /// draft-ietf-moq-msf-02 §5.1.6 (Delta update) / §5.3 (Delta updates): 操作は配列順に
@@ -2919,7 +3043,21 @@ impl MsfCatalog {
         catalog_namespace: Option<&TrackNamespace>,
     ) -> Result<(), MessageError> {
         // 失敗時の巻き戻しは apply_delta_in_place が担うため、ここでは複製を作らない
-        self.apply_delta_in_place(delta, catalog_namespace)
+        self.apply_delta_in_place(delta, catalog_namespace, None)
+    }
+
+    /// デルタ更新を適用し、成功時にだけトラッカーの履歴も更新する
+    ///
+    /// カタログの変更とトラッカーの履歴更新を 1 つのトランザクションとして扱う。
+    /// 履歴の検証に失敗した場合はデルタ適用を巻き戻し、カタログを変更前の状態へ戻す。
+    /// 呼び出し側がカタログ全体を複製して失敗時に差し戻す処理を不要にするための内部 API である。
+    pub(crate) fn apply_delta_with_tracker(
+        &mut self,
+        delta: &MsfDeltaUpdate,
+        catalog_namespace: Option<&TrackNamespace>,
+        tracker: &mut MsfCatalogTracker,
+    ) -> Result<(), MessageError> {
+        self.apply_delta_in_place(delta, catalog_namespace, Some(tracker))
     }
 
     /// `apply_delta` の本体。`self` を直接書き換え、失敗時は巻き戻しログで戻す。
@@ -2927,12 +3065,19 @@ impl MsfCatalog {
         &mut self,
         delta: &MsfDeltaUpdate,
         catalog_namespace: Option<&TrackNamespace>,
+        tracker: Option<&mut MsfCatalogTracker>,
     ) -> Result<(), MessageError> {
         // 操作が無い場合は索引を作らず、generatedAt の更新と適用後検証だけを行う
         if delta.operations.is_empty() {
             let previous_generated_at = self.generated_at;
             self.generated_at = Some(delta.generated_at);
             if let Err(error) = self.validate_after_delta(catalog_namespace) {
+                self.generated_at = previous_generated_at;
+                return Err(error);
+            }
+            if let Some(tracker) = tracker
+                && let Err(error) = tracker.observe(self, catalog_namespace)
+            {
                 self.generated_at = previous_generated_at;
                 return Err(error);
             }
@@ -2951,9 +3096,25 @@ impl MsfCatalog {
         // 索引の構築は全操作より前に行う。ここで失敗した場合はまだカタログを変更していない
         let mut index = TrackIndex::build(&self.tracks, catalog_namespace, added_tracks)?;
         let mut undo = Vec::new();
-        let result = self.apply_delta_operations(delta, catalog_namespace, &mut index, &mut undo);
+        // 保持バイト数の上限を判定するため、適用前のカタログの概算バイト数を数える。
+        // track 数には実装上限があるため、適用ごとの O(track 数) の走査は有界である。
+        let mut retained_bytes = self.retained_bytes();
+        let result = self.apply_delta_operations(
+            delta,
+            catalog_namespace,
+            &mut index,
+            &mut undo,
+            &mut retained_bytes,
+        );
         if let Err(error) = result {
             // 追加、削除、置換、履歴、generatedAt を変更の逆順に戻す
+            self.rollback_delta(undo);
+            return Err(error);
+        }
+        if let Some(tracker) = tracker
+            && let Err(error) = tracker.observe(self, catalog_namespace)
+        {
+            // トラッカーの履歴は失敗時に変更されないため、カタログだけを巻き戻す
             self.rollback_delta(undo);
             return Err(error);
         }
@@ -2969,6 +3130,7 @@ impl MsfCatalog {
         catalog_namespace: Option<&TrackNamespace>,
         index: &mut TrackIndex,
         undo: &mut Vec<DeltaUndo>,
+        retained_bytes: &mut usize,
     ) -> Result<(), MessageError> {
         for op in &delta.operations {
             match op {
@@ -3004,13 +3166,21 @@ impl MsfCatalog {
                     for (track, key) in tracks.iter().zip(&batch_keys) {
                         self.validate_readded_key(key, track, ReaddOperation::Add)?;
                     }
-                    // 4) 全件を投入順に追加する。検証は完了しているため、ここでは失敗しない
+                    // 4) 保持バイト数の上限を超える追加は、複製を作る前に拒否する
+                    let batch_bytes: usize = tracks.iter().map(msf_track_retained_bytes).sum();
+                    if *retained_bytes + batch_bytes > MAX_CATALOG_RETAINED_BYTES {
+                        return Err(MessageError::InvalidCatalog(
+                            "delta add: catalog retained data exceeds limit".to_string(),
+                        ));
+                    }
+                    // 5) 全件を投入順に追加する。検証は完了しているため、ここでは失敗しない
                     undo.push(DeltaUndo::Appended {
                         previous_len: self.tracks.len(),
                     });
                     for (track, key) in tracks.iter().zip(batch_keys) {
                         index.append(key, self.tracks.len());
                         self.tracks.push(track.clone());
+                        *retained_bytes += msf_track_retained_bytes(track);
                     }
                 }
                 MsfDeltaOperation::Remove { tracks } => {
@@ -3043,6 +3213,10 @@ impl MsfCatalog {
                         // Track の属性で上書きする (履歴は公開フィールドとして観測できるため、
                         // `or_insert` ではなく `insert` の挙動を保つ)。
                         let previous = self.removed_tracks.insert(key.clone(), removed);
+                        // 削除した track は履歴へ移るため合計は変わらない。同じキーの履歴が
+                        // 既にあった場合だけ、置き換えられた旧履歴の分だけ減る。
+                        *retained_bytes = retained_bytes
+                            .saturating_sub(previous.as_ref().map_or(0, msf_track_retained_bytes));
                         undo.push(DeltaUndo::RemovedHistory { key, previous });
                     }
                 }
@@ -3067,8 +3241,21 @@ impl MsfCatalog {
                                 clone.parent_name
                             ))
                         })?;
-                        let parent = self.tracks[idx].clone();
-                        let new_track = clone.clone().into_track(&parent)?;
+                        // 親の全体複製と、親を複製してさらに継承する二重複製を避ける。
+                        // 保持バイト数の上限は、親と断片の大きさの和で事前に判定する。
+                        let parent_bytes = msf_track_retained_bytes(&self.tracks[idx]);
+                        let fragment_bytes = msf_clone_track_retained_bytes(clone);
+                        if *retained_bytes + parent_bytes + fragment_bytes
+                            > MAX_CATALOG_RETAINED_BYTES
+                        {
+                            return Err(MessageError::InvalidCatalog(
+                                "delta clone: catalog retained data exceeds limit".to_string(),
+                            ));
+                        }
+                        let new_track = {
+                            let parent = &self.tracks[idx];
+                            clone.clone().into_track(parent)?
+                        };
                         let key = Self::track_key(&new_track, catalog_namespace)?;
                         if !index.reserve_if_absent(&key) {
                             return Err(MessageError::InvalidCatalog(format!(
@@ -3077,12 +3264,19 @@ impl MsfCatalog {
                             )));
                         }
                         self.validate_readded_key(&key, &new_track, ReaddOperation::Clone)?;
+                        let new_track_bytes = msf_track_retained_bytes(&new_track);
+                        if *retained_bytes + new_track_bytes > MAX_CATALOG_RETAINED_BYTES {
+                            return Err(MessageError::InvalidCatalog(
+                                "delta clone: catalog retained data exceeds limit".to_string(),
+                            ));
+                        }
                         // 検証が完了したので追加する。この後で失敗する処理は無い
                         undo.push(DeltaUndo::Appended {
                             previous_len: self.tracks.len(),
                         });
                         index.append(key, self.tracks.len());
                         self.tracks.push(new_track);
+                        *retained_bytes += new_track_bytes;
                     }
                 }
                 MsfDeltaOperation::Update { tracks } => {
@@ -3101,7 +3295,6 @@ impl MsfCatalog {
                                     update.track.parent_name
                                 ))
                             })?;
-                        let parent = self.tracks[idx].clone();
                         // namespace を明示する場合は、解決後の対象 namespace と一致すること
                         let update_ns = match update.track.namespace.as_deref() {
                             Some(value) => Some(parse_catalog_namespace(value)?),
@@ -3114,17 +3307,39 @@ impl MsfCatalog {
                             )));
                         }
                         // §5.2.8 (Is Live): False から True への変更は禁止
-                        if update.track.is_live == Some(true) && !parent.is_live {
+                        if update.track.is_live == Some(true) && !self.tracks[idx].is_live {
                             return Err(MessageError::InvalidCatalog(format!(
                                 "delta update: track '{}' isLive MUST NOT change from false to true",
                                 update.track.name
                             )));
                         }
-                        let merged = update.track.clone().into_track(&parent)?;
+                        // 更新後の track は親の複製と断片の複製で作られるため、保持バイト数の
+                        // 上限を親と断片の大きさの和で事前に判定する。
+                        let parent_bytes = msf_track_retained_bytes(&self.tracks[idx]);
+                        let fragment_bytes = core::mem::size_of::<MsfUpdateTrack>()
+                            + msf_clone_track_retained_bytes(&update.track);
+                        if *retained_bytes + fragment_bytes > MAX_CATALOG_RETAINED_BYTES {
+                            return Err(MessageError::InvalidCatalog(
+                                "delta update: catalog retained data exceeds limit".to_string(),
+                            ));
+                        }
+                        let merged = {
+                            let parent = &self.tracks[idx];
+                            update.track.clone().into_track(parent)?
+                        };
                         // マージ後の track が通常の track と同じ MUST を満たすこと
                         validate_full_track(&merged)?;
+                        let merged_bytes = msf_track_retained_bytes(&merged);
+                        if *retained_bytes - parent_bytes + merged_bytes
+                            > MAX_CATALOG_RETAINED_BYTES
+                        {
+                            return Err(MessageError::InvalidCatalog(
+                                "delta update: catalog retained data exceeds limit".to_string(),
+                            ));
+                        }
                         // 名前と namespace は変更できないため、索引のキーと添字はそのまま使える
                         let previous = core::mem::replace(&mut self.tracks[idx], merged);
+                        *retained_bytes = *retained_bytes - parent_bytes + merged_bytes;
                         undo.push(DeltaUndo::Updated {
                             index: idx,
                             previous,
@@ -4892,26 +5107,46 @@ fn validate_media_timeline_dependencies(
         .iter()
         .chain(publish_tracks.iter())
         .collect::<Vec<_>>();
-    // renderGroup ごとの所属トラックの添字を 1 回だけ作り、source ごとに catalog 全体を
-    // 走査する O(source 数 * group 数 * track 数) の処理を O(source 数 * (group 数 + track 数))
-    // にする。グループの順序は初出順で、エラーを返す順序を現行実装と一致させる。
+    // renderGroup ごとの所属トラック数と名前別の所属数を 1 回だけ作る。source ごとに
+    // 全 group / 全 member を走査すると source 数 × track 数の二乗になるため、
+    // depends に現れた名前と renderGroup だけを引いて判定する。
     let mut group_index: hashbrown::HashMap<u64, usize> = hashbrown::HashMap::new();
-    let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
-    for (index, track) in all_tracks.iter().enumerate() {
+    let mut groups: Vec<u64> = Vec::new();
+    let mut member_counts: Vec<usize> = Vec::new();
+    let mut name_counts_in_group: Vec<hashbrown::HashMap<&str, usize>> = Vec::new();
+    for track in &all_tracks {
         let Some(group) = track.render_group else {
             continue;
         };
-        if let Some(position) = group_index.get(&group) {
-            groups[*position].1.push(index);
-        } else {
-            group_index.insert(group, groups.len());
-            groups.push((group, alloc::vec![index]));
+        let index = match group_index.get(&group) {
+            Some(&index) => index,
+            None => {
+                let index = groups.len();
+                group_index.insert(group, index);
+                groups.push(group);
+                member_counts.push(0);
+                name_counts_in_group.push(hashbrown::HashMap::new());
+                index
+            }
+        };
+        member_counts[index] += 1;
+        *name_counts_in_group[index]
+            .entry(track.name.as_str())
+            .or_default() += 1;
+    }
+    // 名前から所属 group と、その group 内での同名トラック数を引く索引
+    let mut name_to_groups: hashbrown::HashMap<&str, Vec<(usize, usize)>> =
+        hashbrown::HashMap::new();
+    for (group_index, counts) in name_counts_in_group.iter().enumerate() {
+        for (name, count) in counts {
+            name_to_groups
+                .entry(*name)
+                .or_default()
+                .push((group_index, *count));
         }
     }
-    // 添字の対応だけを作り終えたら、group_index は不要になる
-    drop(group_index);
 
-    for (source_index, source) in all_tracks.iter().enumerate() {
+    for source in &all_tracks {
         if source.packaging != MsfPackaging::MediaTimeline {
             continue;
         }
@@ -4934,33 +5169,60 @@ fn validate_media_timeline_dependencies(
             })
             .collect();
 
-        for (group, group_members) in &groups {
-            // 現行実装と同じく、source 自身は所属トラックから除外する
+        // group ごとに、source 以外で名前参照されたトラック数を数える。
+        // source 自身の名前が depends に含まれていても、source は所属から除外する。
+        let mut referenced_member_counts: hashbrown::HashMap<usize, usize> =
+            hashbrown::HashMap::new();
+        for name in &referenced_names {
+            let Some(entries) = name_to_groups.get(name) else {
+                continue;
+            };
+            for &(group_index, count) in entries {
+                let mut count = count;
+                if source.render_group == Some(groups[group_index]) && source.name.as_str() == *name
+                {
+                    count -= 1;
+                }
+                if count > 0 {
+                    *referenced_member_counts.entry(group_index).or_default() += count;
+                }
+            }
+        }
+        // renderGroup 参照を group の添字へ解決する
+        let mut group_referenced: hashbrown::HashSet<usize> = hashbrown::HashSet::new();
+        for group in &referenced_groups {
+            if let Some(&group_index) = group_index.get(group) {
+                group_referenced.insert(group_index);
+            }
+        }
+        // 判定対象は、名前参照された group と renderGroup 参照された group だけである。
+        // どちらにも現れない group は all_members_referenced も any_member_referenced も
+        // 偽になるため、走査する必要がない。エラー順を初出順に保つため添字で昇順に並べる。
+        let mut candidates: Vec<usize> = Vec::new();
+        candidates.extend(referenced_member_counts.keys().copied());
+        candidates.extend(group_referenced.iter().copied());
+        candidates.sort_unstable();
+        candidates.dedup();
+        for group_index in candidates {
+            let group = groups[group_index];
+            // source 自身は所属トラックから除外する
             let member_count =
-                group_members.len() - usize::from(source.render_group == Some(*group));
+                member_counts[group_index] - usize::from(source.render_group == Some(group));
             if member_count == 0 {
                 continue;
             }
-            let group_referenced = referenced_groups.contains(group);
-            let mut all_members_referenced = true;
-            let mut any_member_referenced = false;
-            for &member_index in group_members {
-                if member_index == source_index {
-                    continue;
-                }
-                if referenced_names.contains(all_tracks[member_index].name.as_str()) {
-                    any_member_referenced = true;
-                } else {
-                    all_members_referenced = false;
-                }
-            }
-            if all_members_referenced && !group_referenced {
+            let referenced = referenced_member_counts
+                .get(&group_index)
+                .copied()
+                .unwrap_or(0);
+            let group_is_referenced = group_referenced.contains(&group_index);
+            if referenced >= member_count && !group_is_referenced {
                 return Err(MessageError::InvalidCatalog(format!(
                     "media timeline '{}' MUST reference renderGroup {group} instead of all of its tracks",
                     source.name
                 )));
             }
-            if group_referenced && any_member_referenced {
+            if group_is_referenced && referenced > 0 {
                 return Err(MessageError::InvalidCatalog(format!(
                     "media timeline '{}' MUST NOT reference individual tracks in the referenced renderGroup {group}",
                     source.name
@@ -5205,13 +5467,6 @@ fn validate_full_track(track: &MsfTrack) -> Result<(), MessageError> {
         return Err(MessageError::InvalidCatalog(format!(
             "unsupported cipherSuite '{suite}' with moq-secure-objects"
         )));
-    }
-    // authInfo の scheme は RFC 8259 §4 の一意性に従う
-    validate_auth_info_unique(track.auth_info.as_deref())?;
-    if let Some(ref key) = track.track_base_key {
-        base64_decode(key).map_err(|_| {
-            MessageError::InvalidCatalog("trackBaseKey MUST be Base64 encoded".to_string())
-        })?;
     }
     // framerate は有限値でなければならない (JSON の数値として inf / NaN を書けない)
     if let Some(rate) = track.framerate
@@ -5589,6 +5844,221 @@ fn validate_delta_for_encode(delta: &MsfDeltaUpdate) -> Result<(), MessageError>
     Ok(())
 }
 
+/// カタログ 1 文書に含めてよい track 数の上限 (tracks / publishTracks の各配列)
+///
+/// MSF カタログは映像・音声などの少数 track を記述するためのものであり、数千 track を
+/// 超える正当なカタログは想定しにくい。一方で、`MsfTrack` は約 1 KiB の大きさを持つため、
+/// 数百万 track を含む JSON を受け入れると保持メモリが入力サイズの数十倍になる。
+/// この上限は実装が定める防御的上限であり、仕様で規定された値ではない。
+const MAX_CATALOG_TRACKS: usize = 4096;
+
+/// カタログ 1 文書に含めてよい initDataList / contentProtections の件数上限
+///
+/// track 数と同様、防御的上限である。仕様は件数上限を定めていない。
+const MAX_CATALOG_AUX_ENTRIES: usize = 4096;
+
+/// カタログ 1 文書が保持してよい文字列・配列要素の概算バイト数の上限 (16 MiB)
+///
+/// gzip 展開後の JSON サイズ上限 (16 MiB) だけでは、JSON の 1 文字列を多数の track へ
+/// clone 継承させる delta update で保持メモリが増幅する。カタログのトラックと削除履歴が
+/// 保持する文字列・配列の概算量をこの値で制限する。防御的上限であり、仕様で規定された
+/// 値ではない。
+const MAX_CATALOG_RETAINED_BYTES: usize = 16 * 1024 * 1024;
+
+/// delta update 1 文書に含めてよい操作数の上限
+///
+/// 操作ごとに track を保持するため、防御的上限を設ける。仕様は件数上限を定めていない。
+const MAX_DELTA_OPERATIONS: usize = 4096;
+
+/// 文字列の保持バイト数 (`None` は 0)
+fn string_retained_bytes(value: &Option<String>) -> usize {
+    value.as_deref().map_or(0, str::len)
+}
+
+/// authInfo の保持バイト数の概算
+fn auth_info_retained_bytes(value: Option<&[MsfAuthInfo]>) -> usize {
+    value.map_or(0, |entries| {
+        core::mem::size_of_val(entries)
+            + entries
+                .iter()
+                .map(|entry| entry.scheme.len() + entry.value_raw.len())
+                .sum::<usize>()
+    })
+}
+
+/// accessibility の保持バイト数の概算
+fn accessibility_retained_bytes(value: Option<&[MsfAccessibility]>) -> usize {
+    value.map_or(0, |entries| {
+        core::mem::size_of_val(entries)
+            + entries
+                .iter()
+                .map(|entry| entry.scheme.len() + entry.value.len())
+                .sum::<usize>()
+    })
+}
+
+/// depends の保持バイト数の概算
+fn depends_retained_bytes(value: Option<&[MsfDependency]>) -> usize {
+    value.map_or(0, |entries| {
+        core::mem::size_of_val(entries)
+            + entries
+                .iter()
+                .map(|dependency| match dependency {
+                    MsfDependency::TrackName(name) => name.len(),
+                    MsfDependency::RenderGroup(_) => 0,
+                })
+                .sum::<usize>()
+    })
+}
+
+/// contentProtectionRefIDs の保持バイト数の概算
+fn content_protection_ref_ids_retained_bytes(value: Option<&[String]>) -> usize {
+    value.map_or(0, |ids| {
+        core::mem::size_of_val(ids) + ids.iter().map(String::len).sum::<usize>()
+    })
+}
+
+/// emsg の保持バイト数の概算
+fn emsg_retained_bytes(value: Option<&[CmsfEmsg]>) -> usize {
+    value.map_or(0, |entries| {
+        core::mem::size_of_val(entries)
+            + entries
+                .iter()
+                .map(|entry| entry.scheme_id_uri.len() + string_retained_bytes(&entry.value))
+                .sum::<usize>()
+    })
+}
+
+/// `MsfTrack` 1 件が保持するバイト数の概算
+///
+/// 構造体そのものと、ヒープに保持する文字列・配列の長さを数える。厳密なアロケータの
+/// 使用量ではなく、上限判定のための安全側の見積もりである。
+fn msf_track_retained_bytes(track: &MsfTrack) -> usize {
+    let mut bytes = core::mem::size_of::<MsfTrack>();
+    bytes += track.name.len();
+    for value in [
+        &track.namespace,
+        &track.packaging_metadata,
+        &track.event_type,
+        &track.role,
+        &track.label,
+        &track.init_ref,
+        &track.codec,
+        &track.mime_type,
+        &track.channel_config,
+        &track.lang,
+        &track.parent_name,
+        &track.connection_uri,
+        &track.encryption_scheme,
+        &track.cipher_suite,
+        &track.key_id,
+        &track.track_base_key,
+    ] {
+        bytes += string_retained_bytes(value);
+    }
+    bytes += auth_info_retained_bytes(track.auth_info.as_deref());
+    bytes += accessibility_retained_bytes(Some(track.accessibility.as_slice()));
+    bytes += depends_retained_bytes(Some(track.depends.as_slice()));
+    bytes += content_protection_ref_ids_retained_bytes(track.content_protection_ref_ids.as_deref());
+    bytes += emsg_retained_bytes(track.emsg.as_deref());
+    bytes
+}
+
+/// `MsfCloneTrack` 1 件が保持するバイト数の概算
+fn msf_clone_track_retained_bytes(track: &MsfCloneTrack) -> usize {
+    let mut bytes = core::mem::size_of::<MsfCloneTrack>();
+    bytes += track.name.len();
+    bytes += track.parent_name.len();
+    for value in [
+        &track.parent_namespace,
+        &track.packaging_metadata,
+        &track.namespace,
+        &track.event_type,
+        &track.role,
+        &track.label,
+        &track.init_ref,
+        &track.codec,
+        &track.mime_type,
+        &track.channel_config,
+        &track.lang,
+        &track.connection_uri,
+        &track.encryption_scheme,
+        &track.cipher_suite,
+        &track.key_id,
+        &track.track_base_key,
+    ] {
+        bytes += string_retained_bytes(value);
+    }
+    bytes += auth_info_retained_bytes(track.auth_info.as_deref());
+    bytes += accessibility_retained_bytes(track.accessibility.as_deref());
+    bytes += depends_retained_bytes(track.depends.as_deref());
+    bytes += content_protection_ref_ids_retained_bytes(track.content_protection_ref_ids.as_deref());
+    bytes += emsg_retained_bytes(track.emsg.as_deref());
+    bytes
+}
+
+/// `MsfInitData` 1 件が保持するバイト数の概算
+fn init_data_retained_bytes(entry: &MsfInitData) -> usize {
+    core::mem::size_of::<MsfInitData>() + entry.id.len() + entry.data.len()
+}
+
+/// DRM URL 1 件が保持するバイト数の概算
+fn drm_url_retained_bytes(value: &Option<CmsfDrmUrl>) -> usize {
+    value.as_ref().map_or(0, |url| {
+        core::mem::size_of::<CmsfDrmUrl>() + url.url.len() + string_retained_bytes(&url.kind)
+    })
+}
+
+/// DRM システム 1 件が保持するバイト数の概算
+fn drm_system_retained_bytes(value: &CmsfDrmSystem) -> usize {
+    core::mem::size_of::<CmsfDrmSystem>()
+        + value.system_id.len()
+        + drm_url_retained_bytes(&value.la_url)
+        + drm_url_retained_bytes(&value.cert_url)
+        + drm_url_retained_bytes(&value.authz_url)
+        + string_retained_bytes(&value.pssh)
+        + string_retained_bytes(&value.robustness)
+}
+
+/// Content Protection 1 件が保持するバイト数の概算
+fn content_protection_retained_bytes(entry: &CmsfContentProtection) -> usize {
+    core::mem::size_of::<CmsfContentProtection>()
+        + entry.ref_id.len()
+        + entry
+            .default_kids
+            .iter()
+            .map(|kid| core::mem::size_of::<String>() + kid.len())
+            .sum::<usize>()
+        + drm_system_retained_bytes(&entry.drm_system)
+}
+
+/// track 配列を上限つきでデコードする
+///
+/// 件数上限を超えた時点でデコードを打ち切り、残りの要素を割り当てない。保持バイト数の
+/// 上限も要素ごとに判定し、上限超過を早期に返す。
+fn decode_full_tracks(
+    arr: nojson::RawJsonValue<'_, '_>,
+    retained_bytes: &mut usize,
+) -> Result<Vec<MsfTrack>, MessageError> {
+    let mut tracks = Vec::new();
+    for (index, v) in arr.to_array()?.enumerate() {
+        if index >= MAX_CATALOG_TRACKS {
+            return Err(MessageError::InvalidCatalog(format!(
+                "catalog contains more than {MAX_CATALOG_TRACKS} tracks"
+            )));
+        }
+        let track = decode_track(v)?;
+        *retained_bytes += msf_track_retained_bytes(&track);
+        if *retained_bytes > MAX_CATALOG_RETAINED_BYTES {
+            return Err(MessageError::InvalidCatalog(
+                "catalog retained data exceeds limit".to_string(),
+            ));
+        }
+        tracks.push(track);
+    }
+    Ok(tracks)
+}
+
 fn decode_full_catalog(
     val: nojson::RawJsonValue<'_, '_>,
     version: String,
@@ -5609,43 +6079,61 @@ fn decode_full_catalog(
         None => false,
     };
     let tracks_v = val.to_member("tracks")?.required()?;
-    let tracks = tracks_v
-        .to_array()?
-        .map(|v| decode_track(v))
-        .collect::<Result<Vec<_>, _>>()?;
+    // 保持メモリの上限を判定するため、デコードした track の概算バイト数を数える
+    let mut retained_bytes = 0usize;
+    let tracks = decode_full_tracks(tracks_v, &mut retained_bytes)?;
 
     // draft-ietf-moq-msf-02 §5.1.5 (Publish tracks): 欠如時は空とする
     // (JSON キーの出現順には依存しない。順序検証は行わない)
     let publish_tracks = match val.to_member("publishTracks")?.optional() {
         None => Vec::new(),
-        Some(arr_v) => arr_v
-            .to_array()?
-            .map(|v| decode_track(v))
-            .collect::<Result<Vec<_>, _>>()?,
+        Some(arr_v) => decode_full_tracks(arr_v, &mut retained_bytes)?,
     };
 
     // draft-ietf-moq-msf-02 §5.1.7 (Initialization Data List): "The Initialization Data List,
     // if present, SHOULD be located after the tracks array in the root of the JSON catalog."
     // 配置は読みやすさのための SHOULD であり、満たさないカタログも正しい MSF のカタログである。
     // そのため decode は JSON キーの出現順を問わずに受理する。encode は tracks より後に出力する
-    let init_data_list = match val.to_member("initDataList")?.optional() {
-        Some(v) => v
-            .to_array()?
-            .map(decode_init_data)
-            .collect::<Result<Vec<_>, _>>()?,
-        None => Vec::new(),
-    };
+    let mut init_data_list = Vec::new();
+    if let Some(v) = val.to_member("initDataList")?.optional() {
+        for (index, element) in v.to_array()?.enumerate() {
+            if index >= MAX_CATALOG_AUX_ENTRIES {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "initDataList contains more than {MAX_CATALOG_AUX_ENTRIES} entries"
+                )));
+            }
+            let entry = decode_init_data(element)?;
+            retained_bytes += init_data_retained_bytes(&entry);
+            if retained_bytes > MAX_CATALOG_RETAINED_BYTES {
+                return Err(MessageError::InvalidCatalog(
+                    "catalog retained data exceeds limit".to_string(),
+                ));
+            }
+            init_data_list.push(entry);
+        }
+    }
     validate_init_data_list_unique(&init_data_list)?;
 
     // draft-ietf-moq-cmsf-02 §5.2.1 (Content Protections): root の配列。省略時は空とする。
     // delta update は root field を持てないため decode_delta が拒否する。
-    let content_protections = match val.to_member("contentProtections")?.optional() {
-        Some(v) => v
-            .to_array()?
-            .map(decode_content_protection)
-            .collect::<Result<Vec<_>, _>>()?,
-        None => Vec::new(),
-    };
+    let mut content_protections = Vec::new();
+    if let Some(v) = val.to_member("contentProtections")?.optional() {
+        for (index, element) in v.to_array()?.enumerate() {
+            if index >= MAX_CATALOG_AUX_ENTRIES {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "contentProtections contains more than {MAX_CATALOG_AUX_ENTRIES} entries"
+                )));
+            }
+            let entry = decode_content_protection(element)?;
+            retained_bytes += content_protection_retained_bytes(&entry);
+            if retained_bytes > MAX_CATALOG_RETAINED_BYTES {
+                return Err(MessageError::InvalidCatalog(
+                    "catalog retained data exceeds limit".to_string(),
+                ));
+            }
+            content_protections.push(entry);
+        }
+    }
     validate_content_protections(&content_protections)?;
     // draft-ietf-moq-cmsf-02 §5.2.2: 参照は完全カタログ単体で解決できること
     // (delta は root を持てないため、適用後に検証する)。
@@ -5731,8 +6219,19 @@ fn decode_delta(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfDeltaUpdate, Mes
     // この仕様は将来変更される可能性がある。
     let operations_v = val.to_member("deltaUpdate")?.required()?;
     let mut operations = Vec::new();
-    for op_v in operations_v.to_array()? {
-        operations.push(decode_delta_operation(op_v)?);
+    let mut decoded_tracks = 0usize;
+    let mut retained_bytes = 0usize;
+    for (index, op_v) in operations_v.to_array()?.enumerate() {
+        if index >= MAX_DELTA_OPERATIONS {
+            return Err(MessageError::InvalidCatalog(format!(
+                "delta update contains more than {MAX_DELTA_OPERATIONS} operations"
+            )));
+        }
+        operations.push(decode_delta_operation(
+            op_v,
+            &mut decoded_tracks,
+            &mut retained_bytes,
+        )?);
     }
 
     // draft-ietf-moq-msf-02 §5.3 (Delta updates): 少なくとも 1 つの操作が必要
@@ -5750,36 +6249,93 @@ fn decode_delta(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfDeltaUpdate, Mes
 
 fn decode_delta_operation(
     val: nojson::RawJsonValue<'_, '_>,
+    decoded_tracks: &mut usize,
+    retained_bytes: &mut usize,
 ) -> Result<MsfDeltaOperation, MessageError> {
     let op: String = val.to_member("op")?.required()?.try_into()?;
     let tracks_v = val.to_member("tracks")?.required()?;
     match op.as_str() {
         "add" => {
-            let tracks = tracks_v
-                .to_array()?
-                .map(decode_track)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut tracks = Vec::new();
+            for element in tracks_v.to_array()? {
+                if *decoded_tracks >= MAX_CATALOG_TRACKS {
+                    return Err(MessageError::InvalidCatalog(format!(
+                        "delta update contains more than {MAX_CATALOG_TRACKS} tracks"
+                    )));
+                }
+                let track = decode_track(element)?;
+                *decoded_tracks += 1;
+                *retained_bytes += msf_track_retained_bytes(&track);
+                if *retained_bytes > MAX_CATALOG_RETAINED_BYTES {
+                    return Err(MessageError::InvalidCatalog(
+                        "delta update retained data exceeds limit".to_string(),
+                    ));
+                }
+                tracks.push(track);
+            }
             Ok(MsfDeltaOperation::Add { tracks })
         }
         "remove" => {
-            let tracks = tracks_v
-                .to_array()?
-                .map(decode_remove_track)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut tracks = Vec::new();
+            for element in tracks_v.to_array()? {
+                if *decoded_tracks >= MAX_CATALOG_TRACKS {
+                    return Err(MessageError::InvalidCatalog(format!(
+                        "delta update contains more than {MAX_CATALOG_TRACKS} tracks"
+                    )));
+                }
+                let track = decode_remove_track(element)?;
+                *decoded_tracks += 1;
+                *retained_bytes += core::mem::size_of::<MsfRemoveTrack>()
+                    + track.name.len()
+                    + string_retained_bytes(&track.namespace);
+                if *retained_bytes > MAX_CATALOG_RETAINED_BYTES {
+                    return Err(MessageError::InvalidCatalog(
+                        "delta update retained data exceeds limit".to_string(),
+                    ));
+                }
+                tracks.push(track);
+            }
             Ok(MsfDeltaOperation::Remove { tracks })
         }
         "clone" => {
-            let tracks = tracks_v
-                .to_array()?
-                .map(decode_clone_track)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut tracks = Vec::new();
+            for element in tracks_v.to_array()? {
+                if *decoded_tracks >= MAX_CATALOG_TRACKS {
+                    return Err(MessageError::InvalidCatalog(format!(
+                        "delta update contains more than {MAX_CATALOG_TRACKS} tracks"
+                    )));
+                }
+                let track = decode_clone_track(element)?;
+                *decoded_tracks += 1;
+                *retained_bytes += msf_clone_track_retained_bytes(&track);
+                if *retained_bytes > MAX_CATALOG_RETAINED_BYTES {
+                    return Err(MessageError::InvalidCatalog(
+                        "delta update retained data exceeds limit".to_string(),
+                    ));
+                }
+                tracks.push(track);
+            }
             Ok(MsfDeltaOperation::Clone { tracks })
         }
         "update" => {
-            let tracks = tracks_v
-                .to_array()?
-                .map(decode_update_track)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut tracks = Vec::new();
+            for element in tracks_v.to_array()? {
+                if *decoded_tracks >= MAX_CATALOG_TRACKS {
+                    return Err(MessageError::InvalidCatalog(format!(
+                        "delta update contains more than {MAX_CATALOG_TRACKS} tracks"
+                    )));
+                }
+                let track = decode_update_track(element)?;
+                *decoded_tracks += 1;
+                *retained_bytes += core::mem::size_of::<MsfUpdateTrack>()
+                    + msf_clone_track_retained_bytes(&track.track);
+                if *retained_bytes > MAX_CATALOG_RETAINED_BYTES {
+                    return Err(MessageError::InvalidCatalog(
+                        "delta update retained data exceeds limit".to_string(),
+                    ));
+                }
+                tracks.push(track);
+            }
             Ok(MsfDeltaOperation::Update { tracks })
         }
         other => Err(MessageError::InvalidCatalog(format!(
@@ -6383,9 +6939,11 @@ fn decode_buffers(val: nojson::RawJsonValue<'_, '_>) -> Result<MsfBuffers, Messa
 /// 空 object は空 `Vec` として受理する。`null` は非 object として reject する。
 fn decode_auth_info(val: nojson::RawJsonValue<'_, '_>) -> Result<Vec<MsfAuthInfo>, MessageError> {
     let mut entries: Vec<MsfAuthInfo> = Vec::new();
+    // scheme の重複検査を線形探索で行うと件数の二乗になるため、既出 scheme を集合で持つ。
+    let mut seen: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
     for (key, value) in val.to_object()? {
         let key_str: &str = key.try_into()?;
-        if entries.iter().any(|entry| entry.scheme == key_str) {
+        if !seen.insert(key_str) {
             return Err(MessageError::InvalidCatalog(format!(
                 "authInfo scheme '{key_str}' MUST NOT be duplicated"
             )));
@@ -6538,16 +7096,39 @@ fn validate_cmsf_emsg(track_name: &str, entries: Option<&[CmsfEmsg]>) -> Result<
             "track '{track_name}' emsg MUST NOT be an empty array"
         )));
     }
-    for (index, entry) in entries.iter().enumerate() {
-        for earlier in &entries[..index] {
-            if earlier.scheme_id_uri != entry.scheme_id_uri {
-                continue;
+    // 重複検査を総当たりにすると件数の二乗になるため、値なし宣言の scheme と
+    // (schemeIdUri, value) の組を集合で保持して線形に検査する。
+    let mut schemes_without_value: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
+    let mut schemes_with_value: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
+    let mut value_entries: hashbrown::HashSet<(&str, &str)> = hashbrown::HashSet::new();
+    for entry in entries {
+        match entry.value.as_deref() {
+            Some(value) => {
+                // 値なし宣言と同じ scheme を並べると、値なし宣言が任意の値に一致してしまう
+                if schemes_without_value.contains(entry.scheme_id_uri.as_str()) {
+                    return Err(MessageError::InvalidCatalog(format!(
+                        "track '{track_name}' emsg MUST NOT contain overlapping entries for schemeIdUri '{}'",
+                        entry.scheme_id_uri
+                    )));
+                }
+                schemes_with_value.insert(entry.scheme_id_uri.as_str());
+                if !value_entries.insert((entry.scheme_id_uri.as_str(), value)) {
+                    return Err(MessageError::InvalidCatalog(format!(
+                        "track '{track_name}' emsg MUST NOT contain overlapping entries for schemeIdUri '{}'",
+                        entry.scheme_id_uri
+                    )));
+                }
             }
-            if earlier.value.is_none() || entry.value.is_none() || earlier.value == entry.value {
-                return Err(MessageError::InvalidCatalog(format!(
-                    "track '{track_name}' emsg MUST NOT contain overlapping entries for schemeIdUri '{}'",
-                    entry.scheme_id_uri
-                )));
+            None => {
+                // 同じ scheme に値あり宣言が既にあれば重複。値なし宣言の重複も拒否する。
+                if schemes_with_value.contains(entry.scheme_id_uri.as_str())
+                    || !schemes_without_value.insert(entry.scheme_id_uri.as_str())
+                {
+                    return Err(MessageError::InvalidCatalog(format!(
+                        "track '{track_name}' emsg MUST NOT contain overlapping entries for schemeIdUri '{}'",
+                        entry.scheme_id_uri
+                    )));
+                }
             }
         }
     }
@@ -6732,11 +7313,10 @@ fn validate_auth_info_unique(auth_info: Option<&[MsfAuthInfo]>) -> Result<(), Me
     let Some(entries) = auth_info else {
         return Ok(());
     };
-    for (index, entry) in entries.iter().enumerate() {
-        if entries[..index]
-            .iter()
-            .any(|earlier| earlier.scheme == entry.scheme)
-        {
+    // scheme の重複検査は件数に対して線形でなければならないため、既出 scheme を集合で持つ。
+    let mut seen: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
+    for entry in entries {
+        if !seen.insert(entry.scheme.as_str()) {
             return Err(MessageError::InvalidCatalog(format!(
                 "authInfo scheme '{}' MUST NOT be duplicated",
                 entry.scheme
@@ -7381,7 +7961,16 @@ fn compress_json(json: Vec<u8>, compression: MsfCompression) -> Result<Vec<u8>, 
 /// uncompressed")。この場合、gzip 入力は後段の JSON / UTF-8 検証で失敗する。
 fn decompress_payload(data: &[u8], compression: MsfCompression) -> Result<Vec<u8>, MessageError> {
     match compression {
-        MsfCompression::None => Ok(data.to_vec()),
+        MsfCompression::None => {
+            // 非圧縮でも gzip 展開後と同じ上限を適用する。非圧縮入力にはサイズ上限が
+            // 無いと、巨大な payload をそのまま複製して JSON パースへ渡してしまう。
+            if data.len() > MAX_DECOMPRESSED_TIMELINE_BYTES {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "payload exceeds {MAX_DECOMPRESSED_TIMELINE_BYTES} byte limit"
+                )));
+            }
+            Ok(data.to_vec())
+        }
         MsfCompression::Gzip => decompress_gzip(data),
     }
 }

@@ -166,7 +166,7 @@ pub(super) fn handle_catalog_object(
     // 移行後の再購読の Location Filter に使うため、配送した catalog Object の
     // 位置も記録する
     record_last_location(last_received_locations, TrackKind::Catalog, object.location);
-    if let Err(e) = apply_catalog_object(catalog_state, &object) {
+    if let Err(e) = apply_catalog_object(catalog_state, object) {
         tracing::warn!("Failed to apply MSF catalog update: {e}");
     }
     LoopFlow::Continue

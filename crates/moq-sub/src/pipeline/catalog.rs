@@ -189,7 +189,7 @@ pub(super) async fn receive_catalog(
                 .await
                 {
                     Ok(Ok(objects)) => {
-                        for object in &objects {
+                        for object in objects {
                             apply_catalog_object(&mut state, object)?;
                         }
                     }
@@ -226,7 +226,7 @@ pub(super) async fn receive_catalog(
                 .await
                 {
                     Ok(Ok(objects)) => {
-                        for object in &objects {
+                        for object in objects {
                             apply_catalog_object(&mut state, object)?;
                         }
                     }
@@ -680,7 +680,7 @@ pub(super) async fn read_catalog_payload(
 /// が行う。適用しなかった Object は理由付きで debug に出す。
 pub(super) fn apply_catalog_object(
     state: &mut MsfCatalogReceiver,
-    object: &MsfCatalogObject,
+    object: MsfCatalogObject,
 ) -> Result<()> {
     let location = object.location;
     match state.apply(object)? {

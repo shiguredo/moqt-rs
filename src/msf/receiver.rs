@@ -142,9 +142,13 @@ impl MsfCatalogReceiver {
     /// 適用しなかった場合は理由付きの [`MsfCatalogApplyOutcome::Ignored`] を返す。delta の適用に
     /// 失敗した場合 (属性の不変条件違反など) は `Err` を返し、カタログは変更しない
     /// (`MsfCatalog::apply_delta` が失敗時に変更を巻き戻すため)。
+    ///
+    /// 適用対象の [`MsfCatalogObject`] は所有権で受け取る。カタログ全体を複製せずに
+    /// 状態へ移すためである。呼び出し側が複製済みの Object を持っている場合は、必要な範囲で
+    /// 所有権を渡すこと。
     pub fn apply(
         &mut self,
-        object: &MsfCatalogObject,
+        object: MsfCatalogObject,
     ) -> Result<MsfCatalogApplyOutcome, MessageError> {
         let location = object.location;
         // 最新 Group の最初の Object より前の catalog update は無視する
@@ -165,7 +169,7 @@ impl MsfCatalogReceiver {
                 "duplicate or out-of-order catalog object",
             ));
         }
-        match &object.document {
+        match object.document {
             MsfCatalogDocument::Full(full) => {
                 // 独立したカタログは各 Group の最初の Object (Object ID 0) だけ
                 if location.object_id != 0 {
@@ -179,10 +183,9 @@ impl MsfCatalogReceiver {
                 // 独立した Full catalog をまたいだ isComplete / isLive の履歴を検証する
                 // (draft-ietf-moq-msf-02 §5.1.3 / §5.2.8)。失敗時は tracker と catalog の
                 // どちらも変更しない。
-                let mut tracker = self.tracker.clone();
-                tracker.observe(full, Some(&self.catalog_namespace))?;
-                self.tracker = tracker;
-                self.catalog = Some(full.clone());
+                self.tracker.observe(&full, Some(&self.catalog_namespace))?;
+                // 検証済みの Full catalog を複製せずにそのまま保持する
+                self.catalog = Some(full);
                 self.latest_group = Some(location.group_id);
                 self.last_applied = Some(location);
                 Ok(MsfCatalogApplyOutcome::Replaced)
@@ -205,21 +208,21 @@ impl MsfCatalogReceiver {
                         "delta from a group without its first object",
                     ));
                 }
-                let mut updated = self
-                    .catalog
-                    .as_ref()
-                    .expect("catalog presence checked above")
-                    .clone();
                 // namespace を省略した remove / clone / add は catalog track の namespace を
                 // 継承する (§5.2.2 の MUST)。継承先を渡さないと、namespace を宣言した track と
                 // 省略した操作が一致せず、remove / clone は対象が見つからず失敗し、add は
                 // 重複を検出できず同じ Full Track Name の track が二重に登録される
-                updated.apply_delta(delta, Some(&self.catalog_namespace))?;
-                // delta で isLive=false になった track / 削除された track も履歴へ反映する
-                let mut tracker = self.tracker.clone();
-                tracker.observe(&updated, Some(&self.catalog_namespace))?;
-                self.catalog = Some(updated);
-                self.tracker = tracker;
+                // delta 適用とトラッカー履歴の更新を 1 つのトランザクションで行う。
+                // 失敗時はカタログの変更が巻き戻り、トラッカーの履歴も変更されない。
+                let catalog = self
+                    .catalog
+                    .as_mut()
+                    .expect("catalog presence checked above");
+                catalog.apply_delta_with_tracker(
+                    &delta,
+                    Some(&self.catalog_namespace),
+                    &mut self.tracker,
+                )?;
                 self.last_applied = Some(location);
                 Ok(MsfCatalogApplyOutcome::DeltaApplied)
             }
@@ -316,7 +319,7 @@ mod tests {
         )
         .expect("カタログをデコードできること");
         assert_eq!(
-            state.apply(&object).expect("適用結果が返ること"),
+            state.apply(object.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::Replaced,
             "Object ID 0 の Full はカタログを置き換えること"
         );
@@ -340,7 +343,7 @@ mod tests {
             &full_json("video"),
         )
         .expect("カタログをデコードできること");
-        state.apply(&full).expect("Full を適用できること");
+        state.apply(full.clone()).expect("Full を適用できること");
 
         let delta = MsfCatalogObject::decode(
             Location {
@@ -351,7 +354,7 @@ mod tests {
         )
         .expect("delta をデコードできること");
         assert_eq!(
-            state.apply(&delta).expect("適用結果が返ること"),
+            state.apply(delta.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::DeltaApplied,
             "Object ID 1 の delta を適用すること"
         );
@@ -377,7 +380,7 @@ mod tests {
             &full_json("video"),
         )
         .expect("カタログをデコードできること");
-        state.apply(&full).expect("Full を適用できること");
+        state.apply(full.clone()).expect("Full を適用できること");
 
         let delta = MsfCatalogObject::decode(
             Location {
@@ -388,7 +391,7 @@ mod tests {
         )
         .expect("delta をデコードできること");
         assert_eq!(
-            state.apply(&delta).expect("適用結果が返ること"),
+            state.apply(delta.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::Ignored("delta from a group without its first object"),
             "独立したカタログを持たない Group の delta は適用しないこと"
         );
@@ -414,7 +417,7 @@ mod tests {
             &full_json("video"),
         )
         .expect("カタログをデコードできること");
-        state.apply(&full).expect("Full を適用できること");
+        state.apply(full.clone()).expect("Full を適用できること");
 
         let older = MsfCatalogObject::decode(
             Location {
@@ -425,7 +428,7 @@ mod tests {
         )
         .expect("カタログをデコードできること");
         assert_eq!(
-            state.apply(&older).expect("適用結果が返ること"),
+            state.apply(older.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::Ignored("catalog object precedes the latest group"),
             "最新 Group より前の Full は無視すること"
         );
@@ -451,7 +454,7 @@ mod tests {
             &full_json("video"),
         )
         .expect("カタログをデコードできること");
-        state.apply(&full).expect("Full を適用できること");
+        state.apply(full.clone()).expect("Full を適用できること");
         let delta = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
@@ -460,10 +463,10 @@ mod tests {
             &delta_json("audio"),
         )
         .expect("delta をデコードできること");
-        state.apply(&delta).expect("delta を適用できること");
+        state.apply(delta.clone()).expect("delta を適用できること");
 
         assert_eq!(
-            state.apply(&delta).expect("適用結果が返ること"),
+            state.apply(delta.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::Ignored("duplicate or out-of-order catalog object"),
             "同じ Location の再受信は適用しないこと"
         );
@@ -490,7 +493,7 @@ mod tests {
         )
         .expect("delta をデコードできること");
         assert_eq!(
-            state.apply(&delta).expect("適用結果が返ること"),
+            state.apply(delta.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::Ignored("delta without an independent catalog"),
             "独立したカタログが無いときの delta は適用しないこと"
         );
@@ -556,7 +559,7 @@ mod tests {
             &full_json_with_tracks(&[(TEST_NAMESPACE, "video"), (TEST_NAMESPACE, "slides")]),
         )
         .expect("カタログをデコードできること");
-        state.apply(&full).expect("Full を適用できること");
+        state.apply(full.clone()).expect("Full を適用できること");
 
         let delta = MsfCatalogObject::decode(
             Location {
@@ -567,7 +570,7 @@ mod tests {
         )
         .expect("delta をデコードできること");
         assert_eq!(
-            state.apply(&delta).expect("適用結果が返ること"),
+            state.apply(delta.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::DeltaApplied,
             "namespace を省略した remove を適用すること"
         );
@@ -594,7 +597,7 @@ mod tests {
             &full_json_with_tracks(&[(TEST_NAMESPACE, "video")]),
         )
         .expect("カタログをデコードできること");
-        state.apply(&full).expect("Full を適用できること");
+        state.apply(full.clone()).expect("Full を適用できること");
 
         let delta = MsfCatalogObject::decode(
             Location {
@@ -605,7 +608,7 @@ mod tests {
         )
         .expect("delta をデコードできること");
         assert_eq!(
-            state.apply(&delta).expect("適用結果が返ること"),
+            state.apply(delta.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::DeltaApplied,
             "namespace を省略した clone を適用すること"
         );
@@ -632,7 +635,7 @@ mod tests {
             &full_json_with_tracks(&[(TEST_NAMESPACE, "video")]),
         )
         .expect("カタログをデコードできること");
-        state.apply(&full).expect("Full を適用できること");
+        state.apply(full.clone()).expect("Full を適用できること");
 
         let delta = MsfCatalogObject::decode(
             Location {
@@ -643,7 +646,7 @@ mod tests {
         )
         .expect("delta をデコードできること");
         let error = state
-            .apply(&delta)
+            .apply(delta.clone())
             .expect_err("namespace を省略した add でも同じ名前の track は重複になること");
         assert!(
             error.to_string().contains("already exists"),
@@ -672,7 +675,7 @@ mod tests {
             &full_json_with_tracks(&[(TEST_NAMESPACE, "video"), ("other_namespace", "video")]),
         )
         .expect("カタログをデコードできること");
-        state.apply(&full).expect("Full を適用できること");
+        state.apply(full.clone()).expect("Full を適用できること");
 
         let delta = MsfCatalogObject::decode(
             Location {
@@ -683,7 +686,7 @@ mod tests {
         )
         .expect("delta をデコードできること");
         assert_eq!(
-            state.apply(&delta).expect("適用結果が返ること"),
+            state.apply(delta.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::DeltaApplied,
             "namespace を省略した remove を適用すること"
         );
@@ -735,7 +738,7 @@ mod tests {
         )
         .expect("カタログをデコードできること");
         assert_eq!(
-            state.apply(&full).expect("適用結果が返ること"),
+            state.apply(full.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::Replaced
         );
 
@@ -749,7 +752,7 @@ mod tests {
         )
         .expect("delta をデコードできること");
         assert_eq!(
-            state.apply(&remove).expect("適用結果が返ること"),
+            state.apply(remove.clone()).expect("適用結果が返ること"),
             MsfCatalogApplyOutcome::DeltaApplied,
             "継承した namespace で remove できること"
         );
@@ -768,7 +771,7 @@ mod tests {
             &delta_json("video"),
         )
         .expect("delta をデコードできること");
-        state.apply(&add).expect("add を適用できること");
+        state.apply(add.clone()).expect("add を適用できること");
         let clone = MsfCatalogObject::decode(
             Location {
                 group_id: 100,
@@ -777,7 +780,7 @@ mod tests {
             &delta_clone_json("video-hd", "video"),
         )
         .expect("delta をデコードできること");
-        state.apply(&clone).expect("clone を適用できること");
+        state.apply(clone.clone()).expect("clone を適用できること");
         assert_eq!(
             track_names(state.catalog().expect("カタログがあること")),
             "video, video-hd",
@@ -809,7 +812,7 @@ mod tests {
         )
         .expect("decode 単体では継承先が不明なため受理されること");
         let error = state
-            .apply(&full)
+            .apply(full.clone())
             .expect_err("継承を解決すると重複するためエラーになること");
         assert!(
             error.to_string().contains("duplicate track name"),
@@ -853,7 +856,7 @@ mod tests {
         )
         .expect("decode 単体では継承先が不明なため受理されること");
         let error = state
-            .apply(&full)
+            .apply(full.clone())
             .expect_err("継承を解決すると Full Track Name が 4,097 バイトになること");
         assert!(
             error
@@ -877,7 +880,9 @@ mod tests {
             &full_json_live("video", false, false),
         )
         .expect("カタログをデコードできること");
-        state.apply(&vod).expect("VOD カタログを適用できること");
+        state
+            .apply(vod.clone())
+            .expect("VOD カタログを適用できること");
 
         let live = MsfCatalogObject::decode(
             Location {
@@ -888,7 +893,7 @@ mod tests {
         )
         .expect("カタログをデコードできること");
         assert!(
-            state.apply(&live).is_err(),
+            state.apply(live.clone()).is_err(),
             "isLive=false の後の isLive=true は拒否すること"
         );
     }
@@ -905,7 +910,7 @@ mod tests {
             &full_json_live("video", true, false),
         )
         .expect("カタログをデコードできること");
-        state.apply(&full).expect("Full を適用できること");
+        state.apply(full.clone()).expect("Full を適用できること");
 
         let delta = MsfCatalogObject::decode(
             Location {
@@ -915,7 +920,7 @@ mod tests {
             br#"{"generatedAt":1,"deltaUpdate":[{"op":"update","tracks":[{"name":"video","parentName":"video","isLive":false}]}]}"#,
         )
         .expect("delta をデコードできること");
-        state.apply(&delta).expect("delta を適用できること");
+        state.apply(delta.clone()).expect("delta を適用できること");
 
         let live = MsfCatalogObject::decode(
             Location {
@@ -926,7 +931,7 @@ mod tests {
         )
         .expect("カタログをデコードできること");
         assert!(
-            state.apply(&live).is_err(),
+            state.apply(live.clone()).is_err(),
             "delta で false になった track を true に戻す Full catalog は拒否すること"
         );
     }
@@ -947,7 +952,7 @@ mod tests {
         )
         .expect("カタログをデコードできること");
         state
-            .apply(&complete)
+            .apply(complete.clone())
             .expect("isComplete=true のカタログを適用できること");
 
         let incomplete = MsfCatalogObject::decode(
@@ -959,7 +964,7 @@ mod tests {
         )
         .expect("カタログをデコードできること");
         assert!(
-            state.apply(&incomplete).is_err(),
+            state.apply(incomplete.clone()).is_err(),
             "isComplete を削除するカタログは拒否すること"
         );
     }
@@ -976,7 +981,9 @@ mod tests {
         )
         .expect("最初の Full カタログをデコードできること");
         assert_eq!(
-            state.apply(&first).expect("最初のカタログを適用できること"),
+            state
+                .apply(first.clone())
+                .expect("最初のカタログを適用できること"),
             MsfCatalogApplyOutcome::Replaced
         );
 
@@ -989,7 +996,7 @@ mod tests {
         )
         .expect("2 番目の Full カタログをデコードできること");
         let error = state
-            .apply(&second)
+            .apply(second.clone())
             .expect_err("isComplete 後の track 追加は拒否すること");
         assert!(
             error.to_string().contains("new track"),
@@ -1019,7 +1026,9 @@ mod tests {
             )
             .expect("Full カタログをデコードできること");
             assert_eq!(
-                state.apply(&full).expect("同じ track なら適用できること"),
+                state
+                    .apply(full.clone())
+                    .expect("同じ track なら適用できること"),
                 MsfCatalogApplyOutcome::Replaced
             );
         }
@@ -1037,7 +1046,9 @@ mod tests {
             &full_json_live("a", true, false),
         )
         .expect("Full カタログをデコードできること");
-        state.apply(&first).expect("最初のカタログを適用できること");
+        state
+            .apply(first.clone())
+            .expect("最初のカタログを適用できること");
 
         let second = MsfCatalogObject::decode(
             Location {
@@ -1049,7 +1060,7 @@ mod tests {
         .expect("Full カタログをデコードできること");
         assert_eq!(
             state
-                .apply(&second)
+                .apply(second.clone())
                 .expect("true→false と false→true は受理すること"),
             MsfCatalogApplyOutcome::Replaced
         );
@@ -1068,7 +1079,7 @@ mod tests {
         )
         .expect("Full カタログをデコードできること");
         state
-            .apply(&omitted)
+            .apply(omitted.clone())
             .expect("最初のカタログを適用できること");
 
         let explicit = br#"{"version":"draft-02","tracks":[{"name":"a","namespace":"moq-example","packaging":"loc","isLive":true}]}"#;
@@ -1081,7 +1092,7 @@ mod tests {
         )
         .expect("Full カタログをデコードできること");
         assert!(
-            state.apply(&explicit).is_err(),
+            state.apply(explicit.clone()).is_err(),
             "同じキーとして isLive=false→true を拒否すること"
         );
     }

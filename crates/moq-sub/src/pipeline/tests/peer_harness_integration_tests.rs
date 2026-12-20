@@ -1620,7 +1620,7 @@ fn apply_catalog_object_rejects_an_invalid_delta() {
         MsfCompression::None,
     )
     .expect("独立カタログをデコードできること");
-    apply_catalog_object(&mut state, &full).expect("独立カタログを適用できること");
+    apply_catalog_object(&mut state, full).expect("独立カタログを適用できること");
     let invalid = MsfCatalogObject::decode_with_compression(
         Location {
             group_id: 100,
@@ -1630,7 +1630,7 @@ fn apply_catalog_object_rejects_an_invalid_delta() {
         MsfCompression::None,
     )
     .expect("delta をデコードできること");
-    let error = apply_catalog_object(&mut state, &invalid)
+    let error = apply_catalog_object(&mut state, invalid)
         .expect_err("同じ track を add する delta は Err になること");
     // エラー文言は契約として固定する
     assert!(
