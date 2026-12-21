@@ -1,7 +1,7 @@
 # C4M の暗号バックエンドを差し替え可能にする
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: feature/change-c4m-crypto-backend
 - Polished: {YYYY-MM-DD}
 
@@ -56,3 +56,22 @@ MOQT を ESP32-P4 などの aws-lc-rs を使えない環境で利用する場合
   `cargo clippy --workspace --all-targets --locked -- -D warnings`、
   `cargo fmt --all -- --check`、default / feature の rustdoc、no_std ビルドが通る。
 - README / docs / skill が新しい API とバックエンド差し替え手順に追従している。
+
+## 解決方法
+
+- CAT / COSE / DPoP / JWT / JWK の `CoseCrypto` を受け取る公開 API を `&dyn CoseCrypto` に
+  統一した。`CatToken::verify` / `verify_with` / `verify_bearer`、`CatTokenBuilder::build_*`、
+  `DpopProof` / `CwtDpopProof` の検証・発行 API、`Jwk::thumbprint_sha256`、
+  `JwsCompact::verify`、`CoseKey::cose_key_thumbprint_sha256` が対象である。
+- `CryptoError::UnsupportedAlgorithm` を追加し、aws-lc-rs 実装が未対応のアルゴリズムに
+  使うようにした。
+- aws-lc-rs 実装は `src/c4m/crypto/aws_lc_rs.rs` の `AwsLcRsCrypto` のまま、
+  `Cargo.toml` の optional feature `aws-lc-rs` で提供する。別クレートには分離しない。
+  既定ビルドと no_std ビルドでは aws-lc-rs をリンクしない。
+- `tests/test_c4m/crypto.rs` に `&dyn CoseCrypto` 経由の直接テストを追加した。
+- README、`docs/c4m.md`、`skills/shiguredo-moqt/SKILL.md` に `&dyn CoseCrypto` と
+  ESP32-P4 などでのバックエンド差し替え手順を記載した。
+- `cargo test --workspace --locked`、`cargo test -p shiguredo_moqt --features aws-lc-rs`、
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`、
+  `cargo fmt --all -- --check`、default / feature の rustdoc、no_std ビルド、
+  fuzz の fmt / clippy / check、`prek run --all-files` を確認した。
