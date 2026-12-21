@@ -1,7 +1,7 @@
 # moq-pub に接続中の Track 追加・終了と catalog 更新を追加する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 - Deps-Closed: 0525, 0528
@@ -128,3 +128,34 @@ moq-pub は接続確立時に catalog / video / audio / SAP timeline の PUBLISH
 - 動的 Track の session 移行 (control GOAWAY / WebTransport drain で再 PUBLISH すること)。
 - 新しいカメラ・マイク入力の追加とエンコーダの動的生成。
 - MSF §11.4 の VOD 化と恒久終了の独立 catalog。
+
+## 解決方法
+
+- `pipeline::run` に Track 制御チャネルを追加し、`TrackSpec` / `TrackObject` / `TrackCommand` /
+  `TrackDelivery` を導入した。`main.rs` と `e2e-tests/tests/roundtrip.rs` の呼び出し側を更新した。
+- 動的 Track の registry を追加し、Full Track Name、Track Properties、PUBLISH の Request ID、
+  Track Alias、状態 (Pending / Established)、catalog の Track 定義、配送方式、Object 転送タスク、
+  世代 ID を保持する。Track 追加時は Track Alias allocator で採番し、`send_publish_track` で
+  PUBLISH を送る。Err の場合は registry に登録しない。
+- PUBLISH_OK で Established にして catalog に Track を追加し、独立 catalog を再公開する。
+  REQUEST_ERROR では Pending を除去する。tick で `subscription_cleanup_ready` が Some(true) /
+  None の Pending を解放する。PUBLISH_OK 前に供給された Object は破棄することを README に明記した。
+- 受信 SUBSCRIBE を動的 Track にも対応させ、`TrackSpec` の Object を publisher 自身の PUBLISH 購読と
+  受信 SUBSCRIBE の両方へ配送する。Subgroup 配送は Group 単位で writer を保持し、途中参加の
+  受信 SUBSCRIBE では FIRST_OBJECT を false にする。Datagram 配送は実送信し、peer の stream 終端を
+  購読単位で処理する。
+- 動的 Track の終了では open な writer を閉じ、`PUBLISH_DONE(TRACK_ENDED)` を各購読へ送り、
+  registry と catalog から除去する。固定 Track の終了コマンドは拒否する。PUBLISH_DONE 後の
+  Track Alias は再利用しない。
+- control GOAWAY / WebTransport drain の session 移行では固定 Track を再 PUBLISH し、動的 Track は
+  `PUBLISH_DONE(GOING_AWAY)` で終了して registry から除去する。request 単位 GOAWAY でも動的 Track を
+  `PUBLISH_DONE(GOING_AWAY)` で終了し、catalog を再公開する。
+- catalog の公開 JSON は動的 Track の追加・削除時に現在の設定で再構築する。動的 Track への FETCH は
+  `REQUEST_NOT_SUPPORTED` で拒否する。
+- TrackSpec の検証 (Track Name、catalog の Track Name、namespace、isLive と trackDuration、
+  depends) を追加した。
+- テストを `crates/moq-pub/src/pipeline/tests/peer_integration_tests.rs` に追加した。
+  REQUEST_ERROR、send_publish_track Err、Pending 解放、catalog 再公開、受信 SUBSCRIBE と両購読への
+  Object 配送、Track 終了、固定 Track 終了拒否、session 移行、request GOAWAY、Track Alias の一意性、
+  STOP_SENDING 後の継続を検証する。
+- `crates/moq-pub/README.md` と関連 rustdoc を更新した。

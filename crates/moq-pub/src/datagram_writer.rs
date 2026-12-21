@@ -194,7 +194,7 @@ impl DatagramWriter {
 ///
 /// datagram は分割できず (RFC 9221 §5 "DATAGRAM frames cannot be fragmented")、1 つの QUIC
 /// パケットに収まる必要があるため、送信前にこの判定を行う。
-fn check_datagram_size(size: usize, max_size: usize) -> Result<()> {
+pub(super) fn check_datagram_size(size: usize, max_size: usize) -> Result<()> {
     if size > max_size {
         return Err(Error::DatagramTooLarge { size, max_size });
     }

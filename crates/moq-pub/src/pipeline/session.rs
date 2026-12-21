@@ -416,6 +416,8 @@ pub(super) struct PublishFinishContext<'a> {
     pub(super) request_migration_tasks: &'a mut Vec<tokio::task::JoinHandle<()>>,
     /// URL ごとの side session の slot
     pub(super) request_migration_sessions: &'a mut HashMap<String, SideSessionSlot>,
+    /// 接続中に追加した動的 Track の registry
+    pub(super) dynamic_tracks: &'a mut Vec<DynamicTrack>,
 }
 
 /// パイプラインの終了処理を行う
@@ -642,6 +644,7 @@ pub(super) async fn finish_publisher(context: PublishFinishContext<'_>) -> Resul
         subscribe_tracks_state,
         request_migration_tasks,
         request_migration_sessions,
+        dynamic_tracks,
     } = context;
     // 進行中の移行タスクを打ち切って回収する。確立済みの移行先 session は `MoqtClient` の
     // drop で transport が閉じる。run 自体の終了が先に決まった場合であり異常ではない
@@ -703,6 +706,35 @@ pub(super) async fn finish_publisher(context: PublishFinishContext<'_>) -> Resul
         session_ended,
     )
     .await;
+    // Pending の動的 Track は peer_subscriptions にまだ入っていないため、ここで
+    // PUBLISH_DONE(GOING_AWAY) を送る。既に peer_subscriptions で送った Request ID は除く
+    let mut notified: HashSet<u64> = peer_subscriptions
+        .iter()
+        .map(|peer| peer.request_id)
+        .collect();
+    // 確立済みの動的 Track は peer_subscriptions 経由で PUBLISH_DONE を送るため、
+    // 上のループでは continue される。Object 転送タスクは PUBLISH_DONE の有無に
+    // 関係なく解放する
+    for track in dynamic_tracks.iter() {
+        track.task.abort();
+    }
+    for track in dynamic_tracks.iter_mut() {
+        if !notified.insert(track.request_id) {
+            continue;
+        }
+        if let Err(e) = client
+            .send_publish_done(track.request_id, PUBLISH_DONE_GOING_AWAY, "")
+            .await
+        {
+            log_failure(
+                format_args!(
+                    "Failed to send PUBLISH_DONE for a dynamic track (request_id={}): {e}",
+                    track.request_id
+                ),
+                session_ended || is_connection_closed(&e),
+            );
+        }
+    }
 
     if let Err(e) = client.send_goaway(Vec::new(), 5000).await {
         log_failure(

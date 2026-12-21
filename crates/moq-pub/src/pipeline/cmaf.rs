@@ -814,7 +814,7 @@ pub(super) async fn finalize_cmaf_catalog(
         }
     }
     // 2. その時点の cat_tokens と Event Message の設定でカタログ JSON を組み立てる
-    let catalog_json = state.catalog.context.json_with_emsg_and_sap_timeline(
+    let catalog_json = state.catalog.json_with_emsg_and_sap_timeline(
         &state.config.url.cat_tokens,
         catalog_emsg_params(state.config),
         state.config.sap_timeline,

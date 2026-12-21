@@ -11,12 +11,14 @@ use super::*;
 /// 並行して Object を送る (追加の subgroup stream / datagram / PUBLISH_DONE)。Track Alias
 /// は購読ごとに採番する (§3.1 の "A publisher MAY assign the same or different Track
 /// Aliases to these subscriptions.")。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AcceptedPeerSubscribe {
     /// 受信 SUBSCRIBE の Request ID
     pub(super) request_id: u64,
     /// 配信する track
     pub(super) track: PublishedTrack,
+    /// 動的 Track の Track Name (`track` が `Dynamic` のときだけ)
+    pub(super) dynamic_track_name: Option<Vec<u8>>,
     /// SUBSCRIBE_OK に載せた Track Alias (購読ごとに一意)
     pub(super) alias: u64,
 }
@@ -31,8 +33,12 @@ pub(super) struct AcceptedPeerSubscribe {
 pub(super) struct PeerSubscription {
     pub(super) request_id: u64,
     pub(super) track: PublishedTrack,
+    /// 動的 Track の Track Name (`track` が `Dynamic` のときだけ)
+    pub(super) dynamic_track_name: Option<Vec<u8>>,
     pub(super) alias: u64,
     pub(super) writer: Option<SubgroupWriter>,
+    /// 動的 Track の Group 単位 writer が開いている Group ID
+    pub(super) dynamic_writer_group: Option<u64>,
     pub(super) audio_config_sent: bool,
     pub(super) ended: bool,
 }
@@ -76,6 +82,37 @@ pub(super) enum PublishedTrack {
     SapTimeline,
     /// MSF カタログ track ([`MSF_CATALOG_TRACK_NAME`])
     Catalog,
+    /// 接続中に追加された動的 Track
+    Dynamic,
+}
+
+/// 動的 Track の状態
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DynamicTrackState {
+    /// PUBLISH_OK 待ち
+    Pending,
+    /// PUBLISH_OK を受けて配信中
+    Established,
+}
+
+/// 接続中に追加された Track の registry entry
+pub(super) struct DynamicTrack {
+    /// Track Name
+    pub(super) track_name: Vec<u8>,
+    /// PUBLISH の Request ID
+    pub(super) request_id: u64,
+    /// Track Alias
+    pub(super) alias: u64,
+    /// PUBLISH の状態
+    pub(super) state: DynamicTrackState,
+    /// catalog に載せる Track 定義
+    pub(super) msf_track: MsfTrack,
+    /// Object の配送方式
+    pub(super) delivery: TrackDelivery,
+    /// 同じ Track Name の再追加を区別する世代 ID
+    pub(super) generation: u64,
+    /// Object 転送タスクのハンドル
+    pub(super) task: tokio::task::JoinHandle<()>,
 }
 
 /// 受信した Full Track Name がこの example の配信している track かを判定する
@@ -94,6 +131,16 @@ pub(super) fn published_track(
     namespace: &TrackNamespace,
     name: &[u8],
 ) -> Option<PublishedTrack> {
+    published_track_with_dynamic(config, namespace, name, &[])
+}
+
+/// 動的 Track も含めて受信した Full Track Name の種別を判定する
+pub(super) fn published_track_with_dynamic(
+    config: &Config,
+    namespace: &TrackNamespace,
+    name: &[u8],
+    dynamic_tracks: &[DynamicTrack],
+) -> Option<PublishedTrack> {
     if *namespace != config.namespace {
         return None;
     }
@@ -105,6 +152,10 @@ pub(super) fn published_track(
         Some(PublishedTrack::SapTimeline)
     } else if name == MSF_CATALOG_TRACK_NAME {
         Some(PublishedTrack::Catalog)
+    } else if dynamic_tracks.iter().any(|track| {
+        track.track_name.as_slice() == name && track.state == DynamicTrackState::Established
+    }) {
+        Some(PublishedTrack::Dynamic)
     } else {
         None
     }
@@ -138,7 +189,8 @@ pub(super) async fn serve_peer_request(
     gop_tracker: &mut GopTracker,
     started_video_group_id: Option<u64>,
     media_cache: &mut MediaCache,
-    next_peer_alias: &mut u64,
+    track_aliases: &mut TrackAliasAllocator,
+    dynamic_tracks: &[DynamicTrack],
 ) -> Result<Option<AcceptedPeerSubscribe>> {
     let request_id = request.request_id;
     match request.message {
@@ -146,7 +198,12 @@ pub(super) async fn serve_peer_request(
             let track_name: &[u8] = &subscribe.track_name;
             // Track Name だけでなく Track Namespace も照合する。別 namespace の SUBSCRIBE を
             // 受理すると、別の track の購読として自分のコンテンツを配ってしまう
-            let published = published_track(config, &subscribe.track_namespace, track_name);
+            let published = published_track_with_dynamic(
+                config,
+                &subscribe.track_namespace,
+                track_name,
+                dynamic_tracks,
+            );
             match published {
                 Some(track) => {
                     // 受信 SUBSCRIBE ごとに一意な Track Alias を採番する
@@ -155,10 +212,7 @@ pub(super) async fn serve_peer_request(
                     // `SubgroupTracker::open` が同一 (track_alias, group_id, subgroup_id) の
                     // 並行 stream を PROTOCOL_VIOLATION で拒否するため (§11.3 の SHOULD NOT)、
                     // alias を分けて header field values を分ける
-                    let peer_alias = *next_peer_alias;
-                    *next_peer_alias = next_peer_alias
-                        .checked_add(1)
-                        .expect("peer track alias counter overflowed");
+                    let peer_alias = track_aliases.allocate();
                     // 購読者は DYNAMIC_GROUPS を知らずに SUBSCRIBE へ NEW_GROUP_REQUEST を
                     // 載せられる (§9.19.19)。Group の途中で参加した購読者が新しい Group を
                     // 要求する経路であり、映像トラックのときだけ受け付ける。MP4 パススルーは
@@ -196,9 +250,12 @@ pub(super) async fn serve_peer_request(
                             "Received NEW_GROUP_REQUEST in SUBSCRIBE: next_group_id={next_group_id}"
                         );
                     }
+                    let dynamic_track_name =
+                        (track == PublishedTrack::Dynamic).then(|| track_name.to_vec());
                     return Ok(Some(AcceptedPeerSubscribe {
                         request_id,
                         track,
+                        dynamic_track_name,
                         alias: peer_alias,
                     }));
                 }
@@ -217,9 +274,12 @@ pub(super) async fn serve_peer_request(
         ControlMessage::Fetch(fetch) => {
             // Track Name だけでなく Track Namespace も照合する。別 namespace の FETCH に自分の
             // namespace のコンテンツを返さない (draft-ietf-moq-transport-23 §2.4.1)
-            let Some(published) =
-                published_track(config, &fetch.track_namespace, &fetch.track_name)
-            else {
+            let Some(published) = published_track_with_dynamic(
+                config,
+                &fetch.track_namespace,
+                &fetch.track_name,
+                dynamic_tracks,
+            ) else {
                 tracing::warn!(
                     "Rejecting FETCH for unknown track: namespace={}, track={}",
                     serialize_namespace(&fetch.track_namespace),
@@ -230,6 +290,21 @@ pub(super) async fn serve_peer_request(
                     .await?;
                 return Ok(None);
             };
+            if published == PublishedTrack::Dynamic {
+                tracing::warn!(
+                    "Rejecting FETCH for a dynamic track: namespace={}, track={}",
+                    serialize_namespace(&fetch.track_namespace),
+                    String::from_utf8_lossy(&fetch.track_name),
+                );
+                client
+                    .send_request_error(
+                        request_id,
+                        REQUEST_NOT_SUPPORTED,
+                        "fetch for a dynamic track is not supported",
+                    )
+                    .await?;
+                return Ok(None);
+            }
             if published == PublishedTrack::Catalog {
                 // 要求された Location Filter から range を解決し、範囲外の Object を
                 // 送らないようにする (draft-ietf-moq-transport-23 §3.2 (Fetch) /

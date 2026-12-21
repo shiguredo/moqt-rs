@@ -4,8 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
-- Deps-Open: 0534
-- Deps-Closed: 0526, 0528
+- Deps-Closed: 0526, 0528, 0534
 
 ## 目的
 

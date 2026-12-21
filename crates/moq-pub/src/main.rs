@@ -66,7 +66,8 @@ async fn main() {
         shutdown.shutdown().await;
     });
 
-    if let Err(e) = pipeline::run(config, task_monitor, shutdown_monitor).await {
+    let (_track_commands_tx, track_commands_rx) = tokio::sync::mpsc::channel(16);
+    if let Err(e) = pipeline::run(config, task_monitor, shutdown_monitor, track_commands_rx).await {
         tracing::error!("Fatal: {e}");
         std::process::exit(1);
     }

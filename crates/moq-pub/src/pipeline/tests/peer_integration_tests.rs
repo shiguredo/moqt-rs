@@ -12,7 +12,7 @@
 //! 並列実行時に runtime ごとの thread が CPU を過分割され、受信待ちがタイムアウトするのを
 //! 避けるためである。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::future::Future;
 use std::io::{Seek, SeekFrom, Write};
@@ -35,6 +35,7 @@ use shiguredo_moqt::message_parameter::{
 };
 use shiguredo_moqt::msf::{CmsfDrmUrl, MsfCatalogDocument, MsfCompression};
 use shiguredo_moqt::session::types::RequestStreamEnd;
+use shiguredo_moqt::stream::datagram::ObjectDatagram;
 use shiguredo_moqt::stream::decoder::{
     DecodedFetchEntry, DecodedSubgroupObject, FetchStreamDecoder, SubgroupStreamDecoder,
 };
@@ -47,7 +48,7 @@ use shiguredo_mp4::boxes::{
 use shiguredo_mp4::mux::{Fmp4SegmentMuxer, Mp4FileMuxer, Sample, SegmentMuxerOptions};
 use shiguredo_mp4::{Decode, Encode, TrackKind};
 use tokio_moq::peer_harness::{RequestStreamRead, TestPeer, TestPeerServer};
-use tokio_moq::transport::RecvChunk;
+use tokio_moq::transport::{RecvChunk, RecvStream};
 
 use super::*;
 
@@ -584,8 +585,8 @@ struct ServeState {
     started_video_group_id: Option<u64>,
     /// publish 済みメディアの保持
     media_cache: MediaCache,
-    /// 受信 SUBSCRIBE に割り当てる次の Track Alias
-    next_peer_alias: u64,
+    /// 受信 SUBSCRIBE に割り当てる Track Alias の allocator
+    track_aliases: TrackAliasAllocator,
 }
 
 impl ServeState {
@@ -600,7 +601,7 @@ impl ServeState {
             gop_tracker: GopTracker::new(config.gop_duration_ms),
             started_video_group_id: None,
             media_cache: MediaCache::new(config.cache_duration_ms),
-            next_peer_alias: AUDIO_TRACK_ALIAS + 1,
+            track_aliases: TrackAliasAllocator::new(AUDIO_TRACK_ALIAS + 1),
         }
     }
 
@@ -620,7 +621,8 @@ impl ServeState {
             &mut self.gop_tracker,
             self.started_video_group_id,
             &mut self.media_cache,
-            &mut self.next_peer_alias,
+            &mut self.track_aliases,
+            &[],
         )
         .await
     }
@@ -634,6 +636,7 @@ impl ServeState {
                 self.catalog_json.clone(),
                 self.catalog_location,
             ),
+            dynamic_tracks: Vec::new(),
         }
     }
 }
@@ -901,6 +904,266 @@ async fn recv_audio_subgroup(peer: &mut TestPeer) -> Vec<DecodedSubgroupObject> 
             return objects;
         }
     }
+}
+
+/// peer が受理した Subgroup stream を、FIN を待たずに読み進めるための状態
+///
+/// `recv_subgroup` は stream を終端まで読み切るため、送信側が stream を開いたままの
+/// 状態で Object を受けたり、STOP_SENDING を送ったりするテストでは使えない。
+/// Header を decode した時点で受理を止め、必要な Object だけを読み進める。
+struct OpenSubgroupStream {
+    /// 受信ストリーム
+    stream: RecvStream,
+    /// 受信バイト列のデコーダ
+    decoder: SubgroupStreamDecoder,
+    /// SUBGROUP_HEADER の Track Alias
+    track_alias: u64,
+    /// SUBGROUP_HEADER の Group ID
+    group_id: u64,
+    /// 終端を観測したときの種別
+    end: Option<RequestStreamEnd>,
+}
+
+impl OpenSubgroupStream {
+    /// peer が受理した uni stream を 1 本受け取り、SUBGROUP_HEADER まで decode する
+    async fn accept(peer: &mut TestPeer) -> Self {
+        let mut stream = wait_for(peer.accept_recv_stream())
+            .await
+            .expect("uni stream を受理できること");
+        let mut decoder = SubgroupStreamDecoder::new();
+        loop {
+            if let Some(header) = decoder
+                .try_decode_header()
+                .expect("SUBGROUP_HEADER を decode できること")
+            {
+                return Self {
+                    stream,
+                    decoder,
+                    track_alias: header.track_alias,
+                    group_id: header.group_id,
+                    end: None,
+                };
+            }
+            match wait_for(stream.receive_chunk())
+                .await
+                .expect("uni stream を読めること")
+            {
+                RecvChunk::Data(data) => decoder.push(&data),
+                RecvChunk::End(end) => {
+                    panic!("SUBGROUP_HEADER の前に stream が終端しました: {end:?}")
+                }
+            }
+        }
+    }
+
+    /// 次の Object と payload を読み、stream が終端したら `None` を返す
+    async fn read_object(&mut self) -> Option<(DecodedSubgroupObject, Vec<u8>)> {
+        loop {
+            if let Some(object) = self
+                .decoder
+                .try_decode_object()
+                .expect("SUBGROUP_OBJECT を decode できること")
+            {
+                let payload = if object.payload_length > 0 {
+                    loop {
+                        if let Some(payload) = self.decoder.try_read_payload() {
+                            break payload;
+                        }
+                        match wait_for(self.stream.receive_chunk())
+                            .await
+                            .expect("Object の payload を読めること")
+                        {
+                            RecvChunk::Data(data) => self.decoder.push(&data),
+                            RecvChunk::End(end) => {
+                                panic!("payload の途中で stream が終端しました: {end:?}")
+                            }
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                return Some((object, payload));
+            }
+            match wait_for(self.stream.receive_chunk())
+                .await
+                .expect("uni stream を読めること")
+            {
+                RecvChunk::Data(data) => self.decoder.push(&data),
+                RecvChunk::End(end) => {
+                    self.end = Some(end);
+                    self.decoder
+                        .finish()
+                        .expect("終端までに全 Object を読み切ること");
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// 残りの Object を stream の終端まで読み切る
+    async fn read_to_end(&mut self) -> Vec<(DecodedSubgroupObject, Vec<u8>)> {
+        let mut objects = Vec::new();
+        while let Some(object) = self.read_object().await {
+            objects.push(object);
+        }
+        objects
+    }
+
+    /// peer から STOP_SENDING を送る
+    async fn stop_sending(&mut self, error_code: u64) {
+        wait_for(self.stream.stop_sending(error_code))
+            .await
+            .expect("STOP_SENDING を送れること");
+    }
+}
+
+/// 指定した Track Alias の Subgroup stream が揃うまで peer の uni stream を受理する
+///
+/// 対象の stream は `expected_aliases` の順に返す。対象外の stream は読み進めずに
+/// 第 2 要素で返す (テスト終了まで受信側を保持する)。
+async fn accept_subgroup_streams_for_aliases(
+    peer: &mut TestPeer,
+    expected_aliases: &[u64],
+) -> (Vec<OpenSubgroupStream>, Vec<OpenSubgroupStream>) {
+    let mut found: Vec<Option<OpenSubgroupStream>> =
+        (0..expected_aliases.len()).map(|_| None).collect();
+    let mut others = Vec::new();
+    while found.iter().any(|stream| stream.is_none()) {
+        let stream = OpenSubgroupStream::accept(peer).await;
+        if let Some(index) = expected_aliases
+            .iter()
+            .position(|alias| *alias == stream.track_alias)
+            && found[index].is_none()
+        {
+            found[index] = Some(stream);
+            continue;
+        }
+        others.push(stream);
+    }
+    let streams = found
+        .into_iter()
+        .map(|stream| stream.expect("対象の Track Alias の stream が揃うこと"))
+        .collect();
+    (streams, others)
+}
+
+/// 指定した Track Alias の Subgroup stream が届くまで読み、Object と payload を返す
+async fn recv_subgroup_with_payloads_for_alias(
+    peer: &mut TestPeer,
+    expected_alias: u64,
+) -> (u64, Option<u64>, Vec<(DecodedSubgroupObject, Vec<u8>)>) {
+    loop {
+        let (track_alias, group_id, subgroup_id, objects) = recv_subgroup_with_payloads(peer).await;
+        if track_alias == expected_alias {
+            return (group_id, subgroup_id, objects);
+        }
+    }
+}
+
+/// 指定した Track Alias のカタログ Object を読み、Group ID と JSON を返す
+async fn recv_catalog_object(peer: &mut TestPeer, alias: u64) -> (u64, Vec<u8>) {
+    let (group_id, subgroup_id, objects) = recv_subgroup_with_payloads_for_alias(peer, alias).await;
+    assert_eq!(subgroup_id, Some(0), "カタログは Subgroup 0 に置かれること");
+    assert_eq!(objects.len(), 1, "カタログは 1 Object であること");
+    let (object, payload) = &objects[0];
+    assert_eq!(object.object_id, 0, "カタログは Object ID 0 に置かれること");
+    (group_id, payload.clone())
+}
+
+/// カタログ JSON を decode して Track 名の一覧を返す
+fn catalog_track_names(json: &[u8]) -> Vec<String> {
+    let document = MsfCatalogDocument::decode(json, MsfCompression::None)
+        .expect("カタログを decode できること");
+    let MsfCatalogDocument::Full(catalog) = document else {
+        panic!("完全カタログが届くこと");
+    };
+    catalog
+        .tracks
+        .iter()
+        .map(|track| track.name.clone())
+        .collect()
+}
+
+/// peer から SUBSCRIBE を送り、SUBSCRIBE_OK の Track Alias を返す
+async fn peer_subscribe(
+    peer: &mut TestPeer,
+    track_namespace: &TrackNamespace,
+    track_name: &[u8],
+) -> (u64, u64) {
+    let request_id = peer
+        .next_request_id()
+        .expect("SUBSCRIBE の Request ID を採番できること");
+    wait_for(
+        peer.send_request_start(ControlMessage::Subscribe(Subscribe {
+            request_id,
+            track_namespace: track_namespace.clone(),
+            track_name: track_name.to_vec(),
+            parameters: MessageParameters::new(),
+        })),
+    )
+    .await
+    .expect("SUBSCRIBE を送れること");
+    let ok = expect_subscribe_ok(
+        wait_for(peer.recv_response(request_id))
+            .await
+            .expect("SUBSCRIBE_OK を読めること"),
+    );
+    (request_id, ok.track_alias)
+}
+
+/// テスト用の動的 Track の指定を組み立てる
+fn dynamic_track_spec(
+    name: &str,
+    delivery: TrackDelivery,
+    objects: tokio::sync::mpsc::Receiver<TrackObject>,
+) -> TrackSpec {
+    TrackSpec {
+        track_name: name.as_bytes().to_vec(),
+        track_properties: TrackProperties::new(),
+        msf_track: MsfTrack::new(name.to_string(), MsfPackaging::Loc, true),
+        delivery,
+        objects,
+    }
+}
+
+/// 動的 Track を追加し、PUBLISH を受理して Request ID と PUBLISH と Object の送信口を返す
+async fn add_dynamic_track(
+    peer: &mut TestPeer,
+    commands: &tokio::sync::mpsc::Sender<TrackCommand>,
+    name: &str,
+    delivery: TrackDelivery,
+) -> (u64, Publish, tokio::sync::mpsc::Sender<TrackObject>) {
+    let (objects_tx, objects_rx) = tokio::sync::mpsc::channel(16);
+    let spec = dynamic_track_spec(name, delivery, objects_rx);
+    commands
+        .send(TrackCommand::Add(Box::new(spec)))
+        .await
+        .expect("Track 追加コマンドを送れること");
+    let (request_id, publish) = recv_publish(peer).await;
+    assert_eq!(
+        publish.track_name,
+        name.as_bytes(),
+        "動的 Track の PUBLISH が届くこと: track={name}"
+    );
+    (request_id, publish, objects_tx)
+}
+
+/// 動的 Track の Object を、空の LOC Properties で送る
+async fn send_track_object(
+    objects: &tokio::sync::mpsc::Sender<TrackObject>,
+    group_id: u64,
+    object_id: u64,
+    payload: &[u8],
+) {
+    objects
+        .send(TrackObject {
+            group_id,
+            object_id,
+            payload: payload.to_vec(),
+            properties: LocProperties::new(),
+        })
+        .await
+        .expect("TrackObject を送れること");
 }
 
 /// FETCH 応答 stream を読み、FETCH_HEADER と entry の一覧を返す
@@ -1203,9 +1466,28 @@ impl RunningPublisher {
     fn start(config: Config) -> Self {
         let shutdown = tokio_utils::ShutdownController::new();
         let monitor = shutdown.subscribe();
-        let task =
-            tokio::task::spawn_local(run(config, tokio_metrics::TaskMonitor::new(), monitor));
+        let (_track_commands_tx, track_commands_rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::task::spawn_local(run(
+            config,
+            tokio_metrics::TaskMonitor::new(),
+            monitor,
+            track_commands_rx,
+        ));
         Self { shutdown, task }
+    }
+
+    /// Track 制御チャネルを返して `run` をバックグラウンドで起動する
+    fn start_with_commands(config: Config) -> (Self, tokio::sync::mpsc::Sender<TrackCommand>) {
+        let shutdown = tokio_utils::ShutdownController::new();
+        let monitor = shutdown.subscribe();
+        let (track_commands_tx, track_commands_rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::task::spawn_local(run(
+            config,
+            tokio_metrics::TaskMonitor::new(),
+            monitor,
+            track_commands_rx,
+        ));
+        (Self { shutdown, task }, track_commands_tx)
     }
 
     /// shutdown を送り、パイプラインの終了結果を返す
@@ -1774,6 +2056,8 @@ async fn replace_with_migrated_session_updates_namespace_request_id() {
         let mut sap_timeline_request_id = None;
         let mut migration_rx = None;
         let mut audio_config_sent = false;
+        let mut dynamic_tracks: Vec<DynamicTrack> = Vec::new();
+        let mut track_aliases = TrackAliasAllocator::new(AUDIO_TRACK_ALIAS + 1);
         let mut context = MigrationResultContext {
             task_monitor: &mut task_monitor,
             config: &mut config,
@@ -1807,6 +2091,8 @@ async fn replace_with_migrated_session_updates_namespace_request_id() {
             client: &mut old_client,
             migration_rx: &mut migration_rx,
             audio_config_sent: &mut audio_config_sent,
+            dynamic_tracks: &mut dynamic_tracks,
+            track_aliases: &mut track_aliases,
         };
         let new_data_plane = new_client.data_plane();
         let migrated = MigratedSession {
@@ -9695,6 +9981,1071 @@ async fn audio_config_is_sent_again_after_republishing_on_the_current_session() 
 
         let result = publisher.stop().await;
         assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// 接続中に追加した動的 Track が Established のときだけ受信 SUBSCRIBE の対象になること
+#[tokio::test]
+async fn published_track_with_dynamic_accepts_only_established_tracks() {
+    let config = peer_config(TEST_VIDEO_ARGS);
+    let namespace = config.namespace.clone();
+    let mut track = DynamicTrack {
+        track_name: b"camera".to_vec(),
+        request_id: 9,
+        alias: 10,
+        state: DynamicTrackState::Pending,
+        msf_track: MsfTrack::new("camera".to_string(), MsfPackaging::Loc, true),
+        delivery: TrackDelivery::Subgroup,
+        generation: 1,
+        task: tokio::spawn(async {}),
+    };
+    assert_eq!(
+        published_track_with_dynamic(&config, &namespace, b"camera", std::slice::from_ref(&track)),
+        None,
+        "Pending の動的 Track は受信 SUBSCRIBE の対象にならないこと"
+    );
+    track.state = DynamicTrackState::Established;
+    assert_eq!(
+        published_track_with_dynamic(&config, &namespace, b"camera", std::slice::from_ref(&track)),
+        Some(PublishedTrack::Dynamic),
+        "Established の動的 Track は受信 SUBSCRIBE の対象になること"
+    );
+}
+
+/// 動的 Track を catalog に追加・削除すると、公開中の JSON も作り直されること
+#[test]
+fn catalog_state_appends_dynamic_tracks() {
+    let mut catalog = CatalogState {
+        context: test_catalog_context(),
+        publication: CatalogPublication::initial(
+            5,
+            test_catalog_json(),
+            Location {
+                group_id: 5,
+                object_id: 0,
+            },
+        ),
+        dynamic_tracks: Vec::new(),
+    };
+    catalog.add_dynamic_track(MsfTrack::new("camera".to_string(), MsfPackaging::Loc, true));
+    catalog
+        .refresh_published_json(&[], None, false)
+        .expect("動的 Track を含むカタログを組み立てられること");
+    let json = catalog.json().expect("公開中のカタログがあること").to_vec();
+    let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+        .expect("組み立てたカタログを読み直せること");
+    let MsfCatalogDocument::Full(full) = document else {
+        panic!("カタログが full document であること");
+    };
+    assert!(
+        full.tracks.iter().any(|track| track.name == "camera"),
+        "動的 Track が公開中の catalog に含まれること"
+    );
+    catalog.remove_dynamic_track(b"camera");
+    catalog
+        .refresh_published_json(&[], None, false)
+        .expect("動的 Track を削除したカタログを組み立てられること");
+    let json = catalog.json().expect("公開中のカタログがあること").to_vec();
+    let document = MsfCatalogDocument::decode(&json, MsfCompression::None)
+        .expect("組み立てたカタログを読み直せること");
+    let MsfCatalogDocument::Full(full) = document else {
+        panic!("カタログが full document であること");
+    };
+    assert!(
+        !full.tracks.iter().any(|track| track.name == "camera"),
+        "削除した動的 Track が公開中の catalog から消えること"
+    );
+}
+
+/// 接続中に動的 Track を追加し、PUBLISH_OK のあと終了コマンドで PUBLISH_DONE(TRACK_ENDED) を
+/// 送ること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamic_track_add_and_end_sends_publish_done() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let (publisher, commands) =
+            RunningPublisher::start_with_commands(peer_config_for_url(&url, &args));
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let (objects_tx, objects_rx) = tokio::sync::mpsc::channel(4);
+        let mut msf_track = MsfTrack::new("camera".to_string(), MsfPackaging::Loc, true);
+        msf_track.codec = Some("vp8".to_string());
+        commands
+            .send(TrackCommand::Add(Box::new(TrackSpec {
+                track_name: b"camera".to_vec(),
+                track_properties: TrackProperties::new(),
+                msf_track,
+                delivery: TrackDelivery::Subgroup,
+                objects: objects_rx,
+            })))
+            .await
+            .expect("Track 追加コマンドを送れること");
+
+        let (request_id, publish) = recv_publish(&mut peer).await;
+        assert_eq!(
+            publish.track_name, b"camera",
+            "動的 Track の PUBLISH が届くこと"
+        );
+        wait_for(peer.send_request_ok(request_id))
+            .await
+            .expect("PUBLISH_OK を返せること");
+
+        commands
+            .send(TrackCommand::End(b"camera".to_vec()))
+            .await
+            .expect("Track 終了コマンドを送れること");
+        match wait_for(peer.recv_request_stream_message(request_id))
+            .await
+            .expect("PUBLISH_DONE を読めること")
+        {
+            RequestStreamRead::Message(ControlMessage::PublishDone(done)) => {
+                assert_eq!(
+                    done.status_code, PUBLISH_DONE_TRACK_ENDED,
+                    "Track 終了は TRACK_ENDED の PUBLISH_DONE で通知されること"
+                );
+            }
+            other => panic!("動的 Track の PUBLISH_DONE が届くこと: {other:?}"),
+        }
+        drop(objects_tx);
+        publisher.stop().await.expect("run が正常終了すること");
+    })
+    .await;
+}
+
+/// REQUEST_ERROR を受けた Pending の動的 Track が除去され、catalog に追加されないこと
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_error_removes_pending_dynamic_track_without_catalog_update() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let config = peer_config_for_url(&url, &args);
+        let namespace = config.namespace.clone();
+        let (publisher, commands) = RunningPublisher::start_with_commands(config);
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let (_objects_tx, objects_rx) = tokio::sync::mpsc::channel(4);
+        commands
+            .send(TrackCommand::Add(Box::new(dynamic_track_spec(
+                "camera",
+                TrackDelivery::Subgroup,
+                objects_rx,
+            ))))
+            .await
+            .expect("Track 追加コマンドを送れること");
+        let (request_id, publish) = recv_publish(&mut peer).await;
+        assert_eq!(
+            publish.track_name, b"camera",
+            "動的 Track の PUBLISH が届くこと"
+        );
+        wait_for(peer.send_request_error(request_id, REQUEST_DOES_NOT_EXIST, 0, "rejected"))
+            .await
+            .expect("PUBLISH に REQUEST_ERROR を返せること");
+
+        // catalog に追加されていないことを、公開中の catalog JSON を decode して確認する
+        let (_, catalog_alias) =
+            peer_subscribe(&mut peer, &namespace, MSF_CATALOG_TRACK_NAME).await;
+        let (_, catalog_json) = recv_catalog_object(&mut peer, catalog_alias).await;
+        let names = catalog_track_names(&catalog_json);
+        assert!(
+            !names.iter().any(|name| name == "camera"),
+            "REQUEST_ERROR を受けた動的 Track が catalog に追加されないこと: {names:?}"
+        );
+
+        // Pending の entry が除去されていれば、同じ Track 名を再追加できる
+        let (_objects_tx, objects_rx) = tokio::sync::mpsc::channel(4);
+        commands
+            .send(TrackCommand::Add(Box::new(dynamic_track_spec(
+                "camera",
+                TrackDelivery::Subgroup,
+                objects_rx,
+            ))))
+            .await
+            .expect("同じ Track 名の追加コマンドを送れること");
+        let (_, publish) = recv_publish(&mut peer).await;
+        assert_eq!(
+            publish.track_name, b"camera",
+            "Pending が除去された後は同じ Track 名を再追加できること"
+        );
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// send_publish_track が Err を返した場合に動的 Track が registry に登録されないこと
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_publish_track_error_does_not_register_dynamic_track() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let mut run_logs = subscribe_run_logs();
+        let (publisher, commands) =
+            RunningPublisher::start_with_commands(peer_config_for_url(&url, &args));
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        // 空の Track Name は Session が PUBLISH を送出せずに拒否する
+        let (_objects_tx, objects_rx) = tokio::sync::mpsc::channel(4);
+        let mut msf_track = MsfTrack::new(String::new(), MsfPackaging::Loc, true);
+        msf_track.codec = Some("vp8".to_string());
+        commands
+            .send(TrackCommand::Add(Box::new(TrackSpec {
+                track_name: Vec::new(),
+                track_properties: TrackProperties::new(),
+                msf_track,
+                delivery: TrackDelivery::Subgroup,
+                objects: objects_rx,
+            })))
+            .await
+            .expect("Track 追加コマンドを送れること");
+        wait_for_log(
+            &mut run_logs,
+            "Rejecting a dynamic track with an invalid Track Name: track=",
+        )
+        .await;
+
+        // registry に登録されていなければ、終了コマンドは対象外として無視される
+        commands
+            .send(TrackCommand::End(Vec::new()))
+            .await
+            .expect("Track 終了コマンドを送れること");
+        wait_for_log(
+            &mut run_logs,
+            "Ignoring an end command for a track that is not dynamic: track=",
+        )
+        .await;
+
+        // 失敗した追加の後も正常な動的 Track を追加できる
+        let (request_id, _publish, _objects_tx) =
+            add_dynamic_track(&mut peer, &commands, "camera", TrackDelivery::Subgroup).await;
+        wait_for(peer.send_request_ok(request_id))
+            .await
+            .expect("PUBLISH_OK を返せること");
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// FIN / RESET_STREAM / STOP_SENDING で Pending の動的 Track と Track Alias が解放されること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminated_pending_dynamic_track_releases_entry_and_alias() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let mut run_logs = subscribe_run_logs();
+        let (publisher, commands) =
+            RunningPublisher::start_with_commands(peer_config_for_url(&url, &args));
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let mut expected_alias = None;
+        for mechanism in ["fin", "reset", "stop"] {
+            let (request_id, publish, _objects_tx) =
+                add_dynamic_track(&mut peer, &commands, "camera", TrackDelivery::Subgroup).await;
+            let alias = publish.track_alias;
+            if let Some(expected) = expected_alias {
+                assert_eq!(
+                    alias, expected,
+                    "解放された Track Alias が再利用されること: mechanism={mechanism}"
+                );
+            } else {
+                expected_alias = Some(alias);
+            }
+            match mechanism {
+                "fin" => wait_for(peer.finish_accepted_request(request_id))
+                    .await
+                    .expect("PUBLISH の request stream を FIN で終端できること"),
+                "reset" => wait_for(peer.reset_accepted_request(request_id, 0x1))
+                    .await
+                    .expect("PUBLISH の request stream を RESET_STREAM で終端できること"),
+                _ => wait_for(peer.stop_sending_accepted_request(request_id, 0x1))
+                    .await
+                    .expect("PUBLISH の request stream に STOP_SENDING を送れること"),
+            }
+            wait_for_log(
+                &mut run_logs,
+                &format!(
+                    "Released a pending dynamic track after its request ended: request_id={request_id}, alias={alias}"
+                ),
+            )
+            .await;
+        }
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// catalog の再公開で動的 Track が新しい Group の Object ID 0 に載り、終了で消えること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_republish_adds_and_removes_dynamic_track() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let (publisher, commands) =
+            RunningPublisher::start_with_commands(peer_config_for_url(&url, &args));
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+        let (initial_group_id, initial_json) =
+            recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        assert!(
+            !catalog_track_names(&initial_json)
+                .iter()
+                .any(|name| name == "camera"),
+            "起動時の catalog に動的 Track が含まれないこと"
+        );
+
+        let (request_id, _publish, _objects_tx) =
+            add_dynamic_track(&mut peer, &commands, "camera", TrackDelivery::Subgroup).await;
+        wait_for(peer.send_request_ok(request_id))
+            .await
+            .expect("PUBLISH_OK を返せること");
+        let (added_group_id, added_json) =
+            recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        assert!(
+            added_group_id > initial_group_id,
+            "追加後の catalog が新しい Group に置かれること: initial={initial_group_id}, added={added_group_id}"
+        );
+        assert!(
+            catalog_track_names(&added_json)
+                .iter()
+                .any(|name| name == "camera"),
+            "追加した動的 Track が catalog に含まれること"
+        );
+
+        commands
+            .send(TrackCommand::End(b"camera".to_vec()))
+            .await
+            .expect("Track 終了コマンドを送れること");
+        let (ended_group_id, ended_json) =
+            recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        assert!(
+            ended_group_id > added_group_id,
+            "終了後の catalog がさらに新しい Group に置かれること: added={added_group_id}, ended={ended_group_id}"
+        );
+        assert!(
+            !catalog_track_names(&ended_json)
+                .iter()
+                .any(|name| name == "camera"),
+            "終了した動的 Track が catalog から消えること"
+        );
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// 動的 Track の Object が publisher 自身の PUBLISH 購読と受信 SUBSCRIBE の両方へ届くこと
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamic_track_objects_reach_publish_and_subscribe_subscriptions() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let config = peer_config_for_url(&url, &args);
+        let namespace = config.namespace.clone();
+        let (publisher, commands) = RunningPublisher::start_with_commands(config);
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let (publish_request_id, publish, objects_tx) =
+            add_dynamic_track(&mut peer, &commands, "camera", TrackDelivery::Subgroup).await;
+        let publish_alias = publish.track_alias;
+        wait_for(peer.send_request_ok(publish_request_id))
+            .await
+            .expect("PUBLISH_OK を返せること");
+        // PUBLISH_OK の処理で catalog が再公開されるまで待ち、Established になってから購読する
+        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let (_subscribe_request_id, subscribe_alias) =
+            peer_subscribe(&mut peer, &namespace, b"camera").await;
+        assert_ne!(
+            publish_alias, subscribe_alias,
+            "PUBLISH と受信 SUBSCRIBE で Track Alias が重複しないこと"
+        );
+
+        send_track_object(&objects_tx, 0, 5, b"first").await;
+        send_track_object(&objects_tx, 0, 7, b"second").await;
+        let (mut streams, _others) =
+            accept_subgroup_streams_for_aliases(&mut peer, &[publish_alias, subscribe_alias]).await;
+        for (index, stream) in streams.iter_mut().enumerate() {
+            assert_eq!(
+                stream.group_id, 0,
+                "Object の Group ID が一致すること: stream={index}"
+            );
+            let (first, first_payload) = stream
+                .read_object()
+                .await
+                .expect("1 つ目の Object が届くこと");
+            assert_eq!(
+                first.object_id, 5,
+                "アプリが指定した Object ID で届くこと: stream={index}"
+            );
+            assert_eq!(
+                first_payload, b"first",
+                "1 つ目の payload が一致すること: stream={index}"
+            );
+            let (second, second_payload) = stream
+                .read_object()
+                .await
+                .expect("2 つ目の Object が届くこと");
+            assert_eq!(
+                second.object_id, 7,
+                "連続しない Object ID もアプリの指定どおりに届くこと: stream={index}"
+            );
+            assert_eq!(
+                second_payload, b"second",
+                "2 つ目の payload が一致すること: stream={index}"
+            );
+        }
+
+        commands
+            .send(TrackCommand::End(b"camera".to_vec()))
+            .await
+            .expect("Track 終了コマンドを送れること");
+        for (index, stream) in streams.iter_mut().enumerate() {
+            let remaining = stream.read_to_end().await;
+            assert!(
+                remaining.is_empty(),
+                "終了後に追加の Object が届かないこと: stream={index}"
+            );
+            assert_eq!(
+                stream.end,
+                Some(RequestStreamEnd::Fin),
+                "終了で Subgroup stream が FIN で閉じること: stream={index}"
+            );
+        }
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// 動的 Track の終了で open な stream と datagram を止めた後に PUBLISH_DONE(TRACK_ENDED) を
+/// 各購読へ送り、catalog から Track を削除すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ending_dynamic_track_closes_streams_and_sends_track_ended() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let config = peer_config_for_url(&url, &args);
+        let namespace = config.namespace.clone();
+        let (publisher, commands) = RunningPublisher::start_with_commands(config);
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        // Subgroup 配送の動的 Track を追加し、PUBLISH と受信 SUBSCRIBE の両方を確立する
+        let (camera_publish_request_id, camera_publish, camera_objects) =
+            add_dynamic_track(&mut peer, &commands, "camera", TrackDelivery::Subgroup).await;
+        let camera_publish_alias = camera_publish.track_alias;
+        wait_for(peer.send_request_ok(camera_publish_request_id))
+            .await
+            .expect("camera の PUBLISH_OK を返せること");
+        // PUBLISH_OK の処理で catalog が再公開されるまで待ち、Established になってから購読する
+        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let (camera_subscribe_request_id, camera_subscribe_alias) =
+            peer_subscribe(&mut peer, &namespace, b"camera").await;
+
+        // Datagram 配送の動的 Track も追加し、PUBLISH と受信 SUBSCRIBE の両方を確立する
+        let (sensor_publish_request_id, sensor_publish, sensor_objects) =
+            add_dynamic_track(&mut peer, &commands, "sensor", TrackDelivery::Datagram).await;
+        let sensor_publish_alias = sensor_publish.track_alias;
+        wait_for(peer.send_request_ok(sensor_publish_request_id))
+            .await
+            .expect("sensor の PUBLISH_OK を返せること");
+        // PUBLISH_OK の処理で catalog が再公開されるまで待ち、Established になってから購読する
+        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let (sensor_subscribe_request_id, sensor_subscribe_alias) =
+            peer_subscribe(&mut peer, &namespace, b"sensor").await;
+
+        // camera の Object を送り、開いたままの Subgroup stream を受理する
+        send_track_object(&camera_objects, 0, 0, b"camera-object").await;
+        let (mut camera_streams, _camera_others) = accept_subgroup_streams_for_aliases(
+            &mut peer,
+            &[camera_publish_alias, camera_subscribe_alias],
+        )
+        .await;
+        for stream in &mut camera_streams {
+            let (object, payload) = stream
+                .read_object()
+                .await
+                .expect("camera の Object が届くこと");
+            assert_eq!(object.object_id, 0, "camera の Object ID が 0 であること");
+            assert_eq!(
+                payload, b"camera-object",
+                "camera の payload が一致すること"
+            );
+        }
+
+        // sensor の Object を送り、両購読の Track Alias へ datagram が届くことを確認する
+        send_track_object(&sensor_objects, 0, 0, b"sensor-object").await;
+        let mut sensor_datagrams = HashMap::new();
+        while sensor_datagrams.len() < 2 {
+            let datagrams = wait_for(peer.recv_datagrams())
+                .await
+                .expect("datagram を受信できること");
+            for datagram in datagrams {
+                let (header, consumed) = ObjectDatagram::decode(&datagram)
+                    .expect("OBJECT_DATAGRAM を decode できること");
+                let payload = datagram[consumed..].to_vec();
+                sensor_datagrams.insert(
+                    header.track_alias,
+                    (header.group_id, header.object_id, payload),
+                );
+            }
+        }
+        for alias in [sensor_publish_alias, sensor_subscribe_alias] {
+            let (group_id, object_id, payload) = sensor_datagrams
+                .remove(&alias)
+                .expect("両購読へ sensor の datagram が届くこと");
+            assert_eq!(group_id, 0, "sensor の Group ID が 0 であること");
+            assert_eq!(object_id, 0, "sensor の Object ID が 0 であること");
+            assert_eq!(
+                payload, b"sensor-object",
+                "sensor の payload が一致すること"
+            );
+        }
+
+        // 両方の動的 Track を終了する
+        commands
+            .send(TrackCommand::End(b"camera".to_vec()))
+            .await
+            .expect("camera の終了コマンドを送れること");
+        commands
+            .send(TrackCommand::End(b"sensor".to_vec()))
+            .await
+            .expect("sensor の終了コマンドを送れること");
+
+        // open な stream が FIN で閉じてから、各購読の Request ID へ TRACK_ENDED が届く
+        for stream in &mut camera_streams {
+            let remaining = stream.read_to_end().await;
+            assert!(
+                remaining.is_empty(),
+                "camera の終了後に追加の Object が届かないこと"
+            );
+            assert_eq!(
+                stream.end,
+                Some(RequestStreamEnd::Fin),
+                "camera の Subgroup stream が FIN で閉じること"
+            );
+        }
+        for request_id in [camera_publish_request_id, sensor_publish_request_id] {
+            match wait_for(peer.recv_request_stream_message(request_id))
+                .await
+                .expect("PUBLISH_DONE を読めること")
+            {
+                RequestStreamRead::Message(ControlMessage::PublishDone(done)) => {
+                    assert_eq!(
+                        done.status_code, PUBLISH_DONE_TRACK_ENDED,
+                        "PUBLISH 購読に TRACK_ENDED が届くこと: request_id={request_id}"
+                    );
+                }
+                other => panic!("PUBLISH_DONE が届くこと: request_id={request_id}, {other:?}"),
+            }
+        }
+        for request_id in [camera_subscribe_request_id, sensor_subscribe_request_id] {
+            match wait_for(peer.recv_response(request_id))
+                .await
+                .expect("PUBLISH_DONE を読めること")
+            {
+                ControlMessage::PublishDone(done) => {
+                    assert_eq!(
+                        done.status_code, PUBLISH_DONE_TRACK_ENDED,
+                        "受信 SUBSCRIBE に TRACK_ENDED が届くこと: request_id={request_id}"
+                    );
+                }
+                other => panic!("PUBLISH_DONE が届くこと: request_id={request_id}, {other:?}"),
+            }
+        }
+
+        // 終了後は Object の送信口が閉じ、datagram を送り続けない
+        assert!(
+            camera_objects
+                .send(TrackObject {
+                    group_id: 0,
+                    object_id: 1,
+                    payload: b"after".to_vec(),
+                    properties: LocProperties::new(),
+                })
+                .await
+                .is_err(),
+            "camera の終了後は Object を送れないこと"
+        );
+        assert!(
+            sensor_objects
+                .send(TrackObject {
+                    group_id: 0,
+                    object_id: 1,
+                    payload: b"after".to_vec(),
+                    properties: LocProperties::new(),
+                })
+                .await
+                .is_err(),
+            "sensor の終了後は Object を送れないこと"
+        );
+
+        // catalog から両方の Track が消えている
+        let (_, catalog_alias) =
+            peer_subscribe(&mut peer, &namespace, MSF_CATALOG_TRACK_NAME).await;
+        let (_, catalog_json) = recv_catalog_object(&mut peer, catalog_alias).await;
+        let names = catalog_track_names(&catalog_json);
+        assert!(
+            !names.iter().any(|name| name == "camera"),
+            "終了した camera が catalog から消えること: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name == "sensor"),
+            "終了した sensor が catalog から消えること: {names:?}"
+        );
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// 固定 Track の終了コマンドが拒否され、固定 Track の PUBLISH と配信が非退行であること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ending_fixed_track_is_rejected_and_fixed_delivery_continues() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let config = peer_config_for_url(&url, &args);
+        let namespace = config.namespace.clone();
+        let mut run_logs = subscribe_run_logs();
+        let (publisher, commands) = RunningPublisher::start_with_commands(config);
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        commands
+            .send(TrackCommand::End(b"video".to_vec()))
+            .await
+            .expect("固定 Track の終了コマンドを送れること");
+        wait_for_log(
+            &mut run_logs,
+            "Ignoring an end command for a track that is not dynamic: track=video",
+        )
+        .await;
+        commands
+            .send(TrackCommand::End(MSF_CATALOG_TRACK_NAME.to_vec()))
+            .await
+            .expect("カタログの終了コマンドを送れること");
+        wait_for_log(
+            &mut run_logs,
+            "Ignoring an end command for a track that is not dynamic: track=catalog",
+        )
+        .await;
+
+        // 固定 Track の PUBLISH は継続し、映像が届く
+        let (_, _, video_objects) =
+            recv_subgroup_with_payloads_for_alias(&mut peer, VIDEO_TRACK_ALIAS).await;
+        assert!(
+            !video_objects.is_empty(),
+            "終了コマンドを拒否した後も映像 Object が届くこと"
+        );
+        // 受信 SUBSCRIBE にも引き続き応答し、映像を配信する
+        let (_, subscribe_alias) = peer_subscribe(&mut peer, &namespace, b"video").await;
+        let (_, _, subscribe_objects) =
+            recv_subgroup_with_payloads_for_alias(&mut peer, subscribe_alias).await;
+        assert!(
+            !subscribe_objects.is_empty(),
+            "固定 Track への受信 SUBSCRIBE に映像 Object が届くこと"
+        );
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// control GOAWAY の session 移行で固定 Track を再 PUBLISH し、動的 Track を GOING_AWAY で
+/// 終了して registry から除去すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_goaway_migration_drops_dynamic_track_and_republishes_fixed_tracks() {
+    run_with_timeout(async {
+        let mut server_a = start_peer_server().await;
+        let url_a = format!("moqt://{}", server_a.local_addr());
+        let mut server_b = start_peer_server().await;
+        let url_b = format!("moqt://{}", server_b.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let (publisher, commands) =
+            RunningPublisher::start_with_commands(peer_config_for_url(&url_a, &args));
+        let mut peer_a = accept_publisher(&mut server_a).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer_a,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let (camera_request_id, _camera_publish, _camera_objects) =
+            add_dynamic_track(&mut peer_a, &commands, "camera", TrackDelivery::Subgroup).await;
+        wait_for(peer_a.send_request_ok(camera_request_id))
+            .await
+            .expect("camera の PUBLISH_OK を返せること");
+
+        wait_for(peer_a.send_goaway(url_b.into_bytes(), 5_000))
+            .await
+            .expect("control stream に GOAWAY を送れること");
+
+        // 新しい session では固定 Track だけが再 PUBLISH される
+        let mut peer_b = accept_publisher(&mut server_b).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer_b,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer_b.recv_request_start())
+                .await
+                .is_err(),
+            "動的 Track が新しい session で再 PUBLISH されないこと"
+        );
+
+        // 旧 session の動的 Track は PUBLISH_DONE(GOING_AWAY) で終了する
+        match wait_for(peer_a.recv_request_stream_message(camera_request_id))
+            .await
+            .expect("PUBLISH_DONE を読めること")
+        {
+            RequestStreamRead::Message(ControlMessage::PublishDone(done)) => {
+                assert_eq!(
+                    done.status_code, PUBLISH_DONE_GOING_AWAY,
+                    "動的 Track が GOING_AWAY で終了すること"
+                );
+            }
+            other => panic!("PUBLISH_DONE が届くこと: {other:?}"),
+        }
+
+        // 新しい session の catalog から動的 Track が消えている
+        let (_, catalog_json) = recv_catalog_object(&mut peer_b, CATALOG_TRACK_ALIAS).await;
+        assert!(
+            !catalog_track_names(&catalog_json)
+                .iter()
+                .any(|name| name == "camera"),
+            "移行後の catalog に動的 Track が含まれないこと"
+        );
+
+        // registry から除去されているため、同じ Track 名を再追加できる
+        let (new_request_id, _publish, _objects) =
+            add_dynamic_track(&mut peer_b, &commands, "camera", TrackDelivery::Subgroup).await;
+        wait_for(peer_b.send_request_ok(new_request_id))
+            .await
+            .expect("再追加した PUBLISH に PUBLISH_OK を返せること");
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// request 単位 GOAWAY が動的 Track の PUBLISH を指した場合に GOING_AWAY で終了し、
+/// 再発行されないこと
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_goaway_ends_dynamic_track_without_republishing() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let config = peer_config_for_url(&url, &args);
+        let namespace = config.namespace.clone();
+        let mut run_logs = subscribe_run_logs();
+        let (publisher, commands) = RunningPublisher::start_with_commands(config);
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let (camera_request_id, _camera_publish, _camera_objects) =
+            add_dynamic_track(&mut peer, &commands, "camera", TrackDelivery::Subgroup).await;
+        wait_for(peer.send_request_ok(camera_request_id))
+            .await
+            .expect("camera の PUBLISH_OK を返せること");
+
+        wait_for(peer.send_goaway_on_request_stream(camera_request_id, Vec::new(), 0))
+            .await
+            .expect("request stream に GOAWAY を送れること");
+        match wait_for(peer.recv_request_stream_message(camera_request_id))
+            .await
+            .expect("PUBLISH_DONE を読めること")
+        {
+            RequestStreamRead::Message(ControlMessage::PublishDone(done)) => {
+                assert_eq!(
+                    done.status_code, PUBLISH_DONE_GOING_AWAY,
+                    "動的 Track が GOING_AWAY で終了すること"
+                );
+            }
+            other => panic!("PUBLISH_DONE が届くこと: {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_request_start())
+                .await
+                .is_err(),
+            "動的 Track が再 PUBLISH されないこと"
+        );
+
+        commands
+            .send(TrackCommand::End(b"camera".to_vec()))
+            .await
+            .expect("Track 終了コマンドを送れること");
+        wait_for_log(
+            &mut run_logs,
+            "Ignoring an end command for a track that is not dynamic: track=camera",
+        )
+        .await;
+
+        let (_, catalog_alias) =
+            peer_subscribe(&mut peer, &namespace, MSF_CATALOG_TRACK_NAME).await;
+        let (_, catalog_json) = recv_catalog_object(&mut peer, catalog_alias).await;
+        assert!(
+            !catalog_track_names(&catalog_json)
+                .iter()
+                .any(|name| name == "camera"),
+            "request GOAWAY で終了した動的 Track が catalog から消えること"
+        );
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// 固定 Track、動的 Track、受信 SUBSCRIBE、SUBSCRIBE_TRACKS 由来 PUBLISH の Track Alias が
+/// 重複しないこと
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn track_aliases_are_unique_across_publish_and_subscribe_sources() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--audio-subgroup");
+        let config = peer_config_for_url(&url, &args);
+        let namespace = config.namespace.clone();
+        let (publisher, commands) = RunningPublisher::start_with_commands(config);
+        let mut peer = accept_publisher(&mut server).await;
+
+        let mut aliases = Vec::new();
+        let mut fixed_tracks = Vec::new();
+        for _ in 0..3 {
+            let (_, publish) = accept_publish(&mut peer).await;
+            fixed_tracks.push(publish.track_name.clone());
+            aliases.push((publish.track_name, publish.track_alias));
+        }
+        for expected in [
+            b"video".as_slice(),
+            AUDIO_TRACK_NAME.as_bytes(),
+            MSF_CATALOG_TRACK_NAME,
+        ] {
+            assert!(
+                fixed_tracks.iter().any(|name| name == expected),
+                "固定 Track の PUBLISH が届くこと: track={}",
+                String::from_utf8_lossy(expected)
+            );
+        }
+        let _ = accept_publish_namespace(&mut peer).await;
+
+        let (camera_request_id, camera_publish, _camera_objects) =
+            add_dynamic_track(&mut peer, &commands, "camera", TrackDelivery::Subgroup).await;
+        aliases.push((b"camera".to_vec(), camera_publish.track_alias));
+        wait_for(peer.send_request_ok(camera_request_id))
+            .await
+            .expect("camera の PUBLISH_OK を返せること");
+        // PUBLISH_OK の処理で catalog が再公開されるまで待ち、Established になってから購読する
+        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+
+        let (_, subscribe_alias) = peer_subscribe(&mut peer, &namespace, b"camera").await;
+        aliases.push((b"camera-subscribe".to_vec(), subscribe_alias));
+
+        let subscribe_tracks_request_id = peer
+            .next_request_id()
+            .expect("SUBSCRIBE_TRACKS の Request ID を採番できること");
+        wait_for(
+            peer.send_request_start(ControlMessage::SubscribeTracks(SubscribeTracks {
+                request_id: subscribe_tracks_request_id,
+                track_namespace: TrackNamespace::new(Vec::new()).expect("空 prefix を作れること"),
+                parameters: MessageParameters::new(),
+            })),
+        )
+        .await
+        .expect("SUBSCRIBE_TRACKS を送れること");
+        match wait_for(peer.recv_response(subscribe_tracks_request_id))
+            .await
+            .expect("SUBSCRIBE_TRACKS の応答を読めること")
+        {
+            ControlMessage::RequestOk(_) => {}
+            other => panic!("SUBSCRIBE_TRACKS が受理されること: {other:?}"),
+        }
+        for _ in 0..3 {
+            let (_, publish) = recv_publish(&mut peer).await;
+            aliases.push((publish.track_name, publish.track_alias));
+        }
+
+        let mut seen = HashSet::new();
+        for (source, alias) in &aliases {
+            assert!(
+                seen.insert(*alias),
+                "Track Alias が重複しないこと: source={}, alias={alias}",
+                String::from_utf8_lossy(source)
+            );
+        }
+        assert_eq!(
+            aliases.len(),
+            8,
+            "固定 3、動的 PUBLISH、受信 SUBSCRIBE、派生 PUBLISH 3 の全 8 件の alias を確認すること"
+        );
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// peer の STOP_SENDING 後も publisher が生存し、他購読へ配送を続けること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_sending_on_dynamic_subscription_keeps_publisher_and_other_subscription_alive() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let config = peer_config_for_url(&url, &args);
+        let namespace = config.namespace.clone();
+        let mut run_logs = subscribe_run_logs();
+        let (publisher, commands) = RunningPublisher::start_with_commands(config);
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let (publish_request_id, publish, objects_tx) =
+            add_dynamic_track(&mut peer, &commands, "camera", TrackDelivery::Subgroup).await;
+        let publish_alias = publish.track_alias;
+        wait_for(peer.send_request_ok(publish_request_id))
+            .await
+            .expect("camera の PUBLISH_OK を返せること");
+        // PUBLISH_OK の処理で catalog が再公開されるまで待ち、Established になってから購読する
+        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let (_, subscribe_alias) = peer_subscribe(&mut peer, &namespace, b"camera").await;
+
+        send_track_object(&objects_tx, 0, 0, b"first").await;
+        let (mut streams, _others) =
+            accept_subgroup_streams_for_aliases(&mut peer, &[publish_alias, subscribe_alias]).await;
+        let mut publish_stream = streams.remove(0);
+        let mut subscribe_stream = streams.remove(0);
+        let (object, payload) = publish_stream
+            .read_object()
+            .await
+            .expect("PUBLISH 購読の Object があること");
+        assert_eq!(
+            object.object_id, 0,
+            "PUBLISH 購読の Object ID が 0 であること"
+        );
+        assert_eq!(payload, b"first", "PUBLISH 購読の payload が一致すること");
+        let (object, payload) = subscribe_stream
+            .read_object()
+            .await
+            .expect("受信 SUBSCRIBE の Object があること");
+        assert_eq!(
+            object.object_id, 0,
+            "受信 SUBSCRIBE の Object ID が 0 であること"
+        );
+        assert_eq!(
+            payload, b"first",
+            "受信 SUBSCRIBE の payload が一致すること"
+        );
+
+        // PUBLISH 購読の stream に STOP_SENDING を送る
+        publish_stream.stop_sending(0x1).await;
+
+        // STOP_SENDING 後も他購読へ配送が続き、publisher が生存する
+        for object_id in 1..=3u64 {
+            let payload = format!("object-{object_id}");
+            send_track_object(&objects_tx, 0, object_id, payload.as_bytes()).await;
+            let (object, received) = subscribe_stream
+                .read_object()
+                .await
+                .expect("STOP_SENDING 後も他購読へ Object が届くこと");
+            assert_eq!(
+                object.object_id, object_id,
+                "他購読へ次の Object ID が届くこと"
+            );
+            assert_eq!(
+                received,
+                payload.as_bytes(),
+                "他購読へ同じ payload が届くこと"
+            );
+        }
+        wait_for_log(
+            &mut run_logs,
+            &format!("The peer reset a dynamic track stream: request_id={publish_request_id}"),
+        )
+        .await;
+
+        let result = publisher.stop().await;
+        assert!(
+            result.is_ok(),
+            "STOP_SENDING 後も publisher が正常終了すること: {result:?}"
+        );
     })
     .await;
 }

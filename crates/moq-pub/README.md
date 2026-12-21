@@ -18,6 +18,30 @@ publisher / subscriber の接続先となる MoQ リレーは別途用意する�
 moq-pub は video / audio / SAP Type timeline / catalog の PUBLISH の後に `PUBLISH_NAMESPACE` を送り、
 namespace を告知する。既定で有効であり、`--no-announce-namespace` で無効にできる。
 
+## 接続中の Track 追加・終了
+
+`pipeline::run` は Track 制御チャネルを受け取り、接続中に動的 Track を追加・終了できる。
+固定の video / audio / SAP Type timeline / catalog は従来どおり起動時に PUBLISH し、
+動的 Track は `TrackSpec` で指定した Full Track Name、Track Properties、catalog の `MsfTrack`、
+配送方式、Object の供給元から追加する。
+
+- 追加時は Track Alias allocator から一意な alias を採番し、PUBLISH を送る。PUBLISH_OK を受けるまで
+  registry は Pending で、catalog には追加しない。REQUEST_ERROR の場合は Pending を破棄する。
+  PUBLISH_OK より前にアプリが供給した Object は破棄される。アプリは PUBLISH_OK 後に Object を送ること。
+- Established になった動的 Track は catalog に追加し、独立した catalog を新しい Group の
+  Object ID 0 で再公開する。
+- 動的 Track への受信 SUBSCRIBE は受理し、`TrackSpec` の Object を publisher 自身の PUBLISH 購読と
+  受信 SUBSCRIBE の両方へ配送する。
+- 終了時は open な送信 stream を閉じてから、各購読の Request ID に PUBLISH_DONE(TRACK_ENDED) を送り、
+  registry と catalog から削除する。固定 Track の終了コマンドは拒否する。
+- control GOAWAY と WebTransport drain の session 移行では、固定 Track は従来どおり新しい session で
+  再 PUBLISH する。動的 Track は移行せず、旧 session で PUBLISH_DONE(GOING_AWAY) を送って終了する。
+- request 単位 GOAWAY が動的 Track の PUBLISH を指した場合は PUBLISH_DONE(GOING_AWAY) で終了し、
+  再発行しない。
+
+動的 Track の Object はアプリが供給する。新しいカメラ・マイク入力やエンコーダの動的生成、
+catalog の delta update、動的 Track の session 移行は対象外である。
+
 ## QUIC 実装
 
 moq-pub の QUIC の実装は tobi-quic を使う。tobi-quic は Linux / macOS / Windows に対応する。

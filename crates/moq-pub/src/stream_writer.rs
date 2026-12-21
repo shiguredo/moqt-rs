@@ -248,9 +248,11 @@ impl SubgroupWriter {
         let object_id_delta = self.object_state.current_object_id_delta();
 
         // LOC プロパティをエンコードする
-        let properties_data = if properties.is_empty() {
-            None
-        } else {
+        //
+        // SUBGROUP_HEADER の PROPERTIES ビットを立てている場合は、Object の
+        // Properties が空でも Properties Length = 0 のバイト列が必要になる
+        // (draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header))。
+        let properties_data = if self.has_properties || !properties.is_empty() {
             match properties.encode() {
                 Ok(data) => Some(data),
                 Err(e) => {
@@ -260,6 +262,8 @@ impl SubgroupWriter {
                     };
                 }
             }
+        } else {
+            None
         };
 
         // フィルタ評価は doc のとおりワイヤ送信より先に行う
@@ -341,6 +345,23 @@ impl SubgroupWriter {
             outcome: Some(ObjectFilterOutcome::Pass),
             error: None,
         }
+    }
+
+    /// アプリが指定した Object ID の Object を書き込む
+    ///
+    /// 動的 Track の Object はアプリが Object ID を採番するため、次に送る位置を
+    /// 指定の Object ID に合わせてから書き込む。同じ Group 内で Object ID が戻る場合は
+    /// エラーになる。
+    pub async fn write_object_at(
+        &mut self,
+        object_id: u64,
+        payload: &[u8],
+        properties: &LocProperties,
+    ) -> Result<ObjectFilterOutcome> {
+        self.object_state
+            .advance_to(object_id)
+            .map_err(Error::from)?;
+        self.write_object(payload, properties).await
     }
 
     /// このストリームの ID を返す

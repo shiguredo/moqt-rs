@@ -609,8 +609,9 @@ pub(super) struct PublisherLoopState {
     pub(super) peer_subscriptions: Vec<PeerSubscription>,
     /// 受理した SUBSCRIBE_TRACKS の状態
     pub(super) subscribe_tracks_state: SubscribeTracksState,
-    /// 受信 SUBSCRIBE と SUBSCRIBE_TRACKS 由来の派生 PUBLISH の Track Alias の次の値
-    pub(super) next_peer_alias: u64,
+    /// 動的 Track と受信 SUBSCRIBE と SUBSCRIBE_TRACKS 由来の派生 PUBLISH で共有する
+    /// Track Alias の allocator
+    pub(super) track_aliases: TrackAliasAllocator,
     /// 映像 Group の開始時刻を追跡するトラッカー
     ///
     /// キーフレームの要求はエンコーダを使う経路 (live capture / MP4 再エンコード) でだけ
@@ -712,6 +713,16 @@ pub(super) struct PublisherLoopState {
     pub(super) migration_limiter: MigrationLimiter,
     /// WebTransport セッションの drain 状態の購読 (QUIC 直接接続と QMux では `None`)
     pub(super) wt_session_state_rx: Option<watch::Receiver<WtSessionState>>,
+    /// 接続中の Track 追加・終了コマンドの受信口
+    pub(super) track_commands: mpsc::Receiver<TrackCommand>,
+    /// 接続中に追加した Track の registry
+    pub(super) dynamic_tracks: Vec<DynamicTrack>,
+    /// 動的 Track の Object を 1 本のチャネルへ集約する送信側
+    pub(super) track_objects_tx: mpsc::Sender<(Vec<u8>, u64, TrackObject)>,
+    /// 動的 Track の Object を集約する受信側
+    pub(super) track_objects_rx: mpsc::Receiver<(Vec<u8>, u64, TrackObject)>,
+    /// 動的 Track に割り当てる世代 ID
+    pub(super) next_dynamic_generation: u64,
 }
 
 /// 100 ms 周期のループ tick を作る
@@ -748,12 +759,14 @@ impl PublisherLoopState {
         sap_timeline: bool,
         locmaf_track_defaults: Option<LocmafTrackDefaults>,
         locmaf_audio_track_defaults: Option<LocmafTrackDefaults>,
+        track_commands: mpsc::Receiver<TrackCommand>,
     ) -> Result<Self> {
         // request stream の GOAWAY で別 URL の session へ PUBLISH を移す side session から
         // イベントを受け取るチャネル。送信側 (`request_migration_tx`) は main ループが保持し
         // 続けるため、受信は常に待てる
         let (request_migration_tx, request_migration_rx) =
             mpsc::channel::<RequestMigrationEvent>(REQUEST_MIGRATION_EVENT_CHANNEL_SIZE);
+        let (track_objects_tx, track_objects_rx) = mpsc::channel::<(Vec<u8>, u64, TrackObject)>(64);
 
         Ok(Self {
             handle: client.handle(),
@@ -771,11 +784,11 @@ impl PublisherLoopState {
             video_object_id: 0,
             peer_subscriptions: Vec::new(),
             subscribe_tracks_state: SubscribeTracksState::default(),
-            next_peer_alias: if sap_timeline {
+            track_aliases: TrackAliasAllocator::new(if sap_timeline {
                 SAP_TIMELINE_TRACK_ALIAS + 1
             } else {
                 AUDIO_TRACK_ALIAS + 1
-            },
+            }),
             gop_tracker: GopTracker::new(gop_duration_ms),
             session_ended: false,
             audio_pcm_buf: Vec::new(),
@@ -810,6 +823,11 @@ impl PublisherLoopState {
                 MAX_MIGRATIONS_PER_WINDOW,
             ),
             wt_session_state_rx: client.wt_session_state(),
+            track_commands,
+            dynamic_tracks: Vec::new(),
+            track_objects_tx,
+            track_objects_rx,
+            next_dynamic_generation: 1,
         })
     }
 }
@@ -856,6 +874,7 @@ impl PublisherSetup {
         input_tasks: StartedInputTasks,
         locmaf_track_defaults: Option<LocmafTrackDefaults>,
         locmaf_audio_track_defaults: Option<LocmafTrackDefaults>,
+        track_commands: mpsc::Receiver<TrackCommand>,
     ) -> Result<Self> {
         let loop_state = PublisherLoopState::new(
             &connected.session.client,
@@ -864,6 +883,7 @@ impl PublisherSetup {
             config.sap_timeline,
             locmaf_track_defaults,
             locmaf_audio_track_defaults,
+            track_commands,
         )?;
         // フィールドの宣言順は drop 順でもある。元のローカル変数と同じく、データループの
         // 状態、入力タスク、session の順に後始末される並びにしている
@@ -929,7 +949,7 @@ impl PublisherSetup {
             video_object_id: &mut self.loop_state.video_object_id,
             peer_subscriptions: &mut self.loop_state.peer_subscriptions,
             subscribe_tracks_state: &mut self.loop_state.subscribe_tracks_state,
-            next_peer_alias: &mut self.loop_state.next_peer_alias,
+            track_aliases: &mut self.loop_state.track_aliases,
             gop_tracker: &mut self.loop_state.gop_tracker,
             session_ended: &mut self.loop_state.session_ended,
             audio_pcm_buf: &mut self.loop_state.audio_pcm_buf,
@@ -966,6 +986,11 @@ impl PublisherSetup {
             sap_timeline_request_id: &mut self.connected.session.sap_timeline_request_id,
             catalog_request_id: &mut self.connected.session.catalog_request_id,
             namespace_request_id: &mut self.connected.session.namespace_request_id,
+            track_commands: &mut self.loop_state.track_commands,
+            dynamic_tracks: &mut self.loop_state.dynamic_tracks,
+            track_objects_tx: &mut self.loop_state.track_objects_tx,
+            track_objects_rx: &mut self.loop_state.track_objects_rx,
+            next_dynamic_generation: &mut self.loop_state.next_dynamic_generation,
         }
     }
 
@@ -996,6 +1021,7 @@ impl PublisherSetup {
             subscribe_tracks_state: &mut self.loop_state.subscribe_tracks_state,
             request_migration_tasks: &mut self.loop_state.request_migration_tasks,
             request_migration_sessions: &mut self.loop_state.request_migration_sessions,
+            dynamic_tracks: &mut self.loop_state.dynamic_tracks,
         }
     }
 }

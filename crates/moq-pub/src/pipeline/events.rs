@@ -3,6 +3,7 @@
 use super::*;
 
 use shiguredo_moqt::session::types::RequestKind;
+use shiguredo_moqt::stream::datagram::ObjectDatagram;
 
 /// Session が指示した reset の対象が、この example が開いたままの subgroup stream かを返す
 ///
@@ -199,6 +200,8 @@ pub(super) struct TickContext<'a> {
     pub(super) audio_publish_catch_up: &'a mut AudioPublishCatchUp,
     pub(super) video_group_id: &'a mut u64,
     pub(super) audio_frame_count: &'a mut u64,
+    pub(super) dynamic_tracks: &'a mut Vec<DynamicTrack>,
+    pub(super) track_aliases: &'a mut TrackAliasAllocator,
 }
 
 /// 100 ms tick の定期処理
@@ -214,6 +217,8 @@ pub(super) fn handle_tick(state: &mut PublisherPipelineState<'_>) {
         audio_publish_catch_up: &mut *state.audio_publish_catch_up,
         video_group_id: &mut *state.video_group_id,
         audio_frame_count: &mut *state.audio_frame_count,
+        dynamic_tracks: &mut *state.dynamic_tracks,
+        track_aliases: &mut *state.track_aliases,
     };
     let TickContext {
         client,
@@ -222,8 +227,33 @@ pub(super) fn handle_tick(state: &mut PublisherPipelineState<'_>) {
         audio_publish_catch_up,
         video_group_id,
         audio_frame_count,
+        dynamic_tracks,
+        track_aliases,
     } = context;
     client.tick_now();
+    let mut released_aliases = Vec::new();
+    dynamic_tracks.retain(|track| {
+        if track.state != DynamicTrackState::Pending {
+            return true;
+        }
+        let keep = !matches!(
+            client.subscription_cleanup_ready(track.request_id),
+            Some(true) | None
+        );
+        if !keep {
+            track.task.abort();
+            tracing::warn!(
+                "Released a pending dynamic track after its request ended: request_id={}, alias={}",
+                track.request_id,
+                track.alias
+            );
+            released_aliases.push(track.alias);
+        }
+        keep
+    });
+    for alias in released_aliases {
+        track_aliases.release(alias);
+    }
     // 音声の遅れがどの段で溜まっているかを定期的に 1 行で出す。遅れが伸びている
     // 途中でも読めるようにするため、チャンクを捨てたときのログとは別に出す
     if config.audio_enabled
@@ -259,6 +289,14 @@ pub(super) async fn handle_goaway_event(
         // 維持し、当該 request の終端は peer の reset に任せる
         Ok(None) => Ok(false),
         Ok(Some(target)) => {
+            if let MigrationScope::Request(request_id) = target.scope
+                && context
+                    .dynamic_tracks
+                    .iter()
+                    .any(|track| track.request_id == request_id)
+            {
+                return end_dynamic_track_on_request_goaway(context, request_id).await;
+            }
             match goaway_action(
                 target.scope,
                 same_session_url(&target.url, &context.config.url),
@@ -283,6 +321,99 @@ pub(super) async fn handle_goaway_event(
     }
 }
 
+/// request 単位の GOAWAY が動的 Track を指した場合に PUBLISH_DONE(GOING_AWAY) で終了する
+async fn end_dynamic_track_on_request_goaway(
+    context: &mut NextEventContext<'_>,
+    request_id: u64,
+) -> Result<bool> {
+    let Some(index) = context
+        .dynamic_tracks
+        .iter()
+        .position(|track| track.request_id == request_id)
+    else {
+        return Ok(false);
+    };
+    let track = context.dynamic_tracks.remove(index);
+    track.task.abort();
+    // PUBLISH_DONE を送った alias は再利用しない。同じ Track Alias を別 Track へ
+    // 直ちに割り当てるのは §3.1.3 の SHOULD NOT に触れるため、採番を進めたままにする
+    let mut request_ids: Vec<u64> = context
+        .peer_subscriptions
+        .iter()
+        .filter(|peer| {
+            peer.dynamic_track_name.as_deref() == Some(track.track_name.as_slice()) && !peer.ended
+        })
+        .map(|peer| peer.request_id)
+        .collect();
+    if !request_ids.contains(&track.request_id) {
+        request_ids.push(track.request_id);
+    }
+    for peer in context.peer_subscriptions.iter_mut() {
+        if peer.dynamic_track_name.as_deref() != Some(track.track_name.as_slice()) || peer.ended {
+            continue;
+        }
+        peer.ended = true;
+        if let Some(writer) = peer.writer.take()
+            && let Err(e) = writer
+                .finish(context.client.subscription_filter_start(peer.request_id))
+                .await
+        {
+            tracing::warn!(
+                "Failed to finish a dynamic track stream on request GOAWAY: request_id={}, {e}",
+                peer.request_id
+            );
+        }
+    }
+    for request_id in request_ids {
+        if let Err(e) = context
+            .client
+            .send_publish_done(request_id, PUBLISH_DONE_GOING_AWAY, "")
+            .await
+        {
+            tracing::warn!(
+                "Failed to send PUBLISH_DONE for a dynamic track on request GOAWAY: request_id={request_id}, {e}"
+            );
+        }
+    }
+    context
+        .peer_subscriptions
+        .retain(|peer| peer.dynamic_track_name.as_deref() != Some(track.track_name.as_slice()));
+    context.catalog.remove_dynamic_track(&track.track_name);
+    context.catalog.refresh_published_json(
+        &context.config.url.cat_tokens,
+        catalog_emsg_params(context.config),
+        context.config.sap_timeline,
+    )?;
+    if context.catalog.publication.can_republish() {
+        let result = republish_catalog_at_next_group(
+            context.client,
+            catalog_sink(
+                context.client,
+                context.catalog_publish_target.as_ref(),
+                context.handle,
+                context.data_plane,
+                *context.catalog_request_id,
+            ),
+            context.handle,
+            context.data_plane,
+            *context.catalog_request_id,
+            context.catalog,
+            context.peer_subscriptions,
+        )
+        .await;
+        if let Some(e) = result.publish_error {
+            tracing::warn!(
+                "Failed to send the catalog after a dynamic track ended on request GOAWAY: {e}"
+            );
+        }
+    }
+    tracing::info!(
+        "Ended a dynamic track on request GOAWAY: request_id={request_id}, track={}",
+        String::from_utf8_lossy(&track.track_name),
+    );
+    Ok(false)
+}
+
 /// peer からの REQUEST を処理する
 pub(super) async fn handle_publisher_request_event(
     context: &mut NextEventContext<'_>,
@@ -296,15 +427,18 @@ pub(super) async fn handle_publisher_request_event(
         context.gop_tracker,
         *context.started_video_group_id,
         context.media_cache,
-        context.next_peer_alias,
+        context.track_aliases,
+        context.dynamic_tracks,
     )
     .await?;
     if let Some(accepted) = accepted {
         context.peer_subscriptions.push(PeerSubscription {
             request_id: accepted.request_id,
             track: accepted.track,
+            dynamic_track_name: accepted.dynamic_track_name,
             alias: accepted.alias,
             writer: None,
+            dynamic_writer_group: None,
             audio_config_sent: false,
             ended: false,
         });
@@ -536,6 +670,64 @@ pub(super) async fn handle_publisher_session_event(
                     }
                 }
             }
+            if let Some(track) = context.dynamic_tracks.iter_mut().find(|track| {
+                track.request_id == request_id && track.state == DynamicTrackState::Pending
+            }) {
+                track.state = DynamicTrackState::Established;
+                let alias = track.alias;
+                let track_name = track.track_name.clone();
+                let msf_track = track.msf_track.clone();
+                context.catalog.add_dynamic_track(msf_track);
+                context.catalog.refresh_published_json(
+                    &context.config.url.cat_tokens,
+                    catalog_emsg_params(context.config),
+                    context.config.sap_timeline,
+                )?;
+                context.peer_subscriptions.push(PeerSubscription {
+                    request_id,
+                    track: PublishedTrack::Dynamic,
+                    dynamic_track_name: Some(track_name),
+                    alias,
+                    writer: None,
+                    dynamic_writer_group: None,
+                    audio_config_sent: false,
+                    ended: false,
+                });
+                if context.catalog.publication.can_republish() {
+                    let result = republish_catalog_at_next_group(
+                        context.client,
+                        catalog_sink(
+                            context.client,
+                            context.catalog_publish_target.as_ref(),
+                            context.handle,
+                            context.data_plane,
+                            *context.catalog_request_id,
+                        ),
+                        context.handle,
+                        context.data_plane,
+                        *context.catalog_request_id,
+                        context.catalog,
+                        context.peer_subscriptions,
+                    )
+                    .await;
+                    if let Some(e) = result.publish_error {
+                        tracing::warn!(
+                            "Failed to send the catalog after a dynamic track was established: {e}"
+                        );
+                    }
+                }
+                tracing::info!(
+                    "Established a dynamic track: request_id={request_id}, track={}",
+                    String::from_utf8_lossy(
+                        context
+                            .dynamic_tracks
+                            .iter()
+                            .find(|track| track.request_id == request_id)
+                            .map(|track| track.track_name.as_slice())
+                            .unwrap_or_default()
+                    ),
+                );
+            }
             Ok(false)
         }
         SessionEvent::RequestErrorReceived {
@@ -562,6 +754,24 @@ pub(super) async fn handle_publisher_session_event(
                     pending.request_id,
                     reason.as_str(),
                 );
+            }
+            let mut released_aliases = Vec::new();
+            context.dynamic_tracks.retain(|track| {
+                let remove =
+                    track.request_id == request_id && track.state == DynamicTrackState::Pending;
+                if remove {
+                    track.task.abort();
+                    tracing::warn!(
+                        "Removed a pending dynamic track after REQUEST_ERROR: request_id={}, alias={}",
+                        track.request_id,
+                        track.alias
+                    );
+                    released_aliases.push(track.alias);
+                }
+                !remove
+            });
+            for alias in released_aliases {
+                context.track_aliases.release(alias);
             }
             for subscription in context.peer_subscriptions.iter_mut() {
                 if subscription.request_id == request_id {
@@ -763,10 +973,7 @@ async fn send_derived_publish(
     if already_sent {
         return Ok(());
     }
-    let alias = *context.next_peer_alias;
-    *context.next_peer_alias = alias
-        .checked_add(1)
-        .expect("peer track alias counter overflowed");
+    let alias = context.track_aliases.allocate();
     let mut parameters = context
         .subscribe_tracks_state
         .requests
@@ -806,8 +1013,10 @@ async fn send_derived_publish(
                 .push(PeerSubscription {
                     request_id,
                     track,
+                    dynamic_track_name: None,
                     alias,
                     writer: None,
+                    dynamic_writer_group: None,
                     audio_config_sent: false,
                     ended: false,
                 });
@@ -853,7 +1062,7 @@ pub(super) async fn handle_notable_event(
         locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
         peer_subscriptions: &mut *state.peer_subscriptions,
         subscribe_tracks_state: &mut *state.subscribe_tracks_state,
-        next_peer_alias: &mut *state.next_peer_alias,
+        track_aliases: &mut *state.track_aliases,
         gop_tracker: &mut *state.gop_tracker,
         session_ended: &mut *state.session_ended,
         media_cache: &mut *state.media_cache,
@@ -875,6 +1084,7 @@ pub(super) async fn handle_notable_event(
         client: &mut *state.client,
         migration_rx: &mut *state.migration_rx,
         audio_config_sent: &mut *state.audio_config_sent,
+        dynamic_tracks: &mut *state.dynamic_tracks,
     };
     let context = &mut context;
     // 分岐本体を async ブロックに閉じ込め、`?` が `run` を抜けないようにする。
@@ -940,6 +1150,485 @@ pub(super) async fn handle_notable_event(
     Ok(LoopFlow::Continue)
 }
 
+/// 接続中の Track 追加・終了コマンドを処理する
+pub(super) async fn handle_track_command(
+    state: &mut PublisherPipelineState<'_>,
+    command: TrackCommand,
+) -> Result<LoopFlow> {
+    match command {
+        TrackCommand::Add(spec) => {
+            let TrackSpec {
+                track_name,
+                track_properties,
+                mut msf_track,
+                delivery,
+                objects,
+            } = *spec;
+            if state
+                .dynamic_tracks
+                .iter()
+                .any(|track| track.track_name == track_name)
+                || state.config.video_enabled && track_name == state.config.track_name.as_bytes()
+                || state.config.audio_enabled && track_name == AUDIO_TRACK_NAME.as_bytes()
+                || state.config.sap_timeline && track_name == SAP_TIMELINE_TRACK_NAME.as_bytes()
+                || track_name == MSF_CATALOG_TRACK_NAME
+            {
+                tracing::warn!(
+                    "Rejecting a duplicate dynamic track: track={}",
+                    String::from_utf8_lossy(&track_name),
+                );
+                return Ok(LoopFlow::Continue);
+            }
+            if track_name != msf_track.name.as_bytes() {
+                tracing::warn!(
+                    "Rejecting a dynamic track whose Track Name and catalog name differ: track={}, catalog_name={}",
+                    String::from_utf8_lossy(&track_name),
+                    msf_track.name,
+                );
+                return Ok(LoopFlow::Continue);
+            }
+            if track_name.is_empty()
+                || track_name.contains(&0)
+                || std::str::from_utf8(&track_name).is_err()
+                || msf_track.name.is_empty()
+                || msf_track.name.contains('\0')
+            {
+                tracing::warn!(
+                    "Rejecting a dynamic track with an invalid Track Name: track={}",
+                    String::from_utf8_lossy(&track_name),
+                );
+                return Ok(LoopFlow::Continue);
+            }
+            if msf_track.is_live && msf_track.track_duration.is_some() {
+                tracing::warn!(
+                    "Rejecting a dynamic track that declares both isLive=true and trackDuration: track={}",
+                    String::from_utf8_lossy(&track_name),
+                );
+                return Ok(LoopFlow::Continue);
+            }
+            let namespace_text = serialize_catalog_namespace(state.namespace)?;
+            if let Some(namespace) = &msf_track.namespace {
+                if namespace != &namespace_text {
+                    tracing::warn!(
+                        "Rejecting a dynamic track whose catalog namespace differs from the publisher namespace: track={}, namespace={namespace}, expected={namespace_text}",
+                        String::from_utf8_lossy(&track_name),
+                    );
+                    return Ok(LoopFlow::Continue);
+                }
+            } else {
+                msf_track.namespace = Some(namespace_text);
+            }
+            for dependency in &msf_track.depends {
+                let MsfDependency::TrackName(dependency_name) = dependency else {
+                    continue;
+                };
+                let exists = state
+                    .dynamic_tracks
+                    .iter()
+                    .any(|track| track.track_name.as_slice() == dependency_name.as_bytes())
+                    || (state.config.video_enabled
+                        && dependency_name.as_str() == state.config.track_name.as_str())
+                    || (state.config.audio_enabled && dependency_name == AUDIO_TRACK_NAME)
+                    || (state.config.sap_timeline && dependency_name == SAP_TIMELINE_TRACK_NAME)
+                    || dependency_name == "catalog";
+                if !exists {
+                    tracing::warn!(
+                        "Rejecting a dynamic track with a missing dependency: track={}, dependency={dependency_name}",
+                        String::from_utf8_lossy(&track_name),
+                    );
+                    return Ok(LoopFlow::Continue);
+                }
+            }
+            let alias = state.track_aliases.allocate();
+            let generation = *state.next_dynamic_generation;
+            *state.next_dynamic_generation = generation
+                .checked_add(1)
+                .expect("dynamic track generation counter overflowed");
+            let result = state
+                .client
+                .send_publish_track(
+                    state.namespace.clone(),
+                    track_name.clone(),
+                    alias,
+                    MessageParameters::new(),
+                    track_properties,
+                )
+                .await;
+            match result {
+                Ok(request_id) => {
+                    tracing::info!(
+                        "Added a dynamic track: request_id={request_id}, track={}, alias={alias}",
+                        String::from_utf8_lossy(&track_name),
+                    );
+                    let tx = state.track_objects_tx.clone();
+                    let name = track_name.clone();
+                    let task = tokio::spawn(async move {
+                        let mut objects = objects;
+                        while let Some(object) = objects.recv().await {
+                            if tx.send((name.clone(), generation, object)).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    state.dynamic_tracks.push(DynamicTrack {
+                        track_name,
+                        request_id,
+                        alias,
+                        state: DynamicTrackState::Pending,
+                        msf_track,
+                        delivery,
+                        generation,
+                        task,
+                    });
+                }
+                Err(tokio_moq::error::SendPublishTrackError::SendRequest(e)) => {
+                    // PUBLISH を送出していないため、採番した alias を再利用できるように戻す
+                    state.track_aliases.release(alias);
+                    tracing::warn!(
+                        "Failed to send a dynamic track PUBLISH: track={}, error={e}",
+                        String::from_utf8_lossy(&track_name),
+                    );
+                }
+                Err(tokio_moq::error::SendPublishTrackError::Transport(e)) => {
+                    let error: Error = e.into();
+                    if is_peer_stream_reset(&error) {
+                        tracing::warn!(
+                            "The peer reset a dynamic track PUBLISH request stream: track={}",
+                            String::from_utf8_lossy(&track_name),
+                        );
+                    } else if is_transport_session_end(&error) {
+                        *state.session_ended = true;
+                        return Ok(LoopFlow::Break);
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        TrackCommand::End(track_name) => return end_dynamic_track(state, &track_name).await,
+    }
+    Ok(LoopFlow::Continue)
+}
+
+/// 動的 Track を終了し、各購読へ PUBLISH_DONE(TRACK_ENDED) を送る
+async fn end_dynamic_track(
+    state: &mut PublisherPipelineState<'_>,
+    track_name: &[u8],
+) -> Result<LoopFlow> {
+    let Some(index) = state
+        .dynamic_tracks
+        .iter()
+        .position(|track| track.track_name.as_slice() == track_name)
+    else {
+        tracing::warn!(
+            "Ignoring an end command for a track that is not dynamic: track={}",
+            String::from_utf8_lossy(track_name),
+        );
+        return Ok(LoopFlow::Continue);
+    };
+    let track = state.dynamic_tracks.remove(index);
+    track.task.abort();
+    let mut request_ids: Vec<u64> = state
+        .peer_subscriptions
+        .iter()
+        .filter(|peer| peer.dynamic_track_name.as_deref() == Some(track_name) && !peer.ended)
+        .map(|peer| peer.request_id)
+        .collect();
+    if !request_ids.contains(&track.request_id) {
+        request_ids.push(track.request_id);
+    }
+    for peer in state.peer_subscriptions.iter_mut() {
+        if peer.dynamic_track_name.as_deref() != Some(track_name) || peer.ended {
+            continue;
+        }
+        peer.ended = true;
+        if let Some(writer) = peer.writer.take()
+            && let Err(e) = writer
+                .finish(state.client.subscription_filter_start(peer.request_id))
+                .await
+        {
+            tracing::warn!(
+                "Failed to finish a dynamic track stream: request_id={}, {e}",
+                peer.request_id
+            );
+        }
+    }
+    for request_id in request_ids {
+        if let Err(e) = state
+            .client
+            .send_publish_done(request_id, PUBLISH_DONE_TRACK_ENDED, "")
+            .await
+        {
+            tracing::warn!(
+                "Failed to send PUBLISH_DONE for a dynamic track: request_id={request_id}, {e}"
+            );
+        }
+    }
+    state
+        .peer_subscriptions
+        .retain(|peer| peer.dynamic_track_name.as_deref() != Some(track_name));
+    // PUBLISH_DONE を送った alias は再利用しない
+    state.catalog.remove_dynamic_track(&track.track_name);
+    state.catalog.refresh_published_json(
+        &state.config.url.cat_tokens,
+        catalog_emsg_params(state.config),
+        state.config.sap_timeline,
+    )?;
+    let flow = if state.catalog.publication.can_republish() {
+        handle_catalog_republish(state).await?
+    } else {
+        LoopFlow::Continue
+    };
+    tracing::info!(
+        "Ended a dynamic track: track={}, request_id={}",
+        String::from_utf8_lossy(&track.track_name),
+        track.request_id,
+    );
+    Ok(flow)
+}
+
+/// 動的 Track の Object を PUBLISH 購読と受信 SUBSCRIBE の両方へ配送する
+pub(super) async fn handle_track_object(
+    state: &mut PublisherPipelineState<'_>,
+    track_name: &[u8],
+    generation: u64,
+    object: TrackObject,
+) -> Result<LoopFlow> {
+    let Some(track) = state
+        .dynamic_tracks
+        .iter()
+        .find(|track| track.track_name.as_slice() == track_name && track.generation == generation)
+    else {
+        return Ok(LoopFlow::Continue);
+    };
+    if track.state != DynamicTrackState::Established {
+        return Ok(LoopFlow::Continue);
+    }
+    let delivery = track.delivery;
+    let properties = object.properties.clone();
+    let properties_bytes = if properties.is_empty() {
+        None
+    } else {
+        match properties.encode() {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                tracing::warn!(
+                    "Skipping a dynamic track object with invalid properties: track={}, {e}",
+                    String::from_utf8_lossy(track_name),
+                );
+                return Ok(LoopFlow::Continue);
+            }
+        }
+    };
+    let request_ids: Vec<u64> = state
+        .peer_subscriptions
+        .iter()
+        .filter(|peer| peer.dynamic_track_name.as_deref() == Some(track_name) && !peer.ended)
+        .map(|peer| peer.request_id)
+        .collect();
+    let mut session_end = false;
+    'peers: for request_id in request_ids {
+        let start_location = state.client.subscription_filter_start(request_id);
+        let Some(peer) = state
+            .peer_subscriptions
+            .iter_mut()
+            .find(|peer| peer.request_id == request_id)
+        else {
+            continue;
+        };
+        match delivery {
+            TrackDelivery::Subgroup => {
+                if peer.dynamic_writer_group != Some(object.group_id) {
+                    if let Some(writer) = peer.writer.take()
+                        && let Err(e) = writer.finish(start_location).await
+                    {
+                        if is_peer_stream_reset(&e) {
+                            tracing::warn!(
+                                "The peer reset a dynamic track stream: request_id={request_id}, {e}"
+                            );
+                            peer.ended = true;
+                            peer.dynamic_writer_group = None;
+                            continue;
+                        }
+                        if is_transport_session_end(&e) {
+                            peer.ended = true;
+                            session_end = true;
+                            break 'peers;
+                        }
+                        tracing::warn!(
+                            "Failed to finish a dynamic track stream; ending the subscription: request_id={request_id}, {e}"
+                        );
+                        peer.ended = true;
+                        peer.dynamic_writer_group = None;
+                        continue;
+                    }
+                    match SubgroupWriter::new(
+                        state.handle,
+                        state.data_plane,
+                        peer.request_id,
+                        peer.alias,
+                        object.group_id,
+                        SubgroupIdMode::Zero,
+                        0,
+                        DEFAULT_PUBLISHER_PRIORITY,
+                        true,
+                        start_location,
+                    )
+                    .await
+                    {
+                        Ok(writer) => {
+                            peer.writer = Some(writer);
+                            peer.dynamic_writer_group = Some(object.group_id);
+                        }
+                        Err(e) => {
+                            if is_peer_stream_reset(&e) {
+                                tracing::warn!(
+                                    "The peer reset a dynamic track stream: request_id={request_id}, {e}"
+                                );
+                                peer.ended = true;
+                                peer.dynamic_writer_group = None;
+                                continue;
+                            }
+                            if is_transport_session_end(&e) {
+                                peer.ended = true;
+                                session_end = true;
+                                break 'peers;
+                            }
+                            tracing::warn!(
+                                "Failed to open a dynamic track stream; ending the subscription: request_id={request_id}, {e}"
+                            );
+                            peer.ended = true;
+                            peer.dynamic_writer_group = None;
+                            continue;
+                        }
+                    }
+                }
+                let Some(writer) = peer.writer.as_mut() else {
+                    continue;
+                };
+                if let Err(e) = writer
+                    .write_object_at(object.object_id, &object.payload, &properties)
+                    .await
+                {
+                    if is_peer_stream_reset(&e) {
+                        tracing::warn!(
+                            "The peer reset a dynamic track stream: request_id={request_id}, {e}"
+                        );
+                        peer.writer = None;
+                        peer.dynamic_writer_group = None;
+                        peer.ended = true;
+                        continue;
+                    }
+                    if is_transport_session_end(&e) {
+                        peer.ended = true;
+                        session_end = true;
+                        break 'peers;
+                    }
+                    tracing::warn!(
+                        "Failed to write a dynamic track object; ending the subscription: request_id={request_id}, {e}"
+                    );
+                    peer.writer = None;
+                    peer.dynamic_writer_group = None;
+                    peer.ended = true;
+                    continue;
+                }
+            }
+            TrackDelivery::Datagram => {
+                let outcome = match state.data_plane.send_object_datagram(
+                    peer.request_id,
+                    object.group_id,
+                    object.object_id,
+                    properties_bytes.clone(),
+                    None,
+                    false,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        let error: Error = e.into();
+                        if is_peer_stream_reset(&error) {
+                            tracing::warn!(
+                                "The peer reset a dynamic track datagram path: request_id={request_id}, {error}"
+                            );
+                            peer.ended = true;
+                            continue;
+                        }
+                        if is_transport_session_end(&error) {
+                            peer.ended = true;
+                            session_end = true;
+                            break 'peers;
+                        }
+                        tracing::warn!(
+                            "Failed to send a dynamic track datagram; ending the subscription: request_id={request_id}, {error}"
+                        );
+                        peer.ended = true;
+                        continue;
+                    }
+                };
+                if outcome == ObjectFilterOutcome::Skip {
+                    continue;
+                }
+                let datagram = ObjectDatagram {
+                    track_alias: peer.alias,
+                    group_id: object.group_id,
+                    object_id: object.object_id,
+                    publisher_priority: Some(DEFAULT_PUBLISHER_PRIORITY),
+                    properties_data: properties_bytes.clone(),
+                    end_of_group: false,
+                    status: None,
+                };
+                let header = match datagram.encode() {
+                    Ok(header) => header,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Skipping a dynamic track datagram with invalid encoding: track={}, {e}",
+                            String::from_utf8_lossy(track_name),
+                        );
+                        continue;
+                    }
+                };
+                let mut buf = Vec::new();
+                buf.extend_from_slice(&header);
+                buf.extend_from_slice(&object.payload);
+                if let Err(e) = crate::datagram_writer::check_datagram_size(
+                    buf.len(),
+                    state.config.datagram_max_size,
+                ) {
+                    tracing::warn!(
+                        "Skipping an oversized dynamic track datagram: track={}, {e}",
+                        String::from_utf8_lossy(track_name),
+                    );
+                    continue;
+                }
+                if let Err(e) = state.handle.send_datagram(&buf).await {
+                    let error: Error = e.into();
+                    if is_peer_stream_reset(&error) {
+                        tracing::warn!(
+                            "The peer reset a dynamic track datagram: request_id={request_id}, {error}"
+                        );
+                        peer.ended = true;
+                        continue;
+                    }
+                    if is_transport_session_end(&error) {
+                        peer.ended = true;
+                        session_end = true;
+                        break 'peers;
+                    }
+                    tracing::warn!(
+                        "Failed to send a dynamic track datagram; ending the subscription: request_id={request_id}, {error}"
+                    );
+                    peer.ended = true;
+                    continue;
+                }
+            }
+        }
+    }
+    if session_end {
+        *state.session_ended = true;
+        return Ok(LoopFlow::Break);
+    }
+    Ok(LoopFlow::Continue)
+}
+
 pub(super) async fn run_publisher_loop(mut state: PublisherPipelineState<'_>) -> Result<()> {
     'main: loop {
         // cmaf のカタログ確定と、公開後に保持 sample を送る処理を先に進める。初回送出が
@@ -982,6 +1671,18 @@ pub(super) async fn run_publisher_loop(mut state: PublisherPipelineState<'_>) ->
                     Ok(LoopFlow::Continue) => {}
                     Ok(LoopFlow::Break) => break 'main,
                     Err(e) => return Err(e),
+                }
+            }
+            Some(command) = state.track_commands.recv() => {
+                match handle_track_command(&mut state, command).await? {
+                    LoopFlow::Continue => {}
+                    LoopFlow::Break => break 'main,
+                }
+            }
+            Some((track_name, generation, object)) = state.track_objects_rx.recv() => {
+                match handle_track_object(&mut state, &track_name, generation, object).await? {
+                    LoopFlow::Continue => {}
+                    LoopFlow::Break => break 'main,
                 }
             }
             wt_state = wait_wt_session_change(&mut *state.wt_session_state_rx) => {

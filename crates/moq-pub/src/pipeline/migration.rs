@@ -402,6 +402,8 @@ pub(super) struct MigrationResultContext<'a> {
         tokio::sync::oneshot::Receiver<std::result::Result<MigratedSession, String>>,
     >,
     pub(super) audio_config_sent: &'a mut bool,
+    pub(super) dynamic_tracks: &'a mut Vec<DynamicTrack>,
+    pub(super) track_aliases: &'a mut TrackAliasAllocator,
 }
 
 /// バックグラウンドの session 移行の結果を処理する
@@ -442,6 +444,8 @@ pub(super) async fn handle_migration_outcome(
         client: &mut *state.client,
         migration_rx: &mut *state.migration_rx,
         audio_config_sent: &mut *state.audio_config_sent,
+        dynamic_tracks: &mut *state.dynamic_tracks,
+        track_aliases: &mut *state.track_aliases,
     };
     match migration_outcome {
         Some(Ok(migrated)) => {
@@ -630,7 +634,7 @@ pub(super) fn replace_with_migrated_session(
     if context.catalog.publication.can_republish()
         && cat_tokens_changed(&context.config.url.cat_tokens, &url.cat_tokens)
     {
-        match context.catalog.context.json_with_emsg_and_sap_timeline(
+        match context.catalog.json_with_emsg_and_sap_timeline(
             &url.cat_tokens,
             catalog_emsg_params(context.config),
             context.config.sap_timeline,
@@ -710,6 +714,10 @@ pub(super) async fn finish_old_session_after_replacement(
             .iter()
             .map(|peer| peer.request_id),
     );
+    // 動的 Track は移行せず、旧 session で PUBLISH_DONE(GOING_AWAY) を送って終了する
+    peer_request_ids.extend(context.dynamic_tracks.iter().map(|track| track.request_id));
+    peer_request_ids.sort_unstable();
+    peer_request_ids.dedup();
     // 旧 session の終了は main ループを止めないよう別タスクに任せる。
     // JoinHandle は run の終了時に打ち切るため保持する
     let closer = spawn_old_session_close(
@@ -741,6 +749,18 @@ pub(super) async fn finish_old_session_after_replacement(
     // 受信 SUBSCRIBE の購読は旧 session の PUBLISH_DONE で終端したため、新 session では送出
     // しない (移行後に再確立しない。購読者が必要なら再度 SUBSCRIBE する)
     context.peer_subscriptions.clear();
+    for track in context.dynamic_tracks.drain(..) {
+        track.task.abort();
+        context.track_aliases.release(track.alias);
+        context.catalog.remove_dynamic_track(&track.track_name);
+    }
+    if let Err(e) = context.catalog.refresh_published_json(
+        &context.config.url.cat_tokens,
+        catalog_emsg_params(context.config),
+        context.config.sap_timeline,
+    ) {
+        tracing::warn!("Failed to rebuild the catalog after removing dynamic tracks: {e}");
+    }
     // SUBSCRIBE_TRACKS の要求と PUBLISH_OK 待ちの派生 PUBLISH も旧 session のものなので
     // 破棄する。新 session の Request ID は再採番されるため、残すと別の要求と衝突する
     context.subscribe_tracks_state.requests.clear();

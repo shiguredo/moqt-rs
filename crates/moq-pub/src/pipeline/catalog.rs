@@ -361,6 +361,8 @@ pub(super) struct CatalogState {
     pub(super) context: CatalogContext,
     /// 公開状態
     pub(super) publication: CatalogPublication,
+    /// 接続中に追加された Track の定義
+    pub(super) dynamic_tracks: Vec<MsfTrack>,
 }
 
 impl CatalogState {
@@ -369,12 +371,69 @@ impl CatalogState {
         Self {
             context,
             publication: CatalogPublication::deferred(),
+            dynamic_tracks: Vec::new(),
         }
     }
 
     /// 送信できるカタログ JSON
     pub(super) fn json(&self) -> Option<&[u8]> {
         self.publication.json()
+    }
+
+    /// 動的 Track を catalog に追加する
+    pub(super) fn add_dynamic_track(&mut self, track: MsfTrack) {
+        if let Some(existing) = self
+            .dynamic_tracks
+            .iter_mut()
+            .find(|existing| existing.name == track.name)
+        {
+            *existing = track;
+        } else {
+            self.dynamic_tracks.push(track);
+        }
+    }
+
+    /// 動的 Track を catalog から削除する
+    pub(super) fn remove_dynamic_track(&mut self, track_name: &[u8]) {
+        self.dynamic_tracks
+            .retain(|track| track.name.as_bytes() != track_name);
+    }
+
+    /// 現在の固定 Track と動的 Track から公開中のカタログ JSON を作り直す
+    pub(super) fn refresh_published_json(
+        &mut self,
+        cat_tokens: &[Vec<u8>],
+        emsg: Option<CatalogEmsgParams<'_>>,
+        sap_timeline: bool,
+    ) -> Result<()> {
+        let json = self.json_with_emsg_and_sap_timeline(cat_tokens, emsg, sap_timeline)?;
+        if let Some(published) = self.publication.published.as_mut() {
+            published.json = json;
+        }
+        Ok(())
+    }
+
+    /// 固定 Track と動的 Track を含むカタログ JSON を組み立てる
+    pub(super) fn json_with_emsg_and_sap_timeline(
+        &self,
+        cat_tokens: &[Vec<u8>],
+        emsg: Option<CatalogEmsgParams<'_>>,
+        sap_timeline: bool,
+    ) -> Result<Vec<u8>> {
+        let fixed = self
+            .context
+            .json_with_emsg_and_sap_timeline(cat_tokens, emsg, sap_timeline)?;
+        if self.dynamic_tracks.is_empty() {
+            return Ok(fixed);
+        }
+        let document = MsfCatalogDocument::decode(&fixed, MsfCompression::None)?;
+        let MsfCatalogDocument::Full(mut catalog) = document else {
+            return Err(Error::Other(
+                "fixed catalog was not a full catalog document".to_string(),
+            ));
+        };
+        catalog.tracks.extend(self.dynamic_tracks.clone());
+        Ok(MsfCatalogDocument::Full(catalog).encode(MsfCompression::None)?)
     }
 }
 
@@ -903,6 +962,7 @@ pub(super) async fn prepare_catalog(
     Ok(CatalogState {
         context: catalog_context,
         publication: CatalogPublication::initial(catalog_group_id, catalog_json, catalog_location),
+        dynamic_tracks: Vec::new(),
     })
 }
 

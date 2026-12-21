@@ -14,15 +14,15 @@
 //! `test-support` feature で他クレートへ公開するのは、example の公開 API だけを使った検証に
 //! 必要な API である (接続確立、request stream の受理と応答、peer 起点 request stream への
 //! 送信、応答の読み出し、uni data stream の内容と終端の読み出し、request stream GOAWAY /
-//! PUBLISH_DONE の送信、peer 起点 request stream の reset と追加メッセージの送信、datagram の
-//! 送信、終了コードの観測など)。次の能力はこの crate のテストからのみ使う
+//! PUBLISH_DONE の送信、peer 起点 request stream の reset と追加メッセージの送信、client 起点
+//! request stream の受理と FIN / RESET_STREAM / STOP_SENDING による終端、datagram の送受信、
+//! 終了コードの観測など)。次の能力はこの crate のテストからのみ使う
 //! (`#[cfg(test)] pub(crate)`)。
 //!
 //! - SETUP の差し替え (`send_setup` / `send_control_stream_head` / `finish_control_stream`)
 //! - 確立済み control stream への追加 control message の送信 (`send_control_message`)
-//! - request stream の FIN (`finish_request_stream`)、FETCH_OK の応答書き出し
+//! - peer 起点 request stream の FIN (`finish_request_stream`)、FETCH_OK の応答書き出し
 //!   (`send_fetch_ok`)、Session の状態取得 (`session_state`)
-//! - datagram の受信 (`recv_datagrams`)
 //! - QMux 接続のテストサーバー (`QmuxTestPeerServer`) と QMux の close 観測
 //!   (`wait_qmux_closed`)
 //! - peer が受信した STOP_SENDING の観測 (`recv_stop_sending`)
@@ -515,8 +515,7 @@ impl TestPeer {
     /// datagram を 1 つ以上受信する
     ///
     /// 1 件届くまで待ち、到着済みをまとめて返す (`StreamHandle::recv_datagrams` と同じ契約)。
-    #[cfg(test)]
-    pub(crate) async fn recv_datagrams(&self) -> Result<Vec<Vec<u8>>> {
+    pub async fn recv_datagrams(&self) -> Result<Vec<Vec<u8>>> {
         self.handle.recv_datagrams().await
     }
 
@@ -693,6 +692,21 @@ impl TestPeer {
                 TransportError::Internal(format!("accepted request not found: {request_id}"))
             })?;
         request.reader.stop_sending(error_code).await
+    }
+
+    /// 受理した request stream の送信方向を FIN で終端する
+    ///
+    /// client が開いた request stream の送信方向を peer が FIN で閉じる経路をテストする。
+    /// `request_id` は [`Self::recv_request_start`] で受理した request のものである。
+    pub async fn finish_accepted_request(&mut self, request_id: u64) -> Result<()> {
+        let request = self
+            .accepted_requests
+            .iter_mut()
+            .find(|request| request.request_id == request_id)
+            .ok_or_else(|| {
+                TransportError::Internal(format!("accepted request not found: {request_id}"))
+            })?;
+        request.send.finish().await
     }
 
     /// 受理した request stream の送信方向を RESET_STREAM で終端する

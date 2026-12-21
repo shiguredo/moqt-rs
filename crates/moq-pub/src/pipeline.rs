@@ -53,10 +53,12 @@ use shiguredo_moqt::{
     msf::CmsfContentProtection,
     msf::CmsfSapTypeRecord,
     msf::MSF_CATALOG_TRACK_NAME,
+    msf::MsfCatalogDocument,
     msf::MsfCompression,
     msf::MsfDependency,
     msf::MsfEventTimeline,
     msf::MsfPackaging,
+    msf::MsfTrack,
     msf::StreamMapping,
     msf::encode_event_timeline,
     msf::serialize_catalog_namespace,
@@ -208,6 +210,94 @@ pub(crate) enum AudioInput {
     Locmaf(LocmafInput),
 }
 
+/// 動的 Track の Object 配送方式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackDelivery {
+    /// Subgroup stream で送る
+    Subgroup,
+    /// Object Datagram で送る
+    Datagram,
+}
+
+/// アプリが供給する動的 Track の Object
+pub struct TrackObject {
+    /// Group ID
+    pub group_id: u64,
+    /// Object ID
+    pub object_id: u64,
+    /// Object の payload
+    pub payload: Vec<u8>,
+    /// Object Properties
+    pub properties: LocProperties,
+}
+
+/// 接続中に追加する Track の指定
+pub struct TrackSpec {
+    /// Track Name
+    pub track_name: Vec<u8>,
+    /// PUBLISH に載せる Track Properties
+    pub track_properties: TrackProperties,
+    /// catalog に載せる Track 定義
+    pub msf_track: MsfTrack,
+    /// Object の配送方式
+    pub delivery: TrackDelivery,
+    /// アプリが供給する Object の受信口
+    pub objects: tokio::sync::mpsc::Receiver<TrackObject>,
+}
+
+/// パイプラインへ送る Track 制御コマンド
+pub enum TrackCommand {
+    /// Track を追加する
+    Add(Box<TrackSpec>),
+    /// 動的 Track を終了する (Track Name)
+    End(Vec<u8>),
+}
+
+/// セッション内の Track Alias を採番する allocator
+///
+/// 固定 Track の alias (0〜3) の次から採番し、解放された alias を再利用する。
+/// 動的 Track の PUBLISH、受信 SUBSCRIBE の SUBSCRIBE_OK、SUBSCRIBE_TRACKS 由来の
+/// PUBLISH で 1 つを共有し、同時に存在する異なる Track で alias が重複しないようにする
+/// (draft-ietf-moq-transport-23 §3.1.3 (Track Alias))。
+pub(super) struct TrackAliasAllocator {
+    /// まだ一度も使っていない次の alias
+    next: u64,
+    /// 解放されて再利用を待つ alias
+    released: Vec<u64>,
+}
+
+impl TrackAliasAllocator {
+    /// 指定した alias から採番を始める allocator を作る
+    pub(super) fn new(next: u64) -> Self {
+        Self {
+            next,
+            released: Vec::new(),
+        }
+    }
+
+    /// 未使用の alias を 1 つ採番する
+    pub(super) fn allocate(&mut self) -> u64 {
+        if let Some(alias) = self.released.pop() {
+            return alias;
+        }
+        let alias = self.next;
+        self.next = alias
+            .checked_add(1)
+            .expect("track alias counter overflowed");
+        alias
+    }
+
+    /// 使わなくなった alias を再利用できるようにする
+    ///
+    /// 呼び出し側は、その alias を使っていた購読がセッションから終端済みであることを
+    /// 確認してから呼ぶこと。二重解放は同じ alias を重複して保持しないよう無視する。
+    pub(super) fn release(&mut self, alias: u64) {
+        if !self.released.contains(&alias) {
+            self.released.push(alias);
+        }
+    }
+}
+
 /// カタログトラックの Track Alias
 const CATALOG_TRACK_ALIAS: u64 = 0;
 
@@ -226,6 +316,9 @@ const DEFAULT_PUBLISHER_PRIORITY: u8 = 128;
 /// PUBLISH_DONE の Status Code: GOING_AWAY (draft-ietf-moq-transport-23 §16.12.3 (PUBLISH_DONE Codes))
 /// シャットダウン時は GOAWAY 送出に先立ち各 subscription を GOING_AWAY で終了する。
 const PUBLISH_DONE_GOING_AWAY: u64 = 0x4;
+
+/// PUBLISH_DONE の Status Code: TRACK_ENDED (draft-ietf-moq-transport-23 §16.12.3 (PUBLISH_DONE Codes))
+const PUBLISH_DONE_TRACK_ENDED: u64 = 0x2;
 
 /// 音声サンプリングレート (Hz)
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -341,7 +434,7 @@ struct PublisherPipelineState<'a> {
     video_object_id: &'a mut u64,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     subscribe_tracks_state: &'a mut SubscribeTracksState,
-    next_peer_alias: &'a mut u64,
+    track_aliases: &'a mut TrackAliasAllocator,
     gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,
     audio_pcm_buf: &'a mut Vec<i16>,
@@ -380,6 +473,11 @@ struct PublisherPipelineState<'a> {
     data_plane: &'a mut DataPlaneHandle,
     client: &'a mut MoqtClient,
     audio_config_sent: &'a mut bool,
+    track_commands: &'a mut mpsc::Receiver<TrackCommand>,
+    dynamic_tracks: &'a mut Vec<DynamicTrack>,
+    track_objects_tx: &'a mut mpsc::Sender<(Vec<u8>, u64, TrackObject)>,
+    track_objects_rx: &'a mut mpsc::Receiver<(Vec<u8>, u64, TrackObject)>,
+    next_dynamic_generation: &'a mut u64,
 }
 
 /// moq-pub のデータループを回す
@@ -404,7 +502,7 @@ struct NextEventContext<'a> {
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
     subscribe_tracks_state: &'a mut SubscribeTracksState,
-    next_peer_alias: &'a mut u64,
+    track_aliases: &'a mut TrackAliasAllocator,
     gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,
     media_cache: &'a mut MediaCache,
@@ -428,6 +526,7 @@ struct NextEventContext<'a> {
         tokio::sync::oneshot::Receiver<std::result::Result<MigratedSession, String>>,
     >,
     audio_config_sent: &'a mut bool,
+    dynamic_tracks: &'a mut Vec<DynamicTrack>,
 }
 
 /// MOQT publisher パイプラインを起動し、終了まで駆動する
@@ -443,6 +542,7 @@ pub async fn run(
     mut config: Config,
     task_monitor: tokio_metrics::TaskMonitor,
     shutdown_monitor: tokio_utils::ShutdownMonitor,
+    track_commands: tokio::sync::mpsc::Receiver<TrackCommand>,
 ) -> Result<()> {
     // `--clear-key` と packaging / コーデックの整合は、ファイルを開く前に確かめる
     validate_clear_key_config(&config)?;
@@ -502,6 +602,7 @@ pub async fn run(
         input_tasks,
         locmaf_track_defaults,
         locmaf_audio_track_defaults,
+        track_commands,
     )?;
     run_publisher_loop(setup.pipeline_state()).await?;
     finish_publisher(setup.finish_context()).await

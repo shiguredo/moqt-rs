@@ -84,7 +84,7 @@ pub(super) fn subscribe_ok_properties(
         PublishedTrack::Video => video_publish_properties(video_passthrough, cache_duration_ms),
         PublishedTrack::Audio => cache_duration_properties(cache_duration_ms),
         PublishedTrack::SapTimeline => cache_duration_properties(cache_duration_ms),
-        PublishedTrack::Catalog => TrackProperties::new(),
+        PublishedTrack::Catalog | PublishedTrack::Dynamic => TrackProperties::new(),
     }
 }
 

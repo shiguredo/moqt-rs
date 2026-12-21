@@ -113,6 +113,22 @@ impl SubgroupWriteState {
         }
     }
 
+    /// 次に送る Object ID を、アプリが採番した値へ進める
+    ///
+    /// 動的 Track のようにアプリが Object ID を採番する経路で、連続しない Object ID を
+    /// 送るときに使う。欠番の Object はフィルタによる省略ではないため
+    /// `max_skipped_location` を更新せず、`object_id` を次の送信位置にする。
+    /// `object_id` が現在の送信位置より小さい場合は順序が戻るため拒否する。
+    pub fn advance_to(&mut self, object_id: u64) -> Result<(), MessageError> {
+        if object_id < self.next_object_id {
+            return Err(MessageError::ProtocolViolation(
+                "subgroup object ID must not go backwards",
+            ));
+        }
+        self.next_object_id = object_id;
+        Ok(())
+    }
+
     /// フィルタ不通過の Object を記録して次の ID へ進める
     ///
     /// 省略の理由 (PAUSED=1 / Location Filter / Range Filter) は区別しない。
@@ -507,6 +523,41 @@ mod tests {
             Some(true)
         );
         assert_eq!(state.termination(None), SubgroupTermination::Fin);
+    }
+
+    // アプリが採番した Object ID の欠番は、フィルタによる省略として記録しない
+    //
+    // 動的 Track の Object ID はアプリが決めるため、存在しない Object ID を挟んで
+    // 次の Object を送れる必要がある。欠番を `on_skip` で埋めると終端が RESET になり、
+    // 欠番が配送対象だったと誤認させる
+    #[test]
+    fn advance_to_skips_missing_object_ids_without_marking_skipped() {
+        let mut state = SubgroupWriteState::new(7, 5, None);
+        state
+            .advance_to(5)
+            .expect("現在の Object ID への前進は成功すること");
+        assert_eq!(
+            state.on_pass().expect("Object ID を進められること"),
+            Some(true)
+        );
+        state
+            .advance_to(7)
+            .expect("欠番を挟んで次の Object ID へ進めること");
+        assert_eq!(state.current_object_id(), 7);
+        assert_eq!(state.current_object_id_delta(), 1);
+        assert_eq!(state.on_pass().expect("Object ID を進められること"), None);
+        assert_eq!(state.termination(None), SubgroupTermination::Fin);
+    }
+
+    // 戻る Object ID への前進は拒否すること
+    #[test]
+    fn advance_to_rejects_backwards_object_id() {
+        let mut state = SubgroupWriteState::new(7, 5, None);
+        state.on_pass().expect("Object ID を進められること");
+        assert!(
+            state.advance_to(4).is_err(),
+            "現在の送信位置より小さい Object ID は拒否すること"
+        );
     }
 
     // FIN の場合は Stream Reset Error Code を持たず、RESET の場合は CANCELLED を持つ

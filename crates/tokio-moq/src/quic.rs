@@ -145,6 +145,12 @@ impl From<tobi_quic::Error> for QuicError {
                 error_code,
                 reliable_size,
             },
+            // 送信側が既に終端済み (peer の STOP_SENDING で RESET_STREAM を送った後に
+            // GC された場合など) の追加送信は、該当ストリームだけの終端として扱う。
+            // 接続終了ではないためセッションを閉じず、peer の停止として上位へ伝える
+            tobi_quic::Error::Stream(tobi_quic::StreamError::FinishedSending) => {
+                Self::Stopped { error_code: 0 }
+            }
             tobi_quic::Error::Connection(reason) => connection_lost(reason),
             tobi_quic::Error::Stream(tobi_quic::StreamError::ConnectionLost(reason)) => {
                 connection_lost(reason)

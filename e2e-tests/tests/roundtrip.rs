@@ -1626,10 +1626,12 @@ fn assert_recording_keeps_ciphertext(recorded: &RecordedFmp4, reference: &Record
 /// publisher のパイプラインを起動する
 fn spawn_publisher(config: moq_pub::cli::Config) -> Publisher {
     let shutdown = ShutdownController::new();
+    let (_track_commands_tx, track_commands_rx) = tokio::sync::mpsc::channel(16);
     let task = tokio::spawn(moq_pub::pipeline::run(
         config,
         tokio_metrics::TaskMonitor::new(),
         shutdown.subscribe(),
+        track_commands_rx,
     ));
     Publisher {
         shutdown,
