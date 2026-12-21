@@ -22,6 +22,10 @@ mod cbor;
 #[path = "test_c4m/cose.rs"]
 mod cose;
 
+#[cfg(feature = "aws-lc-rs")]
+#[path = "test_c4m/crypto.rs"]
+mod crypto;
+
 #[path = "test_c4m/cat.rs"]
 mod cat;
 

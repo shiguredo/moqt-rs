@@ -1479,7 +1479,7 @@ impl CatToken {
     /// 検証するのは署名だけであり、`catreplay` の接続束縛も `cti` / `exp` の必須条件も
     /// 検証しない。bearer トークンの接続束縛まで含めた検証には
     /// [`CatToken::verify_bearer`] を使うこと。
-    pub fn verify<C: CoseCrypto>(&self, crypto: &C, key: &CoseKey) -> Result<(), CatError> {
+    pub fn verify(&self, crypto: &dyn CoseCrypto, key: &CoseKey) -> Result<(), CatError> {
         self.verify_with(crypto, key, &VerifyOptions::default())
     }
 
@@ -1491,9 +1491,9 @@ impl CatToken {
     /// 検証するのは署名だけであり、`catreplay` の接続束縛も `cti` / `exp` の必須条件も
     /// 検証しない。bearer トークンの接続束縛まで含めた検証には
     /// [`CatToken::verify_bearer`] を使うこと。
-    pub fn verify_with<C: CoseCrypto>(
+    pub fn verify_with(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         key: &CoseKey,
         options: &VerifyOptions<'_>,
     ) -> Result<(), CatError> {
@@ -1550,9 +1550,9 @@ impl CatToken {
     ///
     /// [`CatClaims::validate`] はクレームだけを見る stateless な検証であり、単独では
     /// 接続束縛を保証しない。bearer トークンの検証にはこの入口を使うこと。
-    pub fn verify_bearer<C: CoseCrypto>(
+    pub fn verify_bearer(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         key: &CoseKey,
         options: &BearerVerificationOptions<'_>,
         cache: &mut BearerReplayCache,
@@ -1775,9 +1775,9 @@ impl CatTokenBuilder {
     /// 旧ドラフト付録 A のベクタは -4 を使うが、IANA の COSE Algorithms レジストリでは
     /// -4 は A192KW であり発行には使わない (検証は
     /// [`super::cose::C4M_DRAFT_HMAC_SHA256_ALGORITHM_ID`] も HMAC-SHA256 として受理する)。
-    pub fn build_compact<C: CoseCrypto>(
+    pub fn build_compact(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         key: &CoseKey,
     ) -> Result<String, CatError> {
         let algorithm = self.signing_algorithm(key)?;
@@ -1794,18 +1794,14 @@ impl CatTokenBuilder {
     ///
     /// draft-ietf-moq-c4m-02 の標準の直列化である。CWT タグ (61) と COSE タグ
     /// (17 / 18) を付与する。
-    pub fn build_cose<C: CoseCrypto>(
-        &self,
-        crypto: &C,
-        key: &CoseKey,
-    ) -> Result<Vec<u8>, CatError> {
+    pub fn build_cose(&self, crypto: &dyn CoseCrypto, key: &CoseKey) -> Result<Vec<u8>, CatError> {
         self.build_cose_with(crypto, key, &CoseEncodingOptions::default())
     }
 
     /// タグの付与を指定して COSE 形式のトークンを発行する
-    pub fn build_cose_with<C: CoseCrypto>(
+    pub fn build_cose_with(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         key: &CoseKey,
         options: &CoseEncodingOptions,
     ) -> Result<Vec<u8>, CatError> {

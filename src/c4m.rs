@@ -8,7 +8,7 @@
 //!
 //! - [`cbor`](crate::c4m::cbor): CBOR のコーデック
 //! - [`cose`](crate::c4m::cose): COSE の構造とアルゴリズム定義
-//! - [`crypto`](crate::c4m::crypto): 署名 / 検証を抽象化する trait と鍵表現
+//! - [`crypto`](crate::c4m::crypto): 署名 / 検証を抽象化する trait と鍵表現 (aws-lc-rs 実装は optional feature)
 //! - [`cat`](crate::c4m::cat): CAT のクレームとトークンの発行 / 検証
 //! - [`jwk`](crate::c4m::jwk): JWK (RFC 7517) と JWK サムプリント (RFC 7638)
 //! - [`jwt`](crate::c4m::jwt): JWS compact (RFC 7515) の JWT

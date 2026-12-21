@@ -2,9 +2,11 @@
 //!
 //! 既定ビルドでは trait と鍵表現だけを提供し、暗号実装を一切リンクしない。
 //! `aws-lc-rs` feature を有効にすると `aws_lc_rs::AwsLcRsCrypto` が使える。
+//! ESP32-P4 の暗号機能など別のバックエンドを使う場合は、[`CoseCrypto`] を実装した
+//! クレートを用意して差し替える。
 //!
 //! Sans I/O の方針に合わせて、このモジュールは乱数も時計も持たない。署名に必要な
-//! 乱数は実装側 (aws-lc-rs) が内部で取得する。
+//! 乱数は実装側 (バックエンド) が内部で取得する。
 //!
 //! COSE_Key (RFC 9052 §7) の CBOR マップと [`CoseKey`] の相互変換、および
 //! RFC 9679 の COSE Key Thumbprint (SHA-256) の計算も扱う。
@@ -385,9 +387,9 @@ impl CoseKey {
     /// §4.4 で対称鍵のサムプリントも定義するが、proof の鍵束縛には公開鍵だけを使うため、
     /// 対称鍵は [`CryptoError::UnsupportedThumbprintKey`] で拒否する。座標 / 公開鍵の
     /// 長さが曲線と一致しない場合は [`CryptoError::InvalidKey`] を返す。
-    pub fn cose_key_thumbprint_sha256<C: CoseCrypto>(
+    pub fn cose_key_thumbprint_sha256(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
     ) -> Result<Vec<u8>, CryptoError> {
         let parameters = self.to_cose_key_map().map_err(|error| match error {
             CoseError::SymmetricKeyNotAllowed => CryptoError::UnsupportedThumbprintKey,
@@ -567,6 +569,8 @@ pub enum DigestAlgorithm {
 /// COSE / JWT の署名と検証を行う trait
 ///
 /// 実装は `aws-lc-rs` feature を有効にした `aws_lc_rs::AwsLcRsCrypto` を参照。
+/// CAT / COSE / DPoP / JWT / JWK の検証・発行 API は `&dyn CoseCrypto` を受け取るため、
+/// 外部のバックエンドも実行時に差し替えられる。
 pub trait CoseCrypto {
     /// メッセージに署名する
     ///
@@ -616,6 +620,8 @@ pub fn default_signing_algorithm(key: &CoseKey) -> Algorithm {
 pub enum CryptoError {
     /// 鍵の種別がアルゴリズムと一致しない
     UnsupportedKey,
+    /// バックエンドがアルゴリズムに対応していない
+    UnsupportedAlgorithm,
     /// 秘密鍵が必要な操作で秘密鍵が無い
     MissingPrivateKey,
     /// 鍵の長さや値が不正である
@@ -634,6 +640,9 @@ impl fmt::Display for CryptoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedKey => write!(f, "key type does not match the algorithm"),
+            Self::UnsupportedAlgorithm => {
+                write!(f, "algorithm is not supported by the crypto backend")
+            }
             Self::UnsupportedThumbprintKey => {
                 write!(f, "COSE Key type is not supported for thumbprint")
             }

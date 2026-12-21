@@ -230,7 +230,7 @@ impl Jwk {
     }
 
     /// JWK サムプリント (RFC 7638) の SHA-256 を計算する
-    pub fn thumbprint_sha256<C: CoseCrypto>(&self, crypto: &C) -> Result<Vec<u8>, JwkError> {
+    pub fn thumbprint_sha256(&self, crypto: &dyn CoseCrypto) -> Result<Vec<u8>, JwkError> {
         let canonical = self.canonical_json()?;
         crypto
             .digest(DigestAlgorithm::Sha256, canonical.as_bytes())

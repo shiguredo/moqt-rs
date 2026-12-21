@@ -512,7 +512,7 @@ impl DpopProof {
     }
 
     /// proof の署名を埋め込み JWK で検証する
-    pub fn verify_signature<C: CoseCrypto>(&self, crypto: &C) -> Result<(), DpopError> {
+    pub fn verify_signature(&self, crypto: &dyn CoseCrypto) -> Result<(), DpopError> {
         let key = self.header.jwk.to_cose_key()?;
         self.jws.verify(crypto, &key)?;
         Ok(())
@@ -529,9 +529,9 @@ impl DpopProof {
     ///
     /// kid から検証鍵を解決して PoP を検証することはこのライブラリでは行わない。
     /// 利用側が [`Confirmation::kid`] で kid を取り出して鍵を解決すること。
-    pub fn verify_key_binding<C: CoseCrypto>(
+    pub fn verify_key_binding(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         confirmation: &Confirmation,
         interpretation: ConfirmationKey3Interpretation,
     ) -> Result<(), DpopError> {
@@ -585,9 +585,9 @@ impl DpopProof {
     /// `ath` が proof に無い場合は何も行わない。一括検証 API
     /// ([`DpopProof::verify_against_token`]) はアクセストークンを渡すと `ath` の
     /// 存在と一致を必須にする。
-    pub fn verify_access_token_hash<C: CoseCrypto>(
+    pub fn verify_access_token_hash(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         access_token: &str,
     ) -> Result<(), DpopError> {
         self.verify_access_token_hash_bytes(crypto, access_token.as_bytes())
@@ -597,9 +597,9 @@ impl DpopProof {
     ///
     /// MOQT の AUTHORIZATION_TOKEN のように文字列ではないトークンに使う。`ath` が
     /// proof に無い場合は何も行わない。
-    pub fn verify_access_token_hash_bytes<C: CoseCrypto>(
+    pub fn verify_access_token_hash_bytes(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         access_token: &[u8],
     ) -> Result<(), DpopError> {
         let Some(expected) = &self.claims.access_token_hash else {
@@ -676,9 +676,9 @@ impl DpopProof {
     /// `ath` に使う。発行側が別の表現 (base64url など) をハッシュしている場合は
     /// [`DpopProof::verify_against_token`] にその表現を渡すこと。
     #[expect(clippy::too_many_arguments)]
-    pub fn verify_against_cat_token<C: CoseCrypto>(
+    pub fn verify_against_cat_token(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         token: &crate::c4m::cat::CatToken,
         action: MoqtAction,
         namespace: &TrackNamespace,
@@ -708,9 +708,9 @@ impl DpopProof {
     /// `jkt` として扱う場合は [`ConfirmationKey3Interpretation::C4mDraftJkt`] を渡す。
     /// それ以外の挙動は [`DpopProof::verify_against_cat_token`] と同じである。
     #[expect(clippy::too_many_arguments)]
-    pub fn verify_against_cat_token_with<C: CoseCrypto>(
+    pub fn verify_against_cat_token_with(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         token: &crate::c4m::cat::CatToken,
         action: MoqtAction,
         confirmation_key3: ConfirmationKey3Interpretation,
@@ -747,9 +747,9 @@ impl DpopProof {
     /// `replay_cache` が必須である。
     ///
     /// この API は proof 側だけを検証し、CAT の署名、クレーム、scope は検証しない。
-    pub fn verify_against_token<C: CoseCrypto>(
+    pub fn verify_against_token(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         request: &DpopVerification<'_>,
         replay_cache: Option<&mut DpopReplayCache>,
     ) -> Result<(), DpopError> {
@@ -1061,9 +1061,9 @@ impl DpopProofBuilder {
     ///
     /// `authorization_context` の `raw` にしか無い拡張フィールド (`parameters` など)
     /// は出力に含まれない。型付きの 5 つのフィールドだけが出力される。
-    pub fn build<C: CoseCrypto>(
+    pub fn build(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         key: &CoseKey,
         jwk: &Jwk,
     ) -> Result<String, DpopError> {
@@ -1525,7 +1525,7 @@ impl CwtDpopProof {
     /// 検証するのは proof 単独の署名だけであり、`cnf` の `ckt` / `jkt` との一致
     /// ([`CwtDpopProof::verify_key_binding`])、`ath` の照合、`iat` の鮮度、`cti` の
     /// replay 保護は行わない。
-    pub fn verify_signature<C: CoseCrypto>(&self, crypto: &C) -> Result<(), DpopError> {
+    pub fn verify_signature(&self, crypto: &dyn CoseCrypto) -> Result<(), DpopError> {
         crypto.verify(
             self.header.algorithm,
             &self.header.confirmation_key,
@@ -1556,9 +1556,9 @@ impl CwtDpopProof {
     ///
     /// proof の署名検証 ([`CwtDpopProof::verify_signature`]) は行わない。呼び出し側が
     /// 両方を検証すること。
-    pub fn verify_key_binding<C: CoseCrypto>(
+    pub fn verify_key_binding(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         confirmation: &Confirmation,
     ) -> Result<(), DpopError> {
         let expected_ckt = confirmation.ckt();
@@ -1695,9 +1695,9 @@ impl CwtDpopProof {
     /// `self` は [`CwtDpopProofCodec::decode`] で解析済みの proof であること。§4.3 の
     /// 条件 2 (COSE_Sign1 / `typ` = "dpop-proof+cwt" / 非対称 `alg`) は decode が
     /// 検査するため、この入口では再検査しない。
-    pub fn verify_against_cat_token<C: CoseCrypto>(
+    pub fn verify_against_cat_token(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         request: &CwtDpopVerification<'_>,
         cache: &mut CwtDpopReplayCache,
     ) -> Result<(), DpopError> {
@@ -1852,9 +1852,9 @@ impl CwtDpopProofCodec {
     ///
     /// 受信側の検証を意図的に失敗させる proof を組み立てる場合は
     /// [`CwtDpopProofCodec::build_unchecked`] を使う。
-    pub fn build<C: CoseCrypto>(
+    pub fn build(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         key: &CoseKey,
         claims: &CwtDpopProofClaims,
     ) -> Result<Vec<u8>, DpopError> {
@@ -1894,9 +1894,9 @@ impl CwtDpopProofCodec {
     ///
     /// `actx.type` と target の整合は検証しない。署名アルゴリズムと鍵の種別
     /// (対称鍵を拒否する) は本メソッドでも検証する。
-    pub fn build_unchecked<C: CoseCrypto>(
+    pub fn build_unchecked(
         &self,
-        crypto: &C,
+        crypto: &dyn CoseCrypto,
         key: &CoseKey,
         claims: &CwtDpopProofClaims,
     ) -> Result<Vec<u8>, DpopError> {

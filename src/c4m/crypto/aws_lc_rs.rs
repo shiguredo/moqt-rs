@@ -39,12 +39,12 @@ impl CoseCrypto for AwsLcRsCrypto {
         match algorithm {
             Algorithm::HmacSha256 | Algorithm::HmacSha384 | Algorithm::HmacSha512 => {
                 let hmac_algorithm =
-                    hmac_algorithm(algorithm).ok_or(CryptoError::UnsupportedKey)?;
+                    hmac_algorithm(algorithm).ok_or(CryptoError::UnsupportedAlgorithm)?;
                 hmac_sign(hmac_algorithm, key, message)
             }
             Algorithm::Es256 | Algorithm::Es384 | Algorithm::Es512 => {
                 let (signing_algorithm, curve) =
-                    ecdsa_signing_algorithm(algorithm).ok_or(CryptoError::UnsupportedKey)?;
+                    ecdsa_signing_algorithm(algorithm).ok_or(CryptoError::UnsupportedAlgorithm)?;
                 ecdsa_sign(signing_algorithm, curve, key, message)
             }
             Algorithm::EdDsa => ed25519_sign(key, message),
@@ -61,12 +61,12 @@ impl CoseCrypto for AwsLcRsCrypto {
         match algorithm {
             Algorithm::HmacSha256 | Algorithm::HmacSha384 | Algorithm::HmacSha512 => {
                 let hmac_algorithm =
-                    hmac_algorithm(algorithm).ok_or(CryptoError::UnsupportedKey)?;
+                    hmac_algorithm(algorithm).ok_or(CryptoError::UnsupportedAlgorithm)?;
                 hmac_verify(hmac_algorithm, key, message, signature)
             }
             Algorithm::Es256 | Algorithm::Es384 | Algorithm::Es512 => {
-                let (verification_algorithm, curve) =
-                    ecdsa_verification_algorithm(algorithm).ok_or(CryptoError::UnsupportedKey)?;
+                let (verification_algorithm, curve) = ecdsa_verification_algorithm(algorithm)
+                    .ok_or(CryptoError::UnsupportedAlgorithm)?;
                 ecdsa_verify(verification_algorithm, curve, key, message, signature)
             }
             Algorithm::EdDsa => ed25519_verify(key, message, signature),

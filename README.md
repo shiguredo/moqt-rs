@@ -43,7 +43,7 @@ MOQT のクライアントやサーバーを実装する場合に利用できま
   - 音声と映像の表示時刻のずれを補正し、ライブ配信から遅れたら追いつきます
 - C4M の認可トークン (CAT / CWT) の検証と発行
   - `moqt` クレームの scope 認可、bearer トークンの接続束縛、CWT 形式の DPoP proof に対応します
-  - 同梱の暗号実装 (`AwsLcRsCrypto`) での署名検証と発行には、オプション機能 `aws-lc-rs` が必要です
+  - 暗号処理は `CoseCrypto` trait に分離しています。aws-lc-rs を使う実装はオプション機能 `aws-lc-rs` の `AwsLcRsCrypto` が提供し、ESP32-P4 などの別バックエンドは trait を実装して差し替えられます
 - 対応仕様
   - [Media over QUIC Transport](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-23) `draft-23`
   - [Low Overhead Container](https://datatracker.ietf.org/doc/html/draft-ietf-moq-loc-05) `draft-05`
@@ -211,7 +211,8 @@ fn main() -> Result<(), MessageError> {
 
 C4M は Common Access Token for MOQT の略で、MOQT で配信や購読を許可するための認可トークンです。
 このライブラリは CAT (CWT / COSE) のデコードと、署名の検証、クレームの検証、`moqt` クレームによる scope の認可、トークンの発行に対応しています。
-同梱の暗号実装 (`AwsLcRsCrypto`) で署名の検証と発行を行うには、オプション機能 `aws-lc-rs` が必要です。`CoseCrypto` を自前で実装する場合は必要ありません。
+署名の検証と発行には `CoseCrypto` trait の実装を渡します。aws-lc-rs を使う実装はオプション機能 `aws-lc-rs` の `AwsLcRsCrypto` が提供します。
+`aws-lc-rs` feature を無効にするとこのクレートは暗号実装をリンクしないため、ESP32-P4 の暗号機能を使う場合は `CoseCrypto` を実装したバックエンドを用意して差し替えます。
 
 ```rust,no_run
 use shiguredo_moqt::c4m::cat::{
@@ -221,8 +222,8 @@ use shiguredo_moqt::c4m::cat::{
 use shiguredo_moqt::c4m::crypto::{CoseCrypto, CoseKey};
 use shiguredo_moqt::c4m::MoqtAction;
 
-fn authorize_bearer<C: CoseCrypto>(
-    crypto: &C,
+fn authorize_bearer(
+    crypto: &dyn CoseCrypto,
     key: &CoseKey,
     token_value: &[u8],
     cache: &mut BearerReplayCache,

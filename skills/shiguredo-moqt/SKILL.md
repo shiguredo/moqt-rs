@@ -1931,17 +1931,18 @@ use shiguredo_moqt::c4m::cat::{
     CatTokenBuilder, ClaimValidationOptions, Confirmation, VerifyOptions,
 };
 use shiguredo_moqt::c4m::cose::CoseEncodingOptions;
-fn CatTokenBuilder::build_compact(&self, crypto: &C, key: &CoseKey) -> Result<String, CatError>
-fn CatTokenBuilder::build_cose(&self, crypto: &C, key: &CoseKey) -> Result<Vec<u8>, CatError>
-fn CatTokenBuilder::build_cose_with(&self, crypto: &C, key: &CoseKey, options: &CoseEncodingOptions) -> Result<Vec<u8>, CatError>
+use shiguredo_moqt::c4m::crypto::{CoseCrypto, CoseKey};
+fn CatTokenBuilder::build_compact(&self, crypto: &dyn CoseCrypto, key: &CoseKey) -> Result<String, CatError>
+fn CatTokenBuilder::build_cose(&self, crypto: &dyn CoseCrypto, key: &CoseKey) -> Result<Vec<u8>, CatError>
+fn CatTokenBuilder::build_cose_with(&self, crypto: &dyn CoseCrypto, key: &CoseKey, options: &CoseEncodingOptions) -> Result<Vec<u8>, CatError>
 fn CatTokenBuilder::cat_replay(self, cat_replay: CatReplay) -> CatTokenBuilder
 fn CatTokenBuilder::cose_key_thumbprint(self, thumbprint: impl Into<Vec<u8>>) -> CatTokenBuilder
 fn CatTokenBuilder::jwk_thumbprint(self, thumbprint: impl Into<Vec<u8>>) -> CatTokenBuilder
 fn CatToken::decode(input: &[u8]) -> Result<CatToken, CatError>
 fn CatToken::decode_moqt_auth_token(token_type: u64, value: &[u8]) -> Result<CatToken, CatError>
-fn CatToken::verify(&self, crypto: &C, key: &CoseKey) -> Result<(), CatError>
-fn CatToken::verify_with(&self, crypto: &C, key: &CoseKey, options: &VerifyOptions) -> Result<(), CatError>
-fn CatToken::verify_bearer(&self, crypto: &C, key: &CoseKey, options: &BearerVerificationOptions<'_>, cache: &mut BearerReplayCache) -> Result<(), CatError>
+fn CatToken::verify(&self, crypto: &dyn CoseCrypto, key: &CoseKey) -> Result<(), CatError>
+fn CatToken::verify_with(&self, crypto: &dyn CoseCrypto, key: &CoseKey, options: &VerifyOptions) -> Result<(), CatError>
+fn CatToken::verify_bearer(&self, crypto: &dyn CoseCrypto, key: &CoseKey, options: &BearerVerificationOptions<'_>, cache: &mut BearerReplayCache) -> Result<(), CatError>
 fn CatClaims::validate(&self, options: &ClaimValidationOptions<'_>) -> Result<(), ClaimValidationError>
 fn CatClaims::authorize(&self, action: MoqtAction, namespace: &[&[u8]], track_name: &[u8]) -> bool
 fn CatClaims::get(&self, key: i64) -> Option<&Value>
@@ -1967,10 +1968,10 @@ fn BearerReplayCache::check_and_bind(&mut self, cti: &[u8], connection_id: &[u8]
 use shiguredo_moqt::c4m::cat::ConfirmationKey3Interpretation;
 use shiguredo_moqt::c4m::dpop::{DpopProof, DpopProofBuilder, DpopReplayCache, DpopVerification};
 fn DpopProof::decode(input: &str) -> Result<DpopProof, DpopError>
-fn DpopProof::verify_key_binding(&self, crypto: &C, confirmation: &Confirmation, interpretation: ConfirmationKey3Interpretation) -> Result<(), DpopError>
-fn DpopProof::verify_against_token(&self, crypto: &C, request: &DpopVerification<'_>, replay_cache: Option<&mut DpopReplayCache>) -> Result<(), DpopError>
-fn DpopProof::verify_against_cat_token(&self, crypto: &C, token: &CatToken, action: MoqtAction, namespace: &TrackNamespace, track_name: &[u8], reference_time_seconds: f64, default_window_seconds: f64, replay_cache: Option<&mut DpopReplayCache>) -> Result<(), DpopError>
-fn DpopProof::verify_against_cat_token_with(&self, crypto: &C, token: &CatToken, action: MoqtAction, confirmation_key3: ConfirmationKey3Interpretation, namespace: &TrackNamespace, track_name: &[u8], reference_time_seconds: f64, default_window_seconds: f64, replay_cache: Option<&mut DpopReplayCache>) -> Result<(), DpopError>
+fn DpopProof::verify_key_binding(&self, crypto: &dyn CoseCrypto, confirmation: &Confirmation, interpretation: ConfirmationKey3Interpretation) -> Result<(), DpopError>
+fn DpopProof::verify_against_token(&self, crypto: &dyn CoseCrypto, request: &DpopVerification<'_>, replay_cache: Option<&mut DpopReplayCache>) -> Result<(), DpopError>
+fn DpopProof::verify_against_cat_token(&self, crypto: &dyn CoseCrypto, token: &CatToken, action: MoqtAction, namespace: &TrackNamespace, track_name: &[u8], reference_time_seconds: f64, default_window_seconds: f64, replay_cache: Option<&mut DpopReplayCache>) -> Result<(), DpopError>
+fn DpopProof::verify_against_cat_token_with(&self, crypto: &dyn CoseCrypto, token: &CatToken, action: MoqtAction, confirmation_key3: ConfirmationKey3Interpretation, namespace: &TrackNamespace, track_name: &[u8], reference_time_seconds: f64, default_window_seconds: f64, replay_cache: Option<&mut DpopReplayCache>) -> Result<(), DpopError>
 fn DpopReplayCache::new() -> DpopReplayCache
 fn DpopReplayCache::with_max_window(max_window_seconds: f64) -> Result<DpopReplayCache, DpopError>
 fn DpopReplayCache::max_window_seconds(&self) -> f64
@@ -1982,23 +1983,23 @@ use shiguredo_moqt::c4m::dpop::{
     CwtDpopReplayCache, CwtDpopVerification,
 };
 fn CwtDpopProofCodec::new(actx_label: i64, ath_label: i64) -> Result<CwtDpopProofCodec, DpopError>
-fn CwtDpopProofCodec::build(&self, crypto: &C, key: &CoseKey, claims: &CwtDpopProofClaims) -> Result<Vec<u8>, DpopError>
+fn CwtDpopProofCodec::build(&self, crypto: &dyn CoseCrypto, key: &CoseKey, claims: &CwtDpopProofClaims) -> Result<Vec<u8>, DpopError>
 fn CwtDpopProofCodec::decode(&self, bytes: &[u8]) -> Result<CwtDpopProof, DpopError>
-fn CwtDpopProof::verify_signature(&self, crypto: &C) -> Result<(), DpopError>
-fn CwtDpopProof::verify_key_binding(&self, crypto: &C, confirmation: &Confirmation) -> Result<(), DpopError>
-fn CwtDpopProof::verify_against_cat_token(&self, crypto: &C, request: &CwtDpopVerification<'_>, cache: &mut CwtDpopReplayCache) -> Result<(), DpopError>
+fn CwtDpopProof::verify_signature(&self, crypto: &dyn CoseCrypto) -> Result<(), DpopError>
+fn CwtDpopProof::verify_key_binding(&self, crypto: &dyn CoseCrypto, confirmation: &Confirmation) -> Result<(), DpopError>
+fn CwtDpopProof::verify_against_cat_token(&self, crypto: &dyn CoseCrypto, request: &CwtDpopVerification<'_>, cache: &mut CwtDpopReplayCache) -> Result<(), DpopError>
 fn CwtDpopReplayCache::new(max_window_seconds: f64) -> Result<CwtDpopReplayCache, DpopError>
 fn CwtDpopReplayCache::check_and_record(&mut self, cti: &[u8], issued_at: f64, reference_time_seconds: f64, window_seconds: f64) -> Result<(), DpopError>
 
 // 鍵のサムプリント
 use shiguredo_moqt::c4m::jwk::Jwk;
-fn CoseKey::cose_key_thumbprint_sha256(&self, crypto: &C) -> Result<Vec<u8>, CryptoError>
+fn CoseKey::cose_key_thumbprint_sha256(&self, crypto: &dyn CoseCrypto) -> Result<Vec<u8>, CryptoError>
 fn Jwk::from_cose_key(key: &CoseKey) -> Result<Jwk, JwkError>
-fn Jwk::thumbprint_sha256(&self, crypto: &C) -> Result<Vec<u8>, JwkError>
+fn Jwk::thumbprint_sha256(&self, crypto: &dyn CoseCrypto) -> Result<Vec<u8>, JwkError>
 ```
 
 - 直列化は COSE 形式 (COSE_Sign1 / COSE_Mac0、CWT タグは任意) と旧 compact 形式の両方をデコードできる。発行は `build_cose` を標準とする
-- 暗号実装は `aws-lc-rs` feature でのみ提供する。既定ビルドは no_std のままで、`CoseCrypto` trait と鍵表現だけを持つ
+- 暗号実装は `aws-lc-rs` feature でのみ提供する。既定ビルドは no_std のままで、`CoseCrypto` trait と鍵表現だけを持つ。CAT / COSE / DPoP / JWT / JWK の検証・発行 API は `&dyn CoseCrypto` を受け取るため、外部のバックエンドを渡せる
 - 対応アルゴリズムは HMAC 256/384/512、ES256/384/512、EdDSA (Ed25519)。RSA は未対応
 
 ## その他
@@ -2496,7 +2497,8 @@ moqt-js 0885 の `presentationLatencyTicks` (推定表示時刻) は移植して
 - `SendRequestError` のローカルエラー (`PeerGoawayReceived` / `LocalFilterMismatch` / `LocalDatagramTimeout`) は wire コードを持たない。wire コードとして公開 API に渡す必要はない (渡しても各レジストリの `*_INTERNAL_ERROR` に置換される)
 - `ControlMessage` と各メッセージ構造体は `Clone` だが `Copy` ではない
 - `MessageError` は `Clone` / `Copy` 不可
-- 同梱の暗号実装 (`AwsLcRsCrypto`) で `c4m` の署名 / 検証を行うには `aws-lc-rs` feature が必要である。無効時は `CatToken::verify` / `CwtDpopProof::verify_signature` / `DpopProof::verify_signature` などを呼べる実装が存在しない (`CoseCrypto` trait と鍵表現だけがビルドされる)。`CoseCrypto` を自前で実装する場合は feature は不要である
+- 同梱の暗号実装 (`AwsLcRsCrypto`) で `c4m` の署名 / 検証を行うには `aws-lc-rs` feature が必要である。無効時は `CatToken::verify` / `CwtDpopProof::verify_signature` / `DpopProof::verify_signature` などを呼べる実装が存在しない (`CoseCrypto` trait と鍵表現だけがビルドされる)。`CoseCrypto` を自前で実装する場合は feature は不要である。
+- ESP32-P4 などでは `aws-lc-rs` feature を無効にし、`CoseCrypto` を実装したバックエンドを `&dyn CoseCrypto` として渡す
 - `c4m` のトークン発行は HMAC-SHA256 に RFC 9053 の `5` を使う。draft-02 のベクタも `5` を使う。旧 draft-01 の compact ベクタが使う `-4` は検証でのみ HMAC-SHA256 として受理する
 - CWT 形式の DPoP proof の `actx` / `ath` は claim label が TBD である。`CwtDpopProofCodec::new` に呼び出し側が label を指定し、発行、デコード、検証で同じ値を使う。ライブラリが正式な label を割り当てることはない
 - CWT 形式の proof を MOQT の AUTHORIZATION_TOKEN に載せる方法は仕様で未定義である。独自の envelope を決めない

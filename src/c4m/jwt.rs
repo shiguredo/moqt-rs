@@ -119,7 +119,7 @@ impl JwsCompact {
     }
 
     /// 署名を検証する
-    pub fn verify<C: CoseCrypto>(&self, crypto: &C, key: &CoseKey) -> Result<(), JwtError> {
+    pub fn verify(&self, crypto: &dyn CoseCrypto, key: &CoseKey) -> Result<(), JwtError> {
         crypto
             .verify(
                 self.header.algorithm,

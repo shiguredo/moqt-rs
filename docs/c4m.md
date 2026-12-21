@@ -15,7 +15,7 @@ MOQT の認可トークンを扱う `c4m` モジュールの解説です。
 - `catreplay` は 0 / 省略なら保護なし、1 なら接続単位の再利用制限、2 は実装定義です (§3)
 - DPoP を使うとトークンをクライアントの鍵に束縛できます (`cnf` の `ckt` / `jkt` と `catdpop` の設定)。draft-02 の proof は CWT 形式 (§4.2) です。旧 JWT 形式の proof API も互換のために残しています
 - Sans-I/O です。時計、接続識別子、replay cache、再検証の実行は利用側が持ちます。検証 API は引数で渡された時刻だけを使います
-- 既定ビルドは `no_std` です。暗号処理は `CoseCrypto` trait に分離し、aws-lc-rs を使う実装を optional feature `aws-lc-rs` で提供します
+- 既定ビルドは `no_std` です。暗号処理は `CoseCrypto` trait に分離し、aws-lc-rs を使う実装はオプション feature `aws-lc-rs` で提供します。feature を無効にすると暗号実装をリンクしないため、ESP32-P4 の暗号機能などを使うバックエンドは `CoseCrypto` を実装して差し替えます
 
 ## モジュール構成
 
@@ -24,7 +24,7 @@ MOQT の認可トークンを扱う `c4m` モジュールの解説です。
 | `c4m` | `MoqtAction`、`MoqtScope`、`MoqtClaim`、`Match`、`NamespaceMatch`、`CatDpop` |
 | `c4m::cbor` | CBOR (RFC 8949) の encode / decode |
 | `c4m::cose` | COSE (RFC 9052) の構造、ヘッダ、アルゴリズム |
-| `c4m::crypto` | `CoseCrypto` trait、`CoseKey`、エラー型 (aws-lc-rs 実装は feature 分岐) |
+| `c4m::crypto` | `CoseCrypto` trait、`CoseKey`、エラー型 (aws-lc-rs 実装は optional feature) |
 | `c4m::cat` | CAT のクレーム、トークン、発行ビルダー、bearer 検証、接続束縛 |
 | `c4m::jwk` | JWK (RFC 7517) と JWK サムプリント (RFC 7638) |
 | `c4m::jwt` | JWS compact (RFC 7515) の JWT (旧 JWT 形式の DPoP proof 用) |
@@ -63,7 +63,34 @@ use shiguredo_moqt::c4m::{MoqtAction, MoqtClaim, MoqtScope};
   - `cti` によるリプレイ保護 (`CwtDpopReplayCache`) と `jti` による旧形式のリプレイ保護 (`DpopReplayCache`)。`DpopReplayCache` は構築時に最大ウィンドウを固定する
 - 暗号
   - `CoseCrypto` trait に署名 / 検証 / ハッシュを分離し、既定ビルドは暗号実装を一切リンクしない
-  - `aws-lc-rs` feature で aws-lc-rs を使う実装を提供する (no_std ターゲットでは使えない)
+  - CAT / COSE / DPoP / JWT / JWK の検証・発行 API は `&dyn CoseCrypto` を受け取るため、バックエンドを実行時に差し替えられる
+  - `aws-lc-rs` feature で aws-lc-rs を使う `AwsLcRsCrypto` を提供する (no_std ターゲットでは使えない)
+  - ESP32-P4 の暗号機能などを使う場合は `CoseCrypto` を実装したクレートを用意し、`&dyn CoseCrypto` として渡す
+
+## 暗号バックエンドの実装
+
+`c4m` の署名 / 検証 / ハッシュは `CoseCrypto` trait に分離しています。既定ビルドではバックエンドを一切リンクしません。
+aws-lc-rs を使う実装はオプション feature `aws-lc-rs` の `AwsLcRsCrypto` が提供します。
+ESP32-P4 の暗号機能など別のバックエンドを使う場合は、`CoseCrypto` を実装したクレートを用意し、検証 / 発行 API に `&dyn CoseCrypto` として渡します。`aws-lc-rs` feature を無効にすると aws-lc-rs は依存グラフに入りません。
+
+```rust
+use shiguredo_moqt::c4m::cose::Algorithm;
+use shiguredo_moqt::c4m::crypto::{CoseCrypto, CoseKey, CryptoError, DigestAlgorithm};
+
+pub trait CoseCrypto {
+    fn sign(&self, algorithm: Algorithm, key: &CoseKey, message: &[u8]) -> Result<Vec<u8>, CryptoError>;
+    fn verify(&self, algorithm: Algorithm, key: &CoseKey, message: &[u8], signature: &[u8]) -> Result<(), CryptoError>;
+    fn digest(&self, algorithm: DigestAlgorithm, message: &[u8]) -> Result<Vec<u8>, CryptoError>;
+}
+```
+
+- `sign` は HMAC の場合は MAC、ECDSA / EdDSA の場合は COSE の署名形式 (ECDSA は固定長の `r || s`) を返します
+- `verify` は署名または MAC を検証します。検証に失敗した場合は `CryptoError::SignatureVerificationFailed` を返します
+- バックエンドが対応していないアルゴリズムは `CryptoError::UnsupportedAlgorithm` を返します
+- `digest` は SHA-256 / SHA-384 / SHA-512 を計算します
+- 秘密鍵は `CoseKey` に含まれて渡されます。署名に必要な乱数はバックエンドが内部で用意します
+- `shiguredo_moqt` は `no_std` のままなので、バックエンドが使う暗号ライブラリやハードウェア API は利用側が選びます
+- スレッド間で共有する場合は `Send + Sync` なバックエンドを `Arc<dyn CoseCrypto + Send + Sync>` で共有し、`&dyn CoseCrypto` へ渡します
 
 ## 検証 API の責務
 
