@@ -2693,6 +2693,23 @@ async fn publish_and_subscribe_publisher_reconnect_roundtrip() {
         }
     }
 
+    // 録画が開始されていることを確認してから publisher 1 を停止する。MP4 ファイルは
+    // 最初の映像キーフレームを録画器が受け取った時点で作られる
+    let mp4_ready_deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        if let Ok(metadata) = std::fs::metadata(&mp4_path)
+            && metadata.len() > 0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < mp4_ready_deadline,
+            "publisher 1 の録画が開始されませんでした: path={}",
+            mp4_path.display()
+        );
+        tokio::time::sleep(RECONNECT_POLL_INTERVAL).await;
+    }
+
     // 4. publisher 1 を shutdown し、パイプラインの終了を待つ
     publisher1.stop().await;
     // publisher 1 停止時点の MP4 サイズを記録する。録画ファイルは録画用スレッドが
