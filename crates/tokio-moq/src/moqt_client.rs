@@ -2399,6 +2399,33 @@ impl MoqtClient {
         session.subscription_cleanup_ready(request_id)
     }
 
+    /// SUBSCRIBE_TRACKS の要求状態を破棄する
+    ///
+    /// `SessionEvent::SubscribeTracksTerminated` を受けたアプリが、その要求の
+    /// 状態を Session から回収するために呼ぶ。既に確立した派生 PUBLISH 購読は
+    /// 維持される。
+    ///
+    /// # Errors
+    ///
+    /// 指定した Request ID の SUBSCRIBE_TRACKS が Session に存在しない場合に
+    /// `TransportError::Internal` を返す。
+    pub fn forget_track_subscription(&self, request_id: u64) -> Result<()> {
+        let mut session = lock_session(&self.session);
+        session
+            .forget_track_subscription(request_id)
+            .map_err(|e| TransportError::Internal(format!("forget_track_subscription: {e}")))
+    }
+
+    /// SUBSCRIBE_TRACKS から送った Track の送信済み記録を外す
+    ///
+    /// 動的 Track を終了したあとに同じ Full Track Name を再 PUBLISH できるよう、
+    /// すべての SUBSCRIBE_TRACKS 要求から PUBLISH / PUBLISH_SKIPPED の記録を消す。
+    /// 要求自体は維持する。
+    pub fn clear_subscribe_tracks_sent_published(&self, namespace: &[Vec<u8>], track_name: &[u8]) {
+        let mut session = lock_session(&self.session);
+        session.clear_subscribe_tracks_sent_published(namespace, track_name);
+    }
+
     /// data plane 通知用ハンドルのクローン
     pub fn data_plane(&self) -> DataPlaneHandle {
         self.data_plane.clone()

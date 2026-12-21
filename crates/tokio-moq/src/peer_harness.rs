@@ -14,15 +14,14 @@
 //! `test-support` feature で他クレートへ公開するのは、example の公開 API だけを使った検証に
 //! 必要な API である (接続確立、request stream の受理と応答、peer 起点 request stream への
 //! 送信、応答の読み出し、uni data stream の内容と終端の読み出し、request stream GOAWAY /
-//! PUBLISH_DONE の送信、peer 起点 request stream の reset と追加メッセージの送信、client 起点
+//! PUBLISH_DONE の送信、peer 起点 request stream の FIN / reset と追加メッセージの送信、client 起点
 //! request stream の受理と FIN / RESET_STREAM / STOP_SENDING による終端、datagram の送受信、
 //! 終了コードの観測など)。次の能力はこの crate のテストからのみ使う
 //! (`#[cfg(test)] pub(crate)`)。
 //!
 //! - SETUP の差し替え (`send_setup` / `send_control_stream_head` / `finish_control_stream`)
 //! - 確立済み control stream への追加 control message の送信 (`send_control_message`)
-//! - peer 起点 request stream の FIN (`finish_request_stream`)、FETCH_OK の応答書き出し
-//!   (`send_fetch_ok`)、Session の状態取得 (`session_state`)
+//! - FETCH_OK の応答書き出し (`send_fetch_ok`)、Session の状態取得 (`session_state`)
 //! - QMux 接続のテストサーバー (`QmuxTestPeerServer`) と QMux の close 観測
 //!   (`wait_qmux_closed`)
 //! - peer が受信した STOP_SENDING の観測 (`recv_stop_sending`)
@@ -330,8 +329,7 @@ struct OpenedRequest {
     request_id: Option<u64>,
     /// 送信半 (drop すると RESET_STREAM が peer へ届くため保持する)
     ///
-    /// `finish_request_stream` は `cfg(test)` にだけ現れるため、`test-support` を有効に
-    /// した非テストビルドでは読み出しだけが無くなる。フィールド自体は寿命のために保持する。
+    /// `finish_request_stream` で送信方向を閉じられる。フィールド自体は寿命のために保持する。
     send: SendStream,
     /// 応答を読む reader
     reader: ControlStream,
@@ -1058,9 +1056,9 @@ impl TestPeer {
 
     /// peer が開いた request stream の送信方向を FIN で閉じる
     ///
-    /// example が拒否した request のストリーム終端を通知する経路を確かめるために使う。
-    #[cfg(test)]
-    pub(crate) async fn finish_request_stream(&mut self, request_id: u64) -> Result<()> {
+    /// example が拒否した request や、SUBSCRIBE_TRACKS の要求を peer 側から
+    /// 正常終了させる経路を確かめるために使う。
+    pub async fn finish_request_stream(&mut self, request_id: u64) -> Result<()> {
         let request = self
             .opened_requests
             .iter_mut()
@@ -4607,6 +4605,62 @@ mod tests {
             assert!(
                 matches!(result, Err(SendPublishTrackError::Transport(_))),
                 "encode 失敗は Transport として返ること: {result:?}"
+            );
+        })
+        .await;
+    }
+    /// SUBSCRIBE_TRACKS の終了後に forget_track_subscription が成功し、未知 ID では失敗すること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forget_track_subscription_after_termination() {
+        run_with_timeout(async {
+            let (mut peer, mut client) = connect_pair().await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let subscribe = client.subscribe_tracks(namespace, MessageParameters::new());
+            let respond = async {
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("SUBSCRIBE_TRACKS を受理できること");
+                let ControlMessage::SubscribeTracks(tracks) = message else {
+                    panic!("SUBSCRIBE_TRACKS が届くこと: {message:?}");
+                };
+                peer.send_request_ok(tracks.request_id)
+                    .await
+                    .expect("SUBSCRIBE_TRACKS_OK を返せること");
+                tracks.request_id
+            };
+            let (request_id, accepted_id) = tokio::join!(subscribe, respond);
+            let request_id = request_id.expect("SUBSCRIBE_TRACKS を発行できること");
+            assert_eq!(accepted_id, request_id, "Request ID が一致すること");
+
+            peer.reset_accepted_request(request_id, 0x1)
+                .await
+                .expect("SUBSCRIBE_TRACKS を RESET_STREAM で終端できること");
+            let terminated = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match client.next_event().await {
+                        Ok(Some(ClientEvent::Session(
+                            SessionEvent::SubscribeTracksTerminated {
+                                request_id: terminated_id,
+                            },
+                        ))) if terminated_id == request_id => return true,
+                        Ok(_) => continue,
+                        Err(e) => panic!("SUBSCRIBE_TRACKS の終了を観測できること: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("SUBSCRIBE_TRACKS の終了イベントが届くこと");
+            assert!(terminated, "終了イベントの Request ID が一致すること");
+
+            assert!(
+                client.forget_track_subscription(request_id).is_ok(),
+                "終了した SUBSCRIBE_TRACKS の状態を破棄できること"
+            );
+            assert!(
+                client.forget_track_subscription(request_id).is_err(),
+                "既に破棄した SUBSCRIBE_TRACKS の破棄は失敗すること"
             );
         })
         .await;

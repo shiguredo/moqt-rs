@@ -1405,6 +1405,16 @@ impl Session {
                 "publish_done stream_count does not match tracked data streams",
             ));
         }
+        let (subscribe_tracks_id, track_namespace, track_name) = {
+            let subscription = self.subscriptions.get(&request_id).expect(
+                "subscription must exist while transitioning to Terminated by PUBLISH_DONE",
+            );
+            (
+                subscription.subscribe_tracks_id,
+                subscription.track_namespace.clone(),
+                subscription.track_name.clone(),
+            )
+        };
         let subscription = self
             .subscriptions
             .get_mut(&request_id)
@@ -1424,6 +1434,15 @@ impl Session {
         // PUBLISH_DONE は subscription の最終メッセージ (FIN) のため、request stream GOAWAY の
         // reset deadline は不要になる
         self.clear_request_stream_goaway_deadline(request_id);
+        // SUBSCRIBE_TRACKS の結果として送った PUBLISH を終端したら、同じ Full Track Name の
+        // 新しい PUBLISH を送れるように送信済みの記録を外す
+        if let Some(id) = subscribe_tracks_id
+            && let Some(entry) = self.track_subscriptions.get_mut(&id)
+        {
+            entry
+                .sent_published
+                .remove(track_namespace.fields(), &track_name);
+        }
         let msg = ControlMessage::PublishDone(PublishDone {
             status_code,
             stream_count,

@@ -364,7 +364,22 @@ async fn end_dynamic_track_on_request_goaway(
             );
         }
     }
-    for request_id in request_ids {
+    let pending_request_ids: Vec<u64> = context
+        .subscribe_tracks_state
+        .pending_publishes
+        .iter()
+        .filter(|pending| {
+            pending.dynamic_track_name.as_deref() == Some(track.track_name.as_slice())
+        })
+        .map(|pending| pending.request_id)
+        .collect();
+    context
+        .subscribe_tracks_state
+        .pending_publishes
+        .retain(|pending| {
+            pending.dynamic_track_name.as_deref() != Some(track.track_name.as_slice())
+        });
+    for request_id in request_ids.into_iter().chain(pending_request_ids) {
         if let Err(e) = context
             .client
             .send_publish_done(request_id, PUBLISH_DONE_GOING_AWAY, "")
@@ -378,6 +393,14 @@ async fn end_dynamic_track_on_request_goaway(
     context
         .peer_subscriptions
         .retain(|peer| peer.dynamic_track_name.as_deref() != Some(track.track_name.as_slice()));
+    for request in &mut context.subscribe_tracks_state.requests {
+        request.sent_published.remove(track.track_name.as_slice());
+        request.sent_skipped.remove(track.track_name.as_slice());
+    }
+    context.client.clear_subscribe_tracks_sent_published(
+        context.config.namespace.fields(),
+        &track.track_name,
+    );
     context.catalog.remove_dynamic_track(&track.track_name);
     context.catalog.refresh_published_json(
         &context.config.url.cat_tokens,
@@ -622,6 +645,42 @@ pub(super) async fn handle_publisher_session_event(
         } => {
             handle_subscribe_tracks_received(context, request_id, track_namespace, parameters).await
         }
+        SessionEvent::SubscribeTracksUpdated {
+            request_id,
+            track_namespace,
+            parameters,
+        } => {
+            if let Some(request) = context
+                .subscribe_tracks_state
+                .requests
+                .iter_mut()
+                .find(|request| request.request_id == request_id)
+            {
+                request.prefix = track_namespace.clone();
+                request.parameters = parameters;
+            }
+            // 累積パラメータを反映したうえで、新しく prefix に一致した Track へ
+            // PUBLISH を送る。既に PUBLISH した Track は send_derived_publish が
+            // 重複を避ける
+            send_publishes_to_request(context, request_id).await?;
+            Ok(false)
+        }
+        SessionEvent::SubscribeTracksTerminated { request_id } => {
+            context
+                .subscribe_tracks_state
+                .requests
+                .retain(|request| request.request_id != request_id);
+            // 既に確立した派生 PUBLISH 購読は維持し、要求の状態だけを破棄する
+            if let Err(e) = context.client.forget_track_subscription(request_id) {
+                tracing::warn!(
+                    "Failed to forget a terminated SUBSCRIBE_TRACKS request: request_id={request_id}, {e}"
+                );
+            }
+            tracing::warn!(
+                "Terminated SUBSCRIBE_TRACKS: request_id={request_id}; keeping existing derived subscriptions"
+            );
+            Ok(false)
+        }
         SessionEvent::RequestOkReceived {
             request_id,
             request_kind: RequestKind::Publish,
@@ -642,6 +701,9 @@ pub(super) async fn handle_publisher_session_event(
                     .remove(position);
                 let track = pending.track;
                 context.peer_subscriptions.push(pending);
+                tracing::info!(
+                    "Established a derived publish: request_id={request_id}, track={track:?}"
+                );
                 // カタログの派生購読は PUBLISH_OK を受けた時点で現在のカタログ Object を
                 // 新しい Group で送り直す (draft-ietf-moq-msf-02 §5: 独立したカタログは
                 // 新しい Group の先頭に置く MUST)。定周期の republish を待つと購読直後の
@@ -727,6 +789,15 @@ pub(super) async fn handle_publisher_session_event(
                             .unwrap_or_default()
                     ),
                 );
+                let request_ids: Vec<u64> = context
+                    .subscribe_tracks_state
+                    .requests
+                    .iter()
+                    .map(|request| request.request_id)
+                    .collect();
+                for request_id in request_ids {
+                    send_publishes_to_request(context, request_id).await?;
+                }
             }
             Ok(false)
         }
@@ -891,57 +962,83 @@ async fn handle_subscribe_tracks_received(
             request.parameters.len(),
         );
     }
-    let prefix_len = track_namespace.fields().len();
+    send_publishes_to_request(context, request_id).await?;
+    Ok(false)
+}
+
+/// 1 つの SUBSCRIBE_TRACKS 要求に、現在一致する Track の派生 PUBLISH を送る
+///
+/// 固定 Track と Established の動的 Track のうち、要求 prefix に一致してまだ
+/// PUBLISH していないものだけを送る。prefix 更新や動的 Track の確立後に呼ぶ。
+async fn send_publishes_to_request(
+    context: &mut NextEventContext<'_>,
+    request_id: u64,
+) -> Result<()> {
+    let Some(request) = context
+        .subscribe_tracks_state
+        .requests
+        .iter()
+        .find(|request| request.request_id == request_id)
+    else {
+        return Ok(());
+    };
+    let prefix = request.prefix.clone();
+    let prefix_len = prefix.fields().len();
+    if !context
+        .config
+        .namespace
+        .fields()
+        .starts_with(prefix.fields())
+    {
+        return Ok(());
+    }
     let suffix = TrackNamespace::new(context.config.namespace.fields()[prefix_len..].to_vec())
         .map_err(|e| Error::Other(format!("invalid SUBSCRIBE_TRACKS suffix: {e}")))?;
-
+    let mut publishes: Vec<(PublishedTrack, Vec<u8>, TrackProperties)> = Vec::new();
     if context.config.video_enabled {
-        let properties = video_publish_properties(
-            video_passthrough(context.config),
-            context.config.cache_duration_ms,
-        );
-        send_derived_publish(
-            context,
-            request_id,
+        publishes.push((
             PublishedTrack::Video,
             context.config.track_name.as_bytes().to_vec(),
-            properties,
-            &suffix,
-        )
-        .await?;
+            video_publish_properties(
+                video_passthrough(context.config),
+                context.config.cache_duration_ms,
+            ),
+        ));
     }
     if context.config.audio_enabled {
-        send_derived_publish(
-            context,
-            request_id,
+        publishes.push((
             PublishedTrack::Audio,
             AUDIO_TRACK_NAME.as_bytes().to_vec(),
             cache_duration_properties(context.config.cache_duration_ms),
-            &suffix,
-        )
-        .await?;
+        ));
     }
     if context.config.sap_timeline {
-        send_derived_publish(
-            context,
-            request_id,
+        publishes.push((
             PublishedTrack::SapTimeline,
             SAP_TIMELINE_TRACK_NAME.as_bytes().to_vec(),
             cache_duration_properties(context.config.cache_duration_ms),
-            &suffix,
-        )
-        .await?;
+        ));
     }
-    send_derived_publish(
-        context,
-        request_id,
+    publishes.push((
         PublishedTrack::Catalog,
         MSF_CATALOG_TRACK_NAME.to_vec(),
         TrackProperties::new(),
-        &suffix,
-    )
-    .await?;
-    Ok(false)
+    ));
+    for track in context
+        .dynamic_tracks
+        .iter()
+        .filter(|track| track.state == DynamicTrackState::Established)
+    {
+        publishes.push((
+            PublishedTrack::Dynamic,
+            track.track_name.clone(),
+            track.publish_properties.clone(),
+        ));
+    }
+    for (track, track_name, properties) in publishes {
+        send_derived_publish(context, request_id, track, track_name, properties, &suffix).await?;
+    }
+    Ok(())
 }
 
 /// 1 つの published track に SUBSCRIBE_TRACKS_ID 付きの PUBLISH を送る
@@ -1005,7 +1102,7 @@ async fn send_derived_publish(
                 .rev()
                 .find(|request| request.request_id == subscribe_tracks_request_id)
             {
-                request.sent_published.insert(track_name);
+                request.sent_published.insert(track_name.clone());
             }
             context
                 .subscribe_tracks_state
@@ -1013,7 +1110,11 @@ async fn send_derived_publish(
                 .push(PeerSubscription {
                     request_id,
                     track,
-                    dynamic_track_name: None,
+                    dynamic_track_name: if track == PublishedTrack::Dynamic {
+                        Some(track_name.clone())
+                    } else {
+                        None
+                    },
                     alias,
                     writer: None,
                     dynamic_writer_group: None,
@@ -1022,6 +1123,8 @@ async fn send_derived_publish(
                 });
         }
         Err(tokio_moq::error::SendPublishTrackError::SendRequest(_)) => {
+            // PUBLISH を送出していないため、採番した alias を再利用できるように戻す
+            context.track_aliases.release(alias);
             context
                 .client
                 .send_publish_skipped(
@@ -1244,6 +1347,7 @@ pub(super) async fn handle_track_command(
             *state.next_dynamic_generation = generation
                 .checked_add(1)
                 .expect("dynamic track generation counter overflowed");
+            let publish_properties = track_properties.clone();
             let result = state
                 .client
                 .send_publish_track(
@@ -1277,6 +1381,7 @@ pub(super) async fn handle_track_command(
                         state: DynamicTrackState::Pending,
                         msf_track,
                         delivery,
+                        publish_properties,
                         generation,
                         task,
                     });
@@ -1353,7 +1458,18 @@ async fn end_dynamic_track(
             );
         }
     }
-    for request_id in request_ids {
+    let pending_request_ids: Vec<u64> = state
+        .subscribe_tracks_state
+        .pending_publishes
+        .iter()
+        .filter(|pending| pending.dynamic_track_name.as_deref() == Some(track_name))
+        .map(|pending| pending.request_id)
+        .collect();
+    state
+        .subscribe_tracks_state
+        .pending_publishes
+        .retain(|pending| pending.dynamic_track_name.as_deref() != Some(track_name));
+    for request_id in request_ids.into_iter().chain(pending_request_ids) {
         if let Err(e) = state
             .client
             .send_publish_done(request_id, PUBLISH_DONE_TRACK_ENDED, "")
@@ -1367,6 +1483,13 @@ async fn end_dynamic_track(
     state
         .peer_subscriptions
         .retain(|peer| peer.dynamic_track_name.as_deref() != Some(track_name));
+    for request in &mut state.subscribe_tracks_state.requests {
+        request.sent_published.remove(track_name);
+        request.sent_skipped.remove(track_name);
+    }
+    state
+        .client
+        .clear_subscribe_tracks_sent_published(state.config.namespace.fields(), track_name);
     // PUBLISH_DONE を送った alias は再利用しない
     state.catalog.remove_dynamic_track(&track.track_name);
     state.catalog.refresh_published_json(

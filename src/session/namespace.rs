@@ -1973,4 +1973,20 @@ impl Session {
         self.rejected_request_ids.remove(&request_id);
         Ok(())
     }
+
+    /// SUBSCRIBE_TRACKS から送った Track の送信済み記録を外す
+    ///
+    /// 動的 Track の終了後に同じ Full Track Name を再 PUBLISH できるよう、
+    /// すべての SUBSCRIBE_TRACKS 要求から PUBLISH / PUBLISH_SKIPPED の記録を消す。
+    /// 要求自体は維持する。
+    pub fn clear_subscribe_tracks_sent_published(
+        &mut self,
+        namespace: &[Vec<u8>],
+        track_name: &[u8],
+    ) {
+        for entry in self.track_subscriptions.values_mut() {
+            entry.sent_published.remove(namespace, track_name);
+            entry.sent_skipped.remove(namespace, track_name);
+        }
+    }
 }

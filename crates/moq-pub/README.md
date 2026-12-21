@@ -507,7 +507,11 @@ moq-pub は relay から届く `SUBSCRIBE_TRACKS` を受理し、要求された
 - peer が派生 `PUBLISH` の request stream を FIN / RESET_STREAM で終端した場合は、当該購読の writer を閉じて送出を止める
 - `Session::send_publish` の記録前検証で失敗した場合だけ `PUBLISH_SKIPPED` を送る。Track Namespace Suffix は `config.namespace` から要求 prefix を除いた残りになる
 - 同じ要求で同じ track を二重に `PUBLISH` せず、送信済みと skipped を要求ごとに記録する
-- 後から追加された track、track の終了、`SUBSCRIBE_TRACKS` の `REQUEST_UPDATE` と終了には追随しない
+- 接続中に追加した動的 track が Established になると、active な `SUBSCRIBE_TRACKS` の prefix に一致する要求へ `SUBSCRIBE_TRACKS_ID` 付きの派生 `PUBLISH` を送る。Pending の track へは送らない
+- track が終了したら、その track から派生したすべての `PUBLISH` 購読の open な送信 stream と datagram を止め、各購読へ `PUBLISH_DONE(TRACK_ENDED)` を送って下流購読リストから外す。`PUBLISH_OK` 前の Pending(Publisher) の派生購読にも `PUBLISH_DONE` を送る
+- `SubscribeTracksUpdated` で累積パラメータと prefix を反映する。prefix 更新で新しく一致した track へ派生 `PUBLISH` を送り、既に `PUBLISH` した track は再送しない。`PAUSED` は既存の派生購読の送出対象を変えず、以後に追加する track の派生 `PUBLISH` に累積値として載せる
+- `SubscribeTracksTerminated` で要求状態を破棄し、`MoqtClient::forget_track_subscription` を呼ぶ。既に確立した派生 `PUBLISH` 購読と Pending(Publisher) の派生購読は維持する
+- session 移行後は旧 session の `SUBSCRIBE_TRACKS` 状態を破棄し、新しい session の `SUBSCRIBE_TRACKS` を待つ。固定 track は新しい要求へ派生 `PUBLISH` を送り、動的 track は呼び出し側が再追加した track へ追随する
 - `TRACK_PROPERTY_FILTER` 付きの `SUBSCRIBE_TRACKS` は、moq-pub が SETUP で `MAX_FILTER_RANGES` を宣言していないため core が `INVALID_FILTER` で拒否する。フィルタの評価は対象外である
 
 仕様上の扱いは draft-ietf-moq-transport-23 §9.17 (SUBSCRIBE_TRACKS)、§9.19.21 (SUBSCRIBE_TRACKS_ID Parameter)、§9.8 (PUBLISH)、§9.18 (PUBLISH_SKIPPED) を参照すること。

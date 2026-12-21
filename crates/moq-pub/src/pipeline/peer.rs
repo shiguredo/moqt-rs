@@ -109,6 +109,10 @@ pub(super) struct DynamicTrack {
     pub(super) msf_track: MsfTrack,
     /// Object の配送方式
     pub(super) delivery: TrackDelivery,
+    /// PUBLISH に載せた Track Properties
+    ///
+    /// SUBSCRIBE_TRACKS から派生 PUBLISH を送るときにも同じ Track Properties を使う。
+    pub(super) publish_properties: TrackProperties,
     /// 同じ Track Name の再追加を区別する世代 ID
     pub(super) generation: u64,
     /// Object 転送タスクのハンドル

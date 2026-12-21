@@ -26,7 +26,8 @@ macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では�
 - `moqt_client::MoqtClient`：control stream と bidi request stream を駆動する。`establish_quic` /
   `establish_wt` (wt-h3) / `establish_wt_h2` / `establish_qmux` (qmux) で確立し、`publish_track` /
   `publish_track_with_parameters` / `send_publish_track` /
-  `subscribe_track` / `send_subscribe_ok` / `send_request_error` / `next_event` / `tick` などで
+  `subscribe_track` / `send_subscribe_ok` / `send_request_error` /
+  `forget_track_subscription` / `next_event` / `tick` などで
   MOQT メッセージをやり取りする (`establish_wt` は Windows ビルドでは提供しない)
 - `moqt_client::DataPlaneHandle`：subgroup stream (`send_subgroup_header` / `send_subgroup_object`) と datagram (`send_object_datagram` / `recv_datagram`) を `Session` へ通知する
 - `error::TransportError`：4 経路と MOQT メッセージのエラーを 1 つに統一する
@@ -40,7 +41,8 @@ macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では�
 
 `next_event` は SUBSCRIBE_TRACKS の更新と終了を `SubscribeTracksUpdated` /
 `SubscribeTracksTerminated` としてアプリへ配送する。更新の `track_namespace` は適用済みの
-prefix、`parameters` は累積パラメータの現在値である。
+prefix、`parameters` は累積パラメータの現在値である。`SubscribeTracksTerminated` を受けた
+アプリは `MoqtClient::forget_track_subscription` で要求の状態を破棄できる。
 peer が SUBSCRIBE または PUBLISH の request stream を FIN / RESET_STREAM で終端した場合は
 `RequestTerminated` を配送する。購読側のアプリは当該購読を終端して後始末する。
 

@@ -1,7 +1,7 @@
 # moq-pub が SUBSCRIBE_TRACKS のライフサイクル変化に追随する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 - Deps-Closed: 0526, 0528, 0534
@@ -108,3 +108,30 @@ draft-ietf-moq-transport-23 §3.6 (Subscribing to Tracks by Prefix) / §3.6.3 (S
 - 接続中の Track 追加・終了と catalog 更新 (0534)。
 - TRACK_PROPERTY_FILTER の受理と評価 (0536)。
 - SUBSCRIBE_NAMESPACE への対応。
+
+## 解決方法
+
+- 0528 の SUBSCRIBE_TRACKS 状態と 0534 の Track registry を結び付け、Established の固定 Track /
+  動的 Track のうち要求 prefix に一致するものを、`SUBSCRIBE_TRACKS_ID` 付きの派生 PUBLISH として
+  送るようにした。要求ごとに送信済み Track と PUBLISH_SKIPPED を記録し、二重 PUBLISH を防ぐ。
+- 動的 Track が Established になったら active な SUBSCRIBE_TRACKS へ派生 PUBLISH を送る。
+  Pending の Track へは送らない。
+- `SubscribeTracksUpdated` で累積パラメータと prefix を反映し、新しく一致した Track へ派生 PUBLISH を
+  送る。PAUSED は将来の購読に累積し、既存の派生 PUBLISH 購読の送出対象を変えない。
+- `SubscribeTracksTerminated` で要求状態を破棄し、`MoqtClient::forget_track_subscription` を呼ぶ。
+  既存の派生 PUBLISH 購読は維持する。
+- 動的 Track の終了時は、PUBLISH 購読と受信 SUBSCRIBE に加えて SUBSCRIBE_TRACKS 由来の派生
+  PUBLISH 購読の open な stream を閉じ、`PUBLISH_DONE(TRACK_ENDED)` を送る。PUBLISH_OK 前の
+  Pending(Publisher) の派生 PUBLISH にも PUBLISH_DONE を送る。
+- 動的 Track 終了時に SUBSCRIBE_TRACKS の送信済み記録を Session 側でも外し、同じ Full Track Name を
+  再追加して再 PUBLISH できるようにした。
+- request 単位 GOAWAY が動的 Track の PUBLISH を指した場合も、Pending の派生 PUBLISH を含めて
+  `PUBLISH_DONE(GOING_AWAY)` で終了し、catalog を再公開する。
+- control GOAWAY の session 移行後は旧 SUBSCRIBE_TRACKS 状態を破棄し、移行先で受けた
+  SUBSCRIBE_TRACKS へ追随する。移行後に再追加した動的 Track へも派生 PUBLISH を送る。
+- `MoqtClient::forget_track_subscription` を公開し、`TestPeer::finish_request_stream` を test-support で
+  公開した。
+- テストを `crates/moq-pub/src/pipeline/tests/peer_integration_tests.rs` に追加した。動的 Track 追加、
+  prefix 更新、PAUSED、要求終了、Pending 派生 PUBLISH、確立済み派生 PUBLISH の終了、既存購読の
+  維持、GOAWAY 移行、Track Properties の引き継ぎを検証する。
+- `crates/moq-pub/README.md` と `crates/tokio-moq/README.md` を更新した。
