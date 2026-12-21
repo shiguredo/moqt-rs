@@ -241,13 +241,13 @@ MSF v02 §11.4 は `PUBLISH_DONE` を使う (v01 §11.3 の `SUBSCRIBE_DONE` か
 
 ### 5.2 PUBLISH に Message Parameters を載せられない
 
-`crates/tokio-moq/src/moqt_client.rs` の `publish_track` は
-`MessageParameters` を引数に取らず、内部で空のパラメータを渡す。
-ライブラリ側は `Session::send_publish(..., parameters, ...)` で任意のパラメータを受け付ける
-(`src/session/subscription/send.rs`) ため、transport 層のラッパーの制約である。
-結果として `EXPIRES` (§9.19.16)、`SUBSCRIBER_PRIORITY` (§9.19.7)、
-Delivery Timeout (§9.19.3 / §9.19.4)、`PAUSED` (§9.19.18)、`GROUP_ORDER` (§9.19.8) を
-PUBLISH に載せられない。
+解消済み。`crates/tokio-moq/src/moqt_client.rs` に
+`MoqtClient::publish_track_with_parameters` と `MoqtClient::send_publish_track` を追加した。
+どちらも呼び出し側の `MessageParameters` を PUBLISH に載せ、
+`send_publish_track` は PUBLISH_OK を待たずに送信できる。
+既存の `publish_track` は互換のため残している。
+`SUBSCRIBE_TRACKS_ID` の付与は呼び出し側の責務であり、tokio-moq は呼び出し側のパラメータを
+保持し、AUTHORIZATION_TOKEN だけを追加して core へ渡す。
 
 ### 5.3 配送タイムアウトを載せていない
 

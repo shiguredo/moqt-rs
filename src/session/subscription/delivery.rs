@@ -390,6 +390,7 @@ mod tests {
             },
             publish_done: None,
             pending_publish_done: None,
+            local_publish_done_sent: false,
             filter: None,
             subscriber_priority: None,
             group_order: None,

@@ -1876,6 +1876,7 @@ mod tests {
             pending_outgoing_update_filters: VecDeque::new(),
             pending_outgoing_update_fill_ids: VecDeque::new(),
             pending_publish_done: None,
+            local_publish_done_sent: false,
         };
         sub.publish_done
             .as_mut()
@@ -2478,6 +2479,12 @@ pub struct Subscription {
     /// (reset 後に bidi request stream へ書き込めないため。既に `Terminated` の subscription
     /// でも破棄だけは行う)。
     pub pending_publish_done: Option<u64>,
+    /// 自側が PUBLISH_DONE を送って購読を Terminated にしたか
+    ///
+    /// publisher が PUBLISH_DONE を送った後に、subscriber が送った PUBLISH_OK や
+    /// REQUEST_UPDATE が遅延して届くことがある。これらを状態違反にせず吸収するための
+    /// 判定に使う。受信した PUBLISH_DONE の drain 状態を表す `publish_done` とは別である。
+    pub local_publish_done_sent: bool,
     /// Subscription Filter (draft-ietf-moq-transport-23 §3.3.1 (Location Filters), §9.19.9 (LOCATION FILTER Parameter))
     ///
     /// SUBSCRIBE / REQUEST_UPDATE に含まれる。

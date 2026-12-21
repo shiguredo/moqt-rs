@@ -1,7 +1,7 @@
 # tokio-moq の PUBLISH に MessageParameters と応答を待たない送信を追加する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 
@@ -97,3 +97,32 @@ moq-pub が SUBSCRIBE_TRACKS の結果として PUBLISH を送るとき、`SUBSC
 - PUBLISH_NAMESPACE の API 変更。
 - SUBSCRIBE_TRACKS の送信 API の変更。
 - moq-pub の SUBSCRIBE_TRACKS 対応。
+
+## 解決方法
+
+- `MoqtClient::publish_track_with_parameters` と `MoqtClient::send_publish_track` を追加し、
+  呼び出し側の `MessageParameters` を PUBLISH に載せられるようにした。AUTHORIZATION_TOKEN は
+  既存の `with_auth_parameters` 経路で付与し、`SUBSCRIBE_TRACKS_ID` などは変更せずに core へ
+  渡す。
+- `send_publish_track` は PUBLISH_OK を待たずに request id を返し、PUBLISH_OK を
+  `SessionEvent::RequestOkReceived` として `next_event` で観測できるようにした。
+  配送対象は `send_publish_track` で送った request id の最初の 1 件だけで、REQUEST_ERROR は
+  既存の `RequestErrorReceived` で観測できる。request id は PUBLISH_OK / REQUEST_ERROR /
+  RequestTerminated / PUBLISH_DONE / close で回収する。
+- `SendPublishTrackError` を追加し、`Session::send_publish` が PUBLISH を送出せずに返した
+  失敗 (`SendRequest`) と、その後の `drain_events` の transport 失敗 (`Transport`) を区別した。
+  `SendRequestError::LocalFilterMismatch` を保持するため、0536 の TRACK_PROPERTY_FILTER 不通過を
+  PUBLISH_SKIPPED と区別できる。
+- 既存の `publish_track` は `publish_track_with_parameters` へ委譲し、送信内容・戻り値・
+  イベント列を維持した。`send_publish_skipped` は変更していない。
+- 自側 PUBLISH_DONE 後の遅延 PUBLISH_OK / REQUEST_UPDATE を吸収するため、`Subscription` に
+  `local_publish_done_sent` を追加し、`Session::is_local_publish_done_terminated` で判定する
+  ようにした。これにより `Pending(Publisher)` から PUBLISH_DONE を送った後でも、遅延した
+  PUBLISH_OK / REQUEST_UPDATE でセッションを閉じない。
+- テストを追加した。`publish_track_with_parameters` の PUBLISH_OK 待ち・REQUEST_ERROR・
+  SUBSCRIBE_TRACKS_ID の透過、`send_publish_track` の応答待ちなし送信・REQUEST_OK 配送・
+  REQUEST_ERROR 配送・REQUEST_UPDATE_OK 非配送・GOAWAY 後の `SendRequest`・encode 失敗の
+  `Transport`、既存 `publish_track` の RequestOkReceived 非配送、および PUBLISH_DONE 後の遅延
+  PUBLISH_OK / REQUEST_UPDATE 吸収を固定した。
+- `crates/tokio-moq/README.md`、`docs/missing-features.md` §5.2、`MoqtClient` の rustdoc を
+  更新した。

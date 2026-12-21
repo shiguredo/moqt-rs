@@ -1753,3 +1753,76 @@ fn update_failed_publish_done_then_peer_fin_terminates_request() {
         "peer FIN の到着で RequestTerminated(PeerStreamFin) が発行されること"
     );
 }
+
+/// Pending(Publisher) で PUBLISH_DONE を送った後に遅延 PUBLISH_OK が届いても閉じないこと
+///
+/// draft-ietf-moq-transport-23 §3.1 (Subscriptions) は Pending(Publisher) からの
+/// PUBLISH_DONE を許可する。publisher が PUBLISH_DONE を送った後に、subscriber が
+/// PUBLISH_DONE を観測する前に送った PUBLISH_OK が遅延して届くことは正当であり、
+/// SESSION_UNEXPECTED_MESSAGE でセッションを閉じてはならない。
+#[test]
+fn late_publish_ok_after_publish_done_is_absorbed() {
+    let (mut client, mut server) = establish_pair();
+    let rid = client
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            912,
+            MessageParameters::new(),
+            TrackProperties::new(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, pub_msg) = take_send_request(&mut client);
+    server
+        .recv_request(pub_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+
+    // client (publisher) が PUBLISH_OK を待たずに PUBLISH_DONE を送る
+    client
+        .send_publish_done(
+            rid,
+            0x2,
+            0,
+            shiguredo_moqt::message::ReasonPhrase::new("ended")
+                .expect("正当な reason phrase である"),
+        )
+        .expect("Pending(Publisher) から PUBLISH_DONE を送れること");
+    let (_, done_msg) = take_send_on_stream(&mut client);
+
+    // subscriber は PUBLISH_DONE を観測する前に PUBLISH_OK を送る
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::new())
+        .expect("PUBLISH_OK を送れること");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    // 続けて REQUEST_UPDATE も送る (PUBLISH_DONE と競合した in-flight 更新)
+    server
+        .send_request_update(rid, MessageParameters::new())
+        .expect("REQUEST_UPDATE を送れること");
+    let (_, update_msg) = take_send_on_stream(&mut server);
+
+    // client に PUBLISH_OK と REQUEST_UPDATE が遅延して届く。ここでセッションを閉じず、
+    // 応答を吸収すること
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("遅延 PUBLISH_OK を吸収できること");
+    client
+        .recv_stream_message(rid, update_msg)
+        .expect("遅延 REQUEST_UPDATE を吸収できること");
+    assert_eq!(
+        client.state(),
+        SessionState::Established,
+        "遅延 PUBLISH_OK でセッションが閉じないこと"
+    );
+    let mut saw_close = false;
+    while let Some(e) = client.poll_event() {
+        if matches!(e, SessionEvent::CloseSession(_)) {
+            saw_close = true;
+        }
+    }
+    assert!(!saw_close, "CloseSession が発行されないこと");
+
+    // 後から PUBLISH_DONE を subscriber が観測しても状態は整合する
+    server
+        .recv_stream_message(rid, done_msg)
+        .expect("PUBLISH_DONE を受信できること");
+}

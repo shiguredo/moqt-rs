@@ -25,10 +25,13 @@ macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では�
 - `multipath`：Multipath QUIC (RFC 10069) のモード、インターフェースのフィルタ、パス数と Path ID の上限、同時パス検証数、データ送信・ACK 返送・再送のスケジューラー、輻輳制御、損失検出、ネットワーク監視、keep-alive を設定する。tobi-quic の native QUIC 経路だけで使える (Windows では使えない)
 - `moqt_client::MoqtClient`：control stream と bidi request stream を駆動する。`establish_quic` /
   `establish_wt` (wt-h3) / `establish_wt_h2` / `establish_qmux` (qmux) で確立し、`publish_track` /
+  `publish_track_with_parameters` / `send_publish_track` /
   `subscribe_track` / `send_subscribe_ok` / `send_request_error` / `next_event` / `tick` などで
   MOQT メッセージをやり取りする (`establish_wt` は Windows ビルドでは提供しない)
 - `moqt_client::DataPlaneHandle`：subgroup stream (`send_subgroup_header` / `send_subgroup_object`) と datagram (`send_object_datagram` / `recv_datagram`) を `Session` へ通知する
 - `error::TransportError`：4 経路と MOQT メッセージのエラーを 1 つに統一する
+- `error::SendPublishTrackError`：`send_publish_track` の `Session::send_publish` 失敗と
+  `drain_events` 失敗を区別する
 - `metrics`：`tokio-metrics` のタスクメトリクスを一定間隔でログ出力するヘルパー
 
 ## セッション駆動

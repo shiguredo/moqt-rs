@@ -1,6 +1,8 @@
 //! 共有トランスポート層のエラー型
 //!
 //! QUIC / WebTransport / QMux の全戻り値をこの `TransportError` に統一する。
+//! 応答を待たない PUBLISH 送信だけは、`Session::send_publish` の記録前失敗と
+//! transport 失敗を区別するため [`SendPublishTrackError`] を返す。
 //! 各バイナリのアプリケーションエラー型は `From<TransportError>` を実装して
 //! `?` で伝播できるようにする。
 //!
@@ -243,6 +245,39 @@ impl From<shiguredo_moqt::error::MessageError> for TransportError {
 impl From<shiguredo_moqt::session::types::SessionError> for TransportError {
     fn from(e: shiguredo_moqt::session::types::SessionError) -> Self {
         Self::Internal(e.to_string())
+    }
+}
+
+/// 応答を待たない PUBLISH 送信のエラー
+///
+/// `Session::send_publish` の失敗と、その後の `drain_events` の失敗を区別する。
+/// 特に `SendRequestError::LocalFilterMismatch` は PUBLISH を送出していないローカル拒否で
+/// あり、呼び出し側が PUBLISH_SKIPPED と区別できる必要がある。
+#[derive(Debug)]
+pub enum SendPublishTrackError {
+    /// `Session::send_publish` が PUBLISH を送出せずに返した失敗
+    SendRequest(shiguredo_moqt::session::types::SendRequestError),
+    /// `Session::send_publish` 後の `drain_events` で起きた transport 層の失敗
+    ///
+    /// 先行イベントの処理で失敗した場合、PUBLISH の送出が完了しているとは限らない。
+    Transport(TransportError),
+}
+
+impl std::fmt::Display for SendPublishTrackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SendRequest(e) => write!(f, "send_publish: {e}"),
+            Self::Transport(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SendPublishTrackError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SendRequest(e) => Some(e),
+            Self::Transport(e) => Some(e),
+        }
     }
 }
 

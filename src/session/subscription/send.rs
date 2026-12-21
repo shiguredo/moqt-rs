@@ -247,6 +247,7 @@ impl Session {
             },
             publish_done: None,
             pending_publish_done: None,
+            local_publish_done_sent: false,
             filter,
             subscriber_priority,
             group_order,
@@ -576,6 +577,7 @@ impl Session {
             },
             publish_done: None,
             pending_publish_done: None,
+            local_publish_done_sent: false,
             filter,
             subscriber_priority: parameters.subscriber_priority(),
             group_order: parameters.group_order(),
@@ -1408,6 +1410,7 @@ impl Session {
             .get_mut(&request_id)
             .expect("subscription must exist while transitioning to Terminated by PUBLISH_DONE");
         subscription.state = SubscriptionState::Terminated;
+        subscription.local_publish_done_sent = true;
         // publisher の最終メッセージ (PUBLISH_DONE) で subscription が終端するため、
         // 未応答の REQUEST_UPDATE と MAX_REQUEST_UPDATES のクレジットを解放する。
         // 応答を返す経路が残らないため、保持し続ける理由がない。

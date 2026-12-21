@@ -554,7 +554,10 @@ impl Session {
     ) -> Result<(), SessionError> {
         let now_ms = self.timing.last_tick_ms;
         // 借用の都合で判定を共有借用より前に済ませる
-        let locally_terminated = self.is_locally_terminated_request(request_id);
+        // 自側 PUBLISH_DONE で Terminated になった publisher subscription も、遅延して
+        // 届く PUBLISH_OK を吸収する。
+        let locally_terminated = self.is_locally_terminated_request(request_id)
+            || self.is_local_publish_done_terminated(request_id);
         let subscription = self
             .subscriptions
             .get(&request_id)

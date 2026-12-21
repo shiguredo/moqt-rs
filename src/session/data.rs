@@ -5064,8 +5064,9 @@ impl Session {
     ///
     /// キャンセル経路 (`stop_sending` / `handle_err_for_subscription` /
     /// `close_subscription_on_stream_end` / `terminate_malformed_track` /
-    /// `handle_peer_subscribe_ok` の未知 Mandatory Track Property 検出) は `publish_done` を
-    /// 設定しないため、`Terminated` かつ `publish_done` が `None` であればキャンセル由来と
+    /// `handle_peer_subscribe_ok` の未知 Mandatory Track Property 検出) と、自側が
+    /// PUBLISH_DONE を送ったことによる `Terminated` は `publish_done` を設定しないため、
+    /// `Terminated` かつ `publish_done` が `None` であれば遅延応答を吸収できる終端と
     /// 判定できる。PUBLISH_DONE 受信による `Terminated` (`publish_done` が `Some`) は
     /// drain 期間中の遅延データを受理するため対象外
     /// (draft-ietf-moq-transport-23 §9.9)。
@@ -5073,6 +5074,20 @@ impl Session {
         self.subscriptions
             .get(&request_id)
             .is_some_and(is_cancelled_terminated)
+    }
+
+    /// 自側が PUBLISH_DONE を送って Terminated にした subscription かを判定する
+    ///
+    /// publisher が PUBLISH_DONE を送った後に、subscriber が送った PUBLISH_OK や
+    /// REQUEST_UPDATE が遅延して届くことは正当である。これらを状態違反にせず吸収する
+    /// 判定に使う。受信した PUBLISH_DONE の drain 状態は含めない。
+    pub(super) fn is_local_publish_done_terminated(&self, request_id: u64) -> bool {
+        self.subscriptions
+            .get(&request_id)
+            .is_some_and(|subscription| {
+                subscription.state == SubscriptionState::Terminated
+                    && subscription.local_publish_done_sent
+            })
     }
 
     /// 帰属実績 / override 所有者の request_id が現在も有効な購読先かを判定する

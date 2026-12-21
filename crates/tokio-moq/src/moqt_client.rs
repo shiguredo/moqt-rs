@@ -50,7 +50,9 @@ use shiguredo_moqt::{
     stream::subgroup::SubgroupHeader, track_properties::TrackProperties,
 };
 
-use crate::error::{Result, TransportError, normalize_request_error_code, session_error_code};
+use crate::error::{
+    Result, SendPublishTrackError, TransportError, normalize_request_error_code, session_error_code,
+};
 use crate::qmux::QmuxSession;
 use crate::quic::{StopSendingObserved, StopSendingReceiver};
 use crate::transport::{
@@ -1363,6 +1365,12 @@ struct SessionDriver {
     incoming_requests: VecDeque<IncomingRequest>,
     /// peer から届いた未処理の REQUEST_UPDATE
     incoming_updates: VecDeque<IncomingRequestUpdate>,
+    /// 応答を待たずに送った PUBLISH の Request ID
+    ///
+    /// `SessionEvent::RequestOkReceived` は通常はアプリへ配送しないが、この集合に含まれる
+    /// Request ID の最初の `RequestOkReceived` だけを配送する。`send_publish_track` が
+    /// 登録し、PUBLISH_OK / REQUEST_ERROR / 終端 / close で取り除く。
+    async_publish_requests: HashSet<u64>,
     /// drain_events が Session から取り出した notable イベント
     ///
     /// `drain_events` は受信メッセージを契機に生成されたイベントも一緒に poll するため、
@@ -1387,8 +1395,10 @@ struct SessionDriver {
 /// 配送対象から漏れたイベントはアプリへ届かない。
 ///
 /// 配送対象の判定は `drain_events` の arm の列挙が行う。この述語は同じ集合を表し、
-/// notable / 非配送の 2 つの arm が debug ビルドで一致を検査する (`CloseSession` /
+/// 通常の notable / 非配送の arm が debug ビルドで一致を検査する (`CloseSession` /
 /// `PeerClosed` は専用 arm で配送するため、単体テストで notable であることを固定する)。
+/// `RequestOkReceived` は固定の配送対象ではないが、`send_publish_track` が登録した
+/// Request ID の最初の 1 件だけを `drain_events` の専用 arm が配送する。
 /// variant を追加するときは arm の列挙とこの述語の両方を更新する (リリースビルドでは
 /// arm の debug_assert は実行されない)。
 fn is_notable_event(event: &SessionEvent) -> bool {
@@ -1782,7 +1792,8 @@ fn authorization_parameter(token: &AuthorizationToken) -> MessageParameter {
 /// MALFORMED_AUTH_TOKEN で拒否) の対象にもなりうる。付与漏れ
 /// (draft-ietf-moq-msf-02 §11.5.3 の MUST) を避ける側に倒す。
 ///
-/// PUBLISH (`publish_track`) / SUBSCRIBE (`subscribe_track_inner`) / FETCH (`fetch`) /
+/// PUBLISH (`publish_track` / `publish_track_with_parameters` / `send_publish_track`) /
+/// SUBSCRIBE (`subscribe_track_inner`) / FETCH (`fetch`) /
 /// REQUEST_UPDATE (`send_request_update`) は本関数の単一経路でトークンを付与する。
 /// 送信経路を追加するときも本関数を通すこと。なお SETUP は `establish_*` の `cat_tokens`
 /// 引数から `shiguredo_moqt::parameter::build_client_setup_options` が option として組み立てる別経路である。
@@ -2324,6 +2335,7 @@ impl MoqtClient {
             outgoing_fetch_streams: HashMap::new(),
             incoming_requests: VecDeque::new(),
             incoming_updates: VecDeque::new(),
+            async_publish_requests: HashSet::new(),
             notable_events: VecDeque::new(),
             control_rx,
             bidi_tx,
@@ -2382,6 +2394,7 @@ impl MoqtClient {
 
     /// PUBLISH を発行し、REQUEST_OK または REQUEST_ERROR が返るまで待つ (publisher 側)
     ///
+    /// パラメータを指定する場合は [`Self::publish_track_with_parameters`] を使う。
     /// `track_properties` は PUBLISH に載せる Track Properties である
     /// (draft-ietf-moq-transport-23 §9.8 (PUBLISH) / §8.4 (Track and Object Properties))。
     /// 不要な場合は空を渡す。
@@ -2392,6 +2405,30 @@ impl MoqtClient {
         track_alias: u64,
         track_properties: TrackProperties,
     ) -> Result<u64> {
+        self.publish_track_with_parameters(
+            namespace,
+            track_name,
+            track_alias,
+            MessageParameters::new(),
+            track_properties,
+        )
+        .await
+    }
+
+    /// PUBLISH を発行し、REQUEST_OK または REQUEST_ERROR が返るまで待つ (publisher 側)
+    ///
+    /// [`Self::publish_track`] と違い、呼び出し側が指定した [`MessageParameters`] を
+    /// PUBLISH に載せる。`SUBSCRIBE_TRACKS_ID` の付与は呼び出し側の責務であり、この API は
+    /// 呼び出し側が指定したパラメータを保持し、AUTHORIZATION_TOKEN だけを追加して core へ渡す。
+    /// `track_properties` は PUBLISH に載せる Track Properties である。
+    pub async fn publish_track_with_parameters(
+        &mut self,
+        namespace: TrackNamespace,
+        track_name: Vec<u8>,
+        track_alias: u64,
+        parameters: MessageParameters,
+        track_properties: TrackProperties,
+    ) -> Result<u64> {
         let request_id = {
             let mut session = lock_session(&self.session);
             session
@@ -2399,7 +2436,7 @@ impl MoqtClient {
                     namespace,
                     track_name,
                     track_alias,
-                    with_auth_parameters(MessageParameters::new(), &self.auth_tokens),
+                    with_auth_parameters(parameters, &self.auth_tokens),
                     track_properties,
                 )
                 .map_err(|e| TransportError::Internal(format!("send_publish: {e}")))?
@@ -2411,6 +2448,56 @@ impl MoqtClient {
             track_alias
         );
         self.wait_subscription_resolved(request_id).await?;
+        Ok(request_id)
+    }
+
+    /// PUBLISH を応答待ちなしで発行する (publisher 側)
+    ///
+    /// PUBLISH_OK / REQUEST_ERROR を待たずに request id を返す。PUBLISH_OK は
+    /// [`ClientEvent::Session`] の [`SessionEvent::RequestOkReceived`] として `next_event` で
+    /// 観測でき、REQUEST_ERROR は既存の [`SessionEvent::RequestErrorReceived`] で観測できる。
+    ///
+    /// 呼び出し側が指定したパラメータを保持し、AUTHORIZATION_TOKEN だけを追加して core へ
+    /// 渡す。`track_properties` は PUBLISH に載せる Track Properties である。
+    ///
+    /// `Session::send_publish` が PUBLISH を送出せずに返した失敗は
+    /// [`SendPublishTrackError::SendRequest`] として返す。
+    /// `SendRequestError::LocalFilterMismatch` は PUBLISH を送っていないことを表すため、
+    /// 呼び出し側は PUBLISH_SKIPPED と区別できる。
+    pub async fn send_publish_track(
+        &mut self,
+        namespace: TrackNamespace,
+        track_name: Vec<u8>,
+        track_alias: u64,
+        parameters: MessageParameters,
+        track_properties: TrackProperties,
+    ) -> std::result::Result<u64, SendPublishTrackError> {
+        let request_id = {
+            let mut session = lock_session(&self.session);
+            session
+                .send_publish(
+                    namespace,
+                    track_name,
+                    track_alias,
+                    with_auth_parameters(parameters, &self.auth_tokens),
+                    track_properties,
+                )
+                .map_err(SendPublishTrackError::SendRequest)?
+        };
+        self.drain_events()
+            .await
+            .map_err(SendPublishTrackError::Transport)?;
+        // PUBLISH_OK はこの時点より前に届かない。drain_events が PUBLISH の SendRequest を
+        // 処理した後に登録し、後続の next_event で PUBLISH_OK を観測できるようにする。
+        // drain 中にセッションが閉じた場合は、close の後始末で集合が clear 済みなので登録しない。
+        if lock_session(&self.session).state() == SessionState::Established {
+            self.idle_driver().async_publish_requests.insert(request_id);
+        }
+        tracing::info!(
+            "Sent PUBLISH without waiting for response (request_id={}, alias={})",
+            request_id,
+            track_alias
+        );
         Ok(request_id)
     }
 
@@ -2439,6 +2526,9 @@ impl MoqtClient {
                 .map_err(|e| TransportError::Internal(format!("send_publish_done: {e}")))?;
         }
         self.drain_events().await?;
+        self.idle_driver()
+            .async_publish_requests
+            .remove(&request_id);
         // bidi 送信側の後始末は不要である。PUBLISH_DONE は subscription の最終メッセージであり、
         // 直前の drain_events が SendOnStream { fin: true } を処理する時点で送信半は FIN 済みで
         // 台帳 (bidi_sends) から外れている。ここで取り出しても常に None になる。
@@ -2822,15 +2912,16 @@ impl MoqtClient {
     ///
     /// session の注目イベント (GoawayReceived / GoawayDrainReady / CloseSession / PeerClosed /
     /// PublishDoneReceived / ResetDataStream / OpenFillFetchStream / FetchOkReceived /
-    /// TrackStatusUnsupported / RequestErrorReceived) に加えて、peer (MOQT relay) から届いた要求を
+    /// TrackStatusUnsupported / RequestErrorReceived /
+    /// `send_publish_track` の対象 Request ID の RequestOkReceived) に加えて、peer (MOQT relay) から届いた要求を
     /// [`ClientEvent::Request`]、REQUEST_UPDATE を [`ClientEvent::RequestUpdate`] として返す。
     /// 未処理の要求が溜まっている場合はそちらを優先して返す (アプリ向けキュー
     /// (`incoming_updates` / `incoming_requests`) は notable イベントより優先する)。
     /// REQUEST_UPDATE は応答を待たせると peer の control message timeout を招くため、
     /// 要求より先に返す。
     ///
-    /// Session のイベントは `drain_events` で I/O 操作へ変換し、配送対象
-    /// (`is_notable_event`) は `notable_events` 経由で返す。
+    /// Session のイベントは `drain_events` で I/O 操作へ変換し、固定の notable イベントと
+    /// `send_publish_track` の対象 Request ID の RequestOkReceived は `notable_events` 経由で返す。
     ///
     /// `RequestErrorReceived` は FETCH に限らず、自側が送った SUBSCRIBE / PUBLISH /
     /// TRACK_STATUS / REQUEST_UPDATE の拒否でも届く。`subscribe_track` / `publish_track` は
@@ -4119,6 +4210,7 @@ impl SessionDriver {
                     }
                     self.notable_events
                         .push_back(SessionEvent::CloseSession(err));
+                    self.async_publish_requests.clear();
                     // 閉じた後は Session のイベントを I/O へ変換できないため drain を終える。
                     // キューが空である観測を伴う通常の回収 (`forget_ready_requests`) には
                     // 到達しないため、ここで回収を済ませる
@@ -4131,6 +4223,7 @@ impl SessionDriver {
                     // 届けるため配送キューへ積む。
                     self.notable_events
                         .push_back(SessionEvent::PeerClosed(error));
+                    self.async_publish_requests.clear();
                     // 以後の Session イベントは I/O へ変換できないため drain を終える。
                     // 回収は `CloseSession` と同じ理由でここで済ませる
                     self.cleanup_closed_requests().await;
@@ -4207,6 +4300,7 @@ impl SessionDriver {
                     self.notable_events.push_back(ev);
                 }
                 ev @ SessionEvent::RequestTerminated {
+                    request_id,
                     reason: TerminationReason::MalformedTrack { .. },
                     ..
                 } => {
@@ -4218,11 +4312,35 @@ impl SessionDriver {
                         is_notable_event(&ev),
                         "notable event predicate is inconsistent with this arm"
                     );
+                    self.async_publish_requests.remove(&request_id);
                     self.notable_events.push_back(ev);
                 }
+                ev @ SessionEvent::RequestTerminated { request_id, .. } => {
+                    // Malformed Track 以外の終端でも、応答を待たない PUBLISH の
+                    // Request ID を回収する。
+                    self.async_publish_requests.remove(&request_id);
+                    debug_assert!(
+                        !is_notable_event(&ev),
+                        "notable event predicate is inconsistent with this arm"
+                    );
+                }
+                ev @ SessionEvent::RequestOkReceived { request_id, .. } => {
+                    // 応答を待たない PUBLISH の Request ID だけを配送する。
+                    // 同じ Request ID の最初の RequestOkReceived が PUBLISH_OK であり、
+                    // 後続の REQUEST_UPDATE_OK は配送しない。
+                    // draft-ietf-moq-transport-23 §3.1 (Subscriptions) / §9.5 (REQUEST_UPDATE):
+                    // PUBLISH の応答は PUBLISH_OK が最初で、REQUEST_UPDATE_OK は確立後の
+                    // 更新に対する応答である。節番号・規則は draft 由来であり将来変わりうる。
+                    debug_assert!(
+                        !is_notable_event(&ev),
+                        "notable event predicate is inconsistent with this arm"
+                    );
+                    let deliver = self.async_publish_requests.remove(&request_id);
+                    if deliver {
+                        self.notable_events.push_back(ev);
+                    }
+                }
                 ev @ (SessionEvent::Established
-                | SessionEvent::RequestTerminated { .. }
-                | SessionEvent::RequestOkReceived { .. }
                 | SessionEvent::PublishStateNotifyReceived { .. }
                 | SessionEvent::SendPaddingStream { .. }
                 | SessionEvent::SendPaddingDatagram { .. }) => {
@@ -4238,15 +4356,16 @@ impl SessionDriver {
                     // (draft-ietf-moq-transport-23 §9.10 (PUBLISH_STATE_NOTIFY))。
                     // SendPaddingStream / SendPaddingDatagram は padding を要求していないため
                     // 到達しない。
-                    // その他の Received 系 / Established / RequestTerminated は本 example では特別な処理を行わない。
+                    // その他の Received 系 / Established は本 example では特別な処理を行わない。
                 }
-                ev @ SessionEvent::RequestErrorReceived { .. } => {
+                ev @ SessionEvent::RequestErrorReceived { request_id, .. } => {
                     // アプリ (`next_event`) へも届ける notable イベントである。FETCH の拒否は
                     // この経路でしか観測できず、Retry Interval と Error Details もここにだけ載る
                     debug_assert!(
                         is_notable_event(&ev),
                         "notable event predicate is inconsistent with this arm"
                     );
+                    self.async_publish_requests.remove(&request_id);
                     self.notable_events.push_back(ev);
                 }
             }

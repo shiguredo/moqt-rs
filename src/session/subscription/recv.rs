@@ -316,6 +316,7 @@ impl Session {
             },
             publish_done: None,
             pending_publish_done: None,
+            local_publish_done_sent: false,
             filter,
             subscriber_priority,
             group_order,
@@ -656,6 +657,7 @@ impl Session {
             },
             publish_done: None,
             pending_publish_done: None,
+            local_publish_done_sent: false,
             filter,
             subscriber_priority,
             group_order,
@@ -973,7 +975,10 @@ impl Session {
         //
         // state / role の検証はローカル終端済みの request でも行う (state のみ緩める)。
         // 応答を送れないことと、送信者として正当かは独立である。
-        let locally_terminated = self.is_locally_terminated_request(request_id);
+        // 自側 PUBLISH_DONE で Terminated になった publisher subscription も、遅延して
+        // 届く REQUEST_UPDATE を吸収する。
+        let locally_terminated = self.is_locally_terminated_request(request_id)
+            || self.is_local_publish_done_terminated(request_id);
         let table = self.locate_request(request_id);
         let (table, allowed, scope_error) = match table {
             Some(t @ RequestTable::Subscription) => {

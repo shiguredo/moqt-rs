@@ -1198,7 +1198,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use shiguredo_moqt::error::{
-        SESSION_CLOSED_CONTROL_STREAM, SESSION_CONTROL_MESSAGE_TIMEOUT,
+        REQUEST_DOES_NOT_EXIST, SESSION_CLOSED_CONTROL_STREAM, SESSION_CONTROL_MESSAGE_TIMEOUT,
         SESSION_FIELD_LENGTH_EXCEEDED, SESSION_INVALID_FIELD, SESSION_INVALID_PATH,
         SESSION_INVALID_REQUEST_ID, SESSION_INVALID_STREAM_HEADER, SESSION_MALFORMED_AUTH_TOKEN,
         SESSION_MALFORMED_KEY_VALUE, SESSION_ROLE_VIOLATION, SESSION_UNEXPECTED_MESSAGE,
@@ -1207,12 +1207,18 @@ mod tests {
     use shiguredo_moqt::message::Subscribe;
     use shiguredo_moqt::message::SubscribeNamespace;
     use shiguredo_moqt::message::common::TrackNamespace;
+    use shiguredo_moqt::message_parameter::{
+        MessageParameter, MessageParameterValue, MessageParameters, PARAM_EXPIRES,
+        PARAM_SUBSCRIBE_TRACKS_ID,
+    };
     use shiguredo_moqt::parameter::{SetupOption, SetupOptionValue};
+    use shiguredo_moqt::session::types::{RequestKind, SendRequestError};
     use shiguredo_moqt::track_properties::{
         PROP_DYNAMIC_GROUPS, TrackProperty, TrackPropertyValue,
     };
 
     use super::*;
+    use crate::error::SendPublishTrackError;
     use crate::moqt_client::{ClientEvent, MoqtClient};
 
     /// 基盤を使うテストの上限時間 (ハングを失敗として観測する)
@@ -4001,6 +4007,489 @@ mod tests {
                 started.elapsed() < Duration::from_secs(2),
                 "期限で打ち切ること: {:?}",
                 started.elapsed()
+            );
+        })
+        .await;
+    }
+
+    /// `publish_track_with_parameters` が呼び出し側のパラメータを PUBLISH に載せること
+    ///
+    /// `SUBSCRIBE_TRACKS_ID` を tokio-moq が追加・変更せずに core へ渡すことを固定する。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_track_with_parameters_sends_subscribe_tracks_id() {
+        run_with_timeout(async {
+            let (mut peer, mut client) = connect_pair().await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let mut parameters = MessageParameters::new();
+            parameters.push(MessageParameter {
+                param_type: PARAM_SUBSCRIBE_TRACKS_ID,
+                value: MessageParameterValue::VarInt(42),
+            });
+
+            let peer_task = async {
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("PUBLISH を受理できること");
+                let request_id = match message {
+                    ControlMessage::Publish(publish) => {
+                        assert_eq!(
+                            publish.parameters.subscribe_tracks_id(),
+                            Some(42),
+                            "SUBSCRIBE_TRACKS_ID がそのまま載ること"
+                        );
+                        publish.request_id
+                    }
+                    other => panic!("PUBLISH として受理されること: {other:?}"),
+                };
+                peer.send_request_ok(request_id)
+                    .await
+                    .expect("PUBLISH_OK を返せること");
+                request_id
+            };
+            let (result, request_id) = tokio::join!(
+                client.publish_track_with_parameters(
+                    namespace,
+                    b"video".to_vec(),
+                    7,
+                    parameters,
+                    TrackProperties::new(),
+                ),
+                peer_task
+            );
+            assert_eq!(
+                result.expect("PUBLISH が成立すること"),
+                request_id,
+                "返る Request ID が peer の受理した Request ID と一致すること"
+            );
+        })
+        .await;
+    }
+
+    /// `send_publish_track` が PUBLISH_OK を待たずに返り、後から PUBLISH_OK を観測できること
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_publish_track_returns_before_publish_ok_and_delivers_request_ok() {
+        run_with_timeout(async {
+            let (mut peer, mut client) = connect_pair().await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let mut parameters = MessageParameters::new();
+            parameters.push(MessageParameter {
+                param_type: PARAM_SUBSCRIBE_TRACKS_ID,
+                value: MessageParameterValue::VarInt(43),
+            });
+
+            let peer_task = async {
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("PUBLISH を受理できること");
+                match message {
+                    ControlMessage::Publish(publish) => {
+                        assert_eq!(
+                            publish.parameters.subscribe_tracks_id(),
+                            Some(43),
+                            "SUBSCRIBE_TRACKS_ID がそのまま載ること"
+                        );
+                        publish.request_id
+                    }
+                    other => panic!("PUBLISH として受理されること: {other:?}"),
+                }
+            };
+            let (sent, request_id) = tokio::join!(
+                client.send_publish_track(
+                    namespace,
+                    b"video".to_vec(),
+                    7,
+                    parameters,
+                    TrackProperties::new(),
+                ),
+                peer_task
+            );
+            assert_eq!(
+                sent.expect("応答を待たずに PUBLISH を送れること"),
+                request_id,
+                "返る Request ID が peer の受理した Request ID と一致すること"
+            );
+
+            peer.send_request_ok(request_id)
+                .await
+                .expect("PUBLISH_OK を返せること");
+            let event = loop {
+                match client.next_event().await.expect("イベントを取得できること") {
+                    Some(ClientEvent::Session(event @ SessionEvent::RequestOkReceived { .. })) => {
+                        break event;
+                    }
+                    Some(_) => continue,
+                    None => panic!("next_event が終了した"),
+                }
+            };
+            match event {
+                SessionEvent::RequestOkReceived {
+                    request_id: observed_id,
+                    request_kind,
+                    ..
+                } => {
+                    assert_eq!(observed_id, request_id, "対象の Request ID であること");
+                    assert_eq!(
+                        request_kind,
+                        RequestKind::Publish,
+                        "PUBLISH の応答であること"
+                    );
+                }
+                other => panic!("RequestOkReceived を期待したが {other:?} だった"),
+            }
+        })
+        .await;
+    }
+
+    /// 応答を待つ `publish_track` の PUBLISH_OK は `next_event` へ配送しないこと
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_track_request_ok_is_not_delivered_to_next_event() {
+        run_with_timeout(async {
+            let (mut peer, mut client) = connect_pair().await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let peer_task = async {
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("PUBLISH を受理できること");
+                let request_id = match message {
+                    ControlMessage::Publish(publish) => publish.request_id,
+                    other => panic!("PUBLISH として受理されること: {other:?}"),
+                };
+                peer.send_request_ok(request_id)
+                    .await
+                    .expect("PUBLISH_OK を返せること");
+                request_id
+            };
+            let (result, request_id) = tokio::join!(
+                client.publish_track(namespace, b"video".to_vec(), 7, TrackProperties::new()),
+                peer_task
+            );
+            assert_eq!(result.expect("PUBLISH が成立すること"), request_id);
+            let event = tokio::time::timeout(Duration::from_millis(100), client.next_event()).await;
+            assert!(
+                event.is_err(),
+                "publish_track の PUBLISH_OK は next_event へ配送されないこと"
+            );
+        })
+        .await;
+    }
+
+    /// `publish_track_with_parameters` が PUBLISH_OK を待つこと
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_track_with_parameters_waits_for_publish_ok() {
+        run_with_timeout(async {
+            let (mut peer, client) = connect_pair().await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let mut parameters = MessageParameters::new();
+            parameters.push(MessageParameter {
+                param_type: PARAM_SUBSCRIBE_TRACKS_ID,
+                value: MessageParameterValue::VarInt(44),
+            });
+            let mut publish_task = tokio::spawn(async move {
+                let mut client = client;
+                client
+                    .publish_track_with_parameters(
+                        namespace,
+                        b"video".to_vec(),
+                        7,
+                        parameters,
+                        TrackProperties::new(),
+                    )
+                    .await
+            });
+            let message = peer
+                .recv_request_start()
+                .await
+                .expect("PUBLISH を受理できること");
+            let request_id = match message {
+                ControlMessage::Publish(publish) => publish.request_id,
+                other => panic!("PUBLISH として受理されること: {other:?}"),
+            };
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut publish_task)
+                    .await
+                    .is_err(),
+                "PUBLISH_OK を返すまで publish_track_with_parameters は完了しないこと"
+            );
+            peer.send_request_ok(request_id)
+                .await
+                .expect("PUBLISH_OK を返せること");
+            let result = publish_task
+                .await
+                .expect("publish タスクが終了すること")
+                .expect("PUBLISH が成立すること");
+            assert_eq!(result, request_id);
+        })
+        .await;
+    }
+
+    /// `send_publish_track` の REQUEST_ERROR を既存の RequestErrorReceived で観測できること
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_publish_track_request_error_is_delivered() {
+        run_with_timeout(async {
+            let (mut peer, mut client) = connect_pair().await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let peer_task = async {
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("PUBLISH を受理できること");
+                match message {
+                    ControlMessage::Publish(publish) => publish.request_id,
+                    other => panic!("PUBLISH として受理されること: {other:?}"),
+                }
+            };
+            let (sent, request_id) = tokio::join!(
+                client.send_publish_track(
+                    namespace,
+                    b"video".to_vec(),
+                    7,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                ),
+                peer_task
+            );
+            assert_eq!(
+                sent.expect("応答を待たずに PUBLISH を送れること"),
+                request_id
+            );
+            peer.send_request_error(request_id, REQUEST_DOES_NOT_EXIST, 0, "rejected for test")
+                .await
+                .expect("REQUEST_ERROR を返せること");
+            let event = loop {
+                match client.next_event().await.expect("イベントを取得できること") {
+                    Some(ClientEvent::Session(
+                        event @ SessionEvent::RequestErrorReceived { .. },
+                    )) => break event,
+                    Some(_) => continue,
+                    None => panic!("next_event が終了した"),
+                }
+            };
+            match event {
+                SessionEvent::RequestErrorReceived {
+                    request_id: observed_id,
+                    ..
+                } => assert_eq!(observed_id, request_id),
+                other => panic!("RequestErrorReceived を期待したが {other:?} だった"),
+            }
+        })
+        .await;
+    }
+
+    /// 応答を待たない PUBLISH の記録前失敗を `SendRequest` として区別できること
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_publish_track_reports_send_request_error_after_goaway() {
+        run_with_timeout(async {
+            let (mut peer, mut client) = connect_pair().await;
+            peer.send_goaway(Vec::new(), 0)
+                .await
+                .expect("GOAWAY を送れること");
+            // GOAWAY を Session に反映する
+            let _ = client.next_event().await.expect("イベントを取得できること");
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let result = client
+                .send_publish_track(
+                    namespace,
+                    b"video".to_vec(),
+                    7,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(SendPublishTrackError::SendRequest(
+                        SendRequestError::PeerGoawayReceived
+                    ))
+                ),
+                "GOAWAY 後の PUBLISH は SendRequest(PeerGoawayReceived) になること: {result:?}"
+            );
+        })
+        .await;
+    }
+
+    /// 同じ Request ID の REQUEST_UPDATE_OK は PUBLISH_OK の後に配送しないこと
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_publish_track_does_not_deliver_request_update_ok() {
+        run_with_timeout(async {
+            let (mut peer, mut client) = connect_pair().await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let peer_task = async {
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("PUBLISH を受理できること");
+                match message {
+                    ControlMessage::Publish(publish) => publish.request_id,
+                    other => panic!("PUBLISH として受理されること: {other:?}"),
+                }
+            };
+            let (sent, request_id) = tokio::join!(
+                client.send_publish_track(
+                    namespace,
+                    b"video".to_vec(),
+                    7,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                ),
+                peer_task
+            );
+            assert_eq!(sent.expect("PUBLISH を送れること"), request_id);
+            peer.send_request_ok(request_id)
+                .await
+                .expect("PUBLISH_OK を返せること");
+            // PUBLISH_OK を 1 件観測して配送対象から外す
+            loop {
+                match client.next_event().await.expect("イベントを取得できること") {
+                    Some(ClientEvent::Session(SessionEvent::RequestOkReceived {
+                        request_id: observed_id,
+                        ..
+                    })) if observed_id == request_id => break,
+                    Some(_) => continue,
+                    None => panic!("next_event が終了した"),
+                }
+            }
+            let update_params = MessageParameters::new();
+            let (update_result, ()) = tokio::join!(
+                client.send_request_update(request_id, update_params),
+                async {
+                    let read = peer
+                        .recv_request_stream_message(request_id)
+                        .await
+                        .expect("REQUEST_UPDATE を読めること");
+                    let message = match read {
+                        RequestStreamRead::Message(message) => message,
+                        RequestStreamRead::Closed(_) => panic!("REQUEST_UPDATE の前に閉じた"),
+                    };
+                    peer.session
+                        .recv_stream_message(request_id, message)
+                        .expect("REQUEST_UPDATE を Session に渡せること");
+                    peer.send_request_ok(request_id)
+                        .await
+                        .expect("REQUEST_OK を返せること");
+                }
+            );
+            update_result.expect("REQUEST_UPDATE を送れること");
+            // 同じ request stream に 2 回目の REQUEST_UPDATE を送り、REQUEST_ERROR を
+            // 返させる。同一 stream の順序により、先行する REQUEST_UPDATE_OK が
+            // 処理済みであることを確定できる。
+            let (second_update_result, ()) = tokio::join!(
+                client.send_request_update(request_id, MessageParameters::new()),
+                async {
+                    let read = peer
+                        .recv_request_stream_message(request_id)
+                        .await
+                        .expect("2 回目の REQUEST_UPDATE を読めること");
+                    let message = match read {
+                        RequestStreamRead::Message(message) => message,
+                        RequestStreamRead::Closed(_) => panic!("2 回目の前に閉じた"),
+                    };
+                    peer.session
+                        .recv_stream_message(request_id, message)
+                        .expect("2 回目の REQUEST_UPDATE を Session に渡せること");
+                    peer.send_request_error(
+                        request_id,
+                        REQUEST_DOES_NOT_EXIST,
+                        0,
+                        "update rejected for test",
+                    )
+                    .await
+                    .expect("REQUEST_ERROR を返せること");
+                }
+            );
+            second_update_result.expect("2 回目の REQUEST_UPDATE を送れること");
+            let event = client
+                .next_event()
+                .await
+                .expect("イベントを取得できること")
+                .expect("イベントがあること");
+            assert!(
+                matches!(
+                    event,
+                    ClientEvent::Session(SessionEvent::RequestErrorReceived { .. })
+                ),
+                "REQUEST_UPDATE_OK は配送されず、後続の REQUEST_ERROR が届くこと: {event:?}"
+            );
+        })
+        .await;
+    }
+
+    /// `publish_track_with_parameters` が REQUEST_ERROR を受けて失敗すること
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_track_with_parameters_returns_error_on_request_error() {
+        run_with_timeout(async {
+            let (mut peer, mut client) = connect_pair().await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let peer_task = async {
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("PUBLISH を受理できること");
+                let request_id = match message {
+                    ControlMessage::Publish(publish) => publish.request_id,
+                    other => panic!("PUBLISH として受理されること: {other:?}"),
+                };
+                peer.send_request_error(request_id, REQUEST_DOES_NOT_EXIST, 0, "rejected for test")
+                    .await
+                    .expect("REQUEST_ERROR を返せること");
+                request_id
+            };
+            let (result, request_id) = tokio::join!(
+                client.publish_track_with_parameters(
+                    namespace,
+                    b"video".to_vec(),
+                    7,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                ),
+                peer_task
+            );
+            assert!(
+                result.is_err(),
+                "REQUEST_ERROR では publish_track_with_parameters が失敗すること: {request_id}"
+            );
+        })
+        .await;
+    }
+
+    /// `send_publish_track` の `drain_events` 失敗が `Transport` として返ること
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_publish_track_reports_transport_error_on_encode_failure() {
+        run_with_timeout(async {
+            let (_peer, mut client) = connect_pair().await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let mut parameters = MessageParameters::new();
+            // 同じパラメータ型を 2 件載せると PUBLISH の encode が失敗する。
+            for _ in 0..2 {
+                parameters.push(MessageParameter {
+                    param_type: PARAM_EXPIRES,
+                    value: MessageParameterValue::VarInt(1),
+                });
+            }
+            let result = client
+                .send_publish_track(
+                    namespace,
+                    b"video".to_vec(),
+                    7,
+                    parameters,
+                    TrackProperties::new(),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(SendPublishTrackError::Transport(_))),
+                "encode 失敗は Transport として返ること: {result:?}"
             );
         })
         .await;
