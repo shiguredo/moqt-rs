@@ -10075,10 +10075,10 @@ async fn dynamic_track_add_and_end_sends_publish_done() {
             &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
         )
         .await;
+        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
 
         let (objects_tx, objects_rx) = tokio::sync::mpsc::channel(4);
-        let mut msf_track = MsfTrack::new("camera".to_string(), MsfPackaging::Loc, true);
-        msf_track.codec = Some("vp8".to_string());
+        let msf_track = MsfTrack::new("camera".to_string(), MsfPackaging::Loc, true);
         commands
             .send(TrackCommand::Add(Box::new(TrackSpec {
                 track_name: b"camera".to_vec(),
@@ -10098,6 +10098,8 @@ async fn dynamic_track_add_and_end_sends_publish_done() {
         wait_for(peer.send_request_ok(request_id))
             .await
             .expect("PUBLISH_OK を返せること");
+        // PUBLISH_OK の処理で catalog が再公開されたことを確認してから終了コマンドを送る
+        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
 
         commands
             .send(TrackCommand::End(b"camera".to_vec()))

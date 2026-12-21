@@ -1280,7 +1280,7 @@ impl BoundedSuffixSet {
 ///
 /// `NamespaceSubscription::received_namespaces` で使う。完全な namespace は prefix と suffix を
 /// 結合して必要な時だけ構築する。prefix は `NamespaceSubscription::track_namespace` と
-/// 同期して保持し、prefix 更新時は [`ReceivedNamespaceSet::rekey`] で suffix を付け替える。
+/// 同期して保持し、prefix 更新時は `ReceivedNamespaceSet::rekey` で suffix を付け替える。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReceivedNamespaceSet {
     /// 完全な namespace を組み立てるための現在の prefix

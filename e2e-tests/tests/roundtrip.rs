@@ -2695,10 +2695,22 @@ async fn publish_and_subscribe_publisher_reconnect_roundtrip() {
 
     // 4. publisher 1 を shutdown し、パイプラインの終了を待つ
     publisher1.stop().await;
-    // publisher 1 停止時点の MP4 サイズを記録する
-    let mp4_size_after_publisher1_stop = std::fs::metadata(&mp4_path)
-        .expect("MP4 ファイルが作成されていること")
-        .len();
+    // publisher 1 停止時点の MP4 サイズを記録する。録画ファイルは録画用スレッドが
+    // 最初のサンプルを書き出す時点で作られるため、作成されるまで待つ
+    let mp4_deadline = Instant::now() + READY_TIMEOUT;
+    let mp4_size_after_publisher1_stop = loop {
+        match std::fs::metadata(&mp4_path) {
+            Ok(metadata) if metadata.len() > 0 => break metadata.len(),
+            _ => {
+                assert!(
+                    Instant::now() < mp4_deadline,
+                    "publisher 1 停止後に MP4 ファイルが作成されませんでした: path={}",
+                    mp4_path.display()
+                );
+                tokio::time::sleep(RECONNECT_POLL_INTERVAL).await;
+            }
+        }
+    };
 
     // 5. フレームが RECONNECT_QUIET_PERIOD の間届かなくなるまで drain し、
     //    最後の映像 timestamp_us と音声 pts_us を記録する

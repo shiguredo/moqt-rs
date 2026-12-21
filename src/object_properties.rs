@@ -660,8 +660,8 @@ impl RangeSet {
 /// object を到着順に `observe_object*` へ渡す。
 ///
 /// `seen_groups` / `prior_group_gaps` のような Group 区間と、Group ごとの
-/// `seen_objects` / `prior_object_gaps` の Object ID 区間は、それぞれ [`RangeSet`] の
-/// 区間数上限 ([`MAX_RANGE_SET_ENTRIES`]) で有界化する。上限超過時は最も古い区間を
+/// `seen_objects` / `prior_object_gaps` の Object ID 区間は、それぞれ `RangeSet` の
+/// 区間数上限 (`MAX_RANGE_SET_ENTRIES`) で有界化する。上限超過時は最も古い区間を
 /// 破棄するため、破棄した区間に対する検証は行われない (既知の制限)。
 #[derive(Debug, Clone, Default)]
 pub struct ObjectPropertyTracker {
