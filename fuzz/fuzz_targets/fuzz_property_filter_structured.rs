@@ -6,9 +6,7 @@ use libfuzzer_sys::fuzz_target;
 use shiguredo_moqt::message_parameter::{
     MessageParameter, MessageParameterValue, MessageParameters, PARAM_TRACK_PROPERTY_FILTER,
 };
-use shiguredo_moqt::object_properties::{
-    ObjectProperties, ObjectProperty, ObjectPropertyValue,
-};
+use shiguredo_moqt::object_properties::{ObjectProperties, ObjectProperty, ObjectPropertyValue};
 use shiguredo_moqt::track_properties::{
     PROP_IMMUTABLE_PROPERTIES, TrackProperties, TrackProperty, TrackPropertyValue,
 };

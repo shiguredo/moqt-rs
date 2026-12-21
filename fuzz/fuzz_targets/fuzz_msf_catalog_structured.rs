@@ -88,7 +88,7 @@ fuzz_target!(|input: Input| {
             }
         }
         if depends.is_empty() {
-            depends.push_str("0");
+            depends.push('0');
         }
         tracks.push_str(&format!(
             r#"{{"name":"tl{timeline}","packaging":"mediatimeline","isLive":true,"depends":[{depends}]}}"#

@@ -104,10 +104,12 @@ fuzz_target!(|input: Input| {
         assert!(expansion.channels.is_empty());
     } else {
         assert_eq!(expansion.channels.len(), channels_len);
-        assert!(expansion
-            .channels
-            .iter()
-            .all(|channel| channel.len() == length + expansion.added_samples));
+        assert!(
+            expansion
+                .channels
+                .iter()
+                .all(|channel| channel.len() == length + expansion.added_samples)
+        );
     }
 
     // conceal: 返す長さは 0 または要求した出力長で、出力長を超えない

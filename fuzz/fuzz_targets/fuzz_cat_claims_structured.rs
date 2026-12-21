@@ -3,8 +3,8 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
-use shiguredo_moqt::c4m::cbor::Value;
 use shiguredo_moqt::c4m::cat::CatClaims;
+use shiguredo_moqt::c4m::cbor::Value;
 
 /// CatClaims のキーと値を構造化して生成する入力
 #[derive(Arbitrary, Debug)]
@@ -23,7 +23,11 @@ fuzz_target!(|input: Input| {
     let key_space = usize::from(input.key_space % 16).max(1);
     let mut entries: Vec<(Value, Value)> = Vec::new();
     for index in 0..count {
-        let slot = if input.duplicate { 0 } else { index % key_space };
+        let slot = if input.duplicate {
+            0
+        } else {
+            index % key_space
+        };
         let key = if input.text_keys {
             Value::TextString(format!("claim-{slot}"))
         } else {

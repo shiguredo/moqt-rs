@@ -48,9 +48,7 @@ fuzz_target!(|steps: Vec<Step>| {
         } else {
             let mut operations = String::new();
             if track_count > 0 {
-                operations.push_str(&format!(
-                    r#"{{"op":"add","tracks":[{tracks}]}}"#
-                ));
+                operations.push_str(&format!(r#"{{"op":"add","tracks":[{tracks}]}}"#));
             }
             for index in 0..usize::from(step.clone_count % 8) {
                 if !operations.is_empty() {
@@ -89,12 +87,9 @@ fuzz_target!(|steps: Vec<Step>| {
                 u64::from(step.object_id % 8) + 1
             },
         };
-        if let Ok(object) = MsfCatalogObject::decode_with_object_properties(
-            location,
-            json.as_bytes(),
-            None,
-            None,
-        ) {
+        if let Ok(object) =
+            MsfCatalogObject::decode_with_object_properties(location, json.as_bytes(), None, None)
+        {
             let _ = receiver.apply(object);
         }
     }

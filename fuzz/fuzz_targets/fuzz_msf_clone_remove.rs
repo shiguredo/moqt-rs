@@ -58,9 +58,7 @@ fuzz_target!(|input: Input| {
     if operations.is_empty() {
         operations.push_str(r#"{"op":"remove","tracks":[{"name":"missing"}]}"#);
     }
-    let delta_json = format!(
-        r#"{{"generatedAt":1,"deltaUpdate":[{operations}]}}"#
-    );
+    let delta_json = format!(r#"{{"generatedAt":1,"deltaUpdate":[{operations}]}}"#);
     if let Ok(MsfCatalogDocument::Delta(delta)) =
         MsfCatalogDocument::decode(delta_json.as_bytes(), MsfCompression::None)
     {
