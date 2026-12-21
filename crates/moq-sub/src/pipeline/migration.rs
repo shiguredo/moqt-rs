@@ -880,6 +880,8 @@ pub(super) struct RequestMigrationShared {
     pub(super) playback: bool,
     /// 映像の codec (catalog の値)
     pub(super) video_codec: Option<String>,
+    /// stream task が handoff 後に読み直すメディアの共有状態
+    pub(super) stream_media: std::sync::Arc<std::sync::RwLock<StreamMediaSnapshot>>,
     /// 音声の codec (catalog の値)
     pub(super) audio_codec: Option<String>,
     /// 音声のサンプルレートとチャンネル数 (catalog の値)
@@ -989,6 +991,7 @@ pub(super) fn build_side_session_shared(state: &PipelineState) -> RequestMigrati
         recorder_sender,
         playback,
         video_codec,
+        stream_media,
         audio_codec,
         audio_params,
         stream_slots,
@@ -1015,6 +1018,7 @@ pub(super) fn build_side_session_shared(state: &PipelineState) -> RequestMigrati
         recorder: recorder_sender.clone(),
         playback: *playback,
         video_codec: video_codec.clone(),
+        stream_media: std::sync::Arc::clone(stream_media),
         audio_codec: audio_codec.clone(),
         audio_params: *audio_params,
         video: video.clone(),
@@ -1506,6 +1510,7 @@ pub(super) async fn run_side_session(
                     fetch_targets: std::sync::Arc::clone(&fetch_targets),
                     video_codec: shared.video_codec.clone(),
                     audio_codec: shared.audio_codec.clone(),
+                    media: std::sync::Arc::clone(&shared.stream_media),
                     audio_params: shared.audio_params,
                     frame_tx: shared.frame_tx.clone(),
                     audio_tx: shared.audio_tx.clone(),
@@ -1865,6 +1870,7 @@ pub(super) async fn run_side_session(
                                     );
                                 }
                             }
+                            DatagramAction::Defer { .. } => {}
                             DatagramAction::Ignore => {}
                         }
                     }

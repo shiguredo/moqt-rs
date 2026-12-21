@@ -1,7 +1,7 @@
 # moq-sub が publisher 再接続後の新しい PUBLISH へ再生を引き継ぐ
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 - Deps-Closed: 0531
@@ -122,3 +122,36 @@ SUBSCRIBE 由来の購読に限定し、PUBLISH 由来の購読は新しい PUBL
 - publisher 側の SUBSCRIBE_TRACKS 対応。
 - 同じ Track Alias を共有する並行 PUBLISH の扱い。
 - 新しい PUBLISH が来ない場合の CLI タイムアウト。
+
+## 解決方法
+
+- PUBLISH 由来 video / audio の PUBLISH_DONE では `permanently_ended_tracks` に入れず、
+  同じ Full Track Name の新しい PUBLISH を待つ。新しい PUBLISH は旧 PUBLISH の drain 完了まで
+  `handoff_pending` に保留し、PUBLISH_OK を送ってから同じ役割へ引き継ぐ。
+- 引き継ぎの境界は、旧 PUBLISH の最後の Location とする。映像は次のキーフレーム
+  (Group 境界)、音声は旧 PUBLISH の最後の Location より後の Object で切り替える。
+  `video_decode_order`、`video_delivery_order`、`audio_delivery_order`、`ObjectModeVideo`、
+  audio object mode を切り替え時にリセットする。
+- 新しい PUBLISH の Track Properties が変わった場合は、同じ役割のデコーダと録画器を
+  再初期化する。変わらない役割のデコーダは維持する。待機中の stream task と datagram task は
+  共有状態を通じて再初期化後の設定を読む。
+- 待機中の新しい PUBLISH の Subgroup stream は `HandoffSignal` で待機し、datagram は
+  待機バッファに保持して、handoff の activate 後に配送する。異なる Full Track Name の
+  PUBLISH は従来どおり `TrackKind::Discard`、同じ Track Alias は `UNINTERESTED` とする。
+- `--subscribe-tracks` 有効時は catalog の `isComplete=true`、または選択した PUBLISH 由来
+  media Track すべての `isLive=false` でパイプラインを終了する。audio-only / video-only では
+  選択した 1 Track の `isLive=false` で終了する。PUBLISH_DONE の status code だけでは終了しない。
+- SUBSCRIBE へフォールバックした video / audio の PUBLISH_DONE は従来どおり
+  `permanently_ended_tracks` に入る。catalog / SAP timeline の PUBLISH_DONE は恒久終了の集合に
+  入るが、`all_media_tracks_ended` の終了判定には使わない。
+- GOAWAY 移行時は旧 session の PUBLISH 購読と待機中の handoff を破棄し、移行先で
+  SUBSCRIBE_TRACKS を再送する。移行先の新しい PUBLISH は `handoff_roles` を通じて同じ
+  handoff 経路で再生へ引き継ぐ。旧 session の待機 datagram は世代が変わるため破棄する。
+- request stream の FIN / RESET で終端した PUBLISH 購読は Draining として回収し、
+  同じ Full Track Name の新しい PUBLISH を handoff する。
+- `TrackKeySet::remove` で空になった prefix bucket を削除し、`total_bytes` を正しく更新する。
+- テストを `crates/moq-sub/src/pipeline/tests/peer_harness_integration_tests.rs` に追加した。
+  handoff、待機中の datagram、request stream reset、GOAWAY 移行後の handoff、catalog の
+  `isComplete` / `isLive` 終了、SUBSCRIBE フォールバックの PUBLISH_DONE 非退行、audio object mode
+  の reset、Track Properties 変更後の再初期化、待機中 PUBLISH の終端を検証する。
+- `crates/moq-sub/README.md` と `docs/missing-features.md` §5.7.1 / §6.11 を更新した。

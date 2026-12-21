@@ -1646,6 +1646,42 @@ impl Session {
         Ok(())
     }
 
+    /// request stream の終端で PUBLISH 由来 track の受信記録を外す
+    ///
+    /// publisher 再接続後の同じ Full Track Name の新しい PUBLISH を handoff として
+    /// 受理できるようにする。
+    pub(crate) fn forget_published_track_for_request(&mut self, request_id: u64) {
+        let Some(subscription) = self.subscriptions.get(&request_id) else {
+            return;
+        };
+        if subscription.my_role != TrackRole::Subscriber {
+            return;
+        }
+        let Some(id) = subscription.subscribe_tracks_id else {
+            return;
+        };
+        let namespace = subscription.track_namespace.clone();
+        let track_name = subscription.track_name.clone();
+        // 同じ Full Track Name の新しい PUBLISH が既に生きている場合は、その記録を
+        // 消さない。旧 request の終端だけが記録を消すようにする
+        let has_newer = self.subscriptions.values().any(|other| {
+            other.request_id != request_id
+                && other.my_role == TrackRole::Subscriber
+                && other.subscribe_tracks_id == Some(id)
+                && other.track_namespace == namespace
+                && other.track_name == track_name
+                && other.state != SubscriptionState::Terminated
+        });
+        if has_newer {
+            return;
+        }
+        if let Some(entry) = self.track_subscriptions.get_mut(&id) {
+            entry
+                .received_published
+                .remove(namespace.fields(), &track_name);
+        }
+    }
+
     /// bidi request stream の終端 (FIN / RESET_STREAM) を session に通知する
     ///
     /// draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection): request の
@@ -1707,6 +1743,7 @@ impl Session {
         end: RequestStreamEnd,
     ) -> Result<(), SessionError> {
         self.clear_control_message_deadline(request_id);
+        self.forget_published_track_for_request(request_id);
         // request stream GOAWAY の reset deadline はここでは解除しない。自側が responder の
         // 場合は送信方向がまだ開いており、応答を送るまで reset の必要が残るためである
         // (解除は request の終端が確定した時点、または自側が最後のメッセージを送る経路で

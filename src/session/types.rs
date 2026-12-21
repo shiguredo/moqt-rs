@@ -1408,6 +1408,45 @@ impl TrackKeySet {
         })
     }
 
+    /// 完全な Track Namespace と track name の組を削除する
+    ///
+    /// 含まれていた場合は `true` を返す。publisher 再接続後の新しい PUBLISH を
+    /// 同じ Full Track Name で受理できるよう、PUBLISH_DONE を受けた track を
+    /// 記録から外すために使う。
+    pub(crate) fn remove(&mut self, full_fields: &[Vec<u8>], track_name: &[u8]) -> bool {
+        let mut removed_bucket: Option<Vec<Vec<u8>>> = None;
+        let mut removed = false;
+        for (prefix, suffixes) in &mut self.buckets {
+            let Some(suffix) = full_fields.strip_prefix(prefix.as_slice()) else {
+                continue;
+            };
+            if let Some(names) = suffixes.get_mut(suffix)
+                && names.remove(track_name)
+            {
+                self.entries = self.entries.saturating_sub(1);
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(track_key_bytes(suffix, track_name));
+                if names.is_empty() {
+                    suffixes.remove(suffix);
+                    if suffixes.is_empty() {
+                        removed_bucket = Some(prefix.clone());
+                    }
+                }
+                removed = true;
+                break;
+            }
+        }
+        if let Some(prefix) = removed_bucket {
+            self.buckets
+                .retain(|bucket_prefix, _| bucket_prefix != &prefix);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(namespace_fields_bytes(&prefix));
+        }
+        removed
+    }
+
     /// 完全な Track Namespace と track name の組を追加する
     ///
     /// `prefix` は `full_fields` の先頭と一致する Track Namespace prefix である。既に同じ
@@ -2150,6 +2189,25 @@ mod tests {
             &[b"beta".to_vec()]
         ));
         assert_eq!(set.len(), 2);
+    }
+
+    /// 完全名を削除すると空の prefix bucket と総バイト数も解放されること
+    #[test]
+    fn track_key_set_remove_releases_empty_bucket() {
+        let mut set = TrackKeySet::default();
+        let prefix = vec![b"alpha".to_vec()];
+        let full = vec![b"alpha".to_vec(), b"cam".to_vec()];
+        assert!(set.insert(&full, b"video", &prefix));
+        assert!(
+            set.remove(&full, b"video"),
+            "登録済みの完全名を削除できること"
+        );
+        assert!(set.is_empty(), "削除後は空になること");
+        assert_eq!(set.len(), 0);
+        assert_eq!(
+            set.total_bytes, 0,
+            "prefix bucket の分も総バイト数から引くこと"
+        );
     }
 
     /// track の集合は総バイト上限を超えると古い要素から破棄されること

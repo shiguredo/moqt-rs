@@ -334,6 +334,31 @@ pub(super) fn lock_fetch_targets(
 /// stream ごとに変わる値 (stream そのもの、処理枠、stream 番号) はタスク起動時に別引数で
 /// 渡し、購読で 1 つだけ作る状態とチャネルをここへまとめる。stream task はこの構造体を
 /// 所有するため、タスクの生存中は参照が有効である。
+/// stream task が使うメディアの現在値
+///
+/// handoff で Track Properties が変わると復号器・録画器・MediaTrackSetup が作り直される。
+/// 待機中の stream task が古い clone を使い続けないよう、タスク起動時ではなく handoff
+/// 完了後にこの共有状態から読み直す。
+#[derive(Clone)]
+pub(super) struct StreamMediaSnapshot {
+    /// 映像の setup
+    pub(super) video: Option<MediaTrackSetup>,
+    /// 音声の setup
+    pub(super) audio: Option<MediaTrackSetup>,
+    /// 映像の codec
+    pub(super) video_codec: Option<String>,
+    /// 音声の codec
+    pub(super) audio_codec: Option<String>,
+    /// 音声のサンプルレートとチャンネル数
+    pub(super) audio_params: Option<(u32, u8)>,
+    /// 音声デコーダ
+    pub(super) audio_decoder: Option<std::sync::Arc<tokio::sync::Mutex<AudioDecoder>>>,
+    /// 録画器への送り口
+    pub(super) recorder: Option<RecorderSender>,
+    /// object モードの映像状態
+    pub(super) object_mode_video: std::sync::Arc<ObjectModeVideo>,
+}
+
 pub(super) struct StreamTaskContext {
     /// 受信した data stream を Session へ登録するためのハンドル
     pub(super) data_plane: DataPlaneHandle,
@@ -365,6 +390,8 @@ pub(super) struct StreamTaskContext {
     pub(super) group_switch: GroupSwitchHandle,
     /// 音声デコーダ (購読で 1 つ共有する)
     pub(super) audio_decoder: Option<std::sync::Arc<tokio::sync::Mutex<AudioDecoder>>>,
+    /// handoff 後に読み直すメディアの共有状態
+    pub(super) media: std::sync::Arc<std::sync::RwLock<StreamMediaSnapshot>>,
     /// Audio Config の処理を試みた session の世代 (購読で 1 つ共有する)
     pub(super) audio_config_validated_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// このタスクが読む session の世代
@@ -395,6 +422,25 @@ pub(super) struct StreamTaskContext {
     pub(super) sap_timeline_state: std::sync::Arc<std::sync::Mutex<SapTimelineState>>,
 }
 
+impl StreamTaskContext {
+    /// handoff 完了後に共有状態から最新のメディアを読み直す
+    pub(super) fn refresh_media(&mut self) {
+        let snapshot = self
+            .media
+            .read()
+            .expect("stream media lock must not be poisoned")
+            .clone();
+        self.video = snapshot.video;
+        self.audio = snapshot.audio;
+        self.video_codec = snapshot.video_codec;
+        self.audio_codec = snapshot.audio_codec;
+        self.audio_params = snapshot.audio_params;
+        self.audio_decoder = snapshot.audio_decoder;
+        self.recorder = snapshot.recorder;
+        self.object_mode_video = snapshot.object_mode_video;
+    }
+}
+
 /// 受け入れた data stream の処理タスクを起動する。
 ///
 /// `permit` はこの stream の処理枠である。タスクの終了時に手放すので、
@@ -410,7 +456,8 @@ pub(super) fn spawn_stream_task(
     let slots = std::sync::Arc::clone(stream_slots);
     join_set.spawn(task_monitor.clone().instrument(async move {
         let mut slot = StreamSlot::new(slots, permit);
-        handle_incoming_stream(stream, &mut slot, &context).await;
+        let mut context = context;
+        handle_incoming_stream(stream, &mut slot, &mut context).await;
         // stream の処理が終わるまで枠を保持する
         drop(slot);
     }));
@@ -428,7 +475,7 @@ impl SubscriptionId {
     ///
     /// session をまたいでも重複しない値にしておき、session 移行で古い購読と新しい
     /// 購読を同じ ID として扱わないようにする。
-    fn next() -> Self {
+    pub(super) fn next() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
@@ -438,12 +485,14 @@ impl SubscriptionId {
 ///
 /// `id` は購読インスタンス、`kind` は役割を表す。alias は 1 つの
 /// `TrackSubscription` だけを指す (同じ alias を共有する並行購読は扱わない)。
-#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub(super) struct TrackSubscription {
     /// 購読インスタンスの ID
     pub(super) id: SubscriptionId,
     /// 購読の役割
     pub(super) kind: TrackKind,
+    /// 新しい PUBLISH の引き継ぎ待ちなら、完了を待つ通知
+    pub(super) handoff: Option<std::sync::Arc<HandoffSignal>>,
 }
 
 impl TrackSubscription {
@@ -452,6 +501,7 @@ impl TrackSubscription {
         Self {
             id: SubscriptionId::next(),
             kind,
+            handoff: None,
         }
     }
 }
@@ -468,6 +518,77 @@ pub(super) fn insert_track_subscription(
     id
 }
 
+/// 新しい PUBLISH の待機バッファが空になるまで stream task を止める通知
+///
+/// 新しい PUBLISH の alias を track_map に登録した時点で `HandoffSignal` を作り、
+/// stream task は `wait` で旧 PUBLISH の drain 完了を待つ。PUBLISH_OK を送る前に
+/// stream task が読み進めないよう、track の購読エントリに持たせる。
+pub(super) struct HandoffSignal {
+    /// 引き継ぎが完了したか
+    ready: std::sync::atomic::AtomicBool,
+    /// 待機中の新しい PUBLISH が終端して引き継ぎが中止されたか
+    canceled: std::sync::atomic::AtomicBool,
+    /// 完了を待つ stream task へ通知する
+    notify: tokio::sync::Notify,
+}
+
+impl PartialEq for HandoffSignal {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for HandoffSignal {}
+
+impl std::fmt::Debug for HandoffSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HandoffSignal")
+    }
+}
+
+impl HandoffSignal {
+    /// 未完了の通知を作る
+    pub(super) fn new() -> Self {
+        Self {
+            ready: std::sync::atomic::AtomicBool::new(false),
+            canceled: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// 引き継ぎを完了し、待っている stream task を起こす
+    pub(super) fn activate(&self) {
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// 待機中の新しい PUBLISH が終端したため、引き継ぎを中止して待っている stream task を起こす
+    pub(super) fn cancel(&self) {
+        self.canceled
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// 引き継ぎが完了するまで待つ
+    ///
+    /// 引き継ぎが完了したときは `true`、待機中の新しい PUBLISH が終端して中止されたときは
+    /// `false` を返す。`false` の場合は stream を配送してはならない。
+    pub(super) async fn wait(&self) -> bool {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.ready.load(std::sync::atomic::Ordering::Acquire) {
+                return true;
+            }
+            if self.canceled.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// SUBSCRIBE_TRACKS の結果として受理した PUBLISH 購読の状態
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub(super) enum PublishSubscriptionState {
@@ -475,13 +596,15 @@ pub(super) enum PublishSubscriptionState {
     Pending,
     /// PUBLISH_OK を送り、購読が確立した
     Established,
+    /// PUBLISH_DONE で終端し、同じ役割の新しい PUBLISH を待っている
+    Draining,
 }
 
 /// PUBLISH 購読の Request ID ごとの状態
 ///
 /// PUBLISH 購読は自側の SUBSCRIBE ではないため、`video_request_id` / `audio_request_id`
 /// には入れず、この構造で Request ID から購読の識別子と役割を引く。
-#[derive(PartialEq, Eq, Debug, Clone)]
+#[derive(PartialEq, Debug, Clone)]
 pub(super) struct PublishSubscription {
     /// 購読インスタンスの ID
     pub(super) id: SubscriptionId,
@@ -495,6 +618,35 @@ pub(super) struct PublishSubscription {
     pub(super) alias: u64,
     /// 購読の状態
     pub(super) state: PublishSubscriptionState,
+    /// PUBLISH の Track Properties
+    pub(super) track_properties: TrackProperties,
+}
+
+/// 旧 PUBLISH の drain 完了を待っている新しい PUBLISH
+///
+/// 同じ Full Track Name の新しい PUBLISH を PUBLISH_OK まで保留し、旧 PUBLISH の
+/// 購読が回収された時点で同じ役割へ引き継ぐ。PUBLISH_OK を送るまでデータストリームは
+/// Session が受理しないため、待機中の Object は保留バッファに置かれる。
+#[derive(PartialEq, Debug, Clone)]
+pub(super) struct PendingPublishHandoff {
+    /// 新しい PUBLISH の Request ID
+    pub(super) request_id: u64,
+    /// 新しい購読の ID
+    pub(super) id: SubscriptionId,
+    /// 公開された Track の完全な namespace
+    pub(super) namespace: TrackNamespace,
+    /// 公開された Track 名
+    pub(super) track_name: Vec<u8>,
+    /// 購読の役割
+    pub(super) kind: TrackKind,
+    /// データストリームで使う Track Alias
+    pub(super) alias: u64,
+    /// PUBLISH の Track Properties
+    pub(super) track_properties: TrackProperties,
+    /// PUBLISH の LARGEST_OBJECT
+    pub(super) largest_object: Option<Location>,
+    /// 待機中の stream task を起こす通知
+    pub(super) handoff: std::sync::Arc<HandoffSignal>,
 }
 
 /// 再生に使う PUBLISH 購読の対象

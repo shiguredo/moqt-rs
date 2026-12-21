@@ -130,6 +130,7 @@ pub(super) struct DeferredCmafInit {
 }
 
 /// カタログから取得したビデオトラック情報
+#[derive(Clone)]
 pub(super) struct VideoTrackInfo {
     /// 購読に使う namespace
     ///
@@ -173,6 +174,12 @@ pub(super) struct VideoTrackInfo {
     /// Track Property から解決してこの field を `None` にする。未解決の値を平文として
     /// 扱わないこと。
     pub(super) deferred_init: Option<DeferredCmafInit>,
+    /// handoff で Track Properties が変わったときに CMAF Header を解決し直すための予定
+    ///
+    /// `deferred_init` は最初の解決で `None` になるため、引き継ぎ後の Track Properties から
+    /// 新しい CMAF Header を解決するには元の予定を保持しておく必要がある。catalog の
+    /// track-property を指す track だけ `Some` になる。
+    pub(super) reinit_deferred_init: Option<DeferredCmafInit>,
 }
 
 impl VideoTrackInfo {
@@ -184,6 +191,7 @@ impl VideoTrackInfo {
 }
 
 /// カタログから取得した音声トラック情報
+#[derive(Clone)]
 pub(super) struct AudioTrackInfo {
     /// 購読に使う namespace (解決の規則は [`VideoTrackInfo::namespace`] と同じ)
     pub(super) namespace: TrackNamespace,
@@ -207,6 +215,12 @@ pub(super) struct AudioTrackInfo {
     pub(super) decryption: Option<Arc<CencDecryption>>,
     /// Track Property から CMAF Header を取得する予定 (track-property の cmaf だけ `Some`)
     pub(super) deferred_init: Option<DeferredCmafInit>,
+    /// handoff で Track Properties が変わったときに CMAF Header を解決し直すための予定
+    ///
+    /// `deferred_init` は最初の解決で `None` になるため、引き継ぎ後の Track Properties から
+    /// 新しい CMAF Header を解決するには元の予定を保持しておく必要がある。catalog の
+    /// track-property を指す track だけ `Some` になる。
+    pub(super) reinit_deferred_init: Option<DeferredCmafInit>,
 }
 
 impl AudioTrackInfo {

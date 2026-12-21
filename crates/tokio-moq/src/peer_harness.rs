@@ -14,15 +14,15 @@
 //! `test-support` feature で他クレートへ公開するのは、example の公開 API だけを使った検証に
 //! 必要な API である (接続確立、request stream の受理と応答、peer 起点 request stream への
 //! 送信、応答の読み出し、uni data stream の内容と終端の読み出し、request stream GOAWAY /
-//! PUBLISH_DONE の送信、終了コードの観測など)。次の能力はこの crate のテストからのみ使う
+//! PUBLISH_DONE の送信、peer 起点 request stream の reset と追加メッセージの送信、datagram の
+//! 送信、終了コードの観測など)。次の能力はこの crate のテストからのみ使う
 //! (`#[cfg(test)] pub(crate)`)。
 //!
 //! - SETUP の差し替え (`send_setup` / `send_control_stream_head` / `finish_control_stream`)
 //! - 確立済み control stream への追加 control message の送信 (`send_control_message`)
-//! - peer 起点 request stream への任意メッセージの先頭送信 (`send_opened_request_message`)
 //! - request stream の FIN (`finish_request_stream`)、FETCH_OK の応答書き出し
 //!   (`send_fetch_ok`)、Session の状態取得 (`session_state`)
-//! - datagram の送受信 (`send_datagram` / `recv_datagrams`)
+//! - datagram の受信 (`recv_datagrams`)
 //! - QMux 接続のテストサーバー (`QmuxTestPeerServer`) と QMux の close 観測
 //!   (`wait_qmux_closed`)
 //! - peer が受信した STOP_SENDING の観測 (`recv_stop_sending`)
@@ -330,16 +330,8 @@ struct OpenedRequest {
     request_id: Option<u64>,
     /// 送信半 (drop すると RESET_STREAM が peer へ届くため保持する)
     ///
-    /// 送信半を読む API (`send_opened_request_message` / `finish_request_stream`) は
-    /// `cfg(test)` にだけ現れるため、`test-support` を有効にした非テストビルドでは
-    /// 読み出しだけが無くなる。フィールド自体は寿命のために保持する。
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "送信半の drop で RESET_STREAM を送らないため保持する"
-        )
-    )]
+    /// `finish_request_stream` は `cfg(test)` にだけ現れるため、`test-support` を有効に
+    /// した非テストビルドでは読み出しだけが無くなる。フィールド自体は寿命のために保持する。
     send: SendStream,
     /// 応答を読む reader
     reader: ControlStream,
@@ -515,9 +507,8 @@ impl TestPeer {
 
     /// datagram を 1 つ送る
     ///
-    /// 音声の OBJECT_DATAGRAM が QMux 経由で届くことを検証するテストが使う。
-    #[cfg(test)]
-    pub(crate) async fn send_datagram(&self, data: &[u8]) -> Result<()> {
+    /// 音声の OBJECT_DATAGRAM が届くことを検証するテストが使う。
+    pub async fn send_datagram(&self, data: &[u8]) -> Result<()> {
         self.handle.send_datagram(data).await
     }
 
@@ -1016,12 +1007,23 @@ impl TestPeer {
         Ok(())
     }
 
+    /// 自側が開いた request stream の送信方向を RESET_STREAM で終端する
+    pub async fn reset_opened_request(&mut self, request_id: u64, error_code: u64) -> Result<()> {
+        let request = self
+            .opened_requests
+            .iter_mut()
+            .find(|request| request.request_id == Some(request_id))
+            .ok_or_else(|| {
+                TransportError::Internal(format!("opened request not found: {request_id}"))
+            })?;
+        request.send.reset(error_code, None).await
+    }
+
     /// 自側が開いた request stream に 2 通目以降の control message を書く
     ///
     /// `Session` の状態機械を経由せず wire を直接書く。確立後の request stream に届く
     /// 不正なメッセージ (Table 5 で "First" を持つ型の 2 通目など) を再現するために使う。
-    #[cfg(test)]
-    pub(crate) async fn send_opened_request_message(
+    pub async fn send_opened_request_message(
         &mut self,
         request_id: u64,
         message: ControlMessage,

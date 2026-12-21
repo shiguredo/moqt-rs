@@ -304,13 +304,18 @@ moq-sub は `--subscribe-tracks` を指定したときだけ、自側が送っ�
 Request ID に一致する `SUBSCRIBE_TRACKS_ID` (0x36) を持つ PUBLISH を PUBLISH_OK で受理する
 (`crates/moq-sub/src/pipeline.rs`)。catalog から選択した video / audio の Full Track Name に
 一致する PUBLISH は PUBLISH_OK で受理し、subgroup stream と datagram の Object を再生・録画へ
-流す。選択していない Track、catalog、SAP Type timeline、同じ役割の 2 つ目以降の PUBLISH は
-受理して Object を読み捨てる。既存の購読と同じ Track Alias を持つ PUBLISH は、alias だけでは
+流す。選択していない Track、catalog、SAP Type timeline、異なる Full Track Name の PUBLISH は
+受理して Object を読み捨てる。同じ Full Track Name の新しい PUBLISH は旧 PUBLISH の drain
+完了後に同じ役割へ引き継ぐ。既存の購読と同じ Track Alias を持つ PUBLISH は、alias だけでは
 購読を区別できないため `UNINTERESTED` (0x20) で拒否する。
 
 SUBSCRIBE_TRACKS の REQUEST_ERROR や送信失敗、選択した Track の PUBLISH_SKIPPED、
 `--namespace` 外の Track、PUBLISH のタイムアウトでは、その Track を従来の SUBSCRIBE 再生へ
-フォールバックする。PUBLISH 起点の PUBLISH_DONE は役割の恒久終了にしない。
+フォールバックする。PUBLISH 起点の PUBLISH_DONE は役割の恒久終了にせず、同じ Full Track
+Name の新しい PUBLISH を待つ。新しい PUBLISH は旧 PUBLISH の drain 完了後に同じ役割へ
+引き継ぎ、映像は次のキーフレーム、音声は旧 PUBLISH の最後の Location より後の Object から
+再生する。`--subscribe-tracks` 有効時は catalog の `isComplete=true`、または選択した
+PUBLISH 由来 media Track すべての `isLive=false` でパイプラインを終了する。
 
 それ以外の PUBLISH は「不要」として `UNINTERESTED`、SUBSCRIBE / FETCH / TRACK_STATUS は
 `NOT_SUPPORTED` (0x3) で拒否する。PUBLISH の拒否時は、当該 subscription に属する open な
@@ -540,8 +545,9 @@ moq-sub が実際に載せるのは catalog の `LOCATION_FILTER` + `FILL_PARAME
   `Ignore` にするだけである (`pipeline.rs`)。デコーダは status を保持している
   (`src/stream/decoder.rs`) ため、Group / Track の終端を PUBLISH_DONE 頼みでしか
   検知できない
-- PUBLISH_DONE (§9.9) はログのみ (`pipeline.rs`)。`stream_count` の突き合わせや
-  §12.4 の status code 別の扱いをしない
+- PUBLISH_DONE (§9.9) は PUBLISH 起点の video / audio について恒久終了の判定に使わず、
+  同じ Full Track Name の新しい PUBLISH を待つ。SUBSCRIBE 由来の購読では
+  `stream_count` の突き合わせと §12.4 の status code 別の扱いをする
 - Largest Object (§3.1.4、§9.19.17) はログのみ (`pipeline.rs`)。
   fill range の判断に使わない
 

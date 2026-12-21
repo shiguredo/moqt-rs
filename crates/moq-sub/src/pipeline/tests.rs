@@ -8130,6 +8130,7 @@ mod protected_locmaf_tests {
             init,
             protected,
             decryption,
+            reinit_deferred_init: None,
             deferred_init: None,
         }
     }
@@ -8156,6 +8157,7 @@ mod protected_locmaf_tests {
             init,
             protected,
             decryption,
+            reinit_deferred_init: None,
             deferred_init: None,
         }
     }

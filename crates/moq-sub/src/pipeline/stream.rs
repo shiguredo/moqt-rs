@@ -10,7 +10,7 @@ use super::*;
 pub(super) async fn handle_incoming_stream(
     mut stream: transport::RecvStream,
     slot: &mut StreamSlot,
-    ctx: &StreamTaskContext,
+    ctx: &mut StreamTaskContext,
 ) {
     let started = Instant::now();
     let raw_stream_id = stream.stream_id();
@@ -42,7 +42,7 @@ pub(super) async fn handle_incoming_stream(
 pub(super) async fn handle_stream_body(
     stream: &mut transport::RecvStream,
     slot: &mut StreamSlot,
-    ctx: &StreamTaskContext,
+    ctx: &mut StreamTaskContext,
 ) {
     let stream_id = DataStreamId(stream.stream_id());
     let mut buffered = Vec::new();
@@ -479,13 +479,35 @@ pub(super) async fn handle_subgroup_stream(
     stream: &mut transport::RecvStream,
     stream_id: DataStreamId,
     buffered: &[u8],
-    ctx: &StreamTaskContext,
+    ctx: &mut StreamTaskContext,
 ) {
     let mut sg_decoder = SubgroupStreamDecoder::new();
     sg_decoder.push(buffered);
     let Some(header) = read_subgroup_header(stream, stream_id, &mut sg_decoder, ctx).await else {
         return;
     };
+    // 新しい PUBLISH の引き継ぎ待ちなら、旧 PUBLISH の drain 完了と PUBLISH_OK を
+    // 待ち、再初期化後のメディアを読み直してから処理を続ける
+    if let Some(handoff) = ctx
+        .track_map
+        .get(&header.track_alias)
+        .and_then(|subscription| subscription.handoff.clone())
+    {
+        tracing::info!(
+            "Waiting for the pending PUBLISH handoff to complete before processing the stream: alias={}",
+            header.track_alias
+        );
+        if !handoff.wait().await {
+            // 待機中の新しい PUBLISH が終端して引き継ぎが中止された。alias は既に
+            // track_map から外れているため、この stream の Object は配送せずに読み捨てる
+            tracing::info!(
+                "Discarding the stream because the pending PUBLISH handoff was canceled: alias={}",
+                header.track_alias
+            );
+            return;
+        }
+        ctx.refresh_media();
+    }
     // 再生の間引きで video group を破棄するのは録画していない場合だけにする。
     // 録画中は group を読み切って録画し、デコードだけをスキップする。
     //

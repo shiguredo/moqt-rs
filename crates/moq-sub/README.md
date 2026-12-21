@@ -218,16 +218,25 @@ Track Namespace Prefix で SUBSCRIBE_TRACKS (`0x51`) を送る
   moq-sub は選択した video / audio の Full Track Name に一致する PUBLISH を PUBLISH_OK で受理し、
   PUBLISH の Track Properties から cmaf の initRef と Video / Audio Config を解決して
   復号器・録画器を初期化する。`LARGEST_OBJECT` を購読境界に使う
-- 選択していない Track、catalog、SAP Type timeline、同じ役割の 2 つ目以降の PUBLISH は
-  PUBLISH_OK で受理して Object を読み捨てる。PUBLISH の Track Alias が既存の購読と衝突する場合は、
-  data stream を alias だけで区別できないため `UNINTERESTED` で拒否する
+- 選択していない Track、catalog、SAP Type timeline、異なる Full Track Name の PUBLISH は
+  PUBLISH_OK で受理して Object を読み捨てる。同じ Full Track Name の新しい PUBLISH は
+  旧 PUBLISH の drain 完了後に同じ役割へ引き継ぐ。PUBLISH の Track Alias が既存の購読と
+  衝突する場合は、data stream を alias だけで区別できないため `UNINTERESTED` で拒否する
 - SUBSCRIBE_TRACKS の REQUEST_ERROR や送信失敗、選択した Track の PUBLISH_SKIPPED、
   `--namespace` 外の Track、PUBLISH のタイムアウトでは、その Track を SUBSCRIBE へフォールバックする。
   フォールバック後に同じ役割へ届いた PUBLISH は読み捨てる
-- PUBLISH 起点の PUBLISH_DONE は役割の恒久終了にせず、既存の無視経路を維持する
-- session 移行 (GOAWAY) のあとは移行先で SUBSCRIBE_TRACKS を送り直し、video / audio は
-  SUBSCRIBE で張り直す。request stream 単位の
-  GOAWAY では PUBLISH 起点の購読を再発行しない
+- PUBLISH 起点の PUBLISH_DONE は役割の恒久終了にせず、同じ Full Track Name の新しい
+  PUBLISH を待つ。新しい PUBLISH は旧 PUBLISH の drain 完了後に同じ役割へ引き継ぎ、
+  映像は次のキーフレーム、音声は旧 PUBLISH の最後の Location より後の Object から再生する。
+  初期化データが変わった場合は復号器と録画器を再初期化する。Subgroup stream と datagram は
+  待機中に保持し、旧 drain 完了後に配送する
+- `--subscribe-tracks` 有効時は catalog の `isComplete=true`、または選択した PUBLISH 由来
+  media Track すべての `isLive=false` でパイプラインを終了する。`trackDuration` は終了の
+  判定に使わず、`isLive=false` を受けた時点で終了する。PUBLISH_DONE の status code
+  だけでは終了しない
+- session 移行 (GOAWAY) のあとは移行先で SUBSCRIBE_TRACKS を送り直し、移行先の新しい
+  PUBLISH を同じ引き継ぎ経路で再生する。request stream 単位の GOAWAY では PUBLISH 起点の
+  購読を再発行しない
 
 SUBSCRIBE_TRACKS に対応しない publisher は `REQUEST_ERROR` を返すため、`--subscribe-tracks` は
 その場合も選択した video / audio を SUBSCRIBE へフォールバックして再生を続ける。

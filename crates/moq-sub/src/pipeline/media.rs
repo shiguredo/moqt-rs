@@ -2401,6 +2401,13 @@ pub(super) enum DatagramAction<'a> {
         /// 対象トラックの alias (警告を 1 回に絞るために使う)
         track_alias: u64,
     },
+    /// 引き継ぎ待ちの新しい PUBLISH の Object
+    ///
+    /// 旧 PUBLISH の drain が完了して handoff が activate されるまで保持する。
+    Defer {
+        /// 対象トラックの alias
+        track_alias: u64,
+    },
     /// メディアとして扱わない Object (Object Status のみ、未知の alias、wire の書式違反)
     Ignore,
 }
@@ -2435,6 +2442,16 @@ pub(super) fn plan_datagram<'a>(
     // Object Status のみの Object は payload を持たない (draft-ietf-moq-transport-23 §11.2.1)
     if datagram.status.is_some() {
         return DatagramAction::Ignore;
+    }
+    // 新しい PUBLISH の引き継ぎ待ちの datagram は、旧 PUBLISH の drain 完了前に
+    // 配送しない。受信タスクの待機バッファへ移し、activate 後に配送する
+    if track_map
+        .get(&datagram.track_alias)
+        .is_some_and(|subscription| subscription.handoff.is_some())
+    {
+        return DatagramAction::Defer {
+            track_alias: datagram.track_alias,
+        };
     }
     match track_map
         .get(&datagram.track_alias)

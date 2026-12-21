@@ -24,9 +24,36 @@ pub(super) struct DatagramSession {
 /// datagram で届く音声 Object の配送は、subgroup stream と同じデコーダ・Audio Config の
 /// 検証状態・追いつき・購読境界を共有する。session 移行のたびに handle と alias 表が
 /// 変わるため、それらは watch チャネルで受け取る。
+/// datagram 受信タスクが使うメディアの現在値
+///
+/// handoff で Track Properties が変わると復号器・録画器・cmaf init が作り直される。
+/// datagram タスクは共有状態から毎回読み直し、generation が変わったときだけ
+/// cmaf の受信状態を作り直す。
+#[derive(Clone)]
+pub(super) struct DatagramMediaSnapshot {
+    /// 音声デコーダ
+    pub(super) audio_decoder: Option<std::sync::Arc<tokio::sync::Mutex<AudioDecoder>>>,
+    /// 録画器への送り口
+    pub(super) recorder: Option<RecorderSender>,
+    /// 音声の codec
+    pub(super) audio_codec: Option<String>,
+    /// 音声のサンプルレートとチャンネル数
+    pub(super) audio_params: Option<(u32, u8)>,
+    /// 映像の setup
+    pub(super) video: Option<MediaTrackSetup>,
+    /// 音声の setup
+    pub(super) audio: Option<MediaTrackSetup>,
+    /// 再初期化の世代
+    pub(super) generation: u64,
+}
+
 pub(super) struct DatagramTaskContext {
     /// 音声デコーダ (購読で 1 つ共有する)
     pub(super) audio_decoder: Option<std::sync::Arc<tokio::sync::Mutex<AudioDecoder>>>,
+    /// handoff 後に読み直すメディアの共有状態
+    pub(super) media: std::sync::Arc<std::sync::RwLock<DatagramMediaSnapshot>>,
+    /// 最後に cmaf 受信状態を作り直した世代
+    pub(super) media_generation: u64,
     /// Audio Config の処理を試みた session の世代 (購読で 1 つ共有する)
     pub(super) audio_config_validated_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 音声の codec (catalog の値)
@@ -64,6 +91,48 @@ pub(super) struct DatagramTaskContext {
     pub(super) cmaf_audio_decryption: Option<Arc<CencDecryption>>,
 }
 
+impl DatagramTaskContext {
+    /// handoff 完了後に共有状態から最新のメディアを読み直す
+    pub(super) fn refresh_media(&mut self) {
+        let snapshot = self
+            .media
+            .read()
+            .expect("datagram media lock must not be poisoned")
+            .clone();
+        self.audio_decoder = snapshot.audio_decoder;
+        self.recorder = snapshot.recorder;
+        self.audio_codec = snapshot.audio_codec;
+        self.audio_params = snapshot.audio_params;
+        self.video_packaging = snapshot.video.as_ref().map(|setup| setup.packaging);
+        self.audio_packaging = snapshot.audio.as_ref().map(|setup| setup.packaging);
+        self.audio_object_mode = snapshot
+            .audio
+            .as_ref()
+            .is_some_and(MediaTrackSetup::is_audio_object_mode);
+        if self.media_generation != snapshot.generation {
+            self.media_generation = snapshot.generation;
+            self.cmaf_audio = snapshot
+                .audio
+                .as_ref()
+                .filter(|setup| setup.is_cmaf())
+                .and_then(|setup| setup.init())
+                .map(|track| CmafObjectReceiver::new(std::sync::Arc::clone(track)));
+            self.audio_unsupported = snapshot
+                .audio
+                .as_ref()
+                .and_then(|setup| setup.unsupported.clone());
+            self.cmaf_audio_prft = snapshot
+                .audio
+                .as_ref()
+                .and_then(|setup| setup.prft().cloned());
+            self.cmaf_audio_decryption = snapshot
+                .audio
+                .as_ref()
+                .and_then(|setup| setup.decryption.clone());
+        }
+    }
+}
+
 /// datagram を受信し、音声 Object を subgroup stream と同じ配送経路へ流す
 ///
 /// OBJECT_DATAGRAM の type 分岐と wire の書式検証は Session が行う (`recv_datagram`)。
@@ -91,6 +160,8 @@ pub(super) async fn run_datagram_task(
     // 最初の datagram を受け取ったことを 1 回だけ記録する。届いていないのか、届いて
     // いるのに配送経路へ流れていないのかを切り分けるために出す
     let mut datagram_received = false;
+    // 引き継ぎ待ちの新しい PUBLISH の datagram を activate まで保持する
+    let mut deferred_datagrams: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut current = session.borrow_and_update().clone();
     // `recv_datagrams` は transport から datagram を取り出した後に await しないため
     // (`StreamHandle::recv_datagrams`)、select が `changed()` を選んで future を捨てても
@@ -106,6 +177,18 @@ pub(super) async fn run_datagram_task(
                 }
                 current = session.borrow_and_update().clone();
                 tracing::info!("Datagram receive task switched to the migrated session");
+                if !retry_deferred_datagrams(
+                    &mut deferred_datagrams,
+                    &current,
+                    &mut context,
+                    &mut unsupported_aliases,
+                    &mut locmaf_aliases,
+                    &mut cmaf_audio_object_mode_aliases,
+                )
+                .await
+                {
+                    break 'receive;
+                }
                 continue 'receive;
             }
         };
@@ -131,6 +214,18 @@ pub(super) async fn run_datagram_task(
                 tracing::info!(
                     "Datagram receive task switched to the migrated session after a receive error"
                 );
+                if !retry_deferred_datagrams(
+                    &mut deferred_datagrams,
+                    &current,
+                    &mut context,
+                    &mut unsupported_aliases,
+                    &mut locmaf_aliases,
+                    &mut cmaf_audio_object_mode_aliases,
+                )
+                .await
+                {
+                    break 'receive;
+                }
                 continue 'receive;
             }
         };
@@ -154,6 +249,7 @@ pub(super) async fn run_datagram_task(
                 &mut unsupported_aliases,
                 &mut locmaf_aliases,
                 &mut cmaf_audio_object_mode_aliases,
+                &mut deferred_datagrams,
             )
             .await
             {
@@ -164,6 +260,40 @@ pub(super) async fn run_datagram_task(
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
+}
+
+/// 引き継ぎ待ちで保留した datagram を、handoff の activate 後に配送し直す
+///
+/// まだ引き継ぎが完了していない datagram は `deliver_datagram` が再び待機バッファへ戻す。
+async fn retry_deferred_datagrams(
+    deferred: &mut Vec<(u64, Vec<u8>)>,
+    session: &DatagramSession,
+    context: &mut DatagramTaskContext,
+    unsupported_aliases: &mut HashSet<u64>,
+    locmaf_aliases: &mut HashSet<u64>,
+    cmaf_audio_object_mode_aliases: &mut HashSet<u64>,
+) -> bool {
+    let buffered = std::mem::take(deferred);
+    for (generation, raw) in buffered {
+        // session が移行したら旧 session の待機 datagram は配送しない
+        if generation != session.generation {
+            continue;
+        }
+        if !deliver_datagram(
+            &raw,
+            session,
+            context,
+            unsupported_aliases,
+            locmaf_aliases,
+            cmaf_audio_object_mode_aliases,
+            deferred,
+        )
+        .await
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// datagram 1 つを Session へ渡し、音声 Object なら配送経路へ流す
@@ -179,7 +309,9 @@ pub(super) async fn deliver_datagram(
     unsupported_aliases: &mut HashSet<u64>,
     locmaf_aliases: &mut HashSet<u64>,
     cmaf_audio_object_mode_aliases: &mut HashSet<u64>,
+    deferred: &mut Vec<(u64, Vec<u8>)>,
 ) -> bool {
+    context.refresh_media();
     // type 分岐は Session が行う。未知 type は
     // draft-ietf-moq-transport-23 §11 (Data Streams and Datagrams) に従いセッションクローズになる。
     // アプリ側で decode を代行せず raw を渡すのは、wire の検証順序と終了コードを
@@ -303,6 +435,13 @@ pub(super) async fn deliver_datagram(
                     "Ignoring a cmaf audio object delivered as a datagram while streamMapping=object (alias={track_alias})"
                 );
             }
+            true
+        }
+        DatagramAction::Defer { track_alias } => {
+            tracing::info!(
+                "Deferring a datagram for the pending PUBLISH handoff: alias={track_alias}"
+            );
+            deferred.push((session.generation, raw.to_vec()));
             true
         }
         DatagramAction::Ignore => true,

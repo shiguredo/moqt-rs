@@ -242,6 +242,8 @@ struct PipelineState {
     multipath: MultipathOptions,
     /// SUBSCRIBE_TRACKS を送るか
     subscribe_tracks: bool,
+    /// 起動時に取得した catalog がすでに isComplete=true だったか
+    catalog_complete: bool,
     /// 生成するタスクのメトリクスを収集する monitor
     task_monitor: tokio_metrics::TaskMonitor,
     /// graceful shutdown の契機を受信する monitor
@@ -256,6 +258,12 @@ struct PipelineState {
     display_backlog: std::sync::Arc<std::sync::atomic::AtomicI64>,
     /// 再生するか
     playback: bool,
+    /// パイプラインの設定 (handoff 時の再初期化で使う)
+    config: Config,
+    /// catalog から解決した映像トラック情報
+    video_info: Option<VideoTrackInfo>,
+    /// catalog から解決した音声トラック情報
+    audio_info: Option<AudioTrackInfo>,
     /// 現在の session を駆動するクライアント
     client: MoqtClient,
     /// 現在の session の data stream の受信口
@@ -286,6 +294,10 @@ struct PipelineState {
     fetch_requests: HashMap<u64, FetchRequestTarget>,
     /// 映像の codec (catalog の値)
     video_codec: Option<String>,
+    /// stream task が handoff 後に読み直すメディアの共有状態
+    stream_media: std::sync::Arc<std::sync::RwLock<StreamMediaSnapshot>>,
+    /// datagram 受信タスクが使うメディアの共有状態
+    datagram_media: std::sync::Arc<std::sync::RwLock<DatagramMediaSnapshot>>,
     /// 映像購読の request id
     video_request_id: Option<u64>,
     /// 音声購読の request id
@@ -320,6 +332,15 @@ struct PipelineState {
     tracks_request_id: Option<u64>,
     /// PUBLISH 起点の購読の Request ID ごとの状態
     publish_subscriptions: HashMap<u64, PublishSubscription>,
+    /// 旧 PUBLISH の drain 完了を待っている新しい PUBLISH (役割ごと)
+    handoff_pending: HashMap<TrackKind, PendingPublishHandoff>,
+    /// 移行後に新しい PUBLISH を handoff で待つ役割
+    handoff_roles: HashSet<TrackKind>,
+    /// 直近に適用した PUBLISH 由来 media の Track Properties (役割ごと)
+    ///
+    /// session 移行では旧 PUBLISH 購読を破棄するため、移行先の新しい PUBLISH で
+    /// Track Properties が変わったかを判定するために保持する。
+    applied_publish_properties: HashMap<TrackKind, TrackProperties>,
     /// 再生に使う PUBLISH 購読の対象 (選択した video / audio)
     publish_targets: Vec<PublishPlaybackTarget>,
     /// SUBSCRIBE へフォールバックした役割

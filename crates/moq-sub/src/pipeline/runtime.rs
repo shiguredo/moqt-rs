@@ -1240,6 +1240,8 @@ pub(super) struct StreamChannels {
     pub(super) audio_catch_up: std::sync::Arc<std::sync::Mutex<AudioReceiveCatchUp>>,
     /// 音声の購読境界と送出順の判定
     pub(super) audio_delivery_order: std::sync::Arc<std::sync::Mutex<AudioDeliveryOrder>>,
+    /// datagram 受信タスクが使うメディアの共有状態
+    pub(super) datagram_media: std::sync::Arc<std::sync::RwLock<DatagramMediaSnapshot>>,
     /// 映像の購読境界と送出順の判定
     pub(super) video_delivery_order: std::sync::Arc<std::sync::Mutex<VideoDeliveryOrder>>,
     /// Track Alias から購読エントリを引く表
@@ -1412,7 +1414,7 @@ pub(super) struct StreamMigrationState {
 pub(super) fn prepare_stream_channels(inputs: ChannelSetupInputs<'_>) -> StreamChannels {
     let delivery = prepare_delivery_state(&inputs);
     let loop_state = prepare_loop_state(&inputs.track_map);
-    let (datagram_session_tx, datagram_task) =
+    let (datagram_session_tx, datagram_task, datagram_media) =
         spawn_datagram_receiver(&inputs, &delivery, &loop_state);
     let migration = prepare_migration_state(inputs.client);
     let ChannelSetupInputs {
@@ -1431,6 +1433,7 @@ pub(super) fn prepare_stream_channels(inputs: ChannelSetupInputs<'_>) -> StreamC
         audio_config_validated_generation: loop_state.audio_config_validated_generation,
         audio_catch_up: delivery.audio_catch_up,
         audio_delivery_order: delivery.audio_delivery_order,
+        datagram_media,
         video_delivery_order: delivery.video_delivery_order,
         track_map: loop_state.track_map,
         start: loop_state.start,
@@ -1610,6 +1613,7 @@ pub(super) fn spawn_datagram_receiver(
 ) -> (
     tokio::sync::watch::Sender<DatagramSession>,
     tokio::task::JoinHandle<()>,
+    std::sync::Arc<std::sync::RwLock<DatagramMediaSnapshot>>,
 ) {
     // 移行 (GOAWAY) で session を差し替えたら、新しい handle / data_plane と alias 表を
     // このチャネルでまとめて渡す。alias は peer が SUBSCRIBE_OK で決めるため session ごとに
@@ -1631,6 +1635,15 @@ pub(super) fn spawn_datagram_receiver(
         track_map: Arc::clone(&datagram_track_map),
         generation: loop_state.session_generation,
     });
+    let datagram_media = std::sync::Arc::new(std::sync::RwLock::new(DatagramMediaSnapshot {
+        audio_decoder: inputs.audio_decoder.clone(),
+        recorder: inputs.recorder_sender.clone(),
+        audio_codec: inputs.audio_codec.clone(),
+        audio_params: inputs.audio_params,
+        video: inputs.video.clone(),
+        audio: inputs.audio.clone(),
+        generation: 0,
+    }));
     // datagram の受信は専用タスクへ分け、音声 Object の配送状態は stream task と同じものを
     // 共有する。session 移行のたびに handle / data_plane / alias 表と世代を watch チャネルで
     // まとめて渡し、タスクは起動し直さない (デコーダと配送経路の状態を引き継ぐため)。
@@ -1638,6 +1651,8 @@ pub(super) fn spawn_datagram_receiver(
         inputs.task_monitor.clone().instrument(run_datagram_task(
             DatagramTaskContext {
                 audio_decoder: inputs.audio_decoder.clone(),
+                media: std::sync::Arc::clone(&datagram_media),
+                media_generation: 0,
                 audio_config_validated_generation: Arc::clone(
                     &loop_state.audio_config_validated_generation,
                 ),
@@ -1677,7 +1692,7 @@ pub(super) fn spawn_datagram_receiver(
             datagram_session_rx,
         )),
     );
-    (datagram_session_tx, datagram_task)
+    (datagram_session_tx, datagram_task, datagram_media)
 }
 
 /// バックグラウンド移行の状態を用意する
@@ -1784,6 +1799,10 @@ pub(super) struct TrackSubscriptionState {
     pub(super) tracks_request_id: Option<u64>,
     /// PUBLISH 起点の購読の Request ID ごとの状態
     pub(super) publish_subscriptions: HashMap<u64, PublishSubscription>,
+    /// 旧 PUBLISH の drain 完了を待っている新しい PUBLISH (役割ごと)
+    pub(super) handoff_pending: HashMap<TrackKind, PendingPublishHandoff>,
+    /// 移行後に新しい PUBLISH を handoff で待つ役割
+    pub(super) handoff_roles: HashSet<TrackKind>,
     /// 再生に使う PUBLISH 購読の対象
     pub(super) publish_targets: Vec<PublishPlaybackTarget>,
     /// SUBSCRIBE へフォールバックした役割
@@ -1845,7 +1864,19 @@ pub(super) async fn prepare_runtime(
         .await?;
         subscriptions = prepare_track_subscriptions(&mut session, inputs.config).await;
     }
-    let catalog = prepare_catalog_subscription(&session, inputs.config);
+    let mut catalog = prepare_catalog_subscription(&session, inputs.config);
+    if inputs.config.subscribe_tracks {
+        // SUBSCRIBE_TRACKS で受ける video / audio は、移行先でも SUBSCRIBE_TRACKS を
+        // 再送して新しい PUBLISH を handoff で引き継ぐ。SUBSCRIBE で張り直すと PUBLISH と
+        // 二重の購読になるため、再購読の計画からは SUBSCRIBE へフォールバックした役割だけを
+        // 残す。
+        if !subscriptions.fallback_tracks.contains(&TrackKind::Video) {
+            catalog.resubscribe_plan.video = None;
+        }
+        if !subscriptions.fallback_tracks.contains(&TrackKind::Audio) {
+            catalog.resubscribe_plan.audio = None;
+        }
+    }
     let resources = prepare_recorders_and_decoders(RecorderSetup {
         config: inputs.config,
         playback: inputs.playback,
@@ -2004,7 +2035,7 @@ pub(super) fn prepare_media_state(session: &CatalogSession) -> MediaSubscription
 ///
 /// object モードと Group モードの切替、および cmaf の初期化データを購読後に解決した
 /// 結果を反映するため、購読の確立後に呼ぶ。
-fn build_object_mode_video(
+pub(super) fn build_object_mode_video(
     playback: bool,
     video_info: Option<&VideoTrackInfo>,
     setup: Option<&MediaTrackSetup>,
@@ -2457,6 +2488,8 @@ pub(super) async fn prepare_track_subscriptions(
         subscribed_tracks,
         tracks_request_id,
         publish_subscriptions: HashMap::new(),
+        handoff_pending: HashMap::new(),
+        handoff_roles: HashSet::new(),
         publish_targets,
         fallback_tracks: HashSet::new(),
         pending_client_events: std::collections::VecDeque::new(),
@@ -2969,6 +3002,7 @@ async fn accept_publish_at_startup(
             kind,
             alias,
             state: PublishSubscriptionState::Pending,
+            track_properties: publish.track_properties.clone(),
         },
     );
     if let Err(e) = session.client.send_request_ok(request.request_id).await {
@@ -3151,13 +3185,19 @@ async fn fallback_publish_track(
 }
 
 /// PUBLISH の Track Properties から映像トラックの初期化データを解決する
-fn initialize_video_from_publish(
+pub(super) fn initialize_video_from_publish(
     video_info: &mut VideoTrackInfo,
     properties: &TrackProperties,
     catalog: Option<&MsfCatalog>,
     clear_keys: &[ClearKey],
 ) -> Result<Option<Vec<u8>>> {
-    let Some(deferred) = video_info.deferred_init.clone() else {
+    // handoff 後の再初期化では `deferred_init` は既に `None` になっているため、
+    // 最初の解決に使った予定を `reinit_deferred_init` から読み直す
+    let Some(deferred) = video_info
+        .deferred_init
+        .clone()
+        .or_else(|| video_info.reinit_deferred_init.clone())
+    else {
         return Ok(properties.find_bytes(PROP_VIDEO_CONFIG).map(<[u8]>::to_vec));
     };
     let Some(catalog) = catalog else {
@@ -3218,13 +3258,19 @@ fn initialize_video_from_publish(
 }
 
 /// PUBLISH の Track Properties から音声トラックの初期化データを解決する
-fn initialize_audio_from_publish(
+pub(super) fn initialize_audio_from_publish(
     audio_info: &mut AudioTrackInfo,
     properties: &TrackProperties,
     catalog: Option<&MsfCatalog>,
     clear_keys: &[ClearKey],
 ) -> Result<()> {
-    let Some(deferred) = audio_info.deferred_init.clone() else {
+    // handoff 後の再初期化では `deferred_init` は既に `None` になっているため、
+    // 最初の解決に使った予定を `reinit_deferred_init` から読み直す
+    let Some(deferred) = audio_info
+        .deferred_init
+        .clone()
+        .or_else(|| audio_info.reinit_deferred_init.clone())
+    else {
         return Ok(());
     };
     let Some(catalog) = catalog else {
@@ -3342,6 +3388,25 @@ pub(super) fn build_pipeline_state(
     catalog: CatalogSubscriptionState,
     channels: StreamChannels,
 ) -> PipelineState {
+    let stream_media = std::sync::Arc::new(std::sync::RwLock::new(StreamMediaSnapshot {
+        video: channels.video.clone(),
+        audio: channels.audio.clone(),
+        video_codec: media.video_codec.clone(),
+        audio_codec: channels.audio_codec.clone(),
+        audio_params: channels.audio_params,
+        audio_decoder: channels.audio_decoder.clone(),
+        recorder: channels.recorder_sender.clone(),
+        object_mode_video: std::sync::Arc::clone(&media.object_mode_video),
+    }));
+    // 起動時に受理した PUBLISH の Track Properties を、移行後の handoff で変更を
+    // 判定できるよう役割ごとに保持する
+    let mut applied_publish_properties = HashMap::new();
+    for subscription in subscriptions.publish_subscriptions.values() {
+        if matches!(subscription.kind, TrackKind::Video | TrackKind::Audio) {
+            applied_publish_properties
+                .insert(subscription.kind, subscription.track_properties.clone());
+        }
+    }
     PipelineState {
         url: inputs.config.url.clone(),
         transport: inputs.config.transport,
@@ -3349,6 +3414,10 @@ pub(super) fn build_pipeline_state(
         insecure: inputs.config.insecure,
         multipath: inputs.config.multipath.clone(),
         subscribe_tracks: inputs.config.subscribe_tracks,
+        catalog_complete: session
+            .catalog_state
+            .catalog()
+            .is_some_and(|catalog| catalog.is_complete),
         task_monitor: inputs.task_monitor.clone(),
         shutdown_monitor: inputs.shutdown_monitor,
         player_stop: inputs.player_stop,
@@ -3356,6 +3425,9 @@ pub(super) fn build_pipeline_state(
         audio_tx: inputs.audio_tx,
         display_backlog: inputs.display_backlog,
         playback: inputs.playback,
+        config: inputs.config.clone(),
+        video_info: session.video_info.clone(),
+        audio_info: session.audio_info.clone(),
         client: session.client,
         recv_acceptor: session.recv_acceptor,
         subscribe_tracks_namespace: session.subscribe_tracks_namespace,
@@ -3371,6 +3443,8 @@ pub(super) fn build_pipeline_state(
         fetch_targets: media.fetch_targets,
         fetch_requests: media.fetch_requests,
         video_codec: media.video_codec,
+        stream_media,
+        datagram_media: channels.datagram_media,
         video_request_id: media.video_request_id,
         audio_request_id: media.audio_request_id,
         video_alias: media.video_alias,
@@ -3388,6 +3462,9 @@ pub(super) fn build_pipeline_state(
         subscribed_tracks: subscriptions.subscribed_tracks,
         tracks_request_id: subscriptions.tracks_request_id,
         publish_subscriptions: subscriptions.publish_subscriptions,
+        handoff_pending: subscriptions.handoff_pending,
+        handoff_roles: subscriptions.handoff_roles,
+        applied_publish_properties,
         publish_targets: subscriptions.publish_targets,
         fallback_tracks: subscriptions.fallback_tracks,
         pending_client_events: subscriptions.pending_client_events,

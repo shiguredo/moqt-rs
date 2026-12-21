@@ -25,6 +25,7 @@ pub(super) fn spawn_pending_streams(state: &mut PipelineState) {
         track_map,
         fetch_targets,
         video_codec,
+        stream_media,
         video_decode_order,
         group_switch,
         object_mode_video,
@@ -78,6 +79,7 @@ pub(super) fn spawn_pending_streams(state: &mut PipelineState) {
                 fetch_targets: std::sync::Arc::clone(fetch_targets),
                 video_codec: video_codec.clone(),
                 audio_codec: audio_codec.clone(),
+                media: std::sync::Arc::clone(stream_media),
                 audio_params: *audio_params,
                 frame_tx: frame_tx.clone(),
                 audio_tx: audio_tx.clone(),
@@ -158,6 +160,10 @@ pub(super) fn handle_catalog_object(
     let PipelineState {
         catalog_state,
         last_received_locations,
+        subscribe_tracks,
+        publish_targets,
+        fallback_tracks,
+        subscribe_tracks_namespace,
         ..
     } = state;
     // 購読で届いた catalog の更新を MSF の配置規則で適用する
@@ -168,6 +174,42 @@ pub(super) fn handle_catalog_object(
     record_last_location(last_received_locations, TrackKind::Catalog, object.location);
     if let Err(e) = apply_catalog_object(catalog_state, object) {
         tracing::warn!("Failed to apply MSF catalog update: {e}");
+    }
+    if *subscribe_tracks && let Some(catalog) = catalog_state.catalog() {
+        if catalog.is_complete {
+            tracing::info!("Catalog is complete; ending the pipeline");
+            return LoopFlow::Break;
+        }
+        let default_namespace =
+            shiguredo_moqt::msf::serialize_catalog_namespace(subscribe_tracks_namespace).ok();
+        let selected_publish: Vec<&PublishPlaybackTarget> = publish_targets
+            .iter()
+            .filter(|target| !fallback_tracks.contains(&target.kind))
+            .collect();
+        if !selected_publish.is_empty()
+            && selected_publish.iter().all(|target| {
+                let target_namespace =
+                    shiguredo_moqt::msf::serialize_catalog_namespace(&target.namespace).ok();
+                catalog.tracks.iter().any(|track| {
+                    track.name.as_bytes() == target.track_name.as_slice()
+                        && match track.namespace.as_deref() {
+                            Some(namespace) => Some(namespace) == target_namespace.as_deref(),
+                            None => target_namespace == default_namespace,
+                        }
+                        && !track.is_live
+                })
+            })
+        {
+            let selected_names: Vec<String> = selected_publish
+                .iter()
+                .map(|target| String::from_utf8_lossy(&target.track_name).into_owned())
+                .collect();
+            tracing::info!(
+                "All selected PUBLISH media tracks are no longer live: tracks={}; ending the pipeline",
+                selected_names.join(",")
+            );
+            return LoopFlow::Break;
+        }
     }
     LoopFlow::Continue
 }
@@ -1023,6 +1065,88 @@ pub(super) fn malformed_track_subscription_kind(
     )
 }
 
+/// PUBLISH 購読の request stream が peer の FIN / RESET で終端したときの後始末
+///
+/// PUBLISH_DONE と同じく役割の恒久終了にはしない。alias を外して Draining にし、
+/// 待機中の新しい PUBLISH があれば引き継ぐ。
+async fn handle_publish_request_terminated(
+    state: &mut PipelineState,
+    request_id: u64,
+) -> Result<bool> {
+    // 待機中の新しい PUBLISH が終端した場合は、handoff の待機をやめて alias を外す
+    let pending_role = state
+        .handoff_pending
+        .iter()
+        .find(|(_, pending)| pending.request_id == request_id)
+        .map(|(kind, _)| *kind);
+    if let Some(role) = pending_role {
+        cancel_pending_publish_handoff(state, role);
+        return Ok(false);
+    }
+    let kind = state
+        .publish_subscriptions
+        .get(&request_id)
+        .map(|subscription| subscription.kind);
+    let Some(kind) = kind else {
+        return Ok(false);
+    };
+    if !matches!(kind, TrackKind::Video | TrackKind::Audio) {
+        return Ok(false);
+    }
+    // PUBLISH_DONE の drain 待ちにある場合は、tick の drain 完了処理に任せる
+    if state.publish_done_pending.contains_key(&request_id) {
+        return Ok(false);
+    }
+    detach_ended_subscription(state, request_id, TrackKind::Discard);
+    if kind == TrackKind::Audio
+        && let Some(object_mode) = state
+            .audio
+            .as_ref()
+            .and_then(|setup| setup.audio_object_mode())
+    {
+        object_mode.reset().await;
+    }
+    Ok(false)
+}
+
+/// 待機中の新しい PUBLISH が終端したときの handoff を中止する
+///
+/// `handoff_pending` と `track_map` の alias を外し、datagram 受信タスクの alias 表も
+/// 更新する。旧 PUBLISH の drain を待って alias を登録した stream task がいる場合は、
+/// 通知を中止状態にして stream を配送せず終了させる。
+fn cancel_pending_publish_handoff(state: &mut PipelineState, role: TrackKind) {
+    let PipelineState {
+        client,
+        data_plane,
+        track_map,
+        session_generation,
+        datagram_session_tx,
+        handoff_pending,
+        ..
+    } = state;
+    let Some(pending) = handoff_pending.remove(&role) else {
+        return;
+    };
+    let datagram_map = {
+        let mut map = track_map
+            .write()
+            .expect("track_map lock must not be poisoned");
+        map.remove(&pending.alias);
+        Arc::new(map.clone())
+    };
+    let _ = datagram_session_tx.send(DatagramSession {
+        handle: client.handle(),
+        data_plane: data_plane.clone(),
+        track_map: datagram_map,
+        generation: *session_generation,
+    });
+    pending.handoff.cancel();
+    tracing::info!(
+        "Canceled the pending PUBLISH handoff: kind={role:?}, alias={}",
+        pending.alias
+    );
+}
+
 /// Malformed Track の検出で Session が request を cancel したことを処理する
 ///
 /// draft-ietf-moq-transport-23 §12.1 (Malformed Tracks) は、Malformed Track を検出した
@@ -1109,17 +1233,6 @@ pub(super) async fn handle_publish_done_received(
     status_code: u64,
     stream_count: u64,
 ) -> Result<bool> {
-    let PipelineState {
-        active_requests,
-        publish_done_pending,
-        video_request_id,
-        audio_request_id,
-        sap_timeline_request_id,
-        publish_subscriptions,
-        fallback_tracks,
-        catalog_request_id,
-        ..
-    } = state;
     // draft-ietf-moq-transport-23 §9.9 (PUBLISH_DONE) はその
     // subscription の終端であり、§12.4 (Publish Done Codes) は
     // status ごとに意味が異なる。1 track の終了でパイプライン全体を
@@ -1134,16 +1247,30 @@ pub(super) async fn handle_publish_done_received(
         normalize_publish_done_code(status_code),
         disposition,
     );
+    // 待機中の新しい PUBLISH の PUBLISH_DONE は、handoff の待機をやめて alias を外す
+    let pending_role = state
+        .handoff_pending
+        .iter()
+        .find(|(_, pending)| pending.request_id == request_id)
+        .map(|(kind, _)| *kind);
+    if let Some(role) = pending_role {
+        cancel_pending_publish_handoff(state, role);
+        return Ok(false);
+    }
+    let PipelineState {
+        active_requests,
+        publish_done_pending,
+        video_request_id,
+        audio_request_id,
+        sap_timeline_request_id,
+        publish_subscriptions,
+        catalog_request_id,
+        ..
+    } = state;
     // SUBSCRIBE_TRACKS の結果として受理した購読の PUBLISH_DONE は、
     // 映像・音声の終了判定に使わない。Session の drain が終わるまで
     // alias を残し、tick で track_map から外す
     if publish_subscriptions.contains_key(&request_id) {
-        if let Some(subscription) = publish_subscriptions.get(&request_id)
-            && matches!(subscription.kind, TrackKind::Video | TrackKind::Audio)
-        {
-            // 同じ役割の 2 つ目以降の PUBLISH は再生に使わず読み捨てる
-            fallback_tracks.insert(subscription.kind);
-        }
         publish_done_pending.insert(request_id, (TrackKind::Discard, disposition));
         tracing::info!(
             "PUBLISH_DONE for a PUBLISH-originated subscription: \
@@ -1421,6 +1548,9 @@ pub(super) async fn accept_subscribe_tracks_publish(
         track_map,
         subscribed_tracks,
         publish_subscriptions,
+        handoff_pending,
+        handoff_roles,
+        applied_publish_properties,
         publish_targets,
         fallback_tracks,
         session_generation,
@@ -1432,19 +1562,28 @@ pub(super) async fn accept_subscribe_tracks_publish(
     let track_name = publish.track_name.clone();
     let duplicate = is_already_subscribed_publish(publish, subscribed_tracks);
     // 選択した video / audio の PUBLISH だけを再生に使う。catalog / SAP Type timeline /
-    // 選択していない Track / 同じ役割の 2 つ目以降の PUBLISH / フォールバック済みの役割は
-    // 読み捨てる。
+    // 選択していない Track / フォールバック済みの役割は読み捨てる。同じ Full Track Name
+    // の新しい PUBLISH は、旧 PUBLISH の drain 完了を待って同じ役割へ引き継ぐ。
+    let target = publish_targets.iter().find(|target| {
+        target.namespace == namespace && target.track_name.as_slice() == track_name.as_slice()
+    });
+    let mut handoff = None;
     let kind = if duplicate {
         TrackKind::Discard
-    } else if let Some(target) = publish_targets.iter().find(|target| {
-        target.namespace == namespace && target.track_name.as_slice() == track_name.as_slice()
-    }) {
-        if fallback_tracks.contains(&target.kind)
-            || publish_subscriptions
-                .values()
-                .any(|subscription| subscription.kind == target.kind)
-        {
+    } else if let Some(target) = target {
+        if fallback_tracks.contains(&target.kind) {
             TrackKind::Discard
+        } else if publish_subscriptions
+            .values()
+            .any(|subscription| subscription.kind == target.kind)
+            || handoff_roles.contains(&target.kind)
+        {
+            if handoff_pending.contains_key(&target.kind) {
+                TrackKind::Discard
+            } else {
+                handoff = Some(target.kind);
+                target.kind
+            }
         } else {
             target.kind
         }
@@ -1476,6 +1615,54 @@ pub(super) async fn accept_subscribe_tracks_publish(
             .await?;
         return Ok(false);
     }
+    if let Some(kind) = handoff {
+        let largest_object = publish
+            .parameters
+            .largest_object()
+            .map(|(group_id, object_id)| Location {
+                group_id,
+                object_id,
+            });
+        let handoff_signal = Arc::new(HandoffSignal::new());
+        let (id, datagram_map) = {
+            let mut map = track_map
+                .write()
+                .expect("track_map lock must not be poisoned");
+            let id = insert_track_subscription(&mut map, alias, kind);
+            if let Some(entry) = map.get_mut(&alias) {
+                entry.handoff = Some(Arc::clone(&handoff_signal));
+            }
+            (id, Arc::new(map.clone()))
+        };
+        let _ = datagram_session_tx.send(DatagramSession {
+            handle: client.handle(),
+            data_plane: data_plane.clone(),
+            track_map: datagram_map,
+            generation: *session_generation,
+        });
+        handoff_pending.insert(
+            kind,
+            PendingPublishHandoff {
+                request_id: request.request_id,
+                id,
+                namespace: namespace.clone(),
+                track_name: track_name.clone(),
+                kind,
+                alias,
+                track_properties: publish.track_properties.clone(),
+                largest_object,
+                handoff: handoff_signal,
+            },
+        );
+        tracing::info!(
+            "Deferring a PUBLISH for handoff until the previous subscription drains: \
+             request_id={}, namespace={}, track={}, alias={alias}, kind={kind:?}",
+            request.request_id,
+            serialize_namespace(&namespace),
+            serialize_track_name(&track_name),
+        );
+        return Ok(false);
+    }
     // PUBLISH_OK を送る前に alias を登録する。publisher は
     // PUBLISH_OK の直後に data stream を開きうるため、登録が
     // 遅れると未知 alias として保留されてしまう
@@ -1493,6 +1680,7 @@ pub(super) async fn accept_subscribe_tracks_publish(
                 kind,
                 alias,
                 state: PublishSubscriptionState::Pending,
+                track_properties: publish.track_properties.clone(),
             },
         );
         Arc::new(map.clone())
@@ -1501,6 +1689,9 @@ pub(super) async fn accept_subscribe_tracks_publish(
         Ok(()) => {
             if let Some(subscription) = publish_subscriptions.get_mut(&request.request_id) {
                 subscription.state = PublishSubscriptionState::Established;
+            }
+            if matches!(kind, TrackKind::Video | TrackKind::Audio) {
+                applied_publish_properties.insert(kind, publish.track_properties.clone());
             }
             // datagram 受信タスクの alias 表も差し替える
             let _ = datagram_session_tx.send(DatagramSession {
@@ -1724,6 +1915,11 @@ pub(super) async fn handle_client_event(
                 )
                 .await
             }
+            Some(ClientEvent::Session(SessionEvent::RequestTerminated {
+                request_id,
+                kind: RequestKind::Publish,
+                reason: TerminationReason::PeerStreamFin | TerminationReason::PeerStreamReset { .. },
+            })) => handle_publish_request_terminated(state, request_id).await,
             Some(ClientEvent::Session(SessionEvent::RequestTerminated {
                 request_id,
                 kind,
@@ -2117,20 +2313,35 @@ pub(super) async fn resend_subscribe_tracks_on_migrated_session(state: &mut Pipe
         subscribe_tracks_namespace,
         tracks_request_id,
         publish_subscriptions,
+        handoff_pending,
+        handoff_roles,
+        publish_targets,
         fallback_tracks,
         ..
     } = state;
     // SUBSCRIBE_TRACKS は session 単位の namespace 要求であり、移行先で
-    // 張り直す必要がある。PUBLISH 起点の購読と Request ID は旧 session の
-    // ものなので破棄する (track_map は上の差し替えで catalog / 映像 / 音声
-    // だけになっている)
+    // 張り直す必要がある。旧 session の PUBLISH 購読と Request ID は
+    // 移行先では無効なので破棄し、新しい PUBLISH は役割ごとに handoff で待つ
     publish_subscriptions.clear();
+    // 旧 session で drain 待ちだった新しい PUBLISH の stream task は、移行先の
+    // 新しい PUBLISH を待たずに終了させる
+    let canceled_handoffs = handoff_pending.len();
+    for (_, pending) in handoff_pending.drain() {
+        pending.handoff.cancel();
+    }
+    if canceled_handoffs > 0 {
+        tracing::info!(
+            "Canceled the pending PUBLISH handoffs on migration: count={canceled_handoffs}"
+        );
+    }
+    handoff_roles.clear();
+    for target in publish_targets.iter() {
+        if !fallback_tracks.contains(&target.kind) {
+            handoff_roles.insert(target.kind);
+        }
+    }
     *tracks_request_id = None;
     if *subscribe_tracks {
-        // 移行後は video / audio を SUBSCRIBE で張り直すため、同じ役割へ届く
-        // PUBLISH は再生に使わず読み捨てる
-        fallback_tracks.insert(TrackKind::Video);
-        fallback_tracks.insert(TrackKind::Audio);
         match client
             .subscribe_tracks(subscribe_tracks_namespace.clone(), MessageParameters::new())
             .await
@@ -2823,7 +3034,7 @@ pub(super) async fn handle_session_termination(
 ///
 /// 停滞の切り分け用の診断ログ、配送の累計ログ、購読の終端待ちの解消、
 /// datagram 受信タスクへの session の差し替え通知を行う。
-pub(super) fn handle_tick(state: &mut PipelineState) -> LoopFlow {
+pub(super) async fn handle_tick(state: &mut PipelineState) -> LoopFlow {
     let now_ms = Instant::now().duration_since(state.start).as_millis() as u64;
     state.client.tick_now();
     // 停滞の切り分け用の任意診断。MOQT_STREAM_DIAG=1 のときだけ出す。
@@ -2860,15 +3071,15 @@ pub(super) fn handle_tick(state: &mut PipelineState) -> LoopFlow {
         &mut state.logged_video_boundary_objects,
         video_before_boundary,
     );
-    if resolve_publish_done_pending(state) {
+    if resolve_publish_done_pending(state).await {
         return LoopFlow::Break;
     }
-    remove_ended_discard_subscriptions(state);
+    remove_ended_discard_subscriptions(state).await;
     LoopFlow::Continue
 }
 
 /// PUBLISH_DONE で終端待ちになった購読の cleanup 状態を確認し、終了できる track を閉じる
-pub(super) fn resolve_publish_done_pending(state: &mut PipelineState) -> bool {
+pub(super) async fn resolve_publish_done_pending(state: &mut PipelineState) -> bool {
     // PUBLISH_DONE で Terminated になった購読の cleanup 状態を 100 ms tick で
     // 観測する。`Some(true)` (drain timer 満了または Stream Count 超過かつ open
     // stream 0) または `None` (Session が回収済み) になった時点で track を終了させる
@@ -2892,7 +3103,7 @@ pub(super) fn resolve_publish_done_pending(state: &mut PipelineState) -> bool {
         ready_to_end
     };
     for (request_id, kind, disposition) in ready_to_end {
-        if finish_pending_subscription(state, request_id, kind, disposition) {
+        if finish_pending_subscription(state, request_id, kind, disposition).await {
             return true;
         }
     }
@@ -2900,13 +3111,22 @@ pub(super) fn resolve_publish_done_pending(state: &mut PipelineState) -> bool {
 }
 
 /// cleanup の完了した購読を 1 つ終了させ、pipeline を終えるべきか返す
-pub(super) fn finish_pending_subscription(
+pub(super) async fn finish_pending_subscription(
     state: &mut PipelineState,
     request_id: u64,
     kind: TrackKind,
     disposition: PublishDoneKind,
 ) -> bool {
+    let role = state
+        .publish_subscriptions
+        .get(&request_id)
+        .map(|subscription| subscription.kind);
     detach_ended_subscription(state, request_id, kind);
+    if let Some(role) = role
+        && matches!(role, TrackKind::Video | TrackKind::Audio)
+    {
+        activate_handoff(state, role).await;
+    }
     record_ended_track(state, request_id, kind, disposition, "PUBLISH_DONE")
 }
 
@@ -2965,9 +3185,11 @@ pub(super) fn detach_ended_subscription(
         }
         TrackKind::Video | TrackKind::Audio | TrackKind::SapTimeline => {}
         TrackKind::Discard => {
-            // 映像・音声の終了判定には使わない。後続の PUBLISH_DONE を
-            // 別の購読として扱わないよう、対応表から外す
-            publish_subscriptions.remove(&request_id);
+            // PUBLISH 由来の購読は恒久終了にしない。同じ Full Track Name の新しい
+            // PUBLISH が届くまで、終端済みの記録を残して待つ
+            if let Some(subscription) = publish_subscriptions.get_mut(&request_id) {
+                subscription.state = PublishSubscriptionState::Draining;
+            }
         }
     }
 }
@@ -3053,44 +3275,329 @@ pub(super) fn record_ended_track(
     false
 }
 
-/// 終端した SUBSCRIBE_TRACKS 由来の購読の alias を track_map から外す
-pub(super) fn remove_ended_discard_subscriptions(state: &mut PipelineState) {
+/// 新しい PUBLISH の Track Properties が変わったときに復号器・録画器を作り直す
+fn reinitialize_handoff_track(
+    state: &mut PipelineState,
+    kind: TrackKind,
+    properties: &TrackProperties,
+) -> Result<()> {
+    let PipelineState {
+        config,
+        catalog_state,
+        video_info,
+        audio_info,
+        video,
+        audio,
+        video_codec,
+        audio_codec,
+        audio_params,
+        audio_decoder,
+        recorder,
+        recorder_sender,
+        subscribe_video,
+        playback,
+        object_mode_video,
+        stream_media,
+        datagram_media,
+        ..
+    } = state;
+    let catalog = catalog_state.catalog();
+    tracing::info!("Reinitializing the handed-off track: kind={kind:?}");
+    match kind {
+        TrackKind::Video => {
+            let Some(info) = video_info.as_mut() else {
+                return Ok(());
+            };
+            let track_video_config =
+                initialize_video_from_publish(info, properties, catalog, &config.clear_keys)?;
+            let mut setup =
+                MediaTrackSetup::new(info.packaging, info.init.clone(), info.decryption.clone());
+            setup.track_video_config = track_video_config;
+            *video = Some(setup);
+            *video_codec = Some(info.codec.clone());
+            *object_mode_video = build_object_mode_video(*playback, Some(info), video.as_ref());
+        }
+        TrackKind::Audio => {
+            let Some(info) = audio_info.as_mut() else {
+                return Ok(());
+            };
+            initialize_audio_from_publish(info, properties, catalog, &config.clear_keys)?;
+            let setup =
+                MediaTrackSetup::new(info.packaging, info.init.clone(), info.decryption.clone())
+                    .with_audio_object_mode(
+                        info.packaging == MsfPackaging::Cmaf
+                            && info.stream_mapping == StreamMapping::Object,
+                    );
+            *audio = Some(setup);
+            *audio_codec = Some(info.codec.clone());
+            *audio_params = Some((
+                info.samplerate,
+                match info.channel_config.as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    other => {
+                        return Err(Error::Other(format!(
+                            "unsupported audio channel_config: {other}"
+                        )));
+                    }
+                },
+            ));
+        }
+        _ => return Ok(()),
+    }
+    let resources = prepare_recorders_and_decoders(RecorderSetup {
+        config,
+        playback: *playback,
+        recording_requested: config.mp4.is_some(),
+        subscribe_video: *subscribe_video,
+        video_info,
+        audio_info,
+        audio_params: *audio_params,
+        audio_codec: audio_codec.as_deref(),
+    })?;
+    // 音声の Track Properties が変わっていない映像の引き継ぎでは、再生中の音声デコーダを
+    // 差し替えない。差し替えると既存の音声 stream task と新しい task で復号状態が分裂する
+    if kind == TrackKind::Audio || audio_decoder.is_none() {
+        *audio_decoder = resources.audio_decoder;
+    } else if kind == TrackKind::Video {
+        tracing::info!(
+            "Keeping the existing audio decoder across the video handoff reinitialization"
+        );
+    }
+    // 録画を開始済みなら既存の録画器を維持する。同じ MP4 パスで録画器を作り直すと、
+    // 次のサンプル書き出し時に既存ファイルを truncate して旧録画を壊すためである
+    if recorder.is_none() {
+        *recorder = resources.recorder;
+        *recorder_sender = resources.recorder_sender;
+    } else {
+        tracing::info!(
+            "Keeping the existing recorder across handoff reinitialization to avoid truncating the MP4 file"
+        );
+    }
+    {
+        let mut snapshot = datagram_media
+            .write()
+            .expect("datagram media lock must not be poisoned");
+        snapshot.audio_decoder = audio_decoder.clone();
+        snapshot.recorder = recorder_sender.clone();
+        snapshot.audio_codec = audio_codec.clone();
+        snapshot.audio_params = *audio_params;
+        snapshot.video = video.clone();
+        snapshot.audio = audio.clone();
+        snapshot.generation = snapshot.generation.saturating_add(1);
+    }
+    *stream_media
+        .write()
+        .expect("stream media lock must not be poisoned") = StreamMediaSnapshot {
+        video: video.clone(),
+        audio: audio.clone(),
+        video_codec: video_codec.clone(),
+        audio_codec: audio_codec.clone(),
+        audio_params: *audio_params,
+        audio_decoder: audio_decoder.clone(),
+        recorder: recorder_sender.clone(),
+        object_mode_video: std::sync::Arc::clone(object_mode_video),
+    };
+    Ok(())
+}
+
+/// 待機中の新しい PUBLISH を同じ役割へ引き継ぐ
+async fn activate_handoff(state: &mut PipelineState, kind: TrackKind) {
+    let Some(request_id) = state
+        .handoff_pending
+        .get(&kind)
+        .map(|pending| pending.request_id)
+    else {
+        return;
+    };
+    // PUBLISH_OK を先に送る。送信に失敗した場合は再初期化も切り替え境界の更新も行わない
+    if let Err(e) = state.client.send_request_ok(request_id).await {
+        tracing::warn!("Failed to accept the handed-off PUBLISH: request_id={request_id}, {e}");
+        if let Some(pending) = state.handoff_pending.remove(&kind) {
+            pending.handoff.cancel();
+            let datagram_map = {
+                let mut map = state
+                    .track_map
+                    .write()
+                    .expect("track_map lock must not be poisoned");
+                map.remove(&pending.alias);
+                Arc::new(map.clone())
+            };
+            let _ = state.datagram_session_tx.send(DatagramSession {
+                handle: state.client.handle(),
+                data_plane: state.data_plane.clone(),
+                track_map: datagram_map,
+                generation: state.session_generation,
+            });
+        }
+        return;
+    }
+    let old_properties = state
+        .publish_subscriptions
+        .values()
+        .find(|subscription| subscription.kind == kind)
+        .map(|subscription| subscription.track_properties.clone())
+        .or_else(|| state.applied_publish_properties.get(&kind).cloned());
+    let new_properties = state
+        .handoff_pending
+        .get(&kind)
+        .map(|pending| pending.track_properties.clone());
+    if let Some(new_properties) = new_properties
+        && old_properties.as_ref() != Some(&new_properties)
+        && let Err(e) = reinitialize_handoff_track(state, kind, &new_properties)
+    {
+        tracing::warn!("Failed to reinitialize the handed-off track: kind={kind:?}, {e}");
+    }
     let PipelineState {
         client,
         data_plane,
-        publish_done_pending,
         track_map,
         publish_subscriptions,
-        fallback_tracks,
+        handoff_pending,
+        handoff_roles,
+        applied_publish_properties,
         session_generation,
         datagram_session_tx,
+        video_decode_order,
+        video_delivery_order,
+        audio_delivery_order,
+        object_mode_video,
+        last_received_locations,
+        audio,
         ..
     } = state;
-    // SUBSCRIBE_TRACKS 由来の購読は PUBLISH_DONE だけでなく、publisher による
-    // request stream の reset でも終端しうる。PUBLISH_DONE の drain 待ちに載って
-    // いるものは上のループが扱うため、それ以外で Session の回収が済んだ購読の
-    // alias を track_map から外す
-    let ended_discard: Vec<u64> = publish_subscriptions
-        .iter()
-        .filter(|(request_id, _)| !publish_done_pending.contains_key(request_id))
-        .filter(|(request_id, _)| {
-            matches!(
-                client.subscription_cleanup_ready(**request_id),
-                Some(true) | None
-            )
-        })
-        .map(|(request_id, _)| *request_id)
-        .collect();
-    if !ended_discard.is_empty() {
+    let Some(pending) = handoff_pending.remove(&kind) else {
+        return;
+    };
+    publish_subscriptions.retain(|_, subscription| {
+        !(subscription.kind == kind && subscription.state == PublishSubscriptionState::Draining)
+    });
+    let boundary = last_received_locations
+        .lock()
+        .expect("last_received_locations lock must not be poisoned")
+        .get(kind)
+        .or(pending.largest_object);
+    match kind {
+        TrackKind::Video => {
+            video_decode_order.lock().await.reset();
+            video_delivery_order
+                .lock()
+                .expect("video_delivery_order lock must not be poisoned")
+                .advance_boundary(boundary);
+            object_mode_video.reset().await;
+        }
+        TrackKind::Audio => {
+            audio_delivery_order
+                .lock()
+                .expect("audio_delivery_order lock must not be poisoned")
+                .set_boundary(boundary);
+        }
+        _ => {}
+    }
+    if kind == TrackKind::Audio
+        && let Some(object_mode) = audio.as_ref().and_then(|setup| setup.audio_object_mode())
+    {
+        object_mode.reset().await;
+    }
+    // 切り替え境界を更新してから handoff を解除する。解除を先にすると
+    // datagram 受信タスクが古い境界のまま新しい Object を処理し得る
+    let datagram_map = {
+        let mut map = track_map
+            .write()
+            .expect("track_map lock must not be poisoned");
+        if let Some(entry) = map.get_mut(&pending.alias) {
+            entry.handoff = None;
+        }
+        Arc::new(map.clone())
+    };
+    let _ = datagram_session_tx.send(DatagramSession {
+        handle: client.handle(),
+        data_plane: data_plane.clone(),
+        track_map: datagram_map,
+        generation: *session_generation,
+    });
+    publish_subscriptions.insert(
+        pending.request_id,
+        PublishSubscription {
+            id: pending.id,
+            namespace: pending.namespace,
+            track_name: pending.track_name,
+            kind,
+            alias: pending.alias,
+            state: PublishSubscriptionState::Established,
+            track_properties: pending.track_properties.clone(),
+        },
+    );
+    applied_publish_properties.insert(kind, pending.track_properties.clone());
+    handoff_roles.remove(&kind);
+    tracing::info!(
+        "Handed off to a new PUBLISH subscription: request_id={}, kind={kind:?}, alias={}",
+        pending.request_id,
+        pending.alias,
+    );
+    pending.handoff.activate();
+}
+
+/// 終端した SUBSCRIBE_TRACKS 由来の購読の alias を track_map から外し、待機中の新しい PUBLISH を引き継ぐ
+pub(super) async fn remove_ended_discard_subscriptions(state: &mut PipelineState) {
+    let ended: Vec<(u64, TrackKind)> = {
+        let PipelineState {
+            client,
+            publish_done_pending,
+            publish_subscriptions,
+            ..
+        } = state;
+        publish_subscriptions
+            .iter()
+            .filter(|(request_id, _)| !publish_done_pending.contains_key(request_id))
+            .filter(|(request_id, subscription)| {
+                subscription.state == PublishSubscriptionState::Draining
+                    || client.subscription_cleanup_ready(**request_id).is_none()
+            })
+            .filter(|(request_id, _)| {
+                matches!(
+                    client.subscription_cleanup_ready(**request_id),
+                    Some(true) | None
+                )
+            })
+            .map(|(request_id, subscription)| (*request_id, subscription.kind))
+            .collect()
+    };
+    let pending_roles: Vec<TrackKind> = {
+        let PipelineState {
+            handoff_pending,
+            publish_subscriptions,
+            ..
+        } = state;
+        handoff_pending
+            .keys()
+            .filter(|kind| {
+                !publish_subscriptions
+                    .values()
+                    .any(|subscription| subscription.kind == **kind)
+            })
+            .copied()
+            .collect()
+    };
+    if !ended.is_empty() {
+        let PipelineState {
+            client,
+            data_plane,
+            track_map,
+            publish_subscriptions,
+            handoff_roles,
+            session_generation,
+            datagram_session_tx,
+            ..
+        } = state;
         let datagram_map = {
             let mut map = track_map
                 .write()
                 .expect("track_map lock must not be poisoned");
-            for request_id in &ended_discard {
+            for (request_id, _) in &ended {
                 if let Some(subscription) = publish_subscriptions.remove(request_id) {
                     if matches!(subscription.kind, TrackKind::Video | TrackKind::Audio) {
-                        // 同じ役割の後続 PUBLISH を再生に使わない
-                        fallback_tracks.insert(subscription.kind);
+                        handoff_roles.insert(subscription.kind);
                     }
                     map.remove(&subscription.alias);
                 }
@@ -3103,9 +3610,21 @@ pub(super) fn remove_ended_discard_subscriptions(state: &mut PipelineState) {
             track_map: datagram_map,
             generation: *session_generation,
         });
+    }
+    if !ended.is_empty() {
         tracing::info!(
-            "Removed the ended PUBLISH-originated subscriptions: request_ids={ended_discard:?}"
+            "Removed the ended PUBLISH-originated subscriptions: request_ids={:?}",
+            ended
+                .iter()
+                .map(|(request_id, _)| *request_id)
+                .collect::<Vec<_>>()
         );
+    }
+    for (_, kind) in ended {
+        activate_handoff(state, kind).await;
+    }
+    for role in pending_roles {
+        activate_handoff(state, role).await;
     }
 }
 
@@ -3321,6 +3840,10 @@ pub(super) async fn close_session_and_finalize(state: &mut PipelineState) -> Res
 /// 録画を finalize して結果を返す。
 pub(super) async fn run_data_stream_loop(mut state: PipelineState) -> Result<()> {
     'main: loop {
+        if state.subscribe_tracks && state.catalog_complete {
+            tracing::info!("Startup catalog is complete; ending the pipeline");
+            break 'main;
+        }
         spawn_pending_streams(&mut state);
 
         // SUBSCRIBE_TRACKS の PUBLISH 待ちの間に受け取ったイベントを先に処理する。
@@ -3348,7 +3871,9 @@ pub(super) async fn run_data_stream_loop(mut state: PipelineState) -> Result<()>
                 }
             }
             Some(object) = state.catalog_rx.recv() => {
-                handle_catalog_object(&mut state, object);
+                if matches!(handle_catalog_object(&mut state, object), LoopFlow::Break) {
+                    break 'main;
+                }
             }
             notable = state.client.next_event() => {
                 if matches!(
@@ -3406,7 +3931,7 @@ pub(super) async fn run_data_stream_loop(mut state: PipelineState) -> Result<()>
                 }
             }
             _ = state.tick_interval.tick() => {
-                if matches!(handle_tick(&mut state), LoopFlow::Break) {
+                if matches!(handle_tick(&mut state).await, LoopFlow::Break) {
                     break 'main;
                 }
             }

@@ -973,6 +973,7 @@ pub(super) fn extract_video_info(
         init,
         protected: protection.protected,
         decryption: protection.decryption,
+        reinit_deferred_init: deferred_init.clone(),
         deferred_init,
     }))
 }
@@ -1046,6 +1047,7 @@ pub(super) fn extract_audio_info(
         init,
         protected: protection.protected,
         decryption: protection.decryption,
+        reinit_deferred_init: deferred_init.clone(),
         deferred_init,
     }))
 }

@@ -1798,6 +1798,9 @@ impl Session {
             stream_count: done.stream_count,
             reason: done.reason,
         });
+        // 同じ Full Track Name の新しい PUBLISH が生きている場合は記録を残し、
+        // 旧 PUBLISH の終端だけで新しい PUBLISH の受理記録を消さない
+        self.forget_published_track_for_request(request_id);
         Ok(())
     }
 
