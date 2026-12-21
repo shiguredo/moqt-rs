@@ -187,7 +187,7 @@ pub(super) fn resolve_goaway_migration_kind(
     );
     if kind == PublishTrack::Unknown {
         tracing::warn!(
-            "Ignoring a request-scoped GOAWAY with a new session URI for a request that is not a publisher request: request_id={request_id}"
+            "Ignoring a request-scoped GOAWAY with a new session URI for a request that is not a published track: request_id={request_id}"
         );
         return None;
     }
@@ -391,6 +391,7 @@ pub(super) struct MigrationResultContext<'a> {
     pub(super) old_session_closers: &'a mut Vec<tokio::task::JoinHandle<()>>,
     pub(super) wt_session_state_rx: &'a mut Option<tokio::sync::watch::Receiver<WtSessionState>>,
     pub(super) catalog_request_id: &'a mut u64,
+    pub(super) namespace_request_id: &'a mut Option<u64>,
     pub(super) audio_request_id: &'a mut Option<u64>,
     pub(super) video_request_id: &'a mut Option<u64>,
     pub(super) sap_timeline_request_id: &'a mut Option<u64>,
@@ -431,6 +432,7 @@ pub(super) async fn handle_migration_outcome(
         old_session_closers: &mut *state.old_session_closers,
         wt_session_state_rx: &mut *state.wt_session_state_rx,
         catalog_request_id: &mut *state.catalog_request_id,
+        namespace_request_id: &mut *state.namespace_request_id,
         audio_request_id: &mut *state.audio_request_id,
         video_request_id: &mut *state.video_request_id,
         sap_timeline_request_id: &mut *state.sap_timeline_request_id,
@@ -604,6 +606,7 @@ pub(super) fn replace_with_migrated_session(
         audio_request_id: new_audio_request_id,
         sap_timeline_request_id: new_sap_timeline_request_id,
         catalog_request_id: new_catalog_request_id,
+        namespace_request_id: new_namespace_request_id,
     } = session;
     // 旧 session の終了 (PUBLISH_DONE と NO_ERROR の close) は main ループを止めないよう
     // 別タスクに任せる。GOAWAY の Timeout 分は待たない
@@ -614,6 +617,9 @@ pub(super) fn replace_with_migrated_session(
         std::mem::replace(context.sap_timeline_request_id, new_sap_timeline_request_id);
     let old_catalog_request_id =
         std::mem::replace(context.catalog_request_id, new_catalog_request_id);
+    // 旧 namespace request は旧 session の close で終端し、明示的な撤回や OldSession への
+    // 受け渡しはしない。新しい session では PUBLISH_NAMESPACE を再告知済みである。
+    *context.namespace_request_id = new_namespace_request_id;
     // 移行先の cat が変わると catalog の track の authInfo を載せ替える必要がある
     // (draft-ietf-moq-msf-02 §5.2.42 (Authorization Info))。`config.url` を新しい URL に
     // 更新する前に比較する
@@ -814,7 +820,7 @@ pub(super) enum PublishTrack {
     SapTimeline,
     /// MSF カタログトラック
     Catalog,
-    /// この publisher の PUBLISH ではない (配信していない track など)
+    /// この publisher の PUBLISH ではない (配信していない track、PUBLISH_NAMESPACE など)
     Unknown,
 }
 
@@ -1269,7 +1275,7 @@ pub(super) async fn republish_request_on_current_session(
         }
         PublishTrack::Unknown => {
             tracing::warn!(
-                "Received a request-scoped GOAWAY for a request that is not a publisher request: request_id={request_id}"
+                "Received a request-scoped GOAWAY for a request that is not a published track: request_id={request_id}"
             );
         }
     }

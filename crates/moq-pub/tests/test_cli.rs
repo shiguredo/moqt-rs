@@ -66,6 +66,7 @@ fn help_prints_help_and_exits_successfully() {
             "--emsg-value",
             "--emsg-data-base64",
             "--sap-timeline",
+            "--no-announce-namespace",
         ] {
             assert!(
                 stdout.contains(option),

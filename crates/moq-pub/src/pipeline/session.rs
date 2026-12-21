@@ -4,7 +4,8 @@ use super::*;
 
 /// 確立済みの publisher session
 ///
-/// SETUP の交換と映像 / 音声 / SAP Type timeline / カタログの PUBLISH まで終えた状態である。初回接続と GOAWAY 後の
+/// SETUP の交換と映像 / 音声 / SAP Type timeline / カタログの PUBLISH、必要なら
+/// PUBLISH_NAMESPACE まで終えた状態である。初回接続と GOAWAY 後の
 /// 移行の双方がこの値を作り、main ループが 1 箇所で参照先を差し替える。
 pub(super) struct PublisherSession {
     /// MOQT クライアント
@@ -19,6 +20,22 @@ pub(super) struct PublisherSession {
     pub(super) sap_timeline_request_id: Option<u64>,
     /// カタログ PUBLISH の request id
     pub(super) catalog_request_id: u64,
+    /// PUBLISH_NAMESPACE の request id (告知しない場合は `None`)
+    pub(super) namespace_request_id: Option<u64>,
+}
+
+/// `publish_all_tracks` が確立した request の一覧
+pub(super) struct PublishedTracks {
+    /// 映像 PUBLISH の request id (映像を配信しない場合は `None`)
+    pub(super) video: Option<u64>,
+    /// 音声 PUBLISH の request id (音声を配信しない場合は `None`)
+    pub(super) audio: Option<u64>,
+    /// SAP Type timeline PUBLISH の request id (`--sap-timeline` が無効な場合は `None`)
+    pub(super) sap_timeline: Option<u64>,
+    /// カタログ PUBLISH の request id
+    pub(super) catalog: u64,
+    /// PUBLISH_NAMESPACE の request id (告知しない場合は `None`)
+    pub(super) namespace: Option<u64>,
 }
 
 /// 接続に使う設定を組み立てる
@@ -124,16 +141,16 @@ pub(super) async fn publish_catalog_track(
         .await?)
 }
 
-/// 映像 / 音声 / SAP Type timeline / カタログの PUBLISH を発行する
+/// 映像 / 音声 / SAP Type timeline / カタログの PUBLISH と PUBLISH_NAMESPACE を発行する
 ///
 /// 途中で失敗した場合に session を閉じられるよう、client は呼び出し側が所有したままにする。
-/// 戻り値は (映像 request id, 音声 request id, SAP Type timeline request id,
-/// カタログ request id)。
+/// 戻り値は確立した request の一覧である。namespace を告知しない設定では
+/// `namespace` が `None` になる。
 pub(super) async fn publish_all_tracks(
     client: &mut MoqtClient,
     config: &Config,
     namespace: &TrackNamespace,
-) -> Result<(Option<u64>, Option<u64>, Option<u64>, u64)> {
+) -> Result<PublishedTracks> {
     let video_request_id = if config.video_enabled {
         Some(publish_video_track(client, config, namespace).await?)
     } else {
@@ -150,18 +167,32 @@ pub(super) async fn publish_all_tracks(
         None
     };
     let catalog_request_id = publish_catalog_track(client, namespace).await?;
-    Ok((
-        video_request_id,
-        audio_request_id,
-        sap_timeline_request_id,
-        catalog_request_id,
-    ))
+    // devtools publisher と同じく、すべての PUBLISH を確立した後に namespace を告知する。
+    // relay が PUBLISH_NAMESPACE 受理時に同じ publisher へ standby SUBSCRIBE を送る順序と
+    // 後続 PUBLISH の重複拒否を避けるためである。
+    let namespace_request_id = if config.announce_namespace {
+        Some(
+            client
+                .publish_namespace(namespace.clone(), MessageParameters::new())
+                .await?,
+        )
+    } else {
+        None
+    };
+    Ok(PublishedTracks {
+        video: video_request_id,
+        audio: audio_request_id,
+        sap_timeline: sap_timeline_request_id,
+        catalog: catalog_request_id,
+        namespace: namespace_request_id,
+    })
 }
 
-/// 接続を確立し、映像 / 音声 / catalog の PUBLISH を張る
+/// 接続を確立し、映像 / 音声 / SAP Type timeline / catalog の PUBLISH と
+/// PUBLISH_NAMESPACE を張る
 ///
 /// 初回接続に使う。SETUP まで終えた `MoqtClient` と、その接続に紐づく `DataPlaneHandle` と
-/// 各 track の Request ID を返す。
+/// 各 track と PUBLISH_NAMESPACE の Request ID を返す。
 pub(super) async fn establish_publisher_session(
     config: &Config,
     url: &ServerUrl,
@@ -173,19 +204,18 @@ pub(super) async fn establish_publisher_session(
     configure_publisher_session(&mut client);
 
     let data_plane = client.data_plane();
-    // PUBLISH の途中で失敗した場合、確立済みの session を放置すると peer が timeout まで
-    // 資源を保持するため、閉じてからエラーを返す
+    // PUBLISH または PUBLISH_NAMESPACE の途中で失敗した場合、確立済みの session を
+    // 放置すると peer が timeout まで資源を保持するため、閉じてからエラーを返す
     match publish_all_tracks(&mut client, config, namespace).await {
-        Ok((video_request_id, audio_request_id, sap_timeline_request_id, catalog_request_id)) => {
-            Ok(PublisherSession {
-                client,
-                data_plane,
-                video_request_id,
-                audio_request_id,
-                sap_timeline_request_id,
-                catalog_request_id,
-            })
-        }
+        Ok(published) => Ok(PublisherSession {
+            client,
+            data_plane,
+            video_request_id: published.video,
+            audio_request_id: published.audio,
+            sap_timeline_request_id: published.sap_timeline,
+            catalog_request_id: published.catalog,
+            namespace_request_id: published.namespace,
+        }),
         Err(e) => {
             close_session_after_failed_publish(&mut client).await;
             Err(e)
@@ -193,7 +223,7 @@ pub(super) async fn establish_publisher_session(
     }
 }
 
-/// PUBLISH に失敗した session を閉じる (失敗はログのみ)
+/// PUBLISH または PUBLISH_NAMESPACE に失敗した session を閉じる (失敗はログのみ)
 ///
 /// 確立済みの session を放置すると peer が timeout まで資源を保持するため、失敗を返す前に
 /// 閉じる。close 自体の失敗は、このあと session を捨てるため致命ではない。
@@ -203,10 +233,11 @@ pub(super) async fn close_session_after_failed_publish(client: &mut MoqtClient) 
     }
 }
 
-/// 移行の PUBLISH 失敗を新しい接続で再試行するか
+/// 移行の PUBLISH または PUBLISH_NAMESPACE 失敗を新しい接続で再試行するか
 ///
-/// draft-ietf-moq-transport-23 §9.2 (GOAWAY) の移行では、新しい session の PUBLISH が一時的な
-/// 理由 (relay の切替直後、接続断、REQUEST_ERROR による拒否) で失敗しうる。新しい session を
+/// draft-ietf-moq-transport-23 §9.2 (GOAWAY) の移行では、新しい session の PUBLISH または
+/// PUBLISH_NAMESPACE が一時的な理由 (relay の切替直後、接続断、REQUEST_ERROR による拒否) で
+/// 失敗しうる。新しい session を
 /// 作り直せば解消しうるため再試行する。プロトコル違反とメッセージの encode / decode 失敗は
 /// 同じコードで繰り返しても再発するため再試行しない。draft 由来の規則であり将来の draft
 /// 改版で変わる可能性がある。
@@ -232,13 +263,16 @@ pub(super) fn migration_retry_delay(attempt: u32, remaining: Duration) -> Option
     Some(delay.min(remaining))
 }
 
-/// 移行期限付きで接続し、映像 / 音声 / catalog の PUBLISH を張る
+/// 移行期限付きで接続し、映像 / 音声 / SAP Type timeline / catalog の PUBLISH と
+/// PUBLISH_NAMESPACE を張る
 ///
 /// draft-ietf-moq-transport-23 §6.6.1 (Graceful Session Migration) / §9.2 (GOAWAY):
 /// GOAWAY の Timeout を移行期限として扱う。接続は [`connect_with_retry`] が期限まで再試行し、
-/// PUBLISH が失敗した場合は確立済みの session を閉じて接続からやり直す (期限が残っている間
-/// のみ。待ち時間は [`migration_retry_delay`])。PUBLISH の応答待ちにも残り時間を上限として
-/// 使い、期限を過ぎた移行を打ち切る。接続や PUBLISH で時間を使った分は期限 (絶対時刻) から
+/// PUBLISH または PUBLISH_NAMESPACE が失敗した場合は確立済みの session を閉じて接続から
+/// やり直す (期限が残っている間
+/// のみ。待ち時間は [`migration_retry_delay`])。PUBLISH または PUBLISH_NAMESPACE の応答待ちにも
+/// 残り時間を上限として使い、期限を過ぎた移行を打ち切る。接続や PUBLISH または
+/// PUBLISH_NAMESPACE で時間を使った分は期限 (絶対時刻) から
 /// 自然に差し引かれる。期限切れの場合は最後の失敗を返す。
 /// draft 由来の規則であり将来の draft 改版で変わる可能性がある。
 pub(super) async fn establish_publisher_session_with_retry(
@@ -271,19 +305,15 @@ pub(super) async fn establish_publisher_session_with_retry(
         )
         .await;
         match published {
-            Ok(Ok((
-                video_request_id,
-                audio_request_id,
-                sap_timeline_request_id,
-                catalog_request_id,
-            ))) => {
+            Ok(Ok(published)) => {
                 return Ok(PublisherSession {
                     client,
                     data_plane,
-                    video_request_id,
-                    audio_request_id,
-                    sap_timeline_request_id,
-                    catalog_request_id,
+                    video_request_id: published.video,
+                    audio_request_id: published.audio,
+                    sap_timeline_request_id: published.sap_timeline,
+                    catalog_request_id: published.catalog,
+                    namespace_request_id: published.namespace,
                 });
             }
             Ok(Err(e)) => {
@@ -292,15 +322,18 @@ pub(super) async fn establish_publisher_session_with_retry(
                 if !migration_publish_failure_is_retryable(&e) {
                     return Err(e);
                 }
-                tracing::warn!("Publishing tracks on the new session failed: {e}");
+                tracing::warn!("Publishing tracks or namespace on the new session failed: {e}");
                 last_error = Some(e);
             }
             Err(_) => {
                 // 期限切れ。途中まで確立した session を閉じてから、残り時間があればやり直す
                 close_session_after_failed_publish(&mut client).await;
-                tracing::warn!("The migration deadline expired while publishing tracks");
+                tracing::warn!(
+                    "The migration deadline expired while publishing tracks or namespace"
+                );
                 last_error = Some(Error::Other(
-                    "the migration deadline expired while publishing tracks".to_string(),
+                    "the migration deadline expired while publishing tracks or namespace"
+                        .to_string(),
                 ));
             }
         }
@@ -373,6 +406,8 @@ pub(super) struct PublishFinishContext<'a> {
     pub(super) catalog_publish_target: &'a Option<PublishTarget>,
     /// catalog PUBLISH の request id
     pub(super) catalog_request_id: u64,
+    /// PUBLISH_NAMESPACE の request id (告知しない場合は `None`)
+    pub(super) namespace_request_id: Option<u64>,
     /// peer から受けた購読
     pub(super) peer_subscriptions: &'a mut Vec<PeerSubscription>,
     /// request 単位移行の side session のタスク
@@ -436,13 +471,14 @@ pub(super) struct FinishStreamsContext<'a> {
     pub(super) sap_timeline_publish_target: &'a Option<PublishTarget>,
     pub(super) catalog_publish_target: &'a Option<PublishTarget>,
     pub(super) catalog_request_id: u64,
+    pub(super) namespace_request_id: Option<u64>,
     pub(super) session_ended: bool,
     pub(super) current_video_writer: &'a mut Option<SubgroupWriter>,
     pub(super) current_audio_writer: &'a mut Option<SubgroupWriter>,
     pub(super) current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
 }
 
-/// 映像 writer を閉じ、各 track の PUBLISH_DONE を送る
+/// 映像 writer を閉じ、PUBLISH_NAMESPACE を撤回し、各 track の PUBLISH_DONE を送る
 pub(super) async fn finish_publish_streams(context: FinishStreamsContext<'_>) {
     let FinishStreamsContext {
         client,
@@ -454,6 +490,7 @@ pub(super) async fn finish_publish_streams(context: FinishStreamsContext<'_>) {
         sap_timeline_publish_target,
         catalog_publish_target,
         catalog_request_id,
+        namespace_request_id,
         session_ended,
         current_video_writer,
         current_audio_writer,
@@ -515,6 +552,17 @@ pub(super) async fn finish_publish_streams(context: FinishStreamsContext<'_>) {
                 cleanup_finish_is_expected(session_ended, &e),
             );
         }
+    }
+
+    // PUBLISH_DONE より前に PUBLISH_NAMESPACE を撤回する。devtools publisher と同じ順序であり、
+    // relay が namespace 告知を残したまま PUBLISH_DONE を受ける状態を避ける。
+    if let Some(rid) = namespace_request_id
+        && let Err(e) = client.stop_sending(rid).await
+    {
+        log_failure(
+            format_args!("Failed to withdraw PUBLISH_NAMESPACE (request_id={rid}): {e}"),
+            session_ended || is_connection_closed(&e),
+        );
     }
 
     // PUBLISH_DONE を各 request に送信してストリームを閉じる。request 単位移行で side
@@ -587,6 +635,7 @@ pub(super) async fn finish_publisher(context: PublishFinishContext<'_>) -> Resul
         sap_timeline_request_id,
         catalog_publish_target,
         catalog_request_id,
+        namespace_request_id,
         peer_subscriptions,
         request_migration_tasks,
         request_migration_sessions,
@@ -636,6 +685,7 @@ pub(super) async fn finish_publisher(context: PublishFinishContext<'_>) -> Resul
         sap_timeline_publish_target,
         catalog_publish_target,
         catalog_request_id,
+        namespace_request_id,
         session_ended,
         current_video_writer: &mut *current_video_writer,
         current_audio_writer: &mut *current_audio_writer,
@@ -684,11 +734,12 @@ pub(super) struct ConnectedPublisher {
     pub(super) namespace: TrackNamespace,
     /// カタログ用の namespace の MSF (`/` 区切り) 表現
     pub(super) namespace_text: String,
-    /// SETUP まで終えた session と各 track の PUBLISH
+    /// SETUP まで終えた session と各 track と PUBLISH_NAMESPACE の確立
     pub(super) session: PublisherSession,
 }
 
-/// 接続を確立し、namespace を準備して映像 / 音声 / catalog の PUBLISH を張る
+/// 接続を確立し、namespace を準備して映像 / 音声 / SAP Type timeline / catalog の
+/// PUBLISH と PUBLISH_NAMESPACE を張る
 pub(super) async fn connect_and_publish(
     config: &Config,
     task_monitor: &tokio_metrics::TaskMonitor,
@@ -722,7 +773,7 @@ pub(super) async fn connect_and_publish(
     })?;
 
     // 1. 接続確立と SETUP ハンドシェイク、2. タイムアウト設定、
-    // 3. PUBLISH (video / audio / catalog)
+    // 3. PUBLISH (video / audio / catalog) と PUBLISH_NAMESPACE
     //
     // 名前解決、解決したアドレスのフォールバック、transport ごとの分岐は
     // tokio_moq の共通の接続経路が担う (GOAWAY 後の移行でも同じ経路を使う)。

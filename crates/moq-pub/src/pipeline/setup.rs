@@ -960,6 +960,7 @@ impl PublisherSetup {
             audio_request_id: &mut self.connected.session.audio_request_id,
             sap_timeline_request_id: &mut self.connected.session.sap_timeline_request_id,
             catalog_request_id: &mut self.connected.session.catalog_request_id,
+            namespace_request_id: &mut self.connected.session.namespace_request_id,
         }
     }
 
@@ -985,6 +986,7 @@ impl PublisherSetup {
             sap_timeline_publish_target: &self.loop_state.sap_timeline_publish_target,
             catalog_publish_target: &self.loop_state.catalog_publish_target,
             catalog_request_id: self.connected.session.catalog_request_id,
+            namespace_request_id: self.connected.session.namespace_request_id,
             peer_subscriptions: &mut self.loop_state.peer_subscriptions,
             request_migration_tasks: &mut self.loop_state.request_migration_tasks,
             request_migration_sessions: &mut self.loop_state.request_migration_sessions,

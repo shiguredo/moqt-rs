@@ -1291,8 +1291,8 @@ impl DataPlaneHandle {
 pub struct MoqtClient {
     /// URL の MSF fragment (`#msf:...&cat=...`) から取り出した認可トークン
     ///
-    /// PUBLISH / SUBSCRIBE / FETCH / REQUEST_UPDATE には [`with_auth_parameters`] が
-    /// この一覧をすべて載せる。SETUP に載せる分はここではなく、`establish_*` の
+    /// PUBLISH / PUBLISH_NAMESPACE / SUBSCRIBE / FETCH / REQUEST_UPDATE には
+    /// [`with_auth_parameters`] がこの一覧をすべて載せる。SETUP に載せる分はここではなく、`establish_*` の
     /// `cat_tokens` 引数から `shiguredo_moqt::parameter::build_client_setup_options` が別に組み立てる。
     auth_tokens: Vec<AuthorizationToken>,
     /// `tick` / `tick_now` の時刻起点
@@ -1775,8 +1775,8 @@ fn authorization_parameter(token: &AuthorizationToken) -> MessageParameter {
 ///
 /// draft-ietf-moq-msf-02 §11.5.3 (Presenting Authorization): track に紐づくトークンは、
 /// その track に関係する AUTHORIZATION TOKEN パラメータを受け付けるすべての制御
-/// メッセージ (subscriber は SUBSCRIBE / SUBSCRIBE_NAMESPACE / FETCH / REQUEST_UPDATE)
-/// へ MUST 付与する。
+/// メッセージ (original publisher は PUBLISH / PUBLISH_NAMESPACE、subscriber は
+/// SUBSCRIBE / SUBSCRIBE_NAMESPACE / FETCH / REQUEST_UPDATE) へ MUST 付与する。
 /// SETUP に載せていても免除されない。
 ///
 /// 本 client (`MoqtClient`) は catalog を解析しないため、送信時点で track とトークンの
@@ -1795,8 +1795,9 @@ fn authorization_parameter(token: &AuthorizationToken) -> MessageParameter {
 /// (draft-ietf-moq-msf-02 §11.5.3 の MUST) を避ける側に倒す。
 ///
 /// PUBLISH (`publish_track` / `publish_track_with_parameters` / `send_publish_track`) /
-/// SUBSCRIBE (`subscribe_track_inner`) / FETCH (`fetch`) /
-/// REQUEST_UPDATE (`send_request_update`) は本関数の単一経路でトークンを付与する。
+/// PUBLISH_NAMESPACE (`publish_namespace`) / SUBSCRIBE (`subscribe_track_inner`) /
+/// FETCH (`fetch`) / REQUEST_UPDATE (`send_request_update`) は本関数の単一経路で
+/// トークンを付与する。
 /// 送信経路を追加するときも本関数を通すこと。なお SETUP は `establish_*` の `cat_tokens`
 /// 引数から `shiguredo_moqt::parameter::build_client_setup_options` が option として組み立てる別経路である。
 fn with_auth_parameters(
@@ -1833,8 +1834,8 @@ impl MoqtClient {
     /// (draft-ietf-moq-transport-23 §6.2 (Session establishment) / §6.3 (Session initialization))
     ///
     /// `cat_tokens` は URL の MSF fragment から取り出した C4M 認可トークンで、
-    /// SETUP の AUTHORIZATION_TOKEN として送り、同じトークンを PUBLISH / SUBSCRIBE /
-    /// FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても付与する。
+    /// SETUP の AUTHORIZATION_TOKEN として送り、同じトークンを PUBLISH / PUBLISH_NAMESPACE /
+    /// SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても付与する。
     ///
     /// `stop_sending_rx` は `crate::quic::connect` が返す peer の STOP_SENDING の観測で、
     /// 該当する送信ストリームの終端として扱う。QUIC の code space のコードがそのまま流れる。
@@ -2023,8 +2024,8 @@ impl MoqtClient {
     /// WebTransport 使用時は PATH (0x01) と AUTHORITY (0x05) を送信してはならない。
     ///
     /// `cat_tokens` は URL の MSF fragment から取り出した C4M 認可トークンで、
-    /// SETUP の AUTHORIZATION_TOKEN として送り、同じトークンを PUBLISH / SUBSCRIBE /
-    /// FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても付与する。
+    /// SETUP の AUTHORIZATION_TOKEN として送り、同じトークンを PUBLISH / PUBLISH_NAMESPACE /
+    /// SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても付与する。
     ///
     /// 戻り値の [`StreamAcceptor`] は data stream を受信する側 (subscriber) が使う。
     /// peer 起動の request stream は MoqtClient 内部の受理タスクが受け取るため、
@@ -2136,8 +2137,8 @@ impl MoqtClient {
     /// WebTransport 使用時は PATH (0x01) と AUTHORITY (0x05) を送信してはならない。
     ///
     /// `cat_tokens` は URL の MSF fragment から取り出した C4M 認可トークンで、
-    /// SETUP の AUTHORIZATION_TOKEN として送り、同じトークンを PUBLISH / SUBSCRIBE /
-    /// FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても付与する。
+    /// SETUP の AUTHORIZATION_TOKEN として送り、同じトークンを PUBLISH / PUBLISH_NAMESPACE /
+    /// SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても付与する。
     ///
     /// 戻り値の [`StreamAcceptor`] は data stream を受信する側 (subscriber) が使う。
     /// peer 起動の request stream は MoqtClient 内部の受理タスクが受け取るため、
@@ -2580,11 +2581,14 @@ impl MoqtClient {
     /// draft-ietf-moq-transport-23 §9.13 (PUBLISH_NAMESPACE): publisher が subscriber へ、
     /// Track Namespace Prefix に一致する namespace の track を配信できることを告知する。
     /// 拒否 (`REQUEST_ERROR`) は [`TransportError::Internal`] として返す。
+    /// 呼び出し側が指定した `MessageParameters` を保持し、C4M の AUTHORIZATION_TOKEN だけを
+    /// 追加して core へ渡す (draft-ietf-moq-msf-02 §11.5.3 の MUST)。
     pub async fn publish_namespace(
         &mut self,
         track_namespace: TrackNamespace,
         parameters: MessageParameters,
     ) -> Result<u64> {
+        let parameters = with_auth_parameters(parameters, &self.auth_tokens);
         let request_id = {
             let mut session = lock_session(&self.session);
             session
@@ -3330,7 +3334,7 @@ impl MoqtClient {
         self.reset_request(request_id, false).await
     }
 
-    /// 購読を打ち切り、要求ストリームの両方向を終端する。
+    /// 要求を打ち切り、要求ストリームの両方向を終端する。
     ///
     /// STOP_SENDING / RESET_STREAM の送出だけが失敗した場合は警告を記録して継続する。
     pub async fn stop_sending(&mut self, request_id: u64) -> Result<()> {
@@ -4722,8 +4726,9 @@ mod tests {
 
     /// 共通ヘルパが、渡したトークンをすべて入力順に付与すること
     ///
-    /// PUBLISH (`publish_track`) / SUBSCRIBE (`subscribe_track_inner`) /
-    /// REQUEST_UPDATE (`send_request_update`) は `with_auth_parameters` の単一経路で
+    /// PUBLISH (`publish_track`) / PUBLISH_NAMESPACE (`publish_namespace`) /
+    /// SUBSCRIBE (`subscribe_track_inner`) / REQUEST_UPDATE (`send_request_update`) は
+    /// `with_auth_parameters` の単一経路で
     /// トークンを付与する。本テストはその共通ヘルパの契約 (呼び出し側のパラメータを保持し、
     /// トークンを入力順に末尾へ追加し、0 件なら追加しない) を固定する。各送信経路が
     /// 本ヘルパを呼ぶこと自体は送信に I/O を要するためここでは固定できない。
@@ -4857,7 +4862,8 @@ mod tests {
     /// その経路から落ちていた (本 fixture のトークンは FETCH だけを認可する)。
     #[test]
     fn with_auth_parameters_attaches_c4m_token_outside_action_scope() {
-        // 残る送信経路 (PUBLISH / SUBSCRIBE / REQUEST_UPDATE) のいずれも認可しないスコープ
+        // 残る送信経路 (PUBLISH / PUBLISH_NAMESPACE / SUBSCRIBE / REQUEST_UPDATE) の
+        // いずれも認可しないスコープ
         let token_value = compact_c4m_token(MoqtScope::new([MoqtAction::Fetch]));
         let decoded = CatToken::decode_moqt_auth_token(MOQT_AUTH_TOKEN_TYPE_CAT, &token_value)
             .expect("テストフィクスチャはデコードできる C4M トークンであること");
@@ -4868,6 +4874,7 @@ mod tests {
             "テストフィクスチャは FETCH を認可する"
         );
         for action in [
+            MoqtAction::PublishNamespace,
             MoqtAction::Subscribe,
             MoqtAction::Publish,
             MoqtAction::RequestUpdate,

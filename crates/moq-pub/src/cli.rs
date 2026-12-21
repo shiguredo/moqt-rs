@@ -172,6 +172,11 @@ pub struct Config {
     pub gop_duration_ms: u32,
     /// Track Namespace (draft-ietf-moq-transport-23 §8.8 表現をパースしたもの)
     pub namespace: TrackNamespace,
+    /// PUBLISH_NAMESPACE で namespace を告知するか (`--no-announce-namespace`)
+    ///
+    /// 既定は有効である。無効にすると PUBLISH_NAMESPACE を送らず、relay から
+    /// SUBSCRIBE_TRACKS を受ける経路に入らない。
+    pub announce_namespace: bool,
     /// トラック名
     pub track_name: String,
     /// 実カメラを掴まず raden で疑似映像を生成するかどうか
@@ -829,6 +834,11 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         .doc(
             "Publish a SAP Type timeline track for the cmaf video track (requires --packaging cmaf)",
         )
+        .take(&mut args)
+        .is_present();
+
+    let no_announce_namespace: bool = noargs::flag("no-announce-namespace")
+        .doc("Disable PUBLISH_NAMESPACE announcement after publishing tracks")
         .take(&mut args)
         .is_present();
 
@@ -1612,6 +1622,7 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         bitrate,
         gop_duration_ms,
         namespace,
+        announce_namespace: !no_announce_namespace,
         track_name,
         fake_capture_device,
         video_codec,
@@ -3261,6 +3272,25 @@ mod tests {
                 "既にパッケージ済みの入力であることが分かること: {error:?}"
             );
         }
+    }
+
+    /// PUBLISH_NAMESPACE の告知が既定で有効になり、`--no-announce-namespace` で無効になること
+    #[test]
+    fn announce_namespace_is_enabled_by_default_and_can_be_disabled() {
+        let config = parse_args(BASE_ARGS)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert!(config.announce_namespace, "既定で namespace を告知すること");
+
+        let mut args = BASE_ARGS.to_vec();
+        args.push("--no-announce-namespace");
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert!(
+            !config.announce_namespace,
+            "--no-announce-namespace で告知を無効にすること"
+        );
     }
 
     /// `--sap-timeline` が cmaf の映像 track と他のオプションと併用できること

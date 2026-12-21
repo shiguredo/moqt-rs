@@ -20,7 +20,8 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use shiguredo_moqt::error::STREAM_INTERNAL_ERROR;
+use shiguredo_moqt::c4m::cat::MOQT_AUTH_TOKEN_TYPE_CAT;
+use shiguredo_moqt::error::{REQUEST_DOES_NOT_EXIST, STREAM_CANCELLED, STREAM_INTERNAL_ERROR};
 use shiguredo_moqt::locmaf::{LocmafHeaderKind, LocmafTrexDefaults};
 use shiguredo_moqt::message::{
     ControlMessage, Publish, RequestError, RequestOk, Subscribe, SubscribeOk,
@@ -321,8 +322,10 @@ async fn connect_client(server: &mut TestPeerServer, config: &Config) -> (TestPe
     (peer, client)
 }
 
-/// peer が受理した PUBLISH を読み、REQUEST_OK を返して (request_id, PUBLISH) を返す
-async fn accept_publish(peer: &mut TestPeer) -> (u64, Publish) {
+/// peer が受理した PUBLISH を読み、(request_id, PUBLISH) を返す
+///
+/// REQUEST_OK は返さない。呼び出し側が `send_request_ok` を呼ぶ。
+async fn recv_publish(peer: &mut TestPeer) -> (u64, Publish) {
     let message = wait_for(peer.recv_request_start())
         .await
         .expect("request stream を受理できること");
@@ -330,20 +333,57 @@ async fn accept_publish(peer: &mut TestPeer) -> (u64, Publish) {
         panic!("PUBLISH として受理されること: {message:?}");
     };
     let request_id = publish.request_id;
+    (request_id, publish)
+}
+
+/// peer が受理した PUBLISH を読み、REQUEST_OK を返して (request_id, PUBLISH) を返す
+async fn accept_publish(peer: &mut TestPeer) -> (u64, Publish) {
+    let (request_id, publish) = recv_publish(peer).await;
     wait_for(peer.send_request_ok(request_id))
         .await
         .expect("PUBLISH に REQUEST_OK を返せること");
     (request_id, publish)
 }
 
-/// 起動時に発行される PUBLISH のうち `expected_tracks` の本数だけを受理し、
-/// track 名から request id を引ける表を返す
+/// peer が受理した PUBLISH_NAMESPACE を読み、REQUEST_OK を返して request id を返す
+async fn accept_publish_namespace(peer: &mut TestPeer) -> u64 {
+    let message = wait_for(peer.recv_request_start())
+        .await
+        .expect("request stream を受理できること");
+    let ControlMessage::PublishNamespace(publish) = message else {
+        panic!("PUBLISH_NAMESPACE として受理されること: {message:?}");
+    };
+    assert_eq!(
+        publish.track_namespace,
+        namespace(&["moq", "example"]),
+        "設定した namespace を告知すること"
+    );
+    let request_id = publish.request_id;
+    wait_for(peer.send_request_ok(request_id))
+        .await
+        .expect("PUBLISH_NAMESPACE に REQUEST_OK を返せること");
+    request_id
+}
+
+/// 起動時に発行される PUBLISH のうち `expected_tracks` の本数と、その後の
+/// PUBLISH_NAMESPACE を受理し、track 名から request id を引ける表を返す
 ///
 /// 読み終えた時点で `expected_tracks` の全 track が届いていることを assert する。
+/// `--no-announce-namespace` の設定では PUBLISH_NAMESPACE が届かないため使えない。
 async fn accept_initial_publishes(
     peer: &mut TestPeer,
     expected_tracks: &[&[u8]],
 ) -> HashMap<Vec<u8>, u64> {
+    accept_initial_publishes_with_namespace(peer, expected_tracks)
+        .await
+        .0
+}
+
+/// 起動時に発行される PUBLISH と PUBLISH_NAMESPACE を受理し、両方の request id を返す
+async fn accept_initial_publishes_with_namespace(
+    peer: &mut TestPeer,
+    expected_tracks: &[&[u8]],
+) -> (HashMap<Vec<u8>, u64>, u64) {
     let mut request_ids = HashMap::new();
     for _ in 0..expected_tracks.len() {
         let (request_id, publish) = accept_publish(peer).await;
@@ -356,7 +396,9 @@ async fn accept_initial_publishes(
             String::from_utf8_lossy(track)
         );
     }
-    request_ids
+    // すべての PUBLISH の後に PUBLISH_NAMESPACE が届く
+    let namespace_request_id = accept_publish_namespace(peer).await;
+    (request_ids, namespace_request_id)
 }
 
 /// peer から次に届いた request を取り出す
@@ -1669,6 +1711,126 @@ async fn subscribe_serves_known_tracks_and_rejects_unknown_tracks() {
             expect_request_error(response).error_code,
             REQUEST_DOES_NOT_EXIST,
             "DOES_NOT_EXIST で拒否すること"
+        );
+    })
+    .await;
+}
+
+/// 移行先の session に切り替えたとき namespace request id が新しい値になること
+///
+/// 新旧の session で request id の採番が同じになる場合があるため、切り替え処理を
+/// 直接呼び、旧値と異なる新しい値へ差し替わることを確認する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_with_migrated_session_updates_namespace_request_id() {
+    run_with_timeout(async {
+        let mut server_old = start_peer_server().await;
+        let mut server_new = start_peer_server().await;
+        let url_old = format!("moqt://{}", server_old.local_addr());
+        let url_new = format!("moqt://{}", server_new.local_addr());
+        let mut config = peer_config_for_url(&url_old, &["--no-audio"]);
+        let (_peer_old, mut old_client) = connect_client(&mut server_old, &config).await;
+        let (_peer_new, new_client) = connect_client(&mut server_new, &config).await;
+
+        let mut data_plane = old_client.data_plane();
+        let mut handle = old_client.handle();
+        let mut wt_session_state_rx = old_client.wt_session_state();
+        let mut catalog = CatalogState::deferred(CatalogContext {
+            namespace_text: "moq-example".to_string(),
+            track_name: "video".to_string(),
+            sync: CatalogSyncParams {
+                render_group: 0,
+                target_latency_ms: 0,
+            },
+            video: None,
+            audio: None,
+            content_protections: Vec::new(),
+        });
+        let mut gop_tracker = GopTracker::new(2_000);
+        let mut task_monitor = tokio_metrics::TaskMonitor::new();
+        let mut current_video_writer = None;
+        let mut current_audio_writer = None;
+        let mut current_sap_timeline_writer = None;
+        let mut locmaf_audio_group_state = None;
+        let mut peer_subscriptions = Vec::new();
+        let mut session_ended = false;
+        let mut migration_task = None;
+        let (_request_migration_tx, mut request_migration_rx) =
+            tokio::sync::mpsc::channel::<RequestMigrationEvent>(1);
+        let mut request_migration_tasks = Vec::new();
+        let mut request_migration_sessions = HashMap::new();
+        let mut migrating_tracks = Vec::new();
+        let mut video_publish_target = None;
+        let mut audio_publish_target = None;
+        let mut sap_timeline_publish_target = None;
+        let mut catalog_publish_target = None;
+        let mut old_session_closers = Vec::new();
+        let mut catalog_request_id = 2;
+        let mut namespace_request_id = Some(4);
+        let mut audio_request_id = None;
+        let mut video_request_id = Some(0);
+        let mut sap_timeline_request_id = None;
+        let mut migration_rx = None;
+        let mut audio_config_sent = false;
+        let mut context = MigrationResultContext {
+            task_monitor: &mut task_monitor,
+            config: &mut config,
+            handle: &mut handle,
+            catalog: &mut catalog,
+            current_video_writer: &mut current_video_writer,
+            current_audio_writer: &mut current_audio_writer,
+            current_sap_timeline_writer: &mut current_sap_timeline_writer,
+            locmaf_audio_group_state: &mut locmaf_audio_group_state,
+            peer_subscriptions: &mut peer_subscriptions,
+            gop_tracker: &mut gop_tracker,
+            session_ended: &mut session_ended,
+            migration_task: &mut migration_task,
+            request_migration_rx: &mut request_migration_rx,
+            request_migration_tasks: &mut request_migration_tasks,
+            request_migration_sessions: &mut request_migration_sessions,
+            migrating_tracks: &mut migrating_tracks,
+            video_publish_target: &mut video_publish_target,
+            audio_publish_target: &mut audio_publish_target,
+            sap_timeline_publish_target: &mut sap_timeline_publish_target,
+            catalog_publish_target: &mut catalog_publish_target,
+            old_session_closers: &mut old_session_closers,
+            wt_session_state_rx: &mut wt_session_state_rx,
+            catalog_request_id: &mut catalog_request_id,
+            namespace_request_id: &mut namespace_request_id,
+            audio_request_id: &mut audio_request_id,
+            video_request_id: &mut video_request_id,
+            sap_timeline_request_id: &mut sap_timeline_request_id,
+            data_plane: &mut data_plane,
+            client: &mut old_client,
+            migration_rx: &mut migration_rx,
+            audio_config_sent: &mut audio_config_sent,
+        };
+        let new_data_plane = new_client.data_plane();
+        let migrated = MigratedSession {
+            url: parse_url(&url_new).expect("移行先 URL をパースできること"),
+            session: PublisherSession {
+                client: new_client,
+                data_plane: new_data_plane,
+                video_request_id: None,
+                audio_request_id: None,
+                sap_timeline_request_id: None,
+                catalog_request_id: 2,
+                namespace_request_id: Some(99),
+            },
+        };
+        let _old_session = replace_with_migrated_session(
+            &mut context,
+            migrated,
+            MigratedTracks {
+                video: false,
+                audio: false,
+                sap_timeline: false,
+                catalog: false,
+            },
+        );
+        assert_eq!(
+            namespace_request_id,
+            Some(99),
+            "namespace request id が移行先の値に差し替わること"
         );
     })
     .await;
@@ -3065,6 +3227,430 @@ async fn run_mp4_passthrough_publishes_timescale_and_pts_intervals() {
         }
 
         let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// PUBLISH_NAMESPACE がすべての PUBLISH の後に送られること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_all_tracks_announces_namespace_after_tracks() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let config = peer_config_for_url(&url, &["--no-audio"]);
+        let (mut peer, mut client) = connect_client(&mut server, &config).await;
+        let namespace = config.namespace.clone();
+
+        let peer_task = async {
+            let (video_request_id, video) = accept_publish(&mut peer).await;
+            assert_eq!(
+                video.track_name,
+                b"video".to_vec(),
+                "最初に映像 PUBLISH が届くこと"
+            );
+            let (catalog_request_id, catalog) = accept_publish(&mut peer).await;
+            assert_eq!(
+                catalog.track_name,
+                MSF_CATALOG_TRACK_NAME.to_vec(),
+                "次にカタログ PUBLISH が届くこと"
+            );
+            let namespace_request_id = accept_publish_namespace(&mut peer).await;
+            (
+                peer,
+                (video_request_id, catalog_request_id, namespace_request_id),
+            )
+        };
+        let (published, (peer, ids)) = tokio::join!(
+            publish_all_tracks(&mut client, &config, &namespace),
+            peer_task
+        );
+        let _peer = peer;
+        let (video_request_id, catalog_request_id, namespace_request_id) = ids;
+        let published = published.expect("すべての PUBLISH と PUBLISH_NAMESPACE が成立すること");
+        assert_eq!(published.video, Some(video_request_id));
+        assert_eq!(published.audio, None);
+        assert_eq!(published.sap_timeline, None);
+        assert_eq!(published.catalog, catalog_request_id);
+        assert_eq!(
+            published.namespace,
+            Some(namespace_request_id),
+            "PUBLISH の後に PUBLISH_NAMESPACE が送られること"
+        );
+    })
+    .await;
+}
+
+/// catalog の REQUEST_OK を待たずに PUBLISH_NAMESPACE を送らないこと
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_all_tracks_waits_for_publish_ok_before_namespace() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let config = peer_config_for_url(&url, &["--no-audio"]);
+        let (mut peer, mut client) = connect_client(&mut server, &config).await;
+        let namespace = config.namespace.clone();
+
+        let peer_task = async {
+            let _ = accept_publish(&mut peer).await;
+            let (catalog_request_id, _) = recv_publish(&mut peer).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), peer.recv_request_start())
+                    .await
+                    .is_err(),
+                "catalog の PUBLISH_OK を返すまで PUBLISH_NAMESPACE が届かないこと"
+            );
+            wait_for(peer.send_request_ok(catalog_request_id))
+                .await
+                .expect("カタログ PUBLISH に REQUEST_OK を返せること");
+            let namespace_request_id = accept_publish_namespace(&mut peer).await;
+            (peer, namespace_request_id)
+        };
+        let (published, (peer, namespace_request_id)) = tokio::join!(
+            publish_all_tracks(&mut client, &config, &namespace),
+            peer_task
+        );
+        let _peer = peer;
+        let published = published.expect("すべての PUBLISH が成立すること");
+        assert_eq!(published.namespace, Some(namespace_request_id));
+    })
+    .await;
+}
+
+/// PUBLISH_NAMESPACE に SETUP と同じ AUTHORIZATION_TOKEN が付与されること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn establish_publisher_session_announces_namespace_with_authorization_token() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!(
+            "moqt://{}#msf:moq-example--video&cat=AA",
+            server.local_addr()
+        );
+        let config = peer_config_for_url(&url, &["--no-audio"]);
+        let task_monitor = tokio_metrics::TaskMonitor::new();
+
+        let peer_task = async {
+            let mut peer = accept_publisher(&mut server).await;
+            let (_, video) = accept_publish(&mut peer).await;
+            assert_eq!(video.track_name, b"video".to_vec());
+            let (_, catalog) = accept_publish(&mut peer).await;
+            assert_eq!(catalog.track_name, MSF_CATALOG_TRACK_NAME.to_vec());
+            let message = wait_for(peer.recv_request_start())
+                .await
+                .expect("PUBLISH_NAMESPACE を受理できること");
+            let ControlMessage::PublishNamespace(publish) = message else {
+                panic!("PUBLISH_NAMESPACE が届くこと: {message:?}");
+            };
+            let token_values: Vec<_> = publish
+                .parameters
+                .as_slice()
+                .iter()
+                .filter_map(|parameter| match &parameter.value {
+                    MessageParameterValue::AuthorizationToken(
+                        shiguredo_moqt::message_parameter::AuthorizationToken::UseValue {
+                            token_type,
+                            token_value,
+                        },
+                    ) => Some((*token_type, token_value.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                token_values,
+                vec![(MOQT_AUTH_TOKEN_TYPE_CAT, vec![0x00])],
+                "SETUP と同じ AUTHORIZATION_TOKEN が PUBLISH_NAMESPACE に載ること"
+            );
+            let request_id = publish.request_id;
+            wait_for(peer.send_request_ok(request_id))
+                .await
+                .expect("PUBLISH_NAMESPACE に REQUEST_OK を返せること");
+            (peer, request_id)
+        };
+        let (session, (peer, namespace_request_id)) = tokio::join!(
+            establish_publisher_session(&config, &config.url, &config.namespace, &task_monitor),
+            peer_task
+        );
+        let _peer = peer;
+        let session = session.expect("publisher session を確立できること");
+        assert_eq!(
+            session.namespace_request_id,
+            Some(namespace_request_id),
+            "PUBLISH_NAMESPACE の request id を保持すること"
+        );
+    })
+    .await;
+}
+
+/// `--no-announce-namespace` では PUBLISH_NAMESPACE を送らないこと
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_all_tracks_skips_namespace_when_disabled() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let config = peer_config_for_url(&url, &["--no-audio", "--no-announce-namespace"]);
+        let (mut peer, mut client) = connect_client(&mut server, &config).await;
+        let namespace = config.namespace.clone();
+
+        let peer_task = async {
+            let (_, video) = accept_publish(&mut peer).await;
+            assert_eq!(video.track_name, b"video".to_vec());
+            let (_, catalog) = accept_publish(&mut peer).await;
+            assert_eq!(catalog.track_name, MSF_CATALOG_TRACK_NAME.to_vec());
+            peer
+        };
+        let (published, peer) = tokio::join!(
+            publish_all_tracks(&mut client, &config, &namespace),
+            peer_task
+        );
+        let _peer = peer;
+        let published = published.expect("PUBLISH が成立すること");
+        assert_eq!(
+            published.namespace, None,
+            "無効時は PUBLISH_NAMESPACE の request id を返さないこと"
+        );
+    })
+    .await;
+}
+
+/// 初回接続で PUBLISH_NAMESPACE が拒否されたら session を閉じて失敗すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn establish_publisher_session_closes_on_namespace_rejection() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let config = peer_config_for_url(&url, &["--no-audio"]);
+        let task_monitor = tokio_metrics::TaskMonitor::new();
+
+        let peer_task = async {
+            let mut peer = accept_publisher(&mut server).await;
+            let _ = accept_publish(&mut peer).await;
+            let _ = accept_publish(&mut peer).await;
+            let message = wait_for(peer.recv_request_start())
+                .await
+                .expect("PUBLISH_NAMESPACE を受理できること");
+            let ControlMessage::PublishNamespace(publish) = message else {
+                panic!("PUBLISH_NAMESPACE が届くこと: {message:?}");
+            };
+            wait_for(peer.send_request_error(
+                publish.request_id,
+                REQUEST_DOES_NOT_EXIST,
+                0,
+                "namespace rejected for test",
+            ))
+            .await
+            .expect("PUBLISH_NAMESPACE に REQUEST_ERROR を返せること");
+            wait_for(peer.recv_close_code())
+                .await
+                .expect("拒否後に session が閉じること")
+        };
+        let (session, close_code) = tokio::join!(
+            establish_publisher_session(&config, &config.url, &config.namespace, &task_monitor),
+            peer_task
+        );
+        assert!(
+            session.is_err(),
+            "PUBLISH_NAMESPACE が拒否されたら接続開始が失敗すること"
+        );
+        assert_eq!(close_code, 0, "NO_ERROR で session を閉じること");
+    })
+    .await;
+}
+
+/// 停止時に PUBLISH_NAMESPACE を撤回し、PUBLISH_DONE を送ること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finish_publish_streams_withdraws_namespace_and_sends_publish_done() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let config = peer_config_for_url(&url, &["--no-audio"]);
+        let task_monitor = tokio_metrics::TaskMonitor::new();
+
+        let peer_task = async {
+            let mut peer = accept_publisher(&mut server).await;
+            let (video_request_id, _) = accept_publish(&mut peer).await;
+            let (catalog_request_id, _) = accept_publish(&mut peer).await;
+            let namespace_request_id = accept_publish_namespace(&mut peer).await;
+            (peer, video_request_id, catalog_request_id, namespace_request_id)
+        };
+        let (session, (mut peer, video_request_id, catalog_request_id, namespace_request_id)) =
+            tokio::join!(
+                establish_publisher_session(
+                    &config,
+                    &config.url,
+                    &config.namespace,
+                    &task_monitor
+                ),
+                peer_task
+            );
+        let mut session = session.expect("publisher session を確立できること");
+
+        let video_publish_target: Option<PublishTarget> = None;
+        let audio_publish_target: Option<PublishTarget> = None;
+        let sap_timeline_publish_target: Option<PublishTarget> = None;
+        let catalog_publish_target: Option<PublishTarget> = None;
+        let mut video_writer = None;
+        let mut audio_writer = None;
+        let mut sap_timeline_writer = None;
+        finish_publish_streams(FinishStreamsContext {
+            client: &mut session.client,
+            video_request_id: Some(video_request_id),
+            video_publish_target: &video_publish_target,
+            audio_request_id: None,
+            audio_publish_target: &audio_publish_target,
+            sap_timeline_request_id: None,
+            sap_timeline_publish_target: &sap_timeline_publish_target,
+            catalog_publish_target: &catalog_publish_target,
+            catalog_request_id,
+            namespace_request_id: Some(namespace_request_id),
+            session_ended: false,
+            current_video_writer: &mut video_writer,
+            current_audio_writer: &mut audio_writer,
+            current_sap_timeline_writer: &mut sap_timeline_writer,
+        })
+        .await;
+
+        // PUBLISH_NAMESPACE の request stream が RESET_STREAM で撤回される
+        match wait_for(peer.recv_request_stream_message(namespace_request_id))
+            .await
+            .expect("PUBLISH_NAMESPACE の終端を読めること")
+        {
+            RequestStreamRead::Closed(RequestStreamEnd::Reset {
+                error_code: Some(STREAM_CANCELLED),
+                ..
+            }) => {}
+            other => panic!("PUBLISH_NAMESPACE が撤回されること: {other:?}"),
+        }
+        // 各 PUBLISH の PUBLISH_DONE も届く
+        match wait_for(peer.recv_request_stream_message(video_request_id))
+            .await
+            .expect("映像 PUBLISH の PUBLISH_DONE を読めること")
+        {
+            RequestStreamRead::Message(ControlMessage::PublishDone(_)) => {}
+            other => panic!("映像 PUBLISH_DONE が届くこと: {other:?}"),
+        }
+        match wait_for(peer.recv_request_stream_message(catalog_request_id))
+            .await
+            .expect("カタログ PUBLISH の PUBLISH_DONE を読めること")
+        {
+            RequestStreamRead::Message(ControlMessage::PublishDone(_)) => {}
+            other => panic!("カタログ PUBLISH_DONE が届くこと: {other:?}"),
+        }
+    })
+    .await;
+}
+
+/// PUBLISH_NAMESPACE の request id を指す同一 session の GOAWAY を無視すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_scoped_goaway_for_namespace_is_ignored_on_current_session() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let mut run_logs = subscribe_run_logs();
+        let publisher = RunningPublisher::start(peer_config_for_url(&url, &args));
+        let mut peer = accept_publisher(&mut server).await;
+        let (_, namespace_request_id) = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        wait_for(peer.send_goaway_on_request_stream(namespace_request_id, Vec::new(), 0))
+            .await
+            .expect("request stream に GOAWAY を送れること");
+        wait_for_log(
+            &mut run_logs,
+            &format!(
+                "Received a request-scoped GOAWAY for a request that is not a published track: request_id={namespace_request_id}"
+            ),
+        )
+        .await;
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// PUBLISH_NAMESPACE の request id を指す移行先 URI 付き GOAWAY を無視すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_scoped_goaway_for_namespace_is_ignored_with_new_uri() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let mut run_logs = subscribe_run_logs();
+        let publisher = RunningPublisher::start(peer_config_for_url(&url, &args));
+        let mut peer = accept_publisher(&mut server).await;
+        let (_, namespace_request_id) = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        wait_for(peer.send_goaway_on_request_stream(
+            namespace_request_id,
+            b"moqt://127.0.0.1:1".to_vec(),
+            0,
+        ))
+        .await
+        .expect("request stream に GOAWAY を送れること");
+        wait_for_log(
+            &mut run_logs,
+            "Ignoring a request-scoped GOAWAY with a new session URI for a request that is not a published track",
+        )
+        .await;
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// control GOAWAY の session 移行後も PUBLISH の後に PUBLISH_NAMESPACE を再告知すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_goaway_migration_reannounces_namespace() {
+    run_with_timeout(async {
+        let mut server_a = start_peer_server().await;
+        let mut server_b = start_peer_server().await;
+        let url_a = format!("moqt://{}", server_a.local_addr());
+        let url_b = format!("moqt://{}", server_b.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let publisher = RunningPublisher::start(peer_config_for_url(&url_a, &args));
+        let mut peer_a = accept_publisher(&mut server_a).await;
+        let (_, _old_namespace_request_id) = accept_initial_publishes_with_namespace(
+            &mut peer_a,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        wait_for(peer_a.send_goaway(url_b.into_bytes(), 5_000))
+            .await
+            .expect("control stream に GOAWAY を送れること");
+
+        let mut peer_b = accept_publisher(&mut server_b).await;
+        let (_, new_namespace_request_id) = accept_initial_publishes_with_namespace(
+            &mut peer_b,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let peer_task = async {
+            match wait_for(peer_b.recv_request_stream_message(new_namespace_request_id))
+                .await
+                .expect("移行先の PUBLISH_NAMESPACE 終端を読めること")
+            {
+                RequestStreamRead::Closed(RequestStreamEnd::Reset {
+                    error_code: Some(STREAM_CANCELLED) | Some(0),
+                    ..
+                }) => {}
+                other => panic!("移行先の PUBLISH_NAMESPACE が撤回されること: {other:?}"),
+            }
+        };
+        let (result, ()) = tokio::join!(publisher.stop(), peer_task);
         assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
     })
     .await;
@@ -8023,6 +8609,12 @@ async fn request_stream_goaway_migrates_the_track_and_the_old_session_keeps_stre
             publish.track_alias, CATALOG_TRACK_ALIAS,
             "移行しても同じ Track Alias を使うこと"
         );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer_b.recv_request_start())
+                .await
+                .is_err(),
+            "side session では PUBLISH_NAMESPACE を送らないこと"
+        );
         // 新しい session でもカタログの Object が送り直される
         let (catalog_alias, _, catalog_objects) = recv_subgroup(&mut peer_b).await;
         assert_eq!(
@@ -8333,6 +8925,12 @@ async fn audio_config_is_sent_again_after_republishing_on_the_current_session() 
         assert_ne!(
             new_request_id, audio_request_id,
             "再発行された PUBLISH は新しい request id を持つこと"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_request_start())
+                .await
+                .is_err(),
+            "同一 session の再発行では PUBLISH_NAMESPACE を送らないこと"
         );
         // 旧 request は PUBLISH_DONE で終端される
         match wait_for(peer.recv_request_stream_message(audio_request_id))

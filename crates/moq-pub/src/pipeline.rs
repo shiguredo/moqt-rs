@@ -369,6 +369,7 @@ struct PublisherPipelineState<'a> {
     migration_limiter: &'a mut MigrationLimiter,
     wt_session_state_rx: &'a mut Option<tokio::sync::watch::Receiver<WtSessionState>>,
     catalog_request_id: &'a mut u64,
+    namespace_request_id: &'a mut Option<u64>,
     audio_request_id: &'a mut Option<u64>,
     video_request_id: &'a mut Option<u64>,
     sap_timeline_request_id: &'a mut Option<u64>,

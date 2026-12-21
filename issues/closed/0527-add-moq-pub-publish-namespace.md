@@ -1,7 +1,7 @@
 # moq-pub に PUBLISH_NAMESPACE の送信と再接続時の再告知を追加する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 
@@ -84,3 +84,29 @@ publisher 側の挙動を持つ必要がある。
 - SUBSCRIBE_NAMESPACE への対応。
 - request 単位の GOAWAY による PUBLISH_NAMESPACE の再発行 (同一 session と side session の
   両方)。
+
+## 解決方法
+
+- `Config` に `announce_namespace` を追加し、既定を有効にした。CLI には
+  `--no-announce-namespace` を追加した。
+- `publish_all_tracks` が video / audio / SAP Type timeline / catalog の PUBLISH をすべて
+  確立した後に `MoqtClient::publish_namespace` で PUBLISH_NAMESPACE を送り、REQUEST_OK を待つ
+  ようにした。返り値は `PublishedTracks` にまとめ、`PublisherSession` が namespace request id を
+  保持する。初回接続で PUBLISH_NAMESPACE が失敗した場合は既存の失敗経路で session を閉じる。
+- control GOAWAY の session 移行では `publish_all_tracks` を共通利用して PUBLISH_NAMESPACE を
+  再告知し、`replace_with_migrated_session` で namespace request id を新しい session の値に
+  差し替える。request 単位の GOAWAY は `PublishTrack::Unknown` として既存の警告ログ経路で無視し、
+  side session でも告知しない。
+- 停止時は `finish_publish_streams` が PUBLISH_DONE より前に `MoqtClient::stop_sending` で
+  PUBLISH_NAMESPACE を撤回する。撤回の失敗はログに残して後始末を続ける。
+- `MoqtClient::publish_namespace` を `with_auth_parameters` に通し、SETUP と同じ
+  AUTHORIZATION_TOKEN を PUBLISH_NAMESPACE に付与するようにした。`auth_tokens` /
+  `establish_*` / `with_auth_parameters` / `stop_sending` の rustdoc、`crates/tokio-moq/README.md`、
+  `crates/README.md`、`crates/moq-pub/README.md`、CLI help を更新した。
+- `peer_harness::TestPeer::send_request_error` を `test-support` でも使えるようにし、初回の
+  PUBLISH_NAMESPACE 拒否による session close を統合テストで確認できるようにした。
+- テストを追加した。PUBLISH の後の PUBLISH_NAMESPACE、catalog の PUBLISH_OK 待ち、告知無効、
+  AUTHORIZATION_TOKEN の値、初回拒否時の close、control GOAWAY 移行後の再告知と namespace
+  request id の差し替え、request 単位 GOAWAY の同一 session / 新 URI / side session、
+  namespace request id を指す GOAWAY の無視、停止時の撤回、PUBLISH と PUBLISH_DONE の両方を
+  固定した。

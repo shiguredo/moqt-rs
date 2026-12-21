@@ -15,6 +15,9 @@ VP8 / VP9 は libvpx を使う (Windows は x86_64-pc-windows-msvc のみ対応�
 publisher / subscriber の接続先となる MoQ リレーは別途用意する。
 `--url` の URL スキーム、`--transport`、`--namespace`、C4M 認可トークン、TLS 証明書の指定は publisher と subscriber で共通である。規則は [tokio-moq](../tokio-moq/README.md) を参照すること。
 
+moq-pub は video / audio / SAP Type timeline / catalog の PUBLISH の後に `PUBLISH_NAMESPACE` を送り、
+namespace を告知する。既定で有効であり、`--no-announce-namespace` で無効にできる。
+
 ## QUIC 実装
 
 moq-pub の QUIC の実装は tobi-quic を使う。tobi-quic は Linux / macOS / Windows に対応する。
@@ -205,6 +208,7 @@ cargo run -p moq-pub -- --url 'moqt://127.0.0.1:4443#msf:moq-example--video' --f
 | `--bitrate` | `2000` | 映像ターゲットビットレート (kbps) |
 | `--gop-duration` | `2000` | 映像のキーフレーム間隔 (= Group 長) (ms)。Group はキーフレームで始まるため、キーフレーム間隔がそのまま Group 長になる。入力フレームの Timestamp の差分がこの値に達したらキーフレームを強制し、新しい Group を開始する。Group 長は境界のフレームやカデンスのずれで 1 フレーム前後する。カタログの `maxGopDuration` / `maxGroupDuration` にはこの値 + 1 フレーム分を載せ、入力のゆらぎ・フレーム落ち・エンコーダ出力の遅延があると実測はこれを超え得る |
 | `--namespace` | (省略時は `--url` の `msf` fragment) | Track Namespace (§8.8 表現。`-` が namespace フィールドの区切り) |
+| `--no-announce-namespace` | | `PUBLISH_NAMESPACE` による namespace 告知を無効化する。既定は有効 |
 | `--track-name` | `video` | 映像 track の Track Name。音声 track を配信するときの `audio`、`catalog`、`--sap-timeline` 有効時の `sap-timeline` は指定できない |
 | `--fake-capture-device` | | 実デバイスの代わりに 440 Hz サイン波音声と raden 生成の疑似映像を使う |
 | `--input-mp4` | | MP4 ファイルの映像トラックを再エンコードせずに配信する (AV1 / H.264 / H.265。VP9 / VP8 の MP4 は読み込み時に拒否する。音声は配信せず、B フレームを含む MP4 は拒否する) |

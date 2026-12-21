@@ -20,8 +20,8 @@
 //! - SETUP の差し替え (`send_setup` / `send_control_stream_head` / `finish_control_stream`)
 //! - 確立済み control stream への追加 control message の送信 (`send_control_message`)
 //! - peer 起点 request stream への任意メッセージの先頭送信 (`send_opened_request_message`)
-//! - request stream の FIN (`finish_request_stream`)、FETCH_OK / REQUEST_ERROR の応答書き出し
-//!   (`send_fetch_ok` / `send_request_error`)、Session の状態取得 (`session_state`)
+//! - request stream の FIN (`finish_request_stream`)、FETCH_OK の応答書き出し
+//!   (`send_fetch_ok`)、Session の状態取得 (`session_state`)
 //! - datagram の送受信 (`send_datagram` / `recv_datagrams`)
 //! - QMux 接続のテストサーバー (`QmuxTestPeerServer`) と QMux の close 観測
 //!   (`wait_qmux_closed`)
@@ -35,7 +35,8 @@
 //! 含む)、確立済み control stream への追加 control message の送信、peer 起点 request stream への
 //! メッセージ送信、peer 起点 request stream に届く応答の読み出し、peer が開いた request stream への
 //! 追加メッセージの送信、client 起点 request stream の受理と REQUEST_OK / SUBSCRIBE_OK /
-//! PUBLISH_DONE による応答、client 起点 request stream への request stream GOAWAY の送信、
+//! PUBLISH_DONE / REQUEST_ERROR / FETCH_OK による応答、client 起点 request stream への
+//! request stream GOAWAY の送信、
 //! client 起点 request stream の後続メッセージ / 終端の読み出し、client が開いた uni data
 //! stream の内容と終端種別 (FIN / RESET_STREAM) の読み出し、client が送る終了コード
 //! (CONNECTION_CLOSE) の観測である。
@@ -866,8 +867,12 @@ impl TestPeer {
     /// `Session::send_request_error` は応答を `SessionEvent::SendOnStream` として積むため、該当する
     /// request stream へ書き出す。`error_code` は wire に載るコードを使うこと (LOCAL 系のコードは
     /// Session が INTERNAL_ERROR に置き換える)。
-    #[cfg(test)]
-    pub(crate) async fn send_request_error(
+    ///
+    /// # Errors
+    ///
+    /// reason phrase が 1024 バイトを超える場合、対象 request が受理されていない場合、
+    /// Session が応答を積めない場合、または応答の書き出しに失敗した場合にエラーを返す。
+    pub async fn send_request_error(
         &mut self,
         request_id: u64,
         error_code: u64,
@@ -1197,6 +1202,7 @@ mod tests {
     use std::future::Future;
     use std::time::{Duration, Instant};
 
+    use shiguredo_moqt::c4m::cat::MOQT_AUTH_TOKEN_TYPE_CAT;
     use shiguredo_moqt::error::{
         REQUEST_DOES_NOT_EXIST, SESSION_CLOSED_CONTROL_STREAM, SESSION_CONTROL_MESSAGE_TIMEOUT,
         SESSION_FIELD_LENGTH_EXCEEDED, SESSION_INVALID_FIELD, SESSION_INVALID_PATH,
@@ -1208,8 +1214,8 @@ mod tests {
     use shiguredo_moqt::message::SubscribeNamespace;
     use shiguredo_moqt::message::common::TrackNamespace;
     use shiguredo_moqt::message_parameter::{
-        MessageParameter, MessageParameterValue, MessageParameters, PARAM_EXPIRES,
-        PARAM_SUBSCRIBE_TRACKS_ID,
+        AuthorizationToken, MessageParameter, MessageParameterValue, MessageParameters,
+        PARAM_EXPIRES, PARAM_SUBSCRIBE_TRACKS_ID,
     };
     use shiguredo_moqt::parameter::{SetupOption, SetupOptionValue};
     use shiguredo_moqt::session::types::{RequestKind, SendRequestError};
@@ -1259,6 +1265,13 @@ mod tests {
     /// peer が開く uni stream (FETCH 応答など) を client 側で読むテストが使う。
     async fn connect_pair_with_acceptor() -> (TestPeer, MoqtClient, crate::transport::StreamAcceptor)
     {
+        connect_pair_with_acceptor_and_tokens(&[]).await
+    }
+
+    /// 認可トークン付きで peer と client を接続し、SETUP 交換まで進める
+    async fn connect_pair_with_acceptor_and_tokens(
+        tokens: &[Vec<u8>],
+    ) -> (TestPeer, MoqtClient, crate::transport::StreamAcceptor) {
         // server はこの関数を抜けるまで保持する。待ち受けを意図せず閉じないことを
         // コードで示しておく
         let mut server = TestPeerServer::start()
@@ -1277,6 +1290,7 @@ mod tests {
         let mut peer = peer.expect("接続を受理できること");
 
         let task_monitor = tokio_metrics::TaskMonitor::new();
+        let tokens = tokens.to_vec();
         let establish = tokio::spawn(async move {
             MoqtClient::establish_quic(
                 connection,
@@ -1284,7 +1298,7 @@ mod tests {
                 "/",
                 "localhost",
                 "test-peer",
-                &[],
+                &tokens,
                 &task_monitor,
             )
             .await
@@ -1301,6 +1315,12 @@ mod tests {
             "peer 側 session が Established になること"
         );
         (peer, client, acceptor)
+    }
+
+    /// 認可トークン付きで peer と client を接続する
+    async fn connect_pair_with_tokens(tokens: &[Vec<u8>]) -> (TestPeer, MoqtClient) {
+        let (peer, client, _acceptor) = connect_pair_with_acceptor_and_tokens(tokens).await;
+        (peer, client)
     }
 
     /// 未知の request id は `subscription_cleanup_ready` で `None` を返すこと
@@ -2011,6 +2031,64 @@ mod tests {
                     );
                 }
             }
+        })
+        .await;
+    }
+
+    /// `publish_namespace` が SETUP と同じ認可トークンを PUBLISH_NAMESPACE に載せること
+    ///
+    /// draft-ietf-moq-msf-02 §11.5.3 は original publisher の PUBLISH_NAMESPACE への
+    /// AUTHORIZATION_TOKEN 付与を MUST とする。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn publish_namespace_attaches_authorization_tokens() {
+        run_with_timeout(async {
+            let tokens = vec![vec![0xff, 0x00]];
+            let (mut peer, mut client) = connect_pair_with_tokens(&tokens).await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+            let peer_task = async {
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("PUBLISH_NAMESPACE を受理できること");
+                let request_id = match message {
+                    ControlMessage::PublishNamespace(publish) => {
+                        let token_parameters: Vec<_> = publish
+                            .parameters
+                            .as_slice()
+                            .iter()
+                            .filter_map(|parameter| match &parameter.value {
+                                MessageParameterValue::AuthorizationToken(
+                                    AuthorizationToken::UseValue {
+                                        token_type,
+                                        token_value,
+                                    },
+                                ) => Some((*token_type, token_value.clone())),
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(
+                            token_parameters,
+                            vec![(MOQT_AUTH_TOKEN_TYPE_CAT, vec![0xff, 0x00])],
+                            "SETUP と同じ AUTHORIZATION_TOKEN が載ること"
+                        );
+                        publish.request_id
+                    }
+                    other => panic!("PUBLISH_NAMESPACE として受理されること: {other:?}"),
+                };
+                peer.send_request_ok(request_id)
+                    .await
+                    .expect("REQUEST_OK を返せること");
+                request_id
+            };
+            let (result, request_id) = tokio::join!(
+                client.publish_namespace(namespace, MessageParameters::new()),
+                peer_task
+            );
+            assert_eq!(
+                result.expect("PUBLISH_NAMESPACE が成立すること"),
+                request_id
+            );
         })
         .await;
     }
