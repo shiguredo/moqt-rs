@@ -43,9 +43,15 @@ moq-pub が SUBSCRIBE_TRACKS の結果として PUBLISH を送るとき、`SUBSC
   どちらも `MessageParameters` と `TrackProperties` を引数に取る。
 - `publish_track_with_parameters` は `Session::send_publish` の後に `drain_events` を呼び、
   `wait_subscription_resolved` で PUBLISH_OK / REQUEST_ERROR を待って request id を返す。
-- `send_publish_track` は `pub async fn ... -> Result<u64>` とし、`Session::send_publish` の
-  後に `drain_events().await?` を呼んで PUBLISH の送信を完了させ、request id を返す。
-  `wait_subscription_resolved` は呼ばない。
+- `send_publish_track` は `pub async fn ... -> Result<u64, SendPublishTrackError>` とし、
+  `Session::send_publish` の後に `drain_events().await?` を呼んで PUBLISH の送信を完了させ、
+  request id を返す。`wait_subscription_resolved` は呼ばない。
+- `SendPublishTrackError` は tokio-moq に追加する専用のエラー型で、
+  `Session::send_publish` のエラーを `SendRequest(SendRequestError)` として保持する variant と、
+  `drain_events` などの `TransportError` を保持する variant を持つ。これにより
+  `SendRequestError::LocalFilterMismatch` を他の記録前失敗と区別できる
+  (0536 の TRACK_PROPERTY_FILTER 不通過を PUBLISH_SKIPPED と区別するため)。
+  `publish_track_with_parameters` と既存の `publish_track` の戻り値は変えない。
 - 2 つの新 API は `publish_track` と同じく
   `with_auth_parameters(parameters, &self.auth_tokens)` を通して AUTHORIZATION_TOKEN を
   付与する。呼び出し側が渡した `SUBSCRIBE_TRACKS_ID` とその他のパラメータは tokio-moq で
@@ -73,6 +79,8 @@ moq-pub が SUBSCRIBE_TRACKS の結果として PUBLISH を送るとき、`SUBSC
   PUBLISH が wire へ出ていること。
 - `send_publish_track` の PUBLISH_OK を `next_event` の `RequestOkReceived` で観測でき、
   REQUEST_ERROR を既存の `RequestErrorReceived` で観測できること。
+- `send_publish_track` が `Session::send_publish` の記録前失敗を区別して返し、
+  `LocalFilterMismatch` を他の記録前失敗と区別できること。
 - `send_publish_track` 以外で送った request の `RequestOkReceived` は、従来どおり
   `next_event` に配送されないこと。
 - 既存の `publish_track` と `send_publish_skipped` の送信内容・戻り値・イベント列が
