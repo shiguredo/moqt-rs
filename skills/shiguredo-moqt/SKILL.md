@@ -330,6 +330,8 @@ End of Unknown Range (`0x10C`、§11.4.2 (End of Range)) を示したうえで�
 | `PublishNamespaceReceived { request_id, track_namespace, parameters }` | PUBLISH_NAMESPACE 受信 (subscriber 側。REQUEST_OK / REQUEST_ERROR で応答する) |
 | `SubscribeNamespaceReceived { request_id, track_namespace, parameters }` | SUBSCRIBE_NAMESPACE 受信 (publisher 側。`send_namespace` / `send_namespace_done` で発見結果を返す) |
 | `SubscribeTracksReceived { request_id, track_namespace, parameters }` | SUBSCRIBE_TRACKS 受信 (publisher 側。`send_publish` に SUBSCRIBE_TRACKS_ID を載せるか `send_publish_skipped` で返す) |
+| `SubscribeTracksUpdated { request_id, track_namespace, parameters }` | SUBSCRIBE_TRACKS の REQUEST_UPDATE を適用 (publisher 側。`track_namespace` は適用済み prefix、`parameters` は累積値の現在値) |
+| `SubscribeTracksTerminated { request_id }` | SUBSCRIBE_TRACKS の終了 (publisher / subscriber の両方。peer REQUEST_ERROR / RESET_STREAM / requester 側 peer FIN / GOAWAY timeout / Session の REQUEST_UPDATE 拒否で 1 回だけ発行。アプリ自身の `forget_track_subscription` / `stop_sending` / `send_request_error` では発行しない) |
 | `NamespaceReceived { request_id, track_namespace, parameters }` | NAMESPACE 受信。`track_namespace` は要求の prefix と suffix を結合した完全な名前空間 |
 | `NamespaceDoneReceived { request_id, track_namespace }` | NAMESPACE_DONE 受信 (prefix 更新による暗黙の終了を含む) |
 | `PublishSkippedReceived { request_id, track_namespace, track_name }` | PUBLISH_SKIPPED 受信 |

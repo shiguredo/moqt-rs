@@ -2910,3 +2910,106 @@ fn request_update_fill_context_uses_final_largest_object() {
         "REQUEST_UPDATE_OK の最終 LARGEST_OBJECT を fill 文脈の終端に使うこと"
     );
 }
+
+/// SUBSCRIBE_TRACKS の破棄と遅延 close で request 単位の内部集合を回収すること
+#[test]
+fn subscribe_tracks_forget_and_late_close_clear_request_state() {
+    use crate::track_properties::TrackProperties;
+
+    let (mut client, mut server) = establish_pair_for_local_code_tests();
+    let namespace = TrackNamespace::new(vec![b"live".to_vec()])
+        .expect("テストフィクスチャの名前空間は正当である");
+    let rid = client
+        .send_subscribe_tracks(namespace, MessageParameters::new())
+        .expect("SUBSCRIBE_TRACKS を送信できること");
+    let request = take_send_request_for_local_code_tests(&mut client);
+    server
+        .recv_request(request)
+        .expect("SUBSCRIBE_TRACKS を受理できること");
+    server
+        .send_request_ok(rid, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_TRACKS_OK を送信できること");
+    let ok = take_send_on_stream_for_local_code_tests(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("SUBSCRIBE_TRACKS_OK を受理できること");
+
+    // 遅延 close 吸収用の集合に id を入れてから破棄する
+    client.peer_fin_received.insert(rid);
+    client.local_fin_sent.insert(rid);
+    client.rejected_request_ids.insert(rid);
+    client
+        .forget_track_subscription(rid)
+        .expect("SUBSCRIBE_TRACKS を破棄できること");
+    assert!(!client.peer_fin_received.contains(&rid));
+    assert!(!client.local_fin_sent.contains(&rid));
+    assert!(!client.rejected_request_ids.contains(&rid));
+
+    // terminated_request_streams による no-op close でも同じ集合を回収する
+    client.terminated_request_streams.insert(rid);
+    client.peer_fin_received.insert(rid);
+    client.local_fin_sent.insert(rid);
+    client.rejected_request_ids.insert(rid);
+    client
+        .recv_request_stream_closed(rid, RequestStreamEnd::Fin)
+        .expect("終端済み request の close を no-op で吸収できること");
+    assert!(!client.peer_fin_received.contains(&rid));
+    assert!(!client.local_fin_sent.contains(&rid));
+    assert!(!client.rejected_request_ids.contains(&rid));
+    assert!(
+        client.terminated_request_streams.contains(&rid),
+        "terminated_request_streams は遅延 close の吸収用に保持すること"
+    );
+}
+
+/// drain 中 malformed subscription の rejected_request_ids を close で消さないこと
+#[test]
+fn drain_malformed_subscription_keeps_rejected_request_id_until_forget() {
+    use crate::track_properties::TrackProperties;
+
+    let (mut client, mut server) = establish_pair_for_local_code_tests();
+    let namespace = TrackNamespace::new(vec![b"live".to_vec()])
+        .expect("テストフィクスチャの名前空間は正当である");
+    let rid = client
+        .send_subscribe(namespace, b"cam".to_vec(), MessageParameters::new())
+        .expect("SUBSCRIBE を送信できること");
+    let request = take_send_request_for_local_code_tests(&mut client);
+    server
+        .recv_request(request)
+        .expect("SUBSCRIBE を受理できること");
+    server
+        .send_subscribe_ok(rid, 1, MessageParameters::new(), TrackProperties::new())
+        .expect("SUBSCRIBE_OK を送信できること");
+    let ok = take_send_on_stream_for_local_code_tests(&mut server);
+    client
+        .recv_stream_message(rid, ok)
+        .expect("SUBSCRIBE_OK を受理できること");
+
+    // PUBLISH_DONE 受信後に malformed track で終端した subscription を再現する
+    let subscription = client
+        .subscriptions
+        .get_mut(&rid)
+        .expect("subscription が存在すること");
+    subscription.state = SubscriptionState::Terminated;
+    subscription.publish_done = None;
+    client.request_streams.remove(&rid);
+    client.terminated_request_streams.insert(rid);
+    client.rejected_request_ids.insert(rid);
+
+    client
+        .recv_request_stream_closed(rid, RequestStreamEnd::Fin)
+        .expect("1 回目の close を no-op で吸収できること");
+    assert!(
+        client.rejected_request_ids.contains(&rid),
+        "subscription が存続する間は遅延 fill stream 受理用の記録を残すこと"
+    );
+
+    client.subscriptions.remove(&rid);
+    client
+        .recv_request_stream_closed(rid, RequestStreamEnd::Fin)
+        .expect("2 回目の close を no-op で吸収できること");
+    assert!(
+        !client.rejected_request_ids.contains(&rid),
+        "subscription の破棄後は rejected_request_ids を回収すること"
+    );
+}

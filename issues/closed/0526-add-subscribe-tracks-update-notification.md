@@ -1,7 +1,7 @@
 # SUBSCRIBE_TRACKS の REQUEST_UPDATE と終了を publisher アプリへ通知する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 
@@ -129,3 +129,33 @@ REQUEST_UPDATE_OK を自動送出するが、アプリへ通知しない。そ�
 - PUBLISH の送信 API の変更。
 - moq-pub の SUBSCRIBE_TRACKS ライフサイクル対応。
 - アプリが現在の SUBSCRIBE_TRACKS の状態を参照する `MoqtClient` の公開 API の追加。
+
+## 解決方法
+
+- `SessionEvent::SubscribeTracksUpdated { request_id, track_namespace, parameters }` を追加し、
+  SUBSCRIBE_TRACKS の REQUEST_UPDATE を適用した publisher 側で、適用済み prefix と累積パラメータの
+  現在値を通知するようにした。prefix / PAUSED / TRACK_PROPERTY_FILTER / 複合の各更新で発行し、
+  検証で拒否した更新や `locally_terminated` の request では発行しない。TRACK_PROPERTY_FILTER の
+  Length 0 削除では累積パラメータからフィルタが消える。
+- `SessionEvent::SubscribeTracksTerminated { request_id }` を追加し、peer の REQUEST_ERROR /
+  RESET_STREAM / requester 側 peer FIN / GOAWAY timeout / Session が REQUEST_UPDATE を拒否して
+  REQUEST_ERROR を送ったときに、publisher / subscriber の両方の `TrackSubscription` で 1 回だけ
+  発行するようにした。アプリ自身の `forget_track_subscription` / `stop_sending` /
+  `send_request_error` では発行しない。
+- 終了通知は I/O 指示イベントより後に積む。peer FIN では `FinishRequestStream` の後、
+  GOAWAY timeout では `ResetRequestStream` の後、自動拒否では REQUEST_ERROR の送信指示の後で、
+  `RequestTerminated` より前に届く。peer REQUEST_ERROR では `RequestErrorReceived` より前に届く。
+- `forget_track_subscription` と `terminated_request_streams` の no-op close 分岐で
+  `peer_fin_received` / `local_fin_sent` / `rejected_request_ids` を回収し、request stream の
+  GOAWAY deadline も解除するようにした。`terminated_request_streams` は遅延 close の吸収用に保持する。
+  ただし PUBLISH_DONE 受信後に malformed track で終端した subscription は、存続中に遅延 fill
+  fetch stream を受理するため `rejected_request_ids` の記録を残す。subscription の破棄後に
+  回収する。
+- `MoqtClient::next_event` で両イベントを配送するよう `is_notable_event` と `drain_events` を
+  更新し、`next_event` の notable 一覧に既存の MalformedTrack と namespace 系の記載漏れも含めて
+  揃えた。
+- `docs/moqt.md`、`SessionEvent` の rustdoc、`skills/shiguredo-moqt/SKILL.md`、
+  `crates/tokio-moq/README.md` を更新した。
+- テストを追加した。更新イベントの prefix / PAUSED / TRACK_PROPERTY_FILTER / 複合、拒否時の
+  非発行、終了通知の各経路・両ロール・Pending・二重終端抑止・イベント順序、forget 後の遅延
+  FIN / RESET_STREAM、内部集合の回収、tokio-moq の notable 判定を固定した。

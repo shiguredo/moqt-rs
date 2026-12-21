@@ -1425,7 +1425,7 @@ impl Session {
         &mut self,
         request_id: u64,
     ) -> Result<(), crate::session::types::SessionError> {
-        {
+        let was_terminated = {
             let entry = self
                 .track_subscriptions
                 .get_mut(&request_id)
@@ -1435,9 +1435,14 @@ impl Session {
                         "REQUEST_ERROR received for unknown SUBSCRIBE_TRACKS",
                     )
                 })?;
+            let was_terminated = entry.state == NamespaceRequestState::Terminated;
             entry.state = NamespaceRequestState::Terminated;
-        }
+            was_terminated
+        };
         self.release_request_update_state(request_id);
+        if !was_terminated {
+            self.emit_subscribe_tracks_terminated(request_id);
+        }
         Ok(())
     }
 
@@ -1865,23 +1870,35 @@ impl Session {
         request_id: u64,
         end: RequestStreamEnd,
     ) -> Result<TerminationReason, crate::session::types::SessionError> {
-        {
-            let entry = self
-                .track_subscriptions
-                .get_mut(&request_id)
-                .ok_or_else(|| {
-                    crate::session::types::SessionError::new(
-                        SESSION_PROTOCOL_VIOLATION,
-                        "request stream close for unknown SUBSCRIBE_TRACKS",
-                    )
-                })?;
-            entry.state = NamespaceRequestState::Terminated;
-        }
+        let entry = self
+            .track_subscriptions
+            .get_mut(&request_id)
+            .ok_or_else(|| {
+                crate::session::types::SessionError::new(
+                    SESSION_PROTOCOL_VIOLATION,
+                    "request stream close for unknown SUBSCRIBE_TRACKS",
+                )
+            })?;
+        entry.state = NamespaceRequestState::Terminated;
         self.release_request_update_state(request_id);
         self.request_streams.remove(&request_id);
         self.peer_fin_received.remove(&request_id);
         self.local_fin_sent.remove(&request_id);
         Ok(terminationreason_from_end(end))
+    }
+
+    /// SUBSCRIBE_TRACKS の終了通知を 1 回だけ発行する
+    ///
+    /// `TrackSubscription` を `Terminated` に遷移させる経路から呼ぶ。既に
+    /// `terminated_request_streams` に記録済みなら再発行しない。アプリ自身が起点の
+    /// `forget_track_subscription` / `stop_sending` / `send_request_error` からは呼ばない。
+    pub(crate) fn emit_subscribe_tracks_terminated(&mut self, request_id: u64) {
+        if self.terminated_request_streams.contains(&request_id) {
+            return;
+        }
+        self.terminated_request_streams.insert(request_id);
+        self.events
+            .push_back(SessionEvent::SubscribeTracksTerminated { request_id });
     }
 
     // ─── 参照と回収 ────────────────────────────────────────
@@ -1950,6 +1967,10 @@ impl Session {
         self.release_request_update_state(request_id);
         self.request_streams.remove(&request_id);
         self.clear_control_message_deadline(request_id);
+        self.clear_request_stream_goaway_deadline(request_id);
+        self.peer_fin_received.remove(&request_id);
+        self.local_fin_sent.remove(&request_id);
+        self.rejected_request_ids.remove(&request_id);
         Ok(())
     }
 }

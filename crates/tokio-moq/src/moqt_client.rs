@@ -1447,6 +1447,8 @@ fn is_notable_event(event: &SessionEvent) -> bool {
             | SessionEvent::PublishNamespaceReceived { .. }
             | SessionEvent::SubscribeNamespaceReceived { .. }
             | SessionEvent::SubscribeTracksReceived { .. }
+            | SessionEvent::SubscribeTracksUpdated { .. }
+            | SessionEvent::SubscribeTracksTerminated { .. }
             | SessionEvent::NamespaceReceived { .. }
             | SessionEvent::NamespaceDoneReceived { .. }
             | SessionEvent::PublishSkippedReceived { .. }
@@ -2912,7 +2914,10 @@ impl MoqtClient {
     ///
     /// session の注目イベント (GoawayReceived / GoawayDrainReady / CloseSession / PeerClosed /
     /// PublishDoneReceived / ResetDataStream / OpenFillFetchStream / FetchOkReceived /
-    /// TrackStatusUnsupported / RequestErrorReceived /
+    /// TrackStatusUnsupported / RequestErrorReceived / MalformedTrack の RequestTerminated /
+    /// PublishNamespaceReceived / SubscribeNamespaceReceived / SubscribeTracksReceived /
+    /// SubscribeTracksUpdated / SubscribeTracksTerminated / NamespaceReceived /
+    /// NamespaceDoneReceived / PublishSkippedReceived /
     /// `send_publish_track` の対象 Request ID の RequestOkReceived) に加えて、peer (MOQT relay) から届いた要求を
     /// [`ClientEvent::Request`]、REQUEST_UPDATE を [`ClientEvent::RequestUpdate`] として返す。
     /// 未処理の要求が溜まっている場合はそちらを優先して返す (アプリ向けキュー
@@ -4285,6 +4290,8 @@ impl SessionDriver {
                 | SessionEvent::PublishNamespaceReceived { .. }
                 | SessionEvent::SubscribeNamespaceReceived { .. }
                 | SessionEvent::SubscribeTracksReceived { .. }
+                | SessionEvent::SubscribeTracksUpdated { .. }
+                | SessionEvent::SubscribeTracksTerminated { .. }
                 | SessionEvent::NamespaceReceived { .. }
                 | SessionEvent::NamespaceDoneReceived { .. }
                 | SessionEvent::PublishSkippedReceived { .. }) => {
@@ -5059,6 +5066,36 @@ mod tests {
         assert!(
             is_notable_event(&event),
             "MalformedTrack の終端は notable であること"
+        );
+    }
+
+    /// SUBSCRIBE_TRACKS の更新はアプリが観測する notable イベントである
+    ///
+    /// publisher アプリが prefix / PAUSED / TRACK_PROPERTY_FILTER の変化に追随して
+    /// PUBLISH の送信先を判断するため、更新内容を配送する。
+    #[test]
+    fn subscribe_tracks_updated_is_notable_event() {
+        let event = SessionEvent::SubscribeTracksUpdated {
+            request_id: 9,
+            track_namespace: TrackNamespace::new(vec![b"live".to_vec()])
+                .expect("名前空間を作れること"),
+            parameters: MessageParameters::new(),
+        };
+        assert!(
+            is_notable_event(&event),
+            "SubscribeTracksUpdated は notable であること"
+        );
+    }
+
+    /// SUBSCRIBE_TRACKS の終了はアプリが観測する notable イベントである
+    ///
+    /// 終了した要求へ PUBLISH を送り続けないよう、publisher アプリへ配送する。
+    #[test]
+    fn subscribe_tracks_terminated_is_notable_event() {
+        let event = SessionEvent::SubscribeTracksTerminated { request_id: 9 };
+        assert!(
+            is_notable_event(&event),
+            "SubscribeTracksTerminated は notable であること"
         );
     }
 

@@ -9,8 +9,8 @@ use shiguredo_moqt::error::{
     SESSION_INVALID_TRACK_NAMESPACE, SESSION_PROTOCOL_VIOLATION, SESSION_UNEXPECTED_MESSAGE,
 };
 use shiguredo_moqt::message::{
-    Namespace, NamespaceDone, Publish, PublishNamespace, PublishSkipped, RequestOk, RequestUpdate,
-    SubscribeNamespace, SubscribeTracks,
+    Namespace, NamespaceDone, Publish, PublishNamespace, PublishSkipped, RequestError, RequestOk,
+    RequestUpdate, SubscribeNamespace, SubscribeTracks,
 };
 use shiguredo_moqt::message_parameter::{
     PARAM_AUTHORIZATION_TOKEN, PARAM_INCLUDE_PROPERTIES, PARAM_LARGEST_OBJECT, PARAM_PAUSED,
@@ -21,6 +21,9 @@ use shiguredo_moqt::track_properties::{TrackProperty, TrackPropertyValue};
 
 #[path = "namespace/prefix_update.rs"]
 mod prefix_update;
+
+#[path = "namespace/subscribe_tracks_update.rs"]
+mod subscribe_tracks_update;
 
 /// パラメータ 1 個を追加した空の `MessageParameters` を作る
 fn params_with(param_type: u64, value: MessageParameterValue) -> MessageParameters {

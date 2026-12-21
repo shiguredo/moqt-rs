@@ -387,6 +387,24 @@ pub enum SessionEvent {
         /// 要求のパラメータ (resulting PUBLISH の initial subscription parameters を含む)
         parameters: MessageParameters,
     },
+    /// peer からの REQUEST_UPDATE を適用して SUBSCRIBE_TRACKS の内容が更新された
+    ///
+    /// publisher アプリが、prefix の変化や PAUSED / TRACK_PROPERTY_FILTER の更新に
+    /// 追随して PUBLISH の送信先を判断するために発行する。prefix を運ばない
+    /// REQUEST_UPDATE でも `track_namespace` は現在の適用済み prefix になる。
+    ///
+    /// `parameters` は累積パラメータの現在値である。`TRACK_NAMESPACE_PREFIX` が残って
+    /// いる場合でも、prefix は `track_namespace` を正とする。PAUSED が現れない場合は
+    /// 既定値 0、TRACK_PROPERTY_FILTER が現れない場合はフィルタなしとして扱う。
+    /// 検証で拒否した REQUEST_UPDATE では発行しない。
+    SubscribeTracksUpdated {
+        /// 対象 SUBSCRIBE_TRACKS の Request ID
+        request_id: u64,
+        /// 適用済みの namespace prefix
+        track_namespace: TrackNamespace,
+        /// 累積パラメータの現在値
+        parameters: MessageParameters,
+    },
     /// peer から NAMESPACE を受信した (draft-ietf-moq-transport-23 §9.15)
     ///
     /// SUBSCRIBE_NAMESPACE の response stream で届く。`track_namespace` は要求の prefix と
@@ -417,6 +435,26 @@ pub enum SessionEvent {
         track_namespace: TrackNamespace,
         /// 購読を作らなかった track の名前
         track_name: Vec<u8>,
+    },
+    /// SUBSCRIBE_TRACKS が終了した
+    ///
+    /// publisher / subscriber の両方のアプリが、終了した要求へ PUBLISH を送り続けない
+    /// ようにするための通知である。`TrackSubscription` が Session 起点の終端で
+    /// `NamespaceRequestState::Terminated` に最初に遷移した時点で 1 回だけ発行する。
+    /// peer の REQUEST_ERROR / RESET_STREAM / requester 側 peer FIN / GOAWAY timeout /
+    /// Session が REQUEST_UPDATE を拒否して REQUEST_ERROR を送ったときに発行し、
+    /// アプリ自身の `forget_track_subscription` / `stop_sending` / `send_request_error`
+    /// では発行しない。
+    ///
+    /// peer の REQUEST_ERROR が原因の場合は、本イベントが `RequestErrorReceived` より先に
+    /// 届く。終了理由が必要なアプリは後続の `RequestErrorReceived` を参照すること。
+    ///
+    /// 本イベントの発行時点で request id は Session 内部で終端済みとして記録される。
+    /// アプリはイベントの直後に `forget_track_subscription` を呼んでよい。その後に peer の
+    /// FIN / RESET_STREAM が届いても、Session は既に終端した request として no-op で吸収する。
+    SubscribeTracksTerminated {
+        /// 対象 SUBSCRIBE_TRACKS の Request ID
+        request_id: u64,
     },
     /// peer からの REQUEST_OK を受信した (draft §9.3 (REQUEST_OK): PUBLISH_OK は REQUEST_OK に統一)
     ///

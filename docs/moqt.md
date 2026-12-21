@@ -211,6 +211,13 @@ draft-ietf-moq-transport-23 §4 (Namespace Discovery) の 6 種を実装する�
 - §9.5.2: `SUBSCRIBE_NAMESPACE` / `SUBSCRIBE_TRACKS` は REQUEST_UPDATE の
   `TRACK_NAMESPACE_PREFIX` で prefix を更新できる。`SUBSCRIBE_NAMESPACE` では新しい prefix に
   一致しなくなった namespace を暗黙の `NAMESPACE_DONE` として通知する
+- §9.5 (REQUEST_UPDATE) / §9.5.2 (Updating Namespace Subscriptions): `SUBSCRIBE_TRACKS` の
+  更新を適用した publisher 側では `SessionEvent::SubscribeTracksUpdated` を発行し、適用済みの
+  `track_namespace` と累積パラメータの現在値を通知する。peer の REQUEST_ERROR / RESET_STREAM /
+  requester 側 peer FIN / GOAWAY timeout / Session が REQUEST_UPDATE を拒否して REQUEST_ERROR を
+  送ったときは、publisher / subscriber の両方で `SessionEvent::SubscribeTracksTerminated` を
+  1 回だけ発行する。アプリ自身の `forget_track_subscription` / `stop_sending` /
+  `send_request_error` では発行しない
 - §8.9 (Authorization Token Compression): Alias Type REGISTER のトークンは拒否する場合も
   token cache へ登録し (MUST)、(Token Type, Token Value) の重複は alias 解決後まで含めて判定し
   `REQUEST_ERROR` の `MALFORMED_AUTH_TOKEN` でメッセージ単位に拒否する

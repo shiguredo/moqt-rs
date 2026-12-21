@@ -590,6 +590,11 @@ pub struct Session {
     /// `PROTOCOL_VIOLATION` にしないよう、終端済みの id を記録する。I/O 層が二重通知を
     /// 抑止する必要はない。
     ///
+    /// `SubscribeTracksTerminated` の発行時点でも記録する。request stream の close を待たずに
+    /// 終端を通知した後、アプリが `forget_track_subscription` を呼んだり、遅延した close が
+    /// 届いたりしても no-op で吸収するためである。`request_streams` に entry が残っている間は
+    /// 通常の close 処理が先に走る。
+    ///
     /// 記録はセッション終了まで保持するため、id 数はセッション中に終端した request 数に
     /// 比例する。`forget_*` で state を破棄した後の遅延 close も吸収できる。件数は
     /// `MAX_TRACKED_REQUEST_IDS` で抑え、上限超過時は古い id から捨てる
@@ -1711,6 +1716,22 @@ impl Session {
             // 同じ cancel の RESET_STREAM と STOP_SENDING で 2 回通知された場合は、
             // 1 回目の通知で終端済みのため no-op にする
             if self.terminated_request_streams.contains(&request_id) {
+                // PUBLISH_DONE 受信後に malformed track で終端した subscription は、
+                // subscription が存続する間、遅延 fill fetch stream を受理するために
+                // rejected_request_ids の記録を必要とする。entry がまだ生きている間は残す。
+                let keep_rejected_request_id =
+                    self.subscriptions
+                        .get(&request_id)
+                        .is_some_and(|subscription| {
+                            subscription.state == SubscriptionState::Terminated
+                                && subscription.publish_done.is_none()
+                        });
+                if !keep_rejected_request_id {
+                    self.rejected_request_ids.remove(&request_id);
+                }
+                self.local_fin_sent.remove(&request_id);
+                self.peer_fin_received.remove(&request_id);
+                self.clear_request_stream_goaway_deadline(request_id);
                 return Ok(());
             }
             // REQUEST_ERROR 拒否済み request id のクローズは通常フローであり
@@ -1743,6 +1764,10 @@ impl Session {
         // peer の RESET_STREAM は cancel であり、FIN は自側が requester のときの
         // responder 側の終端である。いずれも request を終端する。3 分岐の dispatch を
         // 1 つの `Result` に集約し、session の fail 処理を 1 箇所に保つ。
+        let track_subscription_was_terminated = self
+            .track_subscriptions
+            .get(&request_id)
+            .is_some_and(|entry| entry.state == NamespaceRequestState::Terminated);
         let reason_result = match RequestTable::from_kind(kind) {
             RequestTable::Subscription => self.close_subscription_on_stream_end(request_id, end),
             RequestTable::Fetch => self.close_fetch_on_stream_end(request_id, end),
@@ -1777,6 +1802,9 @@ impl Session {
         if matches!(end, RequestStreamEnd::Fin) && self.is_local_requester(request_id, kind) {
             self.events
                 .push_back(SessionEvent::FinishRequestStream { request_id });
+        }
+        if matches!(kind, RequestKind::SubscribeTracks) && !track_subscription_was_terminated {
+            self.emit_subscribe_tracks_terminated(request_id);
         }
         self.terminated_request_streams.insert(request_id);
         self.events.push_back(SessionEvent::RequestTerminated {
@@ -2452,6 +2480,29 @@ impl Session {
         reason: ReasonPhrase,
         error_details: ErrorDetails,
     ) -> Result<(), SessionError> {
+        self.send_request_error_inner(
+            request_id,
+            error_code,
+            retry_interval,
+            reason,
+            error_details,
+            false,
+        )
+    }
+
+    /// `send_request_error` の本体
+    ///
+    /// `notify_subscribe_tracks_terminated` が true のとき、SUBSCRIBE_TRACKS の終了通知を
+    /// REQUEST_ERROR の送信指示より後、FIN 交換による RequestTerminated より前に積む。
+    pub(super) fn send_request_error_inner(
+        &mut self,
+        request_id: u64,
+        error_code: u64,
+        retry_interval: u64,
+        reason: ReasonPhrase,
+        error_details: ErrorDetails,
+        notify_subscribe_tracks_terminated: bool,
+    ) -> Result<(), SessionError> {
         self.require_established()?;
         // ローカル専用コードが wire に流出しないよう、REQUEST_ERROR レジストリの
         // INTERNAL_ERROR に置換する
@@ -2574,6 +2625,9 @@ impl Session {
                 reliable_size: None,
                 tracking: ResetTracking::Removed,
             });
+        }
+        if notify_subscribe_tracks_terminated {
+            self.emit_subscribe_tracks_terminated(request_id);
         }
         // REQUEST_ERROR 単独が最終メッセージのときの送信方向の終端は、FETCH の自動 reset まで
         // 積んだ後に記録する。peer の FIN を受信済みならここで RequestTerminated が積まれ、

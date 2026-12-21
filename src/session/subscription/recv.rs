@@ -1190,6 +1190,17 @@ impl Session {
             )
         {
             self.respond_update_for_namespace_request(request_id);
+            if matches!(table, RequestTable::TrackSubscription) {
+                let entry = self
+                    .track_subscriptions
+                    .get(&request_id)
+                    .expect("validated SUBSCRIBE_TRACKS must exist");
+                self.events.push_back(SessionEvent::SubscribeTracksUpdated {
+                    request_id,
+                    track_namespace: entry.track_namespace.clone(),
+                    parameters: entry.parameters.clone(),
+                });
+            }
         }
         Ok(())
     }
@@ -1265,16 +1276,30 @@ impl Session {
                     .expect("request update rejection reason must be <= 1024 bytes"),
                 ErrorDetails::new(),
             ),
-            Some(RequestTable::PublishNamespace)
-            | Some(RequestTable::NamespaceSubscription)
-            | Some(RequestTable::TrackSubscription) => self.send_request_error(
-                request_id,
-                error_code,
-                0,
-                ReasonPhrase::new(reason)
-                    .expect("request update rejection reason must be <= 1024 bytes"),
-                ErrorDetails::new(),
-            ),
+            Some(RequestTable::PublishNamespace) | Some(RequestTable::NamespaceSubscription) => {
+                self.send_request_error(
+                    request_id,
+                    error_code,
+                    0,
+                    ReasonPhrase::new(reason)
+                        .expect("request update rejection reason must be <= 1024 bytes"),
+                    ErrorDetails::new(),
+                )
+            }
+            Some(RequestTable::TrackSubscription) => {
+                // Session が自動拒否した SUBSCRIBE_TRACKS の終了は、peer FIN を待たずに
+                // アプリへ通知する。アプリ自身の `send_request_error` からは通知しない。
+                self.send_request_error_inner(
+                    request_id,
+                    error_code,
+                    0,
+                    ReasonPhrase::new(reason)
+                        .expect("request update rejection reason must be <= 1024 bytes"),
+                    ErrorDetails::new(),
+                    true,
+                )?;
+                Ok(())
+            }
             Some(RequestTable::Subscription) => {
                 // 先行する未応答グループがあれば、拒否をキューへ積んで OK の後ろに回す
                 let has_pending = self

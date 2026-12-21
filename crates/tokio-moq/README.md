@@ -38,6 +38,10 @@ macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では�
 
 アプリケーションは `MoqtClient::next_event` を繰り返し呼び出す。`tokio::select!` で別の分岐が選ばれた場合も、クライアントは着手済みの制御処理を保持する。次に駆動したときに、同じ要求を再発行せず処理を続ける。定期的な `tick` または `tick_now` は、プロトコルの期限を進めるために必要である。
 
+`next_event` は SUBSCRIBE_TRACKS の更新と終了を `SubscribeTracksUpdated` /
+`SubscribeTracksTerminated` としてアプリへ配送する。更新の `track_namespace` は適用済みの
+prefix、`parameters` は累積パラメータの現在値である。
+
 別タスクの `DataPlaneHandle` が制御メッセージの送信やセッションの終了を必要とするイベントを作ると、制御ストリームから何も届いていなくても、待機中の `next_event` が処理を再開する。
 
 ## URL スキーム

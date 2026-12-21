@@ -346,6 +346,9 @@ impl Session {
                 request_id,
                 error_code: STREAM_GOING_AWAY,
             });
+            if matches!(kind, Some(RequestKind::SubscribeTracks)) {
+                self.emit_subscribe_tracks_terminated(request_id);
+            }
             if let Some(kind) = kind {
                 self.events.push_back(SessionEvent::RequestTerminated {
                     request_id,
