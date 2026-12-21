@@ -575,7 +575,7 @@ pub(super) async fn apply_reissued_subscription(
             if let Some(alias) = old_alias {
                 map.remove(&alias);
             }
-            map.insert(new_alias, kind);
+            insert_track_subscription(&mut map, new_alias, kind);
         }
         new_alias
     };
@@ -1454,7 +1454,7 @@ pub(super) async fn accept_subscribe_tracks_publish(
         let mut map = track_map
             .write()
             .expect("track_map lock must not be poisoned");
-        map.insert(alias, TrackKind::Discard);
+        insert_track_subscription(&mut map, alias, TrackKind::Discard);
         Arc::new(map.clone())
     };
     match client.send_request_ok(request.request_id).await {
@@ -1857,7 +1857,7 @@ pub(super) fn advance_migration_boundaries(state: &mut PipelineState) {
 pub(super) fn build_migrated_datagram_map(
     state: &mut PipelineState,
     resubscribed: &Resubscribed,
-) -> std::sync::Arc<HashMap<u64, TrackKind>> {
+) -> std::sync::Arc<HashMap<u64, TrackSubscription>> {
     // alias 表を移行先のものへ差し替える (alias は peer が決めるため変わる)
     let PipelineState { track_map, .. } = state;
     let mut map = track_map
@@ -1865,16 +1865,16 @@ pub(super) fn build_migrated_datagram_map(
         .expect("track_map lock must not be poisoned");
     map.clear();
     if let Some(ref sub) = resubscribed.catalog {
-        map.insert(sub.track_alias, TrackKind::Catalog);
+        insert_track_subscription(&mut map, sub.track_alias, TrackKind::Catalog);
     }
     if let Some(ref sub) = resubscribed.video {
-        map.insert(sub.track_alias, TrackKind::Video);
+        insert_track_subscription(&mut map, sub.track_alias, TrackKind::Video);
     }
     if let Some(ref sub) = resubscribed.audio {
-        map.insert(sub.track_alias, TrackKind::Audio);
+        insert_track_subscription(&mut map, sub.track_alias, TrackKind::Audio);
     }
     if let Some(ref sub) = resubscribed.sap_timeline {
-        map.insert(sub.track_alias, TrackKind::SapTimeline);
+        insert_track_subscription(&mut map, sub.track_alias, TrackKind::SapTimeline);
     }
     std::sync::Arc::new(map.clone())
 }
@@ -1885,7 +1885,7 @@ pub(super) fn build_migrated_datagram_map(
 pub(super) fn switch_to_migrated_session(
     state: &mut PipelineState,
     outcome: MigrationOutcome,
-    datagram_map: std::sync::Arc<HashMap<u64, TrackKind>>,
+    datagram_map: std::sync::Arc<HashMap<u64, TrackSubscription>>,
     new_wt_session_state: Option<tokio::sync::watch::Receiver<WtSessionState>>,
 ) {
     let MigrationOutcome {
@@ -1921,7 +1921,7 @@ pub(super) fn advance_session_generation(
     state: &mut PipelineState,
     client: &MoqtClient,
     data_plane: &DataPlaneHandle,
-    track_map: &std::sync::Arc<HashMap<u64, TrackKind>>,
+    track_map: &std::sync::Arc<HashMap<u64, TrackSubscription>>,
 ) {
     let PipelineState {
         session_generation,

@@ -43,8 +43,10 @@ using the appropriate mechanism (e.g. FIN, stream reset, or PUBLISH_DONE)" を S
     side session へ移行する。
   - 設計当時は、moq-sub も移行先 URL が現在の URL と同じときだけ現在の session で再発行していた。
     現在は `goaway_request_kind` で対象を解決し、別 URL なら side session へ移行する。
-- moq-sub は Track Alias の対応表 `track_map` (alias → TrackKind) と `media_fetch_targets` (fetch request ID →
-  TrackKind) を持ち、stream task は 1 つの `DataPlaneHandle` とこれらの表を共有する。moq-pub は両表を持たず、
+- moq-sub は Track Alias の対応表 `track_map` (alias → `TrackSubscription { id: SubscriptionId, kind: TrackKind }`) と
+  `media_fetch_targets` (fetch request ID → TrackKind) を持ち、stream task は 1 つの `DataPlaneHandle` と
+  これらの表を共有する。`SubscriptionId` は同じ役割 (TrackKind) の複数購読を区別するプロセス内で一意な
+  連番であり、session 移行をまたぐ同一性は保証しない。moq-pub は両表を持たず、
   固定 alias (`VIDEO_TRACK_ALIAS` / `AUDIO_TRACK_ALIAS`) と `PublisherSession` の request ID、`data_plane` を
   共有する。
 - `crates/tokio-moq/src/peer_harness.rs` の `goaway_migration_switches_to_the_new_session` は 2 つの
@@ -73,8 +75,8 @@ SessionHandle {
     id: SessionId,                    // example 内で一意な連番
     commands: mpsc::Sender<SessionCommand>,
     events: mpsc::Sender<(SessionId, ClientEvent)>,      // main ループが持つ 1 本の受信チャネルへ送る
-    alias_map: Arc<StdMutex<HashMap<u64, TrackKind>>>,   // この session の Track Alias 対応表
-    request_map: Arc<StdMutex<HashMap<u64, TrackKind>>>, // この session の request ID 対応表
+    alias_map: Arc<StdMutex<HashMap<u64, TrackSubscription>>>, // この session の Track Alias 対応表
+    request_map: Arc<StdMutex<HashMap<u64, TrackKind>>>,       // この session の request ID 対応表
     url: ServerUrl,
 }
 
@@ -118,7 +120,7 @@ RequestOwner {
 ### 3.3 data plane のルーティング
 
 - subscriber 側 (moq-sub): 受信 data stream の処理タスクは、起動時に
-  `(SessionId, DataPlaneHandle, Arc<Mutex<HashMap<u64, TrackKind>>>)` を受け取る。`SUBGROUP_HEADER` の Track
+  `(SessionId, DataPlaneHandle, Arc<Mutex<HashMap<u64, TrackSubscription>>>)` を受け取る。`SUBGROUP_HEADER` の Track
   Alias はその session の alias 表で解決する。alias は session ごとに独立しているためグローバルな対応表は
   持たない。`media_fetch_targets` も session ごとの表に分ける。
 - publisher 側 (moq-pub): 固定 alias と `PublisherSession` の request ID を session ごとに分離する。

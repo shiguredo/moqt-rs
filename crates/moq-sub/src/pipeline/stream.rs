@@ -493,7 +493,10 @@ pub(super) async fn handle_subgroup_stream(
     // 破棄すると Group 内の Object ID が欠けて、以降の delta を復号できなくなる
     // (次の Group のキーフレームまで復号が止まる)。
     let skip_decode = !ctx.object_mode_video.is_object_mode()
-        && ctx.track_map.get(&header.track_alias) == Some(&TrackKind::Video)
+        && ctx
+            .track_map
+            .get(&header.track_alias)
+            .is_some_and(|subscription| subscription.kind == TrackKind::Video)
         && ctx.display_backlog.load(Ordering::Relaxed) > MAX_DISPLAY_BACKLOG;
     if skip_decode && ctx.recorder.is_none() {
         tracing::debug!(
@@ -518,7 +521,10 @@ pub(super) async fn handle_subgroup_stream(
     {
         return;
     }
-    let kind = ctx.track_map.get(&header.track_alias);
+    let kind = ctx
+        .track_map
+        .get(&header.track_alias)
+        .map(|subscription| subscription.kind);
     tracing::debug!(
         "Stream #{}: alias={}, group={}, kind={kind:?}",
         ctx.stream_num,
@@ -540,10 +546,10 @@ pub(super) async fn handle_subgroup_stream(
                 .await
         }
         Some(TrackKind::Discard) => {
-            // SUBSCRIBE_TRACKS の結果として受理した購読である。Session への header 登録と
-            // stream の会計は済んでいるため、Object を読み捨てて会計だけ閉じる
+            // 再生・録画に使わない購読である。Session への header 登録と stream の会計は
+            // 済んでいるため、Object を読み捨てて会計だけ閉じる
             tracing::debug!(
-                "Stream #{}: discarding objects for a PUBLISH-originated subscription: alias={}",
+                "Stream #{}: discarding objects for a discarded subscription: alias={}",
                 ctx.stream_num,
                 header.track_alias,
             );

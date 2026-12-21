@@ -276,10 +276,10 @@ struct PipelineState {
     subscribe_video: bool,
     /// 音声トラックを購読するか
     subscribe_audio: bool,
-    /// Track Alias から track 種別を引く表
     /// 適用済みのカタログ状態 (購読で届く更新の適用に引き継ぐ)
     catalog_state: MsfCatalogReceiver,
-    track_map: std::sync::Arc<std::sync::RwLock<HashMap<u64, TrackKind>>>,
+    /// Track Alias から購読エントリを引く表
+    track_map: std::sync::Arc<std::sync::RwLock<HashMap<u64, TrackSubscription>>>,
     /// 自側が発行した FETCH の配送先
     fetch_targets: SharedFetchTargets,
     /// 再発行に使うメディア FETCH の要求内容

@@ -337,8 +337,8 @@ pub(super) fn lock_fetch_targets(
 pub(super) struct StreamTaskContext {
     /// 受信した data stream を Session へ登録するためのハンドル
     pub(super) data_plane: DataPlaneHandle,
-    /// Track Alias から track 種別を引く表 (session 移行のたびに差し替える)
-    pub(super) track_map: HashMap<u64, TrackKind>,
+    /// Track Alias から購読エントリを引く表 (session 移行のたびに差し替える)
+    pub(super) track_map: HashMap<u64, TrackSubscription>,
     /// 自側が発行した FETCH の配送先 (Request ID → 配送先)
     pub(super) fetch_targets: SharedFetchTargets,
     /// 映像の codec (catalog の値)
@@ -416,6 +416,58 @@ pub(super) fn spawn_stream_task(
     }));
 }
 
+/// 購読インスタンスを識別する ID
+///
+/// プロセス内で一意な連番とし、session 内でも当然一意である。session 移行をまたぐ
+/// 同一性は保証しない。役割は [`TrackKind`] が表し、同じ役割の複数購読を区別するために使う。
+#[derive(PartialEq, Eq, Debug, Clone, Copy, Hash)]
+pub(super) struct SubscriptionId(u64);
+
+impl SubscriptionId {
+    /// プロセス内で一意な次の ID を採番する
+    ///
+    /// session をまたいでも重複しない値にしておき、session 移行で古い購読と新しい
+    /// 購読を同じ ID として扱わないようにする。
+    fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Track Alias から引く購読エントリ
+///
+/// `id` は購読インスタンス、`kind` は役割を表す。alias は 1 つの
+/// `TrackSubscription` だけを指す (同じ alias を共有する並行購読は扱わない)。
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub(super) struct TrackSubscription {
+    /// 購読インスタンスの ID
+    pub(super) id: SubscriptionId,
+    /// 購読の役割
+    pub(super) kind: TrackKind,
+}
+
+impl TrackSubscription {
+    /// 役割から新しい購読エントリを作る
+    fn new(kind: TrackKind) -> Self {
+        Self {
+            id: SubscriptionId::next(),
+            kind,
+        }
+    }
+}
+
+/// Track Alias の購読エントリを登録し、採番した ID を返す
+pub(super) fn insert_track_subscription(
+    track_map: &mut HashMap<u64, TrackSubscription>,
+    alias: u64,
+    kind: TrackKind,
+) -> SubscriptionId {
+    let subscription = TrackSubscription::new(kind);
+    let id = subscription.id;
+    track_map.insert(alias, subscription);
+    id
+}
+
 /// トラック種別 (data stream 処理で使用)
 #[derive(PartialEq, Eq, Debug, Clone, Copy, Hash)]
 pub(super) enum TrackKind {
@@ -435,11 +487,11 @@ pub(super) enum TrackKind {
     /// [`SapTimelineState`] へ適用する。SAP timeline の終了は映像 / 音声の再生終了を意味
     /// しないため、`all_media_tracks_ended` の判定には含めない。
     SapTimeline,
-    /// SUBSCRIBE_TRACKS の結果として受理した PUBLISH の購読
+    /// 再生・録画に使わない購読
     ///
-    /// この example は catalog が示す映像・音声だけを再生するため、namespace prefix の
-    /// 購読で増えた track の Object は再生・録画に使わない。alias の解決と stream の会計は
-    /// Session に任せ、受信した Object は読み捨てる。
+    /// SUBSCRIBE_TRACKS の結果として受理した PUBLISH 購読と、初期化データを解決できなかった
+    /// SUBSCRIBE 購読、`MSF_COMPRESSION` が不正な SUBSCRIBE 由来 SAP Type timeline 購読で使う。
+    /// いずれも alias の解決と stream の会計は Session に任せ、受信した Object は読み捨てる。
     Discard,
 }
 
@@ -732,7 +784,7 @@ impl LastReceivedLocations {
             TrackKind::Video => self.video,
             TrackKind::Audio => self.audio,
             TrackKind::SapTimeline => self.sap_timeline,
-            // SUBSCRIBE_TRACKS 由来の購読は再開位置を使わない
+            // 再生・録画に使わない Discard の購読は再開位置を使わない
             TrackKind::Discard => None,
         }
     }

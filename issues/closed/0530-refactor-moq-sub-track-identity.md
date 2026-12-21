@@ -1,7 +1,7 @@
 # moq-sub に購読識別子を導入し track_map を購読単位にする
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 
@@ -44,8 +44,8 @@ moq-sub が SUBSCRIBE_TRACKS 由来の PUBLISH 購読を再生・録画へ流す
 - `TrackKind` は役割 (Video / Audio / Catalog / SapTimeline / Discard) として残す。
   `TrackKind::Discard` はキャンセルした SUBSCRIBE 購読と PUBLISH 購読の両方で役割として
   使い続ける。
-- `SubscriptionId` を新設する。値は session 内で一意な連番とし、session 移行をまたぐ同一性は
-  持たない。購読の同一性を session をまたいで保つ必要がある処理は、従来どおり役割と
+- `SubscriptionId` を新設する。値はプロセス内で一意な連番とし (session 内でも当然一意)、
+  session 移行をまたぐ同一性は持たない。購読の同一性を session をまたいで保つ必要がある処理は、従来どおり役割と
   Request ID / alias の対応で扱う。
 - `track_map` の値は `TrackSubscription { id: SubscriptionId, kind: TrackKind }` とする。
   alias から `TrackSubscription` を引き、同じ役割の複数購読を `id` で区別する。
@@ -94,3 +94,24 @@ moq-sub が SUBSCRIBE_TRACKS 由来の PUBLISH 購読を再生・録画へ流す
 - 役割単位の状態 (`permanently_ended_tracks` / `LastReceivedLocations` /
   `ResubscribePlan` / `migration_pending_tracks`) の購読単位化。
 - SUBSCRIBE の 1 役割 1 購読の単一スロットの複数化。
+
+## 解決方法
+
+- `SubscriptionId` と `TrackSubscription { id, kind }` を追加し、`track_map` を
+  `HashMap<u64, TrackSubscription>` に変更した。`SubscriptionId` はプロセス内で一意な連番
+  (`AtomicU64`) とし、session 内でも一意で、session 移行をまたぐ同一性は保証しない。
+  `insert_track_subscription` で採番と登録を 1 箇所にまとめ、すべての登録経路
+  (catalog / 映像 / 音声 / SAP Type timeline / PUBLISH 受理 / キャンセル済み SUBSCRIBE /
+  再発行 / 移行後の再構築) が同じ処理を通るようにした。
+- `stream.rs` の alias 解決、`media.rs` の datagram 判定、`datagram.rs` の受信タスク、
+  `events.rs` の移行・再発行処理を `TrackSubscription.kind` 参照へ更新した。
+  `track_map` の clone / Arc 共有では `TrackSubscription` の ID を保持する。
+- `TrackKind::Discard` の doc を、PUBLISH 購読・初期化データを解決できなかった SUBSCRIBE 購読・
+  `MSF_COMPRESSION` が不正な SUBSCRIBE 由来 SAP Type timeline 購読を含む「再生・録画に使わない
+  購読」へ更新し、コメントとログも中立化した。
+- `track_map` のフィールド doc を「Track Alias から購読エントリを引く表」へ更新し、
+  `docs/multi-session-request-migration.md` の `track_map` / `alias_map` の型と `SubscriptionId` の
+  一意性スコープを実装に合わせた。
+- 同じ役割・別 alias の購読が別 `SubscriptionId` になる単体テストを追加した。`Discard` 同士の
+  2 購読が別 ID になることも確認する。既存の SUBSCRIBE 再生・終了判定・GOAWAY 移行のテストは
+  型変更に合わせて更新し、検証内容は変えていない。

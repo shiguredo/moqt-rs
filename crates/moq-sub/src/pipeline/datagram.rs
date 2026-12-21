@@ -13,8 +13,8 @@ pub(super) struct DatagramSession {
     pub(super) handle: transport::StreamHandle,
     /// datagram を Session へ登録するための handle
     pub(super) data_plane: DataPlaneHandle,
-    /// Track Alias から track 種別を引く表 (session ごとに変わる)
-    pub(super) track_map: std::sync::Arc<HashMap<u64, TrackKind>>,
+    /// Track Alias から購読エントリを引く表 (session ごとに変わる)
+    pub(super) track_map: std::sync::Arc<HashMap<u64, TrackSubscription>>,
     /// この session の世代 (Audio Config の検証状態の判定に使う)
     pub(super) generation: u64,
 }

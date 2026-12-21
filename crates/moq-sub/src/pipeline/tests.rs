@@ -2859,7 +2859,7 @@ async fn audio_datagram_object_is_decoded_into_a_frame() {
 
     // 購読では audio track の alias が Audio として登録される
     let mut track_map = HashMap::new();
-    track_map.insert(AUDIO_ALIAS, TrackKind::Audio);
+    insert_track_subscription(&mut track_map, AUDIO_ALIAS, TrackKind::Audio);
     let DatagramAction::DeliverAudio { datagram, payload } =
         plan_datagram(&raw, &track_map, None, None, false)
     else {
@@ -2954,7 +2954,7 @@ fn plan_datagram_ignores_objects_without_media() {
     const AUDIO_ALIAS: u64 = 7;
 
     let mut track_map = HashMap::new();
-    track_map.insert(AUDIO_ALIAS, TrackKind::Audio);
+    insert_track_subscription(&mut track_map, AUDIO_ALIAS, TrackKind::Audio);
 
     // Object Status のみ (payload なし) の Object
     let status_only = object_datagram_wire(AUDIO_ALIAS, 0, 0, None, &[], Some(0x0));
@@ -2986,8 +2986,8 @@ fn plan_datagram_ignores_objects_without_media() {
 #[test]
 fn plan_datagram_reports_tracks_this_subscriber_does_not_handle() {
     let mut track_map = HashMap::new();
-    track_map.insert(1, TrackKind::Video);
-    track_map.insert(2, TrackKind::Catalog);
+    insert_track_subscription(&mut track_map, 1, TrackKind::Video);
+    insert_track_subscription(&mut track_map, 2, TrackKind::Catalog);
 
     let properties = audio_loc_properties(960, 48_000, None);
     for alias in [1u64, 2u64] {
@@ -4357,7 +4357,7 @@ fn audio_object_location_comes_from_each_paths_group_and_object_id() {
         None,
     );
     let mut track_map = HashMap::new();
-    track_map.insert(AUDIO_ALIAS, TrackKind::Audio);
+    insert_track_subscription(&mut track_map, AUDIO_ALIAS, TrackKind::Audio);
     let DatagramAction::DeliverAudio { datagram, .. } =
         plan_datagram(&raw, &track_map, None, None, false)
     else {
@@ -6498,7 +6498,7 @@ mod locmaf_delivery_tests {
     fn locmaf_datagrams_are_rejected() {
         let raw = super::object_datagram_wire(42, 1, 0, None, b"payload", None);
         let mut track_map = HashMap::new();
-        track_map.insert(42, TrackKind::Audio);
+        insert_track_subscription(&mut track_map, 42, TrackKind::Audio);
         assert!(
             matches!(
                 plan_datagram(&raw, &track_map, None, Some(MsfPackaging::Locmaf), false),
@@ -6517,7 +6517,7 @@ mod locmaf_delivery_tests {
 
         let raw = super::object_datagram_wire(7, 1, 0, None, b"payload", None);
         let mut track_map = HashMap::new();
-        track_map.insert(7, TrackKind::Video);
+        insert_track_subscription(&mut track_map, 7, TrackKind::Video);
         assert!(
             matches!(
                 plan_datagram(&raw, &track_map, Some(MsfPackaging::Locmaf), None, false),
@@ -6537,7 +6537,7 @@ mod locmaf_delivery_tests {
     fn cmaf_audio_datagrams_are_delivered_to_the_cmaf_parser() {
         let raw = super::object_datagram_wire(42, 1, 0, None, b"payload", None);
         let mut track_map = HashMap::new();
-        track_map.insert(42, TrackKind::Audio);
+        insert_track_subscription(&mut track_map, 42, TrackKind::Audio);
         assert!(
             matches!(
                 plan_datagram(&raw, &track_map, None, Some(MsfPackaging::Cmaf), false),
@@ -6555,7 +6555,7 @@ mod locmaf_delivery_tests {
 
         let raw = super::object_datagram_wire(7, 1, 0, None, b"payload", None);
         let mut track_map = HashMap::new();
-        track_map.insert(7, TrackKind::Video);
+        insert_track_subscription(&mut track_map, 7, TrackKind::Video);
         assert!(
             matches!(
                 plan_datagram(&raw, &track_map, Some(MsfPackaging::Cmaf), None, false),
@@ -10245,4 +10245,27 @@ mod sap_timeline_tests {
             "失敗した適用は record を変更しないこと"
         );
     }
+}
+
+/// 同じ役割の購読でも alias が違えば別の SubscriptionId を持つこと
+#[test]
+fn track_subscriptions_same_kind_have_distinct_ids() {
+    let mut track_map = HashMap::new();
+    let video_a = insert_track_subscription(&mut track_map, 1, TrackKind::Video);
+    let video_b = insert_track_subscription(&mut track_map, 2, TrackKind::Video);
+    let discard_a = insert_track_subscription(&mut track_map, 3, TrackKind::Discard);
+    let discard_b = insert_track_subscription(&mut track_map, 4, TrackKind::Discard);
+    assert_ne!(
+        video_a, video_b,
+        "同じ映像役割でも購読ごとに別 ID であること"
+    );
+    assert_ne!(
+        discard_a, discard_b,
+        "同じ Discard 役割の別 alias が別 ID であること"
+    );
+    assert_eq!(track_map[&1].id, video_a);
+    assert_eq!(track_map[&2].id, video_b);
+    assert_eq!(track_map[&3].id, discard_a);
+    assert_eq!(track_map[&4].id, discard_b);
+    assert_eq!(track_map[&3].kind, TrackKind::Discard);
 }

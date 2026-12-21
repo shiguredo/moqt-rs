@@ -2421,7 +2421,7 @@ pub(super) enum DatagramAction<'a> {
 /// 音声を cmaf の前段へ流す。
 pub(super) fn plan_datagram<'a>(
     raw: &'a [u8],
-    track_map: &HashMap<u64, TrackKind>,
+    track_map: &HashMap<u64, TrackSubscription>,
     video_packaging: Option<MsfPackaging>,
     audio_packaging: Option<MsfPackaging>,
     audio_object_mode: bool,
@@ -2436,7 +2436,10 @@ pub(super) fn plan_datagram<'a>(
     if datagram.status.is_some() {
         return DatagramAction::Ignore;
     }
-    match track_map.get(&datagram.track_alias) {
+    match track_map
+        .get(&datagram.track_alias)
+        .map(|subscription| subscription.kind)
+    {
         Some(TrackKind::Audio) if matches!(audio_packaging, Some(MsfPackaging::Locmaf)) => {
             DatagramAction::Locmaf {
                 track_alias: datagram.track_alias,
@@ -2469,7 +2472,7 @@ pub(super) fn plan_datagram<'a>(
         // SAP Type timeline の Object は Subgroup stream で届くものとして扱い、
         // datagram は使わない
         Some(TrackKind::SapTimeline) => DatagramAction::Ignore,
-        // SUBSCRIBE_TRACKS 由来の購読は再生・録画に使わない
+        // 再生・録画に使わない購読は datagram を無視する
         Some(TrackKind::Discard) => DatagramAction::Ignore,
         // 未知の alias は Session が Accepted にしないため到達しない
         None => DatagramAction::Ignore,

@@ -493,8 +493,8 @@ pub(super) struct SubscribeVideoContext<'a> {
     pub(super) clear_keys: &'a [ClearKey],
     /// パイプラインの設定
     pub(super) config: &'a Config,
-    /// Track Alias から track 種別を引く表
-    pub(super) track_map: &'a mut HashMap<u64, TrackKind>,
+    /// Track Alias から購読エントリを引く表
+    pub(super) track_map: &'a mut HashMap<u64, TrackSubscription>,
     /// 現在受信前提の購読の request id
     pub(super) active_requests: &'a mut HashSet<u64>,
     /// 自側が発行した FETCH の配送先
@@ -522,12 +522,12 @@ pub(super) struct SubscribeVideoContext<'a> {
 /// しなかった track は、平文として配送経路へ流さない。
 async fn cancel_unusable_subscription(
     client: &mut MoqtClient,
-    track_map: &mut HashMap<u64, TrackKind>,
+    track_map: &mut HashMap<u64, TrackSubscription>,
     track_alias: u64,
     request_id: u64,
     track_name: &str,
 ) {
-    track_map.insert(track_alias, TrackKind::Discard);
+    insert_track_subscription(track_map, track_alias, TrackKind::Discard);
     if let Err(e) = client.stop_sending(request_id).await {
         tracing::warn!(
             "Failed to cancel a media subscription after rejecting its initialization data: track={:?}, request_id={}, {e}",
@@ -714,7 +714,7 @@ pub(super) async fn subscribe_video_track(
         video_sub.track_alias,
         video_sub.request_id,
     );
-    track_map.insert(video_sub.track_alias, TrackKind::Video);
+    insert_track_subscription(track_map, video_sub.track_alias, TrackKind::Video);
     *video_alias = Some(video_sub.track_alias);
     *video_request_id = Some(video_sub.request_id);
     active_requests.insert(video_sub.request_id);
@@ -796,8 +796,8 @@ pub(super) struct SubscribeAudioContext<'a> {
     pub(super) clear_keys: &'a [ClearKey],
     /// パイプラインの設定
     pub(super) config: &'a Config,
-    /// Track Alias から track 種別を引く表
-    pub(super) track_map: &'a mut HashMap<u64, TrackKind>,
+    /// Track Alias から購読エントリを引く表
+    pub(super) track_map: &'a mut HashMap<u64, TrackSubscription>,
     /// 現在受信前提の購読の request id
     pub(super) active_requests: &'a mut HashSet<u64>,
     /// 音声購読の request id
@@ -917,7 +917,7 @@ pub(super) async fn subscribe_audio_track(
         audio_sub.track_alias,
         audio_sub.request_id,
     );
-    track_map.insert(audio_sub.track_alias, TrackKind::Audio);
+    insert_track_subscription(track_map, audio_sub.track_alias, TrackKind::Audio);
     *audio_alias = Some(audio_sub.track_alias);
     *audio_request_id = Some(audio_sub.request_id);
     active_requests.insert(audio_sub.request_id);
@@ -1204,8 +1204,8 @@ pub(super) struct ChannelSetupInputs<'a> {
     pub(super) data_plane: &'a DataPlaneHandle,
     /// 生成するタスクのメトリクスを収集する monitor
     pub(super) task_monitor: &'a tokio_metrics::TaskMonitor,
-    /// Track Alias から track 種別を引く表 (Arc で共有する前のもの)
-    pub(super) track_map: HashMap<u64, TrackKind>,
+    /// Track Alias から購読エントリを引く表 (Arc で共有する前のもの)
+    pub(super) track_map: HashMap<u64, TrackSubscription>,
     /// デコード済み音声フレームの送り先
     pub(super) audio_tx: &'a AudioFrameSender,
     /// 購読で共有する音声デコーダ
@@ -1242,8 +1242,8 @@ pub(super) struct StreamChannels {
     pub(super) audio_delivery_order: std::sync::Arc<std::sync::Mutex<AudioDeliveryOrder>>,
     /// 映像の購読境界と送出順の判定
     pub(super) video_delivery_order: std::sync::Arc<std::sync::Mutex<VideoDeliveryOrder>>,
-    /// Track Alias から track 種別を引く表
-    pub(super) track_map: std::sync::Arc<std::sync::RwLock<HashMap<u64, TrackKind>>>,
+    /// Track Alias から購読エントリを引く表
+    pub(super) track_map: std::sync::Arc<std::sync::RwLock<HashMap<u64, TrackSubscription>>>,
     /// パイプライン開始時刻
     pub(super) start: Instant,
     /// 100 ms 周期の tick
@@ -1330,8 +1330,8 @@ pub(super) struct StreamLoopState {
     pub(super) session_generation: u64,
     /// Audio Config の処理を試みた session の世代
     pub(super) audio_config_validated_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Track Alias から track 種別を引く表
-    pub(super) track_map: std::sync::Arc<std::sync::RwLock<HashMap<u64, TrackKind>>>,
+    /// Track Alias から購読エントリを引く表
+    pub(super) track_map: std::sync::Arc<std::sync::RwLock<HashMap<u64, TrackSubscription>>>,
     /// パイプライン開始時刻
     pub(super) start: Instant,
     /// 100 ms 周期の tick
@@ -1500,13 +1500,13 @@ pub(super) fn prepare_delivery_state(inputs: &ChannelSetupInputs<'_>) -> StreamD
 }
 
 /// データストリーム受信ループの実行状態とチャネルを用意する
-pub(super) fn prepare_loop_state(track_map: &HashMap<u64, TrackKind>) -> StreamLoopState {
+pub(super) fn prepare_loop_state(track_map: &HashMap<u64, TrackSubscription>) -> StreamLoopState {
     let session_generation: u64 = 1;
     let audio_config_validated_generation =
         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // 移行 (GOAWAY) では peer が決める track alias が変わりうるため、書き換え可能にする。
     // 読み出しは短い区間に限り、await をまたいでロックを保持しない
-    let track_map: Arc<std::sync::RwLock<HashMap<u64, TrackKind>>> =
+    let track_map: Arc<std::sync::RwLock<HashMap<u64, TrackSubscription>>> =
         Arc::new(std::sync::RwLock::new(track_map.clone()));
 
     // 7. データストリーム受信ループ
@@ -1732,8 +1732,8 @@ pub(super) fn prepare_migration_state(client: &MoqtClient) -> StreamMigrationSta
 }
 /// 映像・音声の購読で更新する状態
 pub(super) struct MediaSubscriptionState {
-    /// Track Alias から track 種別を引く表
-    pub(super) track_map: HashMap<u64, TrackKind>,
+    /// Track Alias から購読エントリを引く表
+    pub(super) track_map: HashMap<u64, TrackSubscription>,
     /// 自側が発行した FETCH の配送先
     pub(super) fetch_targets: SharedFetchTargets,
     /// 再発行に使うメディア FETCH の要求内容
@@ -1857,9 +1857,13 @@ pub(super) async fn prepare_runtime(
 
 /// 映像・音声の購読で更新する状態を初期化する
 pub(super) fn prepare_media_state(session: &CatalogSession) -> MediaSubscriptionState {
-    let mut track_map: HashMap<u64, TrackKind> = HashMap::new();
+    let mut track_map: HashMap<u64, TrackSubscription> = HashMap::new();
     // カタログの購読は TrackKind::Catalog として登録し、届いた Object は main ループが適用する
-    track_map.insert(session.catalog_sub.track_alias, TrackKind::Catalog);
+    insert_track_subscription(
+        &mut track_map,
+        session.catalog_sub.track_alias,
+        TrackKind::Catalog,
+    );
     // 自側が発行した FETCH (映像と catalog の fill) の対応表 (Request ID → 配送先)。
     // 応答 Object は通常の再生経路へ流すが、どの track の応答かは FETCH 応答 stream の
     // FETCH_HEADER が運ぶ Request ID でしか分からないため、ここで記録する。
@@ -2085,8 +2089,8 @@ struct SubscribeSapTimelineContext<'a> {
     info: &'a SapTimelineInfo,
     /// パイプラインの設定
     config: &'a Config,
-    /// Track Alias から track 種別を引く表
-    track_map: &'a mut HashMap<u64, TrackKind>,
+    /// Track Alias から購読エントリを引く表
+    track_map: &'a mut HashMap<u64, TrackSubscription>,
     /// 現在受信前提の購読の request id
     active_requests: &'a mut HashSet<u64>,
     /// SAP Type timeline 購読の request id
@@ -2143,7 +2147,7 @@ async fn subscribe_sap_timeline_track(context: SubscribeSapTimelineContext<'_>) 
                 "Not subscribing to the SAP type timeline track {:?}: its MSF_COMPRESSION track property is invalid: {e}",
                 info.track_name
             );
-            track_map.insert(sub.track_alias, TrackKind::Discard);
+            insert_track_subscription(track_map, sub.track_alias, TrackKind::Discard);
             if let Err(e) = client.stop_sending(sub.request_id).await {
                 tracing::warn!(
                     "Failed to cancel the SAP type timeline subscription: track={:?}, request_id={}, {e}",
@@ -2156,7 +2160,7 @@ async fn subscribe_sap_timeline_track(context: SubscribeSapTimelineContext<'_>) 
     };
     *request_id = Some(sub.request_id);
     *alias = Some(sub.track_alias);
-    track_map.insert(sub.track_alias, TrackKind::SapTimeline);
+    insert_track_subscription(track_map, sub.track_alias, TrackKind::SapTimeline);
     active_requests.insert(sub.request_id);
     state
         .lock()

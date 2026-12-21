@@ -1146,7 +1146,7 @@ pub(super) async fn drain_failed_side_session_commands(
 /// side session で再発行した要求を反映する状態
 pub(super) struct SideSessionReissueState<'a> {
     /// 再発行した購読の Track Alias を足す表
-    pub(super) track_map: &'a mut HashMap<u64, TrackKind>,
+    pub(super) track_map: &'a mut HashMap<u64, TrackSubscription>,
     /// 再発行した購読の Request ID を足す表
     pub(super) subscription_requests: &'a mut HashMap<u64, TrackKind>,
     /// 再発行に伴う FETCH の配送先
@@ -1214,9 +1214,7 @@ pub(super) async fn reissue_on_side_session(
             };
             // 再発行した購読の Track Alias は peer が決めるため、受信中の stream と以後の
             // data stream の両方で解決できるよう、この side session の表へ足す
-            state
-                .track_map
-                .insert(reissued.subscription.track_alias, *kind);
+            insert_track_subscription(state.track_map, reissued.subscription.track_alias, *kind);
             state
                 .subscription_requests
                 .insert(reissued.subscription.request_id, *kind);
@@ -1397,7 +1395,7 @@ pub(super) async fn run_side_session(
     //
     // 移行した購読の Track Alias は peer が決めるため、再発行のたびにこの表へ足す。
     // stream task は spawn した時点の表を複製して使う (main ループと同じ)。
-    let mut track_map: HashMap<u64, TrackKind> = HashMap::new();
+    let mut track_map: HashMap<u64, TrackSubscription> = HashMap::new();
     // 移行した購読の Request ID → track 種別。side session で観測した PUBLISH_DONE などを
     // main ループの track に結び付ける
     let mut subscription_requests: HashMap<u64, TrackKind> = HashMap::new();
