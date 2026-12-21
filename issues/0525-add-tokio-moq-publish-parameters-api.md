@@ -3,7 +3,7 @@
 - Created: 2026-12-21
 - Completed: {YYYY-MM-DD}
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-21
 
 ## 目的
 
@@ -15,34 +15,72 @@ moq-pub が SUBSCRIBE_TRACKS の結果として PUBLISH を送るとき、`SUBSC
 ## 現状
 
 - `crates/tokio-moq/src/moqt_client.rs` の `MoqtClient::publish_track` は
-  `MessageParameters` を引数に取らず、内部で空の `MessageParameters` を渡す。
+  `MessageParameters` を引数に取らず、`with_auth_parameters(MessageParameters::new(),
+  &self.auth_tokens)` を `Session::send_publish` に渡す。`with_auth_parameters` の doc は、
+  PUBLISH / SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN をこの単一経路で
+  付与し、送信経路を追加するときも本関数を通すことを求めている。
   `docs/missing-features.md` の 5.2 に同じ制約が記載されている。
 - `src/session/subscription/send.rs` の `Session::send_publish` は任意の
-  `MessageParameters` を受け付け、`SUBSCRIBE_TRACKS_ID` の検証も行う。
-- `MoqtClient::send_publish_skipped` はあるが、PUBLISH を応答待ちなしで送る API と、
-  その PUBLISH_OK / REQUEST_ERROR をアプリが観測する経路がない。
-  `SessionEvent::RequestOkReceived` はアプリへ配送されない。
+  `MessageParameters` を受け付け、`PUBLISH_ALLOWED_PARAMS` のスコープ検証を行う。
+  `SUBSCRIBE_TRACKS_ID` は自動付与しない。対応する自側 Publisher の `TrackSubscription`
+  がある場合、`Session::send_publish` は
+  `MessageParameters::resulting_publish_parameters` で初期購読パラメータを導出して
+  呼び出し側が渡したパラメータへマージし (呼び出し側の明示値が優先)、
+  `Session::validate_outgoing_subscribe_tracks_publish` と
+  `Session::record_outgoing_subscribe_tracks_publish` で prefix 一致・PUBLISH_SKIPPED 後の
+  PUBLISH・重複 PUBLISH・TRACK_PROPERTY_FILTER を検証する。対応要求が無い場合は
+  スコープ検証などだけであり、要求の照合はアプリの責務である。
+- `MoqtClient::send_publish_skipped` はあるが、PUBLISH を応答待ちなしで送る API がない。
+  PUBLISH_OK をアプリが観測する経路もない (`SessionEvent::RequestOkReceived` は
+  `is_notable_event` に含まれず、`SessionDriver::drain_events` で配送対象外にされる)。
+  REQUEST_ERROR は `SessionEvent::RequestErrorReceived` として `next_event` に配送済みである。
 - `MoqtClient::publish_track` は送信後に `wait_subscription_resolved` で応答を待つ。
 
 ## 設計方針
 
 - 既存の `MoqtClient::publish_track` は残し、`MessageParameters` を取る
   `publish_track_with_parameters` と、応答を待たずに送る `send_publish_track` を追加する。
-- `send_publish_track` は request id を返し、PUBLISH_OK / REQUEST_ERROR をアプリが
-  `next_event` で観測できるようにする。他の request の応答と区別できるよう、request id と
-  要求種別を持たせるか、専用のイベントを追加する。
-- `SUBSCRIBE_TRACKS_ID` の付与と検証は core の `Session::send_publish` に任せる。
-  tokio-moq は呼び出し側が渡したパラメータをそのまま渡す。
-- 既存の `publish_track` の呼び出し側と挙動は変えない。
+  どちらも `MessageParameters` と `TrackProperties` を引数に取る。
+- `publish_track_with_parameters` は `Session::send_publish` の後に `drain_events` を呼び、
+  `wait_subscription_resolved` で PUBLISH_OK / REQUEST_ERROR を待って request id を返す。
+- `send_publish_track` は `pub async fn ... -> Result<u64>` とし、`Session::send_publish` の
+  後に `drain_events().await?` を呼んで PUBLISH の送信を完了させ、request id を返す。
+  `wait_subscription_resolved` は呼ばない。
+- 2 つの新 API は `publish_track` と同じく
+  `with_auth_parameters(parameters, &self.auth_tokens)` を通して AUTHORIZATION_TOKEN を
+  付与する。呼び出し側が渡した `SUBSCRIBE_TRACKS_ID` とその他のパラメータは tokio-moq で
+  追加・変更せず core に渡す。
+- `SUBSCRIBE_TRACKS_ID` は呼び出し側が `MessageParameters` に載せる。core は前記のとおり
+  `SUBSCRIBE_TRACKS_ID` を自動付与せず、対応する自側 Publisher の `TrackSubscription` が
+  ある場合に初期購読パラメータのマージと検証を行う。対応要求が無い場合の要求の照合は
+  アプリの責務である。tokio-moq は core のマージ結果をそのまま送信する。
+- PUBLISH_OK の配送は、既存の同期 API の `next_event` に `RequestOkReceived` が増えないよう、
+  `send_publish_track` で送った request id だけを対象にする。tokio-moq は送信済みの
+  request id を保持し、`SessionEvent::RequestOkReceived` のうち対象の request id だけを
+  `notable_events` に積む。対象の request id の PUBLISH_OK は、その request id で最初に
+  受信した `RequestOkReceived` であり、同じ request id の REQUEST_UPDATE_OK は
+  `request_kind` でも区別できないため受信順で判断する。REQUEST_ERROR は既存の
+  `RequestErrorReceived` の配送をそのまま使う。
+- 既存の `publish_track` の送信内容、戻り値、`next_event` に届くイベントは変えない。
+  `send_publish_skipped` も変えない。
 
 ## 完了条件
 
 - `publish_track_with_parameters` で `SUBSCRIBE_TRACKS_ID` 付きの PUBLISH を送信し、
   PUBLISH_OK / REQUEST_ERROR を待てること。
-- `send_publish_track` で応答を待たずに PUBLISH を送信し、request id を取得できること。
-- `send_publish_track` の PUBLISH_OK / REQUEST_ERROR をアプリが観測できること。
-- 既存の `publish_track` と `send_publish_skipped` の挙動が非退行であること。
-- 上記の単体テストと doc の更新があること。
+- `send_publish_track` で `SUBSCRIBE_TRACKS_ID` 付きの PUBLISH を応答待ちなしで送信し、
+  request id を取得できること。`send_publish_track` の戻り直後、PUBLISH_OK を待たずに
+  PUBLISH が wire へ出ていること。
+- `send_publish_track` の PUBLISH_OK を `next_event` の `RequestOkReceived` で観測でき、
+  REQUEST_ERROR を既存の `RequestErrorReceived` で観測できること。
+- `send_publish_track` 以外で送った request の `RequestOkReceived` は、従来どおり
+  `next_event` に配送されないこと。
+- 既存の `publish_track` と `send_publish_skipped` の送信内容・戻り値・イベント列が
+  非退行であること。
+- `docs/missing-features.md` §5.2、`crates/tokio-moq/README.md` の `MoqtClient` API 一覧、
+  `MoqtClient::publish_track` / 新 API / `MoqtClient::next_event` の rustdoc を実装に合わせて
+  更新すること (0515 は実装に伴うドキュメント更新を扱わないため、本 issue で更新する)。
+- 上記の単体テストがあること。
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、
   `cargo fmt --all -- --check` が通ること。
 
