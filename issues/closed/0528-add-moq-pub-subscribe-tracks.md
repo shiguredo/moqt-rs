@@ -1,7 +1,7 @@
 # moq-pub に SUBSCRIBE_TRACKS の受理と PUBLISH / PUBLISH_SKIPPED の送信を追加する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 - Deps-Closed: 0525, 0527
@@ -111,3 +111,36 @@ PUBLISH を返せるようにする。devtools publisher と同じ publisher 側
   `MAX_FILTER_RANGES` を SETUP で宣言していないため、core はフィルタ付き要求を
   `INVALID_FILTER` で拒否する。フィルタ対応は `MAX_FILTER_RANGES` の広告と合わせて別 issue で
   扱う。
+
+## 解決方法
+
+- `handle_publisher_session_event` に `SubscribeTracksReceived` の処理を追加した。要求の prefix が
+  `config.namespace` の先頭フィールド列と一致するときだけ `REQUEST_OK` を返し、不一致は
+  `DOES_NOT_EXIST` で拒否する。0 フィールドの prefix は全 published track を対象にする。
+  `serve_peer_request` の `SubscribeTracks` は応答せず、core が自動拒否した要求に追加応答しない。
+- 受理した要求の request id / prefix / parameters を保持し、映像 / 音声 / SAP Type timeline /
+  catalog のうち現在 publish している track へ `SUBSCRIBE_TRACKS_ID` と購読ごとの新しい Track
+  Alias を載せた PUBLISH を送る。`resulting_publish_parameters` で initial subscription
+  parameters を引き継ぎ、要求ごとに送信済み / skipped を記録して二重送信を防ぐ。
+- 派生 PUBLISH は `PUBLISH_OK` (`RequestOkReceived` の `RequestKind::Publish`) まで
+  `pending_publishes` に置き、`peer_subscriptions` へ追加しない。`REQUEST_ERROR` では pending を
+  破棄し、確立済みの購読は writer を閉じて終端する。request stream の FIN / RESET_STREAM による
+  `RequestTerminated` でも同様に終端し、配送 timeout の `ResetDataStream` (`Retained`) では購読を
+  終端しない。
+- `Session::send_publish` の記録前検証で失敗した場合 (`SendPublishTrackError::SendRequest`) だけ
+  `PUBLISH_SKIPPED` を送る。Track Namespace Suffix は `config.namespace` から要求 prefix を除いた
+  残りとし、記録後の `drain_events` 失敗 (`Transport`) では送らない。
+- 派生 catalog 購読は `PUBLISH_OK` を受けた時点で現在のカタログ Object を新しい Group で
+  送り直す。session 移行時は pending の派生 PUBLISH に PUBLISH_DONE を送り、要求状態を破棄する。
+  通常終了時も pending の派生 PUBLISH に PUBLISH_DONE を送る。
+- `tokio-moq` の `next_event` が peer の FIN / RESET_STREAM による SUBSCRIBE / PUBLISH の
+  `RequestTerminated` を配送するようにし、moq-pub が購読を終端できるようにした。FETCH と
+  自側 cancel の終端は配送しない。`crates/tokio-moq/README.md` を更新した。
+- 音声の Audio Config は PUBLISH 側の `audio_config_sent` ではなく購読ごとの
+  `audio_config_sent` で制御するようにし、派生音声 PUBLISH の最初の Object にも載せる。
+- `docs/missing-features.md` §5.7 と `crates/moq-pub/README.md` に SUBSCRIBE_TRACKS の受理と
+  派生 PUBLISH の扱いを追記した。
+- テストを追加した。空 prefix の受理、PUBLISH_OK 待ちと PUBLISH_OK 後の映像 / カタログ配信、
+  音声の Audio Config、SAP Type timeline、prefix 不一致の拒否、core 自動拒否時の追加応答なし、
+  派生 PUBLISH の REQUEST_ERROR、request stream 終端、記録前失敗の PUBLISH_SKIPPED と suffix、
+  停止時と移行時の pending PUBLISH_DONE、移行時の namespace request id 差し替えを確認する。

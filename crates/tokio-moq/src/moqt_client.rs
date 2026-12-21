@@ -28,7 +28,7 @@ use shiguredo_moqt::session::pending_fetch_headers::{
 };
 use shiguredo_moqt::session::types::{
     DatagramAcceptance, FetchHeaderAcceptance, FetchState, NamespaceRequestState,
-    RecvDataStreamError, RecvRequestError, SendRequestError, SubscriptionState,
+    RecvDataStreamError, RecvRequestError, RequestKind, SendRequestError, SubscriptionState,
     TrackDataAcceptance,
 };
 use shiguredo_moqt::stream::decoder::DecodedFetchEntry;
@@ -1412,9 +1412,18 @@ fn is_notable_event(event: &SessionEvent) -> bool {
             // Malformed Track の検出による request の cancel は、draft §12.1 がアプリへの
             // エラー通知を SHOULD とする終端である。Session は該当 Track の購読と FETCH を
             // cancel 済みであり、アプリが後始末や再購読を判断できるよう配送する。
-            // その他の終端理由 (FIN / RESET_STREAM / 自側 cancel など) は従来どおり配送しない
+            // 自側 cancel など、アプリが後始末する必要のない終端理由は配送しない
             | SessionEvent::RequestTerminated {
                 reason: TerminationReason::MalformedTrack { .. },
+                ..
+            }
+            // peer が request stream を FIN / RESET_STREAM で終端した場合、購読者側の
+            // アプリは当該購読を終端して後始末する必要がある (draft-ietf-moq-transport-23
+            // §6.4.2.3 (Request Cancellation and Rejection))。配送しないと、購読状態を
+            // 保持したまま次の Object 送出で失敗するまで終端を検知できない
+            | SessionEvent::RequestTerminated {
+                reason: TerminationReason::PeerStreamFin | TerminationReason::PeerStreamReset { .. },
+                kind: RequestKind::Subscribe | RequestKind::Publish,
                 ..
             }
             // ResetDataStream は「I/O 層が当該 uni data stream を RESET_STREAM で閉じる」指示であり、
@@ -4326,6 +4335,19 @@ impl SessionDriver {
                     self.async_publish_requests.remove(&request_id);
                     self.notable_events.push_back(ev);
                 }
+                ev @ SessionEvent::RequestTerminated {
+                    request_id,
+                    reason: TerminationReason::PeerStreamFin | TerminationReason::PeerStreamReset { .. },
+                    kind: RequestKind::Subscribe | RequestKind::Publish,
+                    ..
+                } => {
+                    debug_assert!(
+                        is_notable_event(&ev),
+                        "notable event predicate is inconsistent with this arm"
+                    );
+                    self.async_publish_requests.remove(&request_id);
+                    self.notable_events.push_back(ev);
+                }
                 ev @ SessionEvent::RequestTerminated { request_id, .. } => {
                     // Malformed Track 以外の終端でも、応答を待たない PUBLISH の
                     // Request ID を回収する。
@@ -5106,17 +5128,47 @@ mod tests {
         );
     }
 
-    /// Malformed Track 以外の request 終端は従来どおり notable ではない
+    /// peer の FIN / RESET_STREAM による購読終端はアプリが観測する notable イベントである
+    #[test]
+    fn peer_stream_termination_is_notable_event() {
+        for kind in [RequestKind::Subscribe, RequestKind::Publish] {
+            let event = SessionEvent::RequestTerminated {
+                request_id: 7,
+                kind,
+                reason: TerminationReason::PeerStreamFin,
+            };
+            assert!(
+                is_notable_event(&event),
+                "peer の FIN による購読終端は notable であること: {kind:?}"
+            );
+        }
+    }
+
+    /// FETCH の FIN による終端は従来どおり notable ではない
+    #[test]
+    fn fetch_termination_is_not_notable_event() {
+        let event = SessionEvent::RequestTerminated {
+            request_id: 7,
+            kind: RequestKind::Fetch,
+            reason: TerminationReason::PeerStreamFin,
+        };
+        assert!(
+            !is_notable_event(&event),
+            "FETCH の FIN による終端は notable ではないこと"
+        );
+    }
+
+    /// 自側 cancel による request 終端は notable ではない
     #[test]
     fn other_termination_is_not_notable_event() {
         let event = SessionEvent::RequestTerminated {
             request_id: 7,
             kind: RequestKind::Subscribe,
-            reason: TerminationReason::PeerStreamFin,
+            reason: TerminationReason::LocalCancel,
         };
         assert!(
             !is_notable_event(&event),
-            "FIN による終端は notable ではないこと"
+            "自側 cancel による終端は notable ではないこと"
         );
     }
 

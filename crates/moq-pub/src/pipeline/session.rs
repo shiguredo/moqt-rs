@@ -410,6 +410,8 @@ pub(super) struct PublishFinishContext<'a> {
     pub(super) namespace_request_id: Option<u64>,
     /// peer から受けた購読
     pub(super) peer_subscriptions: &'a mut Vec<PeerSubscription>,
+    /// 受理した SUBSCRIBE_TRACKS の状態
+    pub(super) subscribe_tracks_state: &'a mut SubscribeTracksState,
     /// request 単位移行の side session のタスク
     pub(super) request_migration_tasks: &'a mut Vec<tokio::task::JoinHandle<()>>,
     /// URL ごとの side session の slot
@@ -637,6 +639,7 @@ pub(super) async fn finish_publisher(context: PublishFinishContext<'_>) -> Resul
         catalog_request_id,
         namespace_request_id,
         peer_subscriptions,
+        subscribe_tracks_state,
         request_migration_tasks,
         request_migration_sessions,
     } = context;
@@ -694,6 +697,12 @@ pub(super) async fn finish_publisher(context: PublishFinishContext<'_>) -> Resul
     .await;
 
     finish_peer_subscriptions(peer_subscriptions, client, session_ended).await;
+    finish_peer_subscriptions(
+        &mut subscribe_tracks_state.pending_publishes,
+        client,
+        session_ended,
+    )
+    .await;
 
     if let Err(e) = client.send_goaway(Vec::new(), 5000).await {
         log_failure(

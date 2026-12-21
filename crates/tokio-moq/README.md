@@ -41,6 +41,8 @@ macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では�
 `next_event` は SUBSCRIBE_TRACKS の更新と終了を `SubscribeTracksUpdated` /
 `SubscribeTracksTerminated` としてアプリへ配送する。更新の `track_namespace` は適用済みの
 prefix、`parameters` は累積パラメータの現在値である。
+peer が SUBSCRIBE または PUBLISH の request stream を FIN / RESET_STREAM で終端した場合は
+`RequestTerminated` を配送する。購読側のアプリは当該購読を終端して後始末する。
 
 別タスクの `DataPlaneHandle` が制御メッセージの送信やセッションの終了を必要とするイベントを作ると、制御ストリームから何も届いていなくても、待機中の `next_event` が処理を再開する。
 

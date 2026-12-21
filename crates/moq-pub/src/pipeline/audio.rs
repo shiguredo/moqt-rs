@@ -1311,6 +1311,15 @@ pub(super) async fn deliver_audio_chunk(
     // 送信の遅れは PUBLISH 購読への送出までを測る。受信 SUBSCRIBE の購読者への送出は
     // 含めない
     record_audio_object_sent(audio_publish_catch_up, audio_frame_count, send_timing, sent);
+    // PUBLISH 側の audio_config_sent は send_audio_object が更新する。peer 購読は
+    // 購読ごとの audio_config_sent を持つため、Audio Config は cmaf 以外なら常に渡し、
+    // 各購読の最初の Object にだけ載せる
+    let is_cmaf = config.packaging == Packaging::Cmaf;
+    let peer_audio_config = if is_cmaf {
+        None
+    } else {
+        audio_config.as_deref()
+    };
     // 受信 SUBSCRIBE の購読 (音声) にも同じ Object を送る
     // (draft-ietf-moq-transport-23 §3.1 の MUST)。フィルタと PAUSED は
     // Session が subscription ごとに評価する。Audio Config は購読ごとの
@@ -1319,7 +1328,6 @@ pub(super) async fn deliver_audio_chunk(
     // モードの購読は 1 object = 1 stream で PUBLISH 側と同じ形で送る。
     // 送信統計 (`record_audio_object_sent`) は PUBLISH 購読の Pass を基準に
     // するためここでは行わない
-    let is_cmaf = config.packaging == Packaging::Cmaf;
     let peer_context = AudioPeerContext {
         config: &mut *config,
         audio_timescale: &mut *audio_timescale,
@@ -1330,11 +1338,6 @@ pub(super) async fn deliver_audio_chunk(
         client: &mut *client,
     };
     // cmaf の購読者には Audio Config を載せない (Properties 自体を載せない)
-    let peer_audio_config = if is_cmaf || *audio_config_sent {
-        None
-    } else {
-        audio_config.as_deref()
-    };
     send_audio_to_peer_subscriptions(
         peer_context,
         timestamp,

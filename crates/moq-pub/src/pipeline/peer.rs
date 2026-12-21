@@ -1,4 +1,4 @@
-//! 受信 SUBSCRIBE の購読状態と peer 要求への応答
+//! 受信 SUBSCRIBE / SUBSCRIBE_TRACKS の購読状態と peer 要求への応答
 
 use super::*;
 
@@ -21,11 +21,13 @@ pub(super) struct AcceptedPeerSubscribe {
     pub(super) alias: u64,
 }
 
-/// 受信 SUBSCRIBE で確立した購読の送出状態
+/// 受信 SUBSCRIBE と SUBSCRIBE_TRACKS 由来の派生 PUBLISH で確立した購読の送出状態
 ///
 /// `writer` は subgroup 送出の購読 (映像 / 音声 subgroup / catalog) が持つ。音声 datagram
 /// は Object ごとに `DatagramWriter` を作るため保持しない。`ended` は購読が終端した
 /// (peer の STOP_SENDING / RESET_STREAM、Session の回収) ことを表し、送出を止める。
+/// `request_id` は受信 SUBSCRIBE では peer の Request ID、派生 PUBLISH では自側が
+/// 送った PUBLISH の Request ID である。RequestErrorReceived はこの ID で照合する。
 pub(super) struct PeerSubscription {
     pub(super) request_id: u64,
     pub(super) track: PublishedTrack,
@@ -33,6 +35,32 @@ pub(super) struct PeerSubscription {
     pub(super) writer: Option<SubgroupWriter>,
     pub(super) audio_config_sent: bool,
     pub(super) ended: bool,
+}
+
+/// 受理した SUBSCRIBE_TRACKS の状態
+#[derive(Default)]
+pub(super) struct SubscribeTracksState {
+    /// 受理した要求の記録
+    pub(super) requests: Vec<SubscribeTracksRequest>,
+    /// PUBLISH_OK を待っている派生 PUBLISH
+    ///
+    /// PUBLISH_OK を受けるまで `peer_subscriptions` へ移さない。これにより
+    /// Pending の派生 PUBLISH へ Object を送らない。
+    pub(super) pending_publishes: Vec<PeerSubscription>,
+}
+
+/// 受理した SUBSCRIBE_TRACKS 要求の記録
+pub(super) struct SubscribeTracksRequest {
+    /// SUBSCRIBE_TRACKS の Request ID
+    pub(super) request_id: u64,
+    /// 要求された namespace prefix
+    pub(super) prefix: TrackNamespace,
+    /// 要求のパラメータ
+    pub(super) parameters: MessageParameters,
+    /// この要求で PUBLISH を送信済みの track 名
+    pub(super) sent_published: HashSet<Vec<u8>>,
+    /// この要求で PUBLISH_SKIPPED を送信済みの track 名
+    pub(super) sent_skipped: HashSet<Vec<u8>>,
 }
 
 /// この example が配信している track の種別
@@ -91,6 +119,8 @@ pub(super) fn published_track(
 /// 音声) の FETCH には要求された range を判定したうえで FETCH_OK と FETCH 応答ストリームを返す。
 /// 未知の track と未対応の要求種別は REQUEST_ERROR で拒否する
 /// (draft-ietf-moq-transport-23 §9.4 (REQUEST_ERROR))。
+/// SUBSCRIBE_TRACKS は core が受理した要求だけが `SubscribeTracksReceived` として
+/// アプリへ届くため、この関数では応答せず、イベント側で処理する。
 ///
 /// `gop_tracker` と `started_video_group_id` は、SUBSCRIBE に載った `NEW_GROUP_REQUEST`
 /// (draft-ietf-moq-transport-23 §9.19.19) を映像のキーフレーム要求へ配線するために使う。
@@ -302,6 +332,10 @@ pub(super) async fn serve_peer_request(
                 serve_media_fetch(client, request_id, &fetch, config, media_cache).await?;
             }
         }
+        // SUBSCRIBE_TRACKS は core が受理した要求だけが `SubscribeTracksReceived` として
+        // アプリへ届く。`ClientEvent::Request` は core が自動拒否した要求にも届くため、
+        // ここでは応答せず、イベント側 (`handle_publisher_session_event`) で処理する。
+        ControlMessage::SubscribeTracks(_) => {}
         other => {
             tracing::warn!("Rejecting unsupported peer request: {other:?}");
             client

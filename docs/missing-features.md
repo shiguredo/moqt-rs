@@ -288,8 +288,10 @@ PUBLISH / SUBSCRIBE_OK に載せる Track Property は `DYNAMIC_GROUPS` と
 
 ### 5.7 TRACK_STATUS を拒否する
 
-moq-pub の peer request 処理は SUBSCRIBE と FETCH だけを扱い、それ以外は
-`REQUEST_NOT_SUPPORTED` で拒否する (`crates/moq-pub/src/pipeline.rs`)。
+moq-pub の peer request 処理は SUBSCRIBE / FETCH / SUBSCRIBE_TRACKS を扱う。
+SUBSCRIBE_TRACKS は core が受理した `SubscribeTracksReceived` で応答し、一致する published track へ
+`SUBSCRIBE_TRACKS_ID` 付きの PUBLISH を返す。TRACK_STATUS などそれ以外の要求は
+`REQUEST_NOT_SUPPORTED` で拒否する (`crates/moq-pub/src/pipeline/peer.rs`)。
 ライブラリは TRACK_STATUS の受信と応答に対応している
 (`src/session/track_status.rs`) ため example 側の実装漏れである。
 §9.12 は SUBSCRIBE_OK と同じ Track Properties を持つ応答を求めるが、

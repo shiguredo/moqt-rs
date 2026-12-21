@@ -377,6 +377,7 @@ pub(super) struct MigrationResultContext<'a> {
     pub(super) current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
     pub(super) locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     pub(super) peer_subscriptions: &'a mut Vec<PeerSubscription>,
+    pub(super) subscribe_tracks_state: &'a mut SubscribeTracksState,
     pub(super) gop_tracker: &'a mut GopTracker,
     pub(super) session_ended: &'a mut bool,
     pub(super) migration_task: &'a mut Option<tokio::task::JoinHandle<()>>,
@@ -418,6 +419,7 @@ pub(super) async fn handle_migration_outcome(
         current_sap_timeline_writer: &mut *state.current_sap_timeline_writer,
         locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
         peer_subscriptions: &mut *state.peer_subscriptions,
+        subscribe_tracks_state: &mut *state.subscribe_tracks_state,
         gop_tracker: &mut *state.gop_tracker,
         session_ended: &mut *state.session_ended,
         migration_task: &mut *state.migration_task,
@@ -694,11 +696,20 @@ pub(super) async fn finish_old_session_after_replacement(
             );
         }
     }
-    let peer_request_ids: Vec<u64> = context
+    let mut peer_request_ids: Vec<u64> = context
         .peer_subscriptions
         .iter()
         .map(|peer| peer.request_id)
         .collect();
+    // PUBLISH_OK 待ちの派生 PUBLISH も旧 session では購読状態が Pending のため、
+    // PUBLISH_DONE で終端してから破棄する (draft-ietf-moq-transport-23 §3.1 / §9.9)
+    peer_request_ids.extend(
+        context
+            .subscribe_tracks_state
+            .pending_publishes
+            .iter()
+            .map(|peer| peer.request_id),
+    );
     // 旧 session の終了は main ループを止めないよう別タスクに任せる。
     // JoinHandle は run の終了時に打ち切るため保持する
     let closer = spawn_old_session_close(
@@ -730,6 +741,10 @@ pub(super) async fn finish_old_session_after_replacement(
     // 受信 SUBSCRIBE の購読は旧 session の PUBLISH_DONE で終端したため、新 session では送出
     // しない (移行後に再確立しない。購読者が必要なら再度 SUBSCRIBE する)
     context.peer_subscriptions.clear();
+    // SUBSCRIBE_TRACKS の要求と PUBLISH_OK 待ちの派生 PUBLISH も旧 session のものなので
+    // 破棄する。新 session の Request ID は再採番されるため、残すと別の要求と衝突する
+    context.subscribe_tracks_state.requests.clear();
+    context.subscribe_tracks_state.pending_publishes.clear();
     tracing::info!(
         "Migrated the publisher session to {}",
         context.config.url.authority

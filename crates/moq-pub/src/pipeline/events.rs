@@ -2,6 +2,8 @@
 
 use super::*;
 
+use shiguredo_moqt::session::types::RequestKind;
+
 /// Session が指示した reset の対象が、この example が開いたままの subgroup stream かを返す
 ///
 /// Session は delivery timeout による reset で stream 追跡を残し、I/O 層からの
@@ -384,7 +386,8 @@ pub(super) async fn handle_publisher_update_event(
     Ok(false)
 }
 
-/// PUBLISH_DONE / RESET_STREAM / FILL_FETCH のセッションイベントを処理する
+/// PUBLISH_DONE / RESET_STREAM / FILL_FETCH / SUBSCRIBE_TRACKS / 派生 PUBLISH の応答を
+/// 処理する
 pub(super) async fn handle_publisher_session_event(
     context: &mut NextEventContext<'_>,
     event: SessionEvent,
@@ -404,6 +407,45 @@ pub(super) async fn handle_publisher_session_event(
             // その後に Session へ終端を通知する。通知が保留 PUBLISH_DONE の
             // flush 条件 (全 outgoing stream の終端) を満たす
             // (draft-ietf-moq-transport-23 §5.2 (Delivery Timeouts and Data Reliability))。
+            // 受信 SUBSCRIBE / SUBSCRIBE_TRACKS の購読者へ送る stream も
+            // `peer_subscriptions` が writer を持つため、同じ reset 対象にする
+            if let Some(peer) = context.peer_subscriptions.iter_mut().find(|peer| {
+                peer.writer
+                    .as_ref()
+                    .is_some_and(|writer| writer.stream_id() == stream_id)
+            }) {
+                let writer = peer.writer.take().expect("checked above");
+                // 配送 timeout の reset は購読を継続する (ResetTracking::Retained)。
+                // 購読 cancel などで追跡を終了する reset だけを購読終端にする
+                if matches!(
+                    tracking,
+                    shiguredo_moqt::session::types::ResetTracking::Removed
+                ) {
+                    peer.ended = true;
+                }
+                match writer
+                    .reset_by_session(error_code, reliable_size, tracking)
+                    .await
+                {
+                    Ok(()) => {
+                        tracing::info!(
+                            "Reset peer subscription stream on session request: stream_id={}, error_code={:#x}",
+                            stream_id.0,
+                            error_code
+                        );
+                        return Ok(false);
+                    }
+                    Err(e) if is_transport_session_end(&e) => {
+                        tracing::info!("Session closed by transport");
+                        return Ok(true);
+                    }
+                    Err(e) if is_peer_stream_reset(&e) => {
+                        tracing::info!("Peer subscription stream was already reset by peer");
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             reset_open_subgroup_stream(
                 context.current_video_writer,
                 context.current_audio_writer,
@@ -439,8 +481,359 @@ pub(super) async fn handle_publisher_session_event(
             .await;
             Ok(false)
         }
+        SessionEvent::SubscribeTracksReceived {
+            request_id,
+            track_namespace,
+            parameters,
+        } => {
+            handle_subscribe_tracks_received(context, request_id, track_namespace, parameters).await
+        }
+        SessionEvent::RequestOkReceived {
+            request_id,
+            request_kind: RequestKind::Publish,
+            ..
+        } => {
+            // 応答を待たない PUBLISH の送信 API は PUBLISH_OK まで Pending (Publisher) と
+            // して扱い、Object 送出を拒否する。この制約に合わせ、
+            // PUBLISH_OK で Established になった購読だけを下流購読リストへ移す
+            if let Some(position) = context
+                .subscribe_tracks_state
+                .pending_publishes
+                .iter()
+                .position(|pending| pending.request_id == request_id)
+            {
+                let pending = context
+                    .subscribe_tracks_state
+                    .pending_publishes
+                    .remove(position);
+                let track = pending.track;
+                context.peer_subscriptions.push(pending);
+                // カタログの派生購読は PUBLISH_OK を受けた時点で現在のカタログ Object を
+                // 新しい Group で送り直す (draft-ietf-moq-msf-02 §5: 独立したカタログは
+                // 新しい Group の先頭に置く MUST)。定周期の republish を待つと購読直後の
+                // 相手にカタログが届かない
+                if track == PublishedTrack::Catalog && context.catalog.publication.can_republish() {
+                    let result = republish_catalog_at_next_group(
+                        context.client,
+                        catalog_sink(
+                            context.client,
+                            context.catalog_publish_target.as_ref(),
+                            context.handle,
+                            context.data_plane,
+                            *context.catalog_request_id,
+                        ),
+                        context.handle,
+                        context.data_plane,
+                        *context.catalog_request_id,
+                        context.catalog,
+                        context.peer_subscriptions,
+                    )
+                    .await;
+                    if let Some(e) = result.publish_error {
+                        tracing::warn!(
+                            "Failed to send the catalog to a newly accepted derived subscription: {e}"
+                        );
+                    }
+                }
+            }
+            Ok(false)
+        }
+        SessionEvent::RequestErrorReceived {
+            request_id,
+            error_code,
+            reason,
+            ..
+        } => {
+            // 拒否された派生 PUBLISH は下流購読へ追加せず、既存の購読を止めない
+            // (draft-ietf-moq-transport-23 §9.4 / §9.8)。既に追加済みの購読は writer を
+            // 閉じて終端する
+            if let Some(position) = context
+                .subscribe_tracks_state
+                .pending_publishes
+                .iter()
+                .position(|pending| pending.request_id == request_id)
+            {
+                let pending = context
+                    .subscribe_tracks_state
+                    .pending_publishes
+                    .remove(position);
+                tracing::warn!(
+                    "Peer rejected a pending derived publish: request_id={}, error_code={error_code:#x}, reason={}",
+                    pending.request_id,
+                    reason.as_str(),
+                );
+            }
+            for subscription in context.peer_subscriptions.iter_mut() {
+                if subscription.request_id == request_id {
+                    subscription.ended = true;
+                    if let Some(writer) = subscription.writer.take() {
+                        let filter_start = context
+                            .client
+                            .subscription_filter_start(subscription.request_id);
+                        if let Err(e) = writer.finish(filter_start).await {
+                            tracing::warn!(
+                                "Failed to finish a derived publish stream after REQUEST_ERROR: request_id={}, error_code={error_code:#x}, reason={}, {e}",
+                                subscription.request_id,
+                                reason.as_str(),
+                            );
+                        }
+                    }
+                    tracing::warn!(
+                        "Peer rejected a derived publish: request_id={}, error_code={error_code:#x}, reason={}",
+                        subscription.request_id,
+                        reason.as_str(),
+                    );
+                }
+            }
+            Ok(false)
+        }
+        SessionEvent::RequestTerminated {
+            request_id, reason, ..
+        } => {
+            // peer が request stream を FIN / RESET_STREAM で終端した購読は、以後
+            // Object を送らない (draft-ietf-moq-transport-23 §6.4.2.3)。writer を
+            // 閉じてから ended にする
+            if let Some(position) = context
+                .subscribe_tracks_state
+                .pending_publishes
+                .iter()
+                .position(|pending| pending.request_id == request_id)
+            {
+                let pending = context
+                    .subscribe_tracks_state
+                    .pending_publishes
+                    .remove(position);
+                tracing::warn!(
+                    "Peer terminated a pending derived publish: request_id={}, reason={reason:?}",
+                    pending.request_id,
+                );
+            }
+            for subscription in context.peer_subscriptions.iter_mut() {
+                if subscription.request_id == request_id {
+                    subscription.ended = true;
+                    if let Some(writer) = subscription.writer.take() {
+                        let filter_start = context
+                            .client
+                            .subscription_filter_start(subscription.request_id);
+                        if let Err(e) = writer.finish(filter_start).await {
+                            tracing::warn!(
+                                "Failed to finish a peer subscription stream after termination: request_id={}, {e}",
+                                subscription.request_id,
+                            );
+                        }
+                    }
+                    tracing::warn!(
+                        "Peer terminated a subscription: request_id={}, reason={reason:?}",
+                        subscription.request_id,
+                    );
+                }
+            }
+            Ok(false)
+        }
         _ => Ok(false),
     }
+}
+
+/// SUBSCRIBE_TRACKS を受理し、一致する published track へ派生 PUBLISH を送る
+///
+/// draft-ietf-moq-transport-23 §9.17 (SUBSCRIBE_TRACKS) の prefix と
+/// §9.19.21 (SUBSCRIBE_TRACKS_ID Parameter) の要求 ID を扱う。派生 PUBLISH の
+/// initial subscription parameters は §3.6.2 (Parameters on SUBSCRIBE_TRACKS) に従う。
+/// draft 由来の規則であり将来の draft 改版で変わる可能性がある。
+async fn handle_subscribe_tracks_received(
+    context: &mut NextEventContext<'_>,
+    request_id: u64,
+    track_namespace: TrackNamespace,
+    parameters: MessageParameters,
+) -> Result<bool> {
+    if !context
+        .config
+        .namespace
+        .fields()
+        .starts_with(track_namespace.fields())
+    {
+        tracing::warn!(
+            "Rejecting SUBSCRIBE_TRACKS for unknown namespace: namespace={}, request_id={request_id}",
+            serialize_namespace(&track_namespace),
+        );
+        context
+            .client
+            .send_request_error(request_id, REQUEST_DOES_NOT_EXIST, "unknown namespace")
+            .await?;
+        return Ok(false);
+    }
+    context.client.send_request_ok(request_id).await?;
+    context
+        .subscribe_tracks_state
+        .requests
+        .push(SubscribeTracksRequest {
+            request_id,
+            prefix: track_namespace.clone(),
+            parameters,
+            sent_published: HashSet::new(),
+            sent_skipped: HashSet::new(),
+        });
+    if let Some(request) = context.subscribe_tracks_state.requests.last() {
+        tracing::info!(
+            "Accepted SUBSCRIBE_TRACKS (request_id={}, prefix={}, parameters={})",
+            request.request_id,
+            serialize_namespace(&request.prefix),
+            request.parameters.len(),
+        );
+    }
+    let prefix_len = track_namespace.fields().len();
+    let suffix = TrackNamespace::new(context.config.namespace.fields()[prefix_len..].to_vec())
+        .map_err(|e| Error::Other(format!("invalid SUBSCRIBE_TRACKS suffix: {e}")))?;
+
+    if context.config.video_enabled {
+        let properties = video_publish_properties(
+            video_passthrough(context.config),
+            context.config.cache_duration_ms,
+        );
+        send_derived_publish(
+            context,
+            request_id,
+            PublishedTrack::Video,
+            context.config.track_name.as_bytes().to_vec(),
+            properties,
+            &suffix,
+        )
+        .await?;
+    }
+    if context.config.audio_enabled {
+        send_derived_publish(
+            context,
+            request_id,
+            PublishedTrack::Audio,
+            AUDIO_TRACK_NAME.as_bytes().to_vec(),
+            cache_duration_properties(context.config.cache_duration_ms),
+            &suffix,
+        )
+        .await?;
+    }
+    if context.config.sap_timeline {
+        send_derived_publish(
+            context,
+            request_id,
+            PublishedTrack::SapTimeline,
+            SAP_TIMELINE_TRACK_NAME.as_bytes().to_vec(),
+            cache_duration_properties(context.config.cache_duration_ms),
+            &suffix,
+        )
+        .await?;
+    }
+    send_derived_publish(
+        context,
+        request_id,
+        PublishedTrack::Catalog,
+        MSF_CATALOG_TRACK_NAME.to_vec(),
+        TrackProperties::new(),
+        &suffix,
+    )
+    .await?;
+    Ok(false)
+}
+
+/// 1 つの published track に SUBSCRIBE_TRACKS_ID 付きの PUBLISH を送る
+///
+/// 記録前の検証で失敗した場合だけ PUBLISH_SKIPPED を送る。PUBLISH_OK は
+/// `RequestOkReceived` で受け取り、それまで `peer_subscriptions` へ追加しない。
+/// 記録前失敗は draft-ietf-moq-transport-23 §3.6.3 (Skipped Tracks) の扱いに従い、
+/// PUBLISH_SKIPPED は §9.18 (PUBLISH_SKIPPED)、SUBSCRIBE_TRACKS_ID は
+/// §9.19.21 (SUBSCRIBE_TRACKS_ID Parameter) による。draft 由来の規則であり
+/// 将来の draft 改版で変わる可能性がある。
+async fn send_derived_publish(
+    context: &mut NextEventContext<'_>,
+    subscribe_tracks_request_id: u64,
+    track: PublishedTrack,
+    track_name: Vec<u8>,
+    properties: TrackProperties,
+    suffix: &TrackNamespace,
+) -> Result<()> {
+    let already_sent = context
+        .subscribe_tracks_state
+        .requests
+        .iter()
+        .rev()
+        .find(|request| request.request_id == subscribe_tracks_request_id)
+        .is_some_and(|request| {
+            request.sent_published.contains(&track_name)
+                || request.sent_skipped.contains(&track_name)
+        });
+    if already_sent {
+        return Ok(());
+    }
+    let alias = *context.next_peer_alias;
+    *context.next_peer_alias = alias
+        .checked_add(1)
+        .expect("peer track alias counter overflowed");
+    let mut parameters = context
+        .subscribe_tracks_state
+        .requests
+        .iter()
+        .rev()
+        .find(|request| request.request_id == subscribe_tracks_request_id)
+        .map(|request| request.parameters.resulting_publish_parameters())
+        .unwrap_or_default();
+    parameters.push(MessageParameter {
+        param_type: PARAM_SUBSCRIBE_TRACKS_ID,
+        value: MessageParameterValue::VarInt(subscribe_tracks_request_id),
+    });
+    let result = context
+        .client
+        .send_publish_track(
+            context.config.namespace.clone(),
+            track_name.clone(),
+            alias,
+            parameters,
+            properties,
+        )
+        .await;
+    match result {
+        Ok(request_id) => {
+            if let Some(request) = context
+                .subscribe_tracks_state
+                .requests
+                .iter_mut()
+                .rev()
+                .find(|request| request.request_id == subscribe_tracks_request_id)
+            {
+                request.sent_published.insert(track_name);
+            }
+            context
+                .subscribe_tracks_state
+                .pending_publishes
+                .push(PeerSubscription {
+                    request_id,
+                    track,
+                    alias,
+                    writer: None,
+                    audio_config_sent: false,
+                    ended: false,
+                });
+        }
+        Err(tokio_moq::error::SendPublishTrackError::SendRequest(_)) => {
+            context
+                .client
+                .send_publish_skipped(
+                    subscribe_tracks_request_id,
+                    suffix.clone(),
+                    track_name.clone(),
+                )
+                .await?;
+            if let Some(request) = context
+                .subscribe_tracks_state
+                .requests
+                .iter_mut()
+                .rev()
+                .find(|request| request.request_id == subscribe_tracks_request_id)
+            {
+                request.sent_skipped.insert(track_name);
+            }
+        }
+        Err(tokio_moq::error::SendPublishTrackError::Transport(e)) => return Err(e.into()),
+    }
+    Ok(())
 }
 
 pub(super) async fn handle_notable_event(
@@ -459,6 +852,7 @@ pub(super) async fn handle_notable_event(
         current_sap_timeline_writer: &mut *state.current_sap_timeline_writer,
         locmaf_audio_group_state: &mut *state.locmaf_audio_group_state,
         peer_subscriptions: &mut *state.peer_subscriptions,
+        subscribe_tracks_state: &mut *state.subscribe_tracks_state,
         next_peer_alias: &mut *state.next_peer_alias,
         gop_tracker: &mut *state.gop_tracker,
         session_ended: &mut *state.session_ended,

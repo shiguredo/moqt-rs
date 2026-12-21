@@ -471,6 +471,23 @@ moq-pub は FETCH を次のように扱う。
 
 仕様上の扱いは draft-ietf-moq-transport-23 §3.2 (Fetch)、§3.2.2 (Gaps in a Fetch Stream)、§9.11 (FETCH)、§10.3 (MAX CACHE DURATION)、§11.4 (Fetch Streams) を参照すること。
 
+## 購読者からの SUBSCRIBE_TRACKS
+
+moq-pub は relay から届く `SUBSCRIBE_TRACKS` を受理し、要求された namespace prefix に一致する現在の published track へ `PUBLISH` を返す。
+
+- 要求の prefix が `config.namespace` の先頭フィールド列と一致するとき `REQUEST_OK` を返し、一致しないときは `DOES_NOT_EXIST` で拒否する。0 フィールドの prefix は全 published track を対象にする
+- 応答は core が受理した要求にだけ届く `SubscribeTracksReceived` 側で行う。`ClientEvent::Request` の `SUBSCRIBE_TRACKS` は core が自動拒否した要求にも届くため、そちらでは応答しない
+- 映像 / 音声 / SAP Type timeline / catalog のうち現在 publish している track へ、`SUBSCRIBE_TRACKS_ID` と購読ごとに新しく採番した Track Alias を載せた `PUBLISH` を送る。Track Alias は受信 `SUBSCRIBE` と同じ採番を使う
+- 派生 `PUBLISH` には `SUBSCRIBE_TRACKS` の Parameters から initial subscription parameters を引き継ぎ、`SUBSCRIBE_TRACKS_ID` を追加する (draft-ietf-moq-transport-23 §3.6.2)
+- 派生 `PUBLISH` は `PUBLISH_OK` を受けるまで下流の購読リストへ追加せず、Object を送らない。`REQUEST_ERROR` で拒否された派生 `PUBLISH` は下流へ追加せず、既存の購読の配信を止めない
+- peer が派生 `PUBLISH` の request stream を FIN / RESET_STREAM で終端した場合は、当該購読の writer を閉じて送出を止める
+- `Session::send_publish` の記録前検証で失敗した場合だけ `PUBLISH_SKIPPED` を送る。Track Namespace Suffix は `config.namespace` から要求 prefix を除いた残りになる
+- 同じ要求で同じ track を二重に `PUBLISH` せず、送信済みと skipped を要求ごとに記録する
+- 後から追加された track、track の終了、`SUBSCRIBE_TRACKS` の `REQUEST_UPDATE` と終了には追随しない
+- `TRACK_PROPERTY_FILTER` 付きの `SUBSCRIBE_TRACKS` は、moq-pub が SETUP で `MAX_FILTER_RANGES` を宣言していないため core が `INVALID_FILTER` で拒否する。フィルタの評価は対象外である
+
+仕様上の扱いは draft-ietf-moq-transport-23 §9.17 (SUBSCRIBE_TRACKS)、§9.19.21 (SUBSCRIBE_TRACKS_ID Parameter)、§9.8 (PUBLISH)、§9.18 (PUBLISH_SKIPPED) を参照すること。
+
 ## ログ
 
 環境変数 `RUST_LOG` でログレベルを制御できる。未設定の場合の既定は `error` である。QMux が experimental である旨などの警告ログを見るには `RUST_LOG=warn` 以上を指定する。

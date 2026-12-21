@@ -17,13 +17,13 @@
 //! - `events`: main ループのイベント処理とデータストリーム reset
 //! - `migration`: GOAWAY による session 移行
 //! - `request_migration`: GOAWAY による request 単位移行 (side session)
-//! - `peer`: 受信 SUBSCRIBE の購読状態と peer 要求への応答
+//! - `peer`: 受信 SUBSCRIBE / SUBSCRIBE_TRACKS の購読状態と peer 要求への応答
 //! - `fetch`: FETCH と fill fetch stream への応答
 //! - `errors`: エラー分類とログ出力
 //! - `tests`: 単体テストと統合テスト
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shiguredo_audio_device::AudioFrameOwned;
@@ -45,7 +45,10 @@ use shiguredo_moqt::{
     message::Fetch,
     message::common::Location,
     message::common::TrackNamespace,
-    message_parameter::{LocationFilter, LocationFilterContext, MessageParameters},
+    message_parameter::{
+        LocationFilter, LocationFilterContext, MessageParameter, MessageParameterValue,
+        MessageParameters, PARAM_SUBSCRIBE_TRACKS_ID,
+    },
     msf::CMSF_SAP_TYPE_EVENT_TYPE,
     msf::CmsfContentProtection,
     msf::CmsfSapTypeRecord,
@@ -337,6 +340,7 @@ struct PublisherPipelineState<'a> {
     locmaf_audio_grouping: &'a mut LocmafAudioGrouping,
     video_object_id: &'a mut u64,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
+    subscribe_tracks_state: &'a mut SubscribeTracksState,
     next_peer_alias: &'a mut u64,
     gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,
@@ -399,6 +403,7 @@ struct NextEventContext<'a> {
     current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     peer_subscriptions: &'a mut Vec<PeerSubscription>,
+    subscribe_tracks_state: &'a mut SubscribeTracksState,
     next_peer_alias: &'a mut u64,
     gop_tracker: &'a mut GopTracker,
     session_ended: &'a mut bool,

@@ -602,11 +602,14 @@ pub(super) struct PublisherLoopState {
     ///
     /// draft-ietf-moq-msf-02 §6.2 (Object Numbering): Group 内で 0 から 1 ずつ増やす。
     pub(super) video_object_id: u64,
-    /// 受信 SUBSCRIBE で確立した購読の送出状態 (draft-ietf-moq-transport-23 §3.1)
+    /// 受信 SUBSCRIBE と SUBSCRIBE_TRACKS 由来の派生 PUBLISH で確立した購読の送出状態
+    /// (draft-ietf-moq-transport-23 §3.1)
     ///
     /// Track Alias は PUBLISH の固定値 (0 / 1 / 2 / 3) の次から採番する。
     pub(super) peer_subscriptions: Vec<PeerSubscription>,
-    /// 受信 SUBSCRIBE の Track Alias の次の値
+    /// 受理した SUBSCRIBE_TRACKS の状態
+    pub(super) subscribe_tracks_state: SubscribeTracksState,
+    /// 受信 SUBSCRIBE と SUBSCRIBE_TRACKS 由来の派生 PUBLISH の Track Alias の次の値
     pub(super) next_peer_alias: u64,
     /// 映像 Group の開始時刻を追跡するトラッカー
     ///
@@ -767,6 +770,7 @@ impl PublisherLoopState {
             locmaf_audio_grouping: LocmafAudioGrouping::new(),
             video_object_id: 0,
             peer_subscriptions: Vec::new(),
+            subscribe_tracks_state: SubscribeTracksState::default(),
             next_peer_alias: if sap_timeline {
                 SAP_TIMELINE_TRACK_ALIAS + 1
             } else {
@@ -924,6 +928,7 @@ impl PublisherSetup {
             locmaf_audio_grouping: &mut self.loop_state.locmaf_audio_grouping,
             video_object_id: &mut self.loop_state.video_object_id,
             peer_subscriptions: &mut self.loop_state.peer_subscriptions,
+            subscribe_tracks_state: &mut self.loop_state.subscribe_tracks_state,
             next_peer_alias: &mut self.loop_state.next_peer_alias,
             gop_tracker: &mut self.loop_state.gop_tracker,
             session_ended: &mut self.loop_state.session_ended,
@@ -988,6 +993,7 @@ impl PublisherSetup {
             catalog_request_id: self.connected.session.catalog_request_id,
             namespace_request_id: self.connected.session.namespace_request_id,
             peer_subscriptions: &mut self.loop_state.peer_subscriptions,
+            subscribe_tracks_state: &mut self.loop_state.subscribe_tracks_state,
             request_migration_tasks: &mut self.loop_state.request_migration_tasks,
             request_migration_sessions: &mut self.loop_state.request_migration_sessions,
         }
