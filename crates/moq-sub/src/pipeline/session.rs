@@ -468,6 +468,50 @@ pub(super) fn insert_track_subscription(
     id
 }
 
+/// SUBSCRIBE_TRACKS の結果として受理した PUBLISH 購読の状態
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub(super) enum PublishSubscriptionState {
+    /// PUBLISH_OK を送る前
+    Pending,
+    /// PUBLISH_OK を送り、購読が確立した
+    Established,
+}
+
+/// PUBLISH 購読の Request ID ごとの状態
+///
+/// PUBLISH 購読は自側の SUBSCRIBE ではないため、`video_request_id` / `audio_request_id`
+/// には入れず、この構造で Request ID から購読の識別子と役割を引く。
+#[derive(PartialEq, Eq, Debug, Clone)]
+pub(super) struct PublishSubscription {
+    /// 購読インスタンスの ID
+    pub(super) id: SubscriptionId,
+    /// 公開された Track の完全な namespace
+    pub(super) namespace: TrackNamespace,
+    /// 公開された Track 名
+    pub(super) track_name: Vec<u8>,
+    /// 購読の役割
+    pub(super) kind: TrackKind,
+    /// データストリームで使う Track Alias
+    pub(super) alias: u64,
+    /// 購読の状態
+    pub(super) state: PublishSubscriptionState,
+}
+
+/// 再生に使う PUBLISH 購読の対象
+///
+/// catalog から選択した video / audio の Full Track Name と役割を保持する。PUBLISH が
+/// この一覧に一致し、まだ同じ役割の PUBLISH を再生に使っていない場合だけ、その役割へ
+/// 写像する。
+#[derive(PartialEq, Eq, Debug, Clone)]
+pub(super) struct PublishPlaybackTarget {
+    /// 対象 Track の namespace
+    pub(super) namespace: TrackNamespace,
+    /// 対象 Track 名
+    pub(super) track_name: Vec<u8>,
+    /// 対象 Track の役割
+    pub(super) kind: TrackKind,
+}
+
 /// トラック種別 (data stream 処理で使用)
 #[derive(PartialEq, Eq, Debug, Clone, Copy, Hash)]
 pub(super) enum TrackKind {

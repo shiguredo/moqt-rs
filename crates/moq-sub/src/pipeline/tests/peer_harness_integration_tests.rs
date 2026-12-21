@@ -23,6 +23,7 @@ use crate::locmaf::test_support::{
     SAMPLE_DURATION, TIMESCALE, build_init_and_multi_sample_chunks, opus_sample_entry,
     vp8_sample_entry,
 };
+use shiguredo_moqt::message::PublishSkipped;
 use shiguredo_moqt::message::Subscribe;
 use shiguredo_moqt::message_parameter::PARAM_SUBSCRIBE_TRACKS_ID;
 use shiguredo_moqt::stream::encoder::{FetchObjectInput, FetchStreamEncoder};
@@ -100,6 +101,14 @@ fn audio_catalog_json() -> Vec<u8> {
 fn video_and_audio_catalog_json(width: u64, height: u64) -> Vec<u8> {
     format!(
         r#"{{"version":"draft-02","tracks":[{{"name":"video","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":{width},"height":{height},"framerate":30}},{{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1"}}]}}"#
+    )
+    .into_bytes()
+}
+
+/// video / audio が catalog と別の namespace を宣言する独立した MSF カタログの JSON
+fn video_and_audio_catalog_json_with_track_namespace(track_namespace: &str) -> Vec<u8> {
+    format!(
+        r#"{{"version":"draft-02","tracks":[{{"name":"video","namespace":"{track_namespace}","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":640,"height":480,"framerate":30}},{{"name":"audio","namespace":"{track_namespace}","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1"}}]}}"#
     )
     .into_bytes()
 }
@@ -1971,15 +1980,16 @@ async fn resubscribe_tracks_establishes_catalog_video_and_audio() {
     .await;
 }
 
-/// `--subscribe-tracks` で SUBSCRIBE_TRACKS を送り、relay が返す PUBLISH を
-/// PUBLISH_OK で受理すること
+/// `--subscribe-tracks` で SUBSCRIBE_TRACKS を送り、video / audio の PUBLISH を
+/// 再生に使うこと
 ///
-/// 次の 4 点を固定する。
+/// 次の 5 点を固定する。
 ///
-/// - catalog / 映像 / 音声の SUBSCRIBE に RENDEZVOUS_TIMEOUT (0x04) が載る
+/// - catalog は SUBSCRIBE で取得するが、video / audio の SUBSCRIBE は送らない
 /// - SUBSCRIBE_TRACKS には RENDEZVOUS_TIMEOUT を載せない (§3.6.2)
-/// - SUBSCRIBE_TRACKS_ID が一致する PUBLISH に PUBLISH_OK を返す
-/// - 受理した PUBLISH の alias で届く Object を読み捨て、既存の音声購読は継続する
+/// - 選択した video / audio の Full Track Name の PUBLISH に PUBLISH_OK を返す
+/// - 受理した PUBLISH の alias で届く Object が復号されてフレームになる
+/// - PUBLISH 購読の Request ID を video_request_id / audio_request_id に入れない
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_accepts_a_publish_for_subscribe_tracks() {
     run_with_timeout(async {
@@ -1994,6 +2004,7 @@ async fn run_accepts_a_publish_for_subscribe_tracks() {
         config.rendezvous_timeout_ms = 12_345;
         let pipeline = RunningPipeline::start_with_config(config);
         let packet = encode_opus_silence(48_000, 1);
+        let keyframe = encode_vp8_keyframe(640, 480);
         let peer = tokio::spawn(async move {
             let mut peer = server.accept().await.expect("接続を受理できること");
             peer.establish().await.expect("SETUP を交換できること");
@@ -2019,31 +2030,7 @@ async fn run_accepts_a_publish_for_subscribe_tracks() {
             )
             .await;
 
-            // 映像購読: SUBSCRIBE_OK のあとに REQUEST_UPDATE が届く
-            let video = accept_subscription(&mut peer, 8, MessageParameters::new()).await;
-            assert_eq!(
-                rendezvous_timeout_of(&video.parameters),
-                Some(12_345),
-                "映像の SUBSCRIBE に RENDEZVOUS_TIMEOUT を載せること"
-            );
-            let update = peer
-                .recv_request_stream_message(video.request_id)
-                .await
-                .expect("映像の REQUEST_UPDATE を読めること");
-            assert!(
-                matches!(update, RequestStreamRead::Message(_)),
-                "映像の request stream に REQUEST_UPDATE が届くこと: {update:?}"
-            );
-
-            // 音声購読
-            let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
-            assert_eq!(
-                rendezvous_timeout_of(&audio.parameters),
-                Some(12_345),
-                "音声の SUBSCRIBE に RENDEZVOUS_TIMEOUT を載せること"
-            );
-
-            // SUBSCRIBE_TRACKS は catalog / 映像 / 音声のあとに届く
+            // video / audio の SUBSCRIBE は送らず、SUBSCRIBE_TRACKS が次に届く
             let message = peer
                 .recv_request_start()
                 .await
@@ -2065,38 +2052,101 @@ async fn run_accepts_a_publish_for_subscribe_tracks() {
                 .await
                 .expect("SUBSCRIBE_TRACKS_OK を返せること");
 
-            // relay は SUBSCRIBE_TRACKS_ID に要求の Request ID を載せた PUBLISH を返す
-            let publish_request_id = peer
+            // 選択した video の PUBLISH を返し、PUBLISH_OK を待つ
+            let video_request_id = peer
                 .next_request_id()
                 .expect("PUBLISH の Request ID を採番できること");
-            let mut publish_parameters = MessageParameters::new();
-            publish_parameters.push(MessageParameter {
+            let mut video_parameters = MessageParameters::new();
+            video_parameters.push(MessageParameter {
+                param_type: PARAM_SUBSCRIBE_TRACKS_ID,
+                value: MessageParameterValue::VarInt(tracks.request_id),
+            });
+            // PUBLISH の LARGEST_OBJECT を購読境界に使い、それより前の Group を
+            // 再生しないことを確かめる
+            video_parameters.set_largest_object(0, 0);
+            peer.send_request_start(ControlMessage::Publish(Publish {
+                request_id: video_request_id,
+                track_namespace: test_track_namespace(),
+                track_name: b"video".to_vec(),
+                track_alias: 42,
+                parameters: video_parameters,
+                track_properties: TrackProperties::new(),
+            }))
+            .await
+            .expect("video の PUBLISH を送れること");
+            let response = peer
+                .recv_response(video_request_id)
+                .await
+                .expect("video の PUBLISH への応答を読めること");
+            assert!(
+                matches!(response, ControlMessage::RequestOk(_)),
+                "video の PUBLISH が PUBLISH_OK で受理されること: {response:?}"
+            );
+
+            // 選択した audio の PUBLISH を返し、PUBLISH_OK を待つ
+            let audio_request_id = peer
+                .next_request_id()
+                .expect("PUBLISH の Request ID を採番できること");
+            let mut audio_parameters = MessageParameters::new();
+            audio_parameters.push(MessageParameter {
                 param_type: PARAM_SUBSCRIBE_TRACKS_ID,
                 value: MessageParameterValue::VarInt(tracks.request_id),
             });
             peer.send_request_start(ControlMessage::Publish(Publish {
-                request_id: publish_request_id,
+                request_id: audio_request_id,
                 track_namespace: test_track_namespace(),
-                track_name: b"extra".to_vec(),
-                track_alias: 42,
-                parameters: publish_parameters,
+                track_name: b"audio".to_vec(),
+                track_alias: 43,
+                parameters: audio_parameters,
                 track_properties: TrackProperties::new(),
             }))
             .await
-            .expect("PUBLISH を送れること");
+            .expect("audio の PUBLISH を送れること");
             let response = peer
-                .recv_response(publish_request_id)
+                .recv_response(audio_request_id)
                 .await
-                .expect("PUBLISH への応答を読めること");
+                .expect("audio の PUBLISH への応答を読めること");
             assert!(
                 matches!(response, ControlMessage::RequestOk(_)),
-                "PUBLISH が PUBLISH_OK (REQUEST_OK) で受理されること: {response:?}"
+                "audio の PUBLISH が PUBLISH_OK で受理されること: {response:?}"
             );
 
-            // 受理した alias 42 の Object は読み捨てられる。既存の音声購読 (alias 9) は
-            // 継続することを、同じ接続で音声 Object を届けて確かめる
-            send_audio_subgroup_stream(&mut peer, 42, 0, 0, 0, &packet).await;
-            send_audio_subgroup_stream(&mut peer, 9, 0, 0, 0, &packet).await;
+            // 選択していない Track と、同じ役割の 2 つ目以降の PUBLISH も受理して読み捨てる
+            for (track_name, alias) in [(b"extra".to_vec(), 44u64), (b"video2".to_vec(), 45u64)] {
+                let request_id = peer
+                    .next_request_id()
+                    .expect("PUBLISH の Request ID を採番できること");
+                let mut parameters = MessageParameters::new();
+                parameters.push(MessageParameter {
+                    param_type: PARAM_SUBSCRIBE_TRACKS_ID,
+                    value: MessageParameterValue::VarInt(tracks.request_id),
+                });
+                peer.send_request_start(ControlMessage::Publish(Publish {
+                    request_id,
+                    track_namespace: test_track_namespace(),
+                    track_name,
+                    track_alias: alias,
+                    parameters,
+                    track_properties: TrackProperties::new(),
+                }))
+                .await
+                .expect("追加の PUBLISH を送れること");
+                let response = peer
+                    .recv_response(request_id)
+                    .await
+                    .expect("追加の PUBLISH への応答を読めること");
+                assert!(
+                    matches!(response, ControlMessage::RequestOk(_)),
+                    "追加の PUBLISH が PUBLISH_OK で受理されること: {response:?}"
+                );
+            }
+
+            // PUBLISH の alias で届く Object が復号されて再生経路へ流れる
+            send_audio_subgroup_stream(&mut peer, 44, 0, 0, 0, &packet).await;
+            send_audio_subgroup_stream(&mut peer, 45, 0, 0, 0, &packet).await;
+            send_video_subgroup_stream(&mut peer, 42, 0, 0, 0, &keyframe).await;
+            send_video_subgroup_stream(&mut peer, 42, 1, 0, 90_000, &keyframe).await;
+            send_audio_subgroup_stream(&mut peer, 43, 0, 0, 0, &packet).await;
 
             peer.recv_close_code()
                 .await
@@ -2104,10 +2154,18 @@ async fn run_accepts_a_publish_for_subscribe_tracks() {
         });
 
         wait_for_log(&mut run_logs, "Accepted PUBLISH for SUBSCRIBE_TRACKS").await;
+        let video = pipeline.next_video().await;
+        assert_eq!(video.width, 640, "catalog の解像度で映像が復号されること");
+        assert_eq!(video.height, 480, "catalog の解像度で映像が復号されること");
+        assert_eq!(
+            video.timestamp_us,
+            Some(1_000_000),
+            "PUBLISH の LARGEST_OBJECT より前の Group を捨て、次の Group を再生すること"
+        );
         let frame = pipeline.next_audio().await;
         assert_eq!(
             frame.pts_us, 0,
-            "受理した PUBLISH は読み捨て、既存の音声購読は継続すること"
+            "audio の PUBLISH 由来の Object が再生されること"
         );
         let audio_rx = std::sync::Arc::clone(&pipeline.audio_rx);
         pipeline.finish().await.expect("run が正常終了すること");
@@ -2115,6 +2173,343 @@ async fn run_accepts_a_publish_for_subscribe_tracks() {
             drain_audio(&audio_rx).is_empty(),
             "届いた音声 Object が 1 つだけであること"
         );
+        assert_eq!(
+            peer.await.expect("peer のタスクが panic しないこと"),
+            0,
+            "shutdown は NO_ERROR (0) で接続を閉じること"
+        );
+    })
+    .await;
+}
+
+/// SUBSCRIBE_TRACKS が REQUEST_ERROR で拒否されたら、選択した video / audio を
+/// 従来の SUBSCRIBE 再生へフォールバックすること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_falls_back_to_subscribe_when_subscribe_tracks_is_rejected() {
+    run_with_timeout(async {
+        let mut run_logs = subscribe_run_logs();
+        let mut server = TestPeerServer::start()
+            .await
+            .expect("テスト用サーバーを起動できること");
+        let mut config = test_audio_config(server.local_addr());
+        config.subscribe_tracks = true;
+        let pipeline = RunningPipeline::start_with_config(config);
+        let packet = encode_opus_silence(48_000, 1);
+        let keyframe = encode_vp8_keyframe(640, 480);
+        let peer = tokio::spawn(async move {
+            let mut peer = server.accept().await.expect("接続を受理できること");
+            peer.establish().await.expect("SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                catalog.request_id,
+                &[(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    video_and_audio_catalog_json(640, 480),
+                )],
+            )
+            .await;
+            let message = peer
+                .recv_request_start()
+                .await
+                .expect("SUBSCRIBE_TRACKS を受理できること");
+            let ControlMessage::SubscribeTracks(tracks) = message else {
+                panic!("SUBSCRIBE_TRACKS が request stream の先頭に届くこと: {message:?}");
+            };
+            peer.send_request_error(
+                tracks.request_id,
+                shiguredo_moqt::error::REQUEST_NOT_SUPPORTED,
+                0,
+                "subscribe tracks is not supported",
+            )
+            .await
+            .expect("SUBSCRIBE_TRACKS を REQUEST_ERROR で拒否できること");
+
+            let mut video_alias = None;
+            let mut audio_alias = None;
+            for alias in [11u64, 12u64] {
+                let subscribe =
+                    accept_subscription(&mut peer, alias, MessageParameters::new()).await;
+                if subscribe.track_name == b"video" {
+                    video_alias = Some(alias);
+                } else if subscribe.track_name == b"audio" {
+                    audio_alias = Some(alias);
+                }
+            }
+            let video_alias = video_alias.expect("映像の SUBSCRIBE が届くこと");
+            let audio_alias = audio_alias.expect("音声の SUBSCRIBE が届くこと");
+            send_video_subgroup_stream(&mut peer, video_alias, 0, 0, 0, &keyframe).await;
+            send_audio_subgroup_stream(&mut peer, audio_alias, 0, 0, 0, &packet).await;
+            peer.recv_close_code()
+                .await
+                .expect("shutdown の CONNECTION_CLOSE を観測できること")
+        });
+
+        wait_for_log(&mut run_logs, "Failed to send SUBSCRIBE_TRACKS").await;
+        let video = pipeline.next_video().await;
+        assert_eq!(video.width, 640, "フォールバックした映像が復号されること");
+        let frame = pipeline.next_audio().await;
+        assert_eq!(frame.pts_us, 0, "フォールバックした音声が再生されること");
+        pipeline.finish().await.expect("run が正常終了すること");
+        assert_eq!(
+            peer.await.expect("peer のタスクが panic しないこと"),
+            0,
+            "shutdown は NO_ERROR (0) で接続を閉じること"
+        );
+    })
+    .await;
+}
+
+/// 選択した Track の PUBLISH_SKIPPED を受けたら、その Track を SUBSCRIBE へ
+/// フォールバックすること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_falls_back_to_subscribe_when_publish_is_skipped() {
+    run_with_timeout(async {
+        let mut run_logs = subscribe_run_logs();
+        let mut server = TestPeerServer::start()
+            .await
+            .expect("テスト用サーバーを起動できること");
+        let mut config = test_audio_config(server.local_addr());
+        config.subscribe_tracks = true;
+        let pipeline = RunningPipeline::start_with_config(config);
+        let packet = encode_opus_silence(48_000, 1);
+        let keyframe = encode_vp8_keyframe(640, 480);
+        let peer = tokio::spawn(async move {
+            let mut peer = server.accept().await.expect("接続を受理できること");
+            peer.establish().await.expect("SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                catalog.request_id,
+                &[(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    video_and_audio_catalog_json(640, 480),
+                )],
+            )
+            .await;
+            let message = peer
+                .recv_request_start()
+                .await
+                .expect("SUBSCRIBE_TRACKS を受理できること");
+            let ControlMessage::SubscribeTracks(tracks) = message else {
+                panic!("SUBSCRIBE_TRACKS が request stream の先頭に届くこと: {message:?}");
+            };
+            peer.send_request_ok(tracks.request_id)
+                .await
+                .expect("SUBSCRIBE_TRACKS_OK を返せること");
+            for track_name in [b"video".to_vec(), b"audio".to_vec()] {
+                peer.send_accepted_request_message(
+                    tracks.request_id,
+                    ControlMessage::PublishSkipped(PublishSkipped {
+                        track_namespace_suffix: TrackNamespace::new(Vec::new())
+                            .expect("空の namespace suffix を作れること"),
+                        track_name,
+                    }),
+                )
+                .await
+                .expect("PUBLISH_SKIPPED を送れること");
+            }
+
+            let mut video_alias = None;
+            let mut audio_alias = None;
+            for alias in [11u64, 12u64] {
+                let subscribe =
+                    accept_subscription(&mut peer, alias, MessageParameters::new()).await;
+                if subscribe.track_name == b"video" {
+                    video_alias = Some(alias);
+                } else if subscribe.track_name == b"audio" {
+                    audio_alias = Some(alias);
+                }
+            }
+            let video_alias = video_alias.expect("映像の SUBSCRIBE が届くこと");
+            let audio_alias = audio_alias.expect("音声の SUBSCRIBE が届くこと");
+            send_video_subgroup_stream(&mut peer, video_alias, 0, 0, 0, &keyframe).await;
+            send_audio_subgroup_stream(&mut peer, audio_alias, 0, 0, 0, &packet).await;
+            peer.recv_close_code()
+                .await
+                .expect("shutdown の CONNECTION_CLOSE を観測できること")
+        });
+
+        wait_for_log(&mut run_logs, "PUBLISH_SKIPPED for a selected track").await;
+        let video = pipeline.next_video().await;
+        assert_eq!(video.width, 640, "フォールバックした映像が復号されること");
+        let frame = pipeline.next_audio().await;
+        assert_eq!(frame.pts_us, 0, "フォールバックした音声が再生されること");
+        pipeline.finish().await.expect("run が正常終了すること");
+        assert_eq!(
+            peer.await.expect("peer のタスクが panic しないこと"),
+            0,
+            "shutdown は NO_ERROR (0) で接続を閉じること"
+        );
+    })
+    .await;
+}
+
+/// 選択した Track の namespace が --namespace の外なら、PUBLISH を待たずに
+/// SUBSCRIBE へフォールバックすること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_falls_back_to_subscribe_for_a_track_outside_the_namespace_prefix() {
+    run_with_timeout(async {
+        let mut server = TestPeerServer::start()
+            .await
+            .expect("テスト用サーバーを起動できること");
+        let mut config = test_audio_config(server.local_addr());
+        config.subscribe_tracks = true;
+        let pipeline = RunningPipeline::start_with_config(config);
+        let packet = encode_opus_silence(48_000, 1);
+        let keyframe = encode_vp8_keyframe(640, 480);
+        let peer = tokio::spawn(async move {
+            let mut peer = server.accept().await.expect("接続を受理できること");
+            peer.establish().await.expect("SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                catalog.request_id,
+                &[(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    video_and_audio_catalog_json_with_track_namespace("other"),
+                )],
+            )
+            .await;
+            let message = peer
+                .recv_request_start()
+                .await
+                .expect("SUBSCRIBE_TRACKS を受理できること");
+            let ControlMessage::SubscribeTracks(tracks) = message else {
+                panic!("SUBSCRIBE_TRACKS が request stream の先頭に届くこと: {message:?}");
+            };
+            peer.send_request_ok(tracks.request_id)
+                .await
+                .expect("SUBSCRIBE_TRACKS_OK を返せること");
+
+            let mut video_alias = None;
+            let mut audio_alias = None;
+            for alias in [11u64, 12u64] {
+                let subscribe =
+                    accept_subscription(&mut peer, alias, MessageParameters::new()).await;
+                if subscribe.track_name == b"video" {
+                    video_alias = Some(alias);
+                } else if subscribe.track_name == b"audio" {
+                    audio_alias = Some(alias);
+                }
+            }
+            let video_alias = video_alias.expect("映像の SUBSCRIBE が届くこと");
+            let audio_alias = audio_alias.expect("音声の SUBSCRIBE が届くこと");
+            send_video_subgroup_stream(&mut peer, video_alias, 0, 0, 0, &keyframe).await;
+            send_audio_subgroup_stream(&mut peer, audio_alias, 0, 0, 0, &packet).await;
+            peer.recv_close_code()
+                .await
+                .expect("shutdown の CONNECTION_CLOSE を観測できること")
+        });
+
+        let video = pipeline.next_video().await;
+        assert_eq!(video.width, 640, "フォールバックした映像が復号されること");
+        let frame = pipeline.next_audio().await;
+        assert_eq!(frame.pts_us, 0, "フォールバックした音声が再生されること");
+        pipeline.finish().await.expect("run が正常終了すること");
+        assert_eq!(
+            peer.await.expect("peer のタスクが panic しないこと"),
+            0,
+            "shutdown は NO_ERROR (0) で接続を閉じること"
+        );
+    })
+    .await;
+}
+
+/// PUBLISH の Track Property から cmaf の CMAF Header を解決して映像を復号すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_initializes_cmaf_from_publish_track_properties() {
+    run_with_timeout(async {
+        let mut server = TestPeerServer::start()
+            .await
+            .expect("テスト用サーバーを起動できること");
+        let keyframe = encode_vp8_keyframe(64, 48);
+        let (video_init, video_chunks) = build_init_and_multi_sample_chunks(
+            shiguredo_mp4::TrackKind::Video,
+            &vp8_sample_entry(),
+            &[&[(true, keyframe.as_slice())]],
+        );
+        let mut config = test_audio_config(server.local_addr());
+        config.subscribe_tracks = true;
+        let pipeline = RunningPipeline::start_with_config(config);
+        let catalog_json = br#"{"version":"draft-02","tracks":[{"name":"video","packaging":"cmaf","isLive":true,"role":"video","codec":"vp8","bitrate":500000,"width":64,"height":48,"framerate":30,"initRef":"init-video"}],"initDataList":[{"id":"init-video","type":"track-property","data":"0x0D"}]}"#
+            .to_vec();
+        let peer = tokio::spawn(async move {
+            let mut peer = server
+                .accept()
+                .await
+                .expect("client の接続を受理できること");
+            peer.establish().await.expect("SETUP を交換できること");
+            let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                catalog.request_id,
+                &[(
+                    Location {
+                        group_id: 0,
+                        object_id: 0,
+                    },
+                    catalog_json,
+                )],
+            )
+            .await;
+            let message = peer
+                .recv_request_start()
+                .await
+                .expect("SUBSCRIBE_TRACKS を受理できること");
+            let ControlMessage::SubscribeTracks(tracks) = message else {
+                panic!("SUBSCRIBE_TRACKS が request stream の先頭に届くこと: {message:?}");
+            };
+            peer.send_request_ok(tracks.request_id)
+                .await
+                .expect("SUBSCRIBE_TRACKS_OK を返せること");
+            let publish_request_id = peer
+                .next_request_id()
+                .expect("PUBLISH の Request ID を採番できること");
+            let mut parameters = MessageParameters::new();
+            parameters.push(MessageParameter {
+                param_type: PARAM_SUBSCRIBE_TRACKS_ID,
+                value: MessageParameterValue::VarInt(tracks.request_id),
+            });
+            peer.send_request_start(ControlMessage::Publish(Publish {
+                request_id: publish_request_id,
+                track_namespace: test_track_namespace(),
+                track_name: b"video".to_vec(),
+                track_alias: 42,
+                parameters,
+                track_properties: track_properties_with_bytes(PROP_VIDEO_CONFIG, video_init),
+            }))
+            .await
+            .expect("video の PUBLISH を送れること");
+            let response = peer
+                .recv_response(publish_request_id)
+                .await
+                .expect("video の PUBLISH への応答を読めること");
+            assert!(
+                matches!(response, ControlMessage::RequestOk(_)),
+                "video の PUBLISH が PUBLISH_OK で受理されること: {response:?}"
+            );
+            send_cmaf_object_subgroup_stream(&mut peer, 42, 0, 0, &video_chunks[0], false).await;
+            peer.recv_close_code()
+                .await
+                .expect("shutdown の CONNECTION_CLOSE を観測できること")
+        });
+
+        let frame = pipeline.next_video().await;
+        assert!(
+            frame.decoded_us > 0,
+            "PUBLISH の Track Property の CMAF Header から映像を復号すること"
+        );
+        pipeline.finish().await.expect("run が正常終了すること");
         assert_eq!(
             peer.await.expect("peer のタスクが panic しないこと"),
             0,

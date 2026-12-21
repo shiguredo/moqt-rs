@@ -1,7 +1,7 @@
 # moq-sub が SUBSCRIBE_TRACKS 由来の PUBLISH を再生・録画へ流す
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 - Deps-Closed: 0530
@@ -130,3 +130,36 @@ Full Track Name の PUBLISH を既存の復号器・録画器へ流す。catalog
 - 通常 SUBSCRIBE モードの自動再購読。
 - SAP timeline の PUBLISH 再生。
 - 同じ Track Alias を共有する並行購読の扱い。
+
+## 解決方法
+
+- `--subscribe-tracks` を、catalog から選択した video / audio を SUBSCRIBE_TRACKS の PUBLISH で
+  受けて再生・録画するモードに変更した。有効時は video / audio の SUBSCRIBE を送らず、
+  `--namespace` prefix で SUBSCRIBE_TRACKS を送る。catalog と SAP Type timeline は従来どおり
+  SUBSCRIBE で取得する。
+- 選択した Full Track Name に一致する PUBLISH だけを Video / Audio に写像し、PUBLISH_OK を返す。
+  catalog、選択していない Track、SAP Type timeline、同じ役割の 2 つ目以降の PUBLISH は
+  PUBLISH_OK を返して `TrackKind::Discard` とする。PUBLISH の Track Alias が既存の購読と
+  衝突する場合は `UNINTERESTED` で拒否する。
+- PUBLISH の Track Properties から cmaf の initRef、Video Config、Audio Config を解決し、
+  catalog の codec / samplerate / channels と合わせて復号器・録画器を準備する。PUBLISH の
+  `LARGEST_OBJECT` を購読境界に使う。
+- `publish_subscriptions: HashMap<u64, PublishSubscription>` を導入し、PUBLISH 購読の
+  Request ID / alias / 役割 / 状態を保持する。PUBLISH の Request ID は
+  `video_request_id` / `audio_request_id` に入れない。
+- SUBSCRIBE_TRACKS の REQUEST_ERROR、送信失敗、選択した Track の PUBLISH_SKIPPED、
+  `--namespace` 外の Track、PUBLISH のタイムアウトでは、選択した Track を SUBSCRIBE へ
+  フォールバックする。フォールバック後と同じ役割の PUBLISH は Discard とする。フォールバックで
+  候補が変わった場合は targetLatency と `video_subscribed` を更新し、SAP Type timeline は
+  最終的に確定した映像 track から選び直す。
+- 起動待ちの間も REQUEST_UPDATE に応答し、session GOAWAY / Close / PeerClosed は main ループへ
+  渡す。request 単位の GOAWAY は待機を継続する。起動待ち中断時に未解決の cmaf track は
+  初期化なしで stream を受けないよう無効化する。
+- PUBLISH_DONE は役割の恒久終了に写像せず、既存の無視経路を維持する。PUBLISH 購読が
+  PUBLISH_DONE 以外で終端した場合も、同じ役割の後続 PUBLISH を Discard にする。
+- `crates/moq-sub/src/cli.rs` の help、`crates/moq-sub/README.md`、
+  `docs/missing-features.md` §5.7.1 を更新した。テスト用に
+  `TestPeer::send_accepted_request_message` を追加した。
+- `crates/moq-sub/src/pipeline/tests/peer_harness_integration_tests.rs` の既存テストを新しい
+  挙動に更新し、REQUEST_ERROR / PUBLISH_SKIPPED / namespace 外 / cmaf 初期化のフォールバックと
+  再生テストを追加した。

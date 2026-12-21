@@ -663,6 +663,29 @@ impl TestPeer {
         }
     }
 
+    /// 受理した request stream の送信方向へ control message を 1 つ書く
+    ///
+    /// SUBSCRIBE_TRACKS の応答側へ PUBLISH_SKIPPED を送るテストなど、request stream の
+    /// 先頭応答のあとに追加メッセージを送るために使う。
+    pub async fn send_accepted_request_message(
+        &mut self,
+        request_id: u64,
+        message: ControlMessage,
+    ) -> Result<()> {
+        let request = self
+            .accepted_requests
+            .iter_mut()
+            .find(|request| request.request_id == request_id)
+            .ok_or_else(|| {
+                TransportError::Internal(format!("accepted request not found: {request_id}"))
+            })?;
+        request
+            .send
+            .send(Bytes::from(message.encode(MAX_CONTROL_MESSAGE_SIZE)?))
+            .await?;
+        Ok(())
+    }
+
     /// 受理した request stream の受信方向へ STOP_SENDING を送る
     ///
     /// peer が client の namespace request を cancel する経路をテストする。

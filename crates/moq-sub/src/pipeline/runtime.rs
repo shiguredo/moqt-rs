@@ -1772,6 +1772,8 @@ pub(super) struct MediaSubscriptionState {
     pub(super) video: Option<MediaTrackSetup>,
     /// 購読した音声 track の packaging と CMAF Header の情報
     pub(super) audio: Option<MediaTrackSetup>,
+    /// SUBSCRIBE へフォールバックした映像 track の LOC Video Config
+    pub(super) fallback_video_track_config: Option<Vec<u8>>,
 }
 
 /// SUBSCRIBE_TRACKS の結果を管理する状態
@@ -1780,8 +1782,14 @@ pub(super) struct TrackSubscriptionState {
     pub(super) subscribed_tracks: Vec<(TrackNamespace, Vec<u8>)>,
     /// SUBSCRIBE_TRACKS の request id
     pub(super) tracks_request_id: Option<u64>,
-    /// PUBLISH 起点の購読の request id と alias
-    pub(super) ignored_publish_requests: HashMap<u64, u64>,
+    /// PUBLISH 起点の購読の Request ID ごとの状態
+    pub(super) publish_subscriptions: HashMap<u64, PublishSubscription>,
+    /// 再生に使う PUBLISH 購読の対象
+    pub(super) publish_targets: Vec<PublishPlaybackTarget>,
+    /// SUBSCRIBE へフォールバックした役割
+    pub(super) fallback_tracks: HashSet<TrackKind>,
+    /// SUBSCRIBE_TRACKS の PUBLISH 待ちの間に受け取った未処理の client イベント
+    pub(super) pending_client_events: std::collections::VecDeque<ClientEvent>,
 }
 
 /// 移行と再発行に使う catalog 購読の状態
@@ -1806,15 +1814,37 @@ pub(super) async fn prepare_runtime(
 ) -> Result<PipelineState> {
     let recording_requested = inputs.config.mp4.is_some();
     let mut media = prepare_media_state(&session);
-    subscribe_media_tracks(
-        &mut session,
-        inputs.config,
-        inputs.playback,
-        recording_requested,
-        &mut media,
-    )
-    .await?;
-    let subscriptions = prepare_track_subscriptions(&mut session, inputs.config).await;
+    let mut subscriptions;
+    if inputs.config.subscribe_tracks {
+        // SUBSCRIBE_TRACKS で video / audio の PUBLISH を受けるモードでは、media の
+        // SUBSCRIBE を送らない。catalog と SAP Type timeline は従来どおり SUBSCRIBE で
+        // 取得し、選択した video / audio の PUBLISH を待ってから再生を準備する。
+        subscriptions = prepare_track_subscriptions(&mut session, inputs.config).await;
+        let startup_aborted = complete_subscribe_tracks_media(
+            &mut session,
+            &mut media,
+            &mut subscriptions,
+            inputs.config,
+            inputs.playback,
+            recording_requested,
+        )
+        .await?;
+        // SAP Type timeline は最終的に確定した映像 track から選び、PUBLISH 待ちの
+        // フォールバックで映像候補が変わった場合の古い購読を残さない
+        if !startup_aborted {
+            subscribe_sap_timeline_only(&mut session, &mut media, inputs.config).await;
+        }
+    } else {
+        subscribe_media_tracks(
+            &mut session,
+            inputs.config,
+            inputs.playback,
+            recording_requested,
+            &mut media,
+        )
+        .await?;
+        subscriptions = prepare_track_subscriptions(&mut session, inputs.config).await;
+    }
     let catalog = prepare_catalog_subscription(&session, inputs.config);
     let resources = prepare_recorders_and_decoders(RecorderSetup {
         config: inputs.config,
@@ -1966,6 +1996,7 @@ pub(super) fn prepare_media_state(session: &CatalogSession) -> MediaSubscription
         audio_codec,
         video,
         audio,
+        fallback_video_track_config: None,
     }
 }
 
@@ -2338,10 +2369,11 @@ pub(super) async fn subscribe_media_tracks(
 
 /// SUBSCRIBE_TRACKS を送り、重複判定に使う一覧と request id を返す
 ///
-/// SUBSCRIBE_TRACKS は catalog / 映像 / 音声の購読を確立したあとに送る。この example は
-/// catalog が示す track だけを再生するため、受理する PUBLISH は既存の購読と重複する
-/// track が中心になるが、catalog に載らない track も受理して観測できる。
-/// 付加的な購読であり、失敗しても既存の再生は止めない。
+/// `--subscribe-tracks` が無効なときは catalog / 映像 / 音声の購読を確立したあとに送る。
+/// 有効なときは catalog と SAP Type timeline だけを SUBSCRIBE で確立し、video / audio は
+/// SUBSCRIBE_TRACKS の PUBLISH で受けるため、重複判定の一覧に video / audio を入れない。
+/// 送信または応答に失敗した場合は、呼び出し側が選択した video / audio を SUBSCRIBE へ
+/// フォールバックする。
 ///
 /// 既に SUBSCRIBE している Full Track Name を PUBLISH でも購読すると同じ Object を
 /// 2 系統で受け取るため、重複判定に使う一覧をここで作る。
@@ -2353,12 +2385,18 @@ pub(super) async fn prepare_track_subscriptions(
         session.subscribe_tracks_namespace.clone(),
         MSF_CATALOG_TRACK_NAME.to_vec(),
     )];
-    if session.subscribe_video
+    // SUBSCRIBE_TRACKS で media を受けるモードでは video / audio の SUBSCRIBE を送らない
+    // ため、重複判定の対象にも入れない。catalog と SAP Type timeline は従来どおり
+    // SUBSCRIBE で受けるため、重複判定に残す。
+    let media_subscribed = !config.subscribe_tracks;
+    if media_subscribed
+        && session.subscribe_video
         && let Some(info) = &session.video_info
     {
         subscribed_tracks.push((info.namespace.clone(), info.track_name.as_bytes().to_vec()));
     }
-    if session.subscribe_audio
+    if media_subscribed
+        && session.subscribe_audio
         && let Some(info) = &session.audio_info
     {
         subscribed_tracks.push((info.namespace.clone(), info.track_name.as_bytes().to_vec()));
@@ -2392,14 +2430,852 @@ pub(super) async fn prepare_track_subscriptions(
             }
         }
     }
-    // SUBSCRIBE_TRACKS の結果として受理した PUBLISH の Request ID → Track Alias。
-    // PUBLISH_DONE の drain 完了後に alias を track_map から外すために保持する
-    let ignored_publish_requests: HashMap<u64, u64> = HashMap::new();
+    // 再生に使う PUBLISH 購読の対象を catalog の選択から作る。catalog の track は
+    // SUBSCRIBE で受けるため対象に含めない。SAP Type timeline も SUBSCRIBE のままとする。
+    let mut publish_targets = Vec::new();
+    if config.subscribe_tracks {
+        if session.subscribe_video
+            && let Some(info) = &session.video_info
+        {
+            publish_targets.push(PublishPlaybackTarget {
+                namespace: info.namespace.clone(),
+                track_name: info.track_name.as_bytes().to_vec(),
+                kind: TrackKind::Video,
+            });
+        }
+        if session.subscribe_audio
+            && let Some(info) = &session.audio_info
+        {
+            publish_targets.push(PublishPlaybackTarget {
+                namespace: info.namespace.clone(),
+                track_name: info.track_name.as_bytes().to_vec(),
+                kind: TrackKind::Audio,
+            });
+        }
+    }
     TrackSubscriptionState {
         subscribed_tracks,
         tracks_request_id,
-        ignored_publish_requests,
+        publish_subscriptions: HashMap::new(),
+        publish_targets,
+        fallback_tracks: HashSet::new(),
+        pending_client_events: std::collections::VecDeque::new(),
     }
+}
+
+/// SAP Type timeline track だけを購読する
+///
+/// SUBSCRIBE_TRACKS で video / audio の PUBLISH を受けるモードでも、SAP Type timeline は
+/// 従来どおり SUBSCRIBE で取得する。購読できなくても映像 / 音声の再生は止めない。
+async fn subscribe_sap_timeline_only(
+    session: &mut CatalogSession,
+    media: &mut MediaSubscriptionState,
+    config: &Config,
+) {
+    let sap_timeline = if session.subscribe_video {
+        session.catalog_state.catalog().and_then(|catalog| {
+            select_sap_timeline_for_video(
+                catalog,
+                session.video_info.as_ref(),
+                &session.catalog_namespace_for_migration,
+            )
+        })
+    } else {
+        None
+    };
+    session.sap_timeline = sap_timeline;
+    if let Some(info) = session.sap_timeline.clone() {
+        let subscribed = subscribe_sap_timeline_track(SubscribeSapTimelineContext {
+            client: &mut session.client,
+            info: &info,
+            config,
+            track_map: &mut media.track_map,
+            active_requests: &mut session.active_requests,
+            request_id: &mut media.sap_timeline_request_id,
+            alias: &mut media.sap_timeline_alias,
+            state: &media.sap_timeline_state,
+        })
+        .await;
+        if !subscribed {
+            session.sap_timeline = None;
+        }
+    }
+}
+
+/// SUBSCRIBE_TRACKS の PUBLISH を待ち、選択した video / audio を再生できる状態にする
+///
+/// catalog から選択した video / audio は SUBSCRIBE せず、SUBSCRIBE_TRACKS の結果として
+/// 届く PUBLISH で受ける。PUBLISH の Track Properties から初期化データを解決し、
+/// 復号器・録画器を準備する。PUBLISH が届かない場合はその Track を SUBSCRIBE へ
+/// フォールバックする。
+pub(super) async fn complete_subscribe_tracks_media(
+    session: &mut CatalogSession,
+    media: &mut MediaSubscriptionState,
+    subscriptions: &mut TrackSubscriptionState,
+    config: &Config,
+    playback: bool,
+    recording_requested: bool,
+) -> Result<bool> {
+    let mut pending: HashSet<TrackKind> = subscriptions
+        .publish_targets
+        .iter()
+        .map(|target| target.kind)
+        .collect();
+    let mut video_properties: Option<TrackProperties> = None;
+    let mut audio_properties: Option<TrackProperties> = None;
+
+    // 選択した Track の namespace が SUBSCRIBE_TRACKS の prefix の外にある場合は、
+    // PUBLISH が届かないため先に SUBSCRIBE へフォールバックする。
+    let prefix = session.subscribe_tracks_namespace.fields().to_vec();
+    let outside: Vec<TrackKind> = subscriptions
+        .publish_targets
+        .iter()
+        .filter(|target| !target.namespace.fields().starts_with(&prefix))
+        .map(|target| target.kind)
+        .collect();
+    for kind in outside {
+        fallback_publish_track(
+            session,
+            media,
+            subscriptions,
+            config,
+            kind,
+            playback,
+            recording_requested,
+        )
+        .await?;
+        pending.remove(&kind);
+    }
+
+    // SUBSCRIBE_TRACKS の送信または応答が失敗した場合は、選択した全 Track を
+    // 従来の SUBSCRIBE 再生へフォールバックする。
+    if subscriptions.tracks_request_id.is_none() {
+        let remaining: Vec<TrackKind> = pending.iter().copied().collect();
+        for kind in remaining {
+            fallback_publish_track(
+                session,
+                media,
+                subscriptions,
+                config,
+                kind,
+                playback,
+                recording_requested,
+            )
+            .await?;
+            pending.remove(&kind);
+        }
+        if !session.subscribe_video && !session.subscribe_audio {
+            return Err(Error::Other(
+                "no usable tracks found in catalog (expected av01/avc1/hvc1/hev1/opus/mp4a)"
+                    .to_string(),
+            ));
+        }
+        let track_video_config = media.fallback_video_track_config.take();
+        rebuild_media_track_setups(session, media, playback, track_video_config);
+        media.audio_params = audio_params_for_session(session)?;
+        return Ok(false);
+    }
+
+    let timeout_ms = session
+        .client
+        .control_message_timeout_ms()
+        .unwrap_or(30_000);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut startup_aborted = false;
+    while !pending.is_empty() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let event = match tokio::time::timeout(remaining, session.client.next_event()).await {
+            Ok(Ok(Some(event))) => event,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => break,
+        };
+        match event {
+            ClientEvent::RequestUpdate(update) => {
+                // 起動待ちの間も REQUEST_UPDATE には必ず応答する MUST
+                // (draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE))
+                if let Err(e) = session.client.send_request_ok(update.request_id).await {
+                    tracing::warn!(
+                        "Failed to send REQUEST_OK for request {} at startup: {e}",
+                        update.request_id
+                    );
+                }
+            }
+            event @ ClientEvent::Session(SessionEvent::GoawayReceived {
+                on_request_stream: Some(_),
+                ..
+            }) => {
+                // request 単位の GOAWAY は main ループで該当 request を処理する。
+                // 起動待ちは継続し、残りの PUBLISH 到着を待つ
+                subscriptions.pending_client_events.push_back(event);
+            }
+            event @ ClientEvent::Session(
+                SessionEvent::GoawayReceived {
+                    on_request_stream: None,
+                    ..
+                }
+                | SessionEvent::CloseSession(_)
+                | SessionEvent::PeerClosed(_),
+            ) => {
+                // 終了・移行のイベントは起動待ちで消費せず main ループへ渡す
+                subscriptions.pending_client_events.push_back(event);
+                startup_aborted = true;
+                break;
+            }
+            ClientEvent::Request(request) => {
+                if let ControlMessage::Publish(publish) = &request.message {
+                    if let Some((kind, properties, largest_object)) =
+                        accept_publish_at_startup(session, media, subscriptions, &request, publish)
+                            .await?
+                    {
+                        match kind {
+                            TrackKind::Video => {
+                                video_properties = Some(properties);
+                                media.video_largest_object = largest_object;
+                            }
+                            TrackKind::Audio => {
+                                audio_properties = Some(properties);
+                                media.audio_largest_object = largest_object;
+                            }
+                            _ => {}
+                        }
+                        pending.remove(&kind);
+                    }
+                } else {
+                    subscriptions
+                        .pending_client_events
+                        .push_back(ClientEvent::Request(request));
+                }
+            }
+            ClientEvent::Session(SessionEvent::PublishSkippedReceived {
+                track_namespace,
+                track_name,
+                ..
+            }) => {
+                tracing::info!(
+                    "Received PUBLISH_SKIPPED at startup: namespace={}, track={}",
+                    serialize_namespace(&track_namespace),
+                    serialize_track_name(&track_name),
+                );
+                let kind = subscriptions
+                    .publish_targets
+                    .iter()
+                    .find(|target| {
+                        target.namespace == track_namespace
+                            && target.track_name.as_slice() == track_name.as_slice()
+                    })
+                    .map(|target| target.kind);
+                if let Some(kind) = kind
+                    && pending.remove(&kind)
+                {
+                    tracing::warn!(
+                        "PUBLISH_SKIPPED for a selected track; falling back to SUBSCRIBE: \
+                         kind={kind:?}, namespace={}, track={}",
+                        serialize_namespace(&track_namespace),
+                        serialize_track_name(&track_name),
+                    );
+                    fallback_publish_track(
+                        session,
+                        media,
+                        subscriptions,
+                        config,
+                        kind,
+                        playback,
+                        recording_requested,
+                    )
+                    .await?;
+                }
+            }
+            ClientEvent::Session(SessionEvent::RequestErrorReceived { request_id, .. })
+                if Some(request_id) == subscriptions.tracks_request_id =>
+            {
+                subscriptions.tracks_request_id = None;
+                let remaining: Vec<TrackKind> = pending.iter().copied().collect();
+                for kind in remaining {
+                    fallback_publish_track(
+                        session,
+                        media,
+                        subscriptions,
+                        config,
+                        kind,
+                        playback,
+                        recording_requested,
+                    )
+                    .await?;
+                    pending.remove(&kind);
+                }
+            }
+            event => subscriptions.pending_client_events.push_back(event),
+        }
+    }
+
+    if startup_aborted {
+        // session の終了・移行は main ループへ委ねる。旧 session でフォールバック
+        // SUBSCRIBE を発行すると peer GOAWAY のため失敗するので、残りの Track は
+        // 移行先の再購読に任せる
+        pending.clear();
+        // cmaf の track-property initRef は PUBLISH / SUBSCRIBE_OK の Track Properties が
+        // 無いと解決できない。移行後の再購読では初期化できないため、未解決の cmaf track は
+        // この起動では使わない (初期化なしで stream を受けて panic するのを避ける)
+        if video_properties.is_none()
+            && session
+                .video_info
+                .as_ref()
+                .is_some_and(|video| video.deferred_init.is_some())
+        {
+            tracing::warn!(
+                "Disabling the cmaf video track because its initialization data was not resolved before the session ended"
+            );
+            session.subscribe_video = false;
+        }
+        if audio_properties.is_none()
+            && session
+                .audio_info
+                .as_ref()
+                .is_some_and(|audio| audio.deferred_init.is_some())
+        {
+            tracing::warn!(
+                "Disabling the cmaf audio track because its initialization data was not resolved before the session ended"
+            );
+            session.subscribe_audio = false;
+        }
+        if !session.subscribe_video {
+            session.video_latency = None;
+        }
+        if !session.subscribe_audio {
+            session.audio_latency = None;
+        }
+        apply_catalog_target_latency(
+            &session.catalog_state,
+            &session.target_latency_ms,
+            session.video_latency,
+            session.audio_latency,
+            session.subscribe_video,
+            session.subscribe_audio,
+        );
+        session.video_subscribed.store(
+            session.subscribe_video,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    // 期限までに PUBLISH が届かなかった Track は SUBSCRIBE へフォールバックする。
+    let remaining: Vec<TrackKind> = pending.iter().copied().collect();
+    for kind in remaining {
+        fallback_publish_track(
+            session,
+            media,
+            subscriptions,
+            config,
+            kind,
+            playback,
+            recording_requested,
+        )
+        .await?;
+    }
+
+    // PUBLISH の Track Properties から cmaf の初期化データを解決する。解決できない
+    // Track は SUBSCRIBE へフォールバックする。
+    let mut track_video_config = None;
+    if let Some(properties) = video_properties
+        && session.subscribe_video
+    {
+        let Some(video_info) = session.video_info.as_mut() else {
+            return Err(Error::Other("video_info is None".to_string()));
+        };
+        match initialize_video_from_publish(
+            video_info,
+            &properties,
+            session.catalog_state.catalog(),
+            &config.clear_keys,
+        ) {
+            Ok(config) => track_video_config = config,
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to initialize the video track from PUBLISH; falling back to SUBSCRIBE: {e}"
+                );
+                discard_publish_for_kind(media, subscriptions, TrackKind::Video);
+                if startup_aborted {
+                    session.subscribe_video = false;
+                } else {
+                    fallback_publish_track(
+                        session,
+                        media,
+                        subscriptions,
+                        config,
+                        TrackKind::Video,
+                        playback,
+                        recording_requested,
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+    if let Some(properties) = audio_properties
+        && session.subscribe_audio
+    {
+        let Some(audio_info) = session.audio_info.as_mut() else {
+            return Err(Error::Other("audio_info is None".to_string()));
+        };
+        if let Err(e) = initialize_audio_from_publish(
+            audio_info,
+            &properties,
+            session.catalog_state.catalog(),
+            &config.clear_keys,
+        ) {
+            tracing::warn!(
+                "Failed to initialize the audio track from PUBLISH; falling back to SUBSCRIBE: {e}"
+            );
+            discard_publish_for_kind(media, subscriptions, TrackKind::Audio);
+            if startup_aborted {
+                session.subscribe_audio = false;
+            } else {
+                fallback_publish_track(
+                    session,
+                    media,
+                    subscriptions,
+                    config,
+                    TrackKind::Audio,
+                    playback,
+                    recording_requested,
+                )
+                .await?;
+            }
+        }
+    }
+    let track_video_config =
+        track_video_config.or_else(|| media.fallback_video_track_config.take());
+    if startup_aborted {
+        if !session.subscribe_video {
+            session.video_latency = None;
+        }
+        if !session.subscribe_audio {
+            session.audio_latency = None;
+        }
+        apply_catalog_target_latency(
+            &session.catalog_state,
+            &session.target_latency_ms,
+            session.video_latency,
+            session.audio_latency,
+            session.subscribe_video,
+            session.subscribe_audio,
+        );
+        session.video_subscribed.store(
+            session.subscribe_video,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    if !session.subscribe_video && !session.subscribe_audio {
+        return Err(Error::Other(
+            "no usable tracks found in catalog (expected av01/avc1/hvc1/hev1/opus/mp4a)"
+                .to_string(),
+        ));
+    }
+    rebuild_media_track_setups(session, media, playback, track_video_config);
+    media.audio_params = audio_params_for_session(session)?;
+    Ok(startup_aborted)
+}
+
+/// PUBLISH 由来の購読を再生に使わないよう読み捨てへ変える
+fn discard_publish_for_kind(
+    media: &mut MediaSubscriptionState,
+    subscriptions: &mut TrackSubscriptionState,
+    kind: TrackKind,
+) {
+    for subscription in subscriptions.publish_subscriptions.values_mut() {
+        if subscription.kind == kind {
+            subscription.kind = TrackKind::Discard;
+            if let Some(entry) = media.track_map.get_mut(&subscription.alias) {
+                entry.kind = TrackKind::Discard;
+            }
+        }
+    }
+}
+
+/// 起動時の PUBLISH を受理し、選択した video / audio なら Track Properties を返す
+async fn accept_publish_at_startup(
+    session: &mut CatalogSession,
+    media: &mut MediaSubscriptionState,
+    subscriptions: &mut TrackSubscriptionState,
+    request: &tokio_moq::moqt_client::IncomingRequest,
+    publish: &Publish,
+) -> Result<Option<(TrackKind, TrackProperties, Option<Location>)>> {
+    if !accepts_subscribe_tracks_publish(publish, subscriptions.tracks_request_id) {
+        tracing::warn!(
+            "Rejecting a PUBLISH without a matching SUBSCRIBE_TRACKS_ID at startup: request_id={}",
+            request.request_id,
+        );
+        session
+            .client
+            .send_request_error(
+                request.request_id,
+                shiguredo_moqt::error::REQUEST_UNINTERESTED,
+                "SUBSCRIBE_TRACKS_ID does not match",
+            )
+            .await?;
+        return Ok(None);
+    }
+    let alias = publish.track_alias;
+    let namespace = publish.track_namespace.clone();
+    let track_name = publish.track_name.clone();
+    let duplicate = is_already_subscribed_publish(publish, &subscriptions.subscribed_tracks);
+    let kind = if duplicate {
+        TrackKind::Discard
+    } else if let Some(target) = subscriptions.publish_targets.iter().find(|target| {
+        target.namespace == namespace && target.track_name.as_slice() == track_name.as_slice()
+    }) {
+        if subscriptions.fallback_tracks.contains(&target.kind)
+            || subscriptions
+                .publish_subscriptions
+                .values()
+                .any(|subscription| subscription.kind == target.kind)
+        {
+            TrackKind::Discard
+        } else {
+            target.kind
+        }
+    } else {
+        TrackKind::Discard
+    };
+    if media.track_map.contains_key(&alias) {
+        tracing::warn!(
+            "Rejecting a PUBLISH that reuses an existing track alias: \
+             request_id={}, namespace={}, track={}, alias={alias}",
+            request.request_id,
+            serialize_namespace(&namespace),
+            serialize_track_name(&track_name),
+        );
+        session
+            .client
+            .send_request_error(
+                request.request_id,
+                shiguredo_moqt::error::REQUEST_UNINTERESTED,
+                "track alias is already used by another subscription",
+            )
+            .await?;
+        return Ok(None);
+    }
+    let id = insert_track_subscription(&mut media.track_map, alias, kind);
+    subscriptions.publish_subscriptions.insert(
+        request.request_id,
+        PublishSubscription {
+            id,
+            namespace: namespace.clone(),
+            track_name: track_name.clone(),
+            kind,
+            alias,
+            state: PublishSubscriptionState::Pending,
+        },
+    );
+    if let Err(e) = session.client.send_request_ok(request.request_id).await {
+        media.track_map.remove(&alias);
+        subscriptions
+            .publish_subscriptions
+            .remove(&request.request_id);
+        tracing::warn!(
+            "Failed to accept PUBLISH for SUBSCRIBE_TRACKS: request_id={}, {e}",
+            request.request_id,
+        );
+        return Ok(None);
+    }
+    if let Some(subscription) = subscriptions
+        .publish_subscriptions
+        .get_mut(&request.request_id)
+    {
+        subscription.state = PublishSubscriptionState::Established;
+    }
+    tracing::info!(
+        "Accepted PUBLISH for SUBSCRIBE_TRACKS: request_id={}, namespace={}, track={}, \
+         alias={alias}, duplicate={duplicate}, kind={kind:?}",
+        request.request_id,
+        serialize_namespace(&namespace),
+        serialize_track_name(&track_name),
+    );
+    if matches!(kind, TrackKind::Video | TrackKind::Audio) {
+        let largest_object = publish
+            .parameters
+            .largest_object()
+            .map(|(group_id, object_id)| Location {
+                group_id,
+                object_id,
+            });
+        Ok(Some((
+            kind,
+            publish.track_properties.clone(),
+            largest_object,
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 選択した Track を SUBSCRIBE へフォールバックする
+async fn fallback_publish_track(
+    session: &mut CatalogSession,
+    media: &mut MediaSubscriptionState,
+    subscriptions: &mut TrackSubscriptionState,
+    config: &Config,
+    kind: TrackKind,
+    playback: bool,
+    recording_requested: bool,
+) -> Result<()> {
+    subscriptions.fallback_tracks.insert(kind);
+    let mut selection_changed = false;
+    match kind {
+        TrackKind::Video => {
+            let mut excluded: HashSet<String> = HashSet::new();
+            loop {
+                let outcome = subscribe_video_track(SubscribeVideoContext {
+                    client: &mut session.client,
+                    video_info: &mut session.video_info,
+                    catalog_state: &session.catalog_state,
+                    clear_keys: &config.clear_keys,
+                    config,
+                    track_map: &mut media.track_map,
+                    active_requests: &mut session.active_requests,
+                    fetch_targets: &media.fetch_targets,
+                    fetch_requests: &mut media.fetch_requests,
+                    video_request_id: &mut media.video_request_id,
+                    video_alias: &mut media.video_alias,
+                    video_largest_object: &mut media.video_largest_object,
+                    video_codec: &mut media.video_codec,
+                    playback,
+                    recording_requested,
+                })
+                .await?;
+                match outcome {
+                    VideoSubscribeOutcome::Subscribed { track_video_config } => {
+                        media.fallback_video_track_config = track_video_config;
+                        if let Some(info) = &session.video_info {
+                            subscriptions.subscribed_tracks.push((
+                                info.namespace.clone(),
+                                info.track_name.as_bytes().to_vec(),
+                            ));
+                        }
+                        break;
+                    }
+                    VideoSubscribeOutcome::Unusable { track_name } => {
+                        excluded.insert(track_name);
+                        if let Some((info, latency)) =
+                            next_video_candidate(session, config, &excluded)
+                        {
+                            session.video_info = Some(info);
+                            session.video_latency = latency;
+                            selection_changed = true;
+                            continue;
+                        }
+                        session.video_info = None;
+                        session.subscribe_video = false;
+                        session.video_latency = None;
+                        session
+                            .video_subscribed
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        selection_changed = true;
+                        tracing::warn!(
+                            "No usable video track after SUBSCRIBE fallback; continuing without video"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        TrackKind::Audio => {
+            let mut excluded: HashSet<String> = HashSet::new();
+            loop {
+                let outcome = subscribe_audio_track(SubscribeAudioContext {
+                    client: &mut session.client,
+                    audio_info: &mut session.audio_info,
+                    catalog_state: &session.catalog_state,
+                    clear_keys: &config.clear_keys,
+                    config,
+                    track_map: &mut media.track_map,
+                    active_requests: &mut session.active_requests,
+                    audio_request_id: &mut media.audio_request_id,
+                    audio_alias: &mut media.audio_alias,
+                    audio_largest_object: &mut media.audio_largest_object,
+                })
+                .await?;
+                match outcome {
+                    AudioSubscribeOutcome::Subscribed { .. } => {
+                        if let Some(info) = &session.audio_info {
+                            subscriptions.subscribed_tracks.push((
+                                info.namespace.clone(),
+                                info.track_name.as_bytes().to_vec(),
+                            ));
+                        }
+                        break;
+                    }
+                    AudioSubscribeOutcome::Unusable { track_name } => {
+                        excluded.insert(track_name);
+                        if let Some((info, latency)) =
+                            next_audio_candidate(session, config, &excluded)
+                        {
+                            session.audio_info = Some(info);
+                            session.audio_latency = latency;
+                            selection_changed = true;
+                            continue;
+                        }
+                        session.audio_info = None;
+                        session.subscribe_audio = false;
+                        session.audio_latency = None;
+                        selection_changed = true;
+                        tracing::warn!(
+                            "No usable audio track after SUBSCRIBE fallback; continuing without audio"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if selection_changed {
+        apply_catalog_target_latency(
+            &session.catalog_state,
+            &session.target_latency_ms,
+            session.video_latency,
+            session.audio_latency,
+            session.subscribe_video,
+            session.subscribe_audio,
+        );
+        session.video_subscribed.store(
+            session.subscribe_video,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    Ok(())
+}
+
+/// PUBLISH の Track Properties から映像トラックの初期化データを解決する
+fn initialize_video_from_publish(
+    video_info: &mut VideoTrackInfo,
+    properties: &TrackProperties,
+    catalog: Option<&MsfCatalog>,
+    clear_keys: &[ClearKey],
+) -> Result<Option<Vec<u8>>> {
+    let Some(deferred) = video_info.deferred_init.clone() else {
+        return Ok(properties.find_bytes(PROP_VIDEO_CONFIG).map(<[u8]>::to_vec));
+    };
+    let Some(catalog) = catalog else {
+        return Err(Error::Other(
+            "catalog is not available for cmaf video initialization".to_string(),
+        ));
+    };
+    let property_bytes = properties.find_bytes(deferred.property_type);
+    let Some(resolved) = resolve_deferred_cmaf_init(
+        &deferred,
+        property_bytes,
+        catalog,
+        TrackRole::Video,
+        &video_info.codec,
+        clear_keys,
+    ) else {
+        return Err(Error::Other(
+            "failed to resolve cmaf video initialization data from PUBLISH".to_string(),
+        ));
+    };
+    let init_resolution = resolved
+        .init
+        .as_ref()
+        .and_then(|init| init.sample_entry().video_resolution());
+    let width = if deferred.track.width.is_some() {
+        video_info.width
+    } else {
+        match init_resolution {
+            Some((width, _)) => u32::from(width),
+            None => {
+                return Err(Error::Other(
+                    "the CMAF Header has no video resolution and the catalog does not declare width"
+                        .to_string(),
+                ));
+            }
+        }
+    };
+    let height = if deferred.track.height.is_some() {
+        video_info.height
+    } else {
+        match init_resolution {
+            Some((_, height)) => u32::from(height),
+            None => {
+                return Err(Error::Other(
+                    "the CMAF Header has no video resolution and the catalog does not declare height"
+                        .to_string(),
+                ));
+            }
+        }
+    };
+    video_info.width = width;
+    video_info.height = height;
+    video_info.init = resolved.init;
+    video_info.protected = resolved.protection.protected;
+    video_info.decryption = resolved.protection.decryption;
+    video_info.deferred_init = None;
+    Ok(None)
+}
+
+/// PUBLISH の Track Properties から音声トラックの初期化データを解決する
+fn initialize_audio_from_publish(
+    audio_info: &mut AudioTrackInfo,
+    properties: &TrackProperties,
+    catalog: Option<&MsfCatalog>,
+    clear_keys: &[ClearKey],
+) -> Result<()> {
+    let Some(deferred) = audio_info.deferred_init.clone() else {
+        return Ok(());
+    };
+    let Some(catalog) = catalog else {
+        return Err(Error::Other(
+            "catalog is not available for cmaf audio initialization".to_string(),
+        ));
+    };
+    let property_bytes = properties.find_bytes(deferred.property_type);
+    let Some(resolved) = resolve_deferred_cmaf_init(
+        &deferred,
+        property_bytes,
+        catalog,
+        TrackRole::Audio,
+        &audio_info.codec,
+        clear_keys,
+    ) else {
+        return Err(Error::Other(
+            "failed to resolve cmaf audio initialization data from PUBLISH".to_string(),
+        ));
+    };
+    audio_info.init = resolved.init;
+    audio_info.protected = resolved.protection.protected;
+    audio_info.decryption = resolved.protection.decryption;
+    audio_info.deferred_init = None;
+    validate_audio_init_against_catalog(
+        &audio_info.codec,
+        audio_info.samplerate,
+        &audio_info.channel_config,
+        audio_info.init.as_deref(),
+    );
+    Ok(())
+}
+
+/// catalog の選択から音声のサンプルレートとチャンネル数を求める
+fn audio_params_for_session(session: &CatalogSession) -> Result<Option<(u32, u8)>> {
+    if !session.subscribe_audio {
+        return Ok(None);
+    }
+    let Some(info) = session.audio_info.as_ref() else {
+        return Ok(None);
+    };
+    let channels = match info.channel_config.as_str() {
+        "1" => 1u8,
+        "2" => 2u8,
+        other => {
+            return Err(Error::Other(format!(
+                "unsupported audio channel_config: {other}"
+            )));
+        }
+    };
+    Ok(Some((info.samplerate, channels)))
 }
 
 /// 移行と再発行に使う catalog 購読の状態を組み立てる
@@ -2511,7 +3387,10 @@ pub(super) fn build_pipeline_state(
         sap_timeline_state: channels.sap_timeline_state,
         subscribed_tracks: subscriptions.subscribed_tracks,
         tracks_request_id: subscriptions.tracks_request_id,
-        ignored_publish_requests: subscriptions.ignored_publish_requests,
+        publish_subscriptions: subscriptions.publish_subscriptions,
+        publish_targets: subscriptions.publish_targets,
+        fallback_tracks: subscriptions.fallback_tracks,
+        pending_client_events: subscriptions.pending_client_events,
         resubscribe_plan: catalog.resubscribe_plan,
         catalog_request_id: catalog.catalog_request_id,
         catalog_alias: catalog.catalog_alias,

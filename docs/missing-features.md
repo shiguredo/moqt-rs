@@ -302,9 +302,15 @@ transport 層の `send_request_ok` も Track Properties を渡せない
 
 moq-sub は `--subscribe-tracks` を指定したときだけ、自側が送った SUBSCRIBE_TRACKS の
 Request ID に一致する `SUBSCRIBE_TRACKS_ID` (0x36) を持つ PUBLISH を PUBLISH_OK で受理する
-(`crates/moq-sub/src/pipeline.rs`)。受理した購読の Object は再生 / 録画に使わず、subgroup stream と
-datagram の両方で読み捨てる。既存の購読と同じ Track Alias を持つ PUBLISH は、alias だけでは
+(`crates/moq-sub/src/pipeline.rs`)。catalog から選択した video / audio の Full Track Name に
+一致する PUBLISH は PUBLISH_OK で受理し、subgroup stream と datagram の Object を再生・録画へ
+流す。選択していない Track、catalog、SAP Type timeline、同じ役割の 2 つ目以降の PUBLISH は
+受理して Object を読み捨てる。既存の購読と同じ Track Alias を持つ PUBLISH は、alias だけでは
 購読を区別できないため `UNINTERESTED` (0x20) で拒否する。
+
+SUBSCRIBE_TRACKS の REQUEST_ERROR や送信失敗、選択した Track の PUBLISH_SKIPPED、
+`--namespace` 外の Track、PUBLISH のタイムアウトでは、その Track を従来の SUBSCRIBE 再生へ
+フォールバックする。PUBLISH 起点の PUBLISH_DONE は役割の恒久終了にしない。
 
 それ以外の PUBLISH は「不要」として `UNINTERESTED`、SUBSCRIBE / FETCH / TRACK_STATUS は
 `NOT_SUPPORTED` (0x3) で拒否する。PUBLISH の拒否時は、当該 subscription に属する open な

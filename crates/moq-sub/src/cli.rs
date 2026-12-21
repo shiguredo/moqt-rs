@@ -63,9 +63,10 @@ pub struct Config {
     pub no_play: bool,
     /// SUBSCRIBE_TRACKS を送るかどうか
     ///
-    /// 有効にすると、catalog / 映像 / 音声の購読を確立したあとに namespace prefix の
-    /// SUBSCRIBE_TRACKS を送る。publisher が返す PUBLISH は受理するが、受信した Object は
-    /// 再生に使わず読み捨てる (既存の catalog 経由の購読は変わらない)。
+    /// 有効にすると、catalog を SUBSCRIBE で取得したあと、選択した映像 / 音声の
+    /// SUBSCRIBE を送らずに namespace prefix の SUBSCRIBE_TRACKS を送る。選択した
+    /// Full Track Name の PUBLISH を PUBLISH_OK で受理し、その Object を再生・録画へ
+    /// 流す。SAP Type timeline は従来どおり SUBSCRIBE で取得する。
     pub subscribe_tracks: bool,
     /// SUBSCRIBE に載せる RENDEZVOUS_TIMEOUT (ミリ秒)
     ///
@@ -576,10 +577,11 @@ fn parse_from(mut args: noargs::RawArgs) -> noargs::Result<Option<Config>> {
         .take(&mut args)
         .is_present();
 
-    // SUBSCRIBE_TRACKS は付加的な購読である。既定では送らず、指定したときだけ送る。
-    // publisher が返す PUBLISH は受理するが、受信した Object は再生に使わず読み捨てる。
+    // SUBSCRIBE_TRACKS は catalog から選択した video / audio を PUBLISH で受ける
+    // モードである。既定では送らず、指定したときだけ送る。SAP Type timeline と catalog は
+    // 従来どおり SUBSCRIBE で取得する。
     let subscribe_tracks: bool = noargs::flag("subscribe-tracks")
-        .doc("Send SUBSCRIBE_TRACKS for the namespace prefix and accept the resulting PUBLISH messages (received objects are discarded; catalog-based subscriptions are unchanged)")
+        .doc("Send SUBSCRIBE_TRACKS for the namespace prefix and play selected video/audio tracks received via PUBLISH (catalog is still subscribed; SAP timeline stays on SUBSCRIBE; fall back to SUBSCRIBE when a track cannot be received via PUBLISH)")
         .take(&mut args)
         .is_present();
 

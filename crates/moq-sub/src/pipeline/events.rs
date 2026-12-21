@@ -553,7 +553,7 @@ pub(super) async fn apply_reissued_subscription(
             video_alias,
             audio_alias,
             sap_timeline_alias,
-            ignored_publish_requests,
+            publish_subscriptions,
             ..
         } = state;
         // 旧 alias を外して新しい alias を登録する
@@ -565,7 +565,7 @@ pub(super) async fn apply_reissued_subscription(
             TrackKind::SapTimeline => *sap_timeline_alias,
             // 再発行は catalog / 映像 / 音声 / SAP timeline を
             // 対象とするため通常は到達しない
-            TrackKind::Discard => ignored_publish_requests.get(&request_id).copied(),
+            TrackKind::Discard => publish_subscriptions.get(&request_id).map(|s| s.alias),
         };
         let new_alias = reissued.subscription.track_alias;
         {
@@ -681,7 +681,7 @@ pub(super) async fn handle_goaway_subscribe(
         audio_request_id: _,
         video_alias: _,
         audio_alias: _,
-        ignored_publish_requests: _,
+        publish_subscriptions: _,
         resubscribe_plan: _,
         catalog_request_id: _,
         catalog_alias: _,
@@ -841,7 +841,7 @@ pub(super) async fn handle_request_goaway(
         video_request_id,
         audio_request_id,
         sap_timeline_request_id,
-        ignored_publish_requests,
+        publish_subscriptions,
         catalog_request_id,
         migration_in_progress,
         ..
@@ -854,7 +854,7 @@ pub(super) async fn handle_request_goaway(
         );
         return Ok(false);
     }
-    if ignored_publish_requests.contains_key(&request_id) {
+    if publish_subscriptions.contains_key(&request_id) {
         // SUBSCRIBE_TRACKS の結果として受理した PUBLISH は
         // publisher 起点の購読であり、自側からは再発行できない。
         // 当該 request の終端は Session の期限に任せる
@@ -945,7 +945,7 @@ pub(super) async fn handle_goaway_received(
         object_mode_video: _,
         audio_params: _,
         audio_codec: _,
-        ignored_publish_requests: _,
+        publish_subscriptions: _,
         resubscribe_plan: _,
         catalog_request_id: _,
         catalog_alias: _,
@@ -1115,7 +1115,8 @@ pub(super) async fn handle_publish_done_received(
         video_request_id,
         audio_request_id,
         sap_timeline_request_id,
-        ignored_publish_requests,
+        publish_subscriptions,
+        fallback_tracks,
         catalog_request_id,
         ..
     } = state;
@@ -1136,7 +1137,13 @@ pub(super) async fn handle_publish_done_received(
     // SUBSCRIBE_TRACKS の結果として受理した購読の PUBLISH_DONE は、
     // 映像・音声の終了判定に使わない。Session の drain が終わるまで
     // alias を残し、tick で track_map から外す
-    if ignored_publish_requests.contains_key(&request_id) {
+    if publish_subscriptions.contains_key(&request_id) {
+        if let Some(subscription) = publish_subscriptions.get(&request_id)
+            && matches!(subscription.kind, TrackKind::Video | TrackKind::Audio)
+        {
+            // 同じ役割の 2 つ目以降の PUBLISH は再生に使わず読み捨てる
+            fallback_tracks.insert(subscription.kind);
+        }
         publish_done_pending.insert(request_id, (TrackKind::Discard, disposition));
         tracing::info!(
             "PUBLISH_DONE for a PUBLISH-originated subscription: \
@@ -1413,7 +1420,9 @@ pub(super) async fn accept_subscribe_tracks_publish(
         data_plane,
         track_map,
         subscribed_tracks,
-        ignored_publish_requests,
+        publish_subscriptions,
+        publish_targets,
+        fallback_tracks,
         session_generation,
         datagram_session_tx,
         ..
@@ -1422,6 +1431,26 @@ pub(super) async fn accept_subscribe_tracks_publish(
     let namespace = publish.track_namespace.clone();
     let track_name = publish.track_name.clone();
     let duplicate = is_already_subscribed_publish(publish, subscribed_tracks);
+    // 選択した video / audio の PUBLISH だけを再生に使う。catalog / SAP Type timeline /
+    // 選択していない Track / 同じ役割の 2 つ目以降の PUBLISH / フォールバック済みの役割は
+    // 読み捨てる。
+    let kind = if duplicate {
+        TrackKind::Discard
+    } else if let Some(target) = publish_targets.iter().find(|target| {
+        target.namespace == namespace && target.track_name.as_slice() == track_name.as_slice()
+    }) {
+        if fallback_tracks.contains(&target.kind)
+            || publish_subscriptions
+                .values()
+                .any(|subscription| subscription.kind == target.kind)
+        {
+            TrackKind::Discard
+        } else {
+            target.kind
+        }
+    } else {
+        TrackKind::Discard
+    };
     // 既存の購読と同じ alias が使われると、data stream がどちらの
     // 購読のものか alias だけでは区別できない。同じ track に対する
     // alias の共有は §3.1.3 が許可しているため、既存の再生経路を
@@ -1454,12 +1483,25 @@ pub(super) async fn accept_subscribe_tracks_publish(
         let mut map = track_map
             .write()
             .expect("track_map lock must not be poisoned");
-        insert_track_subscription(&mut map, alias, TrackKind::Discard);
+        let id = insert_track_subscription(&mut map, alias, kind);
+        publish_subscriptions.insert(
+            request.request_id,
+            PublishSubscription {
+                id,
+                namespace: namespace.clone(),
+                track_name: track_name.clone(),
+                kind,
+                alias,
+                state: PublishSubscriptionState::Pending,
+            },
+        );
         Arc::new(map.clone())
     };
     match client.send_request_ok(request.request_id).await {
         Ok(()) => {
-            ignored_publish_requests.insert(request.request_id, alias);
+            if let Some(subscription) = publish_subscriptions.get_mut(&request.request_id) {
+                subscription.state = PublishSubscriptionState::Established;
+            }
             // datagram 受信タスクの alias 表も差し替える
             let _ = datagram_session_tx.send(DatagramSession {
                 handle: client.handle(),
@@ -1470,7 +1512,7 @@ pub(super) async fn accept_subscribe_tracks_publish(
             tracing::info!(
                 "Accepted PUBLISH for SUBSCRIBE_TRACKS: request_id={}, \
                                          namespace={}, track={}, alias={alias}, \
-                                         duplicate={duplicate}",
+                                         duplicate={duplicate}, kind={kind:?}",
                 request.request_id,
                 serialize_namespace(&namespace),
                 serialize_track_name(&track_name),
@@ -1485,6 +1527,7 @@ pub(super) async fn accept_subscribe_tracks_publish(
                     .write()
                     .expect("track_map lock must not be poisoned");
                 map.remove(&alias);
+                publish_subscriptions.remove(&request.request_id);
                 Arc::new(map.clone())
             };
             let _ = datagram_session_tx.send(DatagramSession {
@@ -1532,16 +1575,32 @@ pub(super) async fn handle_publish_skipped_received(
     track_namespace: TrackNamespace,
     track_name: Vec<u8>,
 ) -> Result<bool> {
-    let PipelineState { .. } = state;
+    let PipelineState {
+        publish_targets, ..
+    } = state;
     // draft-ietf-moq-transport-23 §9.18 (PUBLISH_SKIPPED):
     // SUBSCRIBE_TRACKS に一致したが購読を作らなかった track である。
-    // 状態は変えず、観測できるようにログだけ残す
-    tracing::info!(
-        "Received PUBLISH_SKIPPED: request_id={request_id}, \
-                                 namespace={}, track={}",
-        serialize_namespace(&track_namespace),
-        serialize_track_name(&track_name),
-    );
+    // 起動時に選択した Track の PUBLISH_SKIPPED は、SUBSCRIBE_TRACKS の PUBLISH 待ちの
+    // 中で SUBSCRIBE へフォールバック済みである。ここでは状態を変えず、観測できるように
+    // ログだけ残す
+    let selected = publish_targets.iter().any(|target| {
+        target.namespace == track_namespace && target.track_name.as_slice() == track_name.as_slice()
+    });
+    if selected {
+        tracing::warn!(
+            "Received PUBLISH_SKIPPED for a selected track after startup; keeping the current playback: \
+             request_id={request_id}, namespace={}, track={}",
+            serialize_namespace(&track_namespace),
+            serialize_track_name(&track_name),
+        );
+    } else {
+        tracing::info!(
+            "Received PUBLISH_SKIPPED: request_id={request_id}, \
+             namespace={}, track={}",
+            serialize_namespace(&track_namespace),
+            serialize_track_name(&track_name),
+        );
+    }
     Ok(false)
 }
 
@@ -2057,16 +2116,21 @@ pub(super) async fn resend_subscribe_tracks_on_migrated_session(state: &mut Pipe
         client,
         subscribe_tracks_namespace,
         tracks_request_id,
-        ignored_publish_requests,
+        publish_subscriptions,
+        fallback_tracks,
         ..
     } = state;
     // SUBSCRIBE_TRACKS は session 単位の namespace 要求であり、移行先で
     // 張り直す必要がある。PUBLISH 起点の購読と Request ID は旧 session の
     // ものなので破棄する (track_map は上の差し替えで catalog / 映像 / 音声
     // だけになっている)
-    ignored_publish_requests.clear();
+    publish_subscriptions.clear();
     *tracks_request_id = None;
     if *subscribe_tracks {
+        // 移行後は video / audio を SUBSCRIBE で張り直すため、同じ役割へ届く
+        // PUBLISH は再生に使わず読み捨てる
+        fallback_tracks.insert(TrackKind::Video);
+        fallback_tracks.insert(TrackKind::Audio);
         match client
             .subscribe_tracks(subscribe_tracks_namespace.clone(), MessageParameters::new())
             .await
@@ -2861,7 +2925,7 @@ pub(super) fn detach_ended_subscription(
         video_alias,
         audio_alias,
         sap_timeline_alias,
-        ignored_publish_requests,
+        publish_subscriptions,
         catalog_alias,
         session_generation,
         datagram_session_tx,
@@ -2873,7 +2937,7 @@ pub(super) fn detach_ended_subscription(
         TrackKind::Video => *video_alias,
         TrackKind::Audio => *audio_alias,
         TrackKind::SapTimeline => *sap_timeline_alias,
-        TrackKind::Discard => ignored_publish_requests.get(&request_id).copied(),
+        TrackKind::Discard => publish_subscriptions.get(&request_id).map(|s| s.alias),
     };
     // track_map と datagram 受信タスクの alias 表の両方から該当 alias を
     // 除去する。catalog は fill fetch stream が Request ID で振り分けられる
@@ -2903,7 +2967,7 @@ pub(super) fn detach_ended_subscription(
         TrackKind::Discard => {
             // 映像・音声の終了判定には使わない。後続の PUBLISH_DONE を
             // 別の購読として扱わないよう、対応表から外す
-            ignored_publish_requests.remove(&request_id);
+            publish_subscriptions.remove(&request_id);
         }
     }
 }
@@ -2996,7 +3060,8 @@ pub(super) fn remove_ended_discard_subscriptions(state: &mut PipelineState) {
         data_plane,
         publish_done_pending,
         track_map,
-        ignored_publish_requests,
+        publish_subscriptions,
+        fallback_tracks,
         session_generation,
         datagram_session_tx,
         ..
@@ -3005,7 +3070,7 @@ pub(super) fn remove_ended_discard_subscriptions(state: &mut PipelineState) {
     // request stream の reset でも終端しうる。PUBLISH_DONE の drain 待ちに載って
     // いるものは上のループが扱うため、それ以外で Session の回収が済んだ購読の
     // alias を track_map から外す
-    let ended_discard: Vec<u64> = ignored_publish_requests
+    let ended_discard: Vec<u64> = publish_subscriptions
         .iter()
         .filter(|(request_id, _)| !publish_done_pending.contains_key(request_id))
         .filter(|(request_id, _)| {
@@ -3022,8 +3087,12 @@ pub(super) fn remove_ended_discard_subscriptions(state: &mut PipelineState) {
                 .write()
                 .expect("track_map lock must not be poisoned");
             for request_id in &ended_discard {
-                if let Some(alias) = ignored_publish_requests.remove(request_id) {
-                    map.remove(&alias);
+                if let Some(subscription) = publish_subscriptions.remove(request_id) {
+                    if matches!(subscription.kind, TrackKind::Video | TrackKind::Audio) {
+                        // 同じ役割の後続 PUBLISH を再生に使わない
+                        fallback_tracks.insert(subscription.kind);
+                    }
+                    map.remove(&subscription.alias);
                 }
             }
             Arc::new(map.clone())
@@ -3253,6 +3322,17 @@ pub(super) async fn close_session_and_finalize(state: &mut PipelineState) -> Res
 pub(super) async fn run_data_stream_loop(mut state: PipelineState) -> Result<()> {
     'main: loop {
         spawn_pending_streams(&mut state);
+
+        // SUBSCRIBE_TRACKS の PUBLISH 待ちの間に受け取ったイベントを先に処理する。
+        // 待ちの間に catalog 更新や他の要求が届いても取りこぼさない。
+        while let Some(event) = state.pending_client_events.pop_front() {
+            if matches!(
+                handle_client_event(&mut state, Ok(Some(event))).await,
+                LoopFlow::Break
+            ) {
+                break 'main;
+            }
+        }
 
         // 水が多すぎるときは accept を止める。select! の分岐に入らなければ
         // 接続が stream を保持する

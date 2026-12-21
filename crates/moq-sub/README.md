@@ -172,7 +172,7 @@ cargo run -p moq-sub -- --url moqt://127.0.0.1:4443 --namespace moq-example --re
 | `--mp4` | | 受信した音声 / 映像を MP4 へ保存する (再エンコードせずに mux する。loc の映像は VP8 / VP9 / AV1 / H.264 / H.265、音声は Opus / AAC-LC。locmaf / cmaf は CMAF Header の sample entry を使う。保護 track を含む録画は fragmented MP4 になり、LOCMAF と cmaf の track を録画する。既存ファイルは上書きする) |
 | `--clear-key` | | CENC で保護された LOCMAF と cmaf の track を復号する鍵を `KID:KEY` で指定する。繰り返し指定でき、同じ KID の重複はエラーになる。KID は `tenc.default_KID` と照合する。`cenc` だけに対応し、`cbcs` の保護 track は復号しない。鍵はログとエラーメッセージに出さない。開発用途に限る (鍵は argv に残る) |
 | `--no-play` | | 再生を行わない (SDL を初期化せず、デコードもしない) |
-| `--subscribe-tracks` | | namespace prefix の SUBSCRIBE_TRACKS を送り、publisher からの PUBLISH を受理する。受信した Object は再生に使わず読み捨てる (catalog からの購読は変わらない) |
+| `--subscribe-tracks` | | namespace prefix の SUBSCRIBE_TRACKS を送り、catalog から選択した video / audio の PUBLISH を再生・録画に使う。catalog は SUBSCRIBE で取得し、SAP Type timeline は SUBSCRIBE のまま。PUBLISH で受けられない Track は SUBSCRIBE へフォールバックする |
 | `--rendezvous-timeout-ms` | `10000` | SUBSCRIBE に載せる `RENDEZVOUS_TIMEOUT` (0〜25000 ms)。publisher がまだ居ない track への購読を relay が保持する時間 (draft-ietf-moq-transport-23 §9.19.6)。0 は待たずに `DOES_NOT_EXIST` を返させる指定であり、既定の 10 秒は publisher の起動が購読より遅れる場合に備える |
 
 ## publisher の起動待ち (RENDEZVOUS_TIMEOUT)
@@ -208,23 +208,29 @@ QMux 経路 (`--transport qmux`) は experimental である。QMux は TCP + TLS
 
 ## SUBSCRIBE_TRACKS (namespace 単位の購読)
 
-`--subscribe-tracks` を指定すると、catalog / 映像 / 音声 / SAP Type timeline (購読する場合) の
-購読を確立したあとに、`--namespace` の Track Namespace Prefix で SUBSCRIBE_TRACKS (`0x51`) を送る
+`--subscribe-tracks` を指定すると、catalog を SUBSCRIBE で取得したあとに、`--namespace` の
+Track Namespace Prefix で SUBSCRIBE_TRACKS (`0x51`) を送る
 (draft-ietf-moq-transport-23 §3.6 / §9.17)。既定では送らない。
 
+- catalog は従来どおり SUBSCRIBE で取得し、SAP Type timeline も SUBSCRIBE で取得する。
+  video / audio は SUBSCRIBE を送らず、選択した Full Track Name の PUBLISH で受ける
 - publisher は prefix に一致する track を `SUBSCRIBE_TRACKS_ID` (`0x36`) 付きの PUBLISH で返す。
-  moq-sub は一致する PUBLISH を PUBLISH_OK で受理する
-- 受信した PUBLISH 購読の Object は再生・録画に使わず読み捨てる。catalog が示す映像・音声・
-  SAP Type timeline の再生経路は SUBSCRIBE のまま変えない
-- 既に SUBSCRIBE している Full Track Name の PUBLISH も受理して Object を捨てる。ただし
-  PUBLISH の Track Alias が既存の購読と衝突する場合は、data stream を alias だけで区別できない
-  ため `UNINTERESTED` で拒否する
-- `PUBLISH_SKIPPED` と SUBSCRIBE_TRACKS への `REQUEST_ERROR` はログに残し、既存の再生は続ける
-- session 移行 (GOAWAY) のあとは移行先で SUBSCRIBE_TRACKS を送り直す。request stream 単位の
+  moq-sub は選択した video / audio の Full Track Name に一致する PUBLISH を PUBLISH_OK で受理し、
+  PUBLISH の Track Properties から cmaf の initRef と Video / Audio Config を解決して
+  復号器・録画器を初期化する。`LARGEST_OBJECT` を購読境界に使う
+- 選択していない Track、catalog、SAP Type timeline、同じ役割の 2 つ目以降の PUBLISH は
+  PUBLISH_OK で受理して Object を読み捨てる。PUBLISH の Track Alias が既存の購読と衝突する場合は、
+  data stream を alias だけで区別できないため `UNINTERESTED` で拒否する
+- SUBSCRIBE_TRACKS の REQUEST_ERROR や送信失敗、選択した Track の PUBLISH_SKIPPED、
+  `--namespace` 外の Track、PUBLISH のタイムアウトでは、その Track を SUBSCRIBE へフォールバックする。
+  フォールバック後に同じ役割へ届いた PUBLISH は読み捨てる
+- PUBLISH 起点の PUBLISH_DONE は役割の恒久終了にせず、既存の無視経路を維持する
+- session 移行 (GOAWAY) のあとは移行先で SUBSCRIBE_TRACKS を送り直し、video / audio は
+  SUBSCRIBE で張り直す。request stream 単位の
   GOAWAY では PUBLISH 起点の購読を再発行しない
 
 SUBSCRIBE_TRACKS に対応しない publisher は `REQUEST_ERROR` を返すため、`--subscribe-tracks` は
-その場合も警告ログだけを出して続行する。
+その場合も選択した video / audio を SUBSCRIBE へフォールバックして再生を続ける。
 
 ## track の選択とフォールバック
 
@@ -236,6 +242,8 @@ cmaf の track-property initData は、候補選択の時点では CMAF Header �
 確立して SUBSCRIBE_OK の Track Property を受け取った後に CMAF Header を解析し、保護判定と
 catalog に無い解像度の補完を行う。Track Property の欠落・不正、CMAF Header の不正、保護判定や
 解像度補完の失敗時は購読をキャンセルし、英語の警告を残して同じ catalog の次の候補へ進む。
+`--subscribe-tracks` で PUBLISH から受ける track は、PUBLISH の Track Properties から
+同じ初期化データを解決する。
 
 映像 track を選ぶと、その track 名を `depends` に持つ SAP Type timeline track を
 `select_sap_type_timeline_track` で探し、namespace を解決して自動で SUBSCRIBE する。

@@ -318,8 +318,16 @@ struct PipelineState {
     subscribed_tracks: Vec<(TrackNamespace, Vec<u8>)>,
     /// SUBSCRIBE_TRACKS の request id
     tracks_request_id: Option<u64>,
-    /// PUBLISH 起点の購読の request id と alias
-    ignored_publish_requests: HashMap<u64, u64>,
+    /// PUBLISH 起点の購読の Request ID ごとの状態
+    publish_subscriptions: HashMap<u64, PublishSubscription>,
+    /// 再生に使う PUBLISH 購読の対象 (選択した video / audio)
+    publish_targets: Vec<PublishPlaybackTarget>,
+    /// SUBSCRIBE へフォールバックした役割
+    ///
+    /// フォールバック後に同じ役割へ PUBLISH が届いても再生には使わず、読み捨てる。
+    fallback_tracks: HashSet<TrackKind>,
+    /// SUBSCRIBE_TRACKS の PUBLISH 待ちの間に受け取った未処理の client イベント
+    pending_client_events: std::collections::VecDeque<ClientEvent>,
     /// 再購読 / 再発行の計画
     resubscribe_plan: ResubscribePlan,
     /// catalog 購読の request id
