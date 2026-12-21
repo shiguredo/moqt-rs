@@ -114,4 +114,14 @@ jobs:
           MOQT_E2E_URL: ${{ secrets.TEST_MOQT_URI }}
           MOQT_E2E_TRANSPORT: ${{ vars.TEST_MOQT_TRANSPORT }}
           MOQT_E2E_INSECURE: ${{ vars.TEST_MOQT_INSECURE }}
-        run: cargo test --locked -p e2e-tests -- --ignored --test-threads=1
+        run: cargo test --locked -p e2e-tests -- --ignored --test-threads=1 --skip publish_and_subscribe_publisher_reconnect_roundtrip
+
+      # 再接続テストは publisher を複数回起動するため、直後のテストが relay の
+      # 状態解放待ちで不安定になりやすい。ほかのテストへ影響しないよう最後に実行する。
+      - name: relay を介した publisher 再接続を確認する
+        if: env.TEST_MOQT_URI != ''
+        env:
+          MOQT_E2E_URL: ${{ secrets.TEST_MOQT_URI }}
+          MOQT_E2E_TRANSPORT: ${{ vars.TEST_MOQT_TRANSPORT }}
+          MOQT_E2E_INSECURE: ${{ vars.TEST_MOQT_INSECURE }}
+        run: cargo test --locked -p e2e-tests -- --ignored --test-threads=1 publish_and_subscribe_publisher_reconnect_roundtrip
