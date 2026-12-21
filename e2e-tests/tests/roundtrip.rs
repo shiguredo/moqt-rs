@@ -2185,6 +2185,7 @@ async fn try_fetch_catalog(
             cert: None,
             insecure: e2e_insecure(),
             impl_name: "e2e-catalog",
+            max_filter_ranges: None,
             receive_datagrams: false,
             datagram_max_size: None,
             multipath: tokio_moq::multipath::MultipathOptions::default(),

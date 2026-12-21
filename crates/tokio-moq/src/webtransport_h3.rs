@@ -3217,6 +3217,7 @@ mod tests {
                     wt,
                     "tokio-moq test",
                     &[],
+                    None,
                     &tokio_metrics::TaskMonitor::new(),
                 )
                 .await
@@ -3797,6 +3798,7 @@ mod tests {
                     wt,
                     "tokio-moq test",
                     &[],
+                    None,
                     &tokio_metrics::TaskMonitor::new(),
                 )
                 .await
@@ -3916,6 +3918,7 @@ mod tests {
                     wt,
                     "tokio-moq test",
                     &[],
+                    None,
                     &tokio_metrics::TaskMonitor::new(),
                 )
                 .await
@@ -4049,6 +4052,7 @@ mod tests {
                     wt,
                     "tokio-moq test",
                     &[],
+                    None,
                     &tokio_metrics::TaskMonitor::new(),
                 )
                 .await;

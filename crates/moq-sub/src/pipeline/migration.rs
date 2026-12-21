@@ -283,6 +283,7 @@ pub(super) async fn migrate_to_target(
         cert: request.cert.as_deref(),
         insecure: request.insecure,
         impl_name: "moq-sub",
+        max_filter_ranges: None,
         // subscriber は WebTransport 経路で datagram を継続受信する
         receive_datagrams: true,
         // subscriber は datagram を送らない
@@ -1358,6 +1359,7 @@ pub(super) async fn run_side_session(
         cert: request.cert.as_deref(),
         insecure: request.insecure,
         impl_name: "moq-sub",
+        max_filter_ranges: None,
         // subscriber は WebTransport 経路で datagram を継続受信する
         receive_datagrams: true,
         // subscriber は datagram を送らない

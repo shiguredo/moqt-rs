@@ -1043,7 +1043,9 @@ async fn send_publishes_to_request(
 
 /// 1 つの published track に SUBSCRIBE_TRACKS_ID 付きの PUBLISH を送る
 ///
-/// 記録前の検証で失敗した場合だけ PUBLISH_SKIPPED を送る。PUBLISH_OK は
+/// 記録前の検証で失敗した場合だけ PUBLISH_SKIPPED を送る。ただし
+/// TRACK_PROPERTY_FILTER 不通過の `LocalFilterMismatch` は PUBLISH を送っていない
+/// 記録前失敗として扱い、PUBLISH_SKIPPED を送らない。PUBLISH_OK は
 /// `RequestOkReceived` で受け取り、それまで `peer_subscriptions` へ追加しない。
 /// 記録前失敗は draft-ietf-moq-transport-23 §3.6.3 (Skipped Tracks) の扱いに従い、
 /// PUBLISH_SKIPPED は §9.18 (PUBLISH_SKIPPED)、SUBSCRIBE_TRACKS_ID は
@@ -1068,6 +1070,18 @@ async fn send_derived_publish(
                 || request.sent_skipped.contains(&track_name)
         });
     if already_sent {
+        return Ok(());
+    }
+    // TRACK_PROPERTY_FILTER を通過しない Track には PUBLISH も PUBLISH_SKIPPED も送らない。
+    // 要求の現在の累積パラメータで判定し、Length 0 の削除後はフィルタなしとして扱う
+    let passes = context
+        .subscribe_tracks_state
+        .requests
+        .iter()
+        .rev()
+        .find(|request| request.request_id == subscribe_tracks_request_id)
+        .is_some_and(|request| request.parameters.track_property_filter_passes(&properties));
+    if !passes {
         return Ok(());
     }
     let alias = context.track_aliases.allocate();
@@ -1121,6 +1135,18 @@ async fn send_derived_publish(
                     audio_config_sent: false,
                     ended: false,
                 });
+        }
+        Err(tokio_moq::error::SendPublishTrackError::SendRequest(
+            shiguredo_moqt::session::types::SendRequestError::LocalFilterMismatch,
+        )) => {
+            // フィルタ不通過は PUBLISH を送っていない記録前失敗である。PUBLISH_SKIPPED も
+            // 送らず、送信済み / skipped の記録も更新しない
+            context.track_aliases.release(alias);
+            tracing::info!(
+                "Skipping a derived PUBLISH that does not pass the track property filter: request_id={}, track={}",
+                subscribe_tracks_request_id,
+                String::from_utf8_lossy(&track_name),
+            );
         }
         Err(tokio_moq::error::SendPublishTrackError::SendRequest(_)) => {
             // PUBLISH を送出していないため、採番した alias を再利用できるように戻す

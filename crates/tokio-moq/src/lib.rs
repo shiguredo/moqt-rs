@@ -876,6 +876,12 @@ pub struct ConnectParams<'a> {
     pub insecure: bool,
     /// SETUP の MOQT IMPLEMENTATION (option type 0x07) に載せる実装名
     pub impl_name: &'a str,
+    /// SETUP の MAX_FILTER_RANGES (option type 0x06) に載せる上限
+    ///
+    /// `Some(n)` のとき option を n で載せ、`None` のときは載せない (既存の未宣言、
+    /// 既定 0 を保つ)。n は 1 つの SUBSCRIBE / SUBSCRIBE_TRACKS / FETCH に対する
+    /// 全 Range Filter の Range 総数で、FILL_PARAMETERS 内側の Range Filter も含む。
+    pub max_filter_ranges: Option<u64>,
     /// WebTransport 経路で datagram の継続受信を有効にする (subscriber が使う)
     pub receive_datagrams: bool,
     /// QMux 経路で送る予定の datagram の上限 (MOQT メッセージ全体の長さ。publisher が使う)
@@ -1151,17 +1157,30 @@ async fn connect_resolved(
                 authority,
                 params.impl_name,
                 &url.cat_tokens,
+                params.max_filter_ranges,
                 task_monitor,
             )
             .await
         }
         ConnectedTransport::WtH3(session) => {
-            MoqtClient::establish_wt(*session, params.impl_name, &url.cat_tokens, task_monitor)
-                .await
+            MoqtClient::establish_wt(
+                *session,
+                params.impl_name,
+                &url.cat_tokens,
+                params.max_filter_ranges,
+                task_monitor,
+            )
+            .await
         }
         ConnectedTransport::WtH2(session) => {
-            MoqtClient::establish_wt_h2(session, params.impl_name, &url.cat_tokens, task_monitor)
-                .await
+            MoqtClient::establish_wt_h2(
+                session,
+                params.impl_name,
+                &url.cat_tokens,
+                params.max_filter_ranges,
+                task_monitor,
+            )
+            .await
         }
         ConnectedTransport::Qmux(session) => {
             // 制御ストリームを開いた後はピアのトランスポートパラメータが届いている
@@ -1173,6 +1192,7 @@ async fn connect_resolved(
                 authority,
                 params.impl_name,
                 &url.cat_tokens,
+                params.max_filter_ranges,
                 task_monitor,
             )
             .await?;
@@ -1390,6 +1410,7 @@ mod tests {
             Some(&url.authority),
             "impl",
             &[],
+            None,
         );
         // PATH option の値そのものを確認する
         assert_eq!(options.path(), Some(b"/app".as_slice()));
@@ -1835,6 +1856,7 @@ mod tests {
             // 接続しないため検証の有無は結果に影響しない
             insecure: false,
             impl_name: "impl",
+            max_filter_ranges: None,
             receive_datagrams: false,
             datagram_max_size: None,
             multipath: MultipathOptions::default(),
@@ -2112,6 +2134,7 @@ mod tests {
             cert: Some("/nonexistent/ca.pem"),
             insecure: true,
             impl_name: "test-client",
+            max_filter_ranges: None,
             receive_datagrams: false,
             datagram_max_size: None,
             multipath: MultipathOptions::default(),
@@ -2145,6 +2168,7 @@ mod tests {
             cert: None,
             insecure: false,
             impl_name: "test-client",
+            max_filter_ranges: None,
             receive_datagrams: false,
             datagram_max_size: None,
             multipath: MultipathOptions {
@@ -2180,6 +2204,7 @@ mod tests {
             cert: None,
             insecure: false,
             impl_name: "test-client",
+            max_filter_ranges: None,
             receive_datagrams: false,
             datagram_max_size: None,
             multipath: MultipathOptions {
@@ -2214,6 +2239,7 @@ mod tests {
             cert: None,
             insecure: false,
             impl_name: "test-client",
+            max_filter_ranges: None,
             receive_datagrams: false,
             datagram_max_size: None,
             multipath: MultipathOptions {
@@ -2248,6 +2274,7 @@ mod tests {
             cert: None,
             insecure: false,
             impl_name: "test-client",
+            max_filter_ranges: None,
             receive_datagrams: false,
             datagram_max_size: None,
             multipath: MultipathOptions {
@@ -2295,6 +2322,7 @@ mod tests {
                 // テスト peer は自己署名証明書を使うため、証明書検証をスキップする
                 insecure: true,
                 impl_name: "test-client",
+                max_filter_ranges: None,
                 receive_datagrams: false,
                 datagram_max_size: None,
                 multipath: MultipathOptions::default(),
@@ -2373,6 +2401,7 @@ mod tests {
                 // テスト peer は自己署名証明書を使うため、証明書検証をスキップする
                 insecure: true,
                 impl_name: "test-client",
+                max_filter_ranges: None,
                 receive_datagrams: false,
                 datagram_max_size: None,
                 multipath: MultipathOptions::default(),

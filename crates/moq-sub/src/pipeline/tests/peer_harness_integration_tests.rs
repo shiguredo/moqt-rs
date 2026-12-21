@@ -176,6 +176,7 @@ async fn connect_pair_with_early_uni_streams(
         // テスト peer は自己署名証明書を使うため、証明書検証をスキップする
         insecure: true,
         impl_name: "moq-sub-test",
+        max_filter_ranges: None,
         receive_datagrams: true,
         datagram_max_size: None,
         multipath: tokio_moq::multipath::MultipathOptions::default(),
@@ -2171,6 +2172,11 @@ async fn run_accepts_a_publish_for_subscribe_tracks() {
         let peer = tokio::spawn(async move {
             let mut peer = server.accept().await.expect("接続を受理できること");
             peer.establish().await.expect("SETUP を交換できること");
+            assert_eq!(
+                peer.peer_max_filter_ranges(),
+                None,
+                "moq-sub の SETUP には MAX_FILTER_RANGES を載せないこと"
+            );
 
             // catalog 購読: RENDEZVOUS_TIMEOUT を載せ、fill fetch stream で
             // video / audio を含む独立カタログを届ける

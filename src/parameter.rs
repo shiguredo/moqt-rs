@@ -553,11 +553,17 @@ mod tests {
 /// `cat_tokens` は URL の MSF fragment から取り出した C4M 認可トークンであり、各要素を
 /// AUTHORIZATION_TOKEN (0x03) として含める。空の場合は含めない。この関数はトークンの
 /// バイト列を運ぶだけで、デコード・署名検証・認可は行わない。
+///
+/// `max_filter_ranges` は SETUP の MAX_FILTER_RANGES (0x06) に載せる上限である。
+/// `Some(n)` のとき option を n で載せ、`None` のときは載せない。n は 1 つの
+/// SUBSCRIBE / SUBSCRIBE_TRACKS / FETCH に対する全 Range Filter の Range 総数で、
+/// FILL_PARAMETERS 内側の Range Filter も含む。
 pub fn build_client_setup_options(
     path: Option<&str>,
     authority: Option<&str>,
     impl_name: &str,
     cat_tokens: &[Vec<u8>],
+    max_filter_ranges: Option<u64>,
 ) -> SetupOptions {
     let mut options = SetupOptions::new();
     if let Some(path) = path {
@@ -576,6 +582,12 @@ pub fn build_client_setup_options(
         option_type: SETUP_OPTION_MOQT_IMPLEMENTATION,
         value: SetupOptionValue::Bytes(impl_name.as_bytes().to_vec()),
     });
+    if let Some(max_filter_ranges) = max_filter_ranges {
+        options.push(SetupOption {
+            option_type: SETUP_OPTION_MAX_FILTER_RANGES,
+            value: SetupOptionValue::VarInt(max_filter_ranges),
+        });
+    }
     for token_value in cat_tokens {
         options.push(SetupOption {
             option_type: SETUP_OPTION_AUTHORIZATION_TOKEN,
@@ -604,6 +616,7 @@ mod setup_builder_tests {
             Some(&url.authority),
             "impl",
             &url.cat_tokens,
+            None,
         );
         assert_eq!(
             options.authorization_tokens(),
@@ -628,7 +641,32 @@ mod setup_builder_tests {
     /// C4M トークン無しでは AUTHORIZATION_TOKEN を含めない
     #[test]
     fn client_setup_options_omit_authorization_token_without_tokens() {
-        let options = build_client_setup_options(Some("/app"), Some("example.com"), "impl", &[]);
+        let options =
+            build_client_setup_options(Some("/app"), Some("example.com"), "impl", &[], None);
         assert!(options.authorization_tokens().is_empty());
+    }
+
+    /// MAX_FILTER_RANGES を指定したときだけ SETUP に載せる
+    #[test]
+    fn client_setup_options_include_max_filter_ranges_when_specified() {
+        let options =
+            build_client_setup_options(Some("/app"), Some("example.com"), "impl", &[], Some(16));
+        assert_eq!(
+            options.max_filter_ranges(),
+            Some(16),
+            "指定した MAX_FILTER_RANGES が SETUP に載ること"
+        );
+    }
+
+    /// MAX_FILTER_RANGES を指定しないときは SETUP に載せない
+    #[test]
+    fn client_setup_options_omit_max_filter_ranges_when_unspecified() {
+        let options =
+            build_client_setup_options(Some("/app"), Some("example.com"), "impl", &[], None);
+        assert_eq!(
+            options.max_filter_ranges(),
+            None,
+            "未指定の MAX_FILTER_RANGES は SETUP に載らないこと"
+        );
     }
 }

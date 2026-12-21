@@ -38,6 +38,12 @@ pub(super) struct PublishedTracks {
     pub(super) namespace: Option<u64>,
 }
 
+/// TRACK_PROPERTY_FILTER を含む Range Filter の総数上限
+///
+/// 1 つの SUBSCRIBE / SUBSCRIBE_TRACKS / FETCH に対する Range 総数の上限であり、
+/// 1 フィルタあたりの上限ではない。
+const MAX_FILTER_RANGES: u64 = 16;
+
 /// 接続に使う設定を組み立てる
 ///
 /// 初回接続と GOAWAY 後の移行で同じ値を使う。publisher は datagram を受信しない。
@@ -51,6 +57,7 @@ pub(super) fn publisher_connect_params<'a>(
         cert: config.cert.as_deref(),
         insecure: config.insecure,
         impl_name: "moq-pub",
+        max_filter_ranges: Some(MAX_FILTER_RANGES),
         // publisher は datagram を受信しない
         receive_datagrams: false,
         // QMux 経路で音声の OBJECT_DATAGRAM がピアの上限に収まるかを確立時に確認する。

@@ -249,13 +249,17 @@ pub(super) struct FillFetchRequest {
     /// fill range の終端
     pub(super) end: Location,
     /// fill fetch stream に実効 Range Filters があるか
+    ///
+    /// Range Filter 付きの fill fetch は [`serve_fill_fetch_stream`] の入口で reset する
+    /// ため、plan まで到達する要求は常に `false` である。
     pub(super) has_range_filters: bool,
 }
 
 /// fill fetch の要求値から `MediaCache::plan` を呼ぶ
 ///
-/// `FillFetchRequest::has_range_filters` をそのまま plan に渡す。イベントから要求までの
-/// 伝播と plan の marker 条件を分けてテストできるよう、副作用のない関数にしている。
+/// fill fetch は Range Filter 付きの要求を [`serve_fill_fetch_stream`] の入口で拒否する
+/// ため、この関数が plan へ渡す marker は常に `false` である。`MediaCache::plan` の
+/// marker 引数は API として残し、media の FETCH 経路と共有する。
 pub(super) fn plan_media_fill_fetch<'a>(
     media_cache: &'a mut MediaCache,
     namespace: &TrackNamespace,
@@ -269,7 +273,7 @@ pub(super) fn plan_media_fill_fetch<'a>(
         group_order,
         request.start,
         request.end,
-        request.has_range_filters,
+        false,
     )
 }
 
@@ -291,6 +295,21 @@ pub(super) async fn serve_fill_fetch_stream(
     media_cache: &mut MediaCache,
     request: FillFetchRequest,
 ) {
+    // fill fetch stream には REQUEST_ERROR が無いため、Range Filter 付きの要求は
+    // Object を送る前に reset で失敗を伝える
+    if request.has_range_filters {
+        tracing::warn!(
+            "Rejecting fill fetch with a range filter (request_id={}, track={}): filters are not supported",
+            request.request_id,
+            String::from_utf8_lossy(
+                &client
+                    .subscription_track_name(request.subscription_request_id)
+                    .unwrap_or_default()
+            ),
+        );
+        reject_fill_fetch(client, request.request_id).await;
+        return;
+    }
     match client.subscription_track_name(request.subscription_request_id) {
         Some(track) if track == MSF_CATALOG_TRACK_NAME => {
             serve_catalog_fill_fetch(client, catalog, request).await;
@@ -579,78 +598,4 @@ pub(super) async fn write_fetch_response_entries(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// FillFetchRequest の has_range_filters が plan の marker 条件に伝わること
-    #[test]
-    fn fill_fetch_request_propagates_range_filters_to_plan() {
-        let namespace = TrackNamespace::new(vec![b"live".to_vec()])
-            .expect("テスト用の namespace が正当であること");
-        let mut cache = MediaCache::new(60_000);
-        cache.insert_without_properties(
-            &namespace,
-            b"cam",
-            Location {
-                group_id: 0,
-                object_id: 5,
-            },
-            b"video",
-        );
-
-        let request_with_filters = FillFetchRequest {
-            request_id: 1,
-            subscription_request_id: 1,
-            start: Location {
-                group_id: 0,
-                object_id: 0,
-            },
-            end: Location {
-                group_id: 0,
-                object_id: 5,
-            },
-            has_range_filters: true,
-        };
-        let plan =
-            plan_media_fill_fetch(&mut cache, &namespace, b"cam", None, &request_with_filters);
-        match plan {
-            FetchPlan::Serve {
-                leading_non_existent,
-                ..
-            } => assert_eq!(
-                leading_non_existent,
-                Some(Location {
-                    group_id: 0,
-                    object_id: 4,
-                }),
-                "Range Filters ありでは先頭の非存在区間を明示すること"
-            ),
-            other => panic!("Serve が期待される: {other:?}"),
-        }
-
-        let request_without_filters = FillFetchRequest {
-            has_range_filters: false,
-            ..request_with_filters
-        };
-        let plan = plan_media_fill_fetch(
-            &mut cache,
-            &namespace,
-            b"cam",
-            None,
-            &request_without_filters,
-        );
-        match plan {
-            FetchPlan::Serve {
-                leading_non_existent,
-                ..
-            } => assert_eq!(
-                leading_non_existent, None,
-                "Range Filters なしでは未マーク gap として扱うこと"
-            ),
-            other => panic!("Serve が期待される: {other:?}"),
-        }
-    }
 }

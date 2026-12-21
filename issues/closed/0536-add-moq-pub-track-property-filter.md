@@ -1,7 +1,7 @@
 # moq-pub が MAX_FILTER_RANGES を宣言し TRACK_PROPERTY_FILTER を扱う
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 - Deps-Closed: 0525, 0526, 0528, 0534, 0535
@@ -135,3 +135,27 @@ SUBSCRIBE_TRACKS) / §9.1.6 (MAX FILTER RANGES) / §9.19.14 (TRACK_PROPERTY_FILT
 - FETCH と fill fetch の Range Filter 評価。本 issue では拒否する。
 - SUBSCRIBE とその REQUEST_UPDATE の Object 系 Range Filter の評価。Session が行う。
 - 新しいカメラ・マイク入力の追加とエンコーダの動的生成。
+
+## 解決方法
+
+- `ConnectParams` に `max_filter_ranges` を追加し、`build_client_setup_options` まで渡すようにした。
+  `Some(n)` は SETUP に `MAX_FILTER_RANGES` を載せ、`None` は未宣言のままにする。moq-pub は 16 を
+  宣言し、moq-sub と既存テストの呼び出しは `None` とする。
+- moq-pub の派生 PUBLISH 送信で、要求の現在の累積パラメータによる
+  `track_property_filter_passes` 判定を行うようにした。SUBSCRIBE_TRACKS の初期受理、動的 Track の
+  Established、`SubscribeTracksUpdated` の各経路で判定し、通過しない Track には PUBLISH も
+  PUBLISH_SKIPPED も送らない。Length 0 のフィルタ削除はフィルタなしとして扱う。
+- フィルタ更新で既存の未 PUBLISH Track を再評価し、新たに通過する Track へ PUBLISH を送る。
+  既に PUBLISH した Track は再 PUBLISH せず、既存の派生 PUBLISH 購読を維持する。
+- `send_publish_track` が `SendPublishTrackError::SendRequest(SendRequestError::LocalFilterMismatch)` を
+  返す契約にし、moq-pub は LocalFilterMismatch で PUBLISH_SKIPPED を送らず、送信済み / skipped の
+  記録も更新しない。
+- Range Filter 付きの catalog FETCH と media FETCH を `REQUEST_NOT_SUPPORTED` で拒否し、
+  catalog fill fetch と media fill fetch は reset で拒否する。media fill fetch の既存 marker 処理を
+  この拒否へ置き換えた。
+- テストを `src/parameter.rs` と `crates/moq-pub/src/pipeline/tests/peer_integration_tests.rs` に
+  追加した。MAX_FILTER_RANGES の SETUP、TRACK_PROPERTY_FILTER の初期受理 / Established / 更新、
+  Length 0 削除、LocalFilterMismatch、受信 SUBSCRIBE / REQUEST_UPDATE の Object 系 Range Filter、
+  catalog / media FETCH と fill fetch の拒否、INVALID_FILTER の二重応答なしを検証する。
+- `docs/missing-features.md` §5.6、`crates/README.md`、`crates/tokio-moq/README.md`、
+  `crates/moq-pub/README.md`、`skills/shiguredo-moqt/SKILL.md` を更新した。

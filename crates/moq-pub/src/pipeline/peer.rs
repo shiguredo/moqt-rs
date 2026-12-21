@@ -310,6 +310,22 @@ pub(super) async fn serve_peer_request(
                 return Ok(None);
             }
             if published == PublishedTrack::Catalog {
+                // カタログは Object を選別する経路を持たないため、Range Filter 付きの
+                // FETCH は FETCH_OK を送る前に拒否する
+                if fetch.parameters.has_range_filters() {
+                    tracing::warn!(
+                        "Rejecting catalog FETCH with a range filter (request_id={request_id}, track={}): filters are not supported",
+                        String::from_utf8_lossy(&fetch.track_name),
+                    );
+                    client
+                        .send_request_error(
+                            request_id,
+                            REQUEST_NOT_SUPPORTED,
+                            "range filters are not supported",
+                        )
+                        .await?;
+                    return Ok(None);
+                }
                 // 要求された Location Filter から range を解決し、範囲外の Object を
                 // 送らないようにする (draft-ietf-moq-transport-23 §3.2 (Fetch) /
                 // §3.3.1 (Location Filters) / §9.19.9 (LOCATION FILTER Parameter))。

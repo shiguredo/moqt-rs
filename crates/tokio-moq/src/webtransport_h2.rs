@@ -3270,6 +3270,7 @@ mod tests {
                 session,
                 "tokio-moq test",
                 &[],
+                None,
                 &tokio_metrics::TaskMonitor::new(),
             )
             .await
@@ -3327,6 +3328,7 @@ mod tests {
                 session,
                 "tokio-moq test",
                 &[],
+                None,
                 &tokio_metrics::TaskMonitor::new(),
             )
             .await
@@ -3380,6 +3382,7 @@ mod tests {
                 session,
                 "tokio-moq test",
                 &[],
+                None,
                 &tokio_metrics::TaskMonitor::new(),
             )
             .await

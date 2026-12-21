@@ -34,8 +34,7 @@ relay による namespace の集約 / forwarding) は本稿の対象外とする
    残っている。
 2. **ライブラリには API があるのに、moq-pub / moq-sub から使われていない機能**:
    FETCH (要求側 API は transport 層で削除済み)、TRACK_STATUS、Media / Event Timeline、
-   MSF の変数置換、パディング、`publishTracks`、Audio Level、`END_OF_GROUP`、
-   Range Filters を有効にする `MAX_FILTER_RANGES` など。
+   MSF の変数置換、パディング、`publishTracks`、Audio Level、`END_OF_GROUP` など。
 3. **アプリ機能として欠けているもの**: REQUEST_ERROR の REDIRECT 追随、トラック選択と切替、
    シーク / 巻き戻し、ライブ中の track 追加への追随、配信終了のシグナリング、統計表示。
 4. **MUST 未達 / 仕様違反になりうる箇所**:
@@ -82,7 +81,7 @@ C4M draft-02 の `moqt` クレームの map 化と未知キーの fail-closed、
 | Timeline のテンプレート展開 | `MsfTemplate::resolve_entry` | MSF §7.4 | テンプレート形式の Timeline を使えない |
 | MSF の変数置換 | `msf::resolve_catalog_variables` | MSF §5.4 / §5.2.43 | moq-pub が `authInfo` に `"%cat%"` を書くのに、moq-sub が解決しないため認可トークンの受け渡しが example 間で成立しない |
 | MSF fragment の範囲指定 | `msf::uri` の `wallclock_ranges` / `mediatime_ranges` / `location_ranges` / 各 `*_range_union` | MSF §11.1.1 | 範囲指定を購読に反映せず全期間を購読する |
-| `MAX_FILTER_RANGES` の宣言 | `SETUP_OPTION_MAX_FILTER_RANGES` | §9.1.6 | 既定 0 のため、購読者は Range Filters (§3.3.2) を送ってはならない。ライブラリのフィルタ評価実装が活きない |
+| `MAX_FILTER_RANGES` の宣言 | `ConnectParams::max_filter_ranges` / `SETUP_OPTION_MAX_FILTER_RANGES` | §9.1.6 | ライブラリ既定は未宣言 (0) で、moq-pub だけが 16 を宣言する。moq-sub は Range Filter を送らない |
 | `MAX_REQUEST_UPDATES` / `MAX_AUTH_TOKEN_CACHE_SIZE` | `SETUP_OPTION_*` | §9.1.7 / §9.1.3 | 既定値で実害は無いが、上限を宣言しない |
 | パディング | `send_padding_stream` / `send_padding_datagram` / `recv_padding_datagram` | §11.5 | 帯域の押し上げや MTU 探索に使えない (優先度は低い) |
 | RESET_STREAM_AT | `reset_outgoing_data_stream_at` | webtrans-http3 §4.4 | WtH3 は data stream の reset で送出できる。WtH2 / QUIC / QMux は未対応 (`Unsupported`) |
@@ -277,14 +276,18 @@ PUBLISH / SUBSCRIBE_OK に載せる Track Property は `DYNAMIC_GROUPS` と
 既定の優先度や group order、不変プロパティを宣言しないため、subscriber は publisher の
 既定値を推測する必要がある。
 
-### 5.6 Range Filters を有効にできない
+### 5.6 Range Filters の評価範囲が限られる
 
-`MAX_FILTER_RANGES` を SETUP で宣言していない
-(`crates/tokio-moq/src/lib.rs` が送るのは `PATH` / `AUTHORITY` /
-`MOQT_IMPLEMENTATION` / `AUTHORIZATION_TOKEN` のみ)。
-§9.1.6 は既定 0 のとき「peer は Range filter パラメータを送ってはならない (MUST NOT)」と
-定めるため、購読者は `SUBGROUP_FILTER` / `OBJECTID_FILTER` / `PRIORITY_FILTER` /
-`OBJECT_PROPERTY_FILTER` を使えない。
+`shiguredo_moqt::parameter::build_client_setup_options` は `max_filter_ranges` 引数で
+`MAX_FILTER_RANGES` を宣言できる。moq-pub は `Some(16)` を渡して SETUP に
+`MAX_FILTER_RANGES=16` を載せ、TRACK_PROPERTY_FILTER 付きの SUBSCRIBE_TRACKS と
+REQUEST_UPDATE で Track を選別する。moq-sub と既存の呼び出しは `None` のままで、
+未宣言 (既定 0) を保つ。
+
+受信 SUBSCRIBE とその REQUEST_UPDATE の Object 系 Range Filter は Session が
+`object_passes_filters` で評価する。一方、moq-pub は FETCH と fill fetch に Object を
+選別する経路を持たないため、Range Filter 付きの catalog FETCH と media FETCH は
+`REQUEST_NOT_SUPPORTED`、catalog / media の fill fetch は reset で拒否する。
 
 ### 5.7 TRACK_STATUS を拒否する
 
@@ -530,8 +533,10 @@ moq-sub が実際に載せるのは catalog の `LOCATION_FILTER` + `FILL_PARAME
   Group 途中で参加するとキーフレームまで破棄する (`pipeline.rs`)
 - Delivery Timeout (§9.19.3 / §9.19.4)。購読側から許容時間を指定できない
 - `GROUP_ORDER` (§9.19.8)
-- Range Filters (§9.19.10〜§9.19.13、§3.3.2)。そもそも `MAX_FILTER_RANGES` が
-  宣言されていないため送れない (5.6)
+- Range Filters (§9.19.10〜§9.19.13、§3.3.2)。moq-sub は `MAX_FILTER_RANGES` を
+  宣言しないため送れない。moq-pub は TRACK_PROPERTY_FILTER を SUBSCRIBE_TRACKS で受け、
+  受信 SUBSCRIBE の Object 系 Range Filter は Session が評価する。Range Filter 付きの
+  FETCH と fill fetch は拒否する (5.6)
 - `INCLUDE_PROPERTIES` (§9.19.22)
 - `FILL_TIMEOUT` (§9.19.5、§9.19.15)
 - `EXPIRES` (§9.19.16)。`SubscribeResult` は `largest_object` しか公開せず
@@ -711,7 +716,7 @@ moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 4
 9. Object 側 `IMMUTABLE_PROPERTIES` 内側の Audio Level / Video Frame Marking 違反の
    `MALFORMED_KEY_VALUE` によるセッション終了が未対応 (4.1) — 探索は実装済み、エラー分類が残る
 10. `END_OF_GROUP` (3 章) / Track Properties / `EXPIRES` (5.2〜5.5) — リレーと購読者への情報不足
-11. Range Filters の有効化 (5.6 / 6.10)、TRACK_STATUS (5.7 / 6.8)、REDIRECT (6.7)、pause (6.9)
+11. Range Filters の FETCH / fill fetch 対応 (5.6 / 6.10)、TRACK_STATUS (5.7 / 6.8)、REDIRECT (6.7)、pause (6.9)
 12. Timeline / 変数置換 / Metrics (5.13、6.12)、複数トラック配信 (5.10)
 13. extension negotiation の API 非公開 (4.8)、PUBLISH_OK / FETCH_OK 前の Object 送信 (3 章、いずれも MAY)
 

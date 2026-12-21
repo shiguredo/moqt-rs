@@ -627,6 +627,7 @@ mod tests {
                 "localhost",
                 "test-peer",
                 &[],
+                None,
                 &task_monitor,
             )
             .await?;
@@ -661,8 +662,16 @@ mod tests {
         let connect = tokio::spawn(async move {
             let task_monitor = tokio_metrics::TaskMonitor::new();
             let session = connect(addr, "localhost", None, true, &task_monitor).await?;
-            MoqtClient::establish_qmux(session, "/", "localhost", "test-peer", &[], &task_monitor)
-                .await
+            MoqtClient::establish_qmux(
+                session,
+                "/",
+                "localhost",
+                "test-peer",
+                &[],
+                None,
+                &task_monitor,
+            )
+            .await
         });
         let peer = server.accept().await.expect("接続を受理できること");
         (peer, connect)

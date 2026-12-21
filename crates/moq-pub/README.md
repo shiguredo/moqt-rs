@@ -512,7 +512,13 @@ moq-pub は relay から届く `SUBSCRIBE_TRACKS` を受理し、要求された
 - `SubscribeTracksUpdated` で累積パラメータと prefix を反映する。prefix 更新で新しく一致した track へ派生 `PUBLISH` を送り、既に `PUBLISH` した track は再送しない。`PAUSED` は既存の派生購読の送出対象を変えず、以後に追加する track の派生 `PUBLISH` に累積値として載せる
 - `SubscribeTracksTerminated` で要求状態を破棄し、`MoqtClient::forget_track_subscription` を呼ぶ。既に確立した派生 `PUBLISH` 購読と Pending(Publisher) の派生購読は維持する
 - session 移行後は旧 session の `SUBSCRIBE_TRACKS` 状態を破棄し、新しい session の `SUBSCRIBE_TRACKS` を待つ。固定 track は新しい要求へ派生 `PUBLISH` を送り、動的 track は呼び出し側が再追加した track へ追随する
-- `TRACK_PROPERTY_FILTER` 付きの `SUBSCRIBE_TRACKS` は、moq-pub が SETUP で `MAX_FILTER_RANGES` を宣言していないため core が `INVALID_FILTER` で拒否する。フィルタの評価は対象外である
+- moq-pub は SETUP で `MAX_FILTER_RANGES=16` を宣言する。TRACK_PROPERTY_FILTER 付きの
+  `SUBSCRIBE_TRACKS` とその REQUEST_UPDATE を受理し、通過する Track にだけ派生 PUBLISH を送る。
+  通過しない Track には PUBLISH も PUBLISH_SKIPPED も送らない。Length 0 のフィルタ削除は
+  フィルタなしとして扱う
+- Range Filter 付きの catalog FETCH と media FETCH は `REQUEST_NOT_SUPPORTED` で拒否し、
+  catalog / media の fill fetch は reset で拒否する。受信 SUBSCRIBE と REQUEST_UPDATE の
+  Object 系 Range Filter は Session が評価する
 
 仕様上の扱いは draft-ietf-moq-transport-23 §9.17 (SUBSCRIBE_TRACKS)、§9.19.21 (SUBSCRIBE_TRACKS_ID Parameter)、§9.8 (PUBLISH)、§9.18 (PUBLISH_SKIPPED) を参照すること。
 

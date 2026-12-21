@@ -10,6 +10,10 @@ moq-sub は cmaf 映像・音声の group / object、inline と track-property �
 解析ログに対応します。cmaf の CMAF Header は inline または track-property で運びます。
 moq-pub は `--sap-timeline` で cmaf 映像の SAP Type timeline track を追加でき、moq-sub は映像 track に
 対応する SAP Type timeline track を自動購読します。
+moq-pub は SETUP で `MAX_FILTER_RANGES=16` を宣言し、TRACK_PROPERTY_FILTER 付きの
+SUBSCRIBE_TRACKS と REQUEST_UPDATE で Track を選別します。Range Filter 付きの catalog /
+media FETCH は `REQUEST_NOT_SUPPORTED`、fill fetch は reset で拒否し、受信 SUBSCRIBE の
+Object 系 Range Filter はライブラリが評価します。
 
 - [moq-pub](moq-pub/README.md)：catalog / audio / video track を PUBLISH する publisher
 - [moq-sub](moq-sub/README.md)：catalog と audio / video を SUBSCRIBE して再生する subscriber

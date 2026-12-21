@@ -1852,6 +1852,11 @@ impl MoqtClient {
     /// 戻り値の [`StreamAcceptor`] は data stream を受信する側 (subscriber) が使う。
     /// peer 起動の request stream は MoqtClient 内部の受理タスクが受け取るため、
     /// publisher も本 API を使える。
+    #[expect(clippy::too_many_arguments)]
+    /// `max_filter_ranges` が `Some(n)` のとき SETUP に MAX_FILTER_RANGES を n として
+    /// 載せ、`None` のときは載せない。n は 1 つの SUBSCRIBE / SUBSCRIBE_TRACKS /
+    /// FETCH に対する全 Range Filter の Range 総数で、FILL_PARAMETERS 内側の
+    /// Range Filter も含む。
     pub async fn establish_quic(
         connection: crate::quic::Connected,
         stop_sending_rx: StopSendingReceiver,
@@ -1859,6 +1864,7 @@ impl MoqtClient {
         authority: &str,
         impl_name: &str,
         cat_tokens: &[Vec<u8>],
+        max_filter_ranges: Option<u64>,
         task_monitor: &tokio_metrics::TaskMonitor,
     ) -> Result<(Self, StreamAcceptor)> {
         let (handle, acceptor) = connection.split();
@@ -1876,6 +1882,7 @@ impl MoqtClient {
             Some(authority),
             impl_name,
             cat_tokens,
+            max_filter_ranges,
         );
         let mut session = Session::new_client(MoqtTransport::Quic, options)?;
 
@@ -1945,12 +1952,17 @@ impl MoqtClient {
     /// 戻り値の [`StreamAcceptor`] は data stream を受信する側 (subscriber) が使う。
     /// peer 起動の request stream は MoqtClient 内部の受理タスクが受け取るため、
     /// publisher も本 API を使える。
+    /// `max_filter_ranges` が `Some(n)` のとき SETUP に MAX_FILTER_RANGES を n として
+    /// 載せ、`None` のときは載せない。n は 1 つの SUBSCRIBE / SUBSCRIBE_TRACKS /
+    /// FETCH に対する全 Range Filter の Range 総数で、FILL_PARAMETERS 内側の
+    /// Range Filter も含む。
     pub async fn establish_qmux(
         session: QmuxSession,
         path: &str,
         authority: &str,
         impl_name: &str,
         cat_tokens: &[Vec<u8>],
+        max_filter_ranges: Option<u64>,
         task_monitor: &tokio_metrics::TaskMonitor,
     ) -> Result<(Self, StreamAcceptor)> {
         let QmuxSession {
@@ -1970,6 +1982,7 @@ impl MoqtClient {
             Some(authority),
             impl_name,
             cat_tokens,
+            max_filter_ranges,
         );
         let mut session = Session::new_client(MoqtTransport::Qmux, options)?;
 
@@ -2040,10 +2053,15 @@ impl MoqtClient {
     /// peer 起動の request stream は MoqtClient 内部の受理タスクが受け取るため、
     /// publisher も本 API を使える。
     ///
+    /// `max_filter_ranges` が `Some(n)` のとき SETUP に MAX_FILTER_RANGES を n として
+    /// 載せ、`None` のときは載せない。n は 1 つの SUBSCRIBE / SUBSCRIBE_TRACKS /
+    /// FETCH に対する全 Range Filter の Range 総数で、FILL_PARAMETERS 内側の
+    /// Range Filter も含む。
     pub async fn establish_wt(
         wt_session: WtSession,
         impl_name: &str,
         cat_tokens: &[Vec<u8>],
+        max_filter_ranges: Option<u64>,
         task_monitor: &tokio_metrics::TaskMonitor,
     ) -> Result<(Self, StreamAcceptor)> {
         let shared = Arc::new(TokioMutex::new(wt_session));
@@ -2058,7 +2076,11 @@ impl MoqtClient {
         let mut control_send = SendStream::WtH3(wt_send);
 
         let options = shiguredo_moqt::parameter::build_client_setup_options(
-            None, None, impl_name, cat_tokens,
+            None,
+            None,
+            impl_name,
+            cat_tokens,
+            max_filter_ranges,
         );
         let mut session = Session::new_client(MoqtTransport::WebTransport, options)?;
 
@@ -2152,10 +2174,15 @@ impl MoqtClient {
     /// 戻り値の [`StreamAcceptor`] は data stream を受信する側 (subscriber) が使う。
     /// peer 起動の request stream は MoqtClient 内部の受理タスクが受け取るため、
     /// publisher も本 API を使える。
+    /// `max_filter_ranges` が `Some(n)` のとき SETUP に MAX_FILTER_RANGES を n として
+    /// 載せ、`None` のときは載せない。n は 1 つの SUBSCRIBE / SUBSCRIBE_TRACKS /
+    /// FETCH に対する全 Range Filter の Range 総数で、FILL_PARAMETERS 内側の
+    /// Range Filter も含む。
     pub async fn establish_wt_h2(
         wt_session: WtH2Session,
         impl_name: &str,
         cat_tokens: &[Vec<u8>],
+        max_filter_ranges: Option<u64>,
         task_monitor: &tokio_metrics::TaskMonitor,
     ) -> Result<(Self, StreamAcceptor)> {
         let shared = Arc::new(TokioMutex::new(wt_session));
@@ -2168,7 +2195,11 @@ impl MoqtClient {
         let mut control_send = SendStream::WtH2(wt_send);
 
         let options = shiguredo_moqt::parameter::build_client_setup_options(
-            None, None, impl_name, cat_tokens,
+            None,
+            None,
+            impl_name,
+            cat_tokens,
+            max_filter_ranges,
         );
         let mut session = Session::new_client(MoqtTransport::WebTransport, options)?;
 

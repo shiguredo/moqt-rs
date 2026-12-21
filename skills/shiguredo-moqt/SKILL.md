@@ -1656,8 +1656,14 @@ fn build_client_setup_options(
     authority: Option<&str>,
     impl_name: &str,
     cat_tokens: &[Vec<u8>],
+    max_filter_ranges: Option<u64>,
 ) -> SetupOptions
 ```
+
+`max_filter_ranges` が `Some(n)` のとき SETUP に `MAX_FILTER_RANGES` を載せ、`None` では載せない。
+n は 1 つの SUBSCRIBE / SUBSCRIBE_TRACKS / FETCH に対する全 Range Filter の Range 総数で、
+FILL_PARAMETERS 内側の Range Filter も含む。moq-pub は `Some(16)`、moq-sub と既存の呼び出しは
+`None` を使う。
 
 PATH / AUTHORITY は QUIC 接続時だけ渡す。WebTransport では §9.1.1 / §9.1.2 の MUST NOT により `None` を渡す。
 

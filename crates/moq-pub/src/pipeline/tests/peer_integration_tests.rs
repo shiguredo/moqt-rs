@@ -22,7 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use shiguredo_moqt::c4m::cat::MOQT_AUTH_TOKEN_TYPE_CAT;
 use shiguredo_moqt::error::{
-    REQUEST_DOES_NOT_EXIST, REQUEST_INVALID_FILTER, STREAM_CANCELLED, STREAM_INTERNAL_ERROR,
+    REQUEST_DOES_NOT_EXIST, REQUEST_INVALID_FILTER, REQUEST_NOT_SUPPORTED, STREAM_CANCELLED,
+    STREAM_INTERNAL_ERROR,
 };
 use shiguredo_moqt::locmaf::{LocmafHeaderKind, LocmafTrexDefaults};
 use shiguredo_moqt::message::{
@@ -32,8 +33,8 @@ use shiguredo_moqt::message::{
 use shiguredo_moqt::message_parameter::{
     LocationFilter, MessageParameter, MessageParameterValue, PARAM_FILL_PARAMETERS,
     PARAM_GROUP_ORDER, PARAM_LOCATION_FILTER, PARAM_NEW_GROUP_REQUEST, PARAM_PAUSED,
-    PARAM_SUBGROUP_FILTER, PARAM_SUBSCRIBER_PRIORITY, PARAM_TRACK_NAMESPACE_PREFIX,
-    PARAM_TRACK_PROPERTY_FILTER,
+    PARAM_SUBGROUP_FILTER, PARAM_SUBSCRIBE_TRACKS_ID, PARAM_SUBSCRIBER_PRIORITY,
+    PARAM_TRACK_NAMESPACE_PREFIX, PARAM_TRACK_PROPERTY_FILTER,
 };
 use shiguredo_moqt::msf::{CmsfDrmUrl, MsfCatalogDocument, MsfCompression};
 use shiguredo_moqt::session::types::RequestStreamEnd;
@@ -41,7 +42,9 @@ use shiguredo_moqt::stream::datagram::ObjectDatagram;
 use shiguredo_moqt::stream::decoder::{
     DecodedFetchEntry, DecodedSubgroupObject, FetchStreamDecoder, SubgroupStreamDecoder,
 };
-use shiguredo_moqt::track_properties::{PROP_DYNAMIC_GROUPS, TrackProperty, TrackPropertyValue};
+use shiguredo_moqt::track_properties::{
+    PROP_DYNAMIC_GROUPS, PROP_MAX_CACHE_DURATION, TrackProperty, TrackPropertyValue,
+};
 use shiguredo_mp4::bitstream::av1::{Av1SampleEntryConfig, build_av01_box_from_config_obus};
 use shiguredo_mp4::bitstream::opus::{ChannelCount, OpusSampleEntryConfig, build_opus_box};
 use shiguredo_mp4::boxes::{
@@ -505,10 +508,9 @@ fn new_group_request_parameters(next_group_id: u64) -> MessageParameters {
 /// 値は SetID (8 bits) 0 だけで Range を持たない (SetID は
 /// draft-ietf-moq-transport-23 §3.3.2 (Range Filters) と
 /// §9.19.10 (SUBGROUP FILTER Parameter)、Range の符号化は §8.6 (Range Filter Structure))。
-/// peer harness の
-/// SETUP は MAX_FILTER_RANGES を広告しない (既定 0) ため、Range を 1 つでも持つ
-/// インスタンスは Session が INVALID_FILTER で拒否し、アプリへ届かない。Range 0 の
-/// インスタンスは受信側で受理され、アプリの `has_range_filters` 判定だけを検証できる。
+/// moq-pub は SETUP で MAX_FILTER_RANGES=16 を広告するため、Range を 1 つ持つ
+/// インスタンスは Session に受理され、アプリの `has_range_filters` 判定へ届く。
+/// Range 0 のインスタンスも受理される。
 fn subgroup_filter_parameters() -> MessageParameters {
     one_parameter(MessageParameter {
         param_type: PARAM_SUBGROUP_FILTER,
@@ -2248,6 +2250,50 @@ async fn subscribe_tracks_accepts_empty_prefix_and_waits_for_publish_ok() {
     .await;
 }
 
+/// MAX_CACHE_DURATION に対する TRACK_PROPERTY_FILTER を組み立てる
+///
+/// Range Filter の wire 形式 (SetID, Property Type, Start, [End]) で、Start=0 から
+/// End までの範囲を作る。End が None の場合は上限なしとする。
+fn max_cache_duration_filter_parameter(end: Option<u8>) -> MessageParameter {
+    let mut bytes = vec![0, PROP_MAX_CACHE_DURATION as u8, 0];
+    if let Some(end) = end {
+        bytes.push(end);
+    }
+    MessageParameter {
+        param_type: PARAM_TRACK_PROPERTY_FILTER,
+        value: MessageParameterValue::LengthPrefixed(bytes),
+    }
+}
+
+/// OBJECTID_FILTER を 1 range で組み立てる
+///
+/// Start は 0 固定で、End が None の場合は上限なしとする。
+fn object_id_filter_parameter_with_end(end: Option<u8>) -> MessageParameter {
+    let mut bytes = vec![0, 0];
+    if let Some(end) = end {
+        bytes.push(end);
+    }
+    MessageParameter {
+        param_type: shiguredo_moqt::message_parameter::PARAM_OBJECTID_FILTER,
+        value: MessageParameterValue::LengthPrefixed(bytes),
+    }
+}
+
+/// OBJECTID_FILTER を上限なしの 1 range で組み立てる
+fn object_id_filter_parameter() -> MessageParameter {
+    object_id_filter_parameter_with_end(None)
+}
+
+/// MAX_CACHE_DURATION を持つ Track Properties を作る
+fn max_cache_duration_properties() -> TrackProperties {
+    let mut properties = TrackProperties::new();
+    properties.push(TrackProperty {
+        prop_type: PROP_MAX_CACHE_DURATION,
+        value: TrackPropertyValue::VarInt(60_000),
+    });
+    properties
+}
+
 /// SUBSCRIBE_TRACKS を送り、固定 Track の派生 PUBLISH を PUBLISH_OK まで受理する
 async fn subscribe_tracks_and_accept_derived(
     peer: &mut TestPeer,
@@ -3172,6 +3218,375 @@ async fn subscribe_tracks_sends_sap_timeline_publish() {
     .await;
 }
 
+/// TRACK_PROPERTY_FILTER を通過する固定 Track にだけ派生 PUBLISH を送ること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_tracks_track_property_filter_selects_passing_tracks() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let publisher = RunningPublisher::start(peer_config_for_url(&url, &args));
+        let mut peer = accept_publisher(&mut server).await;
+        assert_eq!(
+            peer.peer_max_filter_ranges(),
+            Some(16),
+            "moq-pub の SETUP に MAX_FILTER_RANGES=16 が載ること"
+        );
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let request_id = peer
+            .next_request_id()
+            .expect("SUBSCRIBE_TRACKS の Request ID を採番できること");
+        wait_for(
+            peer.send_request_start(ControlMessage::SubscribeTracks(SubscribeTracks {
+                request_id,
+                track_namespace: TrackNamespace::new(Vec::new()).expect("空 prefix を作れること"),
+                parameters: one_parameter(max_cache_duration_filter_parameter(None)),
+            })),
+        )
+        .await
+        .expect("SUBSCRIBE_TRACKS を送れること");
+        match wait_for(peer.recv_response(request_id))
+            .await
+            .expect("SUBSCRIBE_TRACKS の応答を読めること")
+        {
+            ControlMessage::RequestOk(_) => {}
+            other => panic!("SUBSCRIBE_TRACKS が受理されること: {other:?}"),
+        }
+
+        let (derived_request_id, publish) = recv_publish(&mut peer).await;
+        assert_eq!(
+            publish.track_name, b"video",
+            "MAX_CACHE_DURATION を持つ映像だけに派生 PUBLISH が届くこと"
+        );
+        assert_eq!(
+            publish.parameters.subscribe_tracks_id(),
+            Some(request_id),
+            "派生 PUBLISH に SUBSCRIBE_TRACKS_ID が載ること"
+        );
+        wait_for(peer.send_request_ok(derived_request_id))
+            .await
+            .expect("派生 PUBLISH に PUBLISH_OK を返せること");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_request_start())
+                .await
+                .is_err(),
+            "MAX_CACHE_DURATION を持たないカタログには派生 PUBLISH を送らないこと"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_response(request_id))
+                .await
+                .is_err(),
+            "フィルタを通過しないカタログには PUBLISH_SKIPPED を送らないこと"
+        );
+
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// TRACK_PROPERTY_FILTER を通過する動的 Track が Established になったら派生 PUBLISH を送ること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_tracks_track_property_filter_selects_a_passing_dynamic_track() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let (publisher, commands) =
+            RunningPublisher::start_with_commands(peer_config_for_url(&url, &args));
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let request_id = peer
+            .next_request_id()
+            .expect("SUBSCRIBE_TRACKS の Request ID を採番できること");
+        wait_for(
+            peer.send_request_start(ControlMessage::SubscribeTracks(SubscribeTracks {
+                request_id,
+                track_namespace: TrackNamespace::new(Vec::new()).expect("空 prefix を作れること"),
+                parameters: one_parameter(max_cache_duration_filter_parameter(Some(0))),
+            })),
+        )
+        .await
+        .expect("SUBSCRIBE_TRACKS を送れること");
+        match wait_for(peer.recv_response(request_id))
+            .await
+            .expect("SUBSCRIBE_TRACKS の応答を読めること")
+        {
+            ControlMessage::RequestOk(_) => {}
+            other => panic!("SUBSCRIBE_TRACKS が受理されること: {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_request_start())
+                .await
+                .is_err(),
+            "フィルタ不通過の固定 Track へ派生 PUBLISH を送らないこと"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_response(request_id))
+                .await
+                .is_err(),
+            "フィルタ不通過の固定 Track に PUBLISH_SKIPPED を送らないこと"
+        );
+
+        let (objects_tx, objects_rx) = tokio::sync::mpsc::channel(4);
+        let mut spec = dynamic_track_spec("camera", TrackDelivery::Subgroup, objects_rx);
+        spec.track_properties = TrackProperties::new();
+        spec.track_properties.push(TrackProperty {
+            prop_type: PROP_MAX_CACHE_DURATION,
+            value: TrackPropertyValue::VarInt(0),
+        });
+        commands
+            .send(TrackCommand::Add(Box::new(spec)))
+            .await
+            .expect("動的 Track を追加できること");
+        let (dynamic_request_id, publish) = recv_publish(&mut peer).await;
+        assert_eq!(
+            publish.track_name, b"camera",
+            "動的 Track の PUBLISH が届くこと"
+        );
+        wait_for(peer.send_request_ok(dynamic_request_id))
+            .await
+            .expect("動的 Track の PUBLISH に PUBLISH_OK を返せること");
+
+        let (derived_request_id, derived) = recv_publish(&mut peer).await;
+        assert_eq!(
+            derived.track_name, b"camera",
+            "フィルタを通過した動的 Track の派生 PUBLISH が届くこと"
+        );
+        assert_eq!(
+            derived.parameters.subscribe_tracks_id(),
+            Some(request_id),
+            "派生 PUBLISH に SUBSCRIBE_TRACKS_ID が載ること"
+        );
+        let derived_alias = derived.track_alias;
+        wait_for(peer.send_request_ok(derived_request_id))
+            .await
+            .expect("派生 PUBLISH に PUBLISH_OK を返せること");
+
+        // フィルタを削除しても、既に PUBLISH した動的 Track は再 PUBLISH しない
+        let update_request_id = peer
+            .next_request_id()
+            .expect("フィルタ削除の Request ID を採番できること");
+        wait_for(peer.send_opened_request_message(
+            request_id,
+            ControlMessage::RequestUpdate(RequestUpdate {
+                request_id: update_request_id,
+                parameters: one_parameter(MessageParameter {
+                    param_type: PARAM_TRACK_PROPERTY_FILTER,
+                    value: MessageParameterValue::LengthPrefixed(Vec::new()),
+                }),
+            }),
+        ))
+        .await
+        .expect("フィルタ削除の REQUEST_UPDATE を送れること");
+        let _ = wait_for(peer.recv_response(request_id))
+            .await
+            .expect("フィルタ削除の応答を読めること");
+        let mut re_published_camera = false;
+        loop {
+            let Ok(Ok(message)) =
+                tokio::time::timeout(Duration::from_millis(200), peer.recv_request_start()).await
+            else {
+                break;
+            };
+            if let ControlMessage::Publish(publish) = message {
+                if publish.track_name == b"camera" {
+                    re_published_camera = true;
+                }
+                wait_for(peer.send_request_ok(publish.request_id))
+                    .await
+                    .expect("派生 PUBLISH に PUBLISH_OK を返せること");
+            }
+        }
+        assert!(
+            !re_published_camera,
+            "既に PUBLISH した動的 Track をフィルタ削除で再 PUBLISH しないこと"
+        );
+
+        // フィルタ削除後も、既存の派生 PUBLISH 購読は維持されて Object を受け取る
+        send_track_object(&objects_tx, 0, 0, b"after-filter").await;
+        let (mut streams, _others) =
+            accept_subgroup_streams_for_aliases(&mut peer, &[derived_alias]).await;
+        let (object, payload) = streams[0]
+            .read_object()
+            .await
+            .expect("既存の派生 PUBLISH 購読に Object が届くこと");
+        assert_eq!(object.object_id, 0, "Object ID が一致すること");
+        assert_eq!(
+            payload, b"after-filter",
+            "フィルタ削除後も既存の派生 PUBLISH 購読へ Object が届くこと"
+        );
+        drop(objects_tx);
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// TRACK_PROPERTY_FILTER の Length 0 削除で、既存の未 PUBLISH Track を再評価して送ること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_tracks_track_property_filter_update_republishes_newly_passing_track() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let (publisher, commands) =
+            RunningPublisher::start_with_commands(peer_config_for_url(&url, &args));
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+
+        let request_id = peer
+            .next_request_id()
+            .expect("SUBSCRIBE_TRACKS の Request ID を採番できること");
+        wait_for(
+            peer.send_request_start(ControlMessage::SubscribeTracks(SubscribeTracks {
+                request_id,
+                track_namespace: TrackNamespace::new(Vec::new()).expect("空 prefix を作れること"),
+                parameters: one_parameter(max_cache_duration_filter_parameter(Some(0))),
+            })),
+        )
+        .await
+        .expect("SUBSCRIBE_TRACKS を送れること");
+        match wait_for(peer.recv_response(request_id))
+            .await
+            .expect("SUBSCRIBE_TRACKS の応答を読めること")
+        {
+            ControlMessage::RequestOk(_) => {}
+            other => panic!("SUBSCRIBE_TRACKS が受理されること: {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_request_start())
+                .await
+                .is_err(),
+            "MAX_CACHE_DURATION が範囲外の間は派生 PUBLISH を送らないこと"
+        );
+
+        let (objects_tx, objects_rx) = tokio::sync::mpsc::channel(4);
+        let mut spec = dynamic_track_spec("camera", TrackDelivery::Subgroup, objects_rx);
+        spec.track_properties = max_cache_duration_properties();
+        commands
+            .send(TrackCommand::Add(Box::new(spec)))
+            .await
+            .expect("動的 Track を追加できること");
+        let (dynamic_request_id, publish) = recv_publish(&mut peer).await;
+        assert_eq!(
+            publish.track_name, b"camera",
+            "動的 Track の PUBLISH が届くこと"
+        );
+        wait_for(peer.send_request_ok(dynamic_request_id))
+            .await
+            .expect("動的 Track の PUBLISH に PUBLISH_OK を返せること");
+        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_request_start())
+                .await
+                .is_err(),
+            "フィルタ不通過の動的 Track へ派生 PUBLISH を送らないこと"
+        );
+
+        let update_request_id = peer
+            .next_request_id()
+            .expect("フィルタ更新の Request ID を採番できること");
+        wait_for(peer.send_opened_request_message(
+            request_id,
+            ControlMessage::RequestUpdate(RequestUpdate {
+                request_id: update_request_id,
+                parameters: one_parameter(MessageParameter {
+                    param_type: PARAM_TRACK_PROPERTY_FILTER,
+                    value: MessageParameterValue::LengthPrefixed(Vec::new()),
+                }),
+            }),
+        ))
+        .await
+        .expect("フィルタ削除の REQUEST_UPDATE を送れること");
+        match wait_for(peer.recv_response(request_id))
+            .await
+            .expect("フィルタ更新の応答を読めること")
+        {
+            ControlMessage::RequestOk(_) => {}
+            other => panic!("フィルタ更新が REQUEST_OK で受理されること: {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_response(request_id))
+                .await
+                .is_err(),
+            "フィルタ更新後も通過しない Track には PUBLISH_SKIPPED を送らないこと"
+        );
+
+        let mut found_camera = false;
+        loop {
+            let Ok(Ok(message)) =
+                tokio::time::timeout(Duration::from_millis(200), peer.recv_request_start()).await
+            else {
+                break;
+            };
+            if let ControlMessage::Publish(publish) = message {
+                if publish.track_name == b"camera" {
+                    found_camera = true;
+                }
+                wait_for(peer.send_request_ok(publish.request_id))
+                    .await
+                    .expect("派生 PUBLISH に PUBLISH_OK を返せること");
+            }
+        }
+        assert!(
+            found_camera,
+            "Length 0 のフィルタ削除で、既存の未 PUBLISH の動的 Track に PUBLISH が届くこと"
+        );
+
+        // フィルタ削除後に追加した動的 Track もフィルタなしとして PUBLISH される
+        let (mic_objects_tx, mic_objects_rx) = tokio::sync::mpsc::channel(4);
+        commands
+            .send(TrackCommand::Add(Box::new(dynamic_track_spec(
+                "mic",
+                TrackDelivery::Subgroup,
+                mic_objects_rx,
+            ))))
+            .await
+            .expect("フィルタ削除後に動的 Track を追加できること");
+        let (mic_request_id, mic_publish) = recv_publish(&mut peer).await;
+        assert_eq!(
+            mic_publish.track_name, b"mic",
+            "動的 Track の PUBLISH が届くこと"
+        );
+        wait_for(peer.send_request_ok(mic_request_id))
+            .await
+            .expect("動的 Track の PUBLISH に PUBLISH_OK を返せること");
+        let (mic_derived_id, mic_derived) = recv_publish(&mut peer).await;
+        assert_eq!(
+            mic_derived.track_name, b"mic",
+            "フィルタ削除後に追加した動的 Track の派生 PUBLISH が届くこと"
+        );
+        wait_for(peer.send_request_ok(mic_derived_id))
+            .await
+            .expect("派生 PUBLISH に PUBLISH_OK を返せること");
+
+        drop(mic_objects_tx);
+        drop(objects_tx);
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
 /// core が自動拒否した SUBSCRIBE_TRACKS にアプリが追加で応答しないこと
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribe_tracks_core_rejected_filter_does_not_send_extra_response() {
@@ -3191,11 +3606,15 @@ async fn subscribe_tracks_core_rejected_filter_does_not_send_extra_response() {
         let request_id = peer
             .next_request_id()
             .expect("SUBSCRIBE_TRACKS の Request ID を採番できること");
-        // MAX_FILTER_RANGES を宣言していないため、1 range の TRACK_PROPERTY_FILTER は
+        // MAX_FILTER_RANGES=16 を超える 17 range の TRACK_PROPERTY_FILTER は
         // core が INVALID_FILTER で自動拒否する
+        let mut filter_bytes = vec![0, 0];
+        for _ in 0..17 {
+            filter_bytes.extend_from_slice(&[0, 0]);
+        }
         let filter_parameters = one_parameter(MessageParameter {
             param_type: PARAM_TRACK_PROPERTY_FILTER,
-            value: MessageParameterValue::LengthPrefixed(vec![0, 0, 0, 0]),
+            value: MessageParameterValue::LengthPrefixed(filter_bytes),
         });
         wait_for(
             peer.send_request_start(ControlMessage::SubscribeTracks(SubscribeTracks {
@@ -4308,6 +4727,508 @@ async fn serve_fetch_entries_keeps_objects_without_properties() {
             }
             other => panic!("Object 以外の entry が載らないこと: {other:?}"),
         }
+    })
+    .await;
+}
+
+/// TRACK_PROPERTY_FILTER 不通過の PUBLISH は LocalFilterMismatch として区別されること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_publish_track_reports_local_filter_mismatch() {
+    run_with_timeout(async {
+        let config = peer_config(&[]);
+        let mut server = start_peer_server().await;
+        let (mut peer, mut client) = connect_client(&mut server, &config).await;
+        drop(server);
+
+        let request_id = peer
+            .next_request_id()
+            .expect("SUBSCRIBE_TRACKS の Request ID を採番できること");
+        wait_for(
+            peer.send_request_start(ControlMessage::SubscribeTracks(SubscribeTracks {
+                request_id,
+                track_namespace: config.namespace.clone(),
+                parameters: one_parameter(max_cache_duration_filter_parameter(Some(0))),
+            })),
+        )
+        .await
+        .expect("SUBSCRIBE_TRACKS を送れること");
+        loop {
+            match wait_for(client.next_event())
+                .await
+                .expect("SUBSCRIBE_TRACKS の受理イベントを取得できること")
+            {
+                Some(ClientEvent::Session(SessionEvent::SubscribeTracksReceived { .. })) => break,
+                Some(_) => continue,
+                None => panic!("SUBSCRIBE_TRACKS の受理前に session が終了しました"),
+            }
+        }
+
+        let parameters = one_parameter(MessageParameter {
+            param_type: PARAM_SUBSCRIBE_TRACKS_ID,
+            value: MessageParameterValue::VarInt(request_id),
+        });
+        let mut properties = TrackProperties::new();
+        properties.push(TrackProperty {
+            prop_type: PROP_MAX_CACHE_DURATION,
+            value: TrackPropertyValue::VarInt(60_000),
+        });
+        let result = client
+            .send_publish_track(
+                config.namespace.clone(),
+                b"camera".to_vec(),
+                42,
+                parameters,
+                properties,
+            )
+            .await;
+        match result {
+            Err(tokio_moq::error::SendPublishTrackError::SendRequest(
+                shiguredo_moqt::session::types::SendRequestError::LocalFilterMismatch,
+            )) => {}
+            other => panic!("LocalFilterMismatch が返ること: {other:?}"),
+        }
+    })
+    .await;
+}
+
+/// フィルタ更新と PUBLISH_OK が競合しても LocalFilterMismatch で PUBLISH_SKIPPED を送らず、
+/// その後フィルタを緩めると再び PUBLISH が送られること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_filter_mismatch_does_not_send_publish_skipped_and_retries_after_relax() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let (publisher, commands) =
+            RunningPublisher::start_with_commands(peer_config_for_url(&url, &args));
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let request_id = peer
+            .next_request_id()
+            .expect("SUBSCRIBE_TRACKS の Request ID を採番できること");
+        wait_for(
+            peer.send_request_start(ControlMessage::SubscribeTracks(SubscribeTracks {
+                request_id,
+                track_namespace: TrackNamespace::new(Vec::new()).expect("空 prefix を作れること"),
+                parameters: one_parameter(max_cache_duration_filter_parameter(None)),
+            })),
+        )
+        .await
+        .expect("SUBSCRIBE_TRACKS を送れること");
+        match wait_for(peer.recv_response(request_id))
+            .await
+            .expect("SUBSCRIBE_TRACKS の応答を読めること")
+        {
+            ControlMessage::RequestOk(_) => {}
+            other => panic!("SUBSCRIBE_TRACKS が受理されること: {other:?}"),
+        }
+        // 初期フィルタを通過する固定 Track (MAX_CACHE_DURATION を持つ映像) の
+        // 派生 PUBLISH を確立する
+        let (derived_request_id, _) = recv_publish(&mut peer).await;
+        wait_for(peer.send_request_ok(derived_request_id))
+            .await
+            .expect("固定 Track の派生 PUBLISH に PUBLISH_OK を返せること");
+
+        let (objects_tx, objects_rx) = tokio::sync::mpsc::channel(4);
+        let mut spec = dynamic_track_spec("camera", TrackDelivery::Subgroup, objects_rx);
+        spec.track_properties = max_cache_duration_properties();
+        commands
+            .send(TrackCommand::Add(Box::new(spec)))
+            .await
+            .expect("動的 Track を追加できること");
+        let (dynamic_request_id, publish) = recv_publish(&mut peer).await;
+        assert_eq!(
+            publish.track_name, b"camera",
+            "動的 Track の PUBLISH が届くこと"
+        );
+
+        // PUBLISH_OK とフィルタ更新を同時に送る。Session がフィルタを先に更新してから
+        // アプリが古いフィルタで派生 PUBLISH を試みる競合が起きても、PUBLISH_SKIPPED を
+        // 送らずに要求の状態を更新しないことを確かめる
+        let tighten_id = peer
+            .next_request_id()
+            .expect("フィルタ更新の Request ID を採番できること");
+        wait_for(peer.send_request_ok_and_opened_request_message(
+            dynamic_request_id,
+            request_id,
+            ControlMessage::RequestUpdate(RequestUpdate {
+                request_id: tighten_id,
+                parameters: one_parameter(max_cache_duration_filter_parameter(Some(0))),
+            }),
+        ))
+        .await
+        .expect("PUBLISH_OK とフィルタ更新を送れること");
+        match wait_for(peer.recv_response(request_id))
+            .await
+            .expect("フィルタ更新の応答を読めること")
+        {
+            ControlMessage::RequestOk(_) => {}
+            other => panic!("フィルタ更新が REQUEST_OK で受理されること: {other:?}"),
+        }
+        // 競合の結果として PUBLISH が届いた場合は受理する。LocalFilterMismatch で
+        // PUBLISH を送らなかった場合も含め、PUBLISH_SKIPPED は届かないことを確かめる
+        let mut camera_published = false;
+        loop {
+            let Ok(Ok(message)) =
+                tokio::time::timeout(Duration::from_millis(200), peer.recv_request_start()).await
+            else {
+                break;
+            };
+            if let ControlMessage::Publish(publish) = message {
+                if publish.track_name == b"camera" {
+                    camera_published = true;
+                }
+                wait_for(peer.send_request_ok(publish.request_id))
+                    .await
+                    .expect("派生 PUBLISH に PUBLISH_OK を返せること");
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_response(request_id))
+                .await
+                .is_err(),
+            "LocalFilterMismatch でも PUBLISH_SKIPPED を送らないこと"
+        );
+
+        // フィルタ不通過のまま追加した別の動的 Track を用意する
+        let (second_objects_tx, second_objects_rx) = tokio::sync::mpsc::channel(4);
+        let mut second_spec =
+            dynamic_track_spec("camera2", TrackDelivery::Subgroup, second_objects_rx);
+        second_spec.track_properties = max_cache_duration_properties();
+        commands
+            .send(TrackCommand::Add(Box::new(second_spec)))
+            .await
+            .expect("2 つ目の動的 Track を追加できること");
+        let (second_request_id, second_publish) = recv_publish(&mut peer).await;
+        assert_eq!(
+            second_publish.track_name, b"camera2",
+            "2 つ目の動的 Track の PUBLISH が届くこと"
+        );
+        wait_for(peer.send_request_ok(second_request_id))
+            .await
+            .expect("2 つ目の動的 Track の PUBLISH に PUBLISH_OK を返せること");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_request_start())
+                .await
+                .is_err(),
+            "フィルタ不通過の 2 つ目の動的 Track へ派生 PUBLISH を送らないこと"
+        );
+
+        // フィルタを緩めると、未 PUBLISH の動的 Track に再び PUBLISH が送られる
+        let relax_id = peer
+            .next_request_id()
+            .expect("フィルタ削除の Request ID を採番できること");
+        wait_for(peer.send_opened_request_message(
+            request_id,
+            ControlMessage::RequestUpdate(RequestUpdate {
+                request_id: relax_id,
+                parameters: one_parameter(MessageParameter {
+                    param_type: PARAM_TRACK_PROPERTY_FILTER,
+                    value: MessageParameterValue::LengthPrefixed(Vec::new()),
+                }),
+            }),
+        ))
+        .await
+        .expect("フィルタ削除の REQUEST_UPDATE を送れること");
+        match wait_for(peer.recv_response(request_id))
+            .await
+            .expect("フィルタ削除の応答を読めること")
+        {
+            ControlMessage::RequestOk(_) => {}
+            other => panic!("フィルタ削除が REQUEST_OK で受理されること: {other:?}"),
+        }
+        // フィルタ削除では、未 PUBLISH のカタログと動的 Track に派生 PUBLISH が送られる。
+        // 既に PUBLISH した camera は再送されず、LocalFilterMismatch で未送信だった場合は
+        // ここで再び PUBLISH される
+        let mut camera2_published = false;
+        let mut camera_after_relax = false;
+        loop {
+            let (derived_request_id, derived) = recv_publish(&mut peer).await;
+            wait_for(peer.send_request_ok(derived_request_id))
+                .await
+                .expect("派生 PUBLISH に PUBLISH_OK を返せること");
+            if derived.track_name == b"camera2" {
+                camera2_published = true;
+            }
+            if derived.track_name == b"camera" {
+                camera_after_relax = true;
+            }
+            if camera2_published && (camera_published || camera_after_relax) {
+                break;
+            }
+        }
+        assert!(
+            !(camera_published && camera_after_relax),
+            "既に PUBLISH した camera をフィルタ削除で再 PUBLISH しないこと"
+        );
+        if !camera_published {
+            assert!(
+                camera_after_relax,
+                "LocalFilterMismatch で未送信だった camera がフィルタ削除後に PUBLISH されること"
+            );
+        }
+        drop(second_objects_tx);
+        drop(objects_tx);
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// 受信 SUBSCRIBE と REQUEST_UPDATE の OBJECTID_FILTER が Object を選別すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn received_subscribe_and_update_evaluate_object_id_filter() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let mut args = TEST_VIDEO_ARGS.to_vec();
+        args.push("--no-audio");
+        let config = peer_config_for_url(&url, &args);
+        let namespace = config.namespace.clone();
+        let (publisher, commands) = RunningPublisher::start_with_commands(config);
+        let mut peer = accept_publisher(&mut server).await;
+        let _ = accept_initial_publishes_with_namespace(
+            &mut peer,
+            &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
+        )
+        .await;
+
+        let (publish_request_id, publish, objects_tx) =
+            add_dynamic_track(&mut peer, &commands, "camera", TrackDelivery::Subgroup).await;
+        let publish_alias = publish.track_alias;
+        wait_for(peer.send_request_ok(publish_request_id))
+            .await
+            .expect("PUBLISH_OK を返せること");
+        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+
+        let subscribe_request_id = peer
+            .next_request_id()
+            .expect("SUBSCRIBE の Request ID を採番できること");
+        wait_for(
+            peer.send_request_start(ControlMessage::Subscribe(Subscribe {
+                request_id: subscribe_request_id,
+                track_namespace: namespace.clone(),
+                track_name: b"camera".to_vec(),
+                parameters: one_parameter(object_id_filter_parameter_with_end(Some(0))),
+            })),
+        )
+        .await
+        .expect("OBJECTID_FILTER 付き SUBSCRIBE を送れること");
+        let subscribe_alias = expect_subscribe_ok(
+            wait_for(peer.recv_response(subscribe_request_id))
+                .await
+                .expect("SUBSCRIBE_OK を読めること"),
+        )
+        .track_alias;
+        assert_ne!(
+            publish_alias, subscribe_alias,
+            "PUBLISH と SUBSCRIBE の alias が異なること"
+        );
+
+        send_track_object(&objects_tx, 0, 0, b"zero").await;
+        send_track_object(&objects_tx, 0, 1, b"one").await;
+        send_track_object(&objects_tx, 0, 2, b"two").await;
+        let (mut streams, _others) =
+            accept_subgroup_streams_for_aliases(&mut peer, &[publish_alias, subscribe_alias]).await;
+        let subscribe_stream = &mut streams[1];
+        let (first, _) = subscribe_stream
+            .read_object()
+            .await
+            .expect("OBJECTID_FILTER を通過する Object 0 が届くこと");
+        assert_eq!(first.object_id, 0, "通過する Object は Object 0 であること");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), subscribe_stream.read_object())
+                .await
+                .is_err(),
+            "OBJECTID_FILTER を通過しない Object 1 は届かないこと"
+        );
+
+        let update_request_id = peer
+            .next_request_id()
+            .expect("REQUEST_UPDATE の Request ID を採番できること");
+        wait_for(peer.send_opened_request_message(
+            subscribe_request_id,
+            ControlMessage::RequestUpdate(RequestUpdate {
+                request_id: update_request_id,
+                parameters: one_parameter(object_id_filter_parameter_with_end(Some(1))),
+            }),
+        ))
+        .await
+        .expect("OBJECTID_FILTER 更新を送れること");
+        let _ = wait_for(peer.recv_response(subscribe_request_id))
+            .await
+            .expect("REQUEST_UPDATE の応答を読めること");
+
+        send_track_object(&objects_tx, 1, 0, b"zero").await;
+        send_track_object(&objects_tx, 1, 1, b"one").await;
+        send_track_object(&objects_tx, 1, 2, b"two").await;
+        let (mut streams, _others) =
+            accept_subgroup_streams_for_aliases(&mut peer, &[publish_alias, subscribe_alias]).await;
+        let subscribe_stream = &mut streams[1];
+        let (first, _) = subscribe_stream
+            .read_object()
+            .await
+            .expect("更新後に Object 0 が届くこと");
+        assert_eq!(first.object_id, 0, "更新後に Object 0 が届くこと");
+        let (second, _) = subscribe_stream
+            .read_object()
+            .await
+            .expect("更新後に Object 1 が届くこと");
+        assert_eq!(second.object_id, 1, "更新後に Object 1 が届くこと");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), subscribe_stream.read_object())
+                .await
+                .is_err(),
+            "更新後も OBJECTID_FILTER を通過しない Object 2 は届かないこと"
+        );
+
+        drop(objects_tx);
+        let result = publisher.stop().await;
+        assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
+    })
+    .await;
+}
+
+/// Range Filter 付きの catalog fill fetch は reset で拒否すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_fill_fetch_with_range_filter_is_rejected() {
+    run_with_timeout(async {
+        let config = peer_config(&[]);
+        let mut server = start_peer_server().await;
+        let (mut peer, mut client) = connect_client(&mut server, &config).await;
+        drop(server);
+        let mut state = ServeState::new(&config);
+        let catalog_location = state.catalog_location;
+        let catalog_json = state.catalog_json.clone();
+        let catalog_request_id = publish_track_for_test(
+            &mut peer,
+            &mut client,
+            &config,
+            MSF_CATALOG_TRACK_NAME,
+            CATALOG_TRACK_ALIAS,
+        )
+        .await;
+        let no_properties = LocProperties::new();
+        write_published_subgroup_for_test(
+            &mut peer,
+            &client,
+            catalog_request_id,
+            CATALOG_TRACK_ALIAS,
+            catalog_location.group_id,
+            false,
+            &[(catalog_json.as_slice(), &no_properties)],
+        )
+        .await;
+
+        let mut inner =
+            location_filter_parameters(LocationFilter::RelativeGroup { start_group: 1 });
+        inner.push(object_id_filter_parameter());
+        let mut parameters = location_filter_parameters(LocationFilter::NextObject);
+        parameters.merge_from(&fill_parameters(inner));
+        let (request_id, _, _, bytes, stream_end) = subscribe_fill_and_receive(
+            &mut peer,
+            &mut client,
+            &mut state,
+            &config,
+            MSF_CATALOG_TRACK_NAME,
+            parameters,
+        )
+        .await;
+        let entries = decode_fetch_stream(&bytes, request_id);
+        assert!(
+            entries.is_empty(),
+            "Range Filter 付きの catalog fill fetch は Object entry を送らないこと"
+        );
+        assert!(
+            matches!(stream_end, RequestStreamEnd::Reset { .. }),
+            "Range Filter 付きの catalog fill fetch は reset で拒否されること: {stream_end:?}"
+        );
+    })
+    .await;
+}
+
+/// Range Filter 付きの catalog FETCH は FETCH_OK を送る前に拒否すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_fetch_with_range_filter_is_not_supported() {
+    run_with_timeout(async {
+        let config = peer_config(&[]);
+        let mut server = start_peer_server().await;
+        let (mut peer, mut client) = connect_client(&mut server, &config).await;
+        drop(server);
+        let mut state = ServeState::new(&config);
+
+        let (_, _, response) = serve_fetch(
+            &mut peer,
+            &mut client,
+            &mut state,
+            &config,
+            &config.namespace,
+            MSF_CATALOG_TRACK_NAME,
+            one_parameter(object_id_filter_parameter()),
+        )
+        .await;
+        let error = expect_request_error(response);
+        assert_eq!(
+            error.error_code, REQUEST_NOT_SUPPORTED,
+            "Range Filter 付きの catalog FETCH は NOT_SUPPORTED で拒否されること"
+        );
+    })
+    .await;
+}
+
+/// Range Filter 付きの fill fetch は reset で拒否すること
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fill_fetch_with_range_filter_is_rejected() {
+    run_with_timeout(async {
+        let config = peer_config(&[]);
+        let mut server = start_peer_server().await;
+        let (mut peer, mut client) = connect_client(&mut server, &config).await;
+        drop(server);
+        let mut state = ServeState::new(&config);
+        let video_request_id =
+            publish_track_for_test(&mut peer, &mut client, &config, b"video", VIDEO_TRACK_ALIAS)
+                .await;
+        let properties = LocProperties::new();
+        write_published_subgroup_for_test(
+            &mut peer,
+            &client,
+            video_request_id,
+            VIDEO_TRACK_ALIAS,
+            0,
+            true,
+            &[(b"video-0".as_slice(), &properties)],
+        )
+        .await;
+
+        let mut inner =
+            location_filter_parameters(LocationFilter::RelativeGroup { start_group: 1 });
+        inner.push(object_id_filter_parameter());
+        let mut parameters = location_filter_parameters(LocationFilter::NextObject);
+        parameters.merge_from(&fill_parameters(inner));
+        let (request_id, _, _, bytes, stream_end) = subscribe_fill_and_receive(
+            &mut peer,
+            &mut client,
+            &mut state,
+            &config,
+            b"video",
+            parameters,
+        )
+        .await;
+        let entries = decode_fetch_stream(&bytes, request_id);
+        assert!(
+            entries.is_empty(),
+            "Range Filter 付きの media fill fetch は Object entry を送らないこと"
+        );
+        assert!(
+            matches!(stream_end, RequestStreamEnd::Reset { .. }),
+            "Range Filter 付きの fill fetch は reset で拒否されること: {stream_end:?}"
+        );
     })
     .await;
 }

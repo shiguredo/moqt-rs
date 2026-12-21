@@ -148,6 +148,11 @@ Connection Attempt Delay などの値は `ConnectParams::happy_eyeballs`
 250 ms、推奨最小値 100 ms、推奨最大値 2 s、倍率 1、Preferred Address Family Count 1
 (いずれも設定可能) である。
 
+`ConnectParams::max_filter_ranges` は SETUP の `MAX_FILTER_RANGES` に載せる上限である。
+`Some(n)` のときだけ option を載せ、`None` は未宣言 (既定 0) を保つ。n は 1 つの
+SUBSCRIBE / SUBSCRIBE_TRACKS / FETCH に対する全 Range Filter の Range 総数で、
+FILL_PARAMETERS 内側の Range Filter も含む。moq-pub は `Some(16)`、moq-sub は `None` を使う。
+
 本実装が対象とするのは接続試行の部分である。DNS の非同期解決 (§4) と SVCB/HTTPS レコードの
 解釈 (§5.1 / §5.2 / §6.2 / §6.3) は `tokio::net::lookup_host` の解決結果を使うため対象外であり、
 アドレスファミリの優先順は OS の解決器に委ねる。0-RTT とセッション再開は使わない。

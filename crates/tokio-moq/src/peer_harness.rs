@@ -735,6 +735,65 @@ impl TestPeer {
         self.flush_queued_response(request_id).await
     }
 
+    /// PUBLISH_OK と、別の request stream 上のメッセージを同時に送る
+    ///
+    /// Session が PUBLISH_OK と REQUEST_UPDATE を同じ駆動で処理する状況を作るために使う。
+    /// 2 つの書き込みを `try_join!` で同時に進めるため、どちらか一方だけが先に届いて
+    /// アプリがイベントを処理する競合を避けやすい。
+    pub async fn send_request_ok_and_opened_request_message(
+        &mut self,
+        ok_request_id: u64,
+        opened_request_id: u64,
+        message: ControlMessage,
+    ) -> Result<()> {
+        self.session.send_request_ok(
+            ok_request_id,
+            MessageParameters::new(),
+            TrackProperties::new(),
+        )?;
+        let ok_message = loop {
+            match self.session.poll_event() {
+                Some(SessionEvent::SendOnStream {
+                    request_id,
+                    message,
+                    ..
+                }) if request_id == ok_request_id => break message,
+                Some(SessionEvent::CloseSession(error) | SessionEvent::PeerClosed(error)) => {
+                    return Err(TransportError::Internal(format!(
+                        "session closed before responding to request {ok_request_id}: {error}"
+                    )));
+                }
+                Some(_) => continue,
+                None => {
+                    return Err(TransportError::Internal(format!(
+                        "no response queued for request {ok_request_id}"
+                    )));
+                }
+            }
+        };
+        let ok_bytes = Bytes::from(ok_message.encode(MAX_CONTROL_MESSAGE_SIZE)?);
+        let update_bytes = Bytes::from(message.encode(MAX_CONTROL_MESSAGE_SIZE)?);
+        let ok_request = self
+            .accepted_requests
+            .iter_mut()
+            .find(|request| request.request_id == ok_request_id)
+            .ok_or_else(|| {
+                TransportError::Internal(format!("request stream not found: {ok_request_id}"))
+            })?;
+        let opened = self
+            .opened_requests
+            .iter_mut()
+            .find(|request| request.request_id == Some(opened_request_id))
+            .ok_or_else(|| {
+                TransportError::Internal(format!("opened request not found: {opened_request_id}"))
+            })?;
+        tokio::try_join!(
+            ok_request.send.send(ok_bytes),
+            opened.send.send(update_bytes),
+        )?;
+        Ok(())
+    }
+
     /// Session が積んだ応答 (`SessionEvent::SendOnStream`) を該当する request stream へ書く
     ///
     /// 応答を返さないと client の API (`MoqtClient::publish_track` など) は応答待ちのまま
@@ -1134,6 +1193,13 @@ impl TestPeer {
         Ok(self.session.next_local_request_id()?)
     }
 
+    /// peer が SETUP で広告した MAX_FILTER_RANGES を返す
+    pub fn peer_max_filter_ranges(&self) -> Option<u64> {
+        self.session
+            .peer_setup_options()
+            .and_then(|options| options.max_filter_ranges())
+    }
+
     /// サーバー側 session の状態
     #[cfg(test)]
     pub(crate) fn session_state(&self) -> SessionState {
@@ -1336,6 +1402,7 @@ mod tests {
                 "localhost",
                 "test-peer",
                 &tokens,
+                None,
                 &task_monitor,
             )
             .await
@@ -2228,6 +2295,7 @@ mod tests {
                 "localhost",
                 "test-peer",
                 &[],
+                None,
                 &task_monitor,
             )
             .await
@@ -2846,6 +2914,7 @@ mod tests {
                         // テスト peer は自己署名証明書を使うため、証明書検証をスキップする
                         insecure: true,
                         impl_name: "test-peer",
+                        max_filter_ranges: None,
                         receive_datagrams: false,
                         // QMux 経路は使わない (QUIC 直接接続の試験基盤)
                         datagram_max_size: None,
@@ -2956,6 +3025,7 @@ mod tests {
                         // テスト peer は自己署名証明書を使うため、証明書検証をスキップする
                         insecure: true,
                         impl_name: "test-peer",
+                        max_filter_ranges: None,
                         receive_datagrams: false,
                         // QMux 経路は使わない (QUIC 直接接続の試験基盤)
                         datagram_max_size: None,
@@ -3031,6 +3101,7 @@ mod tests {
                         // テスト peer は自己署名証明書を使うため、証明書検証をスキップする
                         insecure: true,
                         impl_name: "test-peer",
+                        max_filter_ranges: None,
                         receive_datagrams: false,
                         // QMux 経路は使わない (QUIC 直接接続の試験基盤)
                         datagram_max_size: None,
@@ -3129,6 +3200,7 @@ mod tests {
                         // テスト peer は自己署名証明書を使うため、証明書検証をスキップする
                         insecure: true,
                         impl_name: "test-peer",
+                        max_filter_ranges: None,
                         receive_datagrams: false,
                         // QMux 経路は使わない (QUIC 直接接続の試験基盤)
                         datagram_max_size: None,
@@ -4107,6 +4179,7 @@ mod tests {
                     // テスト peer は自己署名証明書を使うため、証明書検証をスキップする
                     insecure: true,
                     impl_name: "test-peer",
+                    max_filter_ranges: None,
                     receive_datagrams: false,
                     datagram_max_size: None,
                     multipath: crate::multipath::MultipathOptions::default(),
