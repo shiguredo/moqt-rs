@@ -5,9 +5,10 @@
 
 `moq-pub` と `moq-sub` の lib API を使い、publisher と subscriber のパイプラインを同一プロセス内で起動します。バイナリを起動してログを照合する方法は取らず、判定はチャネルで受け取るフレームと MP4 の実体で行います。
 
-18 個のテストがあります。
+19 個のテストがあります。
 
 - `publish_and_subscribe_roundtrip`：映像を subgroup stream で配信し、購読側でデコードして MP4 へ保存するまでを検証する
+- `publish_and_subscribe_publisher_reconnect_roundtrip`：`--subscribe-tracks` を指定した購読側が、live の映像と音声を配信する publisher の停止・再接続後も新しい PUBLISH へ引き継いで映像と音声を受信し、PTS が単調に進んで MP4 への録画が継続することを検証する
 - `publish_and_subscribe_audio_datagram_roundtrip`：音声を datagram で配信し (`moq-pub` の既定 (音声は datagram 配送))、購読側でデコードして MP4 へ保存するまでを検証する
 - `publish_and_subscribe_audio_redundancy_roundtrip`：音声を `--audio-redundancy 2` (同じ Object を 2 回送る) で配信し、購読側が 2 回目を捨てて同じ音を 2 回鳴らさないこと (PTS が厳密に進むこと) を検証する
 - `publish_and_subscribe_locmaf_roundtrip`：`--input-cmaf` で LOCMAF packaging の映像を配信し、購読側で LOCMAF Object を CMAF chunk に再構成してデコードし、MP4 へ保存するまでを検証する
@@ -34,7 +35,8 @@
 `publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip` /
 `publish_and_subscribe_live_locmaf_clearkey_video_roundtrip` /
 `publish_and_subscribe_locmaf_av_roundtrip` / `publish_and_subscribe_cmaf_roundtrip` /
-`publish_and_subscribe_cmaf_clearkey_roundtrip` / `publish_and_subscribe_cmaf_sap_timeline_roundtrip` は
+`publish_and_subscribe_cmaf_clearkey_roundtrip` / `publish_and_subscribe_cmaf_sap_timeline_roundtrip` /
+`publish_and_subscribe_publisher_reconnect_roundtrip` は
 端末間遅延の p95 を検証しません (時刻がメディア時刻のテストと、復号・再生の継続だけを確認するテストを含みます)。
 CMSF の DRM の 6 テストはこれらに加えて、catalog track を購読して `MsfCatalogDocument` の
 `contentProtections` を入力の `pssh` / `tenc` と比べ、録画した MP4 の `sinf` の `schm` と `schi.tenc` が
@@ -57,6 +59,22 @@ CMSF の DRM の 6 テストはこれらに加えて、catalog track を購読�
 - init segment に ClearKey の `pssh` と `tenc` があり、`pssh` の system ID が Common SystemID `1077efec-c0b2-4d02-ace3-3c1e52e2fb4b`、`schm.scheme_type` が `cenc` である
 - 各 sample に `senc` の per-sample IV があり、映像は subsample map を、音声は full-sample 暗号化を持つ
 - 鍵を渡さない subscriber の録画と、同じ per-sample IV を持つ sample の data が一致する (復号したデータで録画を書き換えていない)
+
+## 再接続の検証
+
+`publish_and_subscribe_publisher_reconnect_roundtrip` は、publisher を停止して同じ namespace /
+track で起動し直したあとも、`--subscribe-tracks` を指定した subscriber が再生と録画を続ける
+ことを検証します。実行にはほかの E2E テストと同じく `MOQT_E2E_URL` が必要です。
+
+- publisher 2 の起動は 25 秒の期限で 1 秒ごとに再試行し、publisher 1 の停止と relay の所有解放を
+  待ちます。待ちの上限は moq-sub の QUIC の idle timeout (30 秒) より短くしています。
+- publisher 1 を停止したあと、2 秒間フレームが届かなくなるまでフレームチャネルを drain し、
+  最後の映像 `timestamp_us` と音声 `pts_us` を記録します。
+- publisher 2 の起動後、記録した値より大きい映像 `timestamp_us` と音声 `pts_us` のフレームを
+  受信し、PTS が巻き戻らず、subscriber のパイプラインが終了していないことを確認します。
+- publisher 1 停止時点と publisher 2 のフレーム受信後で MP4 のサイズを比べ、再接続後も録画が
+  継続していることを確認します。
+- relay が publisher の再接続後に新しい PUBLISH を下流へ送る必要があります。
 
 ## 遅延の検証
 
@@ -85,7 +103,7 @@ Track Namespace は実行ごとに一意な値を使うため、同じ MoQ リ�
 
 ```console
 $ MOQT_E2E_URL=moqt://<HOST>/ cargo test -p e2e-tests -- --ignored
-running 18 tests
+running 19 tests
 test publish_and_subscribe_audio_datagram_roundtrip ... ok
 test publish_and_subscribe_audio_redundancy_roundtrip ... ok
 test publish_and_subscribe_cmaf_clearkey_roundtrip ... ok
@@ -102,6 +120,7 @@ test publish_and_subscribe_locmaf_av_roundtrip ... ok
 test publish_and_subscribe_locmaf_roundtrip ... ok
 test publish_and_subscribe_protected_locmaf_audio_roundtrip ... ok
 test publish_and_subscribe_protected_locmaf_roundtrip ... ok
+test publish_and_subscribe_publisher_reconnect_roundtrip ... ok
 test publish_and_subscribe_roundtrip ... ok
 test publish_and_subscribe_widevine_roundtrip ... ok
 ```
@@ -113,7 +132,7 @@ test publish_and_subscribe_widevine_roundtrip ... ok
 
 ```console
 $ MOQT_E2E_INSECURE=1 MOQT_E2E_URL=moqt://<HOST>/ cargo test -p e2e-tests -- --ignored
-running 18 tests
+running 19 tests
 test publish_and_subscribe_audio_datagram_roundtrip ... ok
 test publish_and_subscribe_audio_redundancy_roundtrip ... ok
 test publish_and_subscribe_cmaf_clearkey_roundtrip ... ok
@@ -130,6 +149,7 @@ test publish_and_subscribe_locmaf_av_roundtrip ... ok
 test publish_and_subscribe_locmaf_roundtrip ... ok
 test publish_and_subscribe_protected_locmaf_audio_roundtrip ... ok
 test publish_and_subscribe_protected_locmaf_roundtrip ... ok
+test publish_and_subscribe_publisher_reconnect_roundtrip ... ok
 test publish_and_subscribe_roundtrip ... ok
 test publish_and_subscribe_widevine_roundtrip ... ok
 ```
@@ -158,7 +178,7 @@ QMux 経路 (`qmux`) は対象外です。これらのテストは実リレー�
 
 `.github/workflows/e2e-test.yml` がこのテストを実行します。接続先は `secrets.TEST_MOQT_URI`、
 トランスポートは `vars.TEST_MOQT_TRANSPORT` から渡し、`secrets.TEST_MOQT_URI` が未設定の
-場合は relay を必要とする 18 テストを実行しません (fork からの PR など)。relay を必要としない
+場合は relay を必要とする 19 テストを実行しません (fork からの PR など)。relay を必要としない
 テストと fmt / clippy は secret の有無にかかわらず実行します。relay が自己署名証明書を使う
 場合は `vars.TEST_MOQT_INSECURE` に `1` を設定します。公開 CA の証明書を使う場合は設定しません
 (未設定のままにします)。

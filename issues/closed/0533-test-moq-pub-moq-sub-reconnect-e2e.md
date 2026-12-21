@@ -1,7 +1,7 @@
 # moq-pub / moq-sub の publisher 再接続 E2E テストを追加する
 
 - Created: 2026-12-21
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-21
 - Deps-Closed: 0527, 0528, 0531, 0532
@@ -100,3 +100,21 @@ publisher の再接続後に新しい PUBLISH へ再生を引き継ぐことを�
 - moqt-js の devtools の E2E 変更。
 - 通常 SUBSCRIBE モードの再接続 E2E。
 - 新しい PUBLISH を送らない relay 向けのスキップ条件。
+
+## 解決方法
+
+- `e2e-tests/tests/roundtrip.rs` に `publish_and_subscribe_publisher_reconnect_roundtrip` を
+  `#[ignore]` 付きで追加した。
+- subscriber には `--subscribe-tracks` を渡し、publisher 1 の停止・drain・publisher 2 の
+  再接続後も映像と音声のフレームを受信し、PTS が進み、MP4 のサイズが増加することを確認する。
+- publisher 2 は `RECONNECT_READY_TIMEOUT` (25 秒) と `RETRY_INTERVAL` (1 秒) の再試行ループで
+  起動する。最後にフレームを受信した時刻から 25 秒を測るため、待ちの上限は QUIC の idle
+  timeout (30 秒) より短い。
+- publisher 1 停止後は `RECONNECT_QUIET_PERIOD` (2 秒) の間フレームが届かなくなるまで drain し、
+  最後の映像 `timestamp_us` と音声 `pts_us` を記録する。publisher 2 起動後にそれより大きい値の
+  フレームを受信して再接続と判定する。
+- `start_publisher` に音声を配信する引数を追加し、`start_subscriber` / `start_subscriber_inner`
+  に `--subscribe-tracks` を受け取る引数を追加した。既存テストは従来と同じ引数で動作する。
+- `e2e-tests/README.md` のテスト一覧・テスト数・実行方法を更新し、
+  `.github/workflows/e2e-test.yml` のテスト数コメントを 19 に更新した。
+- 実 relay が必要なため、`MOQT_E2E_URL` を設定した `--ignored` 実行は環境のある CI で行う。

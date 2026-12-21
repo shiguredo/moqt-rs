@@ -91,6 +91,20 @@ const AUDIO_CHANNELS: u8 = 1;
 const LAST_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 /// shutdown とタスクの終了を待つ上限
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+/// publisher 2 の起動と再接続後のフレーム受信を待つ上限
+///
+/// moq-sub の QUIC は既定で keepalive を有効にせず max_idle_timeout が 30 秒のため、
+/// 待ちの上限を idle timeout より短くして subscriber の session が切れないようにする。
+const RECONNECT_READY_TIMEOUT: Duration = Duration::from_secs(25);
+/// publisher 1 停止後にフレームが届かなくなるのを待つ時間
+///
+/// publisher 1 の遅延フレームを publisher 2 の新しいフレームと誤認しないよう、
+/// 最後の映像 timestamp_us と音声 pts_us を確定させるために使う。
+const RECONNECT_QUIET_PERIOD: Duration = Duration::from_secs(2);
+/// 再接続中にフレームチャネルと publisher 2 の状態を確認する間隔
+const RECONNECT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// 再接続後に MP4 のサイズが増えるのを待つ上限
+const RECORDING_GROWTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// 端末間遅延の上限 (マイクロ秒)
 ///
 /// publisher の capture から subscriber のデコード完了までの遅延を、この値以下に保つ。
@@ -358,9 +372,10 @@ fn msf_url(url: &str, namespace: &str, track_name: &str) -> String {
 
 /// publisher を起動する
 ///
-/// 疑似キャプチャの映像と catalog を PUBLISH する。音声は扱わない。namespace は
-/// `--namespace` ではなく `--url` の MSF fragment から渡し、省略時の解決も E2E で確かめる。
-fn start_publisher(url: &str, transport: &str, namespace: &str) -> Publisher {
+/// 疑似キャプチャの映像と catalog を PUBLISH する。`audio` が真のときは疑似キャプチャの
+/// 音声も PUBLISH する。namespace は `--namespace` ではなく `--url` の MSF fragment から
+/// 渡し、省略時の解決も E2E で確かめる。
+fn start_publisher(url: &str, transport: &str, namespace: &str, audio: bool) -> Publisher {
     let url = msf_url(url, namespace, MSF_TRACK_NAME);
     let mut args = vec![
         "--url",
@@ -368,8 +383,10 @@ fn start_publisher(url: &str, transport: &str, namespace: &str) -> Publisher {
         "--transport",
         transport,
         "--fake-capture-device",
-        "--no-audio",
     ];
+    if !audio {
+        args.push("--no-audio");
+    }
     // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
     if e2e_insecure() {
         args.push("--insecure");
@@ -1636,7 +1653,8 @@ enum TestTrack {
 /// publisher が catalog を PUBLISH する前に起動すると、subscriber は catalog を取得できず、
 /// SUBSCRIBE の応答待ちのまま残ることがある。その試行は短い猶予で打ち切って再試行する。
 /// namespace は `--namespace` ではなく `--url` の MSF fragment から渡し、省略時の解決も
-/// E2E で確かめる。
+/// E2E で確かめる。`subscribe_tracks` が真のときは `--subscribe-tracks` を渡し、catalog を
+/// SUBSCRIBE で取得したあとに video / audio の PUBLISH を受ける。
 async fn start_subscriber(
     url: &str,
     transport: &str,
@@ -1644,14 +1662,26 @@ async fn start_subscriber(
     mp4_path: &std::path::Path,
     publisher: &mut Publisher,
     track: TestTrack,
+    subscribe_tracks: bool,
 ) -> Subscriber {
-    start_subscriber_inner(url, transport, namespace, mp4_path, publisher, track, None).await
+    start_subscriber_inner(
+        url,
+        transport,
+        namespace,
+        mp4_path,
+        publisher,
+        track,
+        None,
+        subscribe_tracks,
+    )
+    .await
 }
 
 /// 暗号化された LOCMAF の track を復号する鍵を指定して subscriber を起動する
 ///
 /// 通常の [`start_subscriber`] は `--clear-key` を渡さない。この関数は ClearKey で保護された
 /// ライブ LOCMAF の往復テストだけが使う。
+#[expect(clippy::too_many_arguments)]
 async fn start_subscriber_inner(
     url: &str,
     transport: &str,
@@ -1660,6 +1690,7 @@ async fn start_subscriber_inner(
     publisher: &mut Publisher,
     track: TestTrack,
     clear_key: Option<&str>,
+    subscribe_tracks: bool,
 ) -> Subscriber {
     let deadline = Instant::now() + READY_TIMEOUT;
     let mp4_path = mp4_path.to_string_lossy().to_string();
@@ -1681,6 +1712,9 @@ async fn start_subscriber_inner(
         args.extend_from_slice(&["--mp4", &mp4_path]);
         if let Some(clear_key) = clear_key {
             args.extend_from_slice(&["--clear-key", clear_key]);
+        }
+        if subscribe_tracks {
+            args.push("--subscribe-tracks");
         }
         // relay が自己署名証明書を使う場合だけ、明示的に検証をスキップする
         if e2e_insecure() {
@@ -1799,6 +1833,77 @@ async fn start_subscriber_inner(
             }
         }
     }
+}
+
+/// subscriber が受け取った映像と音声の最後の時刻
+#[derive(Default)]
+struct ReceivedFrameTimeline {
+    /// 最後に受け取った映像フレームの timestamp_us
+    last_video_us: Option<i64>,
+    /// 最後に受け取った音声フレームの pts_us
+    last_audio_pts_us: Option<i64>,
+}
+
+/// subscriber のチャネルに溜まっているフレームを取り出し、最後の時刻を更新する
+///
+/// 映像フレームを取り出した数だけ表示待ちのフレーム数を減らす。受け取ったフレームの時刻が
+/// 前のフレームより巻き戻っていないことを確認する。チャネルが閉じている場合は pipeline が
+/// 終了しているため、その結果を添えて失敗させる。取り出したフレーム数を返す。
+async fn drain_ready_frames(
+    subscriber: &mut Subscriber,
+    timeline: &mut ReceivedFrameTimeline,
+) -> usize {
+    let mut received = 0;
+    loop {
+        match subscriber.frames.try_recv() {
+            Ok(frame) => {
+                // 表示側と同じように待ちフレーム数を減らす。減らさないとパイプラインが
+                // 閾値 (MAX_DISPLAY_BACKLOG) を超えたとみなし、以降の group のデコードを省く。
+                subscriber.backlog.fetch_sub(1, Ordering::Relaxed);
+                let timestamp_us = frame
+                    .timestamp_us
+                    .expect("映像フレームに Timestamp が載っていること");
+                if let Some(previous) = timeline.last_video_us {
+                    assert!(
+                        timestamp_us >= previous,
+                        "映像の timestamp_us が巻き戻らないこと: {previous} -> {timestamp_us}"
+                    );
+                }
+                timeline.last_video_us = Some(timestamp_us);
+                received += 1;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut subscriber.task).await;
+                panic!(
+                    "映像フレームのチャネルが閉じました (pipeline が終了しました): result={result:?}"
+                );
+            }
+        }
+    }
+    loop {
+        match subscriber.audio_frames.try_recv() {
+            Ok(frame) => {
+                if let Some(previous) = timeline.last_audio_pts_us {
+                    assert!(
+                        frame.pts_us >= previous,
+                        "音声の PTS が巻き戻らないこと: {previous} -> {}",
+                        frame.pts_us
+                    );
+                }
+                timeline.last_audio_pts_us = Some(frame.pts_us);
+                received += 1;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let result = tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut subscriber.task).await;
+                panic!(
+                    "音声フレームのチャネルが閉じました (pipeline が終了しました): result={result:?}"
+                );
+            }
+        }
+    }
+    received
 }
 
 /// 保護された LOCMAF の subscriber を起動し、録画ファイルができるまで待つ
@@ -2440,7 +2545,7 @@ async fn publish_and_subscribe_roundtrip() {
     let mp4_path = dir.path().join("subscriber.mp4");
 
     // 1. publisher を起動して SETUP と PUBLISH を完了させる
-    let mut publisher = start_publisher(&url, &transport, &namespace);
+    let mut publisher = start_publisher(&url, &transport, &namespace, false);
 
     // 2. subscriber を起動し、catalog の取得と SUBSCRIBE を完了させる
     let subscriber = start_subscriber(
@@ -2450,6 +2555,7 @@ async fn publish_and_subscribe_roundtrip() {
         &mp4_path,
         &mut publisher,
         TestTrack::Video,
+        false,
     )
     .await;
     assert_eq!(
@@ -2521,6 +2627,191 @@ async fn publish_and_subscribe_roundtrip() {
     publisher.stop().await;
 }
 
+/// publisher の停止と再接続後も SUBSCRIBE_TRACKS の subscriber が再生と録画を続けることを検証する
+///
+/// publisher 1 が live の映像と音声を配信し、`--subscribe-tracks` を指定した subscriber が
+/// catalog を SUBSCRIBE で取得して video / audio の PUBLISH を受ける。publisher 1 を停止し、
+/// 遅延フレームが届かなくなるまで drain したあと、同じ namespace / track で publisher 2 を
+/// 再試行ループで起動する。publisher 2 の新しい PUBLISH へ引き継がれ、停止前より大きい
+/// timestamp_us / pts_us を持つ映像と音声のフレームが届き、MP4 のサイズが増加することを確認する。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_publisher_reconnect_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("publisher-reconnect");
+    let dir = WorkDir::new("publisher-reconnect");
+    let mp4_path = dir.path().join("subscriber-reconnect.mp4");
+
+    // 1. 映像と音声を配信する publisher 1 を起動する
+    let mut publisher1 = start_publisher(&url, &transport, &namespace, true);
+
+    // 2. subscriber を --subscribe-tracks 付きで起動し、catalog の取得と最初のフレームを待つ
+    let mut subscriber = start_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &mp4_path,
+        &mut publisher1,
+        TestTrack::Both,
+        true,
+    )
+    .await;
+    assert_eq!(
+        subscriber.first_frame_size,
+        Some(VIDEO_SIZE),
+        "publisher 1 が生成した映像のサイズでデコードできること"
+    );
+    assert_eq!(
+        subscriber.first_audio_params,
+        Some((AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)),
+        "publisher 1 が配信した音声のサンプルレートとチャンネル数でデコードできること"
+    );
+
+    // 3. 停止前に最後の時刻を記録できるよう、映像と音声のフレームをそれぞれ 1 つ以上受け取る
+    let mut timeline = ReceivedFrameTimeline::default();
+    // QUIC の idle timeout より前に再接続を完了させるため、最後にフレームを受信した時刻を
+    // 記録し、その時刻から RECONNECT_READY_TIMEOUT を測る
+    let mut last_frame_received = Instant::now();
+    let pre_stop_deadline = Instant::now() + READY_TIMEOUT;
+    while timeline.last_video_us.is_none() || timeline.last_audio_pts_us.is_none() {
+        let received = drain_ready_frames(&mut subscriber, &mut timeline).await;
+        if received > 0 {
+            last_frame_received = Instant::now();
+        }
+        if received == 0 {
+            assert!(
+                Instant::now() < pre_stop_deadline,
+                "subscriber が publisher 1 の映像と音声フレームを受信できませんでした: video={:?}, audio={:?}",
+                timeline.last_video_us,
+                timeline.last_audio_pts_us
+            );
+            tokio::time::sleep(RECONNECT_POLL_INTERVAL).await;
+        }
+    }
+
+    // 4. publisher 1 を shutdown し、パイプラインの終了を待つ
+    publisher1.stop().await;
+    // publisher 1 停止時点の MP4 サイズを記録する
+    let mp4_size_after_publisher1_stop = std::fs::metadata(&mp4_path)
+        .expect("MP4 ファイルが作成されていること")
+        .len();
+
+    // 5. フレームが RECONNECT_QUIET_PERIOD の間届かなくなるまで drain し、
+    //    最後の映像 timestamp_us と音声 pts_us を記録する
+    loop {
+        let received = drain_ready_frames(&mut subscriber, &mut timeline).await;
+        if received > 0 {
+            last_frame_received = Instant::now();
+        }
+        if last_frame_received.elapsed() >= RECONNECT_QUIET_PERIOD {
+            break;
+        }
+        tokio::time::sleep(RECONNECT_POLL_INTERVAL).await;
+    }
+    let last_video_before_reconnect = timeline
+        .last_video_us
+        .expect("publisher 1 の映像フレームの timestamp_us を観測していること");
+    let last_audio_before_reconnect = timeline
+        .last_audio_pts_us
+        .expect("publisher 1 の音声フレームの pts_us を観測していること");
+    // 停止直後は publisher 1 の遅延フレームの書き出しが続くため、drain で落ち着いた
+    // 時点のサイズも再接続前の基準として記録する
+    let mp4_size_before_reconnect = std::fs::metadata(&mp4_path)
+        .expect("MP4 ファイルが作成されていること")
+        .len();
+
+    // 6. publisher 2 を再試行ループで起動し、新しい PUBLISH から停止前より後の
+    //    映像 timestamp_us と音声 pts_us のフレームを受信する
+    let reconnect_deadline = last_frame_received + RECONNECT_READY_TIMEOUT;
+    let mut last_failure: Option<String> = None;
+    let publisher2 = loop {
+        assert!(
+            Instant::now() < reconnect_deadline,
+            "publisher 2 の起動が {RECONNECT_READY_TIMEOUT:?} 以内に成功しませんでした (最後の失敗: {last_failure:?})"
+        );
+        let mut candidate = start_publisher(&url, &transport, &namespace, true);
+        let failure = loop {
+            // 起動した publisher 2 が終了したら結果を確認し、失敗なら次の試行へ進む
+            if candidate.is_finished() {
+                let reason = match candidate.take_result().await {
+                    Some(Ok(())) => {
+                        "publisher 2 が再接続後のフレームを配信する前に正常終了しました".to_string()
+                    }
+                    Some(Err(e)) => format!("publisher 2 が失敗しました: {e:?}"),
+                    None => "publisher 2 の結果を取得できませんでした".to_string(),
+                };
+                break Some(reason);
+            }
+            let received = drain_ready_frames(&mut subscriber, &mut timeline).await;
+            // 停止前より大きい値の映像 timestamp_us と音声 pts_us を受け取ったら再接続成功
+            let video_reconnected = timeline
+                .last_video_us
+                .is_some_and(|timestamp_us| timestamp_us > last_video_before_reconnect);
+            let audio_reconnected = timeline
+                .last_audio_pts_us
+                .is_some_and(|pts_us| pts_us > last_audio_before_reconnect);
+            if video_reconnected && audio_reconnected {
+                break None;
+            }
+            assert!(
+                Instant::now() < reconnect_deadline,
+                "publisher 2 の新しい PUBLISH から再接続後の映像 / 音声フレームを受信できませんでした: video={:?}, audio={:?}, last_video_before={last_video_before_reconnect}, last_audio_before={last_audio_before_reconnect}",
+                timeline.last_video_us,
+                timeline.last_audio_pts_us
+            );
+            if received == 0 {
+                tokio::time::sleep(RECONNECT_POLL_INTERVAL).await;
+            }
+        };
+        match failure {
+            None => break candidate,
+            Some(reason) => {
+                last_failure = Some(reason);
+                let remaining = reconnect_deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "publisher 2 の起動が {RECONNECT_READY_TIMEOUT:?} 以内に成功しませんでした (最後の失敗: {last_failure:?})"
+                );
+                tokio::time::sleep(RETRY_INTERVAL.min(remaining)).await;
+            }
+        }
+    };
+
+    // 7. 再接続後も録画が続き、MP4 のサイズが増加することを確認する。
+    //    録画は別スレッドが書き出すため、サイズが増えるまでフレームを受け取り続ける
+    let growth_deadline = Instant::now() + RECORDING_GROWTH_TIMEOUT;
+    let mut mp4_size_after_reconnect = std::fs::metadata(&mp4_path)
+        .expect("MP4 ファイルが作成されていること")
+        .len();
+    while mp4_size_after_reconnect <= mp4_size_before_reconnect {
+        let received = drain_ready_frames(&mut subscriber, &mut timeline).await;
+        mp4_size_after_reconnect = std::fs::metadata(&mp4_path)
+            .expect("MP4 ファイルが作成されていること")
+            .len();
+        assert!(
+            Instant::now() < growth_deadline,
+            "再接続後のフレーム受信で MP4 のサイズが増加しませんでした: stop={mp4_size_after_publisher1_stop}, before={mp4_size_before_reconnect}, after={mp4_size_after_reconnect}"
+        );
+        if received == 0 {
+            tokio::time::sleep(RECONNECT_POLL_INTERVAL).await;
+        }
+    }
+    assert!(
+        mp4_size_after_reconnect > mp4_size_after_publisher1_stop,
+        "publisher 1 停止時点より MP4 のサイズが増加していること: stop={mp4_size_after_publisher1_stop}, after={mp4_size_after_reconnect}"
+    );
+    assert!(
+        !subscriber.task.is_finished(),
+        "subscriber のパイプラインが再接続後も終了していないこと"
+    );
+
+    // 8. どちらも graceful shutdown で正常終了する
+    subscriber.stop().await;
+    publisher2.stop().await;
+}
+
 /// relay を介した LOCMAF packaging の映像の往復を検証する
 ///
 /// publisher は `--input-cmaf` で fMP4 の映像トラックを LOCMAF packaging として配信し、
@@ -2549,6 +2840,7 @@ async fn publish_and_subscribe_locmaf_roundtrip() {
         &mp4_path,
         &mut publisher,
         TestTrack::Video,
+        false,
     )
     .await;
     assert_eq!(
@@ -2642,6 +2934,7 @@ async fn publish_and_subscribe_locmaf_audio_roundtrip() {
         &mp4_path,
         &mut publisher,
         TestTrack::Audio,
+        false,
     )
     .await;
     assert_eq!(
@@ -2776,6 +3069,7 @@ async fn publish_and_subscribe_live_locmaf_clearkey_video_roundtrip() {
         &mut publisher,
         TestTrack::Video,
         Some(clear_key),
+        false,
     )
     .await;
     assert_eq!(
@@ -2883,6 +3177,7 @@ async fn publish_and_subscribe_live_locmaf_clearkey_audio_roundtrip() {
         &mut publisher,
         TestTrack::Audio,
         Some(clear_key),
+        false,
     )
     .await;
     assert_eq!(
@@ -3030,6 +3325,7 @@ async fn publish_and_subscribe_locmaf_av_roundtrip() {
         &mp4_path,
         &mut publisher,
         TestTrack::Both,
+        false,
     )
     .await;
     assert_eq!(
@@ -3132,6 +3428,7 @@ async fn publish_and_subscribe_cmaf_roundtrip() {
         &mp4_path,
         &mut publisher,
         TestTrack::Both,
+        false,
     )
     .await;
     assert_eq!(
@@ -3293,6 +3590,7 @@ async fn publish_and_subscribe_cmaf_sap_timeline_roundtrip() {
         &mp4_path,
         &mut publisher,
         TestTrack::Both,
+        false,
     )
     .await;
     assert_eq!(
@@ -3441,6 +3739,7 @@ async fn publish_and_subscribe_cmaf_clearkey_roundtrip() {
         &mut publisher,
         TestTrack::Both,
         Some(clear_key),
+        false,
     )
     .await;
     assert_eq!(
@@ -4296,6 +4595,7 @@ async fn publish_and_subscribe_audio_datagram_roundtrip() {
         &mp4_path,
         &mut publisher,
         TestTrack::Audio,
+        false,
     )
     .await;
     assert_eq!(
@@ -4422,6 +4722,7 @@ async fn publish_and_subscribe_audio_redundancy_roundtrip() {
         &mp4_path,
         &mut publisher,
         TestTrack::Audio,
+        false,
     )
     .await;
     assert_eq!(
