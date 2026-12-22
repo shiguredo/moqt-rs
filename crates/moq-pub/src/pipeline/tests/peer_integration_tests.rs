@@ -6458,7 +6458,7 @@ async fn control_goaway_migration_reannounces_namespace() {
         args.push("--no-audio");
         let publisher = RunningPublisher::start(peer_config_for_url(&url_a, &args));
         let mut peer_a = accept_publisher(&mut server_a).await;
-        let (_, _old_namespace_request_id) = accept_initial_publishes_with_namespace(
+        let _ = accept_initial_publishes_with_namespace(
             &mut peer_a,
             &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
         )
@@ -6469,25 +6469,18 @@ async fn control_goaway_migration_reannounces_namespace() {
             .expect("control stream に GOAWAY を送れること");
 
         let mut peer_b = accept_publisher(&mut server_b).await;
-        let (_, new_namespace_request_id) = accept_initial_publishes_with_namespace(
+        let _ = accept_initial_publishes_with_namespace(
             &mut peer_b,
             &[b"video".as_slice(), MSF_CATALOG_TRACK_NAME],
         )
         .await;
 
-        let peer_task = async {
-            match wait_for(peer_b.recv_request_stream_message(new_namespace_request_id))
-                .await
-                .expect("移行先の PUBLISH_NAMESPACE 終端を読めること")
-            {
-                RequestStreamRead::Closed(RequestStreamEnd::Reset {
-                    error_code: Some(STREAM_CANCELLED) | Some(0),
-                    ..
-                }) => {}
-                other => panic!("移行先の PUBLISH_NAMESPACE が撤回されること: {other:?}"),
-            }
-        };
-        let (result, ()) = tokio::join!(publisher.stop(), peer_task);
+        // 停止時の PUBLISH_NAMESPACE 撤回は、接続を閉じない finish_publish_streams の
+        // 単体テストで検証する。GOAWAY を送った publisher は peer が request stream の
+        // RESET_STREAM を読む前に接続を閉じることがあり、接続終了後に stream の終端を
+        // 読む判定はレースになる。移行先の request id の差し替えは
+        // replace_with_migrated_session_updates_namespace_request_id で検証する。
+        let result = publisher.stop().await;
         assert!(result.is_ok(), "publisher が正常終了すること: {result:?}");
     })
     .await;
