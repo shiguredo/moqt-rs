@@ -1,7 +1,7 @@
 # moq-sub が catalog の変数置換を適用する
 
 - Created: 2026-12-22
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-22
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-22
 
@@ -49,3 +49,14 @@ moq-sub は catalog を decode する前にこの置換を行っていないた�
 - 置換エラーが catalog の decode エラーとして扱われること。
 - `docs/missing-features.md`、`docs/msf.md`、`skills/shiguredo-moqt/SKILL.md` の記述が実装と一致すること。
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+- `MsfCatalogDocument::decode_with_variables` を追加し、圧縮展開、変数置換、JSON decode の順に処理するよう `decode_json` を共通化した。`MsfCatalogObject::decode_with_object_properties` と `decode_with_compression` に fragment を追加し、どちらの経路も置換を通るようにした。
+- `MsfCatalogDocument::decode` は変数置換を行わない既存 API として維持し、公開 API の doc と `docs/msf.md`、`skills/shiguredo-moqt/SKILL.md` を更新した。
+- `moq-sub` の `catalog_fragment` で `ServerUrl.fragment` から `fragment_type:value` を組み立て、起動時の `receive_catalog`、継続受信の stream task、control GOAWAY の full session migration、request stream GOAWAY の same-session 再発行と side session のすべてに session の fragment を渡した。
+- catalog の MSF_COMPRESSION を移行・再発行の SUBSCRIBE_OK からも更新し、gzip catalog の移行後も展開してから置換できるようにした。
+- 変数置換の出力が 16 MiB を超える場合は `InvalidCatalog` とする上限を追加した。`msf:` fragment の先頭要素 (track-identifier) は `=` を含んでも変数ペアとして扱わないよう `parse_fragment_pairs` と `resolve_catalog_variables` を揃えた。
+- テスト: fill fetch と Subgroup の catalog と delta、起動時、同一 session 再発行、full migration、side session の変数置換と gzip 圧縮、未サポート圧縮方式、出力上限、`authInfo.cat` の置換を追加した。
+- `docs/missing-features.md` の変数置換未対応の記述を削除し、`authInfo` 未参照の記述を更新した。
+- `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` が通ることを確認した。
