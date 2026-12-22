@@ -2197,6 +2197,180 @@ mod tests {
         .await;
     }
 
+    /// 要求ごとに指定した認可トークンだけを制御メッセージへ載せ、URL 由来の cat_tokens を
+    /// 自動付与しないこと
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_auth_tokens_override_url_cat_tokens() {
+        fn authorization_tokens(parameters: &MessageParameters) -> Vec<AuthorizationToken> {
+            parameters
+                .authorization_tokens()
+                .into_iter()
+                .cloned()
+                .collect()
+        }
+
+        run_with_timeout(async {
+            let url_tokens = vec![vec![0xaa, 0xbb]];
+            let explicit_tokens = vec![AuthorizationToken::cat_use_value(&[0xcc, 0xdd])];
+            let (mut peer, mut client) = connect_pair_with_tokens(&url_tokens).await;
+            let namespace =
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること");
+
+            let peer_task = async {
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("明示トークン付き SUBSCRIBE を受理できること");
+                let ControlMessage::Subscribe(subscribe) = message else {
+                    panic!("SUBSCRIBE として受理されること: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&subscribe.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0xcc, 0xdd])],
+                    "明示したトークンだけを SUBSCRIBE に載せること"
+                );
+                let mut ok_parameters = MessageParameters::new();
+                ok_parameters.set_largest_object(0, 0);
+                peer.send_subscribe_ok(
+                    subscribe.request_id,
+                    7,
+                    ok_parameters,
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("SUBSCRIBE_OK を返せること");
+                peer.note_published_object(subscribe.request_id, 0, 0)
+                    .expect("FETCH の前提になる publish 済み Location を記録できること");
+
+                let message = peer
+                    .recv_request_stream_message(subscribe.request_id)
+                    .await
+                    .expect("明示トークン付き REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = message
+                else {
+                    panic!("REQUEST_UPDATE が届くこと: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&update.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0xcc, 0xdd])],
+                    "明示したトークンだけを REQUEST_UPDATE に載せること"
+                );
+
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("明示トークン付き FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("FETCH として受理されること: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&fetch.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0xcc, 0xdd])],
+                    "明示したトークンだけを FETCH に載せること"
+                );
+
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("空トークンの SUBSCRIBE を受理できること");
+                let ControlMessage::Subscribe(empty) = message else {
+                    panic!("SUBSCRIBE として受理されること: {message:?}");
+                };
+                assert!(
+                    authorization_tokens(&empty.parameters).is_empty(),
+                    "空のトークン集合では URL の cat_tokens も載せないこと"
+                );
+                peer.send_subscribe_ok(
+                    empty.request_id,
+                    8,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("SUBSCRIBE_OK を返せること");
+
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("既存 API の SUBSCRIBE を受理できること");
+                let ControlMessage::Subscribe(url) = message else {
+                    panic!("SUBSCRIBE として受理されること: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&url.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0xaa, 0xbb])],
+                    "既存 API は URL の cat_tokens を使うこと"
+                );
+                peer.send_subscribe_ok(
+                    url.request_id,
+                    9,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("SUBSCRIBE_OK を返せること");
+            };
+
+            let client_task = async {
+                let subscribe = client
+                    .subscribe_track_with_parameters_and_auth_tokens(
+                        namespace.clone(),
+                        b"video".to_vec(),
+                        MessageParameters::new(),
+                        &explicit_tokens,
+                    )
+                    .await
+                    .expect("明示トークン付き SUBSCRIBE が成立すること");
+                client
+                    .send_request_update_with_parameters_and_auth_tokens(
+                        subscribe.request_id,
+                        MessageParameters::new(),
+                        &explicit_tokens,
+                    )
+                    .await
+                    .expect("明示トークン付き REQUEST_UPDATE を送れること");
+                client
+                    .fetch_with_parameters_and_auth_tokens(
+                        namespace.clone(),
+                        b"video".to_vec(),
+                        shiguredo_moqt::message_parameter::fetch_range_parameters(
+                            Location {
+                                group_id: 0,
+                                object_id: 0,
+                            },
+                            Location {
+                                group_id: 0,
+                                object_id: 0,
+                            },
+                        ),
+                        &explicit_tokens,
+                    )
+                    .await
+                    .expect("明示トークン付き FETCH を送れること");
+                client
+                    .subscribe_track_with_parameters_and_auth_tokens(
+                        namespace.clone(),
+                        b"audio".to_vec(),
+                        MessageParameters::new(),
+                        &[],
+                    )
+                    .await
+                    .expect("空トークンの SUBSCRIBE が成立すること");
+                client
+                    .subscribe_track_with_parameters(
+                        namespace,
+                        b"video".to_vec(),
+                        MessageParameters::new(),
+                    )
+                    .await
+                    .expect("既存 API の SUBSCRIBE が成立すること");
+            };
+
+            tokio::join!(client_task, peer_task);
+        })
+        .await;
+    }
+
     /// peer が parity 違反の request を先頭に送るとセッションが終了する
     ///
     /// 本実装が扱う 4 種類の request でも Session がエラーを返す場合は、終了コード付きで

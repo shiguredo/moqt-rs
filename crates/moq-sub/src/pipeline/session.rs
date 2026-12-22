@@ -716,6 +716,21 @@ pub(super) struct ResubscribePlan {
     pub(super) rendezvous_timeout_ms: u64,
 }
 
+impl ResubscribePlan {
+    /// 別 origin へ移行するときは選択済みの認可トークンを送らない
+    pub(super) fn use_url_auth_tokens(&mut self) {
+        if let Some(target) = &mut self.video {
+            target.use_url_auth_tokens();
+        }
+        if let Some(target) = &mut self.audio {
+            target.use_url_auth_tokens();
+        }
+        if let Some(target) = &mut self.sap_timeline {
+            target.use_url_auth_tokens();
+        }
+    }
+}
+
 /// 購読する track の指定
 #[derive(Clone)]
 pub(super) struct SubscribeTarget {
@@ -723,17 +738,118 @@ pub(super) struct SubscribeTarget {
     pub(super) namespace: TrackNamespace,
     /// track 名
     pub(super) track_name: Vec<u8>,
+    /// 要求で提示する認可トークンの指定
+    pub(super) auth_tokens: SubscribeAuthTokens,
+}
+
+/// 要求で提示する認可トークンの指定
+///
+/// draft-ietf-moq-msf-02 §11.5.3 (Presenting Authorization) に従い、要求ごとに URL 由来の
+/// `cat_tokens` を使うか、呼び出し側が選んだトークンを明示するかを表す。トークンは
+/// draft-ietf-moq-transport-23 §9.19.2 (AUTHORIZATION_TOKEN Parameter) で提示する。
+/// draft 由来であり将来の改版で変わる可能性がある。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SubscribeAuthTokens {
+    /// 既存 API の挙動 (URL 由来の `cat_tokens` を使う)
+    UrlTokens,
+    /// 明示したトークン集合を使う (空なら URL 由来の `cat_tokens` を自動付与しない)
+    Explicit(Vec<AuthorizationToken>),
+}
+
+impl SubscribeTarget {
+    /// 選択済みの認可トークンを URL 由来の `cat_tokens` に置き換える
+    ///
+    /// 別 origin へ移行するときは選択済みトークンを送らず、移行先 URL の `cat_tokens` を
+    /// 使う (credential の漏洩を避ける)。`authInfo` が無い track を表す空のトークン集合は
+    /// URL の `cat_tokens` へ置き換えず、トークン無しのままにする。
+    pub(super) fn use_url_auth_tokens(&mut self) {
+        if let SubscribeAuthTokens::Explicit(tokens) = &self.auth_tokens
+            && !tokens.is_empty()
+        {
+            self.auth_tokens = SubscribeAuthTokens::UrlTokens;
+        }
+    }
+
+    /// この track の認可トークン指定に従って SUBSCRIBE する
+    pub(super) async fn subscribe(
+        &self,
+        client: &mut MoqtClient,
+        parameters: MessageParameters,
+    ) -> Result<SubscribeResult> {
+        match &self.auth_tokens {
+            SubscribeAuthTokens::Explicit(tokens) => client
+                .subscribe_track_with_parameters_and_auth_tokens(
+                    self.namespace.clone(),
+                    self.track_name.clone(),
+                    parameters,
+                    tokens,
+                )
+                .await
+                .map_err(Error::from),
+            SubscribeAuthTokens::UrlTokens => client
+                .subscribe_track_with_parameters(
+                    self.namespace.clone(),
+                    self.track_name.clone(),
+                    parameters,
+                )
+                .await
+                .map_err(Error::from),
+        }
+    }
+
+    /// この track の認可トークン指定に従って REQUEST_UPDATE を送信する
+    pub(super) async fn send_request_update(
+        &self,
+        client: &mut MoqtClient,
+        request_id: u64,
+        parameters: MessageParameters,
+    ) -> Result<()> {
+        match &self.auth_tokens {
+            SubscribeAuthTokens::Explicit(tokens) => client
+                .send_request_update_with_parameters_and_auth_tokens(request_id, parameters, tokens)
+                .await
+                .map_err(Error::from),
+            SubscribeAuthTokens::UrlTokens => client
+                .send_request_update(request_id, parameters)
+                .await
+                .map_err(Error::from),
+        }
+    }
+
+    /// この track の認可トークン指定に従って FETCH を発行する
+    pub(super) async fn fetch(
+        &self,
+        client: &mut MoqtClient,
+        parameters: MessageParameters,
+    ) -> Result<u64> {
+        match &self.auth_tokens {
+            SubscribeAuthTokens::Explicit(tokens) => client
+                .fetch_with_parameters_and_auth_tokens(
+                    self.namespace.clone(),
+                    self.track_name.clone(),
+                    parameters,
+                    tokens,
+                )
+                .await
+                .map_err(Error::from),
+            SubscribeAuthTokens::UrlTokens => client
+                .fetch(self.namespace.clone(), self.track_name.clone(), parameters)
+                .await
+                .map_err(Error::from),
+        }
+    }
 }
 
 /// メディア FETCH を再発行するための指定
 ///
 /// request stream の GOAWAY は request 単位の移行を求める (draft-ietf-moq-transport-23
 /// §9.2 (GOAWAY))。FETCH は同じ要求内容で発行し直す必要があるため、発行時の namespace /
-/// track name とメッセージパラメータ (要求 range を含む) を Request ID とともに保持する。
+/// track name、認可トークンの指定、メッセージパラメータ (要求 range を含む) を Request ID と
+/// ともに保持する。
 /// 仕様は draft 由来であり将来変更されうる。
 #[derive(Clone)]
 pub(super) struct FetchRequestTarget {
-    /// FETCH を発行する track の指定 (namespace と track name)
+    /// FETCH を発行する track の指定 (namespace / track name / 認可トークン)
     pub(super) target: SubscribeTarget,
     /// FETCH に載せたメッセージパラメータ (要求 range を含む)
     pub(super) parameters: MessageParameters,
@@ -1095,10 +1211,9 @@ pub(super) async fn resubscribe_tracks(
     }
     let video = match &plan.video {
         Some(target) => {
-            let sub = client
-                .subscribe_track_with_parameters(
-                    target.namespace.clone(),
-                    target.track_name.clone(),
+            let sub = target
+                .subscribe(
+                    client,
                     with_rendezvous_timeout(
                         video_subscribe_parameters(last_locations.get(TrackKind::Video)),
                         plan.rendezvous_timeout_ms,
@@ -1111,14 +1226,17 @@ pub(super) async fn resubscribe_tracks(
                 sub.request_id,
                 last_locations.get(TrackKind::Video),
             );
-            // 起動時と同じく SUBSCRIBER_PRIORITY を送る。C4M 認可トークンは
-            // `MoqtClient::send_request_update` が付ける (draft-ietf-moq-msf-02 §11.5.3)
+            // 起動時と同じく SUBSCRIBER_PRIORITY を送る。C4M 認可トークンは購読時に
+            // 選択したものを明示して渡す (draft-ietf-moq-msf-02 §11.5.3)
             let mut params = shiguredo_moqt::message_parameter::MessageParameters::new();
             params.push(shiguredo_moqt::message_parameter::MessageParameter {
                 param_type: shiguredo_moqt::message_parameter::PARAM_SUBSCRIBER_PRIORITY,
                 value: shiguredo_moqt::message_parameter::MessageParameterValue::Uint8(192),
             });
-            if let Err(e) = client.send_request_update(sub.request_id, params).await {
+            if let Err(e) = target
+                .send_request_update(client, sub.request_id, params)
+                .await
+            {
                 tracing::warn!("Failed to send REQUEST_UPDATE for video subscription: {e}");
             }
             // FETCH は購読の優先度を変えたあとに発行する。先に発行すると、FETCH 応答の
@@ -1137,10 +1255,9 @@ pub(super) async fn resubscribe_tracks(
 
     let audio = match &plan.audio {
         Some(target) => {
-            let sub = client
-                .subscribe_track_with_parameters(
-                    target.namespace.clone(),
-                    target.track_name.clone(),
+            let sub = target
+                .subscribe(
+                    client,
                     with_rendezvous_timeout(
                         audio_subscribe_parameters(last_locations.get(TrackKind::Audio)),
                         plan.rendezvous_timeout_ms,
@@ -1162,10 +1279,9 @@ pub(super) async fn resubscribe_tracks(
     // 映像 / 音声の再生は止めない。失敗は警告に留めて購読なしで移行を続ける。
     let sap_timeline = match &plan.sap_timeline {
         Some(target) => {
-            match client
-                .subscribe_track_with_parameters(
-                    target.namespace.clone(),
-                    target.track_name.clone(),
+            match target
+                .subscribe(
+                    client,
                     with_rendezvous_timeout(
                         audio_subscribe_parameters(last_locations.get(TrackKind::SapTimeline)),
                         plan.rendezvous_timeout_ms,
@@ -1250,14 +1366,7 @@ pub(super) async fn fetch_recent_video_groups(
         return None;
     };
     let parameters = fetch_range_parameters(start, end);
-    match client
-        .fetch(
-            target.namespace.clone(),
-            target.track_name.clone(),
-            parameters.clone(),
-        )
-        .await
-    {
+    match target.fetch(client, parameters.clone()).await {
         Ok(request_id) => {
             tracing::info!(
                 "Sent FETCH for the recent groups: request_id={request_id}, \

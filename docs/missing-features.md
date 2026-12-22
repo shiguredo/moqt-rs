@@ -436,12 +436,25 @@ track の追加 (§5.3 の `add` / `clone`) に追随して SUBSCRIBE を送ら�
 削除 (`remove`) に追随した購読終了もしない。カタログが動的に増える配信では、
 後から増えた track を永久に受信できない。
 
-### 6.4 `authInfo` を参照しない
+### 6.4 `authInfo` による認可要件の判断 (一部制約あり)
 
 MSF §11.5.1 は「購読者は track ごとに `authInfo` を見て認可要件を判断する」と定める。
-moq-sub は `authInfo` を参照せず、track ごとの認可要件を判定しない。
-catalog の変数置換は受信経路で適用するようになったが、その結果得られる `authInfo` を
-認可判断やトークン選択に使わない。
+通常の per-track 購読経路では、track 選択時に `authInfo` を確認し、`cat` scheme の
+トークンを `authInfo.cat` から解決して SUBSCRIBE / FETCH / REQUEST_UPDATE に提示する。
+`authInfo` が無い track には per-track トークンを提示せず、URL の `cat_tokens` も自動付与しない。
+利用可能なトークンが無い track は購読せず、警告を出して次の候補へ進む。通常の per-track
+購読経路では、SAP Type timeline も `authInfo` を確認し、利用可能なトークンが無ければ
+購読しない。SETUP と catalog track の購読は従来どおり URL の `cat_tokens` を使う。
+
+残る制約:
+
+- `--subscribe-tracks` モードとそのフォールバック経路は `authInfo` を認可判定に使わず、
+  既存の URL `cat_tokens` の挙動を維持する。
+- 対応する scheme は `cat` だけである。`privacy-pass` など未対応の scheme しかない track は
+  通常の per-track 経路では購読しない。
+- catalog の delta update で追加された track の購読と `authInfo` の再評価は行わない。
+- GOAWAY 移行後の新しい catalog の `authInfo` に基づく track の再選択は行わない。移行時の
+  トークンの扱いは 6.6 を参照する。
 
 ### 6.5 `packaging` は見るが `isLive` を見ない
 
@@ -486,7 +499,13 @@ session で再発行する。
 - 音声は移行境界を最後に受信した Location にして Absolute Start で再購読する。移行先が同じ
   publisher の続きとして TIMESTAMP を進める前提であり、別 publisher へ移って TIMESTAMP が
   巻き戻る場合は live 音声が stale として落ちる。
-- 移行先の cat パラメータが変わった場合、publisher は catalog の authInfo の有無を新しい cat パラメータに合わせて再構築する。値は `%cat%` のままで、subscriber が移行先 URL の fragment で解決する。
+- 移行先の cat パラメータが変わった場合、publisher は catalog の authInfo の有無を新しい cat パラメータに合わせて再構築する。値は `%cat%` のままで、subscriber が移行先 URL の fragment で catalog の変数置換に使う。その authInfo を media track の再発行トークンには使わない。
+- 移行先の catalog の `authInfo` に基づく track の再選択は行わない。移行先 URL の `cat` が
+  変わっても、移行先の media track の認可トークンは再評価しない。同一 origin への移行では
+  移行前の catalog で選択したトークンを再発行に使い、別 origin への移行では credential の
+  漏洩を避けるため選択済みトークンを送らず、移行先 URL の `cat_tokens` を使う。`authInfo`
+  が無い track は移行先でもトークン無しのままにする。別 origin への移行後は、その session の
+  URL の `cat_tokens` を再発行に使う。
 - 移行先がまた GOAWAY を返す連鎖は `MigrationLimiter` (10 分で 5 回) で制限する。
 - transport (HTTP/3 / HTTP/2) の GOAWAY と WT_DRAIN_SESSION は `WtSessionState::Draining` として
   観測し、現在 URL への移行を開始する。QUIC / QMux は drain 通知が無いため MOQT GOAWAY 起点のみ。
@@ -704,7 +723,7 @@ moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 4
    request 単位移行 (6.6) — side session を URL 単位で共有し、FETCH の要求を追跡する必要がある
 2. メディアの FETCH 不在 (5.8 / 6.1) — シーク、巻き戻し、欠落回収ができない
 3. 配信終了のシグナリング (5.1) — 正常終了、VOD 化、恒久終了を伝えられない (MSF §11.4)
-4. authInfo (6.4) — 認可付き配信が example 同士でも成立しない
+4. authInfo (6.4) — `--subscribe-tracks` モード、未対応 scheme、delta 追加 track、移行先 catalog の再評価は未対応
 5. catalog delta で増えた track への追随 (6.3) — 動的な配信構成に追随できない
 6. Object Status と PUBLISH_DONE の未解釈 (6.11) — トラック終端を正しく検知できない
 7. 配送タイムアウトの未設定 (5.3) — ライブ遅延が伸びる

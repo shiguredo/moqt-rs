@@ -316,6 +316,7 @@ fn goaway_request_target_matches_fetches() {
         target: SubscribeTarget {
             namespace: TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること"),
             track_name: b"video".to_vec(),
+            auth_tokens: SubscribeAuthTokens::UrlTokens,
         },
         parameters: MessageParameters::new(),
     };
@@ -443,6 +444,75 @@ fn catalog_track_compression_rejects_unsupported_value() {
     assert!(
         matches!(error, Error::Moqt(MessageError::UnsupportedCompression(2))),
         "未サポート値が UnsupportedCompression になること: {error:?}"
+    );
+}
+
+/// authInfo から通常の per-track 購読経路で提示するトークンを解決すること
+#[test]
+fn media_track_auth_tokens_are_resolved_from_auth_info() {
+    use shiguredo_moqt::msf::MsfAuthInfo;
+
+    let namespace = test_namespace("moq-example");
+    let mut video = track_with_namespace("vp8", None);
+    video.width = Some(64);
+    video.height = Some(48);
+    let info = extract_video_info_for_test(&video, &namespace)
+        .expect("authInfo が無い映像 track を取り出せること");
+    assert_eq!(
+        info.auth_tokens,
+        TrackAuthTokens::Explicit(Vec::new()),
+        "authInfo が無い track は空のトークン集合を明示すること"
+    );
+
+    video.auth_info = Some(vec![MsfAuthInfo {
+        scheme: "cat".to_string(),
+        value_raw: b"\"AQID\"".to_vec(),
+    }]);
+    let info = extract_video_info_for_test(&video, &namespace)
+        .expect("有効な authInfo.cat を持つ映像 track を取り出せること");
+    assert_eq!(
+        info.auth_tokens,
+        TrackAuthTokens::Explicit(vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])]),
+        "authInfo.cat の値を CAT トークンにすること"
+    );
+
+    video.auth_info = Some(vec![MsfAuthInfo {
+        scheme: "privacy-pass".to_string(),
+        value_raw: b"{}".to_vec(),
+    }]);
+    let info = extract_video_info_for_test(&video, &namespace)
+        .expect("利用可能なトークンが無い authInfo でも track 情報は取り出せること");
+    assert_eq!(
+        info.auth_tokens,
+        TrackAuthTokens::Unavailable,
+        "利用可能なトークンが無い authInfo は Unavailable にすること"
+    );
+
+    video.auth_info = Some(vec![MsfAuthInfo {
+        scheme: "cat".to_string(),
+        value_raw: b"123".to_vec(),
+    }]);
+    let info = extract_video_info_for_test(&video, &namespace)
+        .expect("authInfo.cat が JSON 文字列でない場合も track 情報は取り出せること");
+    assert_eq!(
+        info.auth_tokens,
+        TrackAuthTokens::Unavailable,
+        "authInfo.cat が JSON 文字列でない場合は利用可能なトークンが無いものとすること"
+    );
+
+    let mut audio = track_with_namespace("opus", None);
+    audio.samplerate = Some(48_000);
+    audio.channel_config = Some("1".to_string());
+    audio.auth_info = Some(vec![MsfAuthInfo {
+        scheme: "cat".to_string(),
+        value_raw: b"\"AQID\"".to_vec(),
+    }]);
+    let info = extract_audio_info_for_test(&audio, &namespace)
+        .expect("有効な authInfo.cat を持つ音声 track を取り出せること");
+    assert_eq!(
+        info.auth_tokens,
+        TrackAuthTokens::Explicit(vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])]),
+        "音声 track でも authInfo.cat の値を CAT トークンにすること"
     );
 }
 
@@ -2276,6 +2346,7 @@ fn plan_for_migration_follows_pending_dispositions() {
         video: Some(SubscribeTarget {
             namespace: TrackNamespace::new(vec![b"live".to_vec()]).expect("名前空間を作れること"),
             track_name: b"video".to_vec(),
+            auth_tokens: SubscribeAuthTokens::UrlTokens,
         }),
         audio: None,
         sap_timeline: None,
@@ -8168,6 +8239,7 @@ mod protected_locmaf_tests {
         VideoTrackInfo {
             namespace: test_namespace("moq-example"),
             track_name: "video".to_string(),
+            auth_tokens: TrackAuthTokens::Explicit(Vec::new()),
             codec: TEST_CODEC.to_string(),
             width: 64,
             height: 48,
@@ -8196,6 +8268,7 @@ mod protected_locmaf_tests {
         AudioTrackInfo {
             namespace: test_namespace("moq-example"),
             track_name: "audio".to_string(),
+            auth_tokens: TrackAuthTokens::Explicit(Vec::new()),
             codec: "opus".to_string(),
             samplerate: 48_000,
             channel_config: "1".to_string(),

@@ -208,7 +208,7 @@ fn value_encoding(param_type: u64) -> Result<ValueEncoding, MessageError> {
 ///
 /// Token Value は認可情報そのものであり、ログに残ると漏えいになる。`Debug` は実値を表示せず、
 /// `token_value_bytes` としてバイト長だけを表示する。
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthorizationToken {
     /// DELETE (0x0): 登録済み Alias を削除する
     Delete {

@@ -79,6 +79,9 @@ mod framerate_validation;
 #[path = "test_msf/auth_info_encode.rs"]
 mod auth_info_encode;
 
+#[path = "test_msf/auth_info_cat_token.rs"]
+mod auth_info_cat_token;
+
 #[path = "test_msf/encode_full_catalog.rs"]
 mod encode_full_catalog;
 

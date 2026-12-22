@@ -4,15 +4,76 @@
 //! [`crate::name::parse_name_with_percent_encoding`] で namespace / track name へ分解する。
 //! 予約 fragment パラメータ (§11.1.1 (Reserved fragment parameters)) の値型アクセサを提供する。
 //!
-//! 本モジュールは URI の構文解析のみを行い、MOQT セッションの確立や SUBSCRIBE / FETCH の
-//! 発行は行わない。
+//! 本モジュールは URI の構文解析と `cat` 値のデコードヘルパを提供し、MOQT セッションの
+//! 確立や SUBSCRIBE / FETCH の発行は行わない。
 //! track-identifier は RFC 3986 §2.1 (Percent-Encoding) の `pct-encoded` (`%XX`) を
 //! データバイトとしてデコードする (§11.1 が `?` を `%3F` と書くことを求めるため)。
-//! 一方、`&` 区切りのパラメータ列は percent-decode せず生の文字列のまま保持する。
+//! 一方、`&` 区切りのパラメータ列はパーサでは percent-decode せず生の文字列のまま保持する。
+//! `cat` の値は使用時に `decode_cat_token` が percent-decode と Base64 / base64url の
+//! デコードを行う。`authInfo.cat` の値も同じヘルパでデコードする。
 //! この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
 
 use crate::{error::MessageError, message::common::TrackNamespace, name};
 use alloc::{format, string::String, string::ToString, vec::Vec};
+use base64ct::{Base64, Base64Unpadded, Base64Url, Base64UrlUnpadded, Encoding};
+
+/// `cat` パラメータまたは `authInfo` の `cat` scheme の値を認可トークンのバイト列へデコードする
+///
+/// draft-ietf-moq-msf-02 §11.1.1 (Reserved fragment parameters) は `cat` を
+/// "A base64 encoded C4M token" と定める。RFC 4648 は §4 の Base64 と §5 の
+/// base64url を定義しており、draft-ietf-moq-c4m-02 §2 / §5 はどちらを使うかを指定しないため、
+/// 両方とパディングの有無を受理する (library の `CatToken::decode` が URL 埋め込みの
+/// Base64 を扱う規則と同じである)。draft 由来であり将来の改版で変わる可能性がある。
+///
+/// `text` は RFC 3986 §2.1 (Percent-Encoding) の `%XX` を含み得る。MSF のパラメータ列は
+/// library が生の文字列で返すため、Base64 アルファベット外の `%XX` をここでデータバイトへ
+/// 戻す。Base64 のテキストは ASCII のみのため、UTF-8 でなければ Base64 として不正である。
+///
+/// Base64 としてデコードできない場合、デコード結果が空の場合、percent-encoding が不正な
+/// 場合は `None` を返す。認可トークンの実値はエラーやログに含めない。
+pub(crate) fn decode_cat_token(text: &str) -> Option<Vec<u8>> {
+    let decoded_text = String::from_utf8(percent_decode(text)?).ok()?;
+    for bytes in [
+        Base64UrlUnpadded::decode_vec(&decoded_text),
+        Base64Url::decode_vec(&decoded_text),
+        Base64::decode_vec(&decoded_text),
+        Base64Unpadded::decode_vec(&decoded_text),
+    ] {
+        if let Ok(token) = bytes
+            && !token.is_empty()
+        {
+            return Some(token);
+        }
+    }
+    None
+}
+
+/// RFC 3986 §2.1 (Percent-Encoding) の `%XX` をデータバイトへデコードする
+///
+/// `%` の後に hex 2 桁が無い場合や hex でない場合は `None` を返す。hex は大文字小文字を
+/// 区別しない。
+fn percent_decode(value: &str) -> Option<Vec<u8>> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let high = bytes.get(i + 1).and_then(|byte| hex_digit(*byte))?;
+            let low = bytes.get(i + 2).and_then(|byte| hex_digit(*byte))?;
+            decoded.push((high << 4) | low);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(decoded)
+}
+
+/// 1 文字の hex を値へ変換する
+fn hex_digit(byte: u8) -> Option<u8> {
+    (byte as char).to_digit(16).map(|value| value as u8)
+}
 
 /// MSF URI の fragment (draft-ietf-moq-msf-02 §11.1 (URL construction and interpretation))
 ///

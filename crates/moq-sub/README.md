@@ -37,7 +37,9 @@ cmaf も sample entry (`Encv` / `Enca`)、PSSH、sample の暗号化情報を保
 購読対象から外す (CMSF-02 §5.1)。
 
 catalog の track は packaging と role と codec が一致する候補を順に試し、初期化データや
-保護の判定で使えない track は英語の警告を残して次の候補へ進む。同じ catalog に `loc` と
+保護の判定で使えない track は英語の警告を残して次の候補へ進む。通常の per-track 購読経路
+では `authInfo` も確認し、利用可能な認可トークンを解決できない track は同じく警告を残して
+次の候補へ進む。同じ catalog に `loc` と
 `locmaf` など複数の候補がある場合も、使える最初の track を選ぶ。
 
 AAC-LC は macOS の Audio Toolbox、H.264 / H.265 は macOS の Video Toolbox を使うため macOS 限定である。
@@ -245,7 +247,9 @@ SUBSCRIBE_TRACKS に対応しない publisher は `REQUEST_ERROR` を返すた�
 
 catalog の映像 / 音声 track は、packaging と role と codec の条件を満たす候補をカタログ順に
 試す。初期化データの取得や CMAF Header の検査に失敗した track は警告を残して次の候補へ
-進み、1 本の track の失敗で起動全体を失敗させない。
+進み、1 本の track の失敗で起動全体を失敗させない。通常の per-track 購読経路では
+`authInfo` も確認し、利用可能な認可トークンを解決できない track も警告を残して次の候補へ
+進む。
 
 cmaf の track-property initData は、候補選択の時点では CMAF Header を解決できない。購読を
 確立して SUBSCRIBE_OK の Track Property を受け取った後に CMAF Header を解析し、保護判定と

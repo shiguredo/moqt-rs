@@ -478,7 +478,8 @@ pub(super) struct ReissuedRequest {
 /// `GOING_AWAY` 受信済みの再発行) は送らない (`Session::stop_sending` は Terminated を
 /// 拒否し、STOP_SENDING 失敗の警告が出るため)。購読の張り直しは移行時と同じ手順 (映像は
 /// SUBSCRIBER_PRIORITY の REQUEST_UPDATE と直近 Group の FETCH、音声は SUBSCRIBE だけ)
-/// で行う。draft 由来の仕様であり、将来変更される可能性がある。
+/// で行う。認可トークンの指定は `ResubscribePlan` の `SubscribeTarget` が保持し、再発行に
+/// 使う。draft 由来の仕様であり、将来変更される可能性がある。
 pub(super) async fn reissue_request(
     client: &mut MoqtClient,
     kind: TrackKind,
@@ -527,10 +528,9 @@ pub(super) async fn reissue_request(
                     "the video subscription is not configured".to_string(),
                 ));
             };
-            let sub = client
-                .subscribe_track_with_parameters(
-                    target.namespace.clone(),
-                    target.track_name.clone(),
+            let sub = target
+                .subscribe(
+                    client,
                     with_rendezvous_timeout(
                         video_subscribe_parameters(last_locations.get(TrackKind::Video)),
                         plan.rendezvous_timeout_ms,
@@ -543,7 +543,10 @@ pub(super) async fn reissue_request(
                 param_type: shiguredo_moqt::message_parameter::PARAM_SUBSCRIBER_PRIORITY,
                 value: shiguredo_moqt::message_parameter::MessageParameterValue::Uint8(192),
             });
-            if let Err(e) = client.send_request_update(sub.request_id, params).await {
+            if let Err(e) = target
+                .send_request_update(client, sub.request_id, params)
+                .await
+            {
                 tracing::warn!("Failed to send REQUEST_UPDATE for video subscription: {e}");
             }
             if let Some((fetch_request_id, fetch_request)) =
@@ -560,10 +563,9 @@ pub(super) async fn reissue_request(
                     "the audio subscription is not configured".to_string(),
                 ));
             };
-            client
-                .subscribe_track_with_parameters(
-                    target.namespace.clone(),
-                    target.track_name.clone(),
+            target
+                .subscribe(
+                    client,
                     with_rendezvous_timeout(
                         audio_subscribe_parameters(last_locations.get(TrackKind::Audio)),
                         plan.rendezvous_timeout_ms,
@@ -577,10 +579,9 @@ pub(super) async fn reissue_request(
                     "the SAP type timeline subscription is not configured".to_string(),
                 ));
             };
-            client
-                .subscribe_track_with_parameters(
-                    target.namespace.clone(),
-                    target.track_name.clone(),
+            target
+                .subscribe(
+                    client,
                     with_rendezvous_timeout(
                         audio_subscribe_parameters(last_locations.get(TrackKind::SapTimeline)),
                         plan.rendezvous_timeout_ms,
@@ -622,8 +623,9 @@ pub(super) async fn stop_fetch_request_stream(client: &mut MoqtClient, old_reque
 /// `send_stop_sending` が真のときは旧 request stream を STOP_SENDING で閉じる
 /// (draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection))。
 /// side session では旧 session の request を同じ関数で終端できないため、呼び出し側が
-/// 偽を渡す。FETCH は namespace / track name / メッセージパラメータ (要求 range を含む) を
-/// そのまま使って発行し直す。draft 由来の仕様であり、将来変更される可能性がある。
+/// 偽を渡す。FETCH は namespace / track name / 認可トークンの指定 / メッセージパラメータ
+/// (要求 range を含む) をそのまま使って発行し直す。draft 由来の仕様であり、将来変更される
+/// 可能性がある。
 pub(super) async fn reissue_fetch(
     client: &mut MoqtClient,
     old_request_id: u64,
@@ -634,13 +636,7 @@ pub(super) async fn reissue_fetch(
     if send_stop_sending {
         stop_fetch_request_stream(client, old_request_id).await;
     }
-    let request_id = client
-        .fetch(
-            target.namespace.clone(),
-            target.track_name.clone(),
-            parameters.clone(),
-        )
-        .await?;
+    let request_id = target.fetch(client, parameters.clone()).await?;
     Ok(request_id)
 }
 
@@ -738,7 +734,7 @@ pub(super) enum SideSessionCommand {
     ReissueFetch {
         /// 旧 session の request の Request ID (終端は main ループが行う)
         old_request_id: u64,
-        /// 再発行する FETCH の track の指定 (namespace と track name)
+        /// 再発行する FETCH の track の指定 (namespace / track name / 認可トークン)
         target: SubscribeTarget,
         /// FETCH に載せたメッセージパラメータ (要求 range を含む)
         parameters: MessageParameters,

@@ -1,3 +1,4 @@
+use base64ct::{Base64, Base64Unpadded, Base64Url, Base64UrlUnpadded, Encoding};
 use pbt::common::test_runner;
 use shiguredo_moqt::locmaf::LOCMAF_VERSION;
 use shiguredo_moqt::msf::{
@@ -1278,6 +1279,43 @@ fn full_catalog_is_complete_roundtrip() -> noprop::TestResult {
             MsfCatalogDocument::decode(&encoded, shiguredo_moqt::msf::MsfCompression::None)
                 .expect("テストフィクスチャの前提条件を満たす");
         assert_eq!(decoded, doc);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// authInfo.cat の Base64 / base64url とパディング有無のラウンドトリップ
+///
+/// draft-ietf-moq-msf-02 §5.2.42 (Authorization Info) と §5.2.43 (Token Delivery via URI) は
+/// `authInfo.cat` と URI fragment の変数置換によるトークン配送を定め、
+/// draft-ietf-moq-c4m-02 §8.2.1 (CAT Token Type) は CAT トークンの型を定める。
+/// §11.1.1 (Reserved fragment parameters) は `cat` を "A base64 encoded C4M token" と定め、
+/// RFC 4648 §4 / §5 の Base64 と base64url、パディングの有無を区別しない。
+/// 任意のトークンバイト列をそれぞれの形式で JSON 文字列へ埋め込み、
+/// `MsfAuthInfo::cat_token_value` が元のバイト列へ戻すことを確認する。
+#[test]
+fn auth_info_cat_token_value_roundtrip() -> noprop::TestResult {
+    let mut runner = test_runner()?;
+    runner.run(256, |ctx| {
+        let len = noprop::sample_usize_in(ctx, 1..=64);
+        let bytes: Vec<u8> = (0..len).map(|_| noprop::sample_u8(ctx)).collect();
+        let encoded_values = [
+            Base64::encode_string(&bytes),
+            Base64Unpadded::encode_string(&bytes),
+            Base64Url::encode_string(&bytes),
+            Base64UrlUnpadded::encode_string(&bytes),
+        ];
+        for encoded in encoded_values {
+            let info = MsfAuthInfo {
+                scheme: "cat".to_string(),
+                value_raw: format!("\"{encoded}\"").into_bytes(),
+            };
+            assert_eq!(
+                info.cat_token_value(),
+                Some(bytes.clone()),
+                "authInfo.cat は {encoded} を元のトークンへデコードすること"
+            );
+        }
         Ok(())
     })?;
     Ok(())

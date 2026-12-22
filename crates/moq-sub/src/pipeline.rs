@@ -23,7 +23,7 @@ use moq_cenc::cenc::{SampleEncryption as CencSampleEncryption, TrackEncryption, 
 use moq_cenc::key::ClearKey;
 use shiguredo_moqt::error::{MessageError, STREAM_CANCELLED};
 use shiguredo_moqt::locmaf::LOCMAF_VERSION;
-use shiguredo_moqt::moqt_uri::{ServerUrl, same_session_url};
+use shiguredo_moqt::moqt_uri::{ServerUrl, same_origin, same_session_url};
 use shiguredo_moqt::msf::{CMSF_CLEARKEY_SYSTEM_ID, CMSF_COMMON_SYSTEM_ID};
 // LOC の Video Config プロパティ ID を Track Property から読むために使う。
 use shiguredo_moqt::loc::{PROP_AUDIO_CONFIG, PROP_VIDEO_CONFIG};
@@ -39,8 +39,8 @@ use shiguredo_moqt::loc::{
     LocPropertyValue, PROP_AUDIO_LEVEL, PROP_TIMESCALE, PROP_TIMESTAMP, PROP_VIDEO_FRAME_MARKING,
 };
 use shiguredo_moqt::message_parameter::{
-    audio_subscribe_parameters, catalog_subscribe_parameters, fetch_range_parameters,
-    plan_fetch_range, video_subscribe_parameters, with_rendezvous_timeout,
+    AuthorizationToken, audio_subscribe_parameters, catalog_subscribe_parameters,
+    fetch_range_parameters, plan_fetch_range, video_subscribe_parameters, with_rendezvous_timeout,
 };
 use shiguredo_moqt::msf::delivery_order::{
     AudioDeliveryAdmission, AudioDeliveryCounters, AudioDeliveryOrder, VideoDeliveryOrder,

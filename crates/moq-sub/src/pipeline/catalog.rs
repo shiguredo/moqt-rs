@@ -293,8 +293,7 @@ pub(super) async fn receive_catalog(
     let sap_timeline = select_sap_timeline_for_video(catalog, video.as_ref(), &catalog_namespace);
     if video.is_none() && audio.is_none() {
         return Err(Error::Other(
-            "no usable tracks found in catalog (expected av01/avc1/hvc1/hev1/opus/mp4a)"
-                .to_string(),
+            "no usable tracks found in catalog (no supported codec)".to_string(),
         ));
     }
     Ok(CatalogResolution {
@@ -305,6 +304,37 @@ pub(super) async fn receive_catalog(
         audio_latency,
         sap_timeline,
     })
+}
+
+/// track の authInfo から通常の per-track 購読経路で提示する認可トークンを解決する
+///
+/// draft-ietf-moq-msf-02 §5.2.42 (Authorization Info) は `authInfo` の存在が認可必須で
+/// あることを示し、§11.5.1 (Discovering Authorization Requirements) は track ごとに
+/// 認可要件を判断することを定める。§5.2.43 (Token Delivery via URI) は URI fragment の
+/// 変数置換でトークンを配送する。§11.5.3 (Presenting Authorization) は track に紐づく
+/// トークンを SUBSCRIBE / FETCH / REQUEST_UPDATE へ MUST で付与することを定める。
+/// draft-ietf-moq-c4m-02 §8.2.1 (CAT Token Type) が CAT トークンの型を定める。これらの
+/// 仕様は draft 由来であり将来の改版で変わる可能性がある。
+///
+/// `authInfo` が無い track は認可不要として空のトークン集合を返す。`authInfo` がある
+/// track は `cat` scheme の値を URI の `cat` と同じ規則でデコードしてトークンにする。
+/// 利用可能なトークンが 1 つも無い場合は [`TrackAuthTokens::Unavailable`] を返す。
+fn resolve_track_auth_tokens(track: &MsfTrack) -> TrackAuthTokens {
+    let Some(auth_info) = track.auth_info.as_ref() else {
+        // authInfo が無い track は認可不要である。空のトークン集合を明示して購読することで、
+        // URL 由来の cat_tokens をこの track の要求へ自動付与させない
+        return TrackAuthTokens::Explicit(Vec::new());
+    };
+    let mut tokens = Vec::new();
+    for info in auth_info {
+        if let Some(token) = info.cat_token_value() {
+            tokens.push(AuthorizationToken::cat_use_value(&token));
+        }
+    }
+    if tokens.is_empty() {
+        return TrackAuthTokens::Unavailable;
+    }
+    TrackAuthTokens::Explicit(tokens)
 }
 
 /// 選択した映像 track に対応する SAP Type timeline track をカタログから選ぶ
@@ -321,6 +351,7 @@ pub(super) fn select_sap_timeline_info(
     inherited_namespace: &TrackNamespace,
 ) -> Option<SapTimelineInfo> {
     let track = select_sap_type_timeline_track(catalog, media_track_name)?;
+    let auth_tokens = resolve_track_auth_tokens(track);
     let namespace = match resolve_track_namespace(track, inherited_namespace) {
         Ok(namespace) => namespace,
         Err(e) => {
@@ -334,6 +365,7 @@ pub(super) fn select_sap_timeline_info(
     Some(SapTimelineInfo {
         namespace,
         track_name: track.name.clone(),
+        auth_tokens,
     })
 }
 
@@ -914,6 +946,7 @@ pub(super) fn extract_video_info(
     catalog: &MsfCatalog,
     clear_keys: &[ClearKey],
 ) -> Result<Option<VideoTrackInfo>> {
+    let auth_tokens = resolve_track_auth_tokens(track);
     let codec = track
         .codec
         .clone()
@@ -1000,6 +1033,7 @@ pub(super) fn extract_video_info(
     Ok(Some(VideoTrackInfo {
         namespace: resolve_track_namespace(track, inherited_namespace)?,
         track_name: track.name.clone(),
+        auth_tokens,
         codec,
         width,
         height,
@@ -1020,6 +1054,7 @@ pub(super) fn extract_audio_info(
     catalog: &MsfCatalog,
     clear_keys: &[ClearKey],
 ) -> Result<Option<AudioTrackInfo>> {
+    let auth_tokens = resolve_track_auth_tokens(track);
     // cmaf の音声は group / object の両方の stream mapping に対応する。object では
     // 1 Object が Object ID と等しい Subgroup ID の独立した Subgroup で届くため、購読で
     // 共有する並べ替え状態へ流す (draft-ietf-moq-cmsf-02 §3.5 (Stream mapping))。
@@ -1075,6 +1110,7 @@ pub(super) fn extract_audio_info(
     Ok(Some(AudioTrackInfo {
         namespace: resolve_track_namespace(track, inherited_namespace)?,
         track_name: track.name.clone(),
+        auth_tokens,
         codec,
         samplerate,
         channel_config,

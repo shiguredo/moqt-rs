@@ -26,7 +26,7 @@ use crate::locmaf::test_support::{
 use shiguredo_moqt::loc::PROP_CODEC_STRING;
 use shiguredo_moqt::message::Subscribe;
 use shiguredo_moqt::message::{PublishDone, PublishSkipped, ReasonPhrase};
-use shiguredo_moqt::message_parameter::PARAM_SUBSCRIBE_TRACKS_ID;
+use shiguredo_moqt::message_parameter::{AuthorizationToken, PARAM_SUBSCRIBE_TRACKS_ID};
 use shiguredo_moqt::stream::encoder::{FetchObjectInput, FetchStreamEncoder};
 use shiguredo_moqt::track_properties::{TrackProperties, TrackProperty, TrackPropertyValue};
 use tokio_moq::Transport;
@@ -105,6 +105,11 @@ fn audio_catalog_json() -> Vec<u8> {
     br#"{"version":"draft-02","tracks":[{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1"}]}"#.to_vec()
 }
 
+/// authInfo.cat を持つ音声トラックだけの独立した MSF カタログの JSON
+fn audio_catalog_json_with_auth_info() -> Vec<u8> {
+    br#"{"version":"draft-02","tracks":[{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1","authInfo":{"cat":"%cat%"}}]}"#.to_vec()
+}
+
 /// 映像トラックだけを持つ独立した MSF カタログの JSON
 ///
 /// `width` / `height` は映像の解像度であり、テストが送る VP8 キーフレームの
@@ -125,6 +130,16 @@ fn video_and_audio_catalog_json(width: u64, height: u64) -> Vec<u8> {
         r#"{{"version":"draft-02","tracks":[{{"name":"video","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":{width},"height":{height},"framerate":30}},{{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1"}}]}}"#
     )
     .into_bytes()
+}
+
+/// authInfo.cat を持つ映像 track と authInfo が無い音声 track の MSF カタログの JSON
+fn video_and_audio_catalog_json_with_auth_info() -> Vec<u8> {
+    br#"{"version":"draft-02","tracks":[{"name":"video","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":640,"height":480,"framerate":30,"authInfo":{"cat":"%cat%"}},{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1"}]}"#.to_vec()
+}
+
+/// authInfo が利用不可の映像 track と音声 track、SAP timeline の MSF カタログの JSON
+fn catalog_with_unusable_auth_info_for_subscribe_tracks_json() -> Vec<u8> {
+    br#"{"version":"draft-02","tracks":[{"name":"video-bad","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":640,"height":480,"framerate":30,"authInfo":{"privacy-pass":{"x":1}}},{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1"},{"name":"sap-timeline","packaging":"eventtimeline","isLive":true,"eventType":"org.ietf.moq.cmsf.sap","depends":["video-bad"]}]}"#.to_vec()
 }
 
 /// video / audio が catalog と別の namespace を宣言する独立した MSF カタログの JSON
@@ -181,6 +196,11 @@ fn variable_track_name_catalog_json_with(variable: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// authInfo.cat を持つ、track 名を fragment の変数にする音声カタログの JSON
+fn variable_track_name_catalog_json_with_auth_info() -> Vec<u8> {
+    br#"{"version":"draft-02","tracks":[{"name":"%track%","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1","label":"%label%","authInfo":{"cat":"%cat%"}}]}"#.to_vec()
+}
+
 /// MSF_COMPRESSION=Gzip の Track Property
 fn gzip_track_properties() -> TrackProperties {
     track_properties_with_compression(MsfCompression::Gzip.value())
@@ -206,6 +226,11 @@ fn gzip_variable_track_name_catalog_json() -> Vec<u8> {
     gzip_catalog_json(&variable_track_name_catalog_json())
 }
 
+/// gzip 圧縮した authInfo.cat 付きの変数参照音声カタログ
+fn gzip_variable_track_name_catalog_json_with_auth_info() -> Vec<u8> {
+    gzip_catalog_json(&variable_track_name_catalog_json_with_auth_info())
+}
+
 /// 音声カタログの JSON を gzip 圧縮する
 fn gzip_catalog_json(json: &[u8]) -> Vec<u8> {
     let document = shiguredo_moqt::msf::MsfCatalogDocument::decode(json, MsfCompression::None)
@@ -220,6 +245,15 @@ fn gzip_catalog_json(json: &[u8]) -> Vec<u8> {
 /// delta update は version を持ってはならない (draft-ietf-moq-msf-02 §5.3)。
 fn variable_catalog_delta_json() -> Vec<u8> {
     br#"{"generatedAt":1,"deltaUpdate":[{"op":"add","tracks":[{"name":"slides","packaging":"loc","isLive":true,"label":"%delta-label%"}]}]}"#.to_vec()
+}
+
+/// パラメータに載る認可トークンを出現順に返す
+fn authorization_tokens(parameters: &MessageParameters) -> Vec<AuthorizationToken> {
+    parameters
+        .authorization_tokens()
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 /// 変数置換後の catalog の track と authInfo が fragment の値になっていることを確認する
@@ -425,6 +459,7 @@ async fn subscribe_catalog_with_peer(
         &SubscribeTarget {
             namespace: test_track_namespace(),
             track_name: MSF_CATALOG_TRACK_NAME.to_vec(),
+            auth_tokens: SubscribeAuthTokens::UrlTokens,
         },
         catalog_subscribe_parameters(CATALOG_SUBSCRIBER_PRIORITY),
         alias,
@@ -1826,6 +1861,7 @@ async fn read_catalog_fetch_stream_reports_mismatch_decode_failure_and_reset() {
             &SubscribeTarget {
                 namespace: test_track_namespace(),
                 track_name: b"video".to_vec(),
+                auth_tokens: SubscribeAuthTokens::UrlTokens,
             },
             video_subscribe_parameters(None),
             8,
@@ -1951,6 +1987,7 @@ async fn receive_catalog_continues_after_a_failed_fill_fetch_stream() {
             &SubscribeTarget {
                 namespace: test_track_namespace(),
                 track_name: b"video".to_vec(),
+                auth_tokens: SubscribeAuthTokens::UrlTokens,
             },
             video_subscribe_parameters(None),
             8,
@@ -2116,6 +2153,7 @@ async fn read_catalog_subgroup_stream_discards_another_alias() {
             &SubscribeTarget {
                 namespace: test_track_namespace(),
                 track_name: b"video".to_vec(),
+                auth_tokens: SubscribeAuthTokens::UrlTokens,
             },
             video_subscribe_parameters(None),
             8,
@@ -2213,10 +2251,12 @@ async fn resubscribe_tracks_establishes_catalog_video_and_audio() {
             video: Some(SubscribeTarget {
                 namespace: test_track_namespace(),
                 track_name: b"video".to_vec(),
+                auth_tokens: SubscribeAuthTokens::UrlTokens,
             }),
             audio: Some(SubscribeTarget {
                 namespace: test_track_namespace(),
                 track_name: b"audio".to_vec(),
+                auth_tokens: SubscribeAuthTokens::UrlTokens,
             }),
             sap_timeline: None,
             rendezvous_timeout_ms: 10_000,
@@ -3267,7 +3307,8 @@ mod catalog_migration_variable_substitution_tests {
     /// Absolute Start にして取り直す (draft-ietf-moq-transport-23 §3.3.1 / §9.19.9)。
     /// 同じ位置の Object は `AudioDeliveryOrder` が重複として捨て、その次の Object が
     /// live として続く。あわせて、移行先 URL の fragment で移行先 catalog の変数置換が
-    /// 適用されることを適用ログの track 名で確認する。
+    /// 適用されることを適用ログの track 名で確認する。別 origin への移行では、移行先の
+    /// 音声購読に選択済みの authInfo.cat のトークンを送らず、移行先 URL の cat_tokens を使う。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_migrates_the_audio_session_without_gaps_or_duplicates() {
         run_with_timeout(async {
@@ -3277,8 +3318,10 @@ mod catalog_migration_variable_substitution_tests {
             let mut server2 = TestPeerServer::start()
                 .await
                 .expect("移行先のサーバーを起動できること");
-            let initial_fragment = "msf:moq-example--catalog&track=audio&label=hello";
-            let migration_fragment = "msf:moq-example--catalog&track=audio-migrated&label=hello";
+            let initial_fragment =
+                "msf:moq-example--catalog&track=audio&label=hello&cat=AQID&cat=-_8";
+            let migration_fragment =
+                "msf:moq-example--catalog&track=audio-migrated&label=hello&cat=BAUG&cat=-_8";
             let mut run_logs = subscribe_run_logs();
             let peer2_uri = new_session_uri_with_fragment(server2.local_addr(), migration_fragment);
             let mut config = test_audio_config(server1.local_addr());
@@ -3312,12 +3355,28 @@ mod catalog_migration_variable_substitution_tests {
                     catalog.parameters.fill_parameters().is_some(),
                     "移行先の catalog 購読に FILL_PARAMETERS が載ること"
                 );
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "移行先の catalog 購読は移行先 URL の cat_tokens を使うこと"
+                );
                 // 音声は旧 session の最後の位置から再購読される
                 let audio = accept_subscription(&mut peer, 22, MessageParameters::new()).await;
                 assert_eq!(
                     audio.track_name,
                     b"audio".to_vec(),
                     "移行先の再購読は選択済みの audio track を使うこと"
+                );
+                assert_eq!(
+                    authorization_tokens(&audio.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "別 origin への移行では選択済みトークンを送らず、移行先 URL の cat_tokens を使うこと"
                 );
                 assert_eq!(
                     audio
@@ -3347,7 +3406,7 @@ mod catalog_migration_variable_substitution_tests {
                             group_id: 1,
                             object_id: 0,
                         },
-                        gzip_variable_track_name_catalog_json(),
+                        gzip_variable_track_name_catalog_json_with_auth_info(),
                     )],
                 )
                 .await;
@@ -3364,6 +3423,14 @@ mod catalog_migration_variable_substitution_tests {
                     .expect("移行元で SETUP を交換できること");
                 let packet = encode_opus_silence(48_000, 1);
                 let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "移行元の catalog 購読は移行元 URL の cat_tokens を使うこと"
+                );
                 send_catalog_fill_fetch_stream(
                     &mut peer,
                     catalog.request_id,
@@ -3372,7 +3439,7 @@ mod catalog_migration_variable_substitution_tests {
                             group_id: 0,
                             object_id: 0,
                         },
-                        variable_track_name_catalog_json(),
+                        variable_track_name_catalog_json_with_auth_info(),
                     )],
                 )
                 .await;
@@ -3381,6 +3448,11 @@ mod catalog_migration_variable_substitution_tests {
                     audio.track_name,
                     b"audio".to_vec(),
                     "起動時の catalog で変数置換が適用され、audio track を購読すること"
+                );
+                assert_eq!(
+                    authorization_tokens(&audio.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "起動時の音声購読は authInfo.cat のトークンだけを載せること"
                 );
                 send_audio_subgroup_stream(&mut peer, 9, 0, 0, 0, &packet).await;
                 proceed_rx
@@ -3871,14 +3943,18 @@ mod catalog_migration_variable_substitution_tests {
 /// request stream 上の GOAWAY を受けた moq-sub は、旧購読に STOP_SENDING を送ってから
 /// 同じ session に再購読する (`reissue_request`。draft-ietf-moq-transport-23 §9.2 /
 /// §6.4.2.3)。再購読は最後に受信した位置から始まり、同じ Object は重複として捨てられ、
-/// 次の Object が続く。
+/// 次の Object が続く。再購読には選択済みの認可トークンを使い、URL の cat_tokens を
+/// 自動付与しない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_reissues_the_audio_request_stream_without_gaps() {
     run_with_timeout(async {
         let mut server = TestPeerServer::start()
             .await
             .expect("テスト用サーバーを起動できること");
-        let pipeline = RunningPipeline::start(server.local_addr());
+        let fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+        let mut config = test_audio_config(server.local_addr());
+        config.url = moqt_url_with_fragment(server.local_addr(), fragment);
+        let pipeline = RunningPipeline::start_with_config(config);
         let packet = encode_opus_silence(48_000, 1);
         let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
         let peer = tokio::spawn(async move {
@@ -3888,6 +3964,14 @@ async fn run_reissues_the_audio_request_stream_without_gaps() {
                 .expect("client の接続を受理できること");
             peer.establish().await.expect("SETUP を交換できること");
             let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            assert_eq!(
+                authorization_tokens(&catalog.parameters),
+                vec![
+                    AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                    AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                ],
+                "catalog 購読は URL の cat_tokens を使うこと"
+            );
             send_catalog_fill_fetch_stream(
                 &mut peer,
                 catalog.request_id,
@@ -3896,11 +3980,16 @@ async fn run_reissues_the_audio_request_stream_without_gaps() {
                         group_id: 0,
                         object_id: 0,
                     },
-                    audio_catalog_json(),
+                    audio_catalog_json_with_auth_info(),
                 )],
             )
             .await;
             let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            assert_eq!(
+                authorization_tokens(&audio.parameters),
+                vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                "音声の SUBSCRIBE は authInfo.cat のトークンだけを載せること"
+            );
             send_audio_subgroup_stream(&mut peer, 9, 0, 0, 0, &packet).await;
             proceed_rx.await.expect("テストから再発行の指示が届くこと");
             // 音声の request stream に GOAWAY を送り、request 単位移行を起こす
@@ -3931,6 +4020,11 @@ async fn run_reissues_the_audio_request_stream_without_gaps() {
             }
             // 同じ session に最後の位置から再購読される
             let reissued = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            assert_eq!(
+                authorization_tokens(&reissued.parameters),
+                vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                "再発行した音声の SUBSCRIBE も選択済みのトークンを使うこと"
+            );
             assert!(
                 reissued.parameters.fill_parameters().is_none(),
                 "音声の再購読に FILL_PARAMETERS を載せないこと"
@@ -3983,7 +4077,8 @@ async fn run_reissues_the_audio_request_stream_without_gaps() {
 /// request 単位の移行先が別 URL の場合、moq-sub は専用の side session を確立し、
 /// 元の FETCH と同じ namespace / track name / メッセージパラメータで発行し直す
 /// (draft-ietf-moq-transport-23 §9.2 (GOAWAY) の "re-issue that specific request on a
-/// session at the specified URI")。
+/// session at the specified URI")。別 origin の side session では選択済みの
+/// `authInfo.cat` トークンを送らず、移行先 URL の `cat_tokens` を使う。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_reissues_a_fetch_on_the_migration_side_session() {
     run_with_timeout(async {
@@ -3993,8 +4088,12 @@ async fn run_reissues_a_fetch_on_the_migration_side_session() {
         let mut server2 = TestPeerServer::start()
             .await
             .expect("移行先のサーバーを起動できること");
-        let peer2_uri = new_session_uri(server2.local_addr());
-        let pipeline = RunningPipeline::start(server1.local_addr());
+        let initial_fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+        let migration_fragment = "msf:moq-example--catalog&cat=BAUG&cat=-_8";
+        let peer2_uri = new_session_uri_with_fragment(server2.local_addr(), migration_fragment);
+        let mut config = test_audio_config(server1.local_addr());
+        config.url = moqt_url_with_fragment(server1.local_addr(), initial_fragment);
+        let pipeline = RunningPipeline::start_with_config(config);
         let (old_stream_ended_tx, old_stream_ended_rx) = tokio::sync::oneshot::channel::<()>();
 
         let peer2 = tokio::spawn(async move {
@@ -4026,7 +4125,7 @@ async fn run_reissues_a_fetch_on_the_migration_side_session() {
                         group_id: 0,
                         object_id: 0,
                     },
-                    video_and_audio_catalog_json(640, 480),
+                    video_and_audio_catalog_json_with_auth_info(),
                 )],
             )
             .await;
@@ -4034,6 +4133,11 @@ async fn run_reissues_a_fetch_on_the_migration_side_session() {
             let mut video_ok_parameters = MessageParameters::new();
             video_ok_parameters.set_largest_object(2, 0);
             let video = accept_subscription(&mut peer, 8, video_ok_parameters).await;
+            assert_eq!(
+                authorization_tokens(&video.parameters),
+                vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                "移行元の映像購読は authInfo.cat のトークンだけを載せること"
+            );
             // publisher が Object を publish 済みでない track への FETCH は
             // INVALID_RANGE で拒否されるため、FETCH を受理させる前に publish 済みの
             // Location を記録する
@@ -4051,7 +4155,11 @@ async fn run_reissues_a_fetch_on_the_migration_side_session() {
             let ControlMessage::Fetch(fetch) = message else {
                 panic!("FETCH が request stream の先頭に届くこと: {message:?}");
             };
-            let _audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            assert!(
+                authorization_tokens(&audio.parameters).is_empty(),
+                "authInfo が無い音声 track の SUBSCRIBE には認可トークンを付けないこと"
+            );
             // FETCH の request stream に別 URL を指す GOAWAY を送る
             peer.send_goaway_on_request_stream(fetch.request_id, peer2_uri, 5000)
                 .await
@@ -4122,9 +4230,40 @@ async fn run_reissues_a_fetch_on_the_migration_side_session() {
             migrated.track_name, original.track_name,
             "移行先の FETCH が同じ track name を指すこと"
         );
+        let original_parameters: Vec<_> = original
+            .parameters
+            .as_slice()
+            .iter()
+            .filter(|parameter| {
+                parameter.param_type != shiguredo_moqt::message_parameter::PARAM_AUTHORIZATION_TOKEN
+            })
+            .cloned()
+            .collect();
+        let migrated_parameters: Vec<_> = migrated
+            .parameters
+            .as_slice()
+            .iter()
+            .filter(|parameter| {
+                parameter.param_type != shiguredo_moqt::message_parameter::PARAM_AUTHORIZATION_TOKEN
+            })
+            .cloned()
+            .collect();
         assert_eq!(
-            migrated.parameters, original.parameters,
+            migrated_parameters, original_parameters,
             "移行先の FETCH が同じメッセージパラメータ (要求 range) を持つこと"
+        );
+        assert_eq!(
+            authorization_tokens(&original.parameters),
+            vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+            "移行元の FETCH は選択済みの authInfo.cat トークンを使うこと"
+        );
+        assert_eq!(
+            authorization_tokens(&migrated.parameters),
+            vec![
+                AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+            ],
+            "別 origin の side session の FETCH は選択済みトークンを送らず、移行先 URL の cat_tokens を使うこと"
         );
     })
     .await;
@@ -4253,6 +4392,8 @@ async fn run_continues_the_subscription_after_a_failed_fetch_migration() {
 /// (再送) を重複として捨てる。再送と次の Object は同じ subgroup stream に載せ、
 /// Object の到着順に依存せず重複判定を検証する。メイン session は shutdown まで
 /// 維持され、NO_ERROR (0) で閉じる。
+/// 別 origin の side session では、音声の再購読に選択済みトークンを送らず、移行先 URL の
+/// cat_tokens を使う。
 ///
 /// このテストが観測するのは、side session の音声だけが音声チャネルへ 1 度ずつ届くことと、
 /// メイン session が shutdown で NO_ERROR (0) で閉じることである。メイン session の
@@ -4266,8 +4407,12 @@ async fn run_migrates_the_audio_request_to_a_side_session_without_duplicates() {
         let mut server2 = TestPeerServer::start()
             .await
             .expect("移行先のサーバーを起動できること");
-        let peer2_uri = new_session_uri(server2.local_addr());
-        let pipeline = RunningPipeline::start(server1.local_addr());
+        let initial_fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+        let migration_fragment = "msf:moq-example--catalog&cat=BAUG&cat=-_8";
+        let peer2_uri = new_session_uri_with_fragment(server2.local_addr(), migration_fragment);
+        let mut config = test_audio_config(server1.local_addr());
+        config.url = moqt_url_with_fragment(server1.local_addr(), initial_fragment);
+        let pipeline = RunningPipeline::start_with_config(config);
         let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let (old_stream_ended_tx, old_stream_ended_rx) = tokio::sync::oneshot::channel::<()>();
@@ -4283,6 +4428,14 @@ async fn run_migrates_the_audio_request_to_a_side_session_without_duplicates() {
             let packet = encode_opus_silence(48_000, 1);
             // 音声の購読だけが移行する
             let audio = accept_subscription(&mut peer, 29, MessageParameters::new()).await;
+            assert_eq!(
+                authorization_tokens(&audio.parameters),
+                vec![
+                    AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                    AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                ],
+                "別 origin の side session では選択済みトークンを送らず、移行先 URL の cat_tokens を使うこと"
+            );
             assert!(
                 audio.parameters.fill_parameters().is_none(),
                 "音声の再購読に FILL_PARAMETERS を載せないこと"
@@ -4323,6 +4476,14 @@ async fn run_migrates_the_audio_request_to_a_side_session_without_duplicates() {
                 .expect("移行元で SETUP を交換できること");
             let packet = encode_opus_silence(48_000, 1);
             let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+            assert_eq!(
+                authorization_tokens(&catalog.parameters),
+                vec![
+                    AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                    AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                ],
+                "移行元の catalog 購読は移行元 URL の cat_tokens を使うこと"
+            );
             send_catalog_fill_fetch_stream(
                 &mut peer,
                 catalog.request_id,
@@ -4331,11 +4492,16 @@ async fn run_migrates_the_audio_request_to_a_side_session_without_duplicates() {
                         group_id: 0,
                         object_id: 0,
                     },
-                    audio_catalog_json(),
+                    audio_catalog_json_with_auth_info(),
                 )],
             )
             .await;
             let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            assert_eq!(
+                authorization_tokens(&audio.parameters),
+                vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                "移行元の音声購読は authInfo.cat のトークンだけを載せること"
+            );
             send_audio_subgroup_stream(&mut peer, 9, 0, 0, 0, &packet).await;
             proceed_rx.await.expect("テストから移行の指示が届くこと");
             peer.send_goaway_on_request_stream(audio.request_id, peer2_uri, 5000)
@@ -4554,6 +4720,7 @@ async fn recv_request_start_reports_an_automatically_rejected_request() {
             &SubscribeTarget {
                 namespace: test_track_namespace(),
                 track_name: b"video".to_vec(),
+                auth_tokens: SubscribeAuthTokens::UrlTokens,
             },
             video_subscribe_parameters(None),
             8,
@@ -6877,4 +7044,1493 @@ async fn run_reinitializes_a_handed_off_track_after_track_properties_change() {
         );
     })
     .await;
+}
+
+mod catalog_auth_info_tests {
+    use super::*;
+
+    /// 映像・音声・SAP timeline と authInfo を持つテスト用カタログの JSON
+    fn catalog_with_auth_info_json() -> Vec<u8> {
+        br#"{"version":"draft-02","tracks":[{"name":"video","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":640,"height":480,"framerate":30,"authInfo":{"cat":"%cat%"}},{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1"},{"name":"sap-timeline","packaging":"eventtimeline","isLive":true,"eventType":"org.ietf.moq.cmsf.sap","depends":["video"],"authInfo":{"cat":"%cat%"}}]}"#.to_vec()
+    }
+
+    /// 利用可能なトークンが無い authInfo を持つ映像 track を先頭に置いたカタログの JSON
+    fn catalog_with_unusable_auth_info_json() -> Vec<u8> {
+        br#"{"version":"draft-02","tracks":[{"name":"video-bad","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":640,"height":480,"framerate":30,"authInfo":{"privacy-pass":{"x":1}}},{"name":"video-good","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":640,"height":480,"framerate":30},{"name":"audio-bad","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1","authInfo":{"privacy-pass":{"x":1}}},{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1"},{"name":"sap-bad","packaging":"eventtimeline","isLive":true,"eventType":"org.ietf.moq.cmsf.sap","depends":["video-good"],"authInfo":{"privacy-pass":{"x":1}}}]}"#.to_vec()
+    }
+
+    /// authInfo.cat を持つ映像 track だけの独立した MSF カタログの JSON
+    fn video_catalog_json_with_auth_info() -> Vec<u8> {
+        br#"{"version":"draft-02","tracks":[{"name":"video","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":640,"height":480,"framerate":30,"authInfo":{"cat":"%cat%"}}]}"#.to_vec()
+    }
+
+    /// authInfo が無い映像 track だけの独立した MSF カタログの JSON
+    fn video_catalog_json_without_auth_info() -> Vec<u8> {
+        br#"{"version":"draft-02","tracks":[{"name":"video","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000,"width":640,"height":480,"framerate":30}]}"#.to_vec()
+    }
+
+    /// 通常の per-track 購読経路で authInfo.cat のトークンを提示し、URL の cat_tokens を
+    /// 自動付与しないこと
+    ///
+    /// fragment に 2 個の cat を置き、catalog の `%cat%` は先勝ちで AQID になる。
+    /// URL の cat_tokens は AQID と `_-8` の 2 個だが、media の要求には AQID だけを載せる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_uses_auth_info_tokens_for_media_requests() {
+        run_with_timeout(async {
+            let mut server = TestPeerServer::start()
+                .await
+                .expect("テスト用サーバーを起動できること");
+            let fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+            let mut config = test_audio_config(server.local_addr());
+            config.url = moqt_url_with_fragment(server.local_addr(), fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer = tokio::spawn(async move {
+                let mut peer = server
+                    .accept()
+                    .await
+                    .expect("client の接続を受理できること");
+                peer.establish().await.expect("SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "catalog 購読は URL の cat_tokens を使うこと"
+                );
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        catalog_with_auth_info_json(),
+                    )],
+                )
+                .await;
+
+                // 映像は authInfo.cat を持ち、Largest Object を指定して FETCH も発行させる
+                let mut video_ok_parameters = MessageParameters::new();
+                video_ok_parameters.set_largest_object(1, 0);
+                let video = accept_subscription(&mut peer, 8, video_ok_parameters).await;
+                assert_eq!(
+                    video.track_name,
+                    b"video".to_vec(),
+                    "authInfo.cat を持つ映像 track を購読すること"
+                );
+                assert_eq!(
+                    authorization_tokens(&video.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "映像の SUBSCRIBE は authInfo.cat のトークンだけを載せること"
+                );
+                peer.note_published_object(video.request_id, 1, 0)
+                    .expect("映像の publish 済み Location を記録できること");
+                let update = peer
+                    .recv_request_stream_message(video.request_id)
+                    .await
+                    .expect("映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("映像の request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&update.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "映像の REQUEST_UPDATE は authInfo.cat のトークンだけを載せること"
+                );
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&fetch.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "映像の FETCH は authInfo.cat のトークンだけを載せること"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    fetch.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("FETCH_OK を返せること");
+
+                // 音声は authInfo を持たないため、認可トークンを 1 つも載せない
+                let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+                assert_eq!(
+                    audio.track_name,
+                    b"audio".to_vec(),
+                    "authInfo が無い音声 track を購読すること"
+                );
+                assert!(
+                    authorization_tokens(&audio.parameters).is_empty(),
+                    "authInfo が無い音声 track には認可トークンを付けないこと"
+                );
+
+                // SAP Type timeline も authInfo を確認し、選択したトークンを載せる
+                let sap = accept_subscription(&mut peer, 10, MessageParameters::new()).await;
+                assert_eq!(
+                    sap.track_name,
+                    b"sap-timeline".to_vec(),
+                    "authInfo.cat を持つ SAP Type timeline track を購読すること"
+                );
+                assert_eq!(
+                    authorization_tokens(&sap.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "SAP Type timeline の SUBSCRIBE は authInfo.cat のトークンだけを載せること"
+                );
+                ready_tx.send(()).expect("テストへ準備完了を通知できること");
+                peer.recv_close_code()
+                    .await
+                    .expect("shutdown の CONNECTION_CLOSE を観測できること")
+            });
+
+            ready_rx.await.expect("peer の準備が完了すること");
+            pipeline.finish().await.expect("run が正常終了すること");
+            assert_eq!(
+                peer.await.expect("peer のタスクが panic しないこと"),
+                0,
+                "shutdown は NO_ERROR (0) で接続を閉じること"
+            );
+        })
+        .await;
+    }
+
+    /// authInfo に利用可能なトークンが無い video / audio / SAP timeline track を
+    /// 購読せず、media track は次の候補へ進むこと
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_skips_a_track_without_usable_auth_info() {
+        run_with_timeout(async {
+            let mut run_logs = subscribe_run_logs();
+            let mut server = TestPeerServer::start()
+                .await
+                .expect("テスト用サーバーを起動できること");
+            let mut config = test_audio_config(server.local_addr());
+            config.url = moqt_url_with_fragment(
+                server.local_addr(),
+                "msf:moq-example--catalog&cat=AQID",
+            );
+            let pipeline = RunningPipeline::start_with_config(config);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer = tokio::spawn(async move {
+                let mut peer = server
+                    .accept()
+                    .await
+                    .expect("client の接続を受理できること");
+                peer.establish().await.expect("SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        catalog_with_unusable_auth_info_json(),
+                    )],
+                )
+                .await;
+                let video = accept_subscription(&mut peer, 8, MessageParameters::new()).await;
+                assert_eq!(
+                    video.track_name,
+                    b"video-good".to_vec(),
+                    "利用可能なトークンが無い track を飛ばして次の候補を購読すること"
+                );
+                assert!(
+                    authorization_tokens(&video.parameters).is_empty(),
+                    "authInfo が無い映像 track には認可トークンを付けないこと"
+                );
+                let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+                assert_eq!(
+                    audio.track_name,
+                    b"audio".to_vec(),
+                    "authInfo が無い音声 track を購読すること"
+                );
+                assert!(
+                    authorization_tokens(&audio.parameters).is_empty(),
+                    "authInfo が無い音声 track には認可トークンを付けないこと"
+                );
+                ready_tx.send(()).expect("テストへ準備完了を通知できること");
+                peer.recv_close_code()
+                    .await
+                    .expect("shutdown の CONNECTION_CLOSE を観測できること")
+            });
+
+            wait_for_log(
+                &mut run_logs,
+                "Not subscribing to the video track \"video-bad\": no usable authInfo token is available",
+            )
+            .await;
+            wait_for_log(
+                &mut run_logs,
+                "Not subscribing to the audio track \"audio-bad\": no usable authInfo token is available",
+            )
+            .await;
+            wait_for_log(
+                &mut run_logs,
+                "Not subscribing to the SAP type timeline track \"sap-bad\": no usable authInfo token is available",
+            )
+            .await;
+            ready_rx.await.expect("peer の準備が完了すること");
+            pipeline.finish().await.expect("run が正常終了すること");
+            assert_eq!(
+                peer.await.expect("peer のタスクが panic しないこと"),
+                0,
+                "shutdown は NO_ERROR (0) で接続を閉じること"
+            );
+        })
+        .await;
+    }
+
+    /// authInfo が無い media track の SUBSCRIBE / FETCH / REQUEST_UPDATE には
+    /// 認可トークンを 1 つも付けないこと
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_does_not_attach_tokens_to_auth_info_free_media_requests() {
+        run_with_timeout(async {
+            let mut server = TestPeerServer::start()
+                .await
+                .expect("テスト用サーバーを起動できること");
+            let fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+            let mut config = test_audio_config(server.local_addr());
+            config.url = moqt_url_with_fragment(server.local_addr(), fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer = tokio::spawn(async move {
+                let mut peer = server
+                    .accept()
+                    .await
+                    .expect("client の接続を受理できること");
+                peer.establish().await.expect("SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "catalog 購読は URL の cat_tokens を使うこと"
+                );
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        video_and_audio_catalog_json(640, 480),
+                    )],
+                )
+                .await;
+                let mut video_ok_parameters = MessageParameters::new();
+                video_ok_parameters.set_largest_object(1, 0);
+                let video = accept_subscription(&mut peer, 8, video_ok_parameters).await;
+                assert_eq!(
+                    video.track_name,
+                    b"video".to_vec(),
+                    "authInfo が無い映像 track を購読すること"
+                );
+                assert!(
+                    authorization_tokens(&video.parameters).is_empty(),
+                    "authInfo が無い映像 track の SUBSCRIBE には認可トークンを付けないこと"
+                );
+                peer.note_published_object(video.request_id, 1, 0)
+                    .expect("映像の publish 済み Location を記録できること");
+                let update = peer
+                    .recv_request_stream_message(video.request_id)
+                    .await
+                    .expect("映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("映像の request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert!(
+                    authorization_tokens(&update.parameters).is_empty(),
+                    "authInfo が無い映像 track の REQUEST_UPDATE には認可トークンを付けないこと"
+                );
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert!(
+                    authorization_tokens(&fetch.parameters).is_empty(),
+                    "authInfo が無い映像 track の FETCH には認可トークンを付けないこと"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    fetch.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("FETCH_OK を返せること");
+                let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+                assert_eq!(
+                    audio.track_name,
+                    b"audio".to_vec(),
+                    "authInfo が無い音声 track を購読すること"
+                );
+                assert!(
+                    authorization_tokens(&audio.parameters).is_empty(),
+                    "authInfo が無い音声 track の SUBSCRIBE には認可トークンを付けないこと"
+                );
+                ready_tx.send(()).expect("テストへ準備完了を通知できること");
+                peer.recv_close_code()
+                    .await
+                    .expect("shutdown の CONNECTION_CLOSE を観測できること")
+            });
+
+            ready_rx.await.expect("peer の準備が完了すること");
+            pipeline.finish().await.expect("run が正常終了すること");
+            assert_eq!(
+                peer.await.expect("peer のタスクが panic しないこと"),
+                0,
+                "shutdown は NO_ERROR (0) で接続を閉じること"
+            );
+        })
+        .await;
+    }
+
+    /// 映像の request stream GOAWAY で再発行した SUBSCRIBE / FETCH / REQUEST_UPDATE に
+    /// 選択済みの認可トークンを使うこと
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_reissues_the_video_request_stream_with_auth_info_tokens() {
+        run_with_timeout(async {
+            let mut server = TestPeerServer::start()
+                .await
+                .expect("テスト用サーバーを起動できること");
+            let fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+            let mut config = test_audio_config(server.local_addr());
+            config.url = moqt_url_with_fragment(server.local_addr(), fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer = tokio::spawn(async move {
+                let mut peer = server
+                    .accept()
+                    .await
+                    .expect("client の接続を受理できること");
+                peer.establish().await.expect("SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "catalog 購読は URL の cat_tokens を使うこと"
+                );
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        video_catalog_json_with_auth_info(),
+                    )],
+                )
+                .await;
+                let mut video_ok_parameters = MessageParameters::new();
+                video_ok_parameters.set_largest_object(1, 0);
+                let video = accept_subscription(&mut peer, 8, video_ok_parameters.clone()).await;
+                assert_eq!(
+                    video.track_name,
+                    b"video".to_vec(),
+                    "authInfo.cat を持つ映像 track を購読すること"
+                );
+                assert_eq!(
+                    authorization_tokens(&video.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "映像の SUBSCRIBE は authInfo.cat のトークンだけを載せること"
+                );
+                peer.note_published_object(video.request_id, 1, 0)
+                    .expect("映像の publish 済み Location を記録できること");
+                let update = peer
+                    .recv_request_stream_message(video.request_id)
+                    .await
+                    .expect("映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("映像の request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&update.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "映像の REQUEST_UPDATE は authInfo.cat のトークンだけを載せること"
+                );
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&fetch.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "映像の FETCH は authInfo.cat のトークンだけを載せること"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    fetch.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("FETCH_OK を返せること");
+
+                // 映像の request stream に GOAWAY を送り、request 単位移行を起こす
+                peer.send_goaway_on_request_stream(video.request_id, Vec::new(), 5000)
+                    .await
+                    .expect("request stream に GOAWAY を送れること");
+                let ended = tokio::time::timeout(
+                    EVENT_WAIT_TIMEOUT,
+                    peer.recv_request_stream_message(video.request_id),
+                )
+                .await
+                .expect("旧映像 request stream が上限時間内に終端されること");
+                match ended {
+                    Ok(RequestStreamRead::Closed(RequestStreamEnd::Reset {
+                        error_code, ..
+                    })) => {
+                        assert_eq!(
+                            error_code,
+                            Some(STREAM_CANCELLED),
+                            "STOP_SENDING は CANCELLED で終端すること"
+                        );
+                    }
+                    Ok(other) => {
+                        panic!("旧映像 request stream が RESET で終端されること: {other:?}")
+                    }
+                    Err(error) => {
+                        panic!("旧映像 request stream を読めること: {error}")
+                    }
+                }
+
+                // 同じ session に再購読され、FETCH も再発行される
+                let reissued = accept_subscription(&mut peer, 9, video_ok_parameters).await;
+                assert_eq!(
+                    reissued.track_name,
+                    b"video".to_vec(),
+                    "再発行した映像の購読が届くこと"
+                );
+                assert_eq!(
+                    authorization_tokens(&reissued.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "再発行した映像の SUBSCRIBE も選択済みのトークンを使うこと"
+                );
+                peer.note_published_object(reissued.request_id, 1, 0)
+                    .expect("再発行した映像の publish 済み Location を記録できること");
+                let update = peer
+                    .recv_request_stream_message(reissued.request_id)
+                    .await
+                    .expect("再発行した映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!(
+                        "再発行した映像の request stream に REQUEST_UPDATE が届くこと: {update:?}"
+                    );
+                };
+                assert_eq!(
+                    authorization_tokens(&update.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "再発行した映像の REQUEST_UPDATE も選択済みのトークンを使うこと"
+                );
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("再発行した映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!(
+                        "再発行した映像の FETCH が request stream の先頭に届くこと: {message:?}"
+                    );
+                };
+                assert_eq!(
+                    authorization_tokens(&fetch.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "再発行した映像の FETCH も選択済みのトークンを使うこと"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    fetch.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("再発行した FETCH_OK を返せること");
+                ready_tx.send(()).expect("テストへ準備完了を通知できること");
+                peer.recv_close_code()
+                    .await
+                    .expect("shutdown の CONNECTION_CLOSE を観測できること")
+            });
+
+            ready_rx.await.expect("peer の準備が完了すること");
+            pipeline.finish().await.expect("run が正常終了すること");
+            assert_eq!(
+                peer.await.expect("peer のタスクが panic しないこと"),
+                0,
+                "shutdown は NO_ERROR (0) で接続を閉じること"
+            );
+        })
+        .await;
+    }
+
+    /// 映像の FETCH request stream の GOAWAY で、同じ session に FETCH を再発行し、
+    /// 選択済みの認可トークンを使うこと
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_reissues_a_fetch_in_the_same_session_with_auth_info_tokens() {
+        run_with_timeout(async {
+            let mut server = TestPeerServer::start()
+                .await
+                .expect("テスト用サーバーを起動できること");
+            let fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+            let mut config = test_audio_config(server.local_addr());
+            config.url = moqt_url_with_fragment(server.local_addr(), fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer = tokio::spawn(async move {
+                let mut peer = server
+                    .accept()
+                    .await
+                    .expect("client の接続を受理できること");
+                peer.establish().await.expect("SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "catalog 購読は URL の cat_tokens を使うこと"
+                );
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        video_catalog_json_with_auth_info(),
+                    )],
+                )
+                .await;
+                let mut video_ok_parameters = MessageParameters::new();
+                video_ok_parameters.set_largest_object(1, 0);
+                let video = accept_subscription(&mut peer, 8, video_ok_parameters).await;
+                assert_eq!(
+                    authorization_tokens(&video.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "映像の SUBSCRIBE は authInfo.cat のトークンだけを載せること"
+                );
+                peer.note_published_object(video.request_id, 1, 0)
+                    .expect("映像の publish 済み Location を記録できること");
+                let update = peer
+                    .recv_request_stream_message(video.request_id)
+                    .await
+                    .expect("映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("映像の request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&update.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "映像の REQUEST_UPDATE は authInfo.cat のトークンだけを載せること"
+                );
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&fetch.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "映像の FETCH は authInfo.cat のトークンだけを載せること"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    fetch.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("FETCH_OK を返せること");
+
+                // FETCH の request stream に空 URI の GOAWAY を送り、同じ session で
+                // 再発行させる
+                peer.send_goaway_on_request_stream(fetch.request_id, Vec::new(), 5000)
+                    .await
+                    .expect("FETCH の request stream に GOAWAY を送れること");
+                let ended = tokio::time::timeout(
+                    EVENT_WAIT_TIMEOUT,
+                    peer.recv_request_stream_message(fetch.request_id),
+                )
+                .await
+                .expect("旧 FETCH request stream が上限時間内に終端されること");
+                match ended {
+                    Ok(RequestStreamRead::Closed(RequestStreamEnd::Reset {
+                        error_code, ..
+                    })) => {
+                        assert_eq!(
+                            error_code,
+                            Some(STREAM_CANCELLED),
+                            "STOP_SENDING は CANCELLED で終端すること"
+                        );
+                    }
+                    Ok(other) => {
+                        panic!("旧 FETCH request stream が RESET で終端されること: {other:?}")
+                    }
+                    Err(error) => {
+                        panic!("旧 FETCH request stream を読めること: {error}")
+                    }
+                }
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("再発行した FETCH を受理できること");
+                let ControlMessage::Fetch(reissued) = message else {
+                    panic!("再発行した FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&reissued.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "再発行した FETCH も選択済みの認可トークンを使うこと"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    reissued.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("再発行した FETCH_OK を返せること");
+                ready_tx.send(()).expect("テストへ準備完了を通知できること");
+                peer.recv_close_code()
+                    .await
+                    .expect("shutdown の CONNECTION_CLOSE を観測できること")
+            });
+
+            ready_rx.await.expect("peer の準備が完了すること");
+            pipeline.finish().await.expect("run が正常終了すること");
+            assert_eq!(
+                peer.await.expect("peer のタスクが panic しないこと"),
+                0,
+                "shutdown は NO_ERROR (0) で接続を閉じること"
+            );
+        })
+        .await;
+    }
+
+    /// 映像の control GOAWAY で同じ origin の新しい session へ移行したとき、再発行した
+    /// SUBSCRIBE / FETCH / REQUEST_UPDATE に選択済みの認可トークンを使うこと
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_migrates_the_video_session_to_the_same_origin_with_auth_info_tokens() {
+        run_with_timeout(async {
+            let mut server = TestPeerServer::start()
+                .await
+                .expect("テスト用サーバーを起動できること");
+            let fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+            let mut config = test_audio_config(server.local_addr());
+            config.url = moqt_url_with_fragment(server.local_addr(), fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            let (peer1_tx, peer1_rx) = tokio::sync::oneshot::channel();
+            let (peer2_tx, peer2_rx) = tokio::sync::oneshot::channel();
+            let accept_task = tokio::spawn(async move {
+                let peer1 = server.accept().await.expect("移行元の接続を受理できること");
+                if peer1_tx.send(peer1).is_err() {
+                    panic!("peer1 をテストへ渡せない");
+                }
+                let peer2 = server.accept().await.expect("移行先の接続を受理できること");
+                if peer2_tx.send(peer2).is_err() {
+                    panic!("peer2 をテストへ渡せない");
+                }
+            });
+            let mut peer1 = peer1_rx.await.expect("peer1 を受け取れること");
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer1_task = tokio::spawn(async move {
+                peer1
+                    .establish()
+                    .await
+                    .expect("移行元で SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer1, 7, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "移行元の catalog 購読は移行元 URL の cat_tokens を使うこと"
+                );
+                send_catalog_fill_fetch_stream(
+                    &mut peer1,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        video_catalog_json_with_auth_info(),
+                    )],
+                )
+                .await;
+                let mut video_ok_parameters = MessageParameters::new();
+                video_ok_parameters.set_largest_object(1, 0);
+                let video = accept_subscription(&mut peer1, 8, video_ok_parameters).await;
+                assert_eq!(
+                    video.track_name,
+                    b"video".to_vec(),
+                    "authInfo.cat を持つ映像 track を購読すること"
+                );
+                assert_eq!(
+                    authorization_tokens(&video.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "移行元の映像購読は authInfo.cat のトークンだけを載せること"
+                );
+                peer1
+                    .note_published_object(video.request_id, 1, 0)
+                    .expect("移行元の映像の publish 済み Location を記録できること");
+                let update = peer1
+                    .recv_request_stream_message(video.request_id)
+                    .await
+                    .expect("移行元の映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("移行元の映像 request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&update.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "移行元の映像の REQUEST_UPDATE は authInfo.cat のトークンだけを載せること"
+                );
+                let message = peer1
+                    .recv_request_start()
+                    .await
+                    .expect("移行元の映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("移行元の映像の FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&fetch.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "移行元の映像の FETCH は authInfo.cat のトークンだけを載せること"
+                );
+                peer1
+                    .send_fetch_ok_with_parameters(
+                        fetch.request_id,
+                        MessageParameters::new(),
+                        TrackProperties::new(),
+                    )
+                    .await
+                    .expect("移行元の FETCH_OK を返せること");
+                peer1
+                    .send_goaway(Vec::new(), 5000)
+                    .await
+                    .expect("現在と同じ URL を指す GOAWAY を送れること");
+                peer1
+                    .recv_close_code()
+                    .await
+                    .expect("旧 session の終了コードを観測できること")
+            });
+
+            let mut peer2 = peer2_rx.await.expect("peer2 を受け取れること");
+            let peer2_task = tokio::spawn(async move {
+                peer2
+                    .establish()
+                    .await
+                    .expect("移行先で SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer2, 21, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "同一 origin への移行先の catalog 購読は URL の cat_tokens を使うこと"
+                );
+                let mut video_ok_parameters = MessageParameters::new();
+                video_ok_parameters.set_largest_object(1, 0);
+                let video = accept_subscription(&mut peer2, 22, video_ok_parameters).await;
+                assert_eq!(
+                    video.track_name,
+                    b"video".to_vec(),
+                    "同一 origin への移行先の再購読は選択済みの映像 track を使うこと"
+                );
+                assert_eq!(
+                    authorization_tokens(&video.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "同一 origin への移行先の映像購読は選択済みの認可トークンを使うこと"
+                );
+                peer2
+                    .note_published_object(video.request_id, 1, 0)
+                    .expect("移行先の映像の publish 済み Location を記録できること");
+                let update = peer2
+                    .recv_request_stream_message(video.request_id)
+                    .await
+                    .expect("移行先の映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("移行先の映像 request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&update.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "同一 origin への移行先の REQUEST_UPDATE も選択済みのトークンを使うこと"
+                );
+                let message = peer2
+                    .recv_request_start()
+                    .await
+                    .expect("移行先の映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("移行先の映像の FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&fetch.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "同一 origin への移行先の FETCH も選択済みのトークンを使うこと"
+                );
+                peer2
+                    .send_fetch_ok_with_parameters(
+                        fetch.request_id,
+                        MessageParameters::new(),
+                        TrackProperties::new(),
+                    )
+                    .await
+                    .expect("移行先の FETCH_OK を返せること");
+                ready_tx.send(()).expect("テストへ準備完了を通知できること");
+                peer2
+                    .recv_close_code()
+                    .await
+                    .expect("移行先の CONNECTION_CLOSE を観測できること")
+            });
+
+            ready_rx.await.expect("peer2 の準備が完了すること");
+            assert_eq!(
+                tokio::time::timeout(EVENT_WAIT_TIMEOUT, peer1_task)
+                    .await
+                    .expect("旧 session の close が上限時間内に完了すること")
+                    .expect("peer1 のタスクが panic しないこと"),
+                0,
+                "旧 session は NO_ERROR (0) で閉じること"
+            );
+            pipeline.finish().await.expect("run が正常終了すること");
+            assert_eq!(
+                tokio::time::timeout(EVENT_WAIT_TIMEOUT, peer2_task)
+                    .await
+                    .expect("移行先の peer が上限時間内に終了すること")
+                    .expect("peer2 のタスクが panic しないこと"),
+                0,
+                "移行先の session は NO_ERROR (0) で閉じること"
+            );
+            accept_task.await.expect("accept タスクが panic しないこと");
+        })
+        .await;
+    }
+
+    /// authInfo が無い映像 track を別 origin へ移行しても、選択済みトークンも
+    /// 移行先 URL の cat_tokens も再発行に付けないこと
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_migrates_the_video_session_without_auth_info_tokens() {
+        run_with_timeout(async {
+            let mut server1 = TestPeerServer::start()
+                .await
+                .expect("移行元のサーバーを起動できること");
+            let mut server2 = TestPeerServer::start()
+                .await
+                .expect("移行先のサーバーを起動できること");
+            let initial_fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+            let migration_fragment = "msf:moq-example--catalog&cat=BAUG&cat=-_8";
+            let peer2_uri = new_session_uri_with_fragment(server2.local_addr(), migration_fragment);
+            let mut config = test_audio_config(server1.local_addr());
+            config.url = moqt_url_with_fragment(server1.local_addr(), initial_fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer2 = tokio::spawn(async move {
+                let mut peer = server2
+                    .accept()
+                    .await
+                    .expect("移行先の接続を受理できること");
+                peer.establish()
+                    .await
+                    .expect("移行先で SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 21, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "移行先の catalog 購読は移行先 URL の cat_tokens を使うこと"
+                );
+                let mut video_ok_parameters = MessageParameters::new();
+                video_ok_parameters.set_largest_object(1, 0);
+                let video = accept_subscription(&mut peer, 22, video_ok_parameters).await;
+                assert_eq!(
+                    video.track_name,
+                    b"video".to_vec(),
+                    "移行先の再購読は選択済みの映像 track を使うこと"
+                );
+                assert!(
+                    authorization_tokens(&video.parameters).is_empty(),
+                    "authInfo が無い映像 track には別 origin への移行でも移行先 URL の cat_tokens を付けないこと"
+                );
+                peer.note_published_object(video.request_id, 1, 0)
+                    .expect("移行先の映像の publish 済み Location を記録できること");
+                let update = peer
+                    .recv_request_stream_message(video.request_id)
+                    .await
+                    .expect("移行先の映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("移行先の映像 request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert!(
+                    authorization_tokens(&update.parameters).is_empty(),
+                    "authInfo が無い映像 track の REQUEST_UPDATE には移行先 URL の cat_tokens も付けないこと"
+                );
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("移行先の映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("移行先の映像の FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert!(
+                    authorization_tokens(&fetch.parameters).is_empty(),
+                    "authInfo が無い映像 track の FETCH には移行先 URL の cat_tokens も付けないこと"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    fetch.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("移行先の FETCH_OK を返せること");
+                ready_tx.send(()).expect("テストへ準備完了を通知できること");
+                peer.recv_close_code()
+                    .await
+                    .expect("移行先の CONNECTION_CLOSE を観測できること")
+            });
+
+            let peer1 = tokio::spawn(async move {
+                let mut peer = server1
+                    .accept()
+                    .await
+                    .expect("移行元の接続を受理できること");
+                peer.establish()
+                    .await
+                    .expect("移行元で SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "移行元の catalog 購読は移行元 URL の cat_tokens を使うこと"
+                );
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        video_catalog_json_without_auth_info(),
+                    )],
+                )
+                .await;
+                let mut video_ok_parameters = MessageParameters::new();
+                video_ok_parameters.set_largest_object(1, 0);
+                let video = accept_subscription(&mut peer, 8, video_ok_parameters).await;
+                assert_eq!(
+                    video.track_name,
+                    b"video".to_vec(),
+                    "authInfo が無い映像 track を購読すること"
+                );
+                assert!(
+                    authorization_tokens(&video.parameters).is_empty(),
+                    "authInfo が無い映像 track の SUBSCRIBE には認可トークンを付けないこと"
+                );
+                peer.note_published_object(video.request_id, 1, 0)
+                    .expect("移行元の映像の publish 済み Location を記録できること");
+                let update = peer
+                    .recv_request_stream_message(video.request_id)
+                    .await
+                    .expect("移行元の映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("移行元の映像 request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert!(
+                    authorization_tokens(&update.parameters).is_empty(),
+                    "authInfo が無い映像 track の REQUEST_UPDATE には認可トークンを付けないこと"
+                );
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("移行元の映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("移行元の映像の FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert!(
+                    authorization_tokens(&fetch.parameters).is_empty(),
+                    "authInfo が無い映像 track の FETCH には認可トークンを付けないこと"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    fetch.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("移行元の FETCH_OK を返せること");
+                peer.send_goaway(peer2_uri, 5000)
+                    .await
+                    .expect("移行先を指す GOAWAY を送れること");
+                peer.recv_close_code()
+                    .await
+                    .expect("旧 session の終了コードを観測できること")
+            });
+
+            ready_rx.await.expect("peer2 の準備が完了すること");
+            assert_eq!(
+                tokio::time::timeout(EVENT_WAIT_TIMEOUT, peer1)
+                    .await
+                    .expect("旧 session の close が上限時間内に完了すること")
+                    .expect("peer1 のタスクが panic しないこと"),
+                0,
+                "旧 session は NO_ERROR (0) で閉じること"
+            );
+            pipeline.finish().await.expect("run が正常終了すること");
+            assert_eq!(
+                tokio::time::timeout(EVENT_WAIT_TIMEOUT, peer2)
+                    .await
+                    .expect("移行先の peer が上限時間内に終了すること")
+                    .expect("peer2 のタスクが panic しないこと"),
+                0,
+                "移行先の session は NO_ERROR (0) で閉じること"
+            );
+        })
+        .await;
+    }
+
+    /// 映像の control GOAWAY で別 origin へ移行したとき、再発行した SUBSCRIBE / FETCH /
+    /// REQUEST_UPDATE に選択済みの認可トークンを送らず、移行先 URL の cat_tokens を使うこと
+    ///
+    /// 移行先 session で request stream GOAWAY を受けた再発行も、旧 origin の選択済み
+    /// トークンを送らず、移行先 URL の cat_tokens を使う。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_migrates_the_video_session_with_auth_info_tokens() {
+        run_with_timeout(async {
+            let mut server1 = TestPeerServer::start()
+                .await
+                .expect("移行元のサーバーを起動できること");
+            let mut server2 = TestPeerServer::start()
+                .await
+                .expect("移行先のサーバーを起動できること");
+            let initial_fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+            let migration_fragment = "msf:moq-example--catalog&cat=BAUG&cat=-_8";
+            let peer2_uri = new_session_uri_with_fragment(server2.local_addr(), migration_fragment);
+            let mut config = test_audio_config(server1.local_addr());
+            config.url = moqt_url_with_fragment(server1.local_addr(), initial_fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer2 = tokio::spawn(async move {
+                let mut peer = server2
+                    .accept()
+                    .await
+                    .expect("移行先の接続を受理できること");
+                peer.establish()
+                    .await
+                    .expect("移行先で SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 21, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "移行先の catalog 購読は移行先 URL の cat_tokens を使うこと"
+                );
+                let mut video_ok_parameters = MessageParameters::new();
+                video_ok_parameters.set_largest_object(1, 0);
+                let video = accept_subscription(&mut peer, 22, video_ok_parameters).await;
+                assert_eq!(
+                    video.track_name,
+                    b"video".to_vec(),
+                    "移行先の再購読は選択済みの映像 track を使うこと"
+                );
+                assert_eq!(
+                    authorization_tokens(&video.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "別 origin への移行では選択済みトークンを送らず、移行先 URL の cat_tokens を使うこと"
+                );
+                peer.note_published_object(video.request_id, 1, 0)
+                    .expect("移行先の映像の publish 済み Location を記録できること");
+                let update = peer
+                    .recv_request_stream_message(video.request_id)
+                    .await
+                    .expect("移行先の映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("移行先の映像 request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&update.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "移行先の映像の REQUEST_UPDATE も移行先 URL の cat_tokens を使うこと"
+                );
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("移行先の映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("移行先の映像の FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&fetch.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "移行先の映像の FETCH も移行先 URL の cat_tokens を使うこと"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    fetch.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("移行先の FETCH_OK を返せること");
+
+                // 移行先 session で request stream GOAWAY を起こし、再購読 plan が
+                // 移行先 URL の cat_tokens を使う指定へ更新されていることを確認する
+                peer.send_goaway_on_request_stream(video.request_id, Vec::new(), 5000)
+                    .await
+                    .expect("移行先の映像 request stream に GOAWAY を送れること");
+                let ended = tokio::time::timeout(
+                    EVENT_WAIT_TIMEOUT,
+                    peer.recv_request_stream_message(video.request_id),
+                )
+                .await
+                .expect("旧映像 request stream が上限時間内に終端されること");
+                match ended {
+                    Ok(RequestStreamRead::Closed(RequestStreamEnd::Reset {
+                        error_code, ..
+                    })) => {
+                        assert_eq!(
+                            error_code,
+                            Some(STREAM_CANCELLED),
+                            "STOP_SENDING は CANCELLED で終端すること"
+                        );
+                    }
+                    Ok(other) => {
+                        panic!("旧映像 request stream が RESET で終端されること: {other:?}")
+                    }
+                    Err(error) => {
+                        panic!("旧映像 request stream を読めること: {error}")
+                    }
+                }
+                let mut reissue_ok_parameters = MessageParameters::new();
+                reissue_ok_parameters.set_largest_object(1, 0);
+                let reissued = accept_subscription(&mut peer, 23, reissue_ok_parameters).await;
+                assert_eq!(
+                    reissued.track_name,
+                    b"video".to_vec(),
+                    "再発行した映像の購読が届くこと"
+                );
+                assert_eq!(
+                    authorization_tokens(&reissued.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "別 origin への移行後の再発行も移行先 URL の cat_tokens を使うこと"
+                );
+                peer.note_published_object(reissued.request_id, 1, 0)
+                    .expect("再発行した映像の publish 済み Location を記録できること");
+                let update = peer
+                    .recv_request_stream_message(reissued.request_id)
+                    .await
+                    .expect("再発行した映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("再発行した映像の request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&update.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "別 origin への移行後の REQUEST_UPDATE も移行先 URL の cat_tokens を使うこと"
+                );
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("再発行した映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("再発行した映像の FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&fetch.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x04, 0x05, 0x06]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "別 origin への移行後の FETCH も移行先 URL の cat_tokens を使うこと"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    fetch.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("再発行した FETCH_OK を返せること");
+                ready_tx.send(()).expect("テストへ準備完了を通知できること");
+                peer.recv_close_code()
+                    .await
+                    .expect("移行先の CONNECTION_CLOSE を観測できること")
+            });
+
+            let peer1 = tokio::spawn(async move {
+                let mut peer = server1
+                    .accept()
+                    .await
+                    .expect("移行元の接続を受理できること");
+                peer.establish()
+                    .await
+                    .expect("移行元で SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "移行元の catalog 購読は移行元 URL の cat_tokens を使うこと"
+                );
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        video_catalog_json_with_auth_info(),
+                    )],
+                )
+                .await;
+                let mut video_ok_parameters = MessageParameters::new();
+                video_ok_parameters.set_largest_object(1, 0);
+                let video = accept_subscription(&mut peer, 8, video_ok_parameters).await;
+                assert_eq!(
+                    video.track_name,
+                    b"video".to_vec(),
+                    "authInfo.cat を持つ映像 track を購読すること"
+                );
+                assert_eq!(
+                    authorization_tokens(&video.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "移行元の映像購読は authInfo.cat のトークンだけを載せること"
+                );
+                peer.note_published_object(video.request_id, 1, 0)
+                    .expect("移行元の映像の publish 済み Location を記録できること");
+                let update = peer
+                    .recv_request_stream_message(video.request_id)
+                    .await
+                    .expect("移行元の映像の REQUEST_UPDATE を読めること");
+                let RequestStreamRead::Message(ControlMessage::RequestUpdate(update)) = update
+                else {
+                    panic!("移行元の映像 request stream に REQUEST_UPDATE が届くこと: {update:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&update.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "移行元の映像の REQUEST_UPDATE は authInfo.cat のトークンだけを載せること"
+                );
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("移行元の映像の FETCH を受理できること");
+                let ControlMessage::Fetch(fetch) = message else {
+                    panic!("移行元の映像の FETCH が request stream の先頭に届くこと: {message:?}");
+                };
+                assert_eq!(
+                    authorization_tokens(&fetch.parameters),
+                    vec![AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03])],
+                    "移行元の映像の FETCH は authInfo.cat のトークンだけを載せること"
+                );
+                peer.send_fetch_ok_with_parameters(
+                    fetch.request_id,
+                    MessageParameters::new(),
+                    TrackProperties::new(),
+                )
+                .await
+                .expect("移行元の FETCH_OK を返せること");
+                peer.send_goaway(peer2_uri, 5000)
+                    .await
+                    .expect("移行先を指す GOAWAY を送れること");
+                peer.recv_close_code()
+                    .await
+                    .expect("旧 session の終了コードを観測できること")
+            });
+
+            ready_rx.await.expect("peer2 の準備が完了すること");
+            assert_eq!(
+                tokio::time::timeout(EVENT_WAIT_TIMEOUT, peer1)
+                    .await
+                    .expect("旧 session の close が上限時間内に完了すること")
+                    .expect("peer1 のタスクが panic しないこと"),
+                0,
+                "旧 session は NO_ERROR (0) で閉じること"
+            );
+            pipeline.finish().await.expect("run が正常終了すること");
+            assert_eq!(
+                tokio::time::timeout(EVENT_WAIT_TIMEOUT, peer2)
+                    .await
+                    .expect("移行先の peer が上限時間内に終了すること")
+                    .expect("peer2 のタスクが panic しないこと"),
+                0,
+                "移行先の session は NO_ERROR (0) で閉じること"
+            );
+        })
+        .await;
+    }
+
+    /// `--subscribe-tracks` モードのフォールバックは既存 API の挙動を維持し、URL の
+    /// cat_tokens を使うこと
+    ///
+    /// `authInfo` が利用不可の track も購読対象から外さず、URL の `cat_tokens` で
+    /// 購読する。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_uses_url_cat_tokens_on_subscribe_tracks_fallback() {
+        run_with_timeout(async {
+            let mut server = TestPeerServer::start()
+                .await
+                .expect("テスト用サーバーを起動できること");
+            let fragment = "msf:moq-example--catalog&cat=AQID&cat=-_8";
+            let mut config = test_audio_config(server.local_addr());
+            config.url = moqt_url_with_fragment(server.local_addr(), fragment);
+            config.subscribe_tracks = true;
+            let pipeline = RunningPipeline::start_with_config(config);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer = tokio::spawn(async move {
+                let mut peer = server
+                    .accept()
+                    .await
+                    .expect("client の接続を受理できること");
+                peer.establish().await.expect("SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                assert_eq!(
+                    authorization_tokens(&catalog.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "catalog 購読は URL の cat_tokens を使うこと"
+                );
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        catalog_with_unusable_auth_info_for_subscribe_tracks_json(),
+                    )],
+                )
+                .await;
+                let message = peer
+                    .recv_request_start()
+                    .await
+                    .expect("SUBSCRIBE_TRACKS を受理できること");
+                let ControlMessage::SubscribeTracks(tracks) = message else {
+                    panic!("SUBSCRIBE_TRACKS が request stream の先頭に届くこと: {message:?}");
+                };
+                peer.send_request_error(
+                    tracks.request_id,
+                    shiguredo_moqt::error::REQUEST_NOT_SUPPORTED,
+                    0,
+                    "subscribe tracks is not supported",
+                )
+                .await
+                .expect("SUBSCRIBE_TRACKS を REQUEST_ERROR で拒否できること");
+                let first = accept_subscription(&mut peer, 11, MessageParameters::new()).await;
+                let second = accept_subscription(&mut peer, 12, MessageParameters::new()).await;
+                let mut names = vec![first.track_name.clone(), second.track_name.clone()];
+                names.sort();
+                assert_eq!(
+                    names,
+                    vec![b"audio".to_vec(), b"video-bad".to_vec()],
+                    "authInfo が利用不可の映像 track と authInfo が無い音声 track の双方を --subscribe-tracks のフォールバックで購読すること"
+                );
+                for subscribe in [&first, &second] {
+                    assert_eq!(
+                        authorization_tokens(&subscribe.parameters),
+                        vec![
+                            AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                            AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                        ],
+                        "フォールバックの {:?} 購読は URL の cat_tokens を使うこと",
+                        String::from_utf8_lossy(&subscribe.track_name)
+                    );
+                }
+                let sap = accept_subscription(&mut peer, 13, MessageParameters::new()).await;
+                assert_eq!(
+                    sap.track_name,
+                    b"sap-timeline".to_vec(),
+                    "SAP Type timeline を購読すること"
+                );
+                assert_eq!(
+                    authorization_tokens(&sap.parameters),
+                    vec![
+                        AuthorizationToken::cat_use_value(&[0x01, 0x02, 0x03]),
+                        AuthorizationToken::cat_use_value(&[0xfb, 0xff]),
+                    ],
+                    "SAP Type timeline の購読も URL の cat_tokens を使うこと"
+                );
+                ready_tx.send(()).expect("テストへ準備完了を通知できること");
+                peer.recv_close_code()
+                    .await
+                    .expect("shutdown の CONNECTION_CLOSE を観測できること")
+            });
+
+            ready_rx.await.expect("peer の準備が完了すること");
+            pipeline.finish().await.expect("run が正常終了すること");
+            assert_eq!(
+                peer.await.expect("peer のタスクが panic しないこと"),
+                0,
+                "shutdown は NO_ERROR (0) で接続を閉じること"
+            );
+        })
+        .await;
+    }
 }

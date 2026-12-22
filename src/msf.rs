@@ -804,6 +804,30 @@ pub struct MsfAuthInfo {
     pub value_raw: Vec<u8>,
 }
 
+impl MsfAuthInfo {
+    /// `cat` scheme の値を URI の `cat` パラメータと同じ規則で認可トークンのバイト列へ
+    /// デコードする
+    ///
+    /// draft-ietf-moq-msf-02 §5.2.42 (Authorization Info) の `authInfo` と §5.2.43
+    /// (Token Delivery via URI) の変数置換で配送された `cat` の値を扱う。Base64 の規則は
+    /// §11.1.1 (Reserved fragment parameters) と draft-ietf-moq-c4m-02 §8.2.1 (CAT Token
+    /// Type) に従う。draft 由来であり将来の改版で変わる可能性がある。
+    ///
+    /// `value_raw` は変数置換後の生 JSON 値である。`value_raw` が JSON 文字列でない場合、
+    /// scheme が `cat` でない場合、Base64 としてデコードできない場合、デコード結果が空の
+    /// 場合、percent-encoding が不正な場合は `None` を返す。認可トークンの実値はエラーや
+    /// ログに含めない。
+    pub fn cat_token_value(&self) -> Option<Vec<u8>> {
+        if self.scheme != "cat" {
+            return None;
+        }
+        let text = core::str::from_utf8(&self.value_raw).ok()?;
+        let raw = nojson::RawJson::parse(text).ok()?;
+        let value: String = raw.value().try_into().ok()?;
+        crate::msf::uri::decode_cat_token(&value)
+    }
+}
+
 impl core::fmt::Debug for MsfAuthInfo {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // フィールドを追加したときに表示漏れをコンパイラが検出できるよう、`..` を使わずに分解する

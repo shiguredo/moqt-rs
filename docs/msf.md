@@ -67,6 +67,13 @@
     (§5.1.3) と `isLive` の False → True (§5.2.8) を拒否する
 - 関連型
   - clone 用 `MsfCloneTrack` (parentNamespace / packagingMetadata の継承に対応)
+  - `MsfAuthInfo::cat_token_value`：`cat` scheme の `value_raw` を JSON 文字列として読み、
+    URI の `cat` と同じ Base64 / base64url・パディング有無の規則で認可トークンのバイト列へ
+    デコードする。percent-encoding は `cat_token_value` に渡された値に対して受理するが、
+    URL fragment の変数値は `%` を含めない制約があるため、`%cat%` 経由では
+    percent-encoded な `cat` を渡せない。JSON 文字列でない場合、Base64 として不正な場合、
+    percent-encoding が不正な場合は `None`（draft-ietf-moq-msf-02 §5.2.42 / §5.2.43、
+    draft-ietf-moq-c4m-02 §8.2.1。draft 由来であり将来変更されうる）
   - media timeline は depends 必須で、renderGroup 内の全 track が対象なら renderGroup を参照し個別名を併記しない (§7.2)
   - event timeline の depends は index が MediaPtsMs を参照する場合だけ必須で、`validate_event_timeline_depends(catalog, timeline)` で検証する (§8.3)。CMSF の SAP Type timeline track は eventType が `org.ietf.moq.cmsf.sap` の場合に media track 名ちょうど 1 要素の depends を MUST とし、完全カタログと depends を明示した clone / update の断片で検証する (§3.8.2)
   - 両 timeline とも mimeType の値を要求しない。renderGroup の一部だけが対象という判定は catalog からできないため publisher の責務である

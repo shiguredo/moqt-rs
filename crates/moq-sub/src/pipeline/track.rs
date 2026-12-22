@@ -2,6 +2,39 @@
 
 use super::*;
 
+/// track の authInfo から解決した認可トークンの状態
+///
+/// draft-ietf-moq-msf-02 §5.2.42 (Authorization Info) / §11.5.1 (Discovering Authorization
+/// Requirements) に従い、track ごとの認可要件と提示するトークンを表す。§11.5.3
+/// (Presenting Authorization) は track に紐づくトークンを SUBSCRIBE / FETCH /
+/// REQUEST_UPDATE へ MUST で付与することを定める。draft 由来であり将来の改版で変わる
+/// 可能性がある。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TrackAuthTokens {
+    /// 通常の per-track 購読経路で明示するトークン (authInfo が無い場合は空)
+    Explicit(Vec<AuthorizationToken>),
+    /// authInfo はあるが、利用可能なトークンが無い
+    Unavailable,
+}
+
+impl TrackAuthTokens {
+    /// 要求で提示する認可トークンの指定へ変換する
+    ///
+    /// `--subscribe-tracks` モードでは既存 API の挙動 (URL 由来の `cat_tokens`) を維持する
+    /// ため [`SubscribeAuthTokens::UrlTokens`] を返す。通常の per-track 購読経路では
+    /// 明示トークンを使い、利用可能なトークンが無い場合は `None` を返す。
+    pub(super) fn to_subscribe_auth(&self, subscribe_tracks: bool) -> Option<SubscribeAuthTokens> {
+        if subscribe_tracks {
+            Some(SubscribeAuthTokens::UrlTokens)
+        } else {
+            match self {
+                Self::Explicit(tokens) => Some(SubscribeAuthTokens::Explicit(tokens.clone())),
+                Self::Unavailable => None,
+            }
+        }
+    }
+}
+
 /// CENC で保護された LOCMAF の track を復号する状態
 ///
 /// `--clear-key` で渡された鍵と、CMAF Header の `tenc` の既定値を保持する。鍵は
@@ -138,6 +171,12 @@ pub(super) struct VideoTrackInfo {
     /// catalog track の namespace を上書きすると定めるため、宣言があればそれを使う。
     pub(super) namespace: TrackNamespace,
     pub(super) track_name: String,
+    /// track の authInfo から解決した認可トークンの状態
+    ///
+    /// 通常の per-track 購読経路では [`TrackAuthTokens::Explicit`] のトークン集合を明示し、
+    /// 空の集合なら URL 由来の `cat_tokens` をこの track の要求へ自動付与させない。
+    /// `--subscribe-tracks` モードはこの値を認可判定に使わず、既存 API の挙動を維持する。
+    pub(super) auth_tokens: TrackAuthTokens,
     pub(super) codec: String,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -196,6 +235,12 @@ pub(super) struct AudioTrackInfo {
     /// 購読に使う namespace (解決の規則は [`VideoTrackInfo::namespace`] と同じ)
     pub(super) namespace: TrackNamespace,
     pub(super) track_name: String,
+    /// track の authInfo から解決した認可トークンの状態
+    ///
+    /// 通常の per-track 購読経路では [`TrackAuthTokens::Explicit`] のトークン集合を明示し、
+    /// 空の集合なら URL 由来の `cat_tokens` をこの track の要求へ自動付与させない。
+    /// `--subscribe-tracks` モードはこの値を認可判定に使わず、既存 API の挙動を維持する。
+    pub(super) auth_tokens: TrackAuthTokens,
     pub(super) codec: String,
     pub(super) samplerate: u32,
     pub(super) channel_config: String,
@@ -243,6 +288,12 @@ pub(super) struct SapTimelineInfo {
     pub(super) namespace: TrackNamespace,
     /// track 名
     pub(super) track_name: String,
+    /// track の authInfo から解決した認可トークンの状態
+    ///
+    /// 通常の per-track 購読経路では [`TrackAuthTokens::Explicit`] のトークン集合を明示し、
+    /// 空の集合なら URL 由来の `cat_tokens` をこの track の要求へ自動付与させない。
+    /// `--subscribe-tracks` モードはこの値を認可判定に使わず、既存 API の挙動を維持する。
+    pub(super) auth_tokens: TrackAuthTokens,
 }
 
 /// SAP Type timeline track の受信状態

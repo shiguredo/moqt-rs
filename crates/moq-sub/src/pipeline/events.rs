@@ -237,7 +237,7 @@ pub(super) async fn handle_session_goaway(
     timeout: u64,
 ) -> Result<bool> {
     let PipelineState {
-        url: _,
+        url,
         transport,
         cert,
         insecure,
@@ -290,6 +290,10 @@ pub(super) async fn handle_session_goaway(
         let last_locations = *last_received_locations
             .lock()
             .expect("last locations の lock が poison されていないこと");
+        // 別 origin へ移行するときは選択済みの認可トークンを送らない。
+        // 移行先 URL の cat_tokens を使う (credential の漏洩を避ける)。authInfo が無い
+        // track は空のままにする
+        let use_url_auth_tokens = !same_origin(url, &target.url);
         let request = MigrationRequest {
             url: target.url,
             transport: *transport,
@@ -297,11 +301,14 @@ pub(super) async fn handle_session_goaway(
             insecure: *insecure,
             multipath: multipath.clone(),
             plan: {
-                let (plan, resolve_as_ended) = plan_for_migration(
+                let (mut plan, resolve_as_ended) = plan_for_migration(
                     resubscribe_plan,
                     permanently_ended_tracks,
                     publish_done_pending,
                 );
+                if use_url_auth_tokens {
+                    plan.use_url_auth_tokens();
+                }
                 for (request_id, kind) in resolve_as_ended {
                     // 移行開始時点で恒久終了扱いに切り替える
                     // (cleanup 完了を待たずに plan から外す)
@@ -367,6 +374,7 @@ pub(super) async fn dispatch_subscribe_migration(
         ..
     } = *context;
     let PipelineState {
+        url,
         transport,
         cert,
         insecure,
@@ -404,13 +412,19 @@ pub(super) async fn dispatch_subscribe_migration(
         insecure: *insecure,
         multipath: multipath.clone(),
     };
+    // 別 origin へ移行するときは選択済みの認可トークンを送らない。authInfo が無い track は
+    // 空のままにする
+    let mut plan = resubscribe_plan.clone();
+    if !same_origin(url, &target.url) {
+        plan.use_url_auth_tokens();
+    }
     dispatch_side_session_command(
         &mut side_session_runtime,
         target.url.clone(),
         SideSessionCommand::Reissue {
             kind,
             old_request_id: request_id,
-            plan: Box::new(resubscribe_plan.clone()),
+            plan: Box::new(plan),
             last_locations,
             deadline,
         },
@@ -784,7 +798,7 @@ pub(super) async fn handle_goaway_fetch(
         new_session_url,
     } = context;
     let PipelineState {
-        url: _,
+        url,
         transport,
         cert,
         insecure,
@@ -808,12 +822,17 @@ pub(super) async fn handle_goaway_fetch(
         );
         return Ok(false);
     }
-    let Some(fetch_request) = fetch_requests.get(&request_id).cloned() else {
+    let Some(mut fetch_request) = fetch_requests.get(&request_id).cloned() else {
         // `goaway_request_target` が存在を確認して
         // いるため到達しない
         return Ok(false);
     };
     if new_session_url {
+        // 別 origin へ移行するときは選択済みの認可トークンを送らない。authInfo が無い track は
+        // 空のままにする
+        if !same_origin(url, &target.url) {
+            fetch_request.target.use_url_auth_tokens();
+        }
         tracing::info!(
             "Requesting a FETCH migration to a new session: request_id={request_id}, timeout={timeout}ms, local_default={}",
             deadline.uses_local_default(),
@@ -2262,9 +2281,16 @@ pub(super) fn apply_migrated_session_state(
         catalog_request_id,
         catalog_alias,
         catalog_compression,
+        resubscribe_plan,
         wt_session_state_rx,
         ..
     } = state;
+    // 別 origin へ移行したあとは、その session で起きた request stream GOAWAY や
+    // 連鎖移行でも旧 origin の選択済みトークンを送らないよう、再購読 plan を
+    // 移行先 URL の cat_tokens を使う指定へ更新する (authInfo が無い track は空のまま)
+    if !same_origin(url, &new_url) {
+        resubscribe_plan.use_url_auth_tokens();
+    }
     *url = new_url;
     *current_recv_acceptor = recv_acceptor;
     *current_data_plane = data_plane;

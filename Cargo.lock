@@ -1072,6 +1072,7 @@ dependencies = [
 name = "pbt"
 version = "0.0.0"
 dependencies = [
+ "base64ct",
  "happy-eyeballs",
  "moq-cenc",
  "noprop",

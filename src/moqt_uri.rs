@@ -12,7 +12,6 @@ use alloc::{
     vec::Vec,
 };
 
-use base64ct::{Base64, Base64Unpadded, Base64Url, Base64UrlUnpadded, Encoding};
 use hashbrown::HashSet;
 
 use crate::message::common::TrackNamespace;
@@ -534,7 +533,7 @@ fn parse_cat_tokens(msf: &MsfFragment) -> Result<Vec<Vec<u8>>, MoqtUriError> {
     // `HashSet` で O(1) にする。返す順序は出現順を保つため Vec にも積む
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     for text in msf.cat_tokens() {
-        let token = decode_cat_token(text)?;
+        let token = crate::msf::uri::decode_cat_token(text).ok_or(MoqtUriError::InvalidCatToken)?;
         // draft-ietf-moq-transport-23 §8.9 (Authorization Token Compression):
         // alias 解決後の (Token Type, Token Value) の重複は送れないため、同一トークンは畳む
         if seen.insert(token.clone()) {
@@ -542,68 +541,6 @@ fn parse_cat_tokens(msf: &MsfFragment) -> Result<Vec<Vec<u8>>, MoqtUriError> {
         }
     }
     Ok(tokens)
-}
-
-/// `cat` パラメータの値を認可トークンのバイト列へデコードする
-///
-/// draft-ietf-moq-msf-02 §11.1.1 (Reserved fragment parameters) は `cat` を
-/// "A base64 encoded C4M token" と定める。RFC 4648 は §4 の Base64 と §5 の
-/// base64url を定義しており、draft-ietf-moq-c4m-02 §2 / §5 はどちらを使うかを指定しないため、
-/// 両方とパディングの有無を受理する (library の `CatToken::decode` が URL 埋め込みの
-/// Base64 を扱う規則と同じである)。
-///
-/// # Errors
-///
-/// - Base64 としてデコードできない / デコード結果が空: `invalid cat parameter`
-///
-/// エラーメッセージには入力の実値を含めない (認可トークンそのものであるため)。
-fn decode_cat_token(text: &str) -> Result<Vec<u8>, MoqtUriError> {
-    // RFC 3986 §2.1 (Percent-Encoding): MSF のパラメータ列は library が生の文字列で
-    // 返すため、Base64 アルファベット外の `%XX` をここでデータバイトへ戻す。
-    // Base64 のテキストは ASCII のみのため、UTF-8 でなければ Base64 として不正である。
-    let decoded_text =
-        String::from_utf8(percent_decode(text)).map_err(|_| MoqtUriError::InvalidCatToken)?;
-    for bytes in [
-        Base64UrlUnpadded::decode_vec(&decoded_text),
-        Base64Url::decode_vec(&decoded_text),
-        Base64::decode_vec(&decoded_text),
-        Base64Unpadded::decode_vec(&decoded_text),
-    ] {
-        if let Ok(token) = bytes
-            && !token.is_empty()
-        {
-            return Ok(token);
-        }
-    }
-    Err(MoqtUriError::InvalidCatToken)
-}
-
-/// RFC 3986 §2.1 (Percent-Encoding) の `%XX` をデータバイトへデコードする
-///
-/// 入力は [`parse_msf_fragment`] が `pct-encoded` (`%` HEXDIG HEXDIG) として検証済みで
-/// あるため、`%` の後は必ず hex 2 桁である。hex は大文字小文字を区別しない。
-fn percent_decode(value: &str) -> Vec<u8> {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            decoded.push((hex_digit(bytes[i + 1]) << 4) | hex_digit(bytes[i + 2]));
-            i += 3;
-        } else {
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-    }
-    decoded
-}
-
-/// 1 文字の hex を値へ変換する
-fn hex_digit(byte: u8) -> u8 {
-    // parse_msf_fragment が `pct-encoded` の hex 2 桁を検証済みのため必ず成功する
-    (byte as char)
-        .to_digit(16)
-        .expect("hex digit validated by parse_msf_fragment") as u8
 }
 
 /// authority と path を分離する
@@ -1875,8 +1812,8 @@ mod tests {
             .to_string();
         assert!(!err.contains("catSECRET"), "要素を含めないこと: {err}");
 
-        let err = decode_cat_token("SECRET!")
-            .expect_err("Base64 でない値はエラーになること")
+        let err = parse_url("moqt://relay.example/live#msf:ns--catalog&cat=SECRET!")
+            .expect_err("Base64 でない cat はエラーになること")
             .to_string();
         assert!(!err.contains("SECRET"), "トークンを含めないこと: {err}");
     }

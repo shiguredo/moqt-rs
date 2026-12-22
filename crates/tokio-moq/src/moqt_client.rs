@@ -1307,9 +1307,14 @@ impl DataPlaneHandle {
 pub struct MoqtClient {
     /// URL の MSF fragment (`#msf:...&cat=...`) から取り出した認可トークン
     ///
-    /// PUBLISH / PUBLISH_NAMESPACE / SUBSCRIBE / FETCH / REQUEST_UPDATE には
-    /// [`with_auth_parameters`] がこの一覧をすべて載せる。SETUP に載せる分はここではなく、`establish_*` の
-    /// `cat_tokens` 引数から `shiguredo_moqt::parameter::build_client_setup_options` が別に組み立てる。
+    /// 既存 API の PUBLISH / PUBLISH_NAMESPACE / SUBSCRIBE / FETCH / REQUEST_UPDATE には
+    /// [`with_auth_parameters`] がこの一覧をすべて載せる。明示トークン API
+    /// (`subscribe_track_with_parameters_and_auth_tokens` /
+    /// `fetch_with_parameters_and_auth_tokens` /
+    /// `send_request_update_with_parameters_and_auth_tokens`) はこの一覧を使わず、
+    /// 呼び出し側が指定したトークンだけを載せる。SETUP に載せる分はここではなく、
+    /// `establish_*` の `cat_tokens` 引数から
+    /// `shiguredo_moqt::parameter::build_client_setup_options` が別に組み立てる。
     auth_tokens: Vec<AuthorizationToken>,
     /// `tick` / `tick_now` の時刻起点
     ///
@@ -1806,12 +1811,13 @@ fn authorization_parameter(token: &AuthorizationToken) -> MessageParameter {
 /// SUBSCRIBE / SUBSCRIBE_NAMESPACE / FETCH / REQUEST_UPDATE) へ MUST 付与する。
 /// SETUP に載せていても免除されない。
 ///
-/// 本 client (`MoqtClient`) は catalog を解析しないため、送信時点で track とトークンの
-/// 対応を決められない (end subscriber は catalog を解析して認可要件を知る。
+/// 本 client (`MoqtClient`) は catalog を解析しないため、既定 API では送信時点で track と
+/// トークンの対応を決められない (end subscriber は catalog を解析して認可要件を知る。
 /// draft-ietf-moq-msf-02 §11.5.1 (Authorization)。authInfo の解釈は §5.2.42、
 /// URI fragment からのトークン配送は §5.2.43)。C4M の `moqt` クレームでアクションごとに
 /// 選別すると、クレームをデコードできないトークンや対象のアクションを認可しないトークンが
-/// 落ちて MUST の付与漏れになるため、保持しているトークンをすべて載せる。
+/// 落ちて MUST の付与漏れになるため、既定 API では保持している URL トークンをすべて載せる。
+/// track ごとのトークンを呼び出し側が選ぶ場合は、明示トークン API にそのトークンを渡す。
 ///
 /// 複数のトークンを提示したときに relay がどう評価するかは一次資料に規定が無く実装依存で
 /// ある。draft-ietf-moq-c4m-02 §8.2.1 (CAT Token Type) は relay にトークン検証を課し、
@@ -1823,8 +1829,11 @@ fn authorization_parameter(token: &AuthorizationToken) -> MessageParameter {
 ///
 /// PUBLISH (`publish_track` / `publish_track_with_parameters` / `send_publish_track`) /
 /// PUBLISH_NAMESPACE (`publish_namespace`) / SUBSCRIBE (`subscribe_track_inner`) /
-/// FETCH (`fetch`) / REQUEST_UPDATE (`send_request_update`) は本関数の単一経路で
-/// トークンを付与する。
+/// FETCH (`fetch_inner`) / REQUEST_UPDATE (`send_request_update_inner`) は本関数の
+/// 単一経路でトークンを付与する。明示トークン API
+/// (`subscribe_track_with_parameters_and_auth_tokens` /
+/// `fetch_with_parameters_and_auth_tokens` /
+/// `send_request_update_with_parameters_and_auth_tokens`) も本関数を通る。
 /// 送信経路を追加するときも本関数を通すこと。なお SETUP は `establish_*` の `cat_tokens`
 /// 引数から `shiguredo_moqt::parameter::build_client_setup_options` が option として組み立てる別経路である。
 fn with_auth_parameters(
@@ -1861,8 +1870,9 @@ impl MoqtClient {
     /// (draft-ietf-moq-transport-23 §6.2 (Session establishment) / §6.3 (Session initialization))
     ///
     /// `cat_tokens` は URL の MSF fragment から取り出した C4M 認可トークンで、
-    /// SETUP の AUTHORIZATION_TOKEN として送り、同じトークンを PUBLISH / PUBLISH_NAMESPACE /
-    /// SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても付与する。
+    /// SETUP の AUTHORIZATION_TOKEN として送り、既定 API では同じトークンを PUBLISH /
+    /// PUBLISH_NAMESPACE / SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても
+    /// 付与する。明示トークン API を使う要求には、呼び出し側が指定したトークンだけを付与する。
     ///
     /// `stop_sending_rx` は `crate::quic::connect` が返す peer の STOP_SENDING の観測で、
     /// 該当する送信ストリームの終端として扱う。QUIC の code space のコードがそのまま流れる。
@@ -2064,8 +2074,9 @@ impl MoqtClient {
     /// WebTransport 使用時は PATH (0x01) と AUTHORITY (0x05) を送信してはならない。
     ///
     /// `cat_tokens` は URL の MSF fragment から取り出した C4M 認可トークンで、
-    /// SETUP の AUTHORIZATION_TOKEN として送り、同じトークンを PUBLISH / PUBLISH_NAMESPACE /
-    /// SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても付与する。
+    /// SETUP の AUTHORIZATION_TOKEN として送り、既定 API では同じトークンを PUBLISH /
+    /// PUBLISH_NAMESPACE / SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても
+    /// 付与する。明示トークン API を使う要求には、呼び出し側が指定したトークンだけを付与する。
     ///
     /// 戻り値の [`StreamAcceptor`] は data stream を受信する側 (subscriber) が使う。
     /// peer 起動の request stream は MoqtClient 内部の受理タスクが受け取るため、
@@ -2186,8 +2197,9 @@ impl MoqtClient {
     /// WebTransport 使用時は PATH (0x01) と AUTHORITY (0x05) を送信してはならない。
     ///
     /// `cat_tokens` は URL の MSF fragment から取り出した C4M 認可トークンで、
-    /// SETUP の AUTHORIZATION_TOKEN として送り、同じトークンを PUBLISH / PUBLISH_NAMESPACE /
-    /// SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても付与する。
+    /// SETUP の AUTHORIZATION_TOKEN として送り、既定 API では同じトークンを PUBLISH /
+    /// PUBLISH_NAMESPACE / SUBSCRIBE / FETCH / REQUEST_UPDATE の AUTHORIZATION_TOKEN としても
+    /// 付与する。明示トークン API を使う要求には、呼び出し側が指定したトークンだけを付与する。
     ///
     /// 戻り値の [`StreamAcceptor`] は data stream を受信する側 (subscriber) が使う。
     /// peer 起動の request stream は MoqtClient 内部の受理タスクが受け取るため、
@@ -2634,7 +2646,7 @@ impl MoqtClient {
         namespace: TrackNamespace,
         track_name: Vec<u8>,
     ) -> Result<SubscribeResult> {
-        self.subscribe_track_inner(namespace, track_name, MessageParameters::new())
+        self.subscribe_track_inner(namespace, track_name, MessageParameters::new(), None)
             .await
     }
 
@@ -2649,7 +2661,33 @@ impl MoqtClient {
         track_name: Vec<u8>,
         parameters: MessageParameters,
     ) -> Result<SubscribeResult> {
-        self.subscribe_track_inner(namespace, track_name, parameters)
+        self.subscribe_track_inner(namespace, track_name, parameters, None)
+            .await
+    }
+
+    /// 提示する認可トークンを指定してトラックを SUBSCRIBE する (subscriber 側)
+    ///
+    /// `tokens` を空にした場合は URL 由来の `cat_tokens` を自動付与しない。`tokens` を
+    /// 指定した場合は URL 由来の `cat_tokens` を自動付与せず、指定したトークンを追加する。
+    /// `parameters` に既に AUTHORIZATION_TOKEN が含まれる場合はそのまま残る。既存の
+    /// `subscribe_track` / `subscribe_track_with_parameters` は従来どおり URL 由来の
+    /// `cat_tokens` を使う。
+    /// track に紐づく認可トークンの提示は draft-ietf-moq-msf-02 §11.5.3 (Presenting
+    /// Authorization) に従う。draft 由来であり将来の改版で変わる可能性がある。
+    ///
+    /// # Errors
+    ///
+    /// Session が確立していない場合、peer の GOAWAY を受信済みの場合、パラメータが
+    /// SUBSCRIBE の規則に反する場合、peer の REQUEST_ERROR で拒否された場合に
+    /// [`TransportError`] になる。
+    pub async fn subscribe_track_with_parameters_and_auth_tokens(
+        &mut self,
+        namespace: TrackNamespace,
+        track_name: Vec<u8>,
+        parameters: MessageParameters,
+        tokens: &[AuthorizationToken],
+    ) -> Result<SubscribeResult> {
+        self.subscribe_track_inner(namespace, track_name, parameters, Some(tokens))
             .await
     }
 
@@ -2900,10 +2938,15 @@ impl MoqtClient {
         namespace: TrackNamespace,
         track_name: Vec<u8>,
         mut parameters: MessageParameters,
+        tokens: Option<&[AuthorizationToken]>,
     ) -> Result<SubscribeResult> {
         // C4M の AUTHORIZATION_TOKEN を追加する。呼び出し側が渡した LOCATION_FILTER などは
         // そのまま残す (draft-ietf-moq-transport-23 §9.19.2 (AUTHORIZATION TOKEN Parameter))
-        parameters = with_auth_parameters(parameters, &self.auth_tokens);
+        // `None` は URL 由来の `cat_tokens`、`Some(&[])` はトークン無しを表す
+        parameters = match tokens {
+            Some(tokens) => with_auth_parameters(parameters, tokens),
+            None => with_auth_parameters(parameters, &self.auth_tokens),
+        };
         // 呼び出し側が SUBSCRIBER_PRIORITY を指定していればそれを優先し、既定値は
         // 指定が無い場合だけ追加する (draft-ietf-moq-transport-23 §9.19.7)
         parameters = with_default_subscriber_priority(parameters);
@@ -2967,7 +3010,46 @@ impl MoqtClient {
         track_name: Vec<u8>,
         parameters: MessageParameters,
     ) -> Result<u64> {
-        let parameters = with_auth_parameters(parameters, &self.auth_tokens);
+        self.fetch_inner(namespace, track_name, parameters, None)
+            .await
+    }
+
+    /// 提示する認可トークンを指定して FETCH を発行する (subscriber 側)
+    ///
+    /// `tokens` を空にした場合は URL 由来の `cat_tokens` を自動付与しない。`tokens` を
+    /// 指定した場合は URL 由来の `cat_tokens` を自動付与せず、指定したトークンを追加する。
+    /// `parameters` に既に AUTHORIZATION_TOKEN が含まれる場合はそのまま残る。既存の
+    /// `fetch` は従来どおり URL 由来の `cat_tokens` を使う。
+    /// track に紐づく認可トークンの提示は draft-ietf-moq-msf-02 §11.5.3 (Presenting
+    /// Authorization) に従う。draft 由来であり将来の改版で変わる可能性がある。
+    ///
+    /// # Errors
+    ///
+    /// Session が確立していない場合、peer の GOAWAY を受信済みの場合、パラメータが
+    /// FETCH の規則に反する場合に [`TransportError`] になる。
+    pub async fn fetch_with_parameters_and_auth_tokens(
+        &mut self,
+        namespace: TrackNamespace,
+        track_name: Vec<u8>,
+        parameters: MessageParameters,
+        tokens: &[AuthorizationToken],
+    ) -> Result<u64> {
+        self.fetch_inner(namespace, track_name, parameters, Some(tokens))
+            .await
+    }
+
+    async fn fetch_inner(
+        &mut self,
+        namespace: TrackNamespace,
+        track_name: Vec<u8>,
+        parameters: MessageParameters,
+        tokens: Option<&[AuthorizationToken]>,
+    ) -> Result<u64> {
+        // `None` は URL 由来の `cat_tokens`、`Some(&[])` はトークン無しを表す
+        let parameters = match tokens {
+            Some(tokens) => with_auth_parameters(parameters, tokens),
+            None => with_auth_parameters(parameters, &self.auth_tokens),
+        };
         let request_id = {
             let mut session = lock_session(&self.session);
             session
@@ -3477,7 +3559,45 @@ impl MoqtClient {
         request_id: u64,
         parameters: MessageParameters,
     ) -> Result<()> {
-        let parameters = with_auth_parameters(parameters, &self.auth_tokens);
+        self.send_request_update_inner(request_id, parameters, None)
+            .await
+    }
+
+    /// 提示する認可トークンを指定して REQUEST_UPDATE を送信する (subscriber 側)
+    ///
+    /// `tokens` を空にした場合は URL 由来の `cat_tokens` を自動付与しない。`tokens` を
+    /// 指定した場合は URL 由来の `cat_tokens` を自動付与せず、指定したトークンを追加する。
+    /// `parameters` に既に AUTHORIZATION_TOKEN が含まれる場合はそのまま残る。既存の
+    /// `send_request_update` は従来どおり URL 由来の `cat_tokens` を使う。
+    /// track に紐づく認可トークンの提示は draft-ietf-moq-msf-02 §11.5.3 (Presenting
+    /// Authorization) に従う。draft 由来であり将来の改版で変わる可能性がある。
+    ///
+    /// # Errors
+    ///
+    /// Session が確立していない場合、peer の GOAWAY を受信済みの場合、未知の request id を
+    /// 指定した場合、更新回数が上限に達した場合、パラメータが REQUEST_UPDATE の規則に
+    /// 反する場合に [`TransportError`] になる。
+    pub async fn send_request_update_with_parameters_and_auth_tokens(
+        &mut self,
+        request_id: u64,
+        parameters: MessageParameters,
+        tokens: &[AuthorizationToken],
+    ) -> Result<()> {
+        self.send_request_update_inner(request_id, parameters, Some(tokens))
+            .await
+    }
+
+    async fn send_request_update_inner(
+        &mut self,
+        request_id: u64,
+        parameters: MessageParameters,
+        tokens: Option<&[AuthorizationToken]>,
+    ) -> Result<()> {
+        // `None` は URL 由来の `cat_tokens`、`Some(&[])` はトークン無しを表す
+        let parameters = match tokens {
+            Some(tokens) => with_auth_parameters(parameters, tokens),
+            None => with_auth_parameters(parameters, &self.auth_tokens),
+        };
         {
             let mut session = lock_session(&self.session);
             session

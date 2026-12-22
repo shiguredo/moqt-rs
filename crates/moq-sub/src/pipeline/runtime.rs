@@ -462,7 +462,8 @@ pub(super) enum VideoSubscribeOutcome {
         /// SUBSCRIBE_OK の Track Property 0x0D で運ばれた LOC の Video Config
         track_video_config: Option<Vec<u8>>,
     },
-    /// Track Property からの初期化に失敗したため購読をキャンセルした
+    /// Track Property からの初期化に失敗して購読をキャンセルした、または authInfo の
+    /// 認可トークンを解決できなかったため購読しなかった
     Unusable {
         /// 購読を試した track 名 (次の候補を選ぶときに除外する)
         track_name: String,
@@ -476,7 +477,8 @@ pub(super) enum AudioSubscribeOutcome {
         /// 音声のサンプルレートとチャンネル数
         params: (u32, u8),
     },
-    /// Track Property からの初期化に失敗したため購読をキャンセルした
+    /// Track Property からの初期化に失敗して購読をキャンセルした、または authInfo の
+    /// 認可トークンを解決できなかったため購読しなかった
     Unusable {
         /// 購読を試した track 名 (次の候補を選ぶときに除外する)
         track_name: String,
@@ -549,7 +551,8 @@ async fn cancel_unusable_subscription(
 ///
 /// cmaf の track-property の initRef を指す track は、SUBSCRIBE_OK の Track Property から
 /// CMAF Header を取得して保護を判定する。欠落・不正・保護判定で購読不可になった場合は
-/// 購読をキャンセルし、[`VideoSubscribeOutcome::Unusable`] を返す。
+/// 購読をキャンセルし、[`VideoSubscribeOutcome::Unusable`] を返す。authInfo の認可トークンを
+/// 解決できない場合も SUBSCRIBE を送らずに `Unusable` を返す。
 pub(super) async fn subscribe_video_track(
     context: SubscribeVideoContext<'_>,
 ) -> Result<VideoSubscribeOutcome> {
@@ -571,21 +574,38 @@ pub(super) async fn subscribe_video_track(
         recording_requested,
     } = context;
 
-    let (namespace, track_name, codec, deferred_init) = {
+    let (namespace, track_name, auth_tokens, codec, deferred_init) = {
         let Some(v) = video_info.as_ref() else {
             return Err(Error::Other("video_info is None".to_string()));
+        };
+        let auth_tokens = match v.auth_tokens.to_subscribe_auth(config.subscribe_tracks) {
+            Some(auth_tokens) => auth_tokens,
+            None => {
+                tracing::warn!(
+                    "Not subscribing to the video track {:?}: no usable authInfo token is available",
+                    v.track_name
+                );
+                return Ok(VideoSubscribeOutcome::Unusable {
+                    track_name: v.track_name.clone(),
+                });
+            }
         };
         (
             v.namespace.clone(),
             v.track_name.clone(),
+            auth_tokens,
             v.codec.clone(),
             v.deferred_init.clone(),
         )
     };
-    let video_sub = client
-        .subscribe_track_with_parameters(
-            namespace.clone(),
-            track_name.as_bytes().to_vec(),
+    let video_target = SubscribeTarget {
+        namespace: namespace.clone(),
+        track_name: track_name.as_bytes().to_vec(),
+        auth_tokens,
+    };
+    let video_sub = video_target
+        .subscribe(
+            client,
             // 起動時は前の session が無いため Location Filter を載せない
             with_rendezvous_timeout(
                 video_subscribe_parameters(None),
@@ -726,16 +746,15 @@ pub(super) async fn subscribe_video_track(
 
     // REQUEST_UPDATE で video subscription の subscriber priority を変更するサンプル
     //
-    // C4M 認可トークンは `MoqtClient::send_request_update` が付けるため、ここでは
-    // 指定しない (draft-ietf-moq-msf-02 §11.5.3)。SUBSCRIBE と同じトークンを
-    // REQUEST_UPDATE にも MUST 付与する。
+    // SUBSCRIBE と同じ認可トークンを REQUEST_UPDATE にも MUST 付与する
+    // (draft-ietf-moq-msf-02 §11.5.3)。`SubscribeTarget` の認可トークン指定に従う。
     let mut params = shiguredo_moqt::message_parameter::MessageParameters::new();
     params.push(shiguredo_moqt::message_parameter::MessageParameter {
         param_type: shiguredo_moqt::message_parameter::PARAM_SUBSCRIBER_PRIORITY,
         value: shiguredo_moqt::message_parameter::MessageParameterValue::Uint8(192),
     });
-    if let Err(e) = client
-        .send_request_update(video_sub.request_id, params)
+    if let Err(e) = video_target
+        .send_request_update(client, video_sub.request_id, params)
         .await
     {
         tracing::warn!("Failed to send REQUEST_UPDATE for video subscription: {e}");
@@ -746,15 +765,8 @@ pub(super) async fn subscribe_video_track(
     // キーフレームから復号を始められるようにする (draft-ietf-moq-transport-23 §3.5.1)。
     // 購読の優先度を変えたあとに発行する (§9.19.7 の SUBSCRIBER PRIORITY を
     // FETCH 応答にも効かせるため)
-    if let Some((request_id, request)) = fetch_recent_video_groups(
-        client,
-        &SubscribeTarget {
-            namespace,
-            track_name: track_name.as_bytes().to_vec(),
-        },
-        video_sub.largest_object,
-    )
-    .await
+    if let Some((request_id, request)) =
+        fetch_recent_video_groups(client, &video_target, video_sub.largest_object).await
     {
         lock_fetch_targets(fetch_targets).insert(request_id, FetchTarget::Video);
         fetch_requests.insert(request_id, request);
@@ -817,7 +829,8 @@ pub(super) struct SubscribeAudioContext<'a> {
 /// cmaf の track-property の initRef を指す track は、SUBSCRIBE_OK の Track Property
 /// (audio は AUDIO_CONFIG 0x0F) から CMAF Header を取得して保護を判定する。欠落・不正・
 /// 保護判定で購読不可になった場合は購読をキャンセルし、
-/// [`AudioSubscribeOutcome::Unusable`] を返す。
+/// [`AudioSubscribeOutcome::Unusable`] を返す。authInfo の認可トークンを解決できない場合も
+/// SUBSCRIBE を送らずに `Unusable` を返す。
 pub(super) async fn subscribe_audio_track(
     context: SubscribeAudioContext<'_>,
 ) -> Result<AudioSubscribeOutcome> {
@@ -834,23 +847,40 @@ pub(super) async fn subscribe_audio_track(
         audio_largest_object,
     } = context;
 
-    let (namespace, track_name, codec, samplerate, channel_config, deferred_init) = {
+    let (namespace, track_name, auth_tokens, codec, samplerate, channel_config, deferred_init) = {
         let Some(a) = audio_info.as_ref() else {
             return Err(Error::Other("audio_info is None".to_string()));
+        };
+        let auth_tokens = match a.auth_tokens.to_subscribe_auth(config.subscribe_tracks) {
+            Some(auth_tokens) => auth_tokens,
+            None => {
+                tracing::warn!(
+                    "Not subscribing to the audio track {:?}: no usable authInfo token is available",
+                    a.track_name
+                );
+                return Ok(AudioSubscribeOutcome::Unusable {
+                    track_name: a.track_name.clone(),
+                });
+            }
         };
         (
             a.namespace.clone(),
             a.track_name.clone(),
+            auth_tokens,
             a.codec.clone(),
             a.samplerate,
             a.channel_config.clone(),
             a.deferred_init.clone(),
         )
     };
-    let audio_sub = client
-        .subscribe_track_with_parameters(
-            namespace,
-            track_name.as_bytes().to_vec(),
+    let audio_target = SubscribeTarget {
+        namespace,
+        track_name: track_name.as_bytes().to_vec(),
+        auth_tokens,
+    };
+    let audio_sub = audio_target
+        .subscribe(
+            client,
             // 起動時は前の session が無く、パイプラインが載せるパラメータは無い
             with_rendezvous_timeout(
                 audio_subscribe_parameters(None),
@@ -2184,10 +2214,24 @@ async fn subscribe_sap_timeline_track(context: SubscribeSapTimelineContext<'_>) 
         alias,
         state,
     } = context;
-    let sub = match client
-        .subscribe_track_with_parameters(
-            info.namespace.clone(),
-            info.track_name.as_bytes().to_vec(),
+    let auth_tokens = match info.auth_tokens.to_subscribe_auth(config.subscribe_tracks) {
+        Some(auth_tokens) => auth_tokens,
+        None => {
+            tracing::warn!(
+                "Not subscribing to the SAP type timeline track {:?}: no usable authInfo token is available",
+                info.track_name
+            );
+            return false;
+        }
+    };
+    let sap_target = SubscribeTarget {
+        namespace: info.namespace.clone(),
+        track_name: info.track_name.as_bytes().to_vec(),
+        auth_tokens,
+    };
+    let sub = match sap_target
+        .subscribe(
+            client,
             with_rendezvous_timeout(
                 audio_subscribe_parameters(None),
                 config.rendezvous_timeout_ms,
@@ -2375,7 +2419,7 @@ pub(super) async fn subscribe_media_tracks(
     }
     if !session.subscribe_video && !session.subscribe_audio {
         return Err(Error::Other(
-            "no usable tracks found in catalog (expected av01/avc1/hvc1/hev1/opus/mp4a)"
+            "no usable tracks found in catalog (no supported codec or no usable authInfo token)"
                 .to_string(),
         ));
     }
@@ -2393,7 +2437,7 @@ pub(super) async fn subscribe_media_tracks(
             .store(session.subscribe_video, Ordering::Relaxed);
         if !session.subscribe_video && session.subscribe_audio {
             tracing::info!(
-                "Subscribing to the audio track only after rejecting the video track initialization; the audio playout uses the audio-only arrival delay floor"
+                "Subscribing to the audio track only after the video track was not selected (unsupported codec, initialization failure, or unusable authInfo); the audio playout uses the audio-only arrival delay floor"
             );
         }
     }
@@ -2603,8 +2647,7 @@ pub(super) async fn complete_subscribe_tracks_media(
         }
         if !session.subscribe_video && !session.subscribe_audio {
             return Err(Error::Other(
-                "no usable tracks found in catalog (expected av01/avc1/hvc1/hev1/opus/mp4a)"
-                    .to_string(),
+                "no usable tracks found in catalog (no supported codec)".to_string(),
             ));
         }
         let track_video_config = media.fallback_video_track_config.take();
@@ -2911,8 +2954,7 @@ pub(super) async fn complete_subscribe_tracks_media(
     }
     if !session.subscribe_video && !session.subscribe_audio {
         return Err(Error::Other(
-            "no usable tracks found in catalog (expected av01/avc1/hvc1/hev1/opus/mp4a)"
-                .to_string(),
+            "no usable tracks found in catalog (no supported codec)".to_string(),
         ));
     }
     rebuild_media_track_setups(session, media, playback, track_video_config);
@@ -3343,6 +3385,9 @@ pub(super) fn prepare_catalog_subscription(
     // 届く Object から同じ `MsfCatalogReceiver` が再び更新される。catalog が PUBLISH_DONE で
     // 恒久終了した場合は catalog_namespace を `None` にして張り直さない
     // (`permanently_ended_tracks` は本時点では空のため初期は購読を継続する)
+    // 通常の per-track 経路では `authInfo` が利用不可の track は購読前に除外されるため、
+    // ここで `to_subscribe_auth` が `None` を返すのは不変条件違反だが、その track は
+    // 移行計画から外す。`--subscribe-tracks` モードは常に `UrlTokens` を返す。
     let resubscribe_plan = ResubscribePlan {
         catalog_namespace: Some(session.catalog_namespace_for_migration.clone()),
         // `subscribe_video` / `subscribe_audio` は catalog から得た track がある場合だけ真に
@@ -3351,21 +3396,36 @@ pub(super) fn prepare_catalog_subscription(
             .video_info
             .as_ref()
             .filter(|_| session.subscribe_video)
-            .map(|info| SubscribeTarget {
-                namespace: info.namespace.clone(),
-                track_name: info.track_name.as_bytes().to_vec(),
+            .and_then(|info| {
+                info.auth_tokens
+                    .to_subscribe_auth(config.subscribe_tracks)
+                    .map(|auth_tokens| SubscribeTarget {
+                        namespace: info.namespace.clone(),
+                        track_name: info.track_name.as_bytes().to_vec(),
+                        auth_tokens,
+                    })
             }),
         audio: session
             .audio_info
             .as_ref()
             .filter(|_| session.subscribe_audio)
-            .map(|info| SubscribeTarget {
-                namespace: info.namespace.clone(),
-                track_name: info.track_name.as_bytes().to_vec(),
+            .and_then(|info| {
+                info.auth_tokens
+                    .to_subscribe_auth(config.subscribe_tracks)
+                    .map(|auth_tokens| SubscribeTarget {
+                        namespace: info.namespace.clone(),
+                        track_name: info.track_name.as_bytes().to_vec(),
+                        auth_tokens,
+                    })
             }),
-        sap_timeline: session.sap_timeline.as_ref().map(|info| SubscribeTarget {
-            namespace: info.namespace.clone(),
-            track_name: info.track_name.as_bytes().to_vec(),
+        sap_timeline: session.sap_timeline.as_ref().and_then(|info| {
+            info.auth_tokens
+                .to_subscribe_auth(config.subscribe_tracks)
+                .map(|auth_tokens| SubscribeTarget {
+                    namespace: info.namespace.clone(),
+                    track_name: info.track_name.as_bytes().to_vec(),
+                    auth_tokens,
+                })
         }),
         rendezvous_timeout_ms: config.rendezvous_timeout_ms,
     };
