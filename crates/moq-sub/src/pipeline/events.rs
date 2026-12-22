@@ -1750,6 +1750,10 @@ pub(super) async fn handle_incoming_request_update(
     // REQUEST_UPDATE を送れない)、session 層の検証を通った更新は
     // 購読状態へ反映済みである。
     tracing::info!("Received REQUEST_UPDATE: request_id={}", update.request_id);
+    if update.is_acknowledged() {
+        // 同期待機中にクライアントが応答済みの更新へ、応答を重ねない。
+        return Ok(false);
+    }
     if let Err(e) = client.send_request_ok(update.request_id).await {
         tracing::warn!(
             "Failed to send REQUEST_OK for request {}: {e}",

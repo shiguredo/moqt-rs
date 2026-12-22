@@ -5965,6 +5965,77 @@ async fn publish_all_tracks_waits_for_publish_ok_before_namespace() {
     .await;
 }
 
+/// PUBLISH_NAMESPACE の応答待ちの間に REQUEST_UPDATE へ応答すること
+///
+/// relay は PUBLISH を受理すると、その購読を更新する REQUEST_UPDATE を送ることがある。
+/// relay が REQUEST_UPDATE の応答を待ってから PUBLISH_NAMESPACE を受理する場合でも、
+/// 起動が止まらないことを確かめる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_all_tracks_acks_request_update_while_waiting_for_namespace() {
+    run_with_timeout(async {
+        let mut server = start_peer_server().await;
+        let url = format!("moqt://{}", server.local_addr());
+        let config = peer_config_for_url(&url, &["--no-audio"]);
+        let (mut peer, mut client) = connect_client(&mut server, &config).await;
+        configure_publisher_session(&mut client);
+        let namespace = config.namespace.clone();
+
+        let peer_task = async {
+            let (video_request_id, _) = accept_publish(&mut peer).await;
+            let update_request_id = peer
+                .next_request_id()
+                .expect("REQUEST_UPDATE の Request ID を採番できること");
+            wait_for(peer.send_accepted_request_message(
+                video_request_id,
+                ControlMessage::RequestUpdate(RequestUpdate {
+                    request_id: update_request_id,
+                    parameters: MessageParameters::new(),
+                }),
+            ))
+            .await
+            .expect("REQUEST_UPDATE を送れること");
+
+            let (catalog_request_id, _) = accept_publish(&mut peer).await;
+            let message = wait_for(peer.recv_request_start())
+                .await
+                .expect("request stream を受理できること");
+            let ControlMessage::PublishNamespace(publish) = message else {
+                panic!("PUBLISH_NAMESPACE として受理されること: {message:?}");
+            };
+            let namespace_request_id = publish.request_id;
+
+            // relay が REQUEST_UPDATE の応答を待ってから PUBLISH_NAMESPACE を受理する状況を作る
+            match wait_for(peer.recv_request_stream_message(video_request_id))
+                .await
+                .expect("REQUEST_UPDATE の応答を読めること")
+            {
+                RequestStreamRead::Message(ControlMessage::RequestOk(_)) => {}
+                other => panic!("REQUEST_UPDATE が REQUEST_OK で受理されること: {other:?}"),
+            }
+            wait_for(peer.send_request_ok(namespace_request_id))
+                .await
+                .expect("PUBLISH_NAMESPACE に REQUEST_OK を返せること");
+            (
+                peer,
+                (video_request_id, catalog_request_id, namespace_request_id),
+            )
+        };
+
+        let (published, (peer, (video_request_id, catalog_request_id, namespace_request_id))) =
+            tokio::join!(
+                publish_all_tracks(&mut client, &config, &namespace),
+                peer_task
+            );
+        let _peer = peer;
+        let published = published.expect("すべての PUBLISH と PUBLISH_NAMESPACE が成立すること");
+        assert_eq!(published.video, Some(video_request_id));
+        assert_eq!(published.audio, None);
+        assert_eq!(published.catalog, catalog_request_id);
+        assert_eq!(published.namespace, Some(namespace_request_id));
+    })
+    .await;
+}
+
 /// PUBLISH_NAMESPACE に SETUP と同じ AUTHORIZATION_TOKEN が付与されること
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn establish_publisher_session_announces_namespace_with_authorization_token() {

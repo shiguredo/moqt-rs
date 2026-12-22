@@ -525,20 +525,21 @@ pub(super) async fn handle_publisher_update_event(
         &update.parameters,
         *context.started_video_group_id,
     );
-    match context.client.send_request_ok(update.request_id).await {
-        Ok(()) => {
-            // 購読が成立している要求だけを受け付ける
-            if let Some(next_group_id) = new_group_request {
-                context.gop_tracker.request_new_group();
-                tracing::info!("Received NEW_GROUP_REQUEST: next_group_id={next_group_id}");
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                "Failed to send REQUEST_OK for request {}: {e}",
-                update.request_id
-            );
-        }
+    // 同期待機中にクライアントが応答済みの更新は、応答を重ねない。
+    // 未応答の更新はここで応答し、session 層に更新内容を適用させる。
+    if !update.is_acknowledged()
+        && let Err(e) = context.client.send_request_ok(update.request_id).await
+    {
+        tracing::warn!(
+            "Failed to send REQUEST_OK for request {}: {e}",
+            update.request_id
+        );
+        return Ok(false);
+    }
+    // 購読が成立している要求だけを受け付ける
+    if let Some(next_group_id) = new_group_request {
+        context.gop_tracker.request_new_group();
+        tracing::info!("Received NEW_GROUP_REQUEST: next_group_id={next_group_id}");
     }
     Ok(false)
 }

@@ -185,6 +185,10 @@ pub struct IncomingRequest {
 /// パラメータの検証 (scope / Range Filter / PAUSED 値域) は session 層が受信時に
 /// 済ませており、ここに来た更新は購読状態へ反映済みである。
 ///
+/// [`MoqtClient::set_acknowledge_request_updates_while_waiting`] を有効にしたクライアントでは、
+/// 同期待機中に届いた更新へクライアント自身が REQUEST_OK を返す。その場合は
+/// [`IncomingRequestUpdate::is_acknowledged`] が `true` になるため、アプリは応答を重ねないこと。
+///
 /// draft-ietf-moq-transport-23 §9.19.19 (NEW GROUP REQUEST Parameter): Track が
 /// `DYNAMIC_GROUPS=1` を告知していなくても NEW_GROUP_REQUEST はここに届く。動的 Group に
 /// 対応しない original publisher は同節の "it ignores the parameter" に従うため、対応しない
@@ -195,6 +199,18 @@ pub struct IncomingRequestUpdate {
     pub request_id: u64,
     /// 受信したパラメータ (購読の累積パラメータ)
     pub parameters: MessageParameters,
+    /// 同期待機中にクライアントが既に REQUEST_OK で応答したかどうか
+    acknowledged: bool,
+}
+
+impl IncomingRequestUpdate {
+    /// この更新が既に REQUEST_OK で応答済みかどうかを返す
+    ///
+    /// `true` の場合は [`MoqtClient::send_request_ok`] を再度呼ばないこと。
+    /// NEW_GROUP_REQUEST などの副作用の処理は引き続き行う。
+    pub fn is_acknowledged(&self) -> bool {
+        self.acknowledged
+    }
 }
 
 /// [`MoqtClient::next_event`] が返すイベント
@@ -1310,6 +1326,8 @@ pub struct MoqtClient {
     data_plane: DataPlaneHandle,
     /// 処理開始時に所有権を移す間を除いて、常にドライバーか実行中の処理を保持する。
     driver: Option<DriverSlot>,
+    /// 同期待機中に届いた REQUEST_UPDATE へクライアントが REQUEST_OK を返すかどうか
+    acknowledge_request_updates_while_waiting: bool,
 }
 
 /// アプリが待機を中断しても、確定済み I/O を保持するスロット
@@ -2397,6 +2415,7 @@ impl MoqtClient {
             handle,
             data_plane,
             driver: Some(DriverSlot::Idle(driver)),
+            acknowledge_request_updates_while_waiting: false,
         })
     }
 
@@ -2763,6 +2782,36 @@ impl MoqtClient {
         self.drain_events().await
     }
 
+    /// 同期待機中に届いた REQUEST_UPDATE へ REQUEST_OK を返す
+    ///
+    /// `acknowledge_request_updates_while_waiting` が有効なときだけ動く。応答した更新は
+    /// `acknowledged` を立てて `incoming_updates` に残すため、アプリは待機完了後に
+    /// 同じ更新を受け取り、副作用だけを処理できる。応答の順序を保つため、
+    /// `incoming_updates` の先頭から未応答のものを順に処理する。
+    async fn acknowledge_pending_updates(&mut self) -> Result<()> {
+        if !self.acknowledge_request_updates_while_waiting {
+            return Ok(());
+        }
+        loop {
+            let next_request_id = self
+                .idle_driver()
+                .incoming_updates
+                .iter()
+                .find(|update| !update.acknowledged)
+                .map(|update| update.request_id);
+            let Some(request_id) = next_request_id else {
+                return Ok(());
+            };
+            self.send_request_ok(request_id).await?;
+            self.idle_driver()
+                .incoming_updates
+                .iter_mut()
+                .find(|update| !update.acknowledged && update.request_id == request_id)
+                .expect("the acknowledged update must still be queued")
+                .acknowledged = true;
+        }
+    }
+
     /// namespace 系 request の応答待ち
     ///
     /// `wait_subscription_resolved` と同じ待ち方で、Session の state が Established /
@@ -2771,6 +2820,7 @@ impl MoqtClient {
         loop {
             self.tick_now();
             self.drain_events().await?;
+            self.acknowledge_pending_updates().await?;
             let (established, terminated) = {
                 let session = lock_session(&self.session);
                 if session.state() != SessionState::Established {
@@ -2936,6 +2986,7 @@ impl MoqtClient {
             // 戻らなくなる。
             self.tick_now();
             self.drain_events().await?;
+            self.acknowledge_pending_updates().await?;
             {
                 let session = lock_session(&self.session);
                 if session.state() != SessionState::Established {
@@ -3463,6 +3514,17 @@ impl MoqtClient {
     pub fn set_control_message_timeout_ms(&mut self, timeout_ms: Option<u64>) {
         let mut session = lock_session(&self.session);
         session.set_control_message_timeout_ms(timeout_ms);
+    }
+
+    /// 同期待機中に届いた REQUEST_UPDATE へ REQUEST_OK を返すかどうかを設定する
+    ///
+    /// 有効にすると、[`Self::publish_track`] や [`Self::publish_namespace`] などの応答待ちの間に
+    /// 届いた REQUEST_UPDATE へ、待機を続けながら REQUEST_OK を返す。応答済みの更新は
+    /// 待機完了後に [`IncomingRequestUpdate::is_acknowledged`] が `true` のイベントとして
+    /// アプリへ届く。アプリはその場合に [`Self::send_request_ok`] を再度呼ばないこと。
+    /// 既定は無効。
+    pub fn set_acknowledge_request_updates_while_waiting(&mut self, enabled: bool) {
+        self.acknowledge_request_updates_while_waiting = enabled;
     }
 
     /// 指定 Request ID の subscription の Start Location を取得する
@@ -4335,6 +4397,7 @@ impl SessionDriver {
                     self.incoming_updates.push_back(IncomingRequestUpdate {
                         request_id,
                         parameters,
+                        acknowledged: false,
                     });
                 }
                 ev @ (SessionEvent::GoawayReceived { .. }

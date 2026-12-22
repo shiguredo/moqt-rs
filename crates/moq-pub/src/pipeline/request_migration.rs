@@ -915,7 +915,9 @@ pub(super) async fn run_request_migration(
                     request.url.authority,
                     update.request_id
                 );
-                if let Err(e) = client.send_request_ok(update.request_id).await {
+                if !update.is_acknowledged()
+                    && let Err(e) = client.send_request_ok(update.request_id).await
+                {
                     tracing::warn!(
                         "Failed to send REQUEST_OK on the request migration side session: authority={}, {e}",
                         request.url.authority

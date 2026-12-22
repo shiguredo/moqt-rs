@@ -2631,7 +2631,10 @@ pub(super) async fn complete_subscribe_tracks_media(
             ClientEvent::RequestUpdate(update) => {
                 // 起動待ちの間も REQUEST_UPDATE には必ず応答する MUST
                 // (draft-ietf-moq-transport-23 §9.5 (REQUEST_UPDATE))
-                if let Err(e) = session.client.send_request_ok(update.request_id).await {
+                // 同期待機中にクライアントが応答済みの更新には応答を重ねない。
+                if !update.is_acknowledged()
+                    && let Err(e) = session.client.send_request_ok(update.request_id).await
+                {
                     tracing::warn!(
                         "Failed to send REQUEST_OK for request {} at startup: {e}",
                         update.request_id

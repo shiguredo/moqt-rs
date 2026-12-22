@@ -76,6 +76,10 @@ pub(super) fn publisher_connect_params<'a>(
 pub(super) fn configure_publisher_session(client: &mut MoqtClient) {
     client.set_control_message_timeout_ms(Some(CONTROL_MESSAGE_TIMEOUT_MS));
     client.set_data_stream_timeout_ms(Some(DATA_STREAM_TIMEOUT_MS));
+    // 起動時は PUBLISH_NAMESPACE などの応答を待つ間に relay から REQUEST_UPDATE が届く。
+    // 応答を待たせたままにすると relay 側の処理が止まり、起動が完了しないことがある。
+    // 同期待機中もクライアント自身に REQUEST_OK を返させる。
+    client.set_acknowledge_request_updates_while_waiting(true);
 }
 
 /// 映像トラックの PUBLISH を発行し、request id を返す
