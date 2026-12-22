@@ -1,7 +1,7 @@
 # moq-sub が catalog の authInfo を参照して認可要件を判断しトークンを提示する
 
 - Created: 2026-12-22
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-22
 - Branch: develop (CODEBASE.md の規約により develop に直接コミットする)
 - Polished: 2026-12-22
 - Deps-Closed: 0539
@@ -36,6 +36,8 @@ moq-sub は現在 `authInfo` を参照せず、`MoqtClient` が URL の `cat_tok
 - catalog track の購読は、catalog 自体の `authInfo` を持たないため従来どおり URL の `cat_tokens` を使う。
 - 通常の per-track 購読経路で、control GOAWAY と request stream GOAWAY の移行で再発行する SUBSCRIBE / FETCH / REQUEST_UPDATE には、選択時に保持したトークンを使う。
   `VideoTrackInfo` / `AudioTrackInfo` / `SapTimelineInfo` と `SubscribeTarget` / `FetchRequestTarget` にトークンを保持し、再発行経路で新しい API を使う。
+  移行先が同一 origin の場合は選択時に保持したトークンを使い、別 origin の場合は credential の漏洩を避けるため選択済みトークンを送らず、移行先 URL の `cat_tokens` を使う。`authInfo` が無い track は移行先でもトークン無しのままにする。
+  別 origin への移行後は、その session の URL の `cat_tokens` を再発行に使う。
   移行先の新しい catalog の `authInfo` に基づく track の再選択は本 issue の範囲外とする。`--subscribe-tracks` モードのフォールバック経路の移行再発行は、既存 API と URL の `cat_tokens` を使う。
 - catalog の delta update で追加された track の購読は本 issue の範囲外とする。既存の track 選択と購読の経路を対象にする。
 - `docs/missing-features.md` の 6.4 を実装に合わせて更新し、移行先 catalog の `authInfo` 再評価を範囲外とする制約を 6.6 に追記する。
@@ -45,7 +47,7 @@ moq-sub は現在 `authInfo` を参照せず、`MoqtClient` が URL の `cat_tok
 - `--subscribe-tracks` モード全体。SUBSCRIBE_TRACKS と SUBSCRIBE_NAMESPACE への認可トークン付与に加え、`authInfo` に基づく track 選択、SAP Type timeline の選択と購読、フォールバック経路の per-track トークン提示、その移行再発行も本 issue の対象外とする。
   SUBSCRIBE_NAMESPACE は moq-sub が送らず、SUBSCRIBE_TRACKS は track 単位の要求ではないため、本 issue の per-track トークン選択の対象外とする。現状の挙動を変えない。
 - catalog の delta update で追加された track の購読と、その `authInfo` の再評価。
-- control GOAWAY / side session 移行後の新しい catalog の `authInfo` に基づく track の再選択。移行時の再発行には選択済みのトークンを使う。
+- control GOAWAY / side session 移行後の新しい catalog の `authInfo` に基づく track の再選択。移行時の再発行には、同一 origin なら選択済みのトークン、別 origin なら移行先 URL の `cat_tokens` を使う。`authInfo` が無い track は移行先でもトークン無しのままにする。
 
 ## 完了条件
 
@@ -57,7 +59,27 @@ moq-sub は現在 `authInfo` を参照せず、`MoqtClient` が URL の `cat_tok
 - 通常の per-track 購読経路で、SAP Type timeline track も `authInfo` を確認すること。
 - トークンを明示した要求には、URL 由来の `cat_tokens` が重複して付かないこと。
 - 既存の URL `cat_tokens` を使う API の挙動が変わらないこと。
-- 通常の per-track 購読経路で、control GOAWAY と request stream GOAWAY の移行後の再発行でも、選択済みのトークンが SUBSCRIBE / FETCH / REQUEST_UPDATE に付くこと。
+- 通常の per-track 購読経路で、control GOAWAY と request stream GOAWAY の移行後の再発行では、同一 origin なら選択済みのトークンが SUBSCRIBE / FETCH / REQUEST_UPDATE に付き、別 origin なら選択済みトークンを送らず移行先 URL の `cat_tokens` を使うこと。`authInfo` が無い track は移行先でもトークンを付けないこと。
 - `--subscribe-tracks` モード (track 選択、SUBSCRIBE_TRACKS、フォールバックの SUBSCRIBE / FETCH / REQUEST_UPDATE を含む) と SUBSCRIBE_NAMESPACE の既存挙動が変わらないこと。
 - `docs/missing-features.md` の 6.4 と 6.6 が実装と一致すること。
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` が通ること。
+
+## 解決方法
+
+- `MsfAuthInfo::cat_token_value` を追加し、`authInfo.cat` の `value_raw` を JSON 文字列として読み、URI の `cat` と同じ Base64 / base64url・パディング有無・percent-encoding の規則で CAT トークンのバイト列へデコードするようにした。復号処理は `decode_cat_token` を `msf::uri` へ移して共通化し、不正な percent-encoding で panic せず `None` を返すようにした。
+- moq-sub の通常の per-track 購読経路で、track 選択時に `authInfo` を確認するようにした。`TrackAuthTokens` で「`authInfo` が無い (空の明示トークン)」「利用可能なトークンがある」「利用可能なトークンが無い」を区別し、`cat` scheme のトークンを `AuthorizationToken` (Token Type CAT) として SUBSCRIBE / FETCH / REQUEST_UPDATE に提示する。利用可能なトークンが無い track は警告を出して次の候補へ進み、SAP Type timeline も同じ判定を行う。
+- `--subscribe-tracks` モードとそのフォールバック、SETUP、catalog 購読は既存 API と URL の `cat_tokens` を使う既存挙動を維持した。
+- `MoqtClient` に要求ごとの認可トークンを明示できる
+  `subscribe_track_with_parameters_and_auth_tokens` /
+  `fetch_with_parameters_and_auth_tokens` /
+  `send_request_update_with_parameters_and_auth_tokens` を追加した。明示トークン API では
+  URL の `cat_tokens` を自動付与せず、既存 API の挙動は変えない。
+- 移行と再発行では `SubscribeTarget` に認可トークンの指定を保持し、control GOAWAY /
+  request stream GOAWAY / side session の SUBSCRIBE / FETCH / REQUEST_UPDATE に使うように
+  した。同一 origin では選択済みトークンを使い、別 origin では credential の漏洩を避けるため
+  選択済みトークンを送らず移行先 URL の `cat_tokens` を使う。`authInfo` が無い track は移行先
+  でもトークン無しのままにし、移行成功時には `resubscribe_plan` を更新して後続の再発行や
+  連鎖移行で旧 origin のトークンを送らないようにした。
+- 移行先 catalog の `authInfo` に基づく track の再選択は範囲外とし、`docs/missing-features.md` の 6.4 と 6.6 に制約を記録した。`docs/msf.md`、README、issue の設計方針と完了条件も実装に合わせて更新した。
+- テスト: `authInfo.cat` の復号 (Base64 / base64url、パディング有無、percent-encoding、不正値) と PBT ラウンドトリップ、fuzz target、通常経路の video / audio / SAP timeline のトークン提示とスキップ、`authInfo` が無い track、`--subscribe-tracks` フォールバック、control GOAWAY の同一 origin / 別 origin、request stream GOAWAY、FETCH 再発行、移行先 catalog の変数置換との組み合わせを追加した。
+- `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、rustdoc、markdownlint、fuzz target の check が通ることを確認した。
