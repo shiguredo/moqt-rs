@@ -9,6 +9,7 @@
 //! 実 relay が必要なため、通常の `cargo test` では実行しない (`#[ignore]` を付けている)。
 //! `MOQT_E2E_URL` を設定したうえで `cargo test -p e2e-tests -- --ignored` を実行する。
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -18,6 +19,7 @@ use std::time::Instant;
 
 use moq_sub::{DecodedAudioFrame, DecodedVideoFrame};
 use shiguredo_moqt::loc::TimestampKind;
+use shiguredo_moqt::message::common::Location;
 use tokio_utils::ShutdownController;
 
 /// テスト中のログを有効にする
@@ -50,7 +52,7 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 /// SUBSCRIBE の応答待ちのまま残ったタスクは、client の control message timeout (30 秒)
 /// まで終わらないことがある。次の試行へ進めるよう、短い猶予で打ち切って中断する。
 const ATTEMPT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-/// 映像を受け取り続ける時間
+/// 映像や音声を受け取り続ける時間
 const STREAM_DURATION: Duration = Duration::from_secs(5);
 /// 受け取り続けたとみなす最小フレーム数 (30 fps の 1 秒分)
 const MIN_FRAMES: u64 = 30;
@@ -4599,6 +4601,146 @@ async fn publish_and_subscribe_fairplay_without_pssh_roundtrip() {
         pssh: ProtectedCmafPssh::None,
     })
     .await;
+}
+
+/// 購読者の参加や離脱のあとも音声が届き続けることを確認し、受信した Object の位置と PTS を返す
+///
+/// publisher と subscriber は同じ壁時計を使う。受信時刻ではなく capture 時刻で区切ることで、
+/// 別の subscriber の起動や停止を待つ間にチャネルに溜まった音声を数えないようにする。
+async fn collect_live_audio_objects(
+    subscriber: &Subscriber,
+    after_us: i64,
+    label: &str,
+) -> BTreeSet<(Location, i64)> {
+    let mut objects = BTreeSet::new();
+    let mut last_received = Instant::now();
+    let deadline = last_received + STREAM_DURATION;
+    loop {
+        // 2 つの subscriber を並行して観測できるよう、片方の受信待ちでブロックしない。
+        for frame in subscriber.audio_frames.try_iter() {
+            assert_eq!(
+                frame.timestamp_kind,
+                TimestampKind::WallClock,
+                "{label}: 音声に壁時計の Timestamp が載っていること"
+            );
+            if frame.pts_us <= after_us {
+                continue;
+            }
+            let location = frame.location.expect("音声 Object の位置が分かること");
+            if objects.insert((location, frame.pts_us)) {
+                last_received = Instant::now();
+            }
+        }
+        assert!(
+            !subscriber.task.is_finished(),
+            "{label}: 音声の受信中に subscriber が終了しないこと"
+        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        objects.len() as u64 >= MIN_AUDIO_FRAMES && last_received.elapsed() < LAST_FRAME_TIMEOUT,
+        "{label}: 新しい音声が継続して届くこと: 受信数={}, 最後の受信から {:?}",
+        objects.len(),
+        last_received.elapsed()
+    );
+    objects
+}
+
+/// 同じ音声を 2 つの subscriber に配信し、先に参加した側が離脱しても他方の受信が続くことを検証する
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_audio_fanout_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("audio-fanout");
+    let dir = WorkDir::new("audio-fanout");
+    let mut publisher = start_audio_publisher(&url, &transport, &namespace);
+
+    // 最初の音声を受信してから次の subscriber を起動し、配信中の track に途中参加させる。
+    let first = start_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &dir.path().join("first.mp4"),
+        &mut publisher,
+        TestTrack::Audio,
+        false,
+    )
+    .await;
+    let second = start_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &dir.path().join("second.mp4"),
+        &mut publisher,
+        TestTrack::Audio,
+        false,
+    )
+    .await;
+
+    // datagram は片方だけで欠落しうるため、全件の一致ではなく両方に届いた Object の数で判定する。
+    let joined_us = moq_sub::wall_clock_us();
+    let (first_objects, second_objects) = tokio::join!(
+        collect_live_audio_objects(&first, joined_us, "先に参加した側"),
+        collect_live_audio_objects(&second, joined_us, "途中参加した側"),
+    );
+    let common = first_objects.intersection(&second_objects).count();
+    assert!(
+        common as u64 >= MIN_AUDIO_FRAMES,
+        "両方に同じ音声 Object が届くこと: 共通={common}, 先発={}, 後発={}",
+        first_objects.len(),
+        second_objects.len()
+    );
+
+    // 片方の購読終了で、同じ track を購読しているもう片方への配信まで止まらないこと。
+    first.stop().await;
+    collect_live_audio_objects(&second, moq_sub::wall_clock_us(), "先発の離脱後").await;
+    second.stop().await;
+    publisher.stop().await;
+}
+
+/// 購読者がいなくなったあと、publisher を起動し直さずに同じ音声を再購読できることを検証する
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "MOQT_E2E_URL を設定したうえで --ignored を付けて実行する"]
+async fn publish_and_subscribe_audio_resubscribe_roundtrip() {
+    init_tracing();
+    let url = e2e_url();
+    let transport = e2e_transport();
+    let namespace = e2e_namespace("audio-resubscribe");
+    let dir = WorkDir::new("audio-resubscribe");
+    let mut publisher = start_audio_publisher(&url, &transport, &namespace);
+
+    // 唯一の subscriber が音声を受信し、停止を完了するまで次の接続を作らない。
+    let first = start_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &dir.path().join("first.mp4"),
+        &mut publisher,
+        TestTrack::Audio,
+        false,
+    )
+    .await;
+    first.stop().await;
+
+    // 同じ namespace で catalog から購読し直し、再購読後に収録した音声が届くことを確認する。
+    let second = start_subscriber(
+        &url,
+        &transport,
+        &namespace,
+        &dir.path().join("second.mp4"),
+        &mut publisher,
+        TestTrack::Audio,
+        false,
+    )
+    .await;
+    collect_live_audio_objects(&second, moq_sub::wall_clock_us(), "再購読後").await;
+    second.stop().await;
+    publisher.stop().await;
 }
 
 /// relay を介した datagram 音声の往復を検証する

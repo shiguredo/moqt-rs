@@ -1,7 +1,7 @@
 # GitHub Actions による E2E テスト
 #
 # - secrets.TEST_MOQT_URI に設定した relay に対し、moq-pub と moq-sub の lib API で
-#   publisher と subscriber のパイプラインを起動し、配信した映像が届くところまでを
+#   publisher と subscriber のパイプラインを起動し、配信した映像や音声が届くところまでを
 #   検証する (e2e-tests/tests/roundtrip.rs)
 # - 環境変数 (TEST_MOQT_URI / TEST_MOQT_TRANSPORT / TEST_MOQT_INSECURE) の詳細は
 #   e2e-tests/README.md を参照する
@@ -18,7 +18,7 @@
 # - docs/ や issues/ などだけを変更した push / pull_request では workflow を起動しない。
 #   実 relay を必要とする E2E テストを実行する意味がないため
 # - e2e-tests の fmt / clippy / relay を必要としないテストは secret の有無にかかわらず実行する。
-#   relay を必要とする 19 テストだけを TEST_MOQT_URI がある場合に --ignored で実行する。
+#   relay を必要とする 21 件のテストは TEST_MOQT_URI がある場合に --ignored で実行する。
 #   e2e-tests は crates 配下の clippy の対象外なので、ここで lint する
 
 name: E2E Test
