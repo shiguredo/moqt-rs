@@ -1158,6 +1158,8 @@ pub(super) struct SideSessionReissueState<'a> {
     pub(super) fetch_targets: &'a SharedFetchTargets,
     /// SAP Type timeline の受信状態 (Track Property の MSF_COMPRESSION 更新に使う)
     pub(super) sap_timeline_state: &'a std::sync::Arc<std::sync::Mutex<SapTimelineState>>,
+    /// 再発行した catalog 購読の MSF_COMPRESSION
+    pub(super) catalog_compression: &'a mut Option<MsfCompression>,
 }
 
 /// side session で 1 件の再発行要求を処理する
@@ -1219,6 +1221,20 @@ pub(super) async fn reissue_on_side_session(
             };
             // 再発行した購読の Track Alias は peer が決めるため、受信中の stream と以後の
             // data stream の両方で解決できるよう、この side session の表へ足す
+            if *kind == TrackKind::Catalog {
+                match catalog_track_compression(&reissued.subscription.track_properties) {
+                    Ok(compression) => *state.catalog_compression = compression,
+                    Err(e) => {
+                        // 未サポートの圧縮方式では catalog payload を処理してはならない
+                        // (draft-ietf-moq-msf-02 §12.1.1)。再発行を失敗として main loop へ返す
+                        let reason = format!(
+                            "failed to read MSF_COMPRESSION for the re-issued catalog subscription on the side session: {e}"
+                        );
+                        send_migration_failed(events, url, command, &reason).await;
+                        return true;
+                    }
+                }
+            }
             insert_track_subscription(state.track_map, reissued.subscription.track_alias, *kind);
             state
                 .subscription_requests
@@ -1344,6 +1360,9 @@ pub(super) async fn run_side_session(
     mut commands: tokio::sync::mpsc::Receiver<SideSessionCommand>,
 ) {
     let url = side_session_url_key(&request.url);
+    // catalog の変数置換には side session 自身の URL の fragment を使う。
+    // main loop の PipelineState.url は main session の URL のままである。
+    let catalog_fragment_text = catalog_fragment(&request.url);
     // ログには userinfo を除いた表示用の値を使う。`url` はイベントの照合に使うキーである
     let url_display = side_session_url_display(&url);
     let generation = shared.generation;
@@ -1409,12 +1428,14 @@ pub(super) async fn run_side_session(
     let fetch_targets: SharedFetchTargets =
         std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
     let sap_timeline_state = std::sync::Arc::clone(&shared.sap_timeline_state);
+    let mut catalog_compression: Option<MsfCompression> = None;
     let reissued = {
         let mut state = SideSessionReissueState {
             track_map: &mut track_map,
             subscription_requests: &mut subscription_requests,
             fetch_targets: &fetch_targets,
             sap_timeline_state: &sap_timeline_state,
+            catalog_compression: &mut catalog_compression,
         };
         reissue_on_side_session(&mut client, &events, &url, &request.initial, &mut state).await
     };
@@ -1534,7 +1555,8 @@ pub(super) async fn run_side_session(
                     last_received_locations: std::sync::Arc::clone(&shared.last_received_locations),
                     termination_tx: side_termination_tx.clone(),
                     catalog_tx: shared.catalog_tx.clone(),
-                    catalog_compression: None,
+                    catalog_compression,
+                    catalog_fragment: catalog_fragment_text.clone(),
                     pending_subgroups: std::sync::Arc::clone(&shared.pending_subgroups),
                     playback: shared.playback,
                     recorder: shared.recorder.clone(),
@@ -1573,6 +1595,7 @@ pub(super) async fn run_side_session(
                         subscription_requests: &mut subscription_requests,
                         fetch_targets: &fetch_targets,
                         sap_timeline_state: &sap_timeline_state,
+                        catalog_compression: &mut catalog_compression,
                     };
                     reissue_on_side_session(&mut client, &events, &url, &command, &mut state).await
                 };

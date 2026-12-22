@@ -13,8 +13,8 @@
   - deltaUpdate (operation object の配列：`op` = "add" / "remove" / "clone" / "update") / generatedAt (必須)。delta update は他の Root Catalog フィールド (`version` / `isComplete` / `contentProtections` / `tracks` / `publishTracks` / `initDataList`) を持たず、未知フィールドは無視する
   - Full / Delta の判別は `MsfCatalogDocument` が行う
   - Catalog の encode / decode は `MsfCompression` を引数に取る。`Gzip` のときだけ gzip 圧縮 / 展開し、`None` では magic byte があっても自動展開しない (§5.5 / §12.1.1)
-  - `msf::receiver::MsfCatalogObject::decode_with_compression` は、購読の Track Property から解決した `MsfCompression` を catalog Object のデコードへ渡す
-  - `msf::receiver::MsfCatalogObject::decode_with_object_properties` は、Track Property と Object Property の併用を §12.1 の MUST NOT として拒否する (`MalformedTrack`)
+  - `msf::receiver::MsfCatalogObject::decode_with_compression` は、呼び出し側が渡す `MsfCompression` と catalog を取得した URI の fragment を受け取り、圧縮展開の後に `msf::resolve_catalog_variables` で変数置換してから decode する
+  - `msf::receiver::MsfCatalogObject::decode_with_object_properties` は、Track Property と Object Property の併用を §12.1 の MUST NOT として拒否する (`MalformedTrack`)。fragment は `decode_with_compression` へ渡す
 - Delta 適用 (`MsfCatalog::apply_delta`)
   - clone の継承解決 (`MsfCloneTrack::into_track`) と add / remove / clone / update の順次適用
   - 途中で失敗した場合は適用済みの変更を逆順に巻き戻し、呼び出し前のカタログ (tracks / removedTracks / generatedAt) を保つ
@@ -557,6 +557,10 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 - カタログの変数置換 (`msf::resolve_catalog_variables`)
   - JSON の文字列リテラルの内側 (catalog field value) だけを置換する
   - 文字列の外、オブジェクトのキー、JSON エスケープの `\u0025` に現れる `%` は拒否する (§5.4.1)
+  - `MsfCatalogDocument::decode_with_variables` は圧縮展開の後に変数置換してから decode する
+  - moq-sub は `MsfCatalogObject::decode_with_object_properties` / `decode_with_compression` 経由で `decode_with_variables` を使い、その session の URL の fragment を渡す
+  - fragment は `#` 以降全体 (`msf:` を含む) を渡し、無い場合は空文字列を渡す。percent-decode は行わない
+  - 置換後の出力が展開後サイズと同じ 16 MiB の上限を超える場合は拒否する
 
 ## 未対応
 

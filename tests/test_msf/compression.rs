@@ -34,12 +34,13 @@ fn compression_values_roundtrip() {
     assert_eq!(MsfCompression::Gzip.value(), 1);
 }
 
-/// UnsupportedCompression はセッションを閉じないこと
+/// UnsupportedCompression はセッション終了コードを持たないこと
 ///
 /// draft-ietf-moq-msf-02 §12.1.1 / §12.1.2 は payload を処理しないことを求めるが、
-/// MOQT のセッション終了コードは規定しない。
+/// MOQT のセッション終了コードは規定しない。catalog の購読で未サポート値を受けた場合に
+/// 購読やセッションを終了するかは購読側のアプリケーションが決める。
 #[test]
-fn unsupported_compression_does_not_terminate_the_session() {
+fn unsupported_compression_has_no_session_termination_code() {
     let error = MessageError::UnsupportedCompression(2);
     assert_eq!(error.session_termination_code(), None);
     assert_eq!(error.data_plane_session_termination_code(), None);

@@ -399,6 +399,53 @@ fn side_session_url_key_identifies_the_connection_target() {
     );
 }
 
+/// catalog の変数置換に渡す fragment 文字列を組み立てること
+#[test]
+fn catalog_fragment_reconstructs_the_fragment_after_hash() {
+    let url = parse_url("moqt://relay.example:443/live#msf:moq-example--catalog&cat=AQID")
+        .expect("URL をパースできること");
+    assert_eq!(
+        catalog_fragment(&url),
+        "msf:moq-example--catalog&cat=AQID",
+        "fragment type と value を # 以降全体の形に戻すこと"
+    );
+    let with_query = parse_url(
+        "moqt://relay.example:443/live?token=SECRETVALUE#msf:moq-example--catalog&cat=AQID",
+    )
+    .expect("query 付き URL をパースできること");
+    assert_eq!(
+        catalog_fragment(&with_query),
+        "msf:moq-example--catalog&cat=AQID",
+        "query を変数置換に含めないこと"
+    );
+    let no_fragment =
+        parse_url("moqt://relay.example:443/live").expect("fragment 無しの URL をパースできること");
+    assert_eq!(
+        catalog_fragment(&no_fragment),
+        "",
+        "fragment が無い場合は空文字列にすること"
+    );
+}
+
+/// 未サポートの MSF_COMPRESSION を拒否すること
+#[test]
+fn catalog_track_compression_rejects_unsupported_value() {
+    use shiguredo_moqt::track_properties::{
+        PROP_MSF_COMPRESSION, TrackProperty, TrackPropertyValue,
+    };
+
+    let mut properties = TrackProperties::new();
+    properties.push(TrackProperty {
+        prop_type: PROP_MSF_COMPRESSION,
+        value: TrackPropertyValue::VarInt(2),
+    });
+    let error = catalog_track_compression(&properties).expect_err("未サポート値はエラーになること");
+    assert!(
+        matches!(error, Error::Moqt(MessageError::UnsupportedCompression(2))),
+        "未サポート値が UnsupportedCompression になること: {error:?}"
+    );
+}
+
 /// query の認可トークンをキーに含めないこと
 ///
 /// query は認可トークンを含み得るため、キーにはハッシュだけを入れる。query が異なる URL は

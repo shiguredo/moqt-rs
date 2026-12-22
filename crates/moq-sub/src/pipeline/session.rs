@@ -408,6 +408,10 @@ pub(super) struct StreamTaskContext {
     pub(super) catalog_tx: tokio::sync::mpsc::Sender<MsfCatalogObject>,
     /// catalog の圧縮方式
     pub(super) catalog_compression: Option<MsfCompression>,
+    /// catalog の変数置換に使う現在の session URL の fragment
+    ///
+    /// `resolve_catalog_variables` に渡す `#` 以降全体。fragment が無い場合は空文字列。
+    pub(super) catalog_fragment: String,
     /// Track Alias 未確立の Subgroup ストリームの保留バッファ
     pub(super) pending_subgroups: SharedPendingSubgroupBuffer,
     /// 再生するか
@@ -742,6 +746,11 @@ pub(super) struct FetchRequestTarget {
 pub(super) struct Resubscribed {
     /// catalog の購読 (購読する場合)
     pub(super) catalog: Option<SubscribeResult>,
+    /// 移行先の catalog 購読の MSF_COMPRESSION
+    ///
+    /// 移行後の catalog stream task が圧縮された catalog を展開できるよう、SUBSCRIBE_OK の
+    /// Track Properties から解決した値を保持する。
+    pub(super) catalog_compression: Option<MsfCompression>,
     /// 映像の購読 (購読する場合)
     pub(super) video: Option<SubscribeResult>,
     /// 音声の購読 (購読する場合)
@@ -1037,15 +1046,17 @@ pub(super) fn record_last_location(
 /// 状態へ適用し続ける必要があり (draft-ietf-moq-msf-02 §5 (Catalog))、移行中に更新が
 /// 抜けた場合に delta だけを再開すると状態が壊れる。起動時と同じ Next Object の購読に
 /// 戻し、移行後に publish される次のカタログ (独立カタログまたは delta) を受け直す。
-/// なお移行後の fill fetch stream は受信ループの stream task が読み捨てるため (起動時の
-/// `receive_catalog` だけが fill を読む)、移行直後の完全なカタログの再取得は次の publish に
-/// 依存する。この制約は移行前からあるものであり、本変更では広げていない。
+/// 移行後の fill fetch stream は受信ループの stream task が catalog として適用する。
+/// 起動時の `receive_catalog` だけが初期の fill を直接読む。
 ///
 /// track alias は peer が SUBSCRIBE_OK で決めるため、起動時と同じ値になる保証はない。
 /// 返った alias で `track_map` を更新するのは呼び出し側の責務である。
 ///
 /// catalog の購読は `plan.catalog_namespace` が `None` の場合は張り直さない
 /// (PUBLISH_DONE で catalog が恒久終了した場合は、最後の `catalog_state` を使う)。
+///
+/// catalog の MSF_COMPRESSION が未サポートの場合は Err を返す。移行の呼び出し側は
+/// この失敗も他の購読失敗と同様に GOAWAY の期限まで再試行する。
 pub(super) async fn resubscribe_tracks(
     client: &mut MoqtClient,
     plan: &ResubscribePlan,
@@ -1182,8 +1193,14 @@ pub(super) async fn resubscribe_tracks(
         None => None,
     };
 
+    let catalog_compression = match &catalog {
+        Some(sub) => catalog_track_compression(&sub.track_properties)?,
+        None => None,
+    };
+
     Ok(Resubscribed {
         catalog,
+        catalog_compression,
         video,
         audio,
         sap_timeline,

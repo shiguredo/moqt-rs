@@ -1156,6 +1156,8 @@ fn example(bytes: &[u8]) -> Result<(), MessageError> {
     // Full / Delta を自動判別
     let doc = MsfCatalogDocument::decode(bytes, MsfCompression::None)?;
     // MSF_COMPRESSION property が Gzip の場合は decode(bytes, MsfCompression::Gzip) を使う
+    // URI fragment の変数置換を適用する場合は
+    // decode_with_variables(bytes, MsfCompression::None, fragment) を使う
     let gz = doc.encode(MsfCompression::Gzip)?;
     let encoded = doc.encode(MsfCompression::None)?;
     let _ = encoded;
@@ -1362,11 +1364,21 @@ impl MsfCatalogObject {
         payload: &[u8],
         properties_bytes: Option<&[u8]>,
         track_compression: Option<MsfCompression>,
+        fragment: &str,
     ) -> Result<Self, MessageError>
     pub fn decode_with_compression(
         location: Location,
         payload: &[u8],
         compression: MsfCompression,
+        fragment: &str,
+    ) -> Result<Self, MessageError>
+}
+
+impl MsfCatalogDocument {
+    pub fn decode_with_variables(
+        buf: &[u8],
+        compression: MsfCompression,
+        fragment: &str,
     ) -> Result<Self, MessageError>
 }
 
@@ -1379,6 +1391,7 @@ impl MsfCatalogReceiver {
 ```
 
 `track_compression` が `None` のときは Track Property が無いことを表す。Track と Object の両方に MSF_COMPRESSION があると §12.1 の MUST NOT として `MalformedTrack` になる。
+`fragment` は catalog を取得した URI の `#` 以降全体 (`msf:` を含む) であり、圧縮展開の後に変数置換する。fragment が無い場合は空文字列を渡す。`decode_with_variables` も同じ順序で展開と変数置換を行う。
 
 ### 購読する track の選択 (`msf::selection`)
 

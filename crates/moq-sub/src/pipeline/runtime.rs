@@ -228,6 +228,7 @@ pub(super) async fn subscribe_catalog(
         namespace,
         initial_catalog_compression,
         &config.clear_keys,
+        &catalog_fragment(&config.url),
     )
     .await?;
     log_catalog_tracks(&video_info, &audio_info);
@@ -329,6 +330,7 @@ pub(super) async fn resolve_initial_catalog(
     namespace: TrackNamespace,
     compression: Option<MsfCompression>,
     clear_keys: &[ClearKey],
+    fragment: &str,
 ) -> Result<CatalogResolution> {
     receive_catalog(
         recv_acceptor,
@@ -338,6 +340,7 @@ pub(super) async fn resolve_initial_catalog(
         namespace,
         compression,
         clear_keys,
+        fragment,
     )
     .await
 }

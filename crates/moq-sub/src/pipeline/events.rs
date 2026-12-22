@@ -32,6 +32,7 @@ pub(super) fn spawn_pending_streams(state: &mut PipelineState) {
         audio_params,
         audio_codec,
         catalog_compression,
+        url,
         audio_decoder,
         recorder_sender,
         session_generation,
@@ -52,6 +53,8 @@ pub(super) fn spawn_pending_streams(state: &mut PipelineState) {
         sap_timeline_state,
         ..
     } = state;
+    // catalog の変数置換に使う fragment は session の URL から一度だけ作る
+    let catalog_fragment_text = catalog_fragment(url);
     // 空いた枠のぶんだけ待機中の stream を処理へ回す。permit は使った分だけ
     // 取るので、枠が無いときは 1 つも取らずにすぐ抜ける
     while let Ok(permit) = std::sync::Arc::clone(stream_slots).try_acquire_owned() {
@@ -100,6 +103,7 @@ pub(super) fn spawn_pending_streams(state: &mut PipelineState) {
                 termination_tx: termination_tx.clone(),
                 catalog_tx: catalog_tx.clone(),
                 catalog_compression: *catalog_compression,
+                catalog_fragment: catalog_fragment_text.clone(),
                 pending_subgroups: std::sync::Arc::clone(pending_subgroups),
                 playback: *playback,
                 recorder: recorder_sender.clone(),
@@ -420,10 +424,9 @@ pub(super) async fn dispatch_subscribe_migration(
 /// 同じ session で SUBSCRIBE 系 request を再発行し、購読状態を差し替える
 ///
 /// 再発行に成功したら alias・境界・FETCH の対応表・active / pending 管理を更新する。
-/// 失敗しても session は維持し、当該購読だけを失う。
-/// 同じ session で SUBSCRIBE 系 request を再発行する
-///
-/// 再発行に成功したら購読状態の差し替えへ進み、失敗しても session は維持する。
+/// SUBSCRIBE の再発行に失敗しても session は維持し、当該購読だけを失う。ただし catalog の
+/// MSF_COMPRESSION が未サポートの場合は payload を処理できないため、catalog 購読を
+/// 継続せずエラーとして session を閉じる。
 pub(super) async fn reissue_subscribe_in_session(
     state: &mut PipelineState,
     kind: TrackKind,
@@ -488,10 +491,11 @@ pub(super) fn apply_reissued_kind(
     last_locations: LastReceivedLocations,
     subscription: &SubscribeResult,
     new_alias: u64,
-) {
+) -> Result<()> {
     let PipelineState {
         catalog_request_id,
         catalog_alias,
+        catalog_compression,
         video_request_id,
         video_alias,
         audio_request_id,
@@ -508,6 +512,7 @@ pub(super) fn apply_reissued_kind(
         TrackKind::Catalog => {
             *catalog_request_id = Some(subscription.request_id);
             *catalog_alias = Some(new_alias);
+            *catalog_compression = catalog_track_compression(&subscription.track_properties)?;
         }
         TrackKind::Video => {
             *video_request_id = Some(subscription.request_id);
@@ -578,6 +583,7 @@ pub(super) fn apply_reissued_kind(
             );
         }
     }
+    Ok(())
 }
 
 /// 再発行した購読の alias と FETCH の対応表、active / pending 管理を更新する
@@ -628,7 +634,7 @@ pub(super) async fn apply_reissued_subscription(
         last_locations,
         &reissued.subscription,
         new_alias,
-    );
+    )?;
     apply_reissued_state(state, kind, request_id, new_alias, reissued);
     Ok(false)
 }
@@ -2255,6 +2261,7 @@ pub(super) fn apply_migrated_session_state(
         sap_timeline_state,
         catalog_request_id,
         catalog_alias,
+        catalog_compression,
         wt_session_state_rx,
         ..
     } = state;
@@ -2263,6 +2270,7 @@ pub(super) fn apply_migrated_session_state(
     *current_data_plane = data_plane;
     *catalog_request_id = resubscribed.catalog.as_ref().map(|sub| sub.request_id);
     *catalog_alias = resubscribed.catalog.as_ref().map(|sub| sub.track_alias);
+    *catalog_compression = resubscribed.catalog_compression;
     *video_request_id = resubscribed.video.as_ref().map(|sub| sub.request_id);
     *video_alias = resubscribed.video.as_ref().map(|sub| sub.track_alias);
     *audio_request_id = resubscribed.audio.as_ref().map(|sub| sub.request_id);

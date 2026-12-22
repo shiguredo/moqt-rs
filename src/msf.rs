@@ -3757,6 +3757,7 @@ impl MsfCatalogDocument {
     /// `compression` は MSF_COMPRESSION property の値である。`Gzip` のときだけ展開し、
     /// `None` のときは gzip の magic byte があっても自動展開しない
     /// (draft-ietf-moq-msf-02 §5.5 (Catalog Compression) / §12.1.1)。
+    /// 変数置換は行わない。必要なら [`Self::decode_with_variables`] を使う。
     ///
     /// # Errors
     ///
@@ -3767,7 +3768,15 @@ impl MsfCatalogDocument {
     /// - `Gzip` で展開に失敗した: [`MessageError::GzipDecode`]
     pub fn decode(buf: &[u8], compression: MsfCompression) -> Result<Self, MessageError> {
         let buf = decompress_payload(buf, compression)?;
-        let text = core::str::from_utf8(&buf)
+        Self::decode_json(&buf)
+    }
+
+    /// 展開済みの JSON バイト列をカタログドキュメントへデコードする
+    ///
+    /// `decode` と `decode_with_variables` の共通部分であり、展開と変数置換の順序を
+    /// 呼び出し側で分けたうえで JSON の解釈だけを行う。
+    fn decode_json(buf: &[u8]) -> Result<Self, MessageError> {
+        let text = core::str::from_utf8(buf)
             .map_err(|_| MessageError::InvalidCatalog("catalog is not valid UTF-8".to_string()))?;
         let raw = nojson::RawJson::parse(text)?;
         let val = raw.value();
@@ -3791,6 +3800,31 @@ impl MsfCatalogDocument {
             return Err(MessageError::InvalidCatalogVersion(version));
         }
         Ok(Self::Full(decode_full_catalog(val, version)?))
+    }
+
+    /// JSON バイト列を展開し、変数置換してからカタログドキュメントへデコードする
+    ///
+    /// `compression` は MSF_COMPRESSION property の値である。`Gzip` のときだけ展開し、
+    /// 展開後の JSON に `fragment` の変数置換を適用してから decode する
+    /// (draft-ietf-moq-msf-02 §5.4 (Variable Substitution) / §5.5 (Catalog Compression))。
+    /// `fragment` は catalog を取得した URI の `#` 以降全体 (`msf:` を含む) を渡す。
+    /// fragment が無い場合は空文字列を渡す。fragment の値は percent-decode せず、
+    /// 未定義の変数参照は保持する。
+    ///
+    /// # Errors
+    ///
+    /// - `Gzip` で展開に失敗した: [`MessageError::GzipDecode`]
+    /// - 変数置換に失敗した: [`MessageError::InvalidCatalog`]
+    /// - JSON の decode に失敗した: [`MessageError::InvalidCatalog`] /
+    ///   [`MessageError::InvalidCatalogVersion`]
+    pub fn decode_with_variables(
+        buf: &[u8],
+        compression: MsfCompression,
+        fragment: &str,
+    ) -> Result<Self, MessageError> {
+        let json = decompress_payload(buf, compression)?;
+        let json = resolve_catalog_variables(&json, fragment)?;
+        Self::decode_json(&json)
     }
 }
 
@@ -7883,19 +7917,22 @@ impl TryFrom<u64> for MsfCompression {
     }
 }
 
-/// gzip 展開後の累計出力サイズの上限 (16 MiB)
+/// gzip 展開後の累計出力サイズと、catalog の変数置換後の出力サイズの上限 (16 MiB)
 ///
 /// この上限は実装が定める防御的上限であり、仕様で規定された値ではない。
 /// draft-ietf-moq-msf-02 §7.1 (Media Timeline track payload) / §8.2 (Event Timeline data format) は MSF_COMPRESSION property (Section 12.1) による圧縮のみ規定し、
 /// 展開後サイズや圧縮比の上限を定めていない。draft-ietf-moq-msf-02 §13 (Security Considerations)
 /// も上限値を規定していないため、本実装は OOM 防止の防御として独自上限を置く。
 /// GZIP 自体 (RFC 1952) も展開後サイズを規定しない。
+/// catalog の変数置換は fragment の値を繰り返し展開して出力を増幅できるため、
+/// 展開後サイズと同じ上限を置換後の出力にも適用する
+/// (draft-ietf-moq-msf-02 §5.4 (Variable Substitution))。
 ///
 /// 16 MiB の根拠:
 /// 現実的な Media / Event Timeline は記録あたり数十バイトのメタデータ JSON であり、
 /// 数十万記録でも単桁 MB に収まる。16 MiB は正当なコンテンツを誤って弾かない余裕を持ちつつ、
 /// OOM (GB 級) には遠く及ばない値。実測で現実的サイズがこれを超える場合は調整してよい。
-const MAX_DECOMPRESSED_TIMELINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 
 /// 1 回の `feed` に渡す圧縮入力チャンクサイズ
 ///
@@ -7903,10 +7940,10 @@ const MAX_DECOMPRESSED_TIMELINE_BYTES: usize = 16 * 1024 * 1024;
 /// `FEED_CHUNK × 約 1032` バイトに有界化される
 /// (約 1032:1 = 最大マッチ長 258 バイト ÷ 最小符号長 2 ビット × 8。DEFLATE の理論上界の概算)。
 /// 各 feed 後に累計出力を上限と照合して即座に打ち切ることで、
-/// 全体の展開後サイズを `MAX_DECOMPRESSED_TIMELINE_BYTES` 内に抑える。
+/// 全体の展開後サイズを `MAX_DECOMPRESSED_BYTES` 内に抑える。
 ///
 /// ピークメモリの目安:
-/// `MAX_DECOMPRESSED_TIMELINE_BYTES + 2 × (FEED_CHUNK × 約 1032)`。
+/// `MAX_DECOMPRESSED_BYTES + 2 × (FEED_CHUNK × 約 1032)`。
 /// FEED_CHUNK = 4096 で 1 feed あたりの transient は約 4 MiB。
 const FEED_CHUNK: usize = 4096;
 
@@ -7914,7 +7951,7 @@ const FEED_CHUNK: usize = 4096;
 ///
 /// `MsfCompression::Gzip` の signal を受けた場合だけ呼ぶ。magic byte の再検出は行わず、
 /// 入力が gzip として復号できなければ `MessageError::GzipDecode` を返す。
-/// ストリーミング展開により、展開後サイズを `MAX_DECOMPRESSED_TIMELINE_BYTES` 以内に
+/// ストリーミング展開により、展開後サイズを `MAX_DECOMPRESSED_BYTES` 以内に
 /// 制限する。上限を超えた場合も `MessageError::GzipDecode` を返す。
 fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>, MessageError> {
     let mut decoder = noflate::gzip::Decoder::new();
@@ -7925,9 +7962,9 @@ fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>, MessageError> {
             .feed(chunk)
             .map_err(|e| MessageError::GzipDecode(format!("{e}")))?;
         let produced = decoder.output();
-        if out.len() + produced.len() > MAX_DECOMPRESSED_TIMELINE_BYTES {
+        if out.len() + produced.len() > MAX_DECOMPRESSED_BYTES {
             return Err(MessageError::GzipDecode(
-                "decompressed timeline exceeds limit".into(),
+                "decompressed payload exceeds limit".into(),
             ));
         }
         out.extend_from_slice(produced);
@@ -7964,9 +8001,9 @@ fn decompress_payload(data: &[u8], compression: MsfCompression) -> Result<Vec<u8
         MsfCompression::None => {
             // 非圧縮でも gzip 展開後と同じ上限を適用する。非圧縮入力にはサイズ上限が
             // 無いと、巨大な payload をそのまま複製して JSON パースへ渡してしまう。
-            if data.len() > MAX_DECOMPRESSED_TIMELINE_BYTES {
+            if data.len() > MAX_DECOMPRESSED_BYTES {
                 return Err(MessageError::InvalidCatalog(format!(
-                    "payload exceeds {MAX_DECOMPRESSED_TIMELINE_BYTES} byte limit"
+                    "payload exceeds {MAX_DECOMPRESSED_BYTES} byte limit"
                 )));
             }
             Ok(data.to_vec())
@@ -8064,9 +8101,10 @@ fn is_variable_value_char(b: u8) -> bool {
 /// 重複キーは両方保持する。空値は空文字列として受理する。
 /// query (`?` 以降) は呼出層で除外し、`#` を含まない `#` 以降の fragment 全体
 /// (`msf:` 含む) を渡すこと。percent-decode は行わず、値をそのまま使う。
-/// 単独利用時は変数 fragment の検査用。`resolve_catalog_variables` と異なり
-/// 予約パラメータ混じりは reject するため、実 URI 由来の fragment 解決には
-/// `resolve_catalog_variables` を使うこと。
+/// `msf:` で始まる fragment の先頭要素は track-identifier として `=` の有無にかかわらず
+/// 読み飛ばす。単独利用時は変数 fragment の検査用であり、予約パラメータも値文字種を
+/// 満たせば受理する (変数参照と一致しないキーは置換対象にならない)。実 URI 由来の
+/// fragment 解決には `resolve_catalog_variables` を使うこと。
 ///
 /// # Errors
 ///
@@ -8084,7 +8122,12 @@ pub fn parse_fragment_pairs(fragment: &str) -> Result<Vec<(String, String)>, Mes
     if fragment.is_empty() {
         return Ok(pairs);
     }
-    for element in fragment.split('&') {
+    let mut elements = fragment.split('&');
+    // track-identifier は `=` を含み得るため、先頭要素を変数ペアとして解釈しない
+    if fragment.starts_with("msf:") {
+        let _ = elements.next();
+    }
+    for element in elements {
         let Some((key, value)) = element.split_once('=') else {
             continue;
         };
@@ -8108,11 +8151,17 @@ pub fn parse_fragment_pairs(fragment: &str) -> Result<Vec<(String, String)>, Mes
 /// fragment を検証なしで key-value に分割する (resolve 内部用)
 ///
 /// §11.1 の予約パラメータ等、変数以外の対を含み得るため文字種検証は行わない。
-/// `=` を含まない要素は無視する。変数参照と一致しない key は置換対象にならない。
+/// `msf:` で始まる fragment の先頭要素は track-identifier として `=` の有無にかかわらず
+/// 読み飛ばす。それ以外の `=` を含まない要素は無視する。変数参照と一致しない key は
+/// 置換対象にならない。
 /// 値文字種は置換時に検証する。
 fn split_fragment_pairs_unchecked(fragment: &str) -> Vec<(String, String)> {
-    fragment
-        .split('&')
+    let mut elements = fragment.split('&');
+    // track-identifier は `=` を含み得るため、先頭要素を変数ペアとして解釈しない
+    if fragment.starts_with("msf:") {
+        let _ = elements.next();
+    }
+    elements
         .filter_map(|element| element.split_once('='))
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
@@ -8121,13 +8170,15 @@ fn split_fragment_pairs_unchecked(fragment: &str) -> Vec<(String, String)> {
 /// catalog JSON の変数参照 (`%name%`) を解決する
 ///
 /// draft-ietf-moq-msf-02 §5.4 (Variable Substitution) に準拠する。
-/// 置換は decode 前の生 JSON に対して行い、decode 層は変更しない。
+/// 置換は decode 前の生 JSON に対して行い、`decode_json` は変数参照を解釈しない。
 /// 未定義変数の参照は保持する (§5.4.2 に未定義時の規定がないため。decode 層は
 /// `%` を検証しないため、そのまま通過する)。閉じない `%`・空名・
 /// fragment の param-name として表現できない名前 (`pct-encoded` を除く)・リテラル `%` は
 /// reject する。名前は `pchar` に `=` を含むが、fragment の key は最初の `=` で分割される
 /// ため key に `=` を含む参照は一致せず、未定義参照として保持される。呼出層が URI から `#` 以降全体
-/// (`msf:` 含む) を渡すこと。先頭要素 (track-identifier 等の `=` なし要素) は無視する。
+/// (`msf:` 含む) を渡すこと。`msf:` で始まる fragment の先頭要素は track-identifier と
+/// して `=` の有無にかかわらず無視する。それ以外の fragment では `=` を含まない要素を
+/// 無視する。
 /// fragment 内の予約パラメータ等 (変数以外) は無視し、参照された値のみ文字種検証する。
 /// 重複キーは先勝ちで解決する。
 ///
@@ -8140,6 +8191,7 @@ fn split_fragment_pairs_unchecked(fragment: &str) -> Vec<(String, String)> {
 ///
 /// - JSON 非 UTF-8 ・`#` 含有・不正な変数参照・不正な置換値: `InvalidCatalog`
 ///   (変数参照エラーは位置付き。不正参照の開始バイト位置を含む)
+/// - 置換後の出力が上限 (16 MiB) を超えた: `InvalidCatalog`
 ///
 /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
 pub fn resolve_catalog_variables(json: &[u8], fragment: &str) -> Result<Vec<u8>, MessageError> {
@@ -8152,7 +8204,7 @@ pub fn resolve_catalog_variables(json: &[u8], fragment: &str) -> Result<Vec<u8>,
     }
     let pairs = split_fragment_pairs_unchecked(fragment);
     let bytes = text.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut out: Vec<u8> = Vec::new();
     let mut pos = 0;
     // JSON 文字列の内側だけを置換するための状態
     let mut in_string = false;
@@ -8166,7 +8218,7 @@ pub fn resolve_catalog_variables(json: &[u8], fragment: &str) -> Result<Vec<u8>,
             if byte == b'"' {
                 in_string = true;
                 string_has_reference = false;
-                out.push(byte);
+                append_resolved_catalog(&mut out, &[byte])?;
                 pos += 1;
                 continue;
             }
@@ -8177,7 +8229,7 @@ pub fn resolve_catalog_variables(json: &[u8], fragment: &str) -> Result<Vec<u8>,
                     "percent character outside a catalog field value at byte {pos}"
                 )));
             }
-            out.push(byte);
+            append_resolved_catalog(&mut out, &[byte])?;
             pos += 1;
             continue;
         }
@@ -8196,7 +8248,7 @@ pub fn resolve_catalog_variables(json: &[u8], fragment: &str) -> Result<Vec<u8>,
                     ));
                 }
                 in_string = false;
-                out.push(byte);
+                append_resolved_catalog(&mut out, &[byte])?;
                 pos += 1;
             }
             b'\\' => {
@@ -8214,11 +8266,11 @@ pub fn resolve_catalog_variables(json: &[u8], fragment: &str) -> Result<Vec<u8>,
                         "escaped percent ('\\u0025') is not a variable reference at byte {pos}"
                     )));
                 }
-                out.push(byte);
+                append_resolved_catalog(&mut out, &[byte])?;
                 pos += 1;
                 if pos < bytes.len() {
                     // `\uXXXX` の残りはそのままコピーしてよい (引用符や `%` を含まない)。
-                    out.push(bytes[pos]);
+                    append_resolved_catalog(&mut out, &[bytes[pos]])?;
                     pos += 1;
                 }
             }
@@ -8265,19 +8317,19 @@ pub fn resolve_catalog_variables(json: &[u8], fragment: &str) -> Result<Vec<u8>,
                                 "invalid variable value for '{name_str}'"
                             )));
                         }
-                        out.extend_from_slice(value.as_bytes());
+                        append_resolved_catalog(&mut out, value.as_bytes())?;
                     }
                     // 未定義変数は保持する (§5.4.2 に未定義時の規定がないため)
                     None => {
-                        out.push(b'%');
-                        out.extend_from_slice(name);
-                        out.push(b'%');
+                        append_resolved_catalog(&mut out, b"%")?;
+                        append_resolved_catalog(&mut out, name)?;
+                        append_resolved_catalog(&mut out, b"%")?;
                     }
                 }
                 pos = search + 1;
             }
             _ => {
-                out.push(byte);
+                append_resolved_catalog(&mut out, &[byte])?;
                 pos += 1;
             }
         }
@@ -8289,6 +8341,21 @@ pub fn resolve_catalog_variables(json: &[u8], fragment: &str) -> Result<Vec<u8>,
         ));
     }
     Ok(out)
+}
+
+/// 変数置換後の catalog に 1 断片を追加し、展開後サイズの上限を超えたら拒否する
+///
+/// fragment の値は URL 長の制約内でも、同じ変数を多数参照する catalog で出力を大きく
+/// 増幅できる。展開後サイズと同じ上限を置換後の出力にも適用し、ネットワーク由来の
+/// catalog でメモリを消費し続けないようにする。
+fn append_resolved_catalog(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), MessageError> {
+    if out.len().saturating_add(bytes.len()) > MAX_DECOMPRESSED_BYTES {
+        return Err(MessageError::InvalidCatalog(format!(
+            "resolved catalog exceeds {MAX_DECOMPRESSED_BYTES} byte limit"
+        )));
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
 }
 
 // ─── MOQLOG / MOQMETRICS payload の共通バイナリヘルパ ─────────────────────────

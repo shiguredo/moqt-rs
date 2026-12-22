@@ -34,7 +34,7 @@ relay による namespace の集約 / forwarding) は本稿の対象外とする
    残っている。
 2. **ライブラリには API があるのに、moq-pub / moq-sub から使われていない機能**:
    FETCH (要求側 API は transport 層で削除済み)、TRACK_STATUS、Media / Event Timeline、
-   MSF の変数置換、パディング、`publishTracks`、Audio Level、`END_OF_GROUP` など。
+   パディング、`publishTracks`、Audio Level、`END_OF_GROUP` など。
 3. **アプリ機能として欠けているもの**: REQUEST_ERROR の REDIRECT 追随、トラック選択と切替、
    シーク / 巻き戻し、ライブ中の track 追加への追随、配信終了のシグナリング、統計表示。
 4. **MUST 未達 / 仕様違反になりうる箇所**:
@@ -79,7 +79,6 @@ C4M draft-02 の `moqt` クレームの map 化と未知キーの fail-closed、
 | TRACK_STATUS | `send_track_status` / `forget_track_status` | §9.12 | 購読前にトラックの存在・最新 Object を確認できない。moq-pub 側は受信しても `NOT_SUPPORTED` で拒否する |
 | Media / Event Timeline | `msf::encode_media_timeline` / `encode_event_timeline` | MSF §7 / §8 | SAP Type timeline 以外のタイムラインは moq-pub が配信せず、moq-sub も受信しない |
 | Timeline のテンプレート展開 | `MsfTemplate::resolve_entry` | MSF §7.4 | テンプレート形式の Timeline を使えない |
-| MSF の変数置換 | `msf::resolve_catalog_variables` | MSF §5.4 / §5.2.43 | moq-pub が `authInfo` に `"%cat%"` を書くのに、moq-sub が解決しないため認可トークンの受け渡しが example 間で成立しない |
 | MSF fragment の範囲指定 | `msf::uri` の `wallclock_ranges` / `mediatime_ranges` / `location_ranges` / 各 `*_range_union` | MSF §11.1.1 | 範囲指定を購読に反映せず全期間を購読する |
 | `MAX_FILTER_RANGES` の宣言 | `ConnectParams::max_filter_ranges` / `SETUP_OPTION_MAX_FILTER_RANGES` | §9.1.6 | ライブラリ既定は未宣言 (0) で、moq-pub だけが 16 を宣言する。moq-sub は Range Filter を送らない |
 | `MAX_REQUEST_UPDATES` / `MAX_AUTH_TOKEN_CACHE_SIZE` | `SETUP_OPTION_*` | §9.1.7 / §9.1.3 | 既定値で実害は無いが、上限を宣言しない |
@@ -437,15 +436,12 @@ track の追加 (§5.3 の `add` / `clone`) に追随して SUBSCRIBE を送ら�
 削除 (`remove`) に追随した購読終了もしない。カタログが動的に増える配信では、
 後から増えた track を永久に受信できない。
 
-### 6.4 `authInfo` を参照せず、変数置換もしない
+### 6.4 `authInfo` を参照しない
 
 MSF §11.5.1 は「購読者は track ごとに `authInfo` を見て認可要件を判断する」と定める。
-moq-sub は `authInfo` を参照せず (grep で 0 件)、track ごとの認可要件を判定しない。
-さらに moq-pub は `authInfo` の値に `"%cat%"` という変数参照を書く
-(`crates/moq-pub/src/catalog.rs`、§5.2.43) が、moq-sub は
-`MsfCatalogDocument::decode` を直接呼び (`crates/moq-sub/src/catalog.rs`)、
-`msf::resolve_catalog_variables` (§5.4) を通さない。
-このため example 同士でも認可付き配信の受け渡しが成立しない。
+moq-sub は `authInfo` を参照せず、track ごとの認可要件を判定しない。
+catalog の変数置換は受信経路で適用するようになったが、その結果得られる `authInfo` を
+認可判断やトークン選択に使わない。
 
 ### 6.5 `packaging` は見るが `isLive` を見ない
 
@@ -490,7 +486,7 @@ session で再発行する。
 - 音声は移行境界を最後に受信した Location にして Absolute Start で再購読する。移行先が同じ
   publisher の続きとして TIMESTAMP を進める前提であり、別 publisher へ移って TIMESTAMP が
   巻き戻る場合は live 音声が stale として落ちる。
-- 移行先の cat パラメータが変わった場合、publisher は catalog の authInfo を新しいトークンで再構築する。
+- 移行先の cat パラメータが変わった場合、publisher は catalog の authInfo の有無を新しい cat パラメータに合わせて再構築する。値は `%cat%` のままで、subscriber が移行先 URL の fragment で解決する。
 - 移行先がまた GOAWAY を返す連鎖は `MigrationLimiter` (10 分で 5 回) で制限する。
 - transport (HTTP/3 / HTTP/2) の GOAWAY と WT_DRAIN_SESSION は `WtSessionState::Draining` として
   観測し、現在 URL への移行を開始する。QUIC / QMux は drain 通知が無いため MOQT GOAWAY 起点のみ。
@@ -708,7 +704,7 @@ moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 4
    request 単位移行 (6.6) — side session を URL 単位で共有し、FETCH の要求を追跡する必要がある
 2. メディアの FETCH 不在 (5.8 / 6.1) — シーク、巻き戻し、欠落回収ができない
 3. 配信終了のシグナリング (5.1) — 正常終了、VOD 化、恒久終了を伝えられない (MSF §11.4)
-4. authInfo と変数置換 (6.4) — 認可付き配信が example 同士でも成立しない
+4. authInfo (6.4) — 認可付き配信が example 同士でも成立しない
 5. catalog delta で増えた track への追随 (6.3) — 動的な配信構成に追随できない
 6. Object Status と PUBLISH_DONE の未解釈 (6.11) — トラック終端を正しく検知できない
 7. 配送タイムアウトの未設定 (5.3) — ライブ遅延が伸びる
@@ -717,7 +713,7 @@ moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 4
    `MALFORMED_KEY_VALUE` によるセッション終了が未対応 (4.1) — 探索は実装済み、エラー分類が残る
 10. `END_OF_GROUP` (3 章) / Track Properties / `EXPIRES` (5.2〜5.5) — リレーと購読者への情報不足
 11. Range Filters の FETCH / fill fetch 対応 (5.6 / 6.10)、TRACK_STATUS (5.7 / 6.8)、REDIRECT (6.7)、pause (6.9)
-12. Timeline / 変数置換 / Metrics (5.13、6.12)、複数トラック配信 (5.10)
+12. Timeline / Metrics (5.13、6.12)、複数トラック配信 (5.10)
 13. extension negotiation の API 非公開 (4.8)、PUBLISH_OK / FETCH_OK 前の Object 送信 (3 章、いずれも MAY)
 
 ## 10. 要確認

@@ -34,26 +34,6 @@ pub(super) const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// media の既定値 128 より小さい 64 を使う。
 pub(super) const CATALOG_SUBSCRIBER_PRIORITY: u8 = 64;
 
-/// カタログを取得する
-///
-/// 次の 2 経路で届く Object を到着順に適用する
-/// (draft-ietf-moq-transport-23 §3.4 (Fill Semantics) / §3.5 (Joining an Ongoing Track))。
-///
-/// 1. fill fetch stream (`fill_request_id` は起因 SUBSCRIBE の Request ID。FETCH_HEADER に
-///    載る値と一致することを確認してから読む)。購読より前に publish された独立カタログが届く
-/// 2. 購読 (Next Object) で届くカタログの Subgroup stream。以後の独立カタログと delta が届く
-///
-/// fill fetch stream が届かない場合 (publisher が Largest Object をまだ広告していない、
-/// または fill に対応していない) も、購読で最初の独立したカタログが届くまで待つ。
-/// fill の読み取りに失敗しても購読は生かしたままにして、届いた Object だけで解決を試みる。
-///
-/// 期限はカタログ取得の開始からの絶対時刻で、全 stream の読みに共有される。期限を超えて
-/// 分割配信される fill は受信済みの Object ごと破棄する。また fill 非対応の publisher では、購読での再 publish が
-/// `CATALOG_TIMEOUT` より後になると期限切れで終了する (MSF は fill を伴う購読を MUST と
-/// するため、本 example は fill 非対応の publisher を対象にしない)。
-///
-/// これにより draft-ietf-moq-msf-02 §5 (Catalog) が求める「最新の完全なカタログと、
-/// それに続く delta update」を 1 つの状態 [`MsfCatalogReceiver`] へまとめて適用できる。
 /// catalog の Track Properties から MSF_COMPRESSION を解決する
 ///
 /// Track Property が無ければ `None` を返す。Object Property との併用を検出できるよう、
@@ -115,6 +95,44 @@ pub(super) fn warn_unusable_locmaf_tracks(catalog: &MsfCatalog) {
     }
 }
 
+/// catalog の変数置換に使う fragment 文字列を作る
+///
+/// `ServerUrl.fragment` は `#` を含まないため、`resolve_catalog_variables` の契約に
+/// 合わせて `fragment_type:value` の形にする。fragment が無い場合は空文字列を返す。
+pub(super) fn catalog_fragment(url: &ServerUrl) -> String {
+    match &url.fragment {
+        Some(fragment) => format!("{}:{}", fragment.fragment_type, fragment.value),
+        None => String::new(),
+    }
+}
+
+/// カタログを取得する
+///
+/// 次の 2 経路で届く Object を到着順に適用する
+/// (draft-ietf-moq-transport-23 §3.4 (Fill Semantics) / §3.5 (Joining an Ongoing Track))。
+///
+/// 1. fill fetch stream (`fill_request_id` は起因 SUBSCRIBE の Request ID。FETCH_HEADER に
+///    載る値と一致することを確認してから読む)。購読より前に publish された独立カタログが届く
+/// 2. 購読 (Next Object) で届くカタログの Subgroup stream。以後の独立カタログと delta が届く
+///
+/// fill fetch stream が届かない場合 (publisher が Largest Object をまだ広告していない、
+/// または fill に対応していない) も、購読で最初の独立したカタログが届くまで待つ。
+/// fill の読み取りに失敗しても購読は生かしたままにして、届いた Object だけで解決を試みる。
+///
+/// 期限はカタログ取得の開始からの絶対時刻で、全 stream の読みに共有される。期限を超えて
+/// 分割配信される fill は受信済みの Object ごと破棄する。また fill 非対応の publisher では、購読での再 publish が
+/// `CATALOG_TIMEOUT` より後になると期限切れで終了する (MSF は fill を伴う購読を MUST と
+/// するため、本 example は fill 非対応の publisher を対象にしない)。
+///
+/// これにより draft-ietf-moq-msf-02 §5 (Catalog) が求める「最新の完全なカタログと、
+/// それに続く delta update」を 1 つの状態 [`MsfCatalogReceiver`] へまとめて適用できる。
+///
+/// `fragment` は catalog を取得した URI の `#` 以降全体 (`msf:` を含む) であり、
+/// 受信した catalog Object の変数置換に使う。fragment が無い場合は空文字列を渡す。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "受信 stream・購読の識別・catalog namespace・圧縮方式・復号鍵・fragment を 1 回の catalog 取得で渡すため"
+)]
 pub(super) async fn receive_catalog(
     recv_acceptor: &mut transport::StreamAcceptor,
     data_plane: &DataPlaneHandle,
@@ -123,6 +141,7 @@ pub(super) async fn receive_catalog(
     catalog_namespace: TrackNamespace,
     compression: Option<MsfCompression>,
     clear_keys: &[ClearKey],
+    fragment: &str,
 ) -> Result<CatalogResolution> {
     let deadline = tokio::time::Instant::now() + CATALOG_TIMEOUT;
     // 継承の解決と比較は MOQT の Track Namespace のバイト値で行うため、catalog track の
@@ -184,6 +203,7 @@ pub(super) async fn receive_catalog(
                         &buf,
                         fill_request_id,
                         compression,
+                        fragment,
                     ),
                 )
                 .await
@@ -221,6 +241,7 @@ pub(super) async fn receive_catalog(
                         &buf,
                         catalog_alias,
                         compression,
+                        fragment,
                     ),
                 )
                 .await
@@ -412,6 +433,7 @@ pub(super) async fn read_catalog_fetch_stream(
     buf: &[u8],
     expected_request_id: u64,
     compression: Option<MsfCompression>,
+    fragment: &str,
 ) -> Result<Vec<MsfCatalogObject>> {
     let mut decoder = FetchStreamDecoder::new();
     decoder.push(buf);
@@ -443,7 +465,15 @@ pub(super) async fn read_catalog_fetch_stream(
             fetch_header.request_id,
         )));
     }
-    read_catalog_fetch_objects(stream, data_plane, stream_id, &mut decoder, compression).await
+    read_catalog_fetch_objects(
+        stream,
+        data_plane,
+        stream_id,
+        &mut decoder,
+        compression,
+        fragment,
+    )
+    .await
 }
 
 /// FETCH_HEADER を登録済みの fetch stream から catalog Object を読み切る
@@ -460,6 +490,7 @@ pub(super) async fn read_catalog_fetch_objects(
     stream_id: DataStreamId,
     decoder: &mut FetchStreamDecoder,
     compression: Option<MsfCompression>,
+    fragment: &str,
 ) -> Result<Vec<MsfCatalogObject>> {
     let mut objects = Vec::new();
     loop {
@@ -512,6 +543,7 @@ pub(super) async fn read_catalog_fetch_objects(
             &payload,
             obj.properties_bytes.as_deref(),
             compression,
+            fragment,
         )?);
     }
     Ok(objects)
@@ -527,6 +559,7 @@ pub(super) async fn read_catalog_subgroup_stream(
     buf: &[u8],
     catalog_alias: u64,
     compression: Option<MsfCompression>,
+    fragment: &str,
 ) -> Result<Vec<MsfCatalogObject>> {
     let mut decoder = SubgroupStreamDecoder::new();
     decoder.push(buf);
@@ -576,6 +609,7 @@ pub(super) async fn read_catalog_subgroup_stream(
         &mut decoder,
         &header,
         compression,
+        fragment,
     )
     .await
 }
@@ -595,6 +629,7 @@ pub(super) async fn read_catalog_objects(
     decoder: &mut SubgroupStreamDecoder,
     header: &SubgroupHeader,
     compression: Option<MsfCompression>,
+    fragment: &str,
 ) -> Result<Vec<MsfCatalogObject>> {
     let mut objects = Vec::new();
     loop {
@@ -641,6 +676,7 @@ pub(super) async fn read_catalog_objects(
             &payload,
             object.properties_bytes.as_deref(),
             compression,
+            fragment,
         )?);
     }
     Ok(objects)

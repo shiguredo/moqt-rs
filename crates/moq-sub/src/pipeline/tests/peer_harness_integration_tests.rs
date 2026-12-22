@@ -81,9 +81,19 @@ fn moqt_url_for(addr: SocketAddr) -> ServerUrl {
     parse_url(&format!("moqt://{addr}/")).expect("テスト用の URL をパースできること")
 }
 
+/// テスト用サーバーのアドレスに catalog 変数の fragment を付けた MOQT URL
+fn moqt_url_with_fragment(addr: SocketAddr, fragment: &str) -> ServerUrl {
+    parse_url(&format!("moqt://{addr}/#{fragment}")).expect("fragment 付き URL をパースできること")
+}
+
 /// GOAWAY の New Session URI にする (実サーバーのアドレスを指す)
 fn new_session_uri(addr: SocketAddr) -> Vec<u8> {
     format!("moqt://{addr}/").into_bytes()
+}
+
+/// catalog 変数の fragment を付けた GOAWAY の New Session URI
+fn new_session_uri_with_fragment(addr: SocketAddr, fragment: &str) -> Vec<u8> {
+    format!("moqt://{addr}/#{fragment}").into_bytes()
 }
 
 /// 音声トラックだけを持つ独立した MSF カタログの JSON
@@ -145,6 +155,102 @@ fn catalog_delta_json(track_name: &str) -> Vec<u8> {
         r#"{{"generatedAt":1,"deltaUpdate":[{{"op":"add","tracks":[{{"name":"{track_name}","packaging":"loc","isLive":true}}]}}]}}"#
     )
     .into_bytes()
+}
+
+/// 変数参照を含む音声カタログの JSON
+///
+/// `label` と `authInfo.cat` に fragment の変数を置く。moq-sub が catalog を decode する
+/// 前に変数置換を適用することを確認するために使う。
+fn variable_audio_catalog_json() -> Vec<u8> {
+    br#"{"version":"draft-02","tracks":[{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1","label":"%label%","authInfo":{"cat":"%cat%"}}]}"#.to_vec()
+}
+
+/// track 名を fragment の変数にする音声カタログの JSON
+///
+/// 変数置換の結果が購読する track 名になるため、起動時の catalog では peer が受理した
+/// SUBSCRIBE の track 名から、移行先の catalog では適用ログの track 名から確認できる。
+fn variable_track_name_catalog_json() -> Vec<u8> {
+    variable_track_name_catalog_json_with("track")
+}
+
+/// 指定した変数を track 名に使う音声カタログの JSON
+fn variable_track_name_catalog_json_with(variable: &str) -> Vec<u8> {
+    format!(
+        r#"{{"version":"draft-02","tracks":[{{"name":"%{variable}%","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1","label":"%label%"}}]}}"#
+    )
+    .into_bytes()
+}
+
+/// MSF_COMPRESSION=Gzip の Track Property
+fn gzip_track_properties() -> TrackProperties {
+    track_properties_with_compression(MsfCompression::Gzip.value())
+}
+
+/// 未サポートの MSF_COMPRESSION を持つ Track Property
+fn unsupported_track_properties() -> TrackProperties {
+    track_properties_with_compression(2)
+}
+
+/// 指定した MSF_COMPRESSION 値の Track Property
+fn track_properties_with_compression(value: u64) -> TrackProperties {
+    let mut properties = TrackProperties::new();
+    properties.push(TrackProperty {
+        prop_type: shiguredo_moqt::track_properties::PROP_MSF_COMPRESSION,
+        value: TrackPropertyValue::VarInt(value),
+    });
+    properties
+}
+
+/// gzip 圧縮した変数参照付きの音声カタログ
+fn gzip_variable_track_name_catalog_json() -> Vec<u8> {
+    gzip_catalog_json(&variable_track_name_catalog_json())
+}
+
+/// 音声カタログの JSON を gzip 圧縮する
+fn gzip_catalog_json(json: &[u8]) -> Vec<u8> {
+    let document = shiguredo_moqt::msf::MsfCatalogDocument::decode(json, MsfCompression::None)
+        .expect("テスト用の catalog を decode できること");
+    document
+        .encode(MsfCompression::Gzip)
+        .expect("テスト用の catalog を gzip 圧縮できること")
+}
+
+/// 変数参照を含む delta カタログの JSON
+///
+/// delta update は version を持ってはならない (draft-ietf-moq-msf-02 §5.3)。
+fn variable_catalog_delta_json() -> Vec<u8> {
+    br#"{"generatedAt":1,"deltaUpdate":[{"op":"add","tracks":[{"name":"slides","packaging":"loc","isLive":true,"label":"%delta-label%"}]}]}"#.to_vec()
+}
+
+/// 変数置換後の catalog の track と authInfo が fragment の値になっていることを確認する
+fn assert_variable_catalog_applied(catalog: &MsfCatalog) {
+    let audio = catalog
+        .tracks
+        .iter()
+        .find(|track| track.name == "audio")
+        .expect("audio track があること");
+    assert_eq!(
+        audio.label.as_deref(),
+        Some("hello"),
+        "track の label に fragment の値が入ること"
+    );
+    assert_eq!(
+        audio.auth_info.as_ref().expect("authInfo があること")[0]
+            .value_raw
+            .as_slice(),
+        b"\"token\"".as_slice(),
+        "authInfo.cat に fragment の値が入ること"
+    );
+    let slides = catalog
+        .tracks
+        .iter()
+        .find(|track| track.name == "slides")
+        .expect("delta で追加された slides track があること");
+    assert_eq!(
+        slides.label.as_deref(),
+        Some("world"),
+        "delta update の label にも fragment の値が入ること"
+    );
 }
 
 /// テスト用サーバーを立て、client を接続して SETUP 交換まで終える
@@ -1416,6 +1522,7 @@ async fn receive_catalog_applies_the_fill_fetch_catalog_and_delta() {
                 test_track_namespace(),
                 None,
                 &[],
+                "",
             ),
         )
         .await
@@ -1476,6 +1583,7 @@ async fn receive_catalog_applies_the_subgroup_catalog_and_delta() {
                 test_track_namespace(),
                 None,
                 &[],
+                "",
             ),
         )
         .await
@@ -1492,6 +1600,165 @@ async fn receive_catalog_applies_the_subgroup_catalog_and_delta() {
         );
     })
     .await;
+}
+
+mod catalog_receive_variable_substitution_tests {
+    use super::*;
+
+    /// fill fetch stream の catalog と delta に URL fragment の変数置換を適用すること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receive_catalog_resolves_variables_in_fill_fetch_catalog_and_delta() {
+        run_with_timeout(async {
+            let (mut peer, mut client, mut acceptor) = connect_pair().await;
+            let subscribed = subscribe_catalog_with_peer(&mut client, &mut peer, 7).await;
+            let data_plane = client.data_plane();
+            send_catalog_fill_fetch_stream(
+                &mut peer,
+                subscribed.request_id,
+                &[
+                    (
+                        Location {
+                            group_id: 100,
+                            object_id: 0,
+                        },
+                        variable_audio_catalog_json(),
+                    ),
+                    (
+                        Location {
+                            group_id: 100,
+                            object_id: 1,
+                        },
+                        variable_catalog_delta_json(),
+                    ),
+                ],
+            )
+            .await;
+
+            let fragment = "msf:moq-example--catalog&cat=token&label=hello&delta-label=world";
+            let resolution = tokio::time::timeout(
+                CATALOG_TIMEOUT + Duration::from_secs(2),
+                receive_catalog(
+                    &mut acceptor,
+                    &data_plane,
+                    subscribed.request_id,
+                    subscribed.track_alias,
+                    test_track_namespace(),
+                    None,
+                    &[],
+                    fragment,
+                ),
+            )
+            .await
+            .expect("上限時間内に catalog を解決すること")
+            .expect("fill fetch stream から catalog を取得できること");
+            let catalog = resolution
+                .state
+                .catalog()
+                .expect("catalog が適用されていること");
+            assert_variable_catalog_applied(catalog);
+        })
+        .await;
+    }
+
+    /// Subgroup stream の catalog と delta に URL fragment の変数置換を適用すること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receive_catalog_resolves_variables_in_subgroup_catalog_and_delta() {
+        run_with_timeout(async {
+            let (mut peer, mut client, mut acceptor) = connect_pair().await;
+            let subscribed = subscribe_catalog_with_peer(&mut client, &mut peer, 7).await;
+            let data_plane = client.data_plane();
+            send_catalog_subgroup_stream(
+                &mut peer,
+                subscribed.track_alias,
+                &[
+                    (
+                        Location {
+                            group_id: 100,
+                            object_id: 0,
+                        },
+                        variable_audio_catalog_json(),
+                    ),
+                    (
+                        Location {
+                            group_id: 100,
+                            object_id: 1,
+                        },
+                        variable_catalog_delta_json(),
+                    ),
+                ],
+            )
+            .await;
+
+            let fragment = "msf:moq-example--catalog&cat=token&label=hello&delta-label=world";
+            let resolution = tokio::time::timeout(
+                CATALOG_TIMEOUT + Duration::from_secs(2),
+                receive_catalog(
+                    &mut acceptor,
+                    &data_plane,
+                    subscribed.request_id,
+                    subscribed.track_alias,
+                    test_track_namespace(),
+                    None,
+                    &[],
+                    fragment,
+                ),
+            )
+            .await
+            .expect("上限時間内に catalog を解決すること")
+            .expect("subgroup stream から catalog を取得できること");
+            let catalog = resolution
+                .state
+                .catalog()
+                .expect("catalog が適用されていること");
+            assert_variable_catalog_applied(catalog);
+        })
+        .await;
+    }
+
+    /// 不正な変数参照が catalog のデコードエラーとして返ること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_catalog_fetch_stream_rejects_an_invalid_variable_reference() {
+        run_with_timeout(async {
+        let (mut peer, mut client, mut acceptor) = connect_pair().await;
+        let subscribed = subscribe_catalog_with_peer(&mut client, &mut peer, 7).await;
+        let data_plane = client.data_plane();
+        let invalid = br#"{"version":"draft-02","tracks":[{"name":"audio","packaging":"loc","isLive":true,"codec":"opus","bitrate":64000,"samplerate":48000,"channelConfig":"1","label":"%unclosed"}]}"#.to_vec();
+        send_catalog_fill_fetch_stream(
+            &mut peer,
+            subscribed.request_id,
+            &[(
+                Location {
+                    group_id: 100,
+                    object_id: 0,
+                },
+                invalid,
+            )],
+        )
+        .await;
+
+        let (stream_id, mut stream, buf) = accept_data_stream(&mut acceptor, &data_plane).await;
+        let error = read_catalog_fetch_stream(
+            &mut stream,
+            &data_plane,
+            stream_id,
+            &buf,
+            subscribed.request_id,
+            None,
+            "msf:moq-example--catalog",
+        )
+        .await
+        .expect_err("不正な変数参照はデコードエラーになること");
+        assert!(
+            matches!(
+                &error,
+                Error::Moqt(shiguredo_moqt::error::MessageError::InvalidCatalog(reason))
+                    if reason.contains("unclosed variable reference")
+            ),
+            "変数参照の誤りが InvalidCatalog として返ること: {error:?}"
+        );
+    })
+    .await;
+    }
 }
 
 /// `CATALOG_TIMEOUT` までに catalog が決まらない場合だけ `receive_catalog` が Err になること
@@ -1516,6 +1783,7 @@ async fn receive_catalog_returns_an_error_when_no_catalog_arrives_before_the_tim
                 test_track_namespace(),
                 None,
                 &[],
+                "",
             ),
         )
         .await
@@ -1576,6 +1844,7 @@ async fn read_catalog_fetch_stream_reports_mismatch_decode_failure_and_reset() {
             &buf,
             catalog.request_id,
             None,
+            "",
         )
         .await
         .expect_err("request ID が一致しない fill は Err になること");
@@ -1606,6 +1875,7 @@ async fn read_catalog_fetch_stream_reports_mismatch_decode_failure_and_reset() {
             &buf,
             catalog.request_id,
             None,
+            "",
         )
         .await
         .expect_err("カタログでない payload は Err になること");
@@ -1645,6 +1915,7 @@ async fn read_catalog_fetch_stream_reports_mismatch_decode_failure_and_reset() {
             &buf,
             catalog.request_id,
             None,
+            "",
         )
         .await
         .expect_err("FETCH_HEADER の前の RESET_STREAM は Err になること");
@@ -1719,6 +1990,7 @@ async fn receive_catalog_continues_after_a_failed_fill_fetch_stream() {
                 test_track_namespace(),
                 None,
                 &[],
+                "",
             ),
         )
         .await
@@ -1763,6 +2035,7 @@ async fn receive_catalog_continues_after_a_failed_fill_fetch_stream() {
                 test_track_namespace(),
                 None,
                 &[],
+                "",
             ),
         )
         .await
@@ -1791,6 +2064,7 @@ fn apply_catalog_object_rejects_an_invalid_delta() {
         },
         &audio_catalog_json(),
         MsfCompression::None,
+        "",
     )
     .expect("独立カタログをデコードできること");
     apply_catalog_object(&mut state, full).expect("独立カタログを適用できること");
@@ -1801,6 +2075,7 @@ fn apply_catalog_object_rejects_an_invalid_delta() {
         },
         &catalog_delta_json("audio"),
         MsfCompression::None,
+        "",
     )
     .expect("delta をデコードできること");
     let error = apply_catalog_object(&mut state, invalid)
@@ -1873,6 +2148,7 @@ async fn read_catalog_subgroup_stream_discards_another_alias() {
             &buf,
             catalog.track_alias,
             None,
+            "",
         )
         .await
         .expect("別 alias の subgroup stream は Err にせず読み捨てること");
@@ -1904,6 +2180,7 @@ async fn read_catalog_subgroup_stream_discards_another_alias() {
                 test_track_namespace(),
                 None,
                 &[],
+                "",
             ),
         )
         .await
@@ -2981,62 +3258,332 @@ async fn run_completes_from_catalog_to_shutdown_with_an_audio_object() {
     .await;
 }
 
-/// GOAWAY による session 移行の前後で音声が欠落せず、同じ Object が二重に流れないこと
-///
-/// 旧 session が最後に配送した位置を、移行先の音声購読が Location Filter の
-/// Absolute Start にして取り直す (draft-ietf-moq-transport-23 §3.3.1 / §9.19.9)。
-/// 同じ位置の Object は `AudioDeliveryOrder` が重複として捨て、その次の Object が
-/// live として続く。
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn run_migrates_the_audio_session_without_gaps_or_duplicates() {
-    run_with_timeout(async {
+mod catalog_migration_variable_substitution_tests {
+    use super::*;
+
+    /// GOAWAY による session 移行の前後で音声が欠落せず、同じ Object が二重に流れないこと
+    ///
+    /// 旧 session が最後に配送した位置を、移行先の音声購読が Location Filter の
+    /// Absolute Start にして取り直す (draft-ietf-moq-transport-23 §3.3.1 / §9.19.9)。
+    /// 同じ位置の Object は `AudioDeliveryOrder` が重複として捨て、その次の Object が
+    /// live として続く。あわせて、移行先 URL の fragment で移行先 catalog の変数置換が
+    /// 適用されることを適用ログの track 名で確認する。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_migrates_the_audio_session_without_gaps_or_duplicates() {
+        run_with_timeout(async {
+            let mut server1 = TestPeerServer::start()
+                .await
+                .expect("移行元のサーバーを起動できること");
+            let mut server2 = TestPeerServer::start()
+                .await
+                .expect("移行先のサーバーを起動できること");
+            let initial_fragment = "msf:moq-example--catalog&track=audio&label=hello";
+            let migration_fragment = "msf:moq-example--catalog&track=audio-migrated&label=hello";
+            let mut run_logs = subscribe_run_logs();
+            let peer2_uri = new_session_uri_with_fragment(server2.local_addr(), migration_fragment);
+            let mut config = test_audio_config(server1.local_addr());
+            config.url = moqt_url_with_fragment(server1.local_addr(), initial_fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            // 移行を始める指示 (旧 session の音声をテストが観測してから送る)
+            let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
+            // 移行完了後に移行先の catalog fill fetch stream を送る指示
+            let (send_catalog_tx, send_catalog_rx) = tokio::sync::oneshot::channel::<()>();
+            // 移行先の peer をテストの終了まで保持する指示
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer2 = tokio::spawn(async move {
+                let mut peer = server2
+                    .accept()
+                    .await
+                    .expect("移行先の接続を受理できること");
+                peer.establish()
+                    .await
+                    .expect("移行先で SETUP を交換できること");
+                let packet = encode_opus_silence(48_000, 1);
+                // catalog は FILL_PARAMETERS 付きで張り直される
+                let catalog = accept_subscription_with_track_properties(
+                    &mut peer,
+                    21,
+                    MessageParameters::new(),
+                    gzip_track_properties(),
+                )
+                .await;
+                assert!(
+                    catalog.parameters.fill_parameters().is_some(),
+                    "移行先の catalog 購読に FILL_PARAMETERS が載ること"
+                );
+                // 音声は旧 session の最後の位置から再購読される
+                let audio = accept_subscription(&mut peer, 22, MessageParameters::new()).await;
+                assert_eq!(
+                    audio.track_name,
+                    b"audio".to_vec(),
+                    "移行先の再購読は選択済みの audio track を使うこと"
+                );
+                assert_eq!(
+                    audio
+                        .parameters
+                        .location_filter_typed()
+                        .expect("音声の LOCATION_FILTER を読めること"),
+                    Some(LocationFilter::AbsoluteStart {
+                        start: Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                    }),
+                    "音声の再購読は最後に受信した位置から始めること"
+                );
+                // 移行中に取りこぼした同じ Object と、その次の live の Object を送る
+                send_audio_subgroup_stream(&mut peer, 22, 0, 0, 0, &packet).await;
+                send_audio_subgroup_stream(&mut peer, 22, 1, 0, 960, &packet).await;
+                // 移行が完了してから、移行先 URL の fragment で変数置換される catalog を送る
+                send_catalog_rx
+                    .await
+                    .expect("テストから catalog 送信の指示が届くこと");
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 1,
+                            object_id: 0,
+                        },
+                        gzip_variable_track_name_catalog_json(),
+                    )],
+                )
+                .await;
+                release_rx.await.expect("テストから終了指示が届くこと");
+            });
+
+            let peer1 = tokio::spawn(async move {
+                let mut peer = server1
+                    .accept()
+                    .await
+                    .expect("移行元の接続を受理できること");
+                peer.establish()
+                    .await
+                    .expect("移行元で SETUP を交換できること");
+                let packet = encode_opus_silence(48_000, 1);
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        variable_track_name_catalog_json(),
+                    )],
+                )
+                .await;
+                let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+                assert_eq!(
+                    audio.track_name,
+                    b"audio".to_vec(),
+                    "起動時の catalog で変数置換が適用され、audio track を購読すること"
+                );
+                send_audio_subgroup_stream(&mut peer, 9, 0, 0, 0, &packet).await;
+                proceed_rx
+                    .await
+                    .expect("テストから GOAWAY の指示が届くこと");
+                peer.send_goaway(peer2_uri, 5000)
+                    .await
+                    .expect("移行先を指す GOAWAY を送れること");
+                peer.recv_close_code()
+                    .await
+                    .expect("旧 session の終了コードを観測できること")
+            });
+
+            let first = pipeline.next_audio().await;
+            assert_eq!(first.pts_us, 0, "移行前の音声が届くこと");
+            proceed_tx.send(()).expect("GOAWAY を指示できること");
+            let migrated = pipeline.next_audio().await;
+            assert_eq!(
+                migrated.pts_us, 20_000,
+                "移行中に取りこぼした音声の次の live の音声が続くこと"
+            );
+            send_catalog_tx
+                .send(())
+                .expect("移行先へ catalog を送る指示を出せること");
+            wait_for_log(&mut run_logs, "tracks=[audio-migrated]").await;
+            // 旧 session の close は run の移行後処理が行うため、shutdown で打ち切られる前に
+            // 待つ。待ってから shutdown することで「旧 session が NO_ERROR で閉じる」ことと
+            // 「移行先の音声が届く」ことを競合なく確認できる
+            assert_eq!(
+                tokio::time::timeout(EVENT_WAIT_TIMEOUT, peer1)
+                    .await
+                    .expect("旧 session の close が上限時間内に完了すること")
+                    .expect("peer1 のタスクが panic しないこと"),
+                0,
+                "旧 session は NO_ERROR (0) で閉じること"
+            );
+            let audio_rx = std::sync::Arc::clone(&pipeline.audio_rx);
+            pipeline.finish().await.expect("run が正常終了すること");
+            assert!(
+                drain_audio(&audio_rx).is_empty(),
+                "同じ Object が二重に流れないこと"
+            );
+            release_tx.send(()).expect("peer2 を終了できること");
+            peer2.await.expect("peer2 のタスクが panic しないこと");
+        })
+        .await;
+    }
+
+    /// request stream GOAWAY で catalog 購読を別 URL の side session へ移行し、
+    /// side session の URL fragment で変数置換が適用されること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_resolves_catalog_variables_on_the_migration_side_session() {
+        run_with_timeout(async {
+            let mut server1 = TestPeerServer::start()
+                .await
+                .expect("移行元のサーバーを起動できること");
+            let mut server2 = TestPeerServer::start()
+                .await
+                .expect("移行先のサーバーを起動できること");
+            let initial_fragment = "msf:moq-example--catalog&track=audio&label=hello";
+            let side_fragment = "msf:moq-example--catalog&track=audio-side&label=hello";
+            let mut run_logs = subscribe_run_logs();
+            let side_uri = new_session_uri_with_fragment(server2.local_addr(), side_fragment);
+            let mut config = test_audio_config(server1.local_addr());
+            config.url = moqt_url_with_fragment(server1.local_addr(), initial_fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            let packet = encode_opus_silence(48_000, 1);
+            let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer2 = tokio::spawn(async move {
+                let mut peer = server2
+                    .accept()
+                    .await
+                    .expect("side session の接続を受理できること");
+                peer.establish()
+                    .await
+                    .expect("side session で SETUP を交換できること");
+                // catalog 購読だけを side session で再発行する
+                let catalog = accept_subscription_with_track_properties(
+                    &mut peer,
+                    31,
+                    MessageParameters::new(),
+                    gzip_track_properties(),
+                )
+                .await;
+                assert!(
+                    catalog.parameters.fill_parameters().is_some(),
+                    "side session の catalog 購読に FILL_PARAMETERS が載ること"
+                );
+                send_catalog_subgroup_stream(
+                    &mut peer,
+                    31,
+                    &[(
+                        Location {
+                            group_id: 1,
+                            object_id: 0,
+                        },
+                        gzip_variable_track_name_catalog_json(),
+                    )],
+                )
+                .await;
+                release_rx.await.expect("テストから終了指示が届くこと");
+            });
+
+            let peer1 = tokio::spawn(async move {
+                let mut peer = server1
+                    .accept()
+                    .await
+                    .expect("移行元の接続を受理できること");
+                peer.establish()
+                    .await
+                    .expect("移行元で SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        variable_track_name_catalog_json(),
+                    )],
+                )
+                .await;
+                let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+                assert_eq!(
+                    audio.track_name,
+                    b"audio".to_vec(),
+                    "起動時の catalog で変数置換が適用され、audio track を購読すること"
+                );
+                send_audio_subgroup_stream(&mut peer, 9, 0, 0, 0, &packet).await;
+                proceed_rx
+                    .await
+                    .expect("テストから GOAWAY の指示が届くこと");
+                peer.send_goaway_on_request_stream(catalog.request_id, side_uri, 5000)
+                    .await
+                    .expect("catalog の request stream に GOAWAY を送れること");
+                peer.recv_close_code()
+                    .await
+                    .expect("shutdown の CONNECTION_CLOSE を観測できること")
+            });
+
+            let first = pipeline.next_audio().await;
+            assert_eq!(first.pts_us, 0, "移行前の音声が届くこと");
+            proceed_tx.send(()).expect("GOAWAY を指示できること");
+            wait_for_log(&mut run_logs, "tracks=[audio-side]").await;
+            pipeline.finish().await.expect("run が正常終了すること");
+            release_tx.send(()).expect("side session を終了できること");
+            peer2.await.expect("peer2 のタスクが panic しないこと");
+            assert_eq!(
+                peer1.await.expect("peer1 のタスクが panic しないこと"),
+                0,
+                "shutdown は NO_ERROR (0) で接続を閉じること"
+            );
+        })
+        .await;
+    }
+
+    /// catalog の request stream を side session へ移行したとき、MSF_COMPRESSION が
+    /// 未サポートなら catalog の payload を処理せず、移行を失敗させること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_rejects_an_unsupported_catalog_compression_on_the_migration_side_session() {
+        run_with_timeout(async {
         let mut server1 = TestPeerServer::start()
             .await
             .expect("移行元のサーバーを起動できること");
         let mut server2 = TestPeerServer::start()
             .await
             .expect("移行先のサーバーを起動できること");
-        let peer2_uri = new_session_uri(server2.local_addr());
-        let pipeline = RunningPipeline::start(server1.local_addr());
-        // 移行を始める指示 (旧 session の音声をテストが観測してから送る)
+        let initial_fragment = "msf:moq-example--catalog&track=audio&label=hello";
+        let side_fragment = "msf:moq-example--catalog&track=audio-side&label=hello";
+        let mut run_logs = subscribe_run_logs();
+        let side_uri = new_session_uri_with_fragment(server2.local_addr(), side_fragment);
+        let mut config = test_audio_config(server1.local_addr());
+        config.url = moqt_url_with_fragment(server1.local_addr(), initial_fragment);
+        let pipeline = RunningPipeline::start_with_config(config);
+        let packet = encode_opus_silence(48_000, 1);
         let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
-        // 移行先の peer をテストの終了まで保持する指示
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release1_tx, release1_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release2_tx, release2_rx) = tokio::sync::oneshot::channel::<()>();
 
         let peer2 = tokio::spawn(async move {
             let mut peer = server2
                 .accept()
                 .await
-                .expect("移行先の接続を受理できること");
+                .expect("side session の接続を受理できること");
             peer.establish()
                 .await
-                .expect("移行先で SETUP を交換できること");
-            let packet = encode_opus_silence(48_000, 1);
-            // catalog は FILL_PARAMETERS 付きで張り直される
-            let catalog = accept_subscription(&mut peer, 21, MessageParameters::new()).await;
+                .expect("side session で SETUP を交換できること");
+            let catalog = accept_subscription_with_track_properties(
+                &mut peer,
+                31,
+                MessageParameters::new(),
+                unsupported_track_properties(),
+            )
+            .await;
             assert!(
                 catalog.parameters.fill_parameters().is_some(),
-                "移行先の catalog 購読に FILL_PARAMETERS が載ること"
+                "side session の catalog 購読に FILL_PARAMETERS が載ること"
             );
-            // 音声は旧 session の最後の位置から再購読される
-            let audio = accept_subscription(&mut peer, 22, MessageParameters::new()).await;
-            assert_eq!(
-                audio
-                    .parameters
-                    .location_filter_typed()
-                    .expect("音声の LOCATION_FILTER を読めること"),
-                Some(LocationFilter::AbsoluteStart {
-                    start: Location {
-                        group_id: 0,
-                        object_id: 0,
-                    },
-                }),
-                "音声の再購読は最後に受信した位置から始めること"
-            );
-            // 移行中に取りこぼした同じ Object と、その次の live の Object を送る
-            send_audio_subgroup_stream(&mut peer, 22, 0, 0, 0, &packet).await;
-            send_audio_subgroup_stream(&mut peer, 22, 1, 0, 960, &packet).await;
-            release_rx.await.expect("テストから終了指示が届くこと");
+            release2_rx.await.expect("テストから終了指示が届くこと");
         });
 
         let peer1 = tokio::spawn(async move {
@@ -3047,7 +3594,6 @@ async fn run_migrates_the_audio_session_without_gaps_or_duplicates() {
             peer.establish()
                 .await
                 .expect("移行元で SETUP を交換できること");
-            let packet = encode_opus_silence(48_000, 1);
             let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
             send_catalog_fill_fetch_stream(
                 &mut peer,
@@ -3057,52 +3603,267 @@ async fn run_migrates_the_audio_session_without_gaps_or_duplicates() {
                         group_id: 0,
                         object_id: 0,
                     },
-                    audio_catalog_json(),
+                    variable_track_name_catalog_json(),
                 )],
             )
             .await;
-            let _audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+            assert_eq!(
+                audio.track_name,
+                b"audio".to_vec(),
+                "起動時の catalog で変数置換が適用され、audio track を購読すること"
+            );
             send_audio_subgroup_stream(&mut peer, 9, 0, 0, 0, &packet).await;
             proceed_rx
                 .await
                 .expect("テストから GOAWAY の指示が届くこと");
-            peer.send_goaway(peer2_uri, 5000)
+            peer.send_goaway_on_request_stream(catalog.request_id, side_uri, 5000)
                 .await
-                .expect("移行先を指す GOAWAY を送れること");
-            peer.recv_close_code()
-                .await
-                .expect("旧 session の終了コードを観測できること")
+                .expect("catalog の request stream に GOAWAY を送れること");
+            release1_rx.await.expect("テストから終了指示が届くこと");
         });
 
         let first = pipeline.next_audio().await;
         assert_eq!(first.pts_us, 0, "移行前の音声が届くこと");
         proceed_tx.send(()).expect("GOAWAY を指示できること");
-        let migrated = pipeline.next_audio().await;
-        assert_eq!(
-            migrated.pts_us, 20_000,
-            "移行中に取りこぼした音声の次の live の音声が続くこと"
-        );
-        // 旧 session の close は run の移行後処理が行うため、shutdown で打ち切られる前に
-        // 待つ。待ってから shutdown することで「旧 session が NO_ERROR で閉じる」ことと
-        // 「移行先の音声が届く」ことを競合なく確認できる
-        assert_eq!(
-            tokio::time::timeout(EVENT_WAIT_TIMEOUT, peer1)
-                .await
-                .expect("旧 session の close が上限時間内に完了すること")
-                .expect("peer1 のタスクが panic しないこと"),
-            0,
-            "旧 session は NO_ERROR (0) で閉じること"
-        );
-        let audio_rx = std::sync::Arc::clone(&pipeline.audio_rx);
-        pipeline.finish().await.expect("run が正常終了すること");
-        assert!(
-            drain_audio(&audio_rx).is_empty(),
-            "同じ Object が二重に流れないこと"
-        );
-        release_tx.send(()).expect("peer2 を終了できること");
-        peer2.await.expect("peer2 のタスクが panic しないこと");
+        wait_for_log(
+            &mut run_logs,
+            "failed to read MSF_COMPRESSION for the re-issued catalog subscription on the side session",
+        )
+        .await;
+        release1_tx.send(()).expect("移行元の peer を終了できること");
+        release2_tx.send(()).expect("side session の peer を終了できること");
+        tokio::time::timeout(Duration::from_secs(10), peer1)
+            .await
+            .expect("移行元の peer が終了すること")
+            .expect("peer1 のタスクが panic しないこと");
+        tokio::time::timeout(Duration::from_secs(10), peer2)
+            .await
+            .expect("side session の peer が終了すること")
+            .expect("peer2 のタスクが panic しないこと");
+        let run_result = tokio::time::timeout(FINISH_TIMEOUT, pipeline.handle)
+            .await
+            .expect("run が終了すること")
+            .expect("run のタスクが panic しないこと");
+        let _ = run_result;
     })
     .await;
+    }
+
+    /// 同一 session で catalog の request stream を再発行したとき、SUBSCRIBE_OK の
+    /// MSF_COMPRESSION を反映して gzip catalog を展開し、変数置換を適用すること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_reissues_the_catalog_request_stream_with_gzip_catalog() {
+        run_with_timeout(async {
+            let mut server = TestPeerServer::start()
+                .await
+                .expect("テスト用サーバーを起動できること");
+            let fragment =
+                "msf:moq-example--catalog&track=audio&label=hello&reissued=audio-reissued";
+            let mut run_logs = subscribe_run_logs();
+            let mut config = test_audio_config(server.local_addr());
+            config.url = moqt_url_with_fragment(server.local_addr(), fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            let packet = encode_opus_silence(48_000, 1);
+            let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer = tokio::spawn(async move {
+                let mut peer = server
+                    .accept()
+                    .await
+                    .expect("client の接続を受理できること");
+                peer.establish().await.expect("SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        variable_track_name_catalog_json(),
+                    )],
+                )
+                .await;
+                let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+                assert_eq!(
+                    audio.track_name,
+                    b"audio".to_vec(),
+                    "起動時の catalog で変数置換が適用され、audio track を購読すること"
+                );
+                send_audio_subgroup_stream(&mut peer, 9, 0, 0, 0, &packet).await;
+                proceed_rx
+                    .await
+                    .expect("テストから GOAWAY の指示が届くこと");
+                peer.send_goaway_on_request_stream(catalog.request_id, Vec::new(), 5000)
+                    .await
+                    .expect("catalog の request stream に GOAWAY を送れること");
+                let reissued = accept_subscription_with_track_properties(
+                    &mut peer,
+                    21,
+                    MessageParameters::new(),
+                    gzip_track_properties(),
+                )
+                .await;
+                assert!(
+                    reissued.parameters.fill_parameters().is_some(),
+                    "再発行した catalog 購読に FILL_PARAMETERS が載ること"
+                );
+                send_catalog_subgroup_stream(
+                    &mut peer,
+                    21,
+                    &[(
+                        Location {
+                            group_id: 1,
+                            object_id: 0,
+                        },
+                        gzip_catalog_json(&variable_track_name_catalog_json_with("reissued")),
+                    )],
+                )
+                .await;
+                release_rx.await.expect("テストから終了指示が届くこと");
+            });
+
+            let first = pipeline.next_audio().await;
+            assert_eq!(first.pts_us, 0, "移行前の音声が届くこと");
+            proceed_tx.send(()).expect("GOAWAY を指示できること");
+            wait_for_log(
+                &mut run_logs,
+                "Applied MSF catalog (group=1, object=0): tracks=[audio-reissued]",
+            )
+            .await;
+            pipeline.finish().await.expect("run が正常終了すること");
+            release_tx.send(()).expect("peer を終了できること");
+            peer.await.expect("peer のタスクが panic しないこと");
+        })
+        .await;
+    }
+
+    /// 同一 session で catalog を再発行したとき、MSF_COMPRESSION が未サポートなら
+    /// catalog の payload を処理せず、session をエラーで終了すること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_rejects_an_unsupported_catalog_compression_on_request_reissue() {
+        run_with_timeout(async {
+            let mut server = TestPeerServer::start()
+                .await
+                .expect("テスト用サーバーを起動できること");
+            let fragment = "msf:moq-example--catalog&track=audio&label=hello";
+            let mut config = test_audio_config(server.local_addr());
+            config.url = moqt_url_with_fragment(server.local_addr(), fragment);
+            let pipeline = RunningPipeline::start_with_config(config);
+            let packet = encode_opus_silence(48_000, 1);
+            let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let peer = tokio::spawn(async move {
+                let mut peer = server
+                    .accept()
+                    .await
+                    .expect("client の接続を受理できること");
+                peer.establish().await.expect("SETUP を交換できること");
+                let catalog = accept_subscription(&mut peer, 7, MessageParameters::new()).await;
+                send_catalog_fill_fetch_stream(
+                    &mut peer,
+                    catalog.request_id,
+                    &[(
+                        Location {
+                            group_id: 0,
+                            object_id: 0,
+                        },
+                        variable_track_name_catalog_json(),
+                    )],
+                )
+                .await;
+                let audio = accept_subscription(&mut peer, 9, MessageParameters::new()).await;
+                assert_eq!(
+                    audio.track_name,
+                    b"audio".to_vec(),
+                    "起動時の catalog で変数置換が適用され、audio track を購読すること"
+                );
+                send_audio_subgroup_stream(&mut peer, 9, 0, 0, 0, &packet).await;
+                proceed_rx
+                    .await
+                    .expect("テストから GOAWAY の指示が届くこと");
+                peer.send_goaway_on_request_stream(catalog.request_id, Vec::new(), 5000)
+                    .await
+                    .expect("catalog の request stream に GOAWAY を送れること");
+                let reissued = accept_subscription_with_track_properties(
+                    &mut peer,
+                    21,
+                    MessageParameters::new(),
+                    unsupported_track_properties(),
+                )
+                .await;
+                assert!(
+                    reissued.parameters.fill_parameters().is_some(),
+                    "再発行した catalog 購読に FILL_PARAMETERS が載ること"
+                );
+                peer.recv_close_code()
+                    .await
+                    .expect("未サポートの圧縮方式で session が閉じることを観測できること")
+            });
+
+            let first = pipeline.next_audio().await;
+            assert_eq!(first.pts_us, 0, "移行前の音声が届くこと");
+            proceed_tx.send(()).expect("GOAWAY を指示できること");
+            let close_code = peer.await.expect("peer のタスクが panic しないこと");
+            assert_ne!(
+                close_code, 0,
+                "未サポートの catalog 圧縮方式では PROTOCOL_VIOLATION で session を閉じること"
+            );
+            let run_result = tokio::time::timeout(FINISH_TIMEOUT, pipeline.handle)
+                .await
+                .expect("run が終了すること")
+                .expect("run のタスクが panic しないこと");
+            assert!(
+                run_result.is_err(),
+                "未サポートの catalog 圧縮方式では run がエラー終了すること"
+            );
+        })
+        .await;
+    }
+    /// 移行先の catalog 購読で未サポートの MSF_COMPRESSION を受けたら移行を失敗させること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resubscribe_tracks_rejects_an_unsupported_catalog_compression() {
+        run_with_timeout(async {
+            let (mut peer, mut client, _acceptor) = connect_pair().await;
+            let plan = ResubscribePlan {
+                catalog_namespace: Some(test_track_namespace()),
+                video: None,
+                audio: None,
+                sap_timeline: None,
+                rendezvous_timeout_ms: 10_000,
+            };
+            let last_locations = LastReceivedLocations::default();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let peer_task = tokio::spawn(async move {
+                let catalog = accept_subscription_with_track_properties(
+                    &mut peer,
+                    7,
+                    MessageParameters::new(),
+                    unsupported_track_properties(),
+                )
+                .await;
+                assert!(
+                    catalog.parameters.fill_parameters().is_some(),
+                    "catalog の再購読に FILL_PARAMETERS が載ること"
+                );
+                release_rx.await.expect("テストから終了指示が届くこと");
+            });
+            let result = resubscribe_tracks(&mut client, &plan, &last_locations).await;
+            release_tx.send(()).expect("peer を終了できること");
+            peer_task.await.expect("peer のタスクが panic しないこと");
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Moqt(MessageError::UnsupportedCompression(2)))
+                ),
+                "未サポートの catalog 圧縮方式では移行先の再購読が失敗すること"
+            );
+        })
+        .await;
+    }
 }
 
 /// request stream 単位の再発行の前後で音声が連続すること

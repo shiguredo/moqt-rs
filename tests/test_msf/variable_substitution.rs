@@ -78,6 +78,23 @@ fn resolve_msf_prefixed_fragment() {
 }
 
 #[test]
+fn resolve_msf_track_identifier_with_equals_is_not_a_variable_pair() {
+    // track-identifier は `=` を含み得るが、先頭要素を変数ペアとして解釈しないこと
+    let json = br#"{"version":"draft-02","tracks":[{"name":"%msf:ns%","packaging":"loc","isLive":true,"label":"%token%"}]}"#;
+    let resolved = resolve_catalog_variables(json, "msf:ns=foo--track&token=real")
+        .expect("テストフィクスチャの前提条件を満たす");
+    let text = String::from_utf8(resolved).expect("テストフィクスチャの前提条件を満たす");
+    assert!(
+        text.contains("\"name\":\"%msf:ns%\""),
+        "track-identifier の `=` を変数ペアとして使わないこと: {text}"
+    );
+    assert!(
+        text.contains("\"label\":\"real\""),
+        "先頭要素の後ろの変数は解決すること: {text}"
+    );
+}
+
+#[test]
 fn resolve_error_kinds() {
     // 未閉じと不正参照でメッセージ種別が異なること
     let unclosed = br#"{"name":"%id"}"#;
@@ -211,6 +228,18 @@ fn fragment_pairs_parse() {
     assert_eq!(
         parse_fragment_pairs("").expect("テストフィクスチャの前提条件を満たす"),
         Vec::new()
+    );
+}
+
+#[test]
+fn fragment_pairs_skip_msf_track_identifier() {
+    // `msf:` で始まる fragment の先頭要素は `=` を含んでも変数ペアにならないこと
+    let pairs = parse_fragment_pairs("msf:ns=foo--track&token=real")
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
+        pairs,
+        vec![("token".to_string(), "real".to_string())],
+        "track-identifier を変数ペアとして扱わないこと"
     );
 }
 
@@ -474,5 +503,46 @@ fn resolve_rejects_escaped_percent() {
             Err(MessageError::InvalidCatalog(_))
         ),
         "変数参照でないリテラル % を拒否すること"
+    );
+}
+
+/// 置換後の出力が展開後サイズの上限を超える場合は拒否すること
+#[test]
+fn resolve_rejects_output_over_the_limit() {
+    let value = "a".repeat(1_000_000);
+    let fragment = format!("id={value}");
+    let json = br#"{"version":"draft-02","tracks":[{"name":"%id%%id%%id%%id%%id%%id%%id%%id%%id%%id%%id%%id%%id%%id%%id%%id%%id%","packaging":"loc","isLive":true}]}"#;
+    let Err(MessageError::InvalidCatalog(reason)) = resolve_catalog_variables(json, &fragment)
+    else {
+        panic!("置換後の出力が上限を超える場合は拒否すること");
+    };
+    assert!(
+        reason.contains("resolved catalog exceeds"),
+        "出力サイズの上限超過が分かる理由であること: {reason}"
+    );
+}
+
+/// gzip の catalog を展開してから変数置換して decode できること
+#[test]
+fn decode_with_variables_resolves_after_gzip_decompression() {
+    let json = br#"{"version":"draft-02","tracks":[{"name":"audio","packaging":"loc","isLive":true,"label":"%label%"}]}"#;
+    let document = MsfCatalogDocument::decode(json, MsfCompression::None)
+        .expect("変数を含む catalog を decode できること");
+    let compressed = document
+        .encode(MsfCompression::Gzip)
+        .expect("テスト用の catalog を gzip 圧縮できること");
+    let resolved = MsfCatalogDocument::decode_with_variables(
+        &compressed,
+        MsfCompression::Gzip,
+        "msf:moq-example--catalog&label=hello",
+    )
+    .expect("gzip の catalog を展開して変数置換できること");
+    let MsfCatalogDocument::Full(catalog) = resolved else {
+        panic!("独立した catalog が Full としてデコードされること");
+    };
+    assert_eq!(
+        catalog.tracks[0].label.as_deref(),
+        Some("hello"),
+        "label の変数が fragment の値に置換されること"
     );
 }

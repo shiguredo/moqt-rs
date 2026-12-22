@@ -141,7 +141,12 @@ pub enum MessageError {
     /// (uncompressed) と 1 (GZIP) を全実装が MUST support すると定める。値 2 以上は
     /// 未サポートであり、subscriber は payload を処理してはならない。Track Property の
     /// 場合は track の unsubscribe を促し、Object Property の場合は当該 object だけを
-    /// 処理しない。セッションは閉じない。
+    /// 処理しない。このエラー自体はセッション終了コードを持たない。
+    ///
+    /// catalog track の Track Property で未サポート値を受けた購読者は catalog を処理
+    /// できないため、catalog の購読を継続できない。購読側のアプリケーションは catalog の
+    /// 購読またはセッションを終了することがある (moq-sub は catalog の購読・移行を失敗
+    /// させる)。
     UnsupportedCompression(u64),
 }
 

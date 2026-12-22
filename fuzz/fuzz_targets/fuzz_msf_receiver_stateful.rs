@@ -88,7 +88,13 @@ fuzz_target!(|steps: Vec<Step>| {
             },
         };
         if let Ok(object) =
-            MsfCatalogObject::decode_with_object_properties(location, json.as_bytes(), None, None)
+            MsfCatalogObject::decode_with_object_properties(
+                location,
+                json.as_bytes(),
+                None,
+                None,
+                "",
+            )
         {
             let _ = receiver.apply(object);
         }

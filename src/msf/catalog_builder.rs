@@ -41,8 +41,7 @@ const MSF_AUTH_SCHEME_CAT: &str = "cat";
 ///
 /// draft-ietf-moq-msf-02 §5.2.43 (Token Delivery via URI) / §5.4 (Variable Substitution)。
 /// `authInfo` の値は scheme 固有の JSON 値であるため、JSON 文字列として持つ。
-/// `%cat%` の end-to-end な解決は、moq-sub に変数置換の呼び出し経路が無いため本実装の
-/// 範囲外である (catalog は未解決の参照を載せたまま送る)。
+/// moq-pub は未解決の参照を載せたまま送り、受信側が URI fragment で解決する。
 const CAT_AUTH_INFO_VALUE: &str = "\"%cat%\"";
 
 /// 映像の Video Config を指す initDataList entry の id

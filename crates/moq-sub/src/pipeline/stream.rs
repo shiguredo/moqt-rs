@@ -408,6 +408,7 @@ pub(super) async fn deliver_catalog_fetch_response(
         stream_id,
         fetch_decoder,
         ctx.catalog_compression,
+        &ctx.catalog_fragment,
     )
     .await
     {
@@ -933,6 +934,7 @@ pub(super) async fn handle_subgroup_catalog_stream(
         sg_decoder,
         header,
         ctx.catalog_compression,
+        &ctx.catalog_fragment,
     )
     .await
     {

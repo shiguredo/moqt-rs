@@ -40,7 +40,7 @@ impl MsfCatalogObject {
     /// [`Self::decode_with_compression`] を使う。
     #[cfg(test)]
     pub fn decode(location: Location, payload: &[u8]) -> Result<Self, MessageError> {
-        Self::decode_with_compression(location, payload, MsfCompression::None)
+        Self::decode_with_compression(location, payload, MsfCompression::None, "")
     }
 
     /// Object Properties の MSF_COMPRESSION に従って catalog Object をデコードする
@@ -52,11 +52,17 @@ impl MsfCatalogObject {
     /// draft-ietf-moq-msf-02 §12.1: publisher は Track Property と Object Property の
     /// 両方を使ってはならない (MUST NOT)。両方に MSF_COMPRESSION がある場合は
     /// `MalformedTrack` を返す。
+    ///
+    /// `fragment` は catalog を取得した URI の `#` 以降全体 (`msf:` を含む) であり、
+    /// 展開後の JSON に変数置換を適用するために使う
+    /// (draft-ietf-moq-msf-02 §5.2.43 / §5.4)。fragment が無い場合は空文字列を渡す。
+    /// fragment の値は percent-decode せず、未定義の変数参照は保持する。
     pub fn decode_with_object_properties(
         location: Location,
         payload: &[u8],
         properties_bytes: Option<&[u8]>,
         track_compression: Option<MsfCompression>,
+        fragment: &str,
     ) -> Result<Self, MessageError> {
         let object_compression = match properties_bytes {
             Some(bytes) => {
@@ -69,19 +75,25 @@ impl MsfCatalogObject {
             None => None,
         };
         let compression = compression::resolve(track_compression, object_compression)?;
-        Self::decode_with_compression(location, payload, compression)
+        Self::decode_with_compression(location, payload, compression, fragment)
     }
 
     /// MSF_COMPRESSION property の値に従って catalog Object をデコードする
     ///
     /// draft-ietf-moq-msf-02 §5.5 / §12.1: Track Property が Gzip なら全 Object が
     /// 圧縮されている。呼び出し側が購読の Track Property から解決した値を渡す。
+    ///
+    /// `fragment` は catalog を取得した URI の `#` 以降全体 (`msf:` を含む) であり、
+    /// 圧縮展開の後に変数置換を適用してから JSON を decode する
+    /// (draft-ietf-moq-msf-02 §5.4 (Variable Substitution))。fragment が無い場合は
+    /// 空文字列を渡す。fragment の値は percent-decode せず、未定義の変数参照は保持する。
     pub fn decode_with_compression(
         location: Location,
         payload: &[u8],
         compression: MsfCompression,
+        fragment: &str,
     ) -> Result<Self, MessageError> {
-        let document = MsfCatalogDocument::decode(payload, compression)?;
+        let document = MsfCatalogDocument::decode_with_variables(payload, compression, fragment)?;
         Ok(Self { location, document })
     }
 }
@@ -1116,6 +1128,7 @@ mod compression_tests {
             },
             &encoded,
             MsfCompression::Gzip,
+            "",
         )
         .expect("Gzip signal の catalog をデコードできること");
         assert_eq!(object.document, document);
@@ -1148,6 +1161,7 @@ mod compression_tests {
             &encoded,
             Some(&property_bytes),
             None,
+            "",
         )
         .expect("Object Property の Gzip signal でデコードできること");
         assert_eq!(object.document, document);
@@ -1168,6 +1182,7 @@ mod compression_tests {
             &encoded,
             None,
             None,
+            "",
         )
         .expect_err("signal なしの gzip は catalog として受理しないこと");
     }
@@ -1199,6 +1214,7 @@ mod compression_tests {
             &encoded,
             Some(&property_bytes),
             None,
+            "",
         )
         .expect_err("未サポートの値は拒否すること");
     }
@@ -1218,6 +1234,7 @@ mod compression_tests {
             &encoded,
             None,
             Some(MsfCompression::Gzip),
+            "",
         )
         .expect("Track Property の Gzip signal でデコードできること");
         assert_eq!(object.document, document);
@@ -1251,6 +1268,7 @@ mod compression_tests {
                 &encoded,
                 Some(&property_bytes),
                 Some(MsfCompression::Gzip),
+                "",
             ),
             Err(MessageError::MalformedTrack(
                 "track and object MSF_COMPRESSION are both set"
@@ -1290,7 +1308,113 @@ mod compression_tests {
             },
             &encoded,
             MsfCompression::None,
+            "",
         )
         .expect_err("signal なしの gzip は catalog として受理しないこと");
+    }
+
+    /// gzip の catalog は展開してから変数置換すること
+    #[test]
+    fn decode_with_compression_resolves_variables_after_gzip_decompression() {
+        let json = br#"{"version":"draft-02","tracks":[{"name":"audio","packaging":"loc","isLive":true,"label":"%label%","authInfo":{"cat":"%cat%"}}]}"#;
+        let compressed = crate::msf::compress_json(json.to_vec(), MsfCompression::Gzip)
+            .expect("テスト用の catalog を gzip 圧縮できること");
+        let object = MsfCatalogObject::decode_with_compression(
+            Location {
+                group_id: 1,
+                object_id: 0,
+            },
+            &compressed,
+            MsfCompression::Gzip,
+            "msf:moq-example--catalog&label=hello&cat=token",
+        )
+        .expect("gzip の catalog を変数置換してデコードできること");
+        let MsfCatalogDocument::Full(catalog) = object.document else {
+            panic!("独立した catalog が Full としてデコードされること");
+        };
+        let track = &catalog.tracks[0];
+        assert_eq!(
+            track.label.as_deref(),
+            Some("hello"),
+            "label の変数が fragment の値に置換されること"
+        );
+        assert_eq!(
+            track.auth_info.as_ref().expect("authInfo があること")[0]
+                .value_raw
+                .as_slice(),
+            b"\"token\"".as_slice(),
+            "authInfo.cat の変数が fragment の値に置換されること"
+        );
+    }
+
+    /// Object Properties 経路でも非圧縮の catalog の変数置換を適用すること
+    #[test]
+    fn decode_with_object_properties_resolves_variables() {
+        let json = br#"{"version":"draft-02","tracks":[{"name":"audio","packaging":"loc","isLive":true,"label":"%label%"}]}"#;
+        let object = MsfCatalogObject::decode_with_object_properties(
+            Location {
+                group_id: 1,
+                object_id: 0,
+            },
+            json,
+            None,
+            None,
+            "msf:moq-example--catalog&label=hello",
+        )
+        .expect("Object Properties 経路でも変数置換してデコードできること");
+        let MsfCatalogDocument::Full(catalog) = object.document else {
+            panic!("独立した catalog が Full としてデコードされること");
+        };
+        assert_eq!(
+            catalog.tracks[0].label.as_deref(),
+            Some("hello"),
+            "label の変数が fragment の値に置換されること"
+        );
+    }
+
+    /// 未定義の変数参照は fragment の有無によらず保持すること
+    #[test]
+    fn decode_with_compression_keeps_undefined_variables() {
+        let json = br#"{"version":"draft-02","tracks":[{"name":"audio","packaging":"loc","isLive":true,"label":"%missing%"}]}"#;
+        for fragment in ["", "msf:moq-example--catalog&other=x"] {
+            let object = MsfCatalogObject::decode_with_compression(
+                Location {
+                    group_id: 1,
+                    object_id: 0,
+                },
+                json,
+                MsfCompression::None,
+                fragment,
+            )
+            .expect("未定義の変数参照は保持してデコードできること");
+            let MsfCatalogDocument::Full(catalog) = object.document else {
+                panic!("独立した catalog が Full としてデコードされること");
+            };
+            assert_eq!(
+                catalog.tracks[0].label.as_deref(),
+                Some("%missing%"),
+                "未定義の変数参照を保持すること: fragment={fragment:?}"
+            );
+        }
+    }
+
+    /// 不正な変数参照は InvalidCatalog として拒否すること
+    #[test]
+    fn decode_with_compression_rejects_invalid_variable_reference() {
+        let json = br#"{"version":"draft-02","tracks":[{"name":"audio","packaging":"loc","isLive":true,"label":"%unclosed"}]}"#;
+        let error = MsfCatalogObject::decode_with_compression(
+            Location {
+                group_id: 1,
+                object_id: 0,
+            },
+            json,
+            MsfCompression::None,
+            "msf:moq-example--catalog",
+        )
+        .expect_err("不正な変数参照はデコードエラーになること");
+        assert!(
+            matches!(&error, MessageError::InvalidCatalog(reason) if reason.contains("unclosed variable reference")),
+            "変数参照の誤りが InvalidCatalog になること: {error:?}"
+        );
     }
 }
