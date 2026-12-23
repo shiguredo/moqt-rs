@@ -257,7 +257,7 @@ pub(super) async fn flush_locmaf_audio_fade(context: &mut AudioInputContext<'_>)
             .unwrap_or(i64::MAX),
         }
     };
-    let chunk = build_locmaf_audio_chunk(&mut *context.cmaf, &encoded, timestamp)?;
+    let chunk = build_locmaf_audio_chunk(&mut *context.cmaf, encoded, timestamp)?;
     let mut locmaf = context.locmaf_audio();
     let sent = send_locmaf_audio_input(
         &mut locmaf,
@@ -1024,7 +1024,7 @@ pub(super) fn build_cmaf_audio_chunk(
 /// エラーになる。
 pub(super) fn build_locmaf_audio_chunk(
     cmaf: &mut Option<CmafPublishState>,
-    encoded: &[u8],
+    encoded: Vec<u8>,
     timestamp: u64,
 ) -> Result<LocmafChunk> {
     let cmaf = cmaf
@@ -1037,7 +1037,7 @@ pub(super) fn build_locmaf_audio_chunk(
         .ok_or_else(|| Error::Other("LOCMAF audio track is not configured".to_string()))?;
     let (payload, cenc) = match encryption {
         Some(encryption) => {
-            let (payload, cenc) = encrypt_locmaf_sample(encryption, encoded, Vec::new())?;
+            let (payload, cenc) = encrypt_locmaf_sample(encryption, &encoded, Vec::new())?;
             (Some(payload), Some(cenc))
         }
         None => (None, None),
@@ -1056,15 +1056,15 @@ pub(super) fn build_locmaf_audio_chunk(
             timestamp
         }
     };
+    let mdat_payload = match payload {
+        Some(payload) => payload,
+        None => encoded,
+    };
     match &mut track.writer {
-        // 平文の配信ではサンプルをそのまま渡し、chunk の組み立てで 1 回だけ複製する
-        DeferredTrackWriter::Locmaf(writer) => Ok(writer.write(
-            payload.as_deref().unwrap_or(encoded),
-            duration,
-            true,
-            timestamp,
-            cenc,
-        )?),
+        // 平文の配信ではサンプルをそのまま渡し、chunk の `mdat_payload` へ所有権を移す
+        DeferredTrackWriter::Locmaf(writer) => {
+            Ok(writer.write(mdat_payload, duration, true, timestamp, cenc)?)
+        }
         DeferredTrackWriter::Cmaf(_) => Err(Error::Other(
             "LOCMAF packaging is not initialized for the audio track".to_string(),
         )),
@@ -1189,7 +1189,7 @@ impl LocmafAudioGrouping {
 /// エンコード済み音声 1 チャンクを送信し、購読・カウンタを更新する
 pub(super) async fn deliver_audio_chunk(
     context: AudioDeliverContext<'_>,
-    encoded: &[u8],
+    encoded: Vec<u8>,
     timestamp: u64,
     send_timestamp_us: i64,
     send_duration_us: i64,
@@ -1276,7 +1276,7 @@ pub(super) async fn deliver_audio_chunk(
     // ここで 1 回だけ組み立て、PUBLISH / 受信 SUBSCRIBE / media_cache で同じものを使う
     let (payload, properties) = if config.packaging == Packaging::Cmaf {
         (
-            Cow::Owned(build_cmaf_audio_chunk(cmaf, encoded, timestamp)?),
+            Cow::Owned(build_cmaf_audio_chunk(cmaf, &encoded, timestamp)?),
             LocProperties::new(),
         )
     } else {
@@ -1286,7 +1286,7 @@ pub(super) async fn deliver_audio_chunk(
             audio_config.as_deref()
         };
         (
-            Cow::Borrowed(encoded),
+            Cow::Borrowed(encoded.as_slice()),
             build_audio_loc_properties(timestamp, *audio_timescale, audio_config),
         )
     };
@@ -1522,7 +1522,7 @@ pub(super) async fn process_audio_chunks(
                 locmaf_audio_grouping: &mut *locmaf_audio_grouping,
                 session_ended: &mut *session_ended,
             },
-            &encoded,
+            encoded,
             timestamp,
             send_timestamp_us,
             send_duration_us,

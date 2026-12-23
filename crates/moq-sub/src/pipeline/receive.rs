@@ -374,7 +374,7 @@ pub(super) async fn continue_pending_subscriber_locally(
                         return false;
                     }
                     held_bytes += data.len();
-                    held.push(data.to_vec());
+                    held.push(data);
                 }
                 // 終端。この読み出しは session への会計通知を遅らせるため、FIN はここでは
                 // 通知せず、終端種別を記録して以後の読み出しを止める (保持の解除後に

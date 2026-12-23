@@ -764,6 +764,8 @@ pub(super) async fn send_live_locmaf_video_frame(
     context: &mut VideoInputContext<'_>,
     ef: EncodedFrame,
 ) -> Result<()> {
+    let keyframe = ef.is_keyframe;
+    let timestamp = ef.timestamp;
     let chunk = {
         let cmaf = context.cmaf.as_mut().ok_or_else(|| {
             Error::Other("LOCMAF publishing state is not initialized".to_string())
@@ -795,15 +797,15 @@ pub(super) async fn send_live_locmaf_video_frame(
             None => (None, None),
         };
         let duration = track.duration;
+        let mdat_payload = match payload {
+            Some(payload) => payload,
+            None => ef.data,
+        };
         match &mut track.writer {
-            // 平文の配信ではサンプルをそのまま渡し、chunk の組み立てで 1 回だけ複製する
-            DeferredTrackWriter::Locmaf(writer) => Box::new(writer.write(
-                payload.as_deref().unwrap_or(ef.data.as_slice()),
-                duration,
-                ef.is_keyframe,
-                ef.timestamp,
-                cenc,
-            )?),
+            // 平文の配信ではサンプルをそのまま渡し、chunk の `mdat_payload` へ所有権を移す
+            DeferredTrackWriter::Locmaf(writer) => {
+                Box::new(writer.write(mdat_payload, duration, keyframe, timestamp, cenc)?)
+            }
             DeferredTrackWriter::Cmaf(_) => {
                 return Err(Error::Other(
                     "LOCMAF packaging is not initialized for the video track".to_string(),
@@ -815,7 +817,7 @@ pub(super) async fn send_live_locmaf_video_frame(
         context,
         LocmafInput::Chunk {
             chunk,
-            starts_group: ef.is_keyframe,
+            starts_group: keyframe,
         },
     )
     .await

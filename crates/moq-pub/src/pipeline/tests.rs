@@ -1034,7 +1034,7 @@ fn the_final_audio_chunk_becomes_a_locmaf_object() {
 
     // 平文の配信ではサンプルをそのまま 1 sample の chunk にする
     let mut cmaf = Some(test_locmaf_audio_publish_state(None));
-    let first = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 960)
+    let first = build_locmaf_audio_chunk(&mut cmaf, SAMPLE.to_vec(), 960)
         .expect("最後の音声チャンクを LOCMAF の chunk に組み立てられること");
     assert_eq!(first.mdat_payload, SAMPLE, "サンプルがそのまま入ること");
     assert_eq!(
@@ -1068,7 +1068,7 @@ fn the_final_audio_chunk_becomes_a_locmaf_object() {
             .is_empty(),
         "送る payload が空でないこと"
     );
-    let second = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 1_920)
+    let second = build_locmaf_audio_chunk(&mut cmaf, SAMPLE.to_vec(), 1_920)
         .expect("続く音声チャンクを LOCMAF の chunk に組み立てられること");
     assert_eq!(
         second.sequence_number, 2,
@@ -1079,7 +1079,7 @@ fn the_final_audio_chunk_becomes_a_locmaf_object() {
     let mut cmaf = Some(test_locmaf_audio_publish_state(
         Some(test_live_encryption()),
     ));
-    let encrypted = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 960)
+    let encrypted = build_locmaf_audio_chunk(&mut cmaf, SAMPLE.to_vec(), 960)
         .expect("暗号化する track でも最後の音声チャンクを組み立てられること");
     let cenc = encrypted
         .cenc
@@ -1122,7 +1122,7 @@ fn live_locmaf_audio_timeline_absorbs_capture_jitter() {
     let mut cmaf = Some(test_locmaf_audio_publish_state(None));
     let mut state = LocmafGroupState::new(locmaf_track_defaults(TIMESCALE, *b"soun", None));
     // 1 件目は TIMESTAMP をそのまま使う
-    let first = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 1_000_000)
+    let first = build_locmaf_audio_chunk(&mut cmaf, SAMPLE.to_vec(), 1_000_000)
         .expect("1 件目の chunk を組み立てられること");
     assert_eq!(
         first.base_media_decode_time, 1_000_000,
@@ -1136,7 +1136,7 @@ fn live_locmaf_audio_timeline_absorbs_capture_jitter() {
         "Group の先頭は full header であること"
     );
     // 2 件目は capture の時計で +230 us 揺れている。直前の終端へ揃える
-    let second = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 1_020_230)
+    let second = build_locmaf_audio_chunk(&mut cmaf, SAMPLE.to_vec(), 1_020_230)
         .expect("2 件目の chunk を組み立てられること");
     assert_eq!(
         second.base_media_decode_time, 1_020_000,
@@ -1150,7 +1150,7 @@ fn live_locmaf_audio_timeline_absorbs_capture_jitter() {
         "揃えた chunk は delta header で送れること"
     );
     // 1 chunk 分を取りこぼした場合は不連続として TIMESTAMP をそのまま使う
-    let skipped = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 1_060_180)
+    let skipped = build_locmaf_audio_chunk(&mut cmaf, SAMPLE.to_vec(), 1_060_180)
         .expect("取りこぼし後の chunk を組み立てられること");
     assert_eq!(
         skipped.base_media_decode_time, 1_060_180,
@@ -1164,7 +1164,7 @@ fn live_locmaf_audio_timeline_absorbs_capture_jitter() {
         "不連続の chunk は full header で再開すること"
     );
     // 不連続の後も、直前の chunk の終端から揺れを吸収する
-    let resumed = build_locmaf_audio_chunk(&mut cmaf, &SAMPLE, 1_080_300)
+    let resumed = build_locmaf_audio_chunk(&mut cmaf, SAMPLE.to_vec(), 1_080_300)
         .expect("不連続の次の chunk を組み立てられること");
     assert_eq!(
         resumed.base_media_decode_time, 1_080_180,

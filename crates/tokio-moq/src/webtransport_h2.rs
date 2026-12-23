@@ -422,6 +422,7 @@ impl WtH2Client {
                 streams: HashMap::new(),
                 pending_sends: HashMap::new(),
                 wt_out_pending: Vec::new(),
+                wt_out_offset: 0,
                 stop_sending_sent: HashSet::new(),
                 stop_sending_received: HashMap::new(),
                 stop_sending_tx,
@@ -1205,6 +1206,8 @@ impl Drop for BufferedRecvData {
 struct PendingSend {
     /// 未送信のデータ
     data: Vec<u8>,
+    /// `data` の何バイト目まで送信済みか
+    offset: usize,
     /// このデータを送り終えたら FIN を送るか
     fin: bool,
     /// 送信完了 (capsule への変換完了) を知らせる reply
@@ -1243,6 +1246,8 @@ struct DriverState {
     pending_sends: HashMap<WtStreamId, VecDeque<PendingSend>>,
     /// `poll_output` から取り出してまだ HTTP/2 へ流していない WT 出力
     wt_out_pending: Vec<u8>,
+    /// `wt_out_pending` の何バイト目まで HTTP/2 へ流したか
+    wt_out_offset: usize,
     /// `WT_STOP_SENDING` を送ったストリーム (以降の受信データを破棄する)
     stop_sending_sent: HashSet<WtStreamId>,
     /// peer から `WT_STOP_SENDING` を受けたストリームの台帳 (ストリーム ID → エラーコード)
@@ -1386,7 +1391,12 @@ impl DriverState {
                 self.pending_sends
                     .entry(stream_id)
                     .or_default()
-                    .push_back(PendingSend { data, fin, reply });
+                    .push_back(PendingSend {
+                        data,
+                        offset: 0,
+                        fin,
+                        reply,
+                    });
                 self.flush_pending_sends();
                 if !self.pump_and_flush().await {
                     return false;
@@ -1866,19 +1876,22 @@ impl DriverState {
                     .stream(stream_id)
                     .map_or(0, |stream| stream.send_available());
                 let available = session_available.min(stream_available);
-                let empty_fin = front.data.is_empty() && front.fin;
+                let remaining = front.data.len() - front.offset;
+                let empty_fin = remaining == 0 && front.fin;
                 if available == 0 && !empty_fin {
                     break;
                 }
-                let take = (available as usize).min(front.data.len());
+                let take = (available as usize).min(remaining);
                 let (chunk, is_last, send_fin) = {
                     let front = self
                         .pending_sends
                         .get_mut(&stream_id)
                         .and_then(|queue| queue.front_mut())
                         .expect("front was checked above");
-                    let chunk: Vec<u8> = front.data.drain(..take).collect();
-                    let is_last = front.data.is_empty();
+                    let end = front.offset + take;
+                    let chunk = front.data[front.offset..end].to_vec();
+                    front.offset = end;
+                    let is_last = front.offset == front.data.len();
                     (chunk, is_last, is_last && front.fin)
                 };
                 match self
@@ -1937,16 +1950,20 @@ impl DriverState {
     /// WT の出力を HTTP/2 の DATA として送信可能な分だけ流す
     fn pump_wt_output(&mut self) -> Result<()> {
         while let Some(out) = self.wt_session.poll_output() {
+            if self.wt_out_offset == self.wt_out_pending.len() {
+                self.wt_out_pending.clear();
+                self.wt_out_offset = 0;
+            }
             self.wt_out_pending.extend(out);
         }
-        if self.wt_out_pending.is_empty() {
+        if self.wt_out_offset == self.wt_out_pending.len() {
             return Ok(());
         }
         // 送信バッファに滞留データがある間は追加しない (固定容量 65535 の超過を避ける)
         if self.io.has_pending_send_data(self.connect_stream) {
             return Ok(());
         }
-        let mut sent = 0;
+        let mut sent = self.wt_out_offset;
         while sent < self.wt_out_pending.len() {
             let end = (sent + WT_SEND_CHUNK_SIZE).min(self.wt_out_pending.len());
             let chunk = self.wt_out_pending[sent..end].to_vec();
@@ -1956,7 +1973,11 @@ impl DriverState {
                 break;
             }
         }
-        self.wt_out_pending.drain(..sent);
+        self.wt_out_offset = sent;
+        if self.wt_out_offset == self.wt_out_pending.len() {
+            self.wt_out_pending.clear();
+            self.wt_out_offset = 0;
+        }
         Ok(())
     }
 

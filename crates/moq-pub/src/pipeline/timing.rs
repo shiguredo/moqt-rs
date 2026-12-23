@@ -54,7 +54,7 @@ impl CaptureTrack {
 /// 確認できないため、トラックごとに溜めて定期的に info で出す。
 pub(super) struct CaptureClockResiduals {
     /// トラックごとの直近の残差 (マイクロ秒)。添字は [`CaptureTrack::index`] が決める
-    pub(super) samples_us: [Vec<i64>; 2],
+    pub(super) samples_us: [VecDeque<i64>; 2],
     /// 直近に要約を出した時刻 (マイクロ秒)
     pub(super) last_report_us: i64,
     /// 直近の音声の補正の統計。音声トラックの換算のたびに更新する
@@ -72,7 +72,7 @@ impl CaptureClockResiduals {
     /// まだ 1 件も記録していない状態で作る
     pub(super) fn new() -> Self {
         Self {
-            samples_us: [Vec::new(), Vec::new()],
+            samples_us: [VecDeque::new(), VecDeque::new()],
             last_report_us: 0,
             audio_stats: None,
         }
@@ -95,9 +95,9 @@ impl CaptureClockResiduals {
     ) -> Option<[ResidualSummary; 2]> {
         let samples = &mut self.samples_us[track.index()];
         if samples.len() >= CAPTURE_RESIDUAL_SAMPLES {
-            samples.remove(0);
+            samples.pop_front();
         }
-        samples.push(difference_us);
+        samples.push_back(difference_us);
         if now_us.saturating_sub(self.last_report_us) < CAPTURE_RESIDUAL_REPORT_US {
             return None;
         }
@@ -112,6 +112,7 @@ impl CaptureClockResiduals {
             return None;
         }
         let mut sorted = samples.clone();
+        let sorted = sorted.make_contiguous();
         sorted.sort_unstable();
         Some(ResidualSummary {
             min_us: sorted[0],

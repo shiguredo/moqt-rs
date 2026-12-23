@@ -968,12 +968,14 @@ pub(super) async fn flush_cmaf_samples(state: &mut PublisherPipelineState<'_>) -
             locmaf_audio_grouping: &mut *state.locmaf_audio_grouping,
             session_ended: &mut *state.session_ended,
         };
-        let send_timestamp_us = i64::try_from(sample.timestamp).unwrap_or(i64::MAX);
-        let send_duration_us = i64::try_from(sample.duration_us).unwrap_or(i64::MAX);
+        let timestamp = sample.timestamp;
+        let duration_us = sample.duration_us;
+        let send_timestamp_us = i64::try_from(timestamp).unwrap_or(i64::MAX);
+        let send_duration_us = i64::try_from(duration_us).unwrap_or(i64::MAX);
         let outcome = deliver_audio_chunk(
             context,
-            &sample.data,
-            sample.timestamp,
+            sample.data,
+            timestamp,
             send_timestamp_us,
             send_duration_us,
             false,

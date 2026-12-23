@@ -29,16 +29,15 @@ impl LocmafWriter {
 
     /// 1 sample 分の chunk を組み立てる
     ///
-    /// `payload` は暗号化済みのサンプルであり、chunk の `mdat_payload` へ 1 回だけ複製する。
-    /// 呼び出し側は複製を避けるために `Cow` などを使う必要がない。`cenc` は保護する場合だけ
-    /// 渡す。
+    /// `payload` は暗号化済みのサンプルであり、そのまま `mdat_payload` として所有権を受け取る。
+    /// 呼び出し側は複製せずに渡せる。`cenc` は保護する場合だけ渡す。
     ///
     /// # Errors
     ///
     /// payload が `u32` に収まらない、または sequence_number が枯渇した場合にエラーになる。
     pub(crate) fn write(
         &mut self,
-        payload: &[u8],
+        payload: Vec<u8>,
         duration: u32,
         keyframe: bool,
         timestamp: u64,
@@ -61,7 +60,7 @@ impl LocmafWriter {
             composition_time_offsets: vec![0],
             cenc,
             gen_boxes: Vec::new(),
-            mdat_payload: payload.to_vec(),
+            mdat_payload: payload,
         })
     }
 }
@@ -125,7 +124,7 @@ mod tests {
     fn writes_one_sample_chunk() {
         let mut writer = LocmafWriter::new();
         let chunk = writer
-            .write(b"payload", 3_000, true, 90_000, None)
+            .write(b"payload".to_vec(), 3_000, true, 90_000, None)
             .expect("LOCMAF chunk を組み立てられること");
         assert_eq!(chunk.sample_count, 1, "sample 数が 1 であること");
         assert_eq!(
@@ -157,10 +156,10 @@ mod tests {
     fn increments_sequence_number() {
         let mut writer = LocmafWriter::new();
         let first = writer
-            .write(b"a", 1, false, 0, None)
+            .write(b"a".to_vec(), 1, false, 0, None)
             .expect("1 つ目の chunk を組み立てられること");
         let second = writer
-            .write(b"b", 1, false, 1, None)
+            .write(b"b".to_vec(), 1, false, 1, None)
             .expect("2 つ目の chunk を組み立てられること");
         assert_eq!(first.sequence_number, 1);
         assert_eq!(second.sequence_number, 2);
