@@ -17,7 +17,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, oneshot, watch};
 
 use shiguredo_moqt::decoder::MessageDecoder;
@@ -393,7 +392,7 @@ impl FetchResponseWriter {
             .encode_object(input, properties_data, &mut buf)
             .map_err(|e| TransportError::Internal(format!("fetch object encode: {e}")))?;
         buf.extend_from_slice(payload);
-        self.stream.send(Bytes::from(buf)).await?;
+        self.stream.send(buf).await?;
         Ok(())
     }
 
@@ -412,7 +411,7 @@ impl FetchResponseWriter {
         self.encoder
             .encode_end_of_non_existent_range(location.group_id, location.object_id, &mut buf)
             .map_err(|e| TransportError::Internal(format!("fetch end of range encode: {e}")))?;
-        self.stream.send(Bytes::from(buf)).await?;
+        self.stream.send(buf).await?;
         Ok(())
     }
 
@@ -430,7 +429,7 @@ impl FetchResponseWriter {
         self.encoder
             .encode_end_of_unknown_range(location.group_id, location.object_id, &mut buf)
             .map_err(|e| TransportError::Internal(format!("fetch end of range encode: {e}")))?;
-        self.stream.send(Bytes::from(buf)).await?;
+        self.stream.send(buf).await?;
         Ok(())
     }
 
@@ -454,7 +453,7 @@ impl FetchResponseWriter {
         self.encoder
             .encode_end_of_gone_range(location.group_id, location.object_id, &mut buf)
             .map_err(|e| TransportError::Internal(format!("fetch end of range encode: {e}")))?;
-        self.stream.send(Bytes::from(buf)).await?;
+        self.stream.send(buf).await?;
         Ok(())
     }
 
@@ -473,7 +472,7 @@ impl FetchResponseWriter {
         self.encoder
             .encode_end_of_group(&mut buf)
             .map_err(|e| TransportError::Internal(format!("fetch end of group encode: {e}")))?;
-        self.stream.send(Bytes::from(buf)).await?;
+        self.stream.send(buf).await?;
         Ok(())
     }
 
@@ -492,7 +491,7 @@ impl FetchResponseWriter {
         self.encoder
             .encode_end_of_track(&mut buf)
             .map_err(|e| TransportError::Internal(format!("fetch end of track encode: {e}")))?;
-        self.stream.send(Bytes::from(buf)).await?;
+        self.stream.send(buf).await?;
         Ok(())
     }
 
@@ -3294,7 +3293,7 @@ impl MoqtClient {
                 object_id,
             },
         )?;
-        stream.send(Bytes::from(buf)).await?;
+        stream.send(buf).await?;
         stream.finish().await?;
         data_plane.send_fetch_data_stream_closed(stream_id)?;
         Ok(())
@@ -3322,7 +3321,7 @@ impl MoqtClient {
             .insert(stream_id.0, request_id);
 
         let encoder = FetchStreamEncoder::new(request_id);
-        stream.send(Bytes::from(encoder.encode_header())).await?;
+        stream.send(encoder.encode_header()).await?;
         Ok(FetchResponseWriter {
             stream,
             data_plane,
@@ -3360,7 +3359,7 @@ impl MoqtClient {
 
         let encoder = FetchStreamEncoder::new(fill_request_id);
         let header = encoder.encode_header();
-        if let Err(e) = stream.send(Bytes::from(header)).await {
+        if let Err(e) = stream.send(header).await {
             // header 登録後に送信できなかった場合は transport と Session の双方を閉じる
             let _ = stream
                 .reset(DataStreamResetReason::InternalError.error_code(), None)
@@ -3434,7 +3433,7 @@ impl MoqtClient {
                 object_id,
             },
         )?;
-        stream.send(Bytes::from(buf)).await?;
+        stream.send(buf).await?;
         stream.finish().await?;
         data_plane.send_fetch_data_stream_closed(stream_id)?;
         Ok(())
@@ -3462,7 +3461,7 @@ impl MoqtClient {
         }
         .encode();
         let result = async {
-            stream.send(Bytes::from(buf)).await?;
+            stream.send(buf).await?;
             stream
                 .reset(DataStreamResetReason::InternalError.error_code(), None)
                 .await?;
@@ -3492,7 +3491,7 @@ impl MoqtClient {
             .insert(stream_id.0, request_id);
 
         let buf = FetchHeader { request_id }.encode();
-        stream.send(Bytes::from(buf)).await?;
+        stream.send(buf).await?;
         stream.finish().await?;
         data_plane.send_fetch_data_stream_closed(stream_id)?;
         Ok(())
@@ -4330,7 +4329,7 @@ impl SessionDriver {
                     // encode の段階で peer の MAX_CONTROL_MESSAGE_SIZE を検証し、
                     // 超過時はワイヤへ書き出す前に失敗する
                     self.control_send
-                        .send(Bytes::from(msg.encode(peer_max_control_message_size)?))
+                        .send(msg.encode(peer_max_control_message_size)?)
                         .await?;
                 }
                 SessionEvent::SendRequest {
@@ -4339,7 +4338,7 @@ impl SessionDriver {
                 } => {
                     // encode はストリームを開く前に行う (encode 失敗でストリームを開かない)
                     let bytes =
-                        Bytes::from(message.encode(peer_max_control_message_size)?);
+                        message.encode(peer_max_control_message_size)?;
                     let (mut send, recv) = self.handle.open_bidi_stream().await?;
                     // 受信タスクと STOP_SENDING のチャネルを先に整え、即時応答を受け取れるようにする。
                     let (stop_tx, stop_rx) = mpsc::channel(1);
@@ -4380,9 +4379,9 @@ impl SessionDriver {
                                 .bidi_sends
                                 .get_mut(&request_id)
                                 .expect("the ledger entry is present");
-                            send.send(Bytes::from(
+                            send.send(
                                 message.encode(peer_max_control_message_size)?,
-                            ))
+                            )
                             .await?;
                             if fin {
                                 // FIN は必須メッセージを送り終えてから送る
@@ -4742,10 +4741,10 @@ async fn send_control_stream_setup(
     max_control_message_size: u64,
 ) -> Result<()> {
     control_send
-        .send(Bytes::from(encode_control_stream_setup(
+        .send(encode_control_stream_setup(
             setup,
             max_control_message_size,
-        )?))
+        )?)
         .await?;
     Ok(())
 }

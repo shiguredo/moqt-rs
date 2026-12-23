@@ -42,8 +42,6 @@ tokio-moq = { path = "../tokio-moq" }
 
 # Base64 エンコード (カタログの Content Protection に載せる pssh)
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
-# バイト列操作
-bytes = "1.12"
 # CLI 引数パース
 noargs = "0.4"
 # 非同期ランタイム

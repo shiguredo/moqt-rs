@@ -70,7 +70,7 @@ pub(super) fn log_failure(message: std::fmt::Arguments<'_>, expected: bool) {
 /// 登録済み data stream の受信結果
 pub(super) enum RegisteredStreamData {
     /// データチャンク
-    Data(Bytes),
+    Data(Vec<u8>),
     /// FIN / RESET_STREAM による終端
     End(RequestStreamEnd),
     /// Session が STOP_SENDING を指示した (timeout / 購読削除など)
@@ -122,7 +122,7 @@ pub(super) async fn receive_registered_stream_data(
     stream: &mut transport::RecvStream,
     data_plane: &DataPlaneHandle,
     stream_id: DataStreamId,
-) -> Result<Option<Bytes>> {
+) -> Result<Option<Vec<u8>>> {
     match receive_registered_stream_data_outcome(stream, data_plane, stream_id).await? {
         RegisteredStreamData::Data(data) => Ok(Some(data)),
         RegisteredStreamData::End(_) | RegisteredStreamData::StoppedBySession => Ok(None),

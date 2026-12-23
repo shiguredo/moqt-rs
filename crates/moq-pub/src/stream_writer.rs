@@ -3,8 +3,6 @@
 //! 1 つの Group に対応する一方向ストリームへオブジェクトを書き込む。
 //! draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header) / §11.3.2 (Closing Subgroup Streams) に準拠する。
 
-use bytes::Bytes;
-
 use shiguredo_moqt::loc::LocProperties;
 use shiguredo_moqt::stream::subgroup_encoder::SubgroupWriteState;
 use shiguredo_moqt::{
@@ -303,7 +301,7 @@ impl SubgroupWriter {
             Ok(Some(first_object)) => {
                 let header = self.build_header(first_object);
                 let encoded = header.encode();
-                if let Err(e) = self.stream.send(Bytes::from(encoded)).await {
+                if let Err(e) = self.stream.send(encoded).await {
                     return WriteObjectResult {
                         outcome: Some(ObjectFilterOutcome::Pass),
                         error: Some(self.stream_operation_error(e)),
@@ -334,7 +332,7 @@ impl SubgroupWriter {
         }
         buf.extend_from_slice(payload);
 
-        if let Err(e) = self.stream.send(Bytes::from(buf)).await {
+        if let Err(e) = self.stream.send(buf).await {
             return WriteObjectResult {
                 outcome: Some(ObjectFilterOutcome::Pass),
                 error: Some(self.stream_operation_error(e)),

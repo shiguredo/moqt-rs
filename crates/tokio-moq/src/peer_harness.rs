@@ -44,8 +44,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-
 use shiguredo_moqt::message::ControlMessage;
 #[cfg(test)]
 use shiguredo_moqt::message::Setup;
@@ -115,10 +113,10 @@ async fn send_control_stream_setup(
     setup: &ControlMessage,
 ) -> Result<()> {
     control_send
-        .send(Bytes::from(encode_control_stream_setup(
+        .send(encode_control_stream_setup(
             setup,
             MAX_CONTROL_MESSAGE_SIZE,
-        )?))
+        )?)
         .await?;
     Ok(())
 }
@@ -482,8 +480,7 @@ impl TestPeer {
     /// 渡すこと。
     pub async fn send_request_start(&mut self, message: ControlMessage) -> Result<()> {
         let (mut send, recv) = self.handle.open_bidi_stream().await?;
-        send.send(Bytes::from(message.encode(MAX_CONTROL_MESSAGE_SIZE)?))
-            .await?;
+        send.send(message.encode(MAX_CONTROL_MESSAGE_SIZE)?).await?;
         self.opened_requests.push(OpenedRequest {
             request_id: request_stream_id(&message),
             send,
@@ -669,7 +666,7 @@ impl TestPeer {
             })?;
         request
             .send
-            .send(Bytes::from(message.encode(MAX_CONTROL_MESSAGE_SIZE)?))
+            .send(message.encode(MAX_CONTROL_MESSAGE_SIZE)?)
             .await?;
         Ok(())
     }
@@ -771,8 +768,8 @@ impl TestPeer {
                 }
             }
         };
-        let ok_bytes = Bytes::from(ok_message.encode(MAX_CONTROL_MESSAGE_SIZE)?);
-        let update_bytes = Bytes::from(message.encode(MAX_CONTROL_MESSAGE_SIZE)?);
+        let ok_bytes = ok_message.encode(MAX_CONTROL_MESSAGE_SIZE)?;
+        let update_bytes = message.encode(MAX_CONTROL_MESSAGE_SIZE)?;
         let ok_request = self
             .accepted_requests
             .iter_mut()
@@ -833,7 +830,7 @@ impl TestPeer {
             })?;
         request
             .send
-            .send(Bytes::from(message.encode(MAX_CONTROL_MESSAGE_SIZE)?))
+            .send(message.encode(MAX_CONTROL_MESSAGE_SIZE)?)
             .await?;
         if fin {
             request.send.finish().await?;
@@ -1018,7 +1015,7 @@ impl TestPeer {
             .as_mut()
             .ok_or_else(|| TransportError::Internal("control stream is not opened".into()))?;
         control_send
-            .send(Bytes::from(message.encode(MAX_CONTROL_MESSAGE_SIZE)?))
+            .send(message.encode(MAX_CONTROL_MESSAGE_SIZE)?)
             .await?;
         Ok(())
     }
@@ -1073,7 +1070,7 @@ impl TestPeer {
             .as_mut()
             .ok_or_else(|| TransportError::Internal("control stream is not opened".into()))?;
         control_send
-            .send(Bytes::from(message.encode(MAX_CONTROL_MESSAGE_SIZE)?))
+            .send(message.encode(MAX_CONTROL_MESSAGE_SIZE)?)
             .await?;
         Ok(())
     }
@@ -1108,7 +1105,7 @@ impl TestPeer {
             })?;
         request
             .send
-            .send(Bytes::from(message.encode(MAX_CONTROL_MESSAGE_SIZE)?))
+            .send(message.encode(MAX_CONTROL_MESSAGE_SIZE)?)
             .await?;
         Ok(())
     }
@@ -1219,7 +1216,7 @@ impl TestPeer {
     pub(crate) async fn send_control_stream_head(&mut self, head: Vec<u8>) -> Result<()> {
         let mut control_send = self.handle.open_send_stream().await?;
         if !head.is_empty() {
-            control_send.send(Bytes::from(head)).await?;
+            control_send.send(head).await?;
         }
         self.control_send = Some(control_send);
         Ok(())
@@ -1472,7 +1469,7 @@ mod tests {
                 .open_uni_send_stream()
                 .await
                 .expect("uni stream を開けること");
-            send.send(Bytes::from_static(b"cancelled-accept"))
+            send.send(b"cancelled-accept".to_vec())
                 .await
                 .expect("stream にデータを書けること");
             send.finish().await.expect("stream を FIN で閉じられること");
@@ -1513,7 +1510,7 @@ mod tests {
                 .open_uni_send_stream()
                 .await
                 .expect("uni stream を開けること");
-            send.send(Bytes::from_static(b"pending-accept"))
+            send.send(b"pending-accept".to_vec())
                 .await
                 .expect("stream にデータを書けること");
             send.finish().await.expect("stream を FIN で閉じられること");
@@ -1604,7 +1601,7 @@ mod tests {
                 .open_uni_send_stream()
                 .await
                 .expect("peer が単方向ストリームを開けること");
-            send.send(Bytes::from_static(&[0x00]))
+            send.send([0x00].to_vec())
                 .await
                 .expect("peer が stream type を送れること");
             send.finish()
@@ -2515,7 +2512,7 @@ mod tests {
             );
             padding_bytes.push(0);
             padding
-                .send(Bytes::from(padding_bytes))
+                .send(padding_bytes)
                 .await
                 .expect("PADDING データを送れること");
 
@@ -2531,7 +2528,7 @@ mod tests {
             );
             fetch_bytes.extend_from_slice(&[0x01, 0xAA, 0xBB]);
             fetch_stream
-                .send(Bytes::from(fetch_bytes.clone()))
+                .send(fetch_bytes.clone())
                 .await
                 .expect("FETCH_HEADER の先頭を送れること");
             fetch_stream
@@ -2548,7 +2545,7 @@ mod tests {
             shiguredo_moqt::varint::encode(0x10, &mut subgroup_bytes);
             subgroup_bytes.extend_from_slice(b"subgroup-body");
             subgroup_stream
-                .send(Bytes::from(subgroup_bytes.clone()))
+                .send(subgroup_bytes.clone())
                 .await
                 .expect("SUBGROUP の先頭を送れること");
             subgroup_stream
@@ -2615,7 +2612,7 @@ mod tests {
             );
             known_bytes.push(0x01);
             known
-                .send(Bytes::from(known_bytes))
+                .send(known_bytes)
                 .await
                 .expect("既知のデータストリームを送れること");
 
@@ -2626,7 +2623,7 @@ mod tests {
             let mut unknown_bytes = Vec::new();
             shiguredo_moqt::varint::encode(0x2F01, &mut unknown_bytes);
             unknown
-                .send(Bytes::from(unknown_bytes))
+                .send(unknown_bytes)
                 .await
                 .expect("未知のストリーム型を送れること");
 
@@ -4128,10 +4125,7 @@ mod tests {
                 .open_uni_send_stream()
                 .await
                 .expect("uni stream を開けること");
-            stream
-                .send(Bytes::from(bytes))
-                .await
-                .expect("応答 stream を書けること");
+            stream.send(bytes).await.expect("応答 stream を書けること");
             stream.finish().await.expect("応答 stream を終端できること");
 
             // client が FETCH_OK を受信する

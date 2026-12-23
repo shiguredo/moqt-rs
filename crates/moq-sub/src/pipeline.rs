@@ -18,7 +18,6 @@ use std::time::Instant;
 
 use crate::group_switch::{GroupSwitchHandle, SharedGroupSwitchGate};
 use base64ct::{Base64, Encoding};
-use bytes::Bytes;
 use moq_cenc::cenc::{SampleEncryption as CencSampleEncryption, TrackEncryption, decrypt_sample};
 use moq_cenc::key::ClearKey;
 use shiguredo_moqt::error::{MessageError, STREAM_CANCELLED};

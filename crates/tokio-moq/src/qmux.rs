@@ -596,8 +596,6 @@ mod tests {
     use shiguredo_moqt::session::types::SessionState;
     use shiguredo_moqt::track_properties::TrackProperties;
 
-    use bytes::Bytes;
-
     use super::*;
     use crate::moqt_client::MoqtClient;
     use crate::peer_harness::{QmuxTestPeerServer, TestPeer};
@@ -712,7 +710,7 @@ mod tests {
         );
         padding_bytes.push(0);
         padding
-            .send(Bytes::from(padding_bytes))
+            .send(padding_bytes)
             .await
             .expect("PADDING データを送れること");
 
@@ -724,7 +722,7 @@ mod tests {
         shiguredo_moqt::varint::encode(shiguredo_moqt::stream::FETCH_HEADER_TYPE, &mut fetch_bytes);
         fetch_bytes.extend_from_slice(&[0x01, 0xAA, 0xBB]);
         fetch_stream
-            .send(Bytes::from(fetch_bytes.clone()))
+            .send(fetch_bytes.clone())
             .await
             .expect("FETCH_HEADER の先頭を送れること");
         fetch_stream
@@ -740,7 +738,7 @@ mod tests {
         shiguredo_moqt::varint::encode(0x10, &mut subgroup_bytes);
         subgroup_bytes.extend_from_slice(b"subgroup-body");
         subgroup_stream
-            .send(Bytes::from(subgroup_bytes.clone()))
+            .send(subgroup_bytes.clone())
             .await
             .expect("SUBGROUP の先頭を送れること");
         subgroup_stream
@@ -798,7 +796,7 @@ mod tests {
         let mut unknown_bytes = Vec::new();
         shiguredo_moqt::varint::encode(0x2F01, &mut unknown_bytes);
         unknown
-            .send(Bytes::from(unknown_bytes))
+            .send(unknown_bytes)
             .await
             .expect("未知のストリーム型を送れること");
 
@@ -1120,7 +1118,7 @@ mod tests {
 
         // 映像: peer が uni stream を開いて subgroup のバイト列を送る
         let mut send = peer.open_uni_send_stream().await.expect("開けること");
-        send.send(Bytes::from_static(b"subgroup"))
+        send.send(b"subgroup".to_vec())
             .await
             .expect("送信できること");
         send.finish().await.expect("終端できること");
@@ -1217,9 +1215,7 @@ mod tests {
         // client が uni stream を開いて送り、peer が受理して STOP_SENDING を送る
         let mut send = handle.open_send_stream().await.expect("開けること");
         let stream_id = send.stream_id();
-        send.send(Bytes::from_static(b"first"))
-            .await
-            .expect("送信できること");
+        send.send(b"first".to_vec()).await.expect("送信できること");
         let mut recv = peer.accept_recv_stream().await.expect("受理できること");
         recv.stop_sending(STREAM_CANCELLED)
             .await
@@ -1238,7 +1234,7 @@ mod tests {
 
         // 通知済みのストリームの送信 API は終端を返す (QUIC 経路の StreamReset と同じ扱い)
         let err = send
-            .send(Bytes::from_static(b"second"))
+            .send(b"second".to_vec())
             .await
             .expect_err("終端として観測されること");
         match err {

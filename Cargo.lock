@@ -895,7 +895,6 @@ name = "moq-pub"
 version = "2026.0.0"
 dependencies = [
  "base64ct",
- "bytes",
  "happy-eyeballs",
  "moq-cenc",
  "moq-codec",
@@ -925,7 +924,6 @@ name = "moq-sub"
 version = "2026.0.0"
 dependencies = [
  "base64ct",
- "bytes",
  "happy-eyeballs",
  "moq-cenc",
  "moq-codec",
@@ -1946,7 +1944,6 @@ name = "tokio-moq"
 version = "2026.0.0"
 dependencies = [
  "base64ct",
- "bytes",
  "happy-eyeballs",
  "rcgen",
  "rustls",

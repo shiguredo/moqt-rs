@@ -332,7 +332,7 @@ async fn connect_pair_with_early_uni_streams(
                 .open_uni_send_stream()
                 .await
                 .expect("制御ストリーム前の単方向ストリームを開けること");
-            send.send(Bytes::from(bytes))
+            send.send(bytes)
                 .await
                 .expect("制御ストリーム前の単方向ストリームを送れること");
             send.finish()
@@ -646,7 +646,7 @@ async fn send_catalog_fill_fetch_stream(
         buf.extend_from_slice(payload);
     }
     stream
-        .send(Bytes::from(buf))
+        .send(buf)
         .await
         .expect("fill fetch stream を送れること");
     stream
@@ -695,7 +695,7 @@ async fn send_video_fetch_stream(
         .expect("FETCH 応答の映像 Object を encode できること");
     buf.extend_from_slice(packet);
     stream
-        .send(Bytes::from(buf))
+        .send(buf)
         .await
         .expect("映像の FETCH 応答 stream を送れること");
     stream
@@ -714,7 +714,7 @@ async fn send_fill_fetch_header_only(peer: &mut TestPeer, request_id: u64) {
         .expect("fill fetch stream を開けること");
     let header = FetchStreamEncoder::new(request_id).encode_header();
     stream
-        .send(Bytes::from(header))
+        .send(header)
         .await
         .expect("FETCH_HEADER を送れること");
     stream
@@ -736,10 +736,7 @@ async fn reset_fill_fetch_stream_after_type(peer: &mut TestPeer) {
         .expect("fill fetch stream を開けること");
     let mut buf = Vec::new();
     shiguredo_moqt::varint::encode(shiguredo_moqt::stream::FETCH_HEADER_TYPE, &mut buf);
-    stream
-        .send(Bytes::from(buf))
-        .await
-        .expect("stream type を送れること");
+    stream.send(buf).await.expect("stream type を送れること");
     stream
         .reset(STREAM_CANCELLED, None)
         .await
@@ -796,7 +793,7 @@ async fn send_catalog_subgroup_stream(
         .await
         .expect("subgroup stream を開けること");
     stream
-        .send(Bytes::from(buf))
+        .send(buf)
         .await
         .expect("subgroup stream を送れること");
     stream
@@ -885,7 +882,7 @@ async fn send_audio_subgroup_stream_keep_open(
         .await
         .expect("音声の subgroup stream を開けること");
     stream
-        .send(Bytes::from(buf))
+        .send(buf)
         .await
         .expect("音声の subgroup stream を送れること");
     stream
@@ -948,7 +945,7 @@ async fn send_video_object_subgroup_stream(
         .await
         .expect("映像の subgroup stream を開けること");
     stream
-        .send(Bytes::from(buf))
+        .send(buf)
         .await
         .expect("映像の subgroup stream を送れること");
     stream
@@ -1024,7 +1021,7 @@ async fn send_cmaf_object_subgroup_stream_keep_open(
         .await
         .expect("cmaf の subgroup stream を開けること");
     stream
-        .send(Bytes::from(buf))
+        .send(buf)
         .await
         .expect("cmaf の subgroup stream を送れること");
     stream
@@ -1076,7 +1073,7 @@ async fn send_audio_subgroup_objects(
         .await
         .expect("音声の subgroup stream を開けること");
     stream
-        .send(Bytes::from(buf))
+        .send(buf)
         .await
         .expect("音声の subgroup stream を送れること");
     stream
@@ -1304,7 +1301,7 @@ async fn send_video_subgroup_stream(
         .await
         .expect("映像の subgroup stream を開けること");
     stream
-        .send(Bytes::from(buf))
+        .send(buf)
         .await
         .expect("映像の subgroup stream を送れること");
     stream
@@ -1336,7 +1333,7 @@ async fn send_video_subgroup_header_keep_open(
         .await
         .expect("映像の subgroup stream を開けること");
     stream
-        .send(Bytes::from(header.encode()))
+        .send(header.encode())
         .await
         .expect("映像の Subgroup ヘッダを送れること");
     stream
@@ -1936,7 +1933,7 @@ async fn read_catalog_fetch_stream_reports_mismatch_decode_failure_and_reset() {
         let mut stream_type = Vec::new();
         shiguredo_moqt::varint::encode(shiguredo_moqt::stream::FETCH_HEADER_TYPE, &mut stream_type);
         fill_stream
-            .send(Bytes::from(stream_type))
+            .send(stream_type)
             .await
             .expect("stream type だけを送れること");
         let (stream_id, mut stream, buf) = accept_data_stream(&mut acceptor, &data_plane).await;
