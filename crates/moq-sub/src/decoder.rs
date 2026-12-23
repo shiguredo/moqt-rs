@@ -11,6 +11,8 @@ use moq_codec::h264::H264Decoder;
 use moq_codec::h265::H265Decoder;
 use moq_codec::opus::OpusDecoder;
 
+use bytes::Bytes;
+
 use crate::error::{Error, Result};
 
 #[cfg(target_os = "macos")]
@@ -246,7 +248,7 @@ impl AudioDecoder {
     /// 1 パケットをデコードして PCM (S16 interleaved) を返す
     ///
     /// AAC はデコードを専用スレッドが行うため、完了を待って返す。
-    pub(crate) async fn decode(&mut self, data: &[u8]) -> Result<Vec<i16>> {
+    pub(crate) async fn decode(&mut self, data: &Bytes) -> Result<Vec<i16>> {
         match self {
             AudioDecoder::Opus(d) => Ok(d.decode(data)?),
             #[cfg(target_os = "macos")]

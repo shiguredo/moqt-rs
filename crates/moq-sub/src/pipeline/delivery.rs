@@ -589,8 +589,14 @@ impl AudioDelivery<'_> {
             Some(_) => object_arrival_us,
             None => crate::wall_clock_us(),
         };
-        let payload = decrypted.as_deref().unwrap_or(&sample.data);
-        let pcm = match decoder.decode(payload).await {
+        let pcm = match decrypted {
+            Some(decrypted) => {
+                let payload = Bytes::from(decrypted);
+                decoder.decode(&payload).await
+            }
+            None => decoder.decode(&sample.data).await,
+        };
+        let pcm = match pcm {
             Ok(pcm) => pcm,
             Err(e) => {
                 tracing::warn!("Audio decode error: {e}, payload_len={}", sample.data.len());
