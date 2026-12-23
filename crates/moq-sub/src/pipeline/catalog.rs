@@ -474,7 +474,7 @@ pub(super) async fn read_catalog_fetch_stream(
             break h;
         }
         match receive_registered_stream_data(stream, data_plane, stream_id).await? {
-            Some(data) => decoder.push(&data),
+            Some(data) => decoder.push_bytes(data),
             None => {
                 return Err(Error::Other(
                     "stream closed before fetch header".to_string(),
@@ -532,7 +532,7 @@ pub(super) async fn read_catalog_fetch_objects(
                 .await?
             {
                 RegisteredStreamData::Data(data) => {
-                    decoder.push(&data);
+                    decoder.push_bytes(data);
                     continue;
                 }
                 RegisteredStreamData::End(end) => {
@@ -549,7 +549,7 @@ pub(super) async fn read_catalog_fetch_objects(
                     break p;
                 }
                 match receive_registered_stream_data(stream, data_plane, stream_id).await? {
-                    Some(data) => decoder.push(&data),
+                    Some(data) => decoder.push_bytes(data),
                     None => {
                         return Err(Error::Other(
                             "stream closed before catalog payload".to_string(),
@@ -557,7 +557,7 @@ pub(super) async fn read_catalog_fetch_objects(
                     }
                 }
             },
-            _ => Vec::new(),
+            _ => Bytes::new(),
         };
         // Object 以外 (End of Range / End of Group / End of Track) は catalog の Object では
         // ないため捨てる。marker は直前の Object が Group / Track の終端であることを示すだけで
@@ -599,7 +599,7 @@ pub(super) async fn read_catalog_subgroup_stream(
         match decoder.try_decode_header()? {
             Some(header) => break header,
             None => match receive_registered_stream_data(stream, data_plane, stream_id).await? {
-                Some(data) => decoder.push(&data),
+                Some(data) => decoder.push_bytes(data),
                 None => {
                     return Err(Error::Other(
                         "stream closed before subgroup header".to_string(),
@@ -669,7 +669,7 @@ pub(super) async fn read_catalog_objects(
             Some(object) => object,
             None => match receive_registered_stream_data(stream, data_plane, stream_id).await? {
                 Some(data) => {
-                    decoder.push(&data);
+                    decoder.push_bytes(data);
                     continue;
                 }
                 None => break,
@@ -720,13 +720,13 @@ pub(super) async fn read_catalog_payload(
     data_plane: &DataPlaneHandle,
     stream_id: DataStreamId,
     decoder: &mut SubgroupStreamDecoder,
-) -> Result<Vec<u8>> {
+) -> Result<Bytes> {
     loop {
         if let Some(payload) = decoder.try_read_payload() {
             return Ok(payload);
         }
         match receive_registered_stream_data_outcome(stream, data_plane, stream_id).await? {
-            RegisteredStreamData::Data(data) => decoder.push(&data),
+            RegisteredStreamData::Data(data) => decoder.push_bytes(data),
             RegisteredStreamData::End(end) => {
                 report_mid_object_fin_if_needed(data_plane, stream_id, &end, &decoder.finish());
                 return Err(Error::Other(

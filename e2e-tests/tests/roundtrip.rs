@@ -2431,7 +2431,7 @@ async fn read_catalog_fetch_payload(
         }
         loop {
             if let Some(payload) = decoder.try_read_payload() {
-                return Some(payload);
+                return Some(payload.to_vec());
             }
             let data = read_stream_data(stream, data_plane, stream_id, deadline)
                 .await
@@ -2451,7 +2451,7 @@ async fn read_catalog_payload(
 ) -> Result<Vec<u8>, String> {
     loop {
         if let Some(payload) = decoder.try_read_payload() {
-            return Ok(payload);
+            return Ok(payload.to_vec());
         }
         let Some(data) = read_stream_data(stream, data_plane, stream_id, deadline).await? else {
             return Err("catalog の payload の前に stream が終端しました".to_string());

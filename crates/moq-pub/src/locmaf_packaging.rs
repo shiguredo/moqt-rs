@@ -7,6 +7,7 @@
 //!
 //! draft-einarsson-moq-locmaf-02 §7 / §15 を参照する。
 
+use bytes::Bytes;
 use shiguredo_moqt::locmaf::{LocmafCenc, LocmafChunk, LocmafSubsampleMap};
 use shiguredo_mp4::boxes::Subsample;
 
@@ -37,12 +38,13 @@ impl LocmafWriter {
     /// payload が `u32` に収まらない、または sequence_number が枯渇した場合にエラーになる。
     pub(crate) fn write(
         &mut self,
-        payload: Vec<u8>,
+        payload: impl Into<Bytes>,
         duration: u32,
         keyframe: bool,
         timestamp: u64,
         cenc: Option<LocmafCenc>,
     ) -> Result<LocmafChunk> {
+        let payload = payload.into();
         let size = u32::try_from(payload.len())
             .map_err(|_| Error::Other("the LOCMAF sample payload is too large".to_string()))?;
         self.sequence_number = self
@@ -148,7 +150,11 @@ mod tests {
             vec![0],
             "cts が 0 であること"
         );
-        assert_eq!(chunk.mdat_payload, b"payload", "payload が入ること");
+        assert_eq!(
+            &chunk.mdat_payload[..],
+            b"payload".as_slice(),
+            "payload が入ること"
+        );
     }
 
     /// sequence_number が増えること

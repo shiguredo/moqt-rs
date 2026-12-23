@@ -895,6 +895,7 @@ name = "moq-pub"
 version = "2026.0.0"
 dependencies = [
  "base64ct",
+ "bytes",
  "happy-eyeballs",
  "moq-cenc",
  "moq-codec",
@@ -924,6 +925,7 @@ name = "moq-sub"
 version = "2026.0.0"
 dependencies = [
  "base64ct",
+ "bytes",
  "happy-eyeballs",
  "moq-cenc",
  "moq-codec",
@@ -1071,6 +1073,7 @@ name = "pbt"
 version = "0.0.0"
 dependencies = [
  "base64ct",
+ "bytes",
  "happy-eyeballs",
  "moq-cenc",
  "noprop",
@@ -1567,6 +1570,7 @@ version = "2026.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64ct",
+ "bytes",
  "hashbrown 0.17.2",
  "libm",
  "noflate",
@@ -1944,6 +1948,7 @@ name = "tokio-moq"
 version = "2026.0.0"
 dependencies = [
  "base64ct",
+ "bytes",
  "happy-eyeballs",
  "rcgen",
  "rustls",

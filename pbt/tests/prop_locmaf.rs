@@ -11,6 +11,7 @@
 //! CENC の幅と合計、BMDT と sequence number の導出規則を常に満たす値だけを作る。
 //! 検証対象は公開 API ([`LocmafChunk`] / [`LocmafObject`] / [`LocmafGroupState`]) に限る。
 
+use bytes::Bytes;
 use pbt::common::test_runner;
 use shiguredo_moqt::locmaf::{
     LocmafCenc, LocmafChunk, LocmafGenBox, LocmafGroupState, LocmafHeaderKind, LocmafObject,
@@ -325,7 +326,7 @@ fn sample_chunk(ctx: &mut noprop::TestCaseContext, defaults: &LocmafTrackDefault
         composition_time_offsets,
         cenc,
         gen_boxes: sample_gen_boxes(ctx),
-        mdat_payload: noprop::sample_bytes_vec(ctx, mdat_len),
+        mdat_payload: noprop::sample_bytes_vec(ctx, mdat_len).into(),
     }
 }
 
@@ -350,7 +351,7 @@ fn zero_sample_chunk(
         composition_time_offsets: Vec::new(),
         cenc: None,
         gen_boxes: sample_gen_boxes(ctx),
-        mdat_payload: Vec::new(),
+        mdat_payload: Bytes::new(),
     }
 }
 
@@ -872,7 +873,7 @@ fn reconstruct_is_deterministic() -> noprop::TestResult {
         );
         assert_eq!(
             &first[mdat_start + 8..],
-            chunk.mdat_payload.as_slice(),
+            &chunk.mdat_payload[..],
             "mdat payload が変更されずに運ばれること"
         );
         Ok(())

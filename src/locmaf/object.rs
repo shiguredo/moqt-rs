@@ -23,6 +23,7 @@ use super::{
 };
 use crate::varint;
 use alloc::vec::Vec;
+use bytes::Bytes;
 use hashbrown::HashSet;
 
 impl LocmafObject {
@@ -56,14 +57,21 @@ impl LocmafObject {
     /// - sample 数が実装上の防御的上限 (65,536) を超える:
     ///   [`LocmafError::InvalidSampleCount`]
     pub fn decode(payload: &[u8]) -> Result<Self, LocmafError> {
+        Self::decode_bytes(Bytes::copy_from_slice(payload))
+    }
+
+    /// `Bytes` を受け取り、payload のコピーを作らずに Object を decode する
+    ///
+    /// `mdat_payload`、rawBoxes、genBox の payload は入力の `Bytes` の範囲を共有する。
+    pub fn decode_bytes(payload: Bytes) -> Result<Self, LocmafError> {
         let (first_element_type, first_len) =
-            varint::decode(payload).map_err(|_| LocmafError::UnexpectedEof)?;
+            varint::decode(&payload).map_err(|_| LocmafError::UnexpectedEof)?;
         if first_element_type == ELEMENT_TYPE_RAW_BOXES {
             // rawBoxes は Object の先頭にだけ現れ、残り全部が boxes である (§9.2)
-            let boxes = &payload[first_len..];
-            validate_raw_boxes(boxes)?;
+            let boxes = payload.slice(first_len..);
+            validate_raw_boxes(&boxes)?;
             return Ok(Self {
-                body: ObjectBody::RawBoxes(boxes.to_vec()),
+                body: ObjectBody::RawBoxes(boxes),
             });
         }
 
@@ -75,7 +83,7 @@ impl LocmafObject {
             pos += len;
             match element_type {
                 ELEMENT_TYPE_GEN_BOX => {
-                    gen_boxes.push(parse_gen_box(payload, &mut pos)?);
+                    gen_boxes.push(parse_gen_box(&payload, &mut pos)?);
                 }
                 ELEMENT_TYPE_FULL_HEADER | ELEMENT_TYPE_DELTA_HEADER => {
                     let kind = if element_type == ELEMENT_TYPE_FULL_HEADER {
@@ -97,7 +105,7 @@ impl LocmafObject {
                         body: ObjectBody::Chunk {
                             gen_boxes,
                             header: Header { kind, fields },
-                            mdat_payload: payload[pos..].to_vec(),
+                            mdat_payload: payload.slice(pos..),
                         },
                     });
                 }
@@ -121,7 +129,8 @@ impl LocmafObject {
     /// - box の size が 8 未満、ISO の size escape (0 / 1)、残りバイト超:
     ///   [`LocmafError::InvalidBoxSize`]
     /// - uuid box が 16 バイトの usertype を持たない: [`LocmafError::InvalidBoxSize`]
-    pub fn new_raw_boxes(boxes: Vec<u8>) -> Result<Self, LocmafError> {
+    pub fn new_raw_boxes(boxes: impl Into<Bytes>) -> Result<Self, LocmafError> {
+        let boxes = boxes.into();
         validate_raw_boxes(&boxes)?;
         Ok(Self {
             body: ObjectBody::RawBoxes(boxes),
@@ -132,6 +141,16 @@ impl LocmafObject {
     ///
     /// draft-einarsson-moq-locmaf-02 §9.4: rawBoxes の正規形は運ばれた bytes そのものである。
     pub fn raw_boxes(&self) -> Option<&[u8]> {
+        match &self.body {
+            ObjectBody::RawBoxes(boxes) => Some(boxes),
+            ObjectBody::Chunk { .. } => None,
+        }
+    }
+
+    /// rawBoxes Object の boxes を `Bytes` として返す
+    ///
+    /// 入力の `Bytes` と割り当てを共有するため、呼び出し側はコピーせずに保持できる。
+    pub fn raw_boxes_bytes(&self) -> Option<&Bytes> {
         match &self.body {
             ObjectBody::RawBoxes(boxes) => Some(boxes),
             ObjectBody::Chunk { .. } => None,
@@ -173,7 +192,7 @@ impl LocmafObject {
 ///
 /// draft-einarsson-moq-locmaf-02 §8.1: `element_type | box_size | box_name | payload`。
 /// box_size は box_name と payload の長さの合計である。
-fn parse_gen_box(payload: &[u8], pos: &mut usize) -> Result<LocmafGenBox, LocmafError> {
+fn parse_gen_box(payload: &Bytes, pos: &mut usize) -> Result<LocmafGenBox, LocmafError> {
     let (box_size, len) =
         varint::decode(&payload[*pos..]).map_err(|_| LocmafError::UnexpectedEof)?;
     *pos += len;
@@ -192,7 +211,7 @@ fn parse_gen_box(payload: &[u8], pos: &mut usize) -> Result<LocmafGenBox, Locmaf
     *pos += 4;
     let payload_len = box_size - 4;
     validate_gen_box_payload(&box_name, payload_len)?;
-    let box_payload = payload[*pos..*pos + payload_len].to_vec();
+    let box_payload = payload.slice(*pos..*pos + payload_len);
     *pos += payload_len;
     Ok(LocmafGenBox {
         box_name,

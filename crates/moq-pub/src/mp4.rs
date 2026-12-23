@@ -461,7 +461,7 @@ impl Mp4VideoReader {
                 None
             };
             return Ok(Some(EncodedFrame {
-                data,
+                data: data.into(),
                 is_keyframe: sample.keyframe,
                 timestamp,
                 video_config,

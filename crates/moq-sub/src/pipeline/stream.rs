@@ -144,7 +144,7 @@ pub(super) async fn register_fetch_stream(
             Ok(Some(header)) => break header,
             Ok(None) => {
                 match receive_registered_stream_data(stream, &ctx.data_plane, stream_id).await {
-                    Ok(Some(data)) => fetch_decoder.push(&data),
+                    Ok(Some(data)) => fetch_decoder.push_bytes(data),
                     Ok(None) => return None,
                     Err(e) => {
                         log_failure(
@@ -604,7 +604,7 @@ pub(super) async fn read_subgroup_header(
             Ok(Some(header)) => break header,
             Ok(None) => {
                 match receive_registered_stream_data(stream, &ctx.data_plane, stream_id).await {
-                    Ok(Some(data)) => sg_decoder.push(&data),
+                    Ok(Some(data)) => sg_decoder.push_bytes(data),
                     Ok(None) => return None,
                     Err(e) => {
                         log_failure(
@@ -983,7 +983,7 @@ pub(super) async fn handle_subgroup_sap_timeline_stream(
             Ok(None) => {
                 match receive_registered_stream_data(stream, &ctx.data_plane, stream_id).await {
                     Ok(Some(data)) => {
-                        sg_decoder.push(&data);
+                        sg_decoder.push_bytes(data);
                         continue;
                     }
                     Ok(None) => return,
@@ -1105,13 +1105,13 @@ async fn read_sap_timeline_payload(
     ctx: &StreamTaskContext,
     stream_id: DataStreamId,
     sg_decoder: &mut SubgroupStreamDecoder,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Bytes>> {
     loop {
         if let Some(payload) = sg_decoder.try_read_payload() {
             return Ok(Some(payload));
         }
         match receive_registered_stream_data_outcome(stream, &ctx.data_plane, stream_id).await? {
-            RegisteredStreamData::Data(data) => sg_decoder.push(&data),
+            RegisteredStreamData::Data(data) => sg_decoder.push_bytes(data),
             RegisteredStreamData::End(end) => {
                 report_mid_object_fin_if_needed(
                     &ctx.data_plane,
@@ -1264,7 +1264,7 @@ pub(super) async fn register_subgroup_header(
                     // 検出先は自分の `recv_subgroup_header` を再試行して受理を確認してから
                     // 復帰する (session は受理済み stream への 2 度目の SUBGROUP_HEADER を
                     // UNEXPECTED_MESSAGE (0x303) で拒否する)
-                    let buffered: usize = ready.chunks.iter().map(Vec::len).sum();
+                    let buffered: usize = ready.chunks.iter().map(Bytes::len).sum();
                     let retry = if detected_self {
                         None
                     } else {
@@ -1283,8 +1283,8 @@ pub(super) async fn register_subgroup_header(
                     return match pending_subscriber_action(detected_self, retry.as_ref()) {
                         PendingSubscriberAction::Resume => {
                             // 購読が確立した。保持したチャンクを decoder へ戻して続きを読む
-                            for chunk in &ready.chunks {
-                                decoder.push(chunk);
+                            for chunk in ready.chunks {
+                                decoder.push_bytes(chunk);
                             }
                             tracing::debug!(
                                 "Stream #{stream_num}: released the held subgroup stream \
@@ -1466,7 +1466,7 @@ pub(super) async fn register_subgroup_header(
         .await
         {
             Ok(Ok(RegisteredStreamData::Data(data))) => {
-                pending_subgroups.lock().await.push(id, &data)
+                pending_subgroups.lock().await.push(id, data)
             }
             Ok(Ok(RegisteredStreamData::End(end))) => {
                 match pending_hold_end_decision(Some(&end)) {

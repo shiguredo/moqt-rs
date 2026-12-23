@@ -50,7 +50,7 @@ fn reference_chunk(defaults: &LocmafTrackDefaults) -> LocmafChunk {
             None
         },
         gen_boxes: Vec::new(),
-        mdat_payload: Vec::new(),
+        mdat_payload: Vec::new().into(),
     }
 }
 

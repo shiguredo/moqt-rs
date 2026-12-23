@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::quic::QuicError;
+use bytes::Bytes;
 use shiguredo_moqt::session::types::RequestStreamEnd;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
@@ -25,7 +26,7 @@ use crate::webtransport_h3::{WtRecvStream, WtSendStream, WtSession};
 /// 受信ストリームから取り出した 1 要素
 pub enum RecvChunk {
     /// 受信したデータ
-    Data(Vec<u8>),
+    Data(Bytes),
     /// peer によるストリームの終端
     End(RequestStreamEnd),
 }
@@ -208,7 +209,7 @@ impl RecvStream {
     pub async fn receive_chunk(&mut self) -> Result<RecvChunk, TransportError> {
         match self {
             RecvStream::Quic(stream) => match stream.receive().await {
-                Ok(Some(data)) => Ok(RecvChunk::Data(data)),
+                Ok(Some(data)) => Ok(RecvChunk::Data(Bytes::from(data))),
                 Ok(None) => Ok(RecvChunk::End(RequestStreamEnd::Fin)),
                 Err(QuicError::Reset {
                     error_code,
@@ -226,11 +227,15 @@ impl RecvStream {
                 Err(e) => Err(TransportError::from(e)),
             },
             RecvStream::WtH3(s) => match s.recv_chunk().await? {
-                crate::webtransport_h3::RecvChunk::Data(data) => Ok(RecvChunk::Data(data)),
+                crate::webtransport_h3::RecvChunk::Data(data) => {
+                    Ok(RecvChunk::Data(Bytes::from(data)))
+                }
                 crate::webtransport_h3::RecvChunk::End(end) => Ok(RecvChunk::End(end)),
             },
             RecvStream::WtH2(s) => match s.recv_chunk().await? {
-                crate::webtransport_h2::RecvChunk::Data(data) => Ok(RecvChunk::Data(data)),
+                crate::webtransport_h2::RecvChunk::Data(data) => {
+                    Ok(RecvChunk::Data(Bytes::from(data)))
+                }
                 crate::webtransport_h2::RecvChunk::End(end) => Ok(RecvChunk::End(end)),
             },
             // `shiguredo_tokio_qmux::RecvStream::read` は await 点の前で内部状態を変えないため
@@ -242,7 +247,7 @@ impl RecvStream {
                     vec![0u8; crate::qmux::READ_BUFFER_SIZE].into_boxed_slice()
                 });
                 match stream.read(buf).await {
-                    Ok(Some(len)) => Ok(RecvChunk::Data(buf[..len].to_vec())),
+                    Ok(Some(len)) => Ok(RecvChunk::Data(Bytes::copy_from_slice(&buf[..len]))),
                     Ok(None) => Ok(RecvChunk::End(RequestStreamEnd::Fin)),
                     // QMux は RESET_STREAM_AT 拡張を実装しないため reliable_size は常に None
                     Err(shiguredo_tokio_qmux::Error::Reset(error_code)) => {
@@ -260,7 +265,7 @@ impl RecvStream {
                 stream,
             } => {
                 if *offset < prefix.len() {
-                    let data = prefix[*offset..].to_vec();
+                    let data = Bytes::copy_from_slice(&prefix[*offset..]);
                     *offset = prefix.len();
                     Ok(RecvChunk::Data(data))
                 } else {

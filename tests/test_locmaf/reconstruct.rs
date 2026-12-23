@@ -56,7 +56,7 @@ fn reconstruct_uses_trun_version_one_for_video_without_edit_list() {
     // §15.6: hdlr が vide で elst を持たない track は、composition time offset が全て 0 でも
     // trun version 1 になる。n = 1、size = 10 の chunk を使う。
     let mut chunk = audio_chunk(&[10], &[1024]);
-    chunk.mdat_payload = vec![0xAB; 10];
+    chunk.mdat_payload = vec![0xAB; 10].into();
     let bytes = chunk
         .reconstruct(&video_defaults(false))
         .expect("reconstruct に成功すること");
@@ -91,7 +91,7 @@ fn reconstruct_uses_trun_version_zero_for_video_with_edit_list() {
     // §15.6: hdlr が vide でも elst を持つ track は version 0 になる。
     // 負の composition time offset が無い限り version 1 にはしない。
     let mut chunk = audio_chunk(&[10], &[1024]);
-    chunk.mdat_payload = vec![0xAB; 10];
+    chunk.mdat_payload = vec![0xAB; 10].into();
     let bytes = chunk
         .reconstruct(&video_defaults(true))
         .expect("reconstruct に成功すること");
@@ -115,7 +115,7 @@ fn reconstruct_uses_trun_version_one_for_negative_composition_time_offset() {
     // §15.6: 負の composition time offset が 1 つでもあれば、audio track でも version 1。
     // 負の offset は version 0 では運べない。
     let mut chunk = audio_chunk(&[10], &[1024]);
-    chunk.mdat_payload = vec![0xAB; 10];
+    chunk.mdat_payload = vec![0xAB; 10].into();
     chunk.composition_time_offsets = vec![-5];
     let bytes = chunk
         .reconstruct(&audio_defaults())
@@ -203,7 +203,7 @@ fn reconstruct_golden_bytes_for_event_only_chunk() {
 fn reconstruct_places_gen_boxes_before_the_moof_in_payload_order() {
     // §15.2 / §8.4: genBox は payload 順に moof の前に再構成する。
     let mut chunk = audio_chunk(&[10], &[1024]);
-    chunk.mdat_payload = vec![0xAB; 10];
+    chunk.mdat_payload = vec![0xAB; 10].into();
     chunk.gen_boxes = vec![
         LocmafGenBox::new(*b"styp", vec![0x01, 0x02]),
         LocmafGenBox::new(*b"emsg", vec![0x03]),
@@ -260,7 +260,7 @@ fn reconstruct_sets_data_offset_and_mdat_header() {
     assert_eq!(mdat_size, chunk.mdat_payload.len() + 8);
     assert_eq!(
         &bytes[mdat_start + 8..],
-        chunk.mdat_payload.as_slice(),
+        &chunk.mdat_payload[..],
         "mdat payload はそのまま透過すること"
     );
 }

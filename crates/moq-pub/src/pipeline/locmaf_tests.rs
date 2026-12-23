@@ -33,7 +33,7 @@ fn chunk(sequence_number: u32, base_media_decode_time: u64) -> LocmafChunk {
         composition_time_offsets: vec![0],
         cenc: None,
         gen_boxes: Vec::new(),
-        mdat_payload: b"abcde".to_vec(),
+        mdat_payload: b"abcde".to_vec().into(),
     }
 }
 
@@ -70,7 +70,7 @@ fn audio_chunk(sequence_number: u32, base_media_decode_time: u64) -> LocmafChunk
         composition_time_offsets: vec![0],
         cenc: None,
         gen_boxes: Vec::new(),
-        mdat_payload: b"abcde".to_vec(),
+        mdat_payload: b"abcde".to_vec().into(),
     }
 }
 

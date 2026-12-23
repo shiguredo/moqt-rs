@@ -195,7 +195,7 @@ impl AudioDelivery<'_> {
         &self,
         location: Option<Location>,
         properties_bytes: Option<&[u8]>,
-        payload: &[u8],
+        payload: &Bytes,
         decoder: Option<&mut AudioDecoder>,
     ) -> bool {
         // 書式違反は配送の有無や検証済み世代に関わらず毎 Object で検出するため、

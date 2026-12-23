@@ -1,75 +1,104 @@
 //! インクリメンタルデコーダ共通の受信バッファ
 //!
-//! 受信バッファの先頭からメッセージを 1 個ずつ取り出すとき、`Vec::drain(..n)` を
-//! メッセージごとに呼ぶと、残りのバイト列を毎回先頭へ詰め直すため
-//! `O(バッファ長 × メッセージ数)` のコピーが発生する。1 つの受信チャンクに
-//! 小さなメッセージが大量に含まれる場合、これが二乗のコストになる。
+//! 受信データを `BytesMut` に積み、payload の取り出しでは `split_to` で先頭を
+//! 切り出して `Bytes` として返す。返却した `Bytes` は受信バッファと同じ割り当てを
+//! 共有するため、`take` のたびに payload をコピーしない。
 //!
-//! このバッファは読み出し開始位置 `start` を保持し、メッセージの取り出しでは
-//! `start` を進めるだけにする。`push` 時に消費済みの領域がバッファの半分以上の
-//! ときだけ 1 回詰め直すため、コピーの総量は償却 `O(受信バイト数)` になる。
+//! `Bytes` を受け取る `push_bytes` では、バッファが空なら入力を所有権ごと保持して
+//! payload をスライスで切り出す。未処理のデータが残っている場合だけ `BytesMut` に
+//! 追記する。
+//!
 //! 先頭のバイト列を連続したスライスとして見せる必要がある varint デコードとは
-//! `available` がそのスライスを返すことで両立する。
+//! `available` がそのスライスを返すことで両立する。返却した `Bytes` を保持したまま
+//! 次のデータを push すると、`BytesMut` が残りのバイト列を新しい割り当てへ移す場合が
+//! ある。このコピーオンライトのコストは、受信側が payload を長く保持する場合に
+//! 計測して評価する。
 
-use alloc::vec::Vec;
-
-/// 消費済み領域を詰め直す最小サイズ (バイト)
-///
-/// これ未満では詰め直さず、push のたびに小さな memmove を行わないようにする。
-const COMPACT_MIN_BYTES: usize = 4096;
+use bytes::{Buf, Bytes, BytesMut};
 
 /// インクリメンタルデコーダ用の受信バッファ
 ///
-/// 不変条件: `start <= buf.len()`。`buf[..start]` は消費済みで、`buf[start..]` が
-/// まだデコード対象のバイト列である。
+/// 受信した `Bytes` を所有権ごと保持するか、`BytesMut` に追記して保持する。
 #[derive(Debug, Clone)]
 pub(crate) struct DecodeBuffer {
-    buf: Vec<u8>,
-    start: usize,
+    /// 受信入力を所有権ごと保持している状態
+    ///
+    /// `Some` のとき `buf` は空である。
+    held: Option<Bytes>,
+    /// 追記が必要になった受信バッファ
+    buf: BytesMut,
 }
 
 impl DecodeBuffer {
     /// 空のバッファを作成する
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            buf: Vec::new(),
-            start: 0,
+            held: None,
+            buf: BytesMut::new(),
         }
     }
 
     /// 受信データを末尾に追加する
     ///
-    /// 消費済み領域が十分大きい場合だけ、追加前に 1 回だけ先頭へ詰め直す。
-    /// 詰め直しのコストは直前の詰め直し以降に消費したバイト数以下であり、
-    /// 全体では受信バイト数に比例する (償却 O(1))。
+    /// `BytesMut` の容量が不足する場合は、未消費のバイト列を新しい割り当てへ移す。
+    /// 直前の `take` で返した `Bytes` が残っている場合は、その割り当てを共有できない
+    /// ため、未消費分のコピーが発生し得る。
     pub(crate) fn push(&mut self, data: &[u8]) {
-        if self.start == self.buf.len() {
-            // 全て消費済み: 容量は維持したまま先頭から再利用する
-            self.buf.clear();
-            self.start = 0;
-        } else if self.start >= COMPACT_MIN_BYTES
-            && self.start >= self.buf.len().saturating_sub(self.start)
-        {
-            // 残りが消費済み以下になったら、残りだけを先頭へ移す
-            self.buf.drain(..self.start);
-            self.start = 0;
+        if data.is_empty() {
+            return;
+        }
+        if let Some(bytes) = self.held.take() {
+            debug_assert!(
+                self.buf.is_empty(),
+                "held input and append buffer must not coexist"
+            );
+            self.buf = BytesMut::from(bytes);
         }
         self.buf.extend_from_slice(data);
     }
 
+    /// 受信した `Bytes` を末尾に追加する
+    ///
+    /// バッファが空の場合は入力を所有権ごと保持し、payload を切り出すときに
+    /// データをコピーしない。未処理のデータが残っている場合は `BytesMut` に
+    /// 追記するため、その時点で 1 回コピーする。
+    pub(crate) fn push_bytes(&mut self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        if self.held.is_none() && self.buf.is_empty() {
+            self.held = Some(data);
+            return;
+        }
+        if let Some(bytes) = self.held.take() {
+            debug_assert!(
+                self.buf.is_empty(),
+                "held input and append buffer must not coexist"
+            );
+            self.buf = BytesMut::from(bytes);
+        }
+        self.buf.extend_from_slice(&data);
+    }
+
     /// 未消費のバイト列を返す
     pub(crate) fn available(&self) -> &[u8] {
-        &self.buf[self.start..]
+        match &self.held {
+            Some(bytes) => bytes.as_ref(),
+            None => self.buf.as_ref(),
+        }
     }
 
     /// 未消費のバイト数を返す
     pub(crate) fn len(&self) -> usize {
-        self.buf.len() - self.start
+        match &self.held {
+            Some(bytes) => bytes.len(),
+            None => self.buf.len(),
+        }
     }
 
     /// 未消費のバイト列が空かを返す
     pub(crate) fn is_empty(&self) -> bool {
-        self.start == self.buf.len()
+        self.held.is_none() && self.buf.is_empty()
     }
 
     /// 先頭 `n` バイトを消費済みにする
@@ -78,23 +107,40 @@ impl DecodeBuffer {
     /// 移動せず、読み出し位置だけを進める。
     pub(crate) fn advance(&mut self, n: usize) {
         debug_assert!(n <= self.len(), "advance beyond buffered bytes");
-        self.start += n;
-        if self.start == self.buf.len() {
-            self.buf.clear();
-            self.start = 0;
+        let clear = match &mut self.held {
+            Some(bytes) => {
+                bytes.advance(n);
+                bytes.is_empty()
+            }
+            None => {
+                self.buf.advance(n);
+                false
+            }
+        };
+        if clear {
+            self.held = None;
         }
     }
 
-    /// 先頭 `n` バイトを `Vec` として取り出して消費する
+    /// 先頭 `n` バイトを `Bytes` として取り出して消費する
     ///
-    /// ペイロードのように呼び出し側へ所有権ごと渡すデータに使う。バッファが
-    /// `n` バイト未満の場合は何もせず `None` を返す。
-    pub(crate) fn take(&mut self, n: usize) -> Option<Vec<u8>> {
+    /// ペイロードのように呼び出し側へ所有権ごと渡すデータに使う。返却した `Bytes` は
+    /// 受信バッファと割り当てを共有するため、この時点で payload をコピーしない。
+    /// バッファが `n` バイト未満の場合は何もせず `None` を返す。
+    pub(crate) fn take(&mut self, n: usize) -> Option<Bytes> {
         if n > self.len() {
             return None;
         }
-        let bytes = self.buf[self.start..self.start + n].to_vec();
-        self.advance(n);
+        let (bytes, clear) = match &mut self.held {
+            Some(bytes) => {
+                let taken = bytes.split_to(n);
+                (taken, bytes.is_empty())
+            }
+            None => (self.buf.split_to(n).freeze(), false),
+        };
+        if clear {
+            self.held = None;
+        }
         Some(bytes)
     }
 }
@@ -108,6 +154,7 @@ impl Default for DecodeBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     /// 追加したデータがそのまま未消費列として見えること
     #[test]
@@ -144,20 +191,14 @@ mod tests {
         assert_eq!(buffer.available(), &[9]);
     }
 
-    /// 消費済みが閾値を超えると push 時に詰め直され、未消費列が保たれること
+    /// 一部を消費した後に push しても、未消費のバイト列が保たれること
     #[test]
-    fn push_compacts_consumed_prefix() {
+    fn push_after_partial_consume_keeps_remaining() {
         let mut buffer = DecodeBuffer::new();
-        let data = alloc::vec![7u8; COMPACT_MIN_BYTES * 2];
-        buffer.push(&data);
-        buffer.advance(COMPACT_MIN_BYTES + 1);
-        let remaining = buffer.available().to_vec();
-        assert_eq!(remaining.len(), COMPACT_MIN_BYTES - 1);
-        // ここで詰め直しが走る
+        buffer.push(&[7u8; 8]);
+        buffer.advance(5);
         buffer.push(&[8]);
-        assert_eq!(buffer.available().len(), COMPACT_MIN_BYTES);
-        assert_eq!(buffer.available()[0], 7);
-        assert_eq!(buffer.available()[COMPACT_MIN_BYTES - 1], 8);
+        assert_eq!(buffer.available(), &[7, 7, 7, 8]);
     }
 
     /// `take` が先頭から指定長を取り出し、残りを保つこと
@@ -165,9 +206,67 @@ mod tests {
     fn take_returns_prefix_and_keeps_remainder() {
         let mut buffer = DecodeBuffer::new();
         buffer.push(&[1, 2, 3, 4]);
-        assert_eq!(buffer.take(2), Some(alloc::vec![1, 2]));
+        assert_eq!(buffer.take(2), Some(Bytes::from_static(&[1, 2])));
         assert_eq!(buffer.available(), &[3, 4]);
         assert_eq!(buffer.take(3), None);
         assert_eq!(buffer.available(), &[3, 4]);
+    }
+
+    /// `take` で返した `Bytes` が、その後の push の影響を受けないこと
+    #[test]
+    fn taken_bytes_survive_subsequent_push() {
+        let mut buffer = DecodeBuffer::new();
+        buffer.push(&[1, 2, 3, 4]);
+        let taken = buffer.take(2).expect("take できること");
+        buffer.push(&[5, 6]);
+        assert_eq!(&taken[..], &[1, 2]);
+        assert_eq!(buffer.available(), &[3, 4, 5, 6]);
+    }
+
+    /// 空のバッファに `Bytes` を渡すと、入力をコピーせず保持すること
+    #[test]
+    fn push_bytes_when_empty_keeps_input_allocation() {
+        let input = Bytes::from(vec![1u8, 2, 3, 4]);
+        let input_ptr = input.as_ref().as_ptr();
+        let mut buffer = DecodeBuffer::new();
+        buffer.push_bytes(input);
+        assert_eq!(buffer.available().as_ptr(), input_ptr);
+        let taken = buffer.take(2).expect("take できること");
+        assert_eq!(taken.as_ref().as_ptr(), input_ptr);
+        assert_eq!(&taken[..], &[1, 2]);
+        assert_eq!(buffer.available(), &[3, 4]);
+    }
+
+    /// `Bytes` を保持したまま一部を消費し、さらに `Bytes` を追加しても未消費列が保たれること
+    #[test]
+    fn push_bytes_after_partial_consume_keeps_remaining() {
+        let mut buffer = DecodeBuffer::new();
+        buffer.push_bytes(Bytes::from(vec![7u8; 8]));
+        buffer.advance(5);
+        buffer.push_bytes(Bytes::from(vec![8u8]));
+        assert_eq!(buffer.available(), &[7, 7, 7, 8]);
+    }
+
+    /// `Bytes` を消費し切った後の `push_bytes` が新しい入力を保持すること
+    #[test]
+    fn push_bytes_after_full_consume_holds_new_input() {
+        let mut buffer = DecodeBuffer::new();
+        buffer.push_bytes(Bytes::from(vec![1u8, 2]));
+        buffer.advance(2);
+        let input = Bytes::from(vec![3u8, 4, 5]);
+        let input_ptr = input.as_ref().as_ptr();
+        buffer.push_bytes(input);
+        assert_eq!(buffer.available().as_ptr(), input_ptr);
+        assert_eq!(buffer.available(), &[3, 4, 5]);
+    }
+
+    /// `Bytes` を保持している状態でスライスを追加しても、未消費列が保たれること
+    #[test]
+    fn push_slice_after_bytes_keeps_remaining() {
+        let mut buffer = DecodeBuffer::new();
+        buffer.push_bytes(Bytes::from(vec![1u8, 2, 3]));
+        buffer.advance(1);
+        buffer.push(&[4, 5]);
+        assert_eq!(buffer.available(), &[2, 3, 4, 5]);
     }
 }

@@ -153,7 +153,7 @@ impl VpxEncoder {
             let data = encoded.data().to_vec();
             let is_keyframe = encoded.is_keyframe();
             frames.push(EncodedFrame {
-                data,
+                data: data.into(),
                 is_keyframe,
                 timestamp,
                 // VP8 / VP9 には avcC / hvcC / AV1 Sequence Header に相当する codec 固有の

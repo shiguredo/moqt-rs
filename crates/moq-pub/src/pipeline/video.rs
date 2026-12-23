@@ -397,7 +397,7 @@ pub(super) async fn send_encoded_video_frames(
                     context.config.track_name.as_bytes(),
                     object_location,
                     &properties,
-                    &ef.data,
+                    ef.data.clone(),
                 )?;
             }
         }
@@ -503,7 +503,7 @@ pub(super) async fn send_cmaf_video_frame(
     };
     let payload = match encrypted_payload {
         Some(payload) => Cow::Owned(payload),
-        None => Cow::Borrowed(ef.data.as_slice()),
+        None => Cow::Borrowed(&ef.data[..]),
     };
     let (payload, _) = match &mut track.writer {
         DeferredTrackWriter::Cmaf(writer) => writer.write_with_encryption_and_emsg(
@@ -520,6 +520,7 @@ pub(super) async fn send_cmaf_video_frame(
             ));
         }
     };
+    let payload = Bytes::from(payload);
     let properties = LocProperties::new();
     let object_mode = context.config.stream_mapping == StreamMapping::Object;
     // object モードでは Group の開始より前の Object を送れない。writer を持たない
@@ -569,7 +570,7 @@ pub(super) async fn send_cmaf_video_frame(
                 context.namespace,
                 context.config.track_name.as_bytes(),
                 location,
-                &payload,
+                payload.clone(),
             );
         }
         Some(location)
@@ -798,7 +799,7 @@ pub(super) async fn send_live_locmaf_video_frame(
         };
         let duration = track.duration;
         let mdat_payload = match payload {
-            Some(payload) => payload,
+            Some(payload) => Bytes::from(payload),
             None => ef.data,
         };
         match &mut track.writer {
@@ -953,7 +954,7 @@ pub(super) async fn begin_locmaf_group(context: &mut VideoInputContext<'_>) -> R
 /// 経路ごとに組み立てると同じ Location の payload が変わり、MOQT の Malformed 条件に触れる。
 pub(super) async fn send_locmaf_object(
     context: &mut VideoInputContext<'_>,
-    payload: &[u8],
+    payload: Bytes,
 ) -> Result<()> {
     let properties = LocProperties::new();
     let writer = context
@@ -961,14 +962,14 @@ pub(super) async fn send_locmaf_object(
         .as_mut()
         .expect("LOCMAF subgroup writer is open");
     let location = writer.next_object_location();
-    let outcome = writer.write_object(payload, &properties).await?;
+    let outcome = writer.write_object(&payload, &properties).await?;
     if outcome == ObjectFilterOutcome::Pass {
         // フィルタを通過して実際に送った Object だけを保持する
         context.media_cache.insert_without_properties(
             context.namespace,
             context.config.track_name.as_bytes(),
             location,
-            payload,
+            payload.clone(),
         );
     }
     // 受信 SUBSCRIBE の購読者にも同じ bytes を送る
@@ -979,7 +980,7 @@ pub(super) async fn send_locmaf_object(
         let Some(writer) = peer.writer.as_mut() else {
             continue;
         };
-        if let Err(e) = writer.write_object(payload, &properties).await {
+        if let Err(e) = writer.write_object(&payload, &properties).await {
             if is_peer_stream_reset(&e) {
                 tracing::info!(
                     "Peer video stream was reset by peer; dropping the subscription: request_id={}",
@@ -1035,7 +1036,7 @@ pub(super) async fn send_locmaf_input(
             payload
         }
     };
-    send_locmaf_object(context, &payload).await
+    send_locmaf_object(context, payload.into()).await
 }
 
 /// LOCMAF の codec エラーを publisher のエラーへ写す

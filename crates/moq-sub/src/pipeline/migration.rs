@@ -1783,7 +1783,7 @@ pub(super) async fn run_side_session(
                                     .deliver(
                                         Some(location),
                                         datagram.properties_data.as_deref(),
-                                        payload,
+                                        &Bytes::copy_from_slice(payload),
                                         decoder.as_deref_mut(),
                                     )
                                     .await
@@ -1863,7 +1863,7 @@ pub(super) async fn run_side_session(
                                     .expect("the cmaf audio track carries the prft state");
                                 if !deliver_cmaf_audio_object(
                                     location,
-                                    payload,
+                                    &Bytes::copy_from_slice(payload),
                                     CmafAudioReceiver {
                                         receiver,
                                         unsupported,

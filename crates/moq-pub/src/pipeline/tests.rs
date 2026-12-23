@@ -1036,7 +1036,11 @@ fn the_final_audio_chunk_becomes_a_locmaf_object() {
     let mut cmaf = Some(test_locmaf_audio_publish_state(None));
     let first = build_locmaf_audio_chunk(&mut cmaf, SAMPLE.to_vec(), 960)
         .expect("最後の音声チャンクを LOCMAF の chunk に組み立てられること");
-    assert_eq!(first.mdat_payload, SAMPLE, "サンプルがそのまま入ること");
+    assert_eq!(
+        &first.mdat_payload[..],
+        SAMPLE.as_slice(),
+        "サンプルがそのまま入ること"
+    );
     assert_eq!(
         first.base_media_decode_time, 960,
         "BMDT が保持していた TIMESTAMP であること"
@@ -1094,7 +1098,8 @@ fn the_final_audio_chunk_becomes_a_locmaf_object() {
         "音声は full-sample 暗号化であること"
     );
     assert_ne!(
-        encrypted.mdat_payload, SAMPLE,
+        &encrypted.mdat_payload[..],
+        SAMPLE.as_slice(),
         "暗号化した payload が平文と異なること"
     );
     assert_eq!(
@@ -3476,7 +3481,7 @@ mod gop_wiring_tests {
     /// [`EncodedFrame`] を直接組み立て、モックやスタブは使わない。
     fn encoded_frame(timestamp: u64, is_keyframe: bool) -> EncodedFrame {
         EncodedFrame {
-            data: vec![0x00],
+            data: vec![0x00].into(),
             is_keyframe,
             timestamp,
             video_config: None,
@@ -4181,7 +4186,7 @@ fn frame_timestamp_is_converted_to_microseconds() {
 #[test]
 fn build_video_loc_properties_keyframe() {
     let frame = EncodedFrame {
-        data: vec![0xAA, 0xBB],
+        data: vec![0xAA, 0xBB].into(),
         is_keyframe: true,
         timestamp: 3000,
         video_config: Some(vec![0x01, 0x02]),
@@ -4214,7 +4219,7 @@ fn build_video_loc_properties_keyframe() {
 #[test]
 fn build_video_loc_properties_live_capture_has_no_timescale() {
     let frame = EncodedFrame {
-        data: vec![0xAA, 0xBB],
+        data: vec![0xAA, 0xBB].into(),
         is_keyframe: true,
         timestamp: 1_700_000_000_000_000,
         video_config: Some(vec![0x01, 0x02]),
@@ -4241,7 +4246,7 @@ fn build_video_loc_properties_live_capture_has_no_timescale() {
 #[test]
 fn build_video_loc_properties_non_keyframe() {
     let frame = EncodedFrame {
-        data: vec![0xCC],
+        data: vec![0xCC].into(),
         is_keyframe: false,
         timestamp: 3033,
         video_config: None,
@@ -4925,7 +4930,7 @@ fn cleanup_finish_is_expected_matches_the_truth_table() {
 /// テスト用のエンコード済みフレームを構築する
 fn test_encoded_frame(timestamp: u64) -> EncodedFrame {
     EncodedFrame {
-        data: vec![0x01],
+        data: vec![0x01].into(),
         is_keyframe: false,
         timestamp,
         video_config: None,

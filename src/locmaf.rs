@@ -53,6 +53,7 @@ mod state;
 
 use crate::varint;
 use alloc::vec::Vec;
+use bytes::Bytes;
 use core::ops::Range;
 
 /// 本実装が対応する LOCMAF packaging version (draft-einarsson-moq-locmaf-02 §5)
@@ -275,13 +276,16 @@ pub struct LocmafGenBox {
     /// ISO BMFF の box type (FourCC)
     pub box_name: [u8; 4],
     /// box header を除いた box の内容
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
 }
 
 impl LocmafGenBox {
     /// box 名と payload から genBox を作る
-    pub fn new(box_name: [u8; 4], payload: Vec<u8>) -> Self {
-        Self { box_name, payload }
+    pub fn new(box_name: [u8; 4], payload: impl Into<Bytes>) -> Self {
+        Self {
+            box_name,
+            payload: payload.into(),
+        }
     }
 
     /// 再構成した ISO BMFF box の長さ (8 バイトの box header を含む)
@@ -465,7 +469,7 @@ pub struct LocmafChunk {
     /// moof より前に置く genBox 列
     pub gen_boxes: Vec<LocmafGenBox>,
     /// mdat の生 payload
-    pub mdat_payload: Vec<u8>,
+    pub mdat_payload: Bytes,
 }
 
 impl LocmafChunk {
@@ -707,10 +711,10 @@ enum ObjectBody {
         /// locmafHeader
         header: Header,
         /// mdat の生 payload
-        mdat_payload: Vec<u8>,
+        mdat_payload: Bytes,
     },
     /// rawBoxes の形
-    RawBoxes(Vec<u8>),
+    RawBoxes(Bytes),
 }
 
 /// 解析済みの locmafHeader

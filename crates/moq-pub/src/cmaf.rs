@@ -1617,7 +1617,7 @@ fn build_locmaf_chunk(plan: &CmafChunkPlan, data: &[u8], loop_offset: u64) -> Re
             .collect(),
         cenc: plan.cenc.clone(),
         gen_boxes: plan.gen_boxes.clone(),
-        mdat_payload,
+        mdat_payload: mdat_payload.into(),
     })
 }
 
@@ -3025,7 +3025,8 @@ mod tests {
             "box_name をそのまま genBox に載せること"
         );
         assert_eq!(
-            gen_boxes[0].payload, b"before-moof",
+            &gen_boxes[0].payload[..],
+            b"before-moof".as_slice(),
             "8 バイトの box header を除いた内容を payload にすること"
         );
     }
@@ -3392,7 +3393,8 @@ mod tests {
             "composition time offset を載せること"
         );
         assert_eq!(
-            first_chunk.mdat_payload, b"keyframedelta",
+            &first_chunk.mdat_payload[..],
+            b"keyframedelta".as_slice(),
             "sample のデータをチャンク順に連結した mdat payload にすること"
         );
         assert_eq!(
@@ -4955,7 +4957,8 @@ mod tests {
         let chunk = build_locmaf_chunk(&scanned.segments[0].chunks[0], &file, 0)
             .expect("LocmafChunk を組み立てられること");
         assert_eq!(
-            chunk.mdat_payload, b"keyframedelta",
+            &chunk.mdat_payload[..],
+            b"keyframedelta".as_slice(),
             "base_data_offset が絶対値でもサンプルデータを正しく切り出すこと"
         );
     }

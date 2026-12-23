@@ -108,7 +108,7 @@ impl CmafCatalogGate {
 /// cmaf のカタログ確定まで保持する 1 sample
 pub(super) struct BufferedCmafSample {
     /// エンコード済み payload
-    pub(super) data: Vec<u8>,
+    pub(super) data: Bytes,
     /// キーフレームの Video Config (音声と非キーフレームでは `None`)
     ///
     /// カタログ公開後に保持 sample を送るとき、映像のキーフレームごとに sample entry を

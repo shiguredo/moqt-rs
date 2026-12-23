@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 # Base64 / base64url のエンコード (authInfo.cat のラウンドトリップ)
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+# Bytes 型の payload を扱う
+bytes = "1.12"
 # integration test は lib 経由で使うため dev 依存は不要
 # Happy Eyeballs v3 の Sans I/O スケジューラ
 happy-eyeballs = { path = "../crates/happy-eyeballs" }

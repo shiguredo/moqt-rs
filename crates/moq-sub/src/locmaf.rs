@@ -22,6 +22,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use bytes::Bytes;
 use moq_codec::emsg::EventMessage;
 use moq_codec::prft::{self, ProducerReferenceTime};
 use shiguredo_moqt::loc::audio_config::OpusHead;
@@ -918,7 +919,7 @@ fn sample_entry_name(entry: &SampleEntry) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LocmafSample {
     /// サンプルデータ (mdat payload の該当範囲)
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: Bytes,
     /// decode time (トラックの timescale 単位)
     pub(crate) decode_time: u64,
     /// サンプルの尺 (トラックの timescale 単位)
@@ -1115,7 +1116,19 @@ impl LocmafGroupReceiver {
     /// Object ID が 1 ずつ増えない場合は、Object 欠落とみなして in-group の参照状態を捨てる
     /// (§3)。捨てた後に delta だけが届いた場合は参照が無いため適用せず、次の full chunk
     /// または rawBoxes Object から再開する。
+    #[cfg(test)]
     pub(crate) fn accept_object(&mut self, object_id: u64, payload: &[u8]) -> LocmafObjectOutcome {
+        self.accept_object_bytes(object_id, Bytes::copy_from_slice(payload))
+    }
+
+    /// `Bytes` を受け取り、payload のコピーを作らずに LOCMAF Object を受け取る
+    ///
+    /// `payload` の範囲は decode した Object と sample に共有される。
+    pub(crate) fn accept_object_bytes(
+        &mut self,
+        object_id: u64,
+        payload: Bytes,
+    ) -> LocmafObjectOutcome {
         if let Some(last_object_id) = self.last_object_id
             && object_id != last_object_id.saturating_add(1)
         {
@@ -1129,7 +1142,7 @@ impl LocmafGroupReceiver {
         }
         self.last_object_id = Some(object_id);
 
-        let object = match LocmafObject::decode(payload) {
+        let object = match LocmafObject::decode_bytes(payload) {
             Ok(object) => object,
             Err(e) => {
                 tracing::warn!("Failed to decode a LOCMAF object: {e}");
@@ -1137,7 +1150,7 @@ impl LocmafGroupReceiver {
                 return LocmafObjectOutcome::Dropped;
             }
         };
-        if let Some(raw_boxes) = object.raw_boxes() {
+        if let Some(raw_boxes) = object.raw_boxes_bytes() {
             // rawBoxes Object は CMAF chunk そのものであり、再構成を要さない (§9.4)。
             // `apply` は参照状態を reset する (§9.3)
             if let Err(e) = self.state.apply(&object) {
@@ -1146,7 +1159,7 @@ impl LocmafGroupReceiver {
                 self.state.reset();
                 return LocmafObjectOutcome::Dropped;
             }
-            return self.demux_chunk(raw_boxes);
+            return self.demux_chunk(raw_boxes.clone());
         }
 
         let chunk = match self.state.apply(&object) {
@@ -1173,12 +1186,12 @@ impl LocmafGroupReceiver {
                 return LocmafObjectOutcome::Dropped;
             }
         };
-        self.demux_chunk(&reconstructed)
+        self.demux_chunk(Bytes::from(reconstructed))
     }
 
     /// CMAF chunk を demux して所有する sample 列を返す
-    fn demux_chunk(&mut self, chunk: &[u8]) -> LocmafObjectOutcome {
-        let demuxed = match self.demuxer.handle_media_segment(chunk) {
+    fn demux_chunk(&mut self, chunk: Bytes) -> LocmafObjectOutcome {
+        let demuxed = match self.demuxer.handle_media_segment(&chunk) {
             Ok(samples) => samples,
             Err(e) => {
                 tracing::warn!("Failed to demux a LOCMAF chunk: {e}");
@@ -1205,7 +1218,7 @@ impl LocmafGroupReceiver {
                 }
             };
             samples.push(LocmafSample {
-                data: chunk[start..end].to_vec(),
+                data: chunk.slice(start..end),
                 decode_time: sample.timestamp,
                 duration: sample.duration,
                 keyframe: sample.keyframe,
@@ -1307,8 +1320,20 @@ impl CmafObjectReceiver {
     /// 戻り値は [`CmafObjectOutcome`] の 3 通りである。`object_id` は Group 内の
     /// Object ID であり、Group の先頭 Object (Object ID 0) の keyframe 検査に使う
     /// (draft-ietf-moq-cmsf-02 §3.4)。
+    #[cfg(test)]
     pub(crate) fn accept_object(&mut self, object_id: u64, payload: &[u8]) -> CmafObjectOutcome {
-        parse_cmaf_object(&self.track, &mut self.demuxer, object_id, payload)
+        self.accept_object_bytes(object_id, Bytes::copy_from_slice(payload))
+    }
+
+    /// `Bytes` を受け取り、payload のコピーを作らずに cmaf の Object を受け取る
+    ///
+    /// `payload` の範囲は demux した sample に共有される。
+    pub(crate) fn accept_object_bytes(
+        &mut self,
+        object_id: u64,
+        payload: Bytes,
+    ) -> CmafObjectOutcome {
+        parse_cmaf_object_bytes(&self.track, &mut self.demuxer, object_id, payload)
     }
 }
 
@@ -1338,13 +1363,14 @@ impl CmafObjectReceiver {
 /// 戻り値の組ごとに、moof より前の Event Message Box (`emsg`) の解析結果も
 /// [`CmafObjectSegment::event_messages`] として返す。1 つの組に複数の emsg を置ける。
 /// 不正な emsg はその box だけ警告を残して読み飛ばし、media の受理と sample の復号は止めない。
-pub(crate) fn parse_cmaf_object(
+/// `Bytes` を受け取り、payload のコピーを作らずに cmaf の Object を解析する
+pub(crate) fn parse_cmaf_object_bytes(
     track: &CmafTrack,
     demuxer: &mut Fmp4SegmentDemuxer,
     object_id: u64,
-    payload: &[u8],
+    payload: Bytes,
 ) -> CmafObjectOutcome {
-    let segments = match split_media_segments(payload) {
+    let segments = match split_media_segments(&payload) {
         Ok(segments) => segments,
         Err(e) => {
             tracing::warn!("Failed to split a cmaf object into CMAF chunks: {e}");
@@ -1358,8 +1384,8 @@ pub(crate) fn parse_cmaf_object(
 
     let mut segments_out = Vec::new();
     for segment_range in &segments {
-        let segment = &payload[segment_range.clone()];
-        let moof_offset = match find_moof_offset(segment) {
+        let segment = payload.slice(segment_range.clone());
+        let moof_offset = match find_moof_offset(&segment) {
             Ok(offset) => offset,
             Err(e) => {
                 tracing::warn!("Discarding a cmaf object: {e}");
@@ -1369,17 +1395,17 @@ pub(crate) fn parse_cmaf_object(
         // demuxer は init segment で読み飛ばしたトラックの traf を、エラーにせず無視する。
         // そのため demux の結果だけでは「1 つの Object が単一の track だけを運ぶ」ことを
         // 確かめられない。moof の traf の track_ID を直接照合する (CMSF-02 §3.3)
-        if let Err(e) = check_segment_track_ids(segment, moof_offset, track.track_id()) {
+        if let Err(e) = check_segment_track_ids(&segment, moof_offset, track.track_id()) {
             tracing::warn!("Discarding a cmaf object: {e}");
             return CmafObjectOutcome::Dropped;
         }
         // prft は次の moof を参照する (ISO/IEC 14496-12:2022 §8.16.5.1)。moof より前の
         // box を走査し、この組の sample に対応づける
-        let prft = parse_segment_prft(segment, moof_offset, track.track_id());
+        let prft = parse_segment_prft(&segment, moof_offset, track.track_id());
         // emsg も moof より前の box が、この組のイベントを運ぶ。不正な box はその box だけ
         // 読み飛ばし、media の受理と sample の復号は止めない
-        let event_messages = parse_segment_event_messages(segment, moof_offset);
-        let demuxed = match demuxer.handle_media_segment(segment) {
+        let event_messages = parse_segment_event_messages(&segment, moof_offset);
+        let demuxed = match demuxer.handle_media_segment(&segment) {
             Ok(samples) => samples,
             Err(e) => {
                 tracing::warn!("Failed to demux a cmaf chunk: {e}");
@@ -1403,7 +1429,7 @@ pub(crate) fn parse_cmaf_object(
                 }
             };
             samples.push(LocmafSample {
-                data: segment[start..end].to_vec(),
+                data: segment.slice(start..end),
                 decode_time: sample.timestamp,
                 duration: sample.duration,
                 keyframe: sample.keyframe,
@@ -2202,7 +2228,7 @@ pub(crate) mod test_support {
                 composition_time_offsets: vec![0],
                 cenc: cencs[index].clone(),
                 gen_boxes: Vec::new(),
-                mdat_payload: data.to_vec(),
+                mdat_payload: data.to_vec().into(),
             };
             let object = if index == 0 {
                 state
@@ -2628,7 +2654,7 @@ pub(crate) mod test_support {
                 ],
                 cenc: None,
                 gen_boxes: Vec::new(),
-                mdat_payload: data.to_vec(),
+                mdat_payload: data.to_vec().into(),
             };
             let object = if index == 0 {
                 state
@@ -2674,7 +2700,7 @@ pub(crate) mod test_support {
             composition_time_offsets: vec![composition_time_offset],
             cenc: None,
             gen_boxes: Vec::new(),
-            mdat_payload: data.to_vec(),
+            mdat_payload: data.to_vec().into(),
         };
         state
             .encode_full(&chunk)

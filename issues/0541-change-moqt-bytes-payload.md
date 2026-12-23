@@ -24,10 +24,11 @@
 
 - `bytes` を `default-features = false` で追加し、`no_std` + `alloc` を維持する。
 - 受信側は s2n-quic を参考にする。`s2n-quic` の `ReceiveStream::receive` は `Option<Bytes>` を返し、`s2n-quic-core` の `Storage for BytesMut` は `split_to` で受信チャンクを切り出して `Bytes` として渡す。
-- `moqt-rs` の `DecodeBuffer` も `BytesMut` を使い、`take` で `Bytes` を返す。`try_read_payload` は `Option<Bytes>`、`properties_bytes` は `Option<Bytes>` にする。
+- `moqt-rs` の `DecodeBuffer` も `BytesMut` を使い、`take` で `Bytes` を返す。`try_read_payload` は `Option<Bytes>`、`properties_bytes` は小さな metadata なので `Option<Vec<u8>>` のままにする。
 - LOCMAF は `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject` の payload を `Bytes` にする。`LocmafObjectEncoder` と `LocmafGroupState` は可能な箇所を所有権移動にし、共有が必要な箇所だけ `Bytes::clone` にする。
-- `CachedObject` の payload と `properties_data`、`PendingSubgroupBuffer` のチャンクも `Bytes` にし、`MediaCache::insert` と `PendingSubgroupBuffer` の push で不要なコピーをなくす。
-- `moq-sub`、`moq-pub`、examples、tests、PBT、fuzz を新しい API に追従させる。`tokio-moq` の transport API はこの issue では `Vec<u8>` のままとし、必要なら境界で `Bytes` に変換する。`tobi-quic` の Bytes 化は `moqt-rs` の完了後に別途進める。
+- `CachedObject` の payload と `PendingSubgroupBuffer` のチャンクも `Bytes` にし、`MediaCache::insert` と `PendingSubgroupBuffer` の push で不要なコピーをなくす。`CachedObject::properties_data` は小さな metadata なので `Vec<u8>` のままにする。
+- `moq-sub`、`moq-pub`、examples、tests、PBT、fuzz を新しい API に追従させる。`moq-sub` の録画は映像を `Bytes`、小さい音声を `Vec<u8>` として扱い、AAC デコードでは `Bytes` を共有する。`moq-pub` の `EncodedFrame` と `MediaCache` の境界から payload のコピーをなくす。
+- `tokio-moq` の `SendStream::send` は `Vec<u8>` のまま、`RecvChunk::Data` は `Bytes` を返す。`tobi-quic`、WebTransport、QMux の境界では `Vec<u8>` を `Bytes` に変換する。`tobi-quic` はまだ `&[u8]` を受け取るため、`tobi-quic` の Bytes 化は `moqt-rs` の完了後に別途進める。
 - 送信側は s2n-quic の `SendStream::send(Bytes)` と quiche の `BufFactory` / `BufSplit` / `stream_send_zc` を参考にする。ただし `moqt-rs` は Sans I/O であり、transport のゼロコピー送信バッファと `tobi-quic` の Bytes 化はこの issue の範囲外とする。
 - `DecodeBuffer` の `BytesMut` 化は、返却した `Bytes` が残っている間の push でコピーオンライトが増えないか計測する。受信性能が悪化する場合は、チャンクキューなど別のバッファ設計を検討する。
 - 公開 API の `Vec<u8>` から `Bytes` への変更は破壊的変更として扱う。`CODEBASE.md` の方針により変更履歴は `CHANGES.md` に残さない。
@@ -35,15 +36,18 @@
 ## 完了条件
 
 - `DecodeBuffer::take` が `to_vec` による payload コピーを行わず、`Bytes` を返すこと。`SubgroupStreamDecoder::try_read_payload` と `FetchStreamDecoder::try_read_payload` が `Option<Bytes>` を返すこと。
-- `DecodedSubgroupObject::properties_bytes` と `DecodedFetchObject::properties_bytes` が `Option<Bytes>` を返すこと。
-- `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject` の payload、`CachedObject::payload` / `properties_data`、`PendingSubgroupBuffer` のチャンクが `Bytes` であること。
+- `DecodedSubgroupObject::properties_bytes` と `DecodedFetchObject::properties_bytes` は小さな metadata なので `Option<Vec<u8>>` のままであること。
+- `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject` の payload、`CachedObject::payload`、`PendingSubgroupBuffer` のチャンクが `Bytes` であること。`CachedObject::properties_data` は `Vec<u8>` のままであること。
 - `LocmafObjectEncoder`、`LocmafGroupState`、`MediaCache::insert`、`PendingSubgroupBuffer` から不要な payload コピーがなくなっていること。
 - `moq-sub`、`moq-pub`、examples、tests、PBT、fuzz がコンパイルしてテストに通ること。
+- `moq-sub` の録画は映像を `Bytes`、小さい音声を `Vec<u8>` として扱い、AAC デコードと LOCMAF / CMAF 受信は受信した `Bytes` の範囲をコピーせずに共有すること。
+- `moq-pub` の `EncodedFrame` と `MediaCache` の間で payload を `Bytes::copy_from_slice` せずに共有すること。
+- `tokio-moq` の `SendStream::send` は `Vec<u8>` のまま、`RecvChunk::Data` が `Bytes` を返すこと。`tobi-quic` の `Vec<u8>` 境界では `Bytes` に変換すること。
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`no_std` のビルドが通ること。
+- `cargo check --manifest-path fuzz/Cargo.toml --bins` が通ること。
 - 変更前後のコピー回数または criterion による計測結果を `docs/` に残すこと。
 
 ## 範囲外
 
 - control message、track name、property の値型 (`LocPropertyValue::Bytes`、`TrackPropertyValue::Bytes` など)、C4M、MSF、wire エンコード用の出力 `Vec<u8>`。
 - `tobi-quic` の Bytes 化と、transport のゼロコピー送信バッファ抽象。`moqt-rs` の完了後に、quiche の `BufFactory` / `BufSplit` と s2n-quic の `SendStream::send(Bytes)` を参考に別 issue で進める。
-- `moq-sub` の録画と AAC デコードでの payload 共有。`moqt-rs` の Bytes 化完了後に再開する。

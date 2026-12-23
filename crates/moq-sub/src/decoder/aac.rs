@@ -1,5 +1,6 @@
 //! AAC-LC デコーダラッパ (Apple Audio Toolbox、macOS 限定)
 
+use bytes::Bytes;
 use shiguredo_audio_toolbox::{Decoder, DecoderCodec, DecoderConfig};
 
 use crate::error::{Error, Result};
@@ -13,7 +14,7 @@ const OUTPUT_CHANNELS: u8 = 2;
 /// デコーダスレッドへの要求
 struct DecodeRequest {
     /// 1 パケット分の圧縮データ (AAC-LC の raw アクセスユニット)
-    payload: Vec<u8>,
+    payload: Bytes,
     /// デコード結果 (S16 interleaved PCM) の返送先
     reply: tokio::sync::oneshot::Sender<Result<Vec<i16>>>,
 }
@@ -100,7 +101,7 @@ impl AacDecoder {
     /// 同じパケットを複数回入力するため、1 パケットに対して出力バッファ 1 杯分の PCM を
     /// 返していた (同じ音声が複数回現れる)。本 example はこの不具合が修正された
     /// 2026.2.0-canary.2 を使う (Cargo.toml のコメント参照)。
-    pub(crate) async fn decode(&mut self, payload: &[u8]) -> Result<Vec<i16>> {
+    pub(crate) async fn decode(&mut self, payload: &Bytes) -> Result<Vec<i16>> {
         let request_tx = self
             .request_tx
             .as_ref()
@@ -108,7 +109,7 @@ impl AacDecoder {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         request_tx
             .send(DecodeRequest {
-                payload: payload.to_vec(),
+                payload: payload.clone(),
                 reply: reply_tx,
             })
             .map_err(|_| Error::Other("AAC decoder thread has stopped".to_string()))?;

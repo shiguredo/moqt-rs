@@ -382,8 +382,10 @@ fn encoder_decoder_roundtrip_with_end_of_range() -> noprop::TestResult {
         );
         let decoded_entries: Vec<DecodedFetchEntry> =
             decoded.iter().map(|(entry, _)| entry.clone()).collect();
-        let decoded_payloads: Vec<Vec<u8>> =
-            decoded.iter().map(|(_, payload)| payload.clone()).collect();
+        let decoded_payloads: Vec<Vec<u8>> = decoded
+            .iter()
+            .map(|(_, payload)| payload.to_vec())
+            .collect();
         assert_eq!(
             decoded_entries, expected_entries,
             "End of Range を含む絶対 Location が往復すること"
@@ -654,8 +656,10 @@ fn encoder_decoder_roundtrip_with_group_and_track_end() -> noprop::TestResult {
         );
         let decoded_entries: Vec<DecodedFetchEntry> =
             decoded.iter().map(|(entry, _)| entry.clone()).collect();
-        let decoded_payloads: Vec<Vec<u8>> =
-            decoded.iter().map(|(_, payload)| payload.clone()).collect();
+        let decoded_payloads: Vec<Vec<u8>> = decoded
+            .iter()
+            .map(|(_, payload)| payload.to_vec())
+            .collect();
         assert_eq!(
             decoded_entries, expected_entries,
             "marker の前後の Group と Object ID が往復すること"

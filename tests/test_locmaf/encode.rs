@@ -329,7 +329,7 @@ fn encode_rejects_inconsistent_chunk_vectors() {
 fn encode_rejects_sample_size_sum_mismatch() {
     // §18: sample size の合計は mdat payload の長さと一致しなければならない。
     let mut chunk = audio_chunk(&[10, 20], &[1024, 1024]);
-    chunk.mdat_payload = vec![0xAB; 20];
+    chunk.mdat_payload = vec![0xAB; 20].into();
     let mut state = LocmafGroupState::new(audio_defaults());
     assert_eq!(
         state
@@ -343,7 +343,7 @@ fn encode_rejects_sample_size_sum_mismatch() {
 fn encode_rejects_event_only_chunk_with_payload() {
     // §15.6.1: n == 0 の chunk は空の mdat payload でなければならない。
     let mut chunk = chunk_with_payload(&[], &[], 0);
-    chunk.mdat_payload = vec![0xAB];
+    chunk.mdat_payload = vec![0xAB].into();
     let mut state = LocmafGroupState::new(audio_defaults());
     assert_eq!(
         state

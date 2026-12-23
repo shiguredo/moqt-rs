@@ -105,7 +105,7 @@ fn chunk_with_payload(
         composition_time_offsets: vec![0; sample_count],
         cenc: None,
         gen_boxes: Vec::new(),
-        mdat_payload: vec![0xAB; mdat_payload_len],
+        mdat_payload: vec![0xAB; mdat_payload_len].into(),
     }
 }
 

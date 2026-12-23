@@ -10,6 +10,11 @@ use shiguredo_moqt::msf::{MsfCatalog, MsfPackaging, parse_catalog_namespace};
 use shiguredo_moqt::stream::subgroup::SubgroupIdMode;
 use shiguredo_moqt::stream::subgroup::SubgroupObject;
 
+/// テストで借用したバイト列を `Bytes` へ写す
+fn bytes(data: &[u8]) -> Bytes {
+    Bytes::copy_from_slice(data)
+}
+
 /// `Subscriber` 引き取りの処理分類を固定する
 ///
 /// 検出元 (自分の再試行で `Accepted` を観測した task) は、session は受理済みの stream に
@@ -3013,7 +3018,7 @@ async fn audio_datagram_object_is_decoded_into_a_frame() {
                 object_id: datagram.object_id,
             }),
             datagram.properties_data.as_deref(),
-            payload,
+            &bytes(payload),
             Some(&mut decoder),
         )
         .await;
@@ -3247,7 +3252,12 @@ async fn audio_delivery_requests_session_termination_on_malformed_loc_properties
 
     // Properties Length の宣言に対して実データが足りない壊れたバイト列
     let deliver = delivery
-        .deliver(Some(loc(1, 0)), Some(&[0xFF, 0xFF, 0xFF]), b"payload", None)
+        .deliver(
+            Some(loc(1, 0)),
+            Some(&[0xFF, 0xFF, 0xFF]),
+            &bytes(b"payload"),
+            None,
+        )
         .await;
 
     assert!(!deliver, "書式違反では配送を打ち切ること");
@@ -3312,7 +3322,7 @@ async fn audio_delivery_does_not_request_session_termination_on_malformed_track(
     // TIMESTAMP (0x10) を 2 インスタンス持つ Object Properties
     let properties = duplicate_loc_properties(0x10, &[1_000, 2_000]);
     let deliver = delivery
-        .deliver(Some(loc(1, 0)), Some(&properties), b"payload", None)
+        .deliver(Some(loc(1, 0)), Some(&properties), &bytes(b"payload"), None)
         .await;
 
     assert!(
@@ -3354,7 +3364,7 @@ async fn audio_delivery_accepts_unknown_duplicate_loc_properties() {
     // 未知 ID (0x1000) を同値・異値で 2 インスタンス持つ Object Properties
     let properties = duplicate_loc_properties(0x1000, &[1, 2]);
     let deliver = delivery
-        .deliver(Some(loc(1, 0)), Some(&properties), b"payload", None)
+        .deliver(Some(loc(1, 0)), Some(&properties), &bytes(b"payload"), None)
         .await;
 
     assert!(deliver, "未知 ID の重複は配送を妨げないこと");
@@ -3408,7 +3418,15 @@ async fn video_delivery_does_not_request_session_termination_on_malformed_track(
         termination_tx: &termination_tx,
         track_video_config: None,
     };
-    let result = deliver_video_object(10, 0, Some(&properties), b"payload", None, &delivery).await;
+    let result = deliver_video_object(
+        10,
+        0,
+        Some(&properties),
+        &bytes(b"payload"),
+        None,
+        &delivery,
+    )
+    .await;
 
     assert!(
         matches!(result, VideoDelivery::MalformedTrack),
@@ -3495,7 +3513,12 @@ async fn audio_delivery_records_a_datagram_audio_object() {
         .encode()
         .expect("LOC プロパティを encode できること");
     let deliver = delivery
-        .deliver(Some(loc(0, 0)), Some(&properties_bytes), &packet, None)
+        .deliver(
+            Some(loc(0, 0)),
+            Some(&properties_bytes),
+            &bytes(&packet),
+            None,
+        )
         .await;
     assert!(deliver, "録画のみの経路でも配送を継続すること");
     recorder.finish().expect("MP4 を finalize できること");
@@ -3559,7 +3582,12 @@ async fn deliver_audio_at(
         .encode()
         .expect("LOC プロパティを encode できること");
     delivery
-        .deliver(location, Some(&properties_bytes), payload, Some(decoder))
+        .deliver(
+            location,
+            Some(&properties_bytes),
+            &bytes(payload),
+            Some(decoder),
+        )
         .await
 }
 
@@ -3910,7 +3938,7 @@ async fn audio_delivery_preserves_a_backward_wall_clock_step_in_location_order()
                 .deliver(
                     Some(position),
                     Some(&properties),
-                    &packet,
+                    &bytes(&packet),
                     Some(&mut decoder)
                 )
                 .await,
@@ -4157,7 +4185,12 @@ async fn audio_delivery_passes_the_input_lag_to_the_catch_up() {
         .expect("LOC プロパティを encode できること");
     assert!(
         delivery
-            .deliver(None, Some(&properties_bytes), &packet, Some(&mut decoder))
+            .deliver(
+                None,
+                Some(&properties_bytes),
+                &bytes(&packet),
+                Some(&mut decoder)
+            )
             .await,
         "壁時計の TIMESTAMP を持つ音でも配送を継続すること"
     );
@@ -4192,7 +4225,12 @@ async fn audio_delivery_passes_the_input_lag_to_the_catch_up() {
         .expect("LOC プロパティを encode できること");
     assert!(
         delivery
-            .deliver(None, Some(&properties_bytes), &packet, Some(&mut decoder))
+            .deliver(
+                None,
+                Some(&properties_bytes),
+                &bytes(&packet),
+                Some(&mut decoder)
+            )
             .await,
         "メディア時刻の音でも配送を継続すること"
     );
@@ -4319,7 +4357,7 @@ async fn audio_delivery_validates_audio_config_before_the_subscription_boundary(
         .deliver(
             Some(loc(10, 0)),
             Some(&properties_bytes),
-            &packet,
+            &bytes(&packet),
             Some(&mut decoder),
         )
         .await;
@@ -4408,7 +4446,7 @@ async fn audio_delivery_does_not_record_objects_before_the_subscription_boundary
             .deliver(
                 Some(loc(10, 0)),
                 Some(&boundary_below),
-                boundary_below_payload,
+                &bytes(boundary_below_payload),
                 None
             )
             .await,
@@ -4417,7 +4455,7 @@ async fn audio_delivery_does_not_record_objects_before_the_subscription_boundary
     // 境界より後の live の音声は録画する
     assert!(
         delivery
-            .deliver(Some(loc(10, 1)), Some(&live), live_payload, None)
+            .deliver(Some(loc(10, 1)), Some(&live), &bytes(live_payload), None)
             .await,
         "live の音声でも配送を継続すること"
     );
@@ -4751,7 +4789,7 @@ mod video_delivery_boundary_tests {
                     group_id,
                     object_id: 1,
                     properties_bytes: Some(inter_properties),
-                    payload: inter,
+                    payload: inter.into(),
                     received_at_us: crate::wall_clock_us() + 10_000_000,
                     cmaf_segments: None,
                 },
@@ -4778,7 +4816,7 @@ mod video_delivery_boundary_tests {
                     group_id,
                     object_id: 0,
                     properties_bytes: Some(keyframe_properties),
-                    payload: keyframe,
+                    payload: keyframe.into(),
                     received_at_us: crate::wall_clock_us(),
                     cmaf_segments: None,
                 },
@@ -4877,7 +4915,7 @@ mod video_delivery_boundary_tests {
                     group_id,
                     object_id: 1,
                     properties_bytes: Some(inter_properties),
-                    payload: inter,
+                    payload: inter.into(),
                     received_at_us: crate::wall_clock_us() + 10_000_000,
                     cmaf_segments: None,
                 },
@@ -4900,7 +4938,7 @@ mod video_delivery_boundary_tests {
                 group_id,
                 0,
                 Some(&keyframe_properties),
-                &keyframe,
+                &bytes(&keyframe),
                 &delivery,
             )
             .await;
@@ -5066,7 +5104,7 @@ mod video_delivery_boundary_tests {
             location.group_id,
             location.object_id,
             Some(&properties),
-            payload,
+            &bytes(payload),
             decoder,
             &delivery,
         )
@@ -5468,7 +5506,7 @@ mod video_delivery_boundary_tests {
             0,
             0,
             Some(&properties_bytes),
-            &keyframe,
+            &bytes(&keyframe),
             Some(&mut decoder),
             &delivery,
         )
@@ -5950,7 +5988,12 @@ mod audio_config_generation_tests {
         );
         assert!(
             delivery
-                .deliver(Some(loc(0, 0)), Some(&properties_bytes), &packet, None)
+                .deliver(
+                    Some(loc(0, 0)),
+                    Some(&properties_bytes),
+                    &bytes(&packet),
+                    None
+                )
                 .await,
             "Audio Config 付きの音声 Object は配送を継続すること"
         );
@@ -5972,7 +6015,12 @@ mod audio_config_generation_tests {
         );
         assert!(
             migrated
-                .deliver(Some(loc(1, 0)), Some(&properties_bytes), &packet, None)
+                .deliver(
+                    Some(loc(1, 0)),
+                    Some(&properties_bytes),
+                    &bytes(&packet),
+                    None
+                )
                 .await,
             "移行後の Audio Config 付き Object も配送を継続すること"
         );
@@ -5994,7 +6042,12 @@ mod audio_config_generation_tests {
         );
         assert!(
             stale
-                .deliver(Some(loc(2, 0)), Some(&properties_bytes), &packet, None)
+                .deliver(
+                    Some(loc(2, 0)),
+                    Some(&properties_bytes),
+                    &bytes(&packet),
+                    None
+                )
                 .await,
             "旧 session の Audio Config 付き Object も配送を継続すること"
         );
@@ -6407,7 +6460,7 @@ mod locmaf_delivery_tests {
                 object_id: 0,
             },
             None,
-            &payloads[0],
+            &bytes(&payloads[0]),
             LocmafVideoReceiver {
                 receiver: &mut receiver,
                 unsupported: &unsupported,
@@ -6428,7 +6481,7 @@ mod locmaf_delivery_tests {
                 object_id: 1,
             },
             None,
-            &payloads[1],
+            &bytes(&payloads[1]),
             LocmafVideoReceiver {
                 receiver: &mut receiver,
                 unsupported: &unsupported,
@@ -6559,7 +6612,7 @@ mod locmaf_delivery_tests {
                 object_id: 0,
             },
             None,
-            &payload,
+            &bytes(&payload),
             LocmafVideoReceiver {
                 receiver: &mut receiver,
                 unsupported: &unsupported,
@@ -7281,7 +7334,7 @@ mod cmaf_delivery_tests {
                 object_id: 0,
             },
             None,
-            &payload,
+            &bytes(&payload),
             CmafVideoReceiver {
                 receiver: &mut receiver,
                 unsupported: &unsupported,
@@ -7412,7 +7465,7 @@ mod cmaf_delivery_tests {
         let (result, logs) = capture_logs(deliver_cmaf_video_object(
             location,
             None,
-            &payload,
+            &bytes(&payload),
             CmafVideoReceiver {
                 receiver: &mut receiver,
                 unsupported: &unsupported,
@@ -7499,7 +7552,7 @@ mod cmaf_delivery_tests {
         payload.extend_from_slice(&chunks[0]);
         let (ok, logs) = capture_logs(deliver_cmaf_audio_object(
             location,
-            &payload,
+            &bytes(&payload),
             CmafAudioReceiver {
                 receiver: &mut receiver,
                 unsupported: Some(&unsupported),
@@ -7532,7 +7585,7 @@ mod cmaf_delivery_tests {
         let mut duplicate_receiver = CmafObjectReceiver::new(Arc::clone(&track));
         let (duplicate_ok, duplicate_logs) = capture_logs(deliver_cmaf_audio_object(
             location,
-            &payload,
+            &bytes(&payload),
             CmafAudioReceiver {
                 receiver: &mut duplicate_receiver,
                 unsupported: Some(&unsupported),
@@ -7642,7 +7695,7 @@ mod cmaf_delivery_tests {
         };
         let ok = deliver_cmaf_audio_object(
             location,
-            &payload,
+            &bytes(&payload),
             CmafAudioReceiver {
                 receiver: &mut receiver,
                 unsupported: Some(&unsupported),
@@ -7751,7 +7804,7 @@ mod cmaf_delivery_tests {
                 object_id: 0,
             },
             None,
-            &payload,
+            &bytes(&payload),
             CmafVideoReceiver {
                 receiver: &mut receiver,
                 unsupported: &unsupported,
@@ -7881,7 +7934,7 @@ mod cmaf_delivery_tests {
                 object_id: 0,
             },
             None,
-            &video_chunk,
+            &bytes(&video_chunk),
             CmafVideoReceiver {
                 receiver: &mut video_receiver,
                 unsupported: &video_unsupported,
@@ -7931,7 +7984,7 @@ mod cmaf_delivery_tests {
                 group_id: 1,
                 object_id: 0,
             },
-            &audio_chunks[0],
+            &bytes(&audio_chunks[0]),
             CmafAudioReceiver {
                 receiver: &mut audio_receiver,
                 unsupported: Some(&audio_unsupported),
@@ -8026,7 +8079,7 @@ mod cmaf_delivery_tests {
                 group_id,
                 object_id: 1,
                 properties_bytes: None,
-                payload: object_1_payload,
+                payload: object_1_payload.into(),
                 received_at_us: crate::wall_clock_us() + 10_000_000,
                 cmaf_segments: None,
             },
@@ -8053,7 +8106,7 @@ mod cmaf_delivery_tests {
                 group_id,
                 object_id: 0,
                 properties_bytes: None,
-                payload: object_0_payload,
+                payload: object_0_payload.into(),
                 received_at_us: crate::wall_clock_us(),
                 cmaf_segments: None,
             },
@@ -8788,7 +8841,7 @@ mod protected_locmaf_tests {
                 timestamp: 0,
                 duration: AUDIO_DURATION,
                 keyframe: true,
-                data: b"audio".to_vec(),
+                data: b"audio".to_vec().into(),
                 encryption_info: Some(encrypted_info(vec![2; 8], Vec::new())),
             }],
         );
@@ -8840,7 +8893,7 @@ mod protected_locmaf_tests {
                 timestamp: 0,
                 duration: SAMPLE_DURATION,
                 keyframe: true,
-                data: KEYFRAME.to_vec(),
+                data: KEYFRAME.to_vec().into(),
                 encryption_info: Some(encrypted_info(vec![1; 8], Vec::new())),
             }],
         );
@@ -8851,7 +8904,7 @@ mod protected_locmaf_tests {
                 timestamp: 0,
                 duration: AUDIO_DURATION,
                 keyframe: true,
-                data: b"audio".to_vec(),
+                data: b"audio".to_vec().into(),
                 encryption_info: Some(encrypted_info(vec![2; 8], Vec::new())),
             }],
         );
@@ -8938,7 +8991,7 @@ mod protected_locmaf_tests {
                 timestamp: 0,
                 duration: SAMPLE_DURATION,
                 keyframe: true,
-                data: KEYFRAME.to_vec(),
+                data: KEYFRAME.to_vec().into(),
                 encryption_info: Some(encrypted_info(vec![1; 8], Vec::new())),
             }],
         );
@@ -8949,7 +9002,7 @@ mod protected_locmaf_tests {
                 timestamp: 0,
                 duration: AUDIO_DURATION,
                 keyframe: true,
-                data: b"audio".to_vec(),
+                data: b"audio".to_vec().into(),
                 encryption_info: Some(encrypted_info(vec![2; 8], Vec::new())),
             }],
         );
@@ -9034,7 +9087,7 @@ mod protected_locmaf_tests {
                     object_id: index as u64,
                 },
                 None,
-                payload,
+                &bytes(payload),
                 LocmafVideoReceiver {
                     receiver: &mut receiver,
                     unsupported: &unsupported,
@@ -9245,7 +9298,7 @@ mod protected_locmaf_tests {
                 timestamp: 0,
                 duration: SAMPLE_DURATION,
                 keyframe: true,
-                data: b"video".to_vec(),
+                data: b"video".to_vec().into(),
                 encryption_info: Some(video_infos[0].clone()),
             }],
         );
@@ -9256,7 +9309,7 @@ mod protected_locmaf_tests {
                 timestamp: 0,
                 duration: AUDIO_DURATION,
                 keyframe: true,
-                data: b"audio".to_vec(),
+                data: b"audio".to_vec().into(),
                 encryption_info: Some(audio_infos[0].clone()),
             }],
         );
@@ -9851,7 +9904,7 @@ mod clearkey_locmaf_tests {
                     object_id: index as u64,
                 },
                 None,
-                payload,
+                &bytes(payload),
                 LocmafVideoReceiver {
                     receiver: &mut receiver,
                     unsupported: &unsupported,
@@ -9916,7 +9969,7 @@ mod clearkey_locmaf_tests {
             constant_iv: None,
         };
         let sample = LocmafSample {
-            data: vec![0xAA; 16],
+            data: vec![0xAA; 16].into(),
             decode_time: 0,
             duration: 960,
             keyframe: true,
@@ -9966,7 +10019,7 @@ mod clearkey_locmaf_tests {
             let iv = vec![0x5a; 8];
             let encrypted = encrypt_sample_data(&iv, subsamples, plaintext);
             let sample = LocmafSample {
-                data: encrypted,
+                data: encrypted.into(),
                 decode_time: 0,
                 duration: 3_000,
                 keyframe: true,
@@ -9985,7 +10038,7 @@ mod clearkey_locmaf_tests {
     #[test]
     fn unprotected_sample_is_passed_through() {
         let sample = LocmafSample {
-            data: b"plaintext".to_vec(),
+            data: b"plaintext".to_vec().into(),
             decode_time: 0,
             duration: 960,
             keyframe: true,

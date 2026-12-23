@@ -3568,7 +3568,7 @@ mod tests {
                     DecodedFetchEntry::Object(object) if object.payload_length > 0 => {
                         decoder.try_read_payload().expect("payload を読めること")
                     }
-                    _ => Vec::new(),
+                    _ => Vec::new().into(),
                 };
                 decoded.push((entry, payload));
             }
@@ -3577,7 +3577,7 @@ mod tests {
                 (DecodedFetchEntry::Object(object), payload) => {
                     assert_eq!(object.group_id, 1);
                     assert_eq!(object.object_id, 0);
-                    assert_eq!(payload.as_slice(), b"abcd", "1 件目の payload");
+                    assert_eq!(&payload[..], b"abcd", "1 件目の payload");
                 }
                 other => panic!("1 件目が Object であること: {other:?}"),
             }
@@ -3595,7 +3595,7 @@ mod tests {
                 (DecodedFetchEntry::Object(object), payload) => {
                     assert_eq!(object.group_id, 3);
                     assert_eq!(object.object_id, 1);
-                    assert_eq!(payload.as_slice(), b"xy", "2 件目の payload");
+                    assert_eq!(&payload[..], b"xy", "2 件目の payload");
                 }
                 other => panic!("3 件目が Object であること: {other:?}"),
             }
@@ -3726,7 +3726,7 @@ mod tests {
                     DecodedFetchEntry::Object(object) if object.payload_length > 0 => {
                         decoder.try_read_payload().expect("payload を読めること")
                     }
-                    _ => Vec::new(),
+                    _ => Vec::new().into(),
                 };
                 decoded.push((entry, payload));
             }
@@ -3739,7 +3739,7 @@ mod tests {
                 (DecodedFetchEntry::Object(object), payload) => {
                     assert_eq!(object.group_id, 1);
                     assert_eq!(object.object_id, 0);
-                    assert_eq!(payload.as_slice(), b"ab", "1 件目の payload");
+                    assert_eq!(&payload[..], b"ab", "1 件目の payload");
                 }
                 other => panic!("1 件目が Object であること: {other:?}"),
             }
@@ -3753,7 +3753,7 @@ mod tests {
                 (DecodedFetchEntry::Object(object), payload) => {
                     assert_eq!(object.group_id, 2, "marker の次の Group が復元されること");
                     assert_eq!(object.object_id, 0);
-                    assert_eq!(payload.as_slice(), b"cd", "2 件目の payload");
+                    assert_eq!(&payload[..], b"cd", "2 件目の payload");
                 }
                 other => panic!("3 件目が Object であること: {other:?}"),
             }
@@ -3896,7 +3896,7 @@ mod tests {
                     DecodedFetchEntry::Object(object) if object.payload_length > 0 => {
                         decoder.try_read_payload().expect("payload を読めること")
                     }
-                    _ => Vec::new(),
+                    _ => Vec::new().into(),
                 };
                 decoded.push((entry, payload));
             }
@@ -3909,7 +3909,7 @@ mod tests {
                 (DecodedFetchEntry::Object(object), payload) => {
                     assert_eq!(object.group_id, 1);
                     assert_eq!(object.object_id, 0);
-                    assert_eq!(payload.as_slice(), b"ab", "1 件目の payload");
+                    assert_eq!(&payload[..], b"ab", "1 件目の payload");
                 }
                 other => panic!("1 件目が Object であること: {other:?}"),
             }
@@ -3927,7 +3927,7 @@ mod tests {
                 (DecodedFetchEntry::Object(object), payload) => {
                     assert_eq!(object.group_id, 3);
                     assert_eq!(object.object_id, 6, "Gone の直後の Object が受理されること");
-                    assert_eq!(payload.as_slice(), b"cd", "2 件目の payload");
+                    assert_eq!(&payload[..], b"cd", "2 件目の payload");
                 }
                 other => panic!("3 件目が Object であること: {other:?}"),
             }
@@ -4175,7 +4175,7 @@ mod tests {
                     DecodedFetchEntry::Object(object) if object.payload_length > 0 => {
                         decoder.try_read_payload().expect("payload を読めること")
                     }
-                    _ => Vec::new(),
+                    _ => Vec::new().into(),
                 };
                 decoded.push((entry, payload));
             }
@@ -4184,7 +4184,7 @@ mod tests {
                 (DecodedFetchEntry::Object(object), payload) => {
                     assert_eq!(object.group_id, 1);
                     assert_eq!(object.object_id, 0);
-                    assert_eq!(payload.as_slice(), b"abcd", "1 件目の payload");
+                    assert_eq!(&payload[..], b"abcd", "1 件目の payload");
                 }
                 other => panic!("1 件目が Object であること: {other:?}"),
             }
@@ -4202,7 +4202,7 @@ mod tests {
                 (DecodedFetchEntry::Object(object), payload) => {
                     assert_eq!(object.group_id, 3);
                     assert_eq!(object.object_id, 1);
-                    assert_eq!(payload.as_slice(), b"xy", "2 件目の payload");
+                    assert_eq!(&payload[..], b"xy", "2 件目の payload");
                 }
                 other => panic!("3 件目が Object であること: {other:?}"),
             }

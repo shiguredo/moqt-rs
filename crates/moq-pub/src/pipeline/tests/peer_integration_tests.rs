@@ -812,7 +812,7 @@ async fn recv_subgroup(peer: &mut TestPeer) -> (u64, u64, Vec<DecodedSubgroupObj
 /// LOCMAF の検証のように payload のバイト列そのものを見るテストで使う。
 async fn recv_subgroup_with_payloads(
     peer: &mut TestPeer,
-) -> (u64, u64, Option<u64>, Vec<(DecodedSubgroupObject, Vec<u8>)>) {
+) -> (u64, u64, Option<u64>, Vec<(DecodedSubgroupObject, Bytes)>) {
     let bytes = wait_for(peer.recv_uni_data_stream())
         .await
         .expect("uni stream を終端まで読めること");
@@ -831,9 +831,8 @@ async fn recv_subgroup_with_payloads(
             decoder
                 .try_read_payload()
                 .expect("Object の payload を読めること")
-                .to_vec()
         } else {
-            Vec::new()
+            Bytes::new()
         };
         objects.push((object, payload));
     }
@@ -968,7 +967,7 @@ impl OpenSubgroupStream {
     }
 
     /// 次の Object と payload を読み、stream が終端したら `None` を返す
-    async fn read_object(&mut self) -> Option<(DecodedSubgroupObject, Vec<u8>)> {
+    async fn read_object(&mut self) -> Option<(DecodedSubgroupObject, Bytes)> {
         loop {
             if let Some(object) = self
                 .decoder
@@ -991,7 +990,7 @@ impl OpenSubgroupStream {
                         }
                     }
                 } else {
-                    Vec::new()
+                    Bytes::new()
                 };
                 return Some((object, payload));
             }
@@ -1012,7 +1011,7 @@ impl OpenSubgroupStream {
     }
 
     /// 残りの Object を stream の終端まで読み切る
-    async fn read_to_end(&mut self) -> Vec<(DecodedSubgroupObject, Vec<u8>)> {
+    async fn read_to_end(&mut self) -> Vec<(DecodedSubgroupObject, Bytes)> {
         let mut objects = Vec::new();
         while let Some(object) = self.read_object().await {
             objects.push(object);
@@ -1062,7 +1061,7 @@ async fn accept_subgroup_streams_for_aliases(
 async fn recv_subgroup_with_payloads_for_alias(
     peer: &mut TestPeer,
     expected_alias: u64,
-) -> (u64, Option<u64>, Vec<(DecodedSubgroupObject, Vec<u8>)>) {
+) -> (u64, Option<u64>, Vec<(DecodedSubgroupObject, Bytes)>) {
     loop {
         let (track_alias, group_id, subgroup_id, objects) = recv_subgroup_with_payloads(peer).await;
         if track_alias == expected_alias {
@@ -1072,7 +1071,7 @@ async fn recv_subgroup_with_payloads_for_alias(
 }
 
 /// 指定した Track Alias のカタログ Object を読み、Group ID と JSON を返す
-async fn recv_catalog_object(peer: &mut TestPeer, alias: u64) -> (u64, Vec<u8>) {
+async fn recv_catalog_object(peer: &mut TestPeer, alias: u64) -> (u64, Bytes) {
     let (group_id, subgroup_id, objects) = recv_subgroup_with_payloads_for_alias(peer, alias).await;
     assert_eq!(subgroup_id, Some(0), "カタログは Subgroup 0 に置かれること");
     assert_eq!(objects.len(), 1, "カタログは 1 Object であること");
@@ -1178,10 +1177,7 @@ async fn send_track_object(
 }
 
 /// FETCH 応答 stream を読み、FETCH_HEADER と entry の一覧を返す
-fn decode_fetch_stream(
-    bytes: &[u8],
-    expected_request_id: u64,
-) -> Vec<(DecodedFetchEntry, Vec<u8>)> {
+fn decode_fetch_stream(bytes: &[u8], expected_request_id: u64) -> Vec<(DecodedFetchEntry, Bytes)> {
     let mut decoder = FetchStreamDecoder::new();
     decoder.push(bytes);
     let header = decoder
@@ -1201,7 +1197,7 @@ fn decode_fetch_stream(
             DecodedFetchEntry::Object(object) if object.payload_length > 0 => decoder
                 .try_read_payload()
                 .expect("Object の payload を読めること"),
-            _ => Vec::new(),
+            _ => Bytes::new(),
         };
         entries.push((entry, payload));
     }
@@ -1216,7 +1212,7 @@ fn decode_fetch_stream(
 fn match_fetch_stream(
     bytes: &[u8],
     expected_request_id: u64,
-) -> Option<Vec<(DecodedFetchEntry, Vec<u8>)>> {
+) -> Option<Vec<(DecodedFetchEntry, Bytes)>> {
     let mut decoder = FetchStreamDecoder::new();
     decoder.push(bytes);
     let header = decoder.try_decode_header().ok()??;
@@ -1229,7 +1225,7 @@ fn match_fetch_stream(
             DecodedFetchEntry::Object(object) if object.payload_length > 0 => {
                 decoder.try_read_payload()?
             }
-            _ => Vec::new(),
+            _ => Bytes::new(),
         };
         entries.push((entry, payload));
     }
@@ -3020,7 +3016,11 @@ async fn subscribe_tracks_ends_an_established_derived_publish_with_track_ended()
             .await
             .expect("派生 PUBLISH へ Object が届くこと");
         assert_eq!(object.object_id, 0, "Object ID が一致すること");
-        assert_eq!(payload, b"first", "Object の payload が一致すること");
+        assert_eq!(
+            &payload[..],
+            b"first".as_slice(),
+            "Object の payload が一致すること"
+        );
 
         commands
             .send(TrackCommand::End(b"camera".to_vec()))
@@ -3425,7 +3425,8 @@ async fn subscribe_tracks_track_property_filter_selects_a_passing_dynamic_track(
             .expect("既存の派生 PUBLISH 購読に Object が届くこと");
         assert_eq!(object.object_id, 0, "Object ID が一致すること");
         assert_eq!(
-            payload, b"after-filter",
+            &payload[..],
+            b"after-filter".as_slice(),
             "フィルタ削除後も既存の派生 PUBLISH 購読へ Object が届くこと"
         );
         drop(objects_tx);
@@ -4299,7 +4300,7 @@ async fn catalog_fetch_serves_object_empty_and_invalid_range() {
         );
         assert_eq!(entries.len(), 1, "catalog の Object 1 件が載ること");
         assert_eq!(
-            entries[0].1.as_slice(),
+            &entries[0].1[..],
             catalog_json.as_slice(),
             "publish しているカタログ JSON がそのまま返ること"
         );
@@ -4450,7 +4451,7 @@ async fn media_fetch_serves_empty_range_and_rejects_unknown_and_unsupported_requ
                     object_id: 0,
                 },
                 &cached_properties,
-                b"cached",
+                Bytes::from_static(b"cached"),
             )
             .expect("Object を保持できること");
 
@@ -4563,7 +4564,7 @@ async fn serve_fetch_entries_writes_end_of_range_in_order_and_closes_with_fin() 
             location: end_location,
             has_properties: true,
             properties_data: vec![0x00],
-            payload: b"entry".to_vec(),
+            payload: b"entry".to_vec().into(),
         };
         let entries = [
             FetchResponseEntry::NonExistent(Location {
@@ -4634,7 +4635,7 @@ async fn serve_fetch_entries_writes_end_of_range_in_order_and_closes_with_fin() 
                     (2, 0),
                     "保持している Object が最後に載ること"
                 );
-                assert_eq!(payload.as_slice(), b"entry", "payload が一致すること");
+                assert_eq!(&payload[..], b"entry".as_slice(), "payload が一致すること");
             }
             other => panic!("3 件目が Object であること: {other:?}"),
         }
@@ -4686,7 +4687,7 @@ async fn serve_fetch_entries_keeps_objects_without_properties() {
             location,
             has_properties: false,
             properties_data: Vec::new(),
-            payload: b"locmaf-object".to_vec(),
+            payload: b"locmaf-object".to_vec().into(),
         };
         wait_for(serve_fetch_entries(
             &mut client,
@@ -4720,7 +4721,7 @@ async fn serve_fetch_entries_keeps_objects_without_properties() {
                     "Properties を持たない Object は Properties フィールドも載せないこと"
                 );
                 assert_eq!(
-                    payload.as_slice(),
+                    &payload[..],
                     b"locmaf-object",
                     "payload が保持したバイト列と同じであること"
                 );
@@ -5332,7 +5333,7 @@ async fn media_fill_fetch_serves_video_and_audio_objects() {
                     b"video",
                     location,
                     &video_properties,
-                    payload,
+                    Bytes::copy_from_slice(payload),
                 )
                 .expect("映像 Object を保持できること");
         }
@@ -5374,7 +5375,7 @@ async fn media_fill_fetch_serves_video_and_audio_objects() {
                 &config.namespace,
                 AUDIO_TRACK_NAME.as_bytes(),
                 location,
-                payload,
+                Bytes::copy_from_slice(payload),
             );
         }
 
@@ -5426,11 +5427,11 @@ async fn media_fill_fetch_serves_video_and_audio_objects() {
                     );
                     assert_eq!(
                         object.properties_bytes.as_deref(),
-                        Some(video_properties_data.as_slice()),
+                        Some(&video_properties_data[..]),
                         "LOC の Object は Properties 付きで書くこと"
                     );
                     assert_eq!(
-                        payload.as_slice(),
+                        &payload[..],
                         expected_payload,
                         "保持した payload と同じであること"
                     );
@@ -5490,7 +5491,7 @@ async fn media_fill_fetch_serves_video_and_audio_objects() {
                         "Properties を持たない LOCMAF の Object は Properties フィールドも載せないこと"
                     );
                     assert_eq!(
-                        payload.as_slice(),
+                        &payload[..],
                         expected_payload,
                         "音声の payload が一致すること"
                     );
@@ -5572,7 +5573,7 @@ async fn catalog_fill_fetch_serves_catalog_and_rejects_out_of_range() {
                     "カタログ Object は Properties なしで書くこと"
                 );
                 assert_eq!(
-                    payload.as_slice(),
+                    &payload[..],
                     catalog_json.as_slice(),
                     "カタログ JSON がそのまま返ること"
                 );
@@ -5645,7 +5646,7 @@ async fn media_fill_fetch_handles_rejected_empty_and_unknown_ranges() {
             VIDEO_TRACK_ALIAS,
             10,
             true,
-            &[(payload.as_slice(), &video_properties)],
+            &[(&payload[..], &video_properties)],
         )
         .await;
 
@@ -5684,7 +5685,7 @@ async fn media_fill_fetch_handles_rejected_empty_and_unknown_ranges() {
                     object_id: 0,
                 },
                 &video_properties,
-                payload,
+                Bytes::copy_from_slice(payload),
             )
             .expect("映像 Object を保持できること");
 
@@ -6754,7 +6755,7 @@ async fn run_cmaf_packaging_with_emsg_declares_and_emits_event_messages() {
                         .expect("payload の先頭の emsg を decode できること");
                     (Some(emsg), &payload[size..])
                 } else {
-                    (None, payload.as_slice())
+                    (None, &payload[..])
                 };
                 assert_eq!(
                     rest.get(4..8),
@@ -6881,7 +6882,7 @@ async fn run_cmaf_packaging_with_sap_timeline_publishes_catalog_objects_and_fetc
         let samples: Vec<(bool, u32, &[u8])> = keyframe_flags
             .iter()
             .zip(encoded_samples.iter())
-            .map(|(keyframe, data)| (*keyframe, SAMPLE_DURATION, data.as_slice()))
+            .map(|(keyframe, data)| (*keyframe, SAMPLE_DURATION, &data[..]))
             .collect();
 
         // group mapping + EMSG と object mapping + ClearKey の両方を確認する
@@ -6966,7 +6967,7 @@ async fn run_cmaf_packaging_with_sap_timeline_publishes_catalog_objects_and_fetc
                         }
                         let entry = publish_video_groups.entry(group_id).or_default();
                         for (object, payload) in objects {
-                            entry.push((object.object_id, payload));
+                            entry.push((object.object_id, payload.to_vec()));
                         }
                     }
                     SAP_TIMELINE_TRACK_ALIAS => {
@@ -6977,7 +6978,7 @@ async fn run_cmaf_packaging_with_sap_timeline_publishes_catalog_objects_and_fetc
                         );
                         let entry = publish_timeline_groups.entry(group_id).or_default();
                         for (object, payload) in objects {
-                            entry.push((object.object_id, payload));
+                            entry.push((object.object_id, payload.to_vec()));
                         }
                     }
                     other => panic!(
@@ -7166,7 +7167,7 @@ async fn run_cmaf_packaging_with_sap_timeline_publishes_catalog_objects_and_fetc
                         );
                         let entry = publish_timeline_groups.entry(group_id).or_default();
                         for (object, payload) in objects {
-                            entry.push((object.object_id, payload));
+                            entry.push((object.object_id, payload.to_vec()));
                         }
                     }
                     alias if alias == subscribe_ok.track_alias => {
@@ -7177,7 +7178,7 @@ async fn run_cmaf_packaging_with_sap_timeline_publishes_catalog_objects_and_fetc
                         );
                         let entry = peer_timeline_groups.entry(group_id).or_default();
                         for (object, payload) in objects {
-                            entry.push((object.object_id, payload));
+                            entry.push((object.object_id, payload.to_vec()));
                         }
                     }
                     other => panic!(
@@ -7273,7 +7274,7 @@ async fn run_cmaf_packaging_with_sap_timeline_publishes_catalog_objects_and_fetc
             let fetched_payloads = entries
                 .iter()
                 .map(|(entry, payload)| match entry {
-                    DecodedFetchEntry::Object(_) => payload.clone(),
+                    DecodedFetchEntry::Object(_) => payload.to_vec(),
                     other => panic!("FETCH 応答は Object だけであること: {other:?}"),
                 })
                 .collect::<Vec<_>>();
@@ -7281,7 +7282,7 @@ async fn run_cmaf_packaging_with_sap_timeline_publishes_catalog_objects_and_fetc
                 fetched_payloads,
                 timeline_objects
                     .iter()
-                    .map(|(_, payload)| payload.clone())
+                    .map(|(_, payload)| payload.to_vec())
                     .collect::<Vec<_>>(),
                 "FETCH が PUBLISH と同じ timeline Object を返すこと: label={label}"
             );
@@ -7511,8 +7512,8 @@ async fn run_cmaf_packaging_with_clear_key_encrypts_catalog_init_and_objects() {
             .as_ref()
             .expect("キーフレームが Sequence Header を持つこと");
         let samples: Vec<(bool, u32, &[u8])> = vec![
-            (true, SAMPLE_DURATION, keyframe.data.as_slice()),
-            (false, SAMPLE_DURATION, inter.data.as_slice()),
+            (true, SAMPLE_DURATION, &keyframe.data[..]),
+            (false, SAMPLE_DURATION, &inter.data[..]),
         ];
         let fixture = TempMp4::new("cmaf-encryption");
         write_av1_mp4_fixture(fixture.path(), config_obus, MP4_TIMESCALE, &samples);
@@ -8103,8 +8104,10 @@ async fn run_cmaf_packaging_publishes_single_sample_chunks_in_input_timescale() 
 
         // 最初の Group の tfdt は入力サンプルの PTS そのものであり、
         // keyframe は Group の先頭だけになる
-        let first_group_payloads: Vec<Vec<u8>> =
-            objects.iter().map(|(_, payload)| payload.clone()).collect();
+        let first_group_payloads: Vec<Vec<u8>> = objects
+            .iter()
+            .map(|(_, payload)| payload.to_vec())
+            .collect();
         for (index, ((object, payload), (timestamp, keyframe, data))) in objects
             .iter()
             .zip([
@@ -8155,8 +8158,10 @@ async fn run_cmaf_packaging_publishes_single_sample_chunks_in_input_timescale() 
         let mut matched = None;
         while matched.is_none() {
             let (track_alias, group_id, _, objects) = recv_subgroup_with_payloads(&mut peer).await;
-            let payloads: Vec<Vec<u8>> =
-                objects.iter().map(|(_, payload)| payload.clone()).collect();
+            let payloads: Vec<Vec<u8>> = objects
+                .iter()
+                .map(|(_, payload)| payload.to_vec())
+                .collect();
             match track_alias {
                 CATALOG_TRACK_ALIAS => continue,
                 VIDEO_TRACK_ALIAS => {
@@ -8236,7 +8241,7 @@ async fn run_cmaf_packaging_publishes_single_sample_chunks_in_input_timescale() 
                         object.properties_bytes.is_none(),
                         "cmaf の Object は FETCH 応答でも Properties Length を載せないこと"
                     );
-                    payload.clone()
+                    payload.to_vec()
                 }
                 other => panic!("FETCH 応答は Object だけであること: {other:?}"),
             })
@@ -8382,7 +8387,7 @@ async fn run_cmaf_packaging_flushes_buffered_video_frames_from_live_capture() {
         // FETCH (media_cache) でも prft を含む同じ bytes を返すこと
         let first_group_payloads: Vec<Vec<u8>> = objects
             .iter()
-            .map(|(_, payload)| payload.clone())
+            .map(|(_, payload)| payload.to_vec())
             .collect();
         let fetch_request_id = peer
             .next_request_id()
@@ -8431,7 +8436,7 @@ async fn run_cmaf_packaging_flushes_buffered_video_frames_from_live_capture() {
                         object.properties_bytes.is_none(),
                         "cmaf の Object は FETCH 応答でも Properties Length を載せないこと"
                     );
-                    payload.clone()
+                    payload.to_vec()
                 }
                 other => panic!("FETCH 応答は Object だけであること: {other:?}"),
             })
@@ -8467,7 +8472,7 @@ async fn run_cmaf_packaging_flushes_buffered_video_frames_from_live_capture() {
                 recv_subgroup_with_payloads(&mut peer).await;
             let payloads: Vec<Vec<u8>> = objects
                 .iter()
-                .map(|(_, payload)| payload.clone())
+                .map(|(_, payload)| payload.to_vec())
                 .collect();
             match track_alias {
                 CATALOG_TRACK_ALIAS => continue,
@@ -10035,7 +10040,7 @@ async fn run_cmaf_audio_input_publishes_locmaf_audio_objects() {
             }
         };
         let catalog = catalog.expect("catalog の Object を受信できること");
-        let text = String::from_utf8(catalog).expect("catalog は UTF-8 の JSON であること");
+        let text = String::from_utf8(catalog.to_vec()).expect("catalog は UTF-8 の JSON であること");
         assert!(
             text.contains(r#""packaging":"locmaf""#),
             "catalog の packaging が locmaf であること: {text}"
@@ -10158,7 +10163,7 @@ async fn run_cmaf_audio_input_publishes_locmaf_audio_objects() {
             }
             let payloads: Vec<Vec<u8>> = objects
                 .iter()
-                .map(|(_, payload)| payload.clone())
+                .map(|(_, payload)| payload.to_vec())
                 .collect();
             if track_alias == AUDIO_TRACK_ALIAS {
                 publish_groups.insert(group_id, payloads);
@@ -10251,7 +10256,7 @@ async fn run_cmaf_audio_input_publishes_locmaf_audio_objects() {
                         object.properties_bytes.is_none(),
                         "FETCH 応答も Properties を載せないこと"
                     );
-                    fetched.push(payload.clone());
+                    fetched.push(payload.to_vec());
                 }
                 other => panic!("FETCH 応答に Object 以外の entry が届いた: {other:?}"),
             }
@@ -11006,7 +11011,8 @@ async fn run_cmaf_input_publishes_locmaf_objects() {
 
         // catalog が LOCMAF の signaling を持つこと
         let catalog = catalog.expect("catalog の Object を受信できること");
-        let text = String::from_utf8(catalog).expect("catalog は UTF-8 の JSON であること");
+        let text =
+            String::from_utf8(catalog.to_vec()).expect("catalog は UTF-8 の JSON であること");
         assert!(
             text.contains(r#""packaging":"locmaf""#),
             "catalog の packaging が locmaf であること: {text}"
@@ -11119,8 +11125,10 @@ async fn run_cmaf_input_publishes_locmaf_objects() {
             if track_alias == CATALOG_TRACK_ALIAS {
                 continue;
             }
-            let payloads: Vec<Vec<u8>> =
-                objects.iter().map(|(_, payload)| payload.clone()).collect();
+            let payloads: Vec<Vec<u8>> = objects
+                .iter()
+                .map(|(_, payload)| payload.to_vec())
+                .collect();
             if track_alias == VIDEO_TRACK_ALIAS {
                 publish_groups.insert(group_id, payloads);
             } else {
@@ -11195,7 +11203,7 @@ async fn run_cmaf_input_publishes_locmaf_objects() {
                         object.properties_bytes.is_none(),
                         "LOCMAF の Object は FETCH 応答でも Properties を載せないこと"
                     );
-                    payload.clone()
+                    payload.to_vec()
                 }
                 other => panic!("FETCH 応答は Object だけであること: {other:?}"),
             })
@@ -12240,7 +12248,8 @@ async fn dynamic_track_objects_reach_publish_and_subscribe_subscriptions() {
                 "アプリが指定した Object ID で届くこと: stream={index}"
             );
             assert_eq!(
-                first_payload, b"first",
+                &first_payload[..],
+                b"first".as_slice(),
                 "1 つ目の payload が一致すること: stream={index}"
             );
             let (second, second_payload) = stream
@@ -12252,7 +12261,8 @@ async fn dynamic_track_objects_reach_publish_and_subscribe_subscriptions() {
                 "連続しない Object ID もアプリの指定どおりに届くこと: stream={index}"
             );
             assert_eq!(
-                second_payload, b"second",
+                &second_payload[..],
+                b"second".as_slice(),
                 "2 つ目の payload が一致すること: stream={index}"
             );
         }
@@ -12337,7 +12347,8 @@ async fn ending_dynamic_track_closes_streams_and_sends_track_ended() {
                 .expect("camera の Object が届くこと");
             assert_eq!(object.object_id, 0, "camera の Object ID が 0 であること");
             assert_eq!(
-                payload, b"camera-object",
+                &payload[..],
+                b"camera-object".as_slice(),
                 "camera の payload が一致すること"
             );
         }
@@ -12815,7 +12826,11 @@ async fn stop_sending_on_dynamic_subscription_keeps_publisher_and_other_subscrip
             object.object_id, 0,
             "PUBLISH 購読の Object ID が 0 であること"
         );
-        assert_eq!(payload, b"first", "PUBLISH 購読の payload が一致すること");
+        assert_eq!(
+            &payload[..],
+            b"first".as_slice(),
+            "PUBLISH 購読の payload が一致すること"
+        );
         let (object, payload) = subscribe_stream
             .read_object()
             .await
@@ -12825,7 +12840,8 @@ async fn stop_sending_on_dynamic_subscription_keeps_publisher_and_other_subscrip
             "受信 SUBSCRIBE の Object ID が 0 であること"
         );
         assert_eq!(
-            payload, b"first",
+            &payload[..],
+            b"first".as_slice(),
             "受信 SUBSCRIBE の payload が一致すること"
         );
 

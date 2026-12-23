@@ -18,6 +18,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
+use bytes::Bytes;
 use hashbrown::HashMap;
 
 use crate::error::MessageError;
@@ -44,7 +45,7 @@ pub struct CachedObject {
     /// `has_properties` が偽のときは空である。
     pub properties_data: Vec<u8>,
     /// Object のペイロード
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
 }
 
 /// FETCH への応答内容
@@ -284,7 +285,7 @@ impl MediaCache {
         track_name: &[u8],
         location: Location,
         properties: &LocProperties,
-        payload: &[u8],
+        payload: Bytes,
     ) -> Result<(), MessageError> {
         // Properties Length varint を含む生バイト列 (Properties が空でも長さ 0 を含む)。
         // encode に失敗した場合はキャッシュを変えないよう、evict より先に検証する。
@@ -312,7 +313,7 @@ impl MediaCache {
         namespace: &TrackNamespace,
         track_name: &[u8],
         location: Location,
-        payload: &[u8],
+        payload: Bytes,
     ) {
         self.insert_object(namespace, track_name, location, false, Vec::new(), payload);
     }
@@ -325,7 +326,7 @@ impl MediaCache {
         location: Location,
         has_properties: bool,
         properties_data: Vec<u8>,
-        payload: &[u8],
+        payload: Bytes,
     ) {
         self.evict_expired();
 
@@ -371,7 +372,7 @@ impl MediaCache {
                 location,
                 has_properties,
                 properties_data,
-                payload: payload.to_vec(),
+                payload,
             },
         );
         let metadata = self
@@ -660,7 +661,13 @@ mod tests {
         });
         assert!(
             cache
-                .insert(&namespace(), TRACK, loc(2, 0), &props, b"c")
+                .insert(
+                    &namespace(),
+                    TRACK,
+                    loc(2, 0),
+                    &props,
+                    Bytes::from_static(b"c")
+                )
                 .is_err(),
             "不正な Properties はエラーにすること"
         );
@@ -679,7 +686,7 @@ mod tests {
                 TRACK,
                 location,
                 &properties(location.object_id),
-                payload,
+                Bytes::copy_from_slice(payload),
             )
             .expect("Object を保持できること");
     }
@@ -1155,7 +1162,13 @@ mod tests {
             prop_id: PROP_TIMESTAMP,
             value: LocPropertyValue::VarInt(2),
         });
-        let result = cache.insert(&namespace(), TRACK, loc(2, 0), &props, b"c");
+        let result = cache.insert(
+            &namespace(),
+            TRACK,
+            loc(2, 0),
+            &props,
+            Bytes::from_static(b"c"),
+        );
         assert!(result.is_err(), "不正な Properties はエラーにすること");
         assert_eq!(
             cache.largest(&namespace(), TRACK),
@@ -1252,7 +1265,13 @@ mod tests {
         let mut cache = MediaCache::new(60_000);
         let props = properties(1_234);
         cache
-            .insert(&namespace(), TRACK, loc(1, 0), &props, b"payload")
+            .insert(
+                &namespace(),
+                TRACK,
+                loc(1, 0),
+                &props,
+                Bytes::from_static(b"payload"),
+            )
             .expect("Object を保持できること");
 
         let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0), false);
@@ -1273,7 +1292,8 @@ mod tests {
         );
         assert_eq!(decoded, props, "保持した Properties が元の値と一致すること");
         assert_eq!(
-            objects[0].payload, b"payload",
+            &objects[0].payload[..],
+            b"payload".as_slice(),
             "payload も保持すること (FETCH 応答には両方が要る)"
         );
     }
@@ -1288,7 +1308,7 @@ mod tests {
                 TRACK,
                 loc(1, 0),
                 &LocProperties::new(),
-                b"payload",
+                Bytes::from_static(b"payload"),
             )
             .expect("Object を保持できること");
 
@@ -1309,7 +1329,12 @@ mod tests {
     #[test]
     fn insert_without_properties_keeps_the_object_without_a_properties_block() {
         let mut cache = MediaCache::new(60_000);
-        cache.insert_without_properties(&namespace(), TRACK, loc(1, 0), b"payload");
+        cache.insert_without_properties(
+            &namespace(),
+            TRACK,
+            loc(1, 0),
+            Bytes::from_static(b"payload"),
+        );
 
         let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0), false);
         let (_, _, objects) = serve_parts(plan);
@@ -1322,7 +1347,8 @@ mod tests {
             "Properties を保持しないこと"
         );
         assert_eq!(
-            objects[0].payload, b"payload",
+            &objects[0].payload[..],
+            b"payload".as_slice(),
             "payload は Properties なしでも保持すること"
         );
         assert_eq!(
@@ -1600,7 +1626,13 @@ mod tests {
         insert(&mut cache, loc(1, 0), b"video");
         cache.tick(100);
         cache
-            .insert(&namespace(), AUDIO, loc(1, 0), &properties(0), b"audio")
+            .insert(
+                &namespace(),
+                AUDIO,
+                loc(1, 0),
+                &properties(0),
+                Bytes::from_static(b"audio"),
+            )
             .expect("audio track の Object を保持できること");
 
         // video の最初の保持 (0 ms) からは窓を過ぎ、audio の最初の保持 (100 ms) からは

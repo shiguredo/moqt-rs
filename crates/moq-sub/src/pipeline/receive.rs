@@ -70,7 +70,7 @@ pub(super) fn log_failure(message: std::fmt::Arguments<'_>, expected: bool) {
 /// 登録済み data stream の受信結果
 pub(super) enum RegisteredStreamData {
     /// データチャンク
-    Data(Vec<u8>),
+    Data(Bytes),
     /// FIN / RESET_STREAM による終端
     End(RequestStreamEnd),
     /// Session が STOP_SENDING を指示した (timeout / 購読削除など)
@@ -122,7 +122,7 @@ pub(super) async fn receive_registered_stream_data(
     stream: &mut transport::RecvStream,
     data_plane: &DataPlaneHandle,
     stream_id: DataStreamId,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Bytes>> {
     match receive_registered_stream_data_outcome(stream, data_plane, stream_id).await? {
         RegisteredStreamData::Data(data) => Ok(Some(data)),
         RegisteredStreamData::End(_) | RegisteredStreamData::StoppedBySession => Ok(None),
@@ -279,7 +279,7 @@ pub(super) fn pending_hold_end_decision(end: Option<&RequestStreamEnd>) -> Pendi
 /// `already_fin` は intake 時点で FIN を観測済みであることを伝える (保持の解除後に
 /// decode ループが session への会計通知を行うため、FIN は遅延する)。
 pub(super) struct LocalPendingHold {
-    pub(super) chunks: Vec<Vec<u8>>,
+    pub(super) chunks: Vec<Bytes>,
     pub(super) deadline_us: i64,
     pub(super) already_fin: bool,
 }
@@ -334,7 +334,7 @@ pub(super) async fn continue_pending_subscriber_locally(
         already_fin,
     } = hold;
     let options = DEFAULT_PENDING_SUBGROUP_BUFFER_OPTIONS;
-    let mut held_bytes: usize = held.iter().map(Vec::len).sum();
+    let mut held_bytes: usize = held.iter().map(Bytes::len).sum();
     // FIN を観測して読み出しを止めた状態。終端種別の task 内での記録である
     // (`draft-ietf-moq-transport-23` §3.1.3.1 は保持で順序入れ替わりを処理する MAY を与える)。
     // FIN 済みの保持は読み出しを止めて自分の再試行で確立を待つ。確立したら保持チャンクを
@@ -458,8 +458,8 @@ pub(super) async fn continue_pending_subscriber_locally(
         // (FIN 保持中に `UnknownTrackAlias` が続く限り、この再試行が唯一の確立検出手段である)
         match data_plane.recv_subgroup_header(stream_id, header) {
             Ok(TrackDataAcceptance::Accepted) => {
-                for chunk in &held {
-                    decoder.push(chunk);
+                for chunk in held {
+                    decoder.push_bytes(chunk);
                 }
                 tracing::debug!(
                     "Stream #{stream_num}: released the locally held subgroup stream \

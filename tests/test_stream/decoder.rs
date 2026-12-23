@@ -1965,12 +1965,10 @@ fn subgroup_consume_payload_requires_empty_buffer() {
         decoder.consume_payload(4),
         Err(MessageError::ProtocolViolation(_))
     ));
-    assert_eq!(
-        decoder
-            .try_read_payload()
-            .expect("payload が残っていること"),
-        b"abcd"
-    );
+    let payload = decoder
+        .try_read_payload()
+        .expect("payload が残っていること");
+    assert_eq!(&payload[..], b"abcd".as_slice());
 }
 
 #[test]
@@ -2048,12 +2046,10 @@ fn fetch_consume_payload_requires_empty_buffer() {
         decoder.consume_payload(2),
         Err(MessageError::ProtocolViolation(_))
     ));
-    assert_eq!(
-        decoder
-            .try_read_payload()
-            .expect("payload が残っていること"),
-        b"xy"
-    );
+    let payload = decoder
+        .try_read_payload()
+        .expect("payload が残っていること");
+    assert_eq!(&payload[..], b"xy".as_slice());
 }
 
 #[test]

@@ -3,6 +3,7 @@
 //! codec ごとの実装を [`VideoEncoder`] の variant に持ち、`match` で分岐する。
 //! 具体実装は codec 別サブモジュールに分離する。
 
+use bytes::Bytes;
 use shiguredo_video_device::VideoFrameOwned;
 
 use crate::error::Result;
@@ -21,7 +22,7 @@ pub(crate) mod vpx;
 /// エンコード済みフレーム
 pub struct EncodedFrame {
     /// 圧縮済みビットストリーム
-    pub data: Vec<u8>,
+    pub data: Bytes,
     /// キーフレームかどうか
     pub is_keyframe: bool,
     /// タイムスタンプ

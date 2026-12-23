@@ -23,6 +23,8 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::ops::Bound::{Excluded, Unbounded};
+
+use bytes::Bytes;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -165,7 +167,7 @@ pub(crate) struct VideoSample {
     /// キーフレームに付与される PROP_VIDEO_CONFIG
     pub config: Option<Vec<u8>>,
     /// エンコード済みペイロード
-    pub data: Vec<u8>,
+    pub data: Bytes,
 }
 
 /// 録画する audio サンプル
@@ -272,9 +274,42 @@ pub(crate) struct FragmentedSample {
     /// キーフレームかどうか
     pub keyframe: bool,
     /// エンコード済みペイロード (保護された track では暗号化されたまま)
-    pub data: Vec<u8>,
+    pub data: FragmentedSampleData,
     /// CENC の per-sample 暗号化情報 (保護されていない track は `None`)
     pub encryption_info: Option<SampleEncryptionInfo>,
+}
+
+/// fragmented MP4 の sample payload
+///
+/// 映像は大きいので `Bytes` のまま保持し、音声は小さいので `Vec<u8>` で保持する。
+#[derive(Debug, Clone)]
+pub(crate) enum FragmentedSampleData {
+    /// 映像など共有する payload
+    Bytes(Bytes),
+    /// 音声など小さく長く保持する payload
+    Vec(Vec<u8>),
+}
+
+impl FragmentedSampleData {
+    /// 書き出すバイト列を返す
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Vec(vec) => vec,
+        }
+    }
+}
+
+impl From<Bytes> for FragmentedSampleData {
+    fn from(bytes: Bytes) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl From<Vec<u8>> for FragmentedSampleData {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Vec(bytes)
+    }
 }
 
 impl FragmentedChunk {
@@ -360,7 +395,7 @@ struct VideoKeyframe {
     /// VP8 / VP9 は codec 固有の設定を持たないため `None` になる。
     config: Option<Vec<u8>>,
     /// キーフレームのエンコード済みペイロード
-    data: Vec<u8>,
+    data: Bytes,
 }
 
 /// 書き出し待ちのサンプル
@@ -371,9 +406,30 @@ struct PendingSample {
     /// キーフレームかどうか
     keyframe: bool,
     /// エンコード済みペイロード
-    data: Vec<u8>,
+    data: PendingSampleData,
     /// ライタースレッドが受け取った時刻 (後続到着の待ち時間の判定に使う)
     arrived_at: Instant,
+}
+
+/// 書き出し待ちのサンプルのペイロード
+///
+/// 映像は大きいので `Bytes` のまま保持し、音声は小さいので `Vec<u8>` で保持する。
+#[derive(Debug)]
+enum PendingSampleData {
+    /// 映像など共有する payload
+    Bytes(Bytes),
+    /// 音声など小さく長く保持する payload
+    Vec(Vec<u8>),
+}
+
+impl PendingSampleData {
+    /// 書き出すバイト列を返す
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Vec(vec) => vec,
+        }
+    }
 }
 
 /// サンプルエントリーの構築状態
@@ -1082,11 +1138,11 @@ fn build_fragmented_samples(
             // composition time offset は 0 でない track を録画対象にしないため常に `None`
             composition_time_offset: None,
             data_offset,
-            data_size: sample.data.len(),
+            data_size: sample.data.as_slice().len(),
             encryption_info: sample.encryption_info.clone(),
         });
         data_offset = data_offset
-            .checked_add(sample.data.len() as u64)
+            .checked_add(sample.data.as_slice().len() as u64)
             .ok_or_else(|| Error::Other("the fragmented MP4 payload overflows u64".to_string()))?;
     }
     Ok(samples)
@@ -1096,7 +1152,7 @@ fn build_fragmented_samples(
 fn chunk_payload(chunk: &FragmentedChunk) -> Vec<u8> {
     let mut payload = Vec::new();
     for sample in &chunk.samples {
-        payload.extend_from_slice(&sample.data);
+        payload.extend_from_slice(sample.data.as_slice());
     }
     payload
 }
@@ -1292,7 +1348,12 @@ impl Writer {
                 });
             }
         }
-        self.insert(TrackId::Video, pts_us, sample.keyframe, sample.data);
+        self.insert(
+            TrackId::Video,
+            pts_us,
+            sample.keyframe,
+            PendingSampleData::Bytes(sample.data),
+        );
         self.flush_ready(false)
     }
 
@@ -1321,7 +1382,12 @@ impl Writer {
             self.drop_sample(TrackId::Audio, "timestamp is not present");
             return Ok(());
         };
-        self.insert(TrackId::Audio, pts_us, true, sample.data);
+        self.insert(
+            TrackId::Audio,
+            pts_us,
+            true,
+            PendingSampleData::Vec(sample.data),
+        );
         self.flush_ready(false)
     }
 
@@ -1337,7 +1403,7 @@ impl Writer {
     }
 
     /// reorder buffer にサンプルを追加する
-    fn insert(&mut self, kind: TrackId, pts_us: u64, keyframe: bool, data: Vec<u8>) {
+    fn insert(&mut self, kind: TrackId, pts_us: u64, keyframe: bool, data: PendingSampleData) {
         // 書き出し済みのサンプルが覆う区間に入るサンプルは、トラック内の昇順を保てないため
         // 破棄する。その区間は直前のサンプルの duration が吸収する。
         if let Some(end) = self.track(kind).last_flushed_end_us
@@ -1521,7 +1587,8 @@ impl Writer {
         let duration = u32::try_from(duration_us.min(u64::from(u32::MAX)))
             .expect("duration is clamped to u32::MAX");
         let file = self.file.as_mut().expect("file is opened by ensure_file");
-        file.write_all(&sample.data)
+        let data = sample.data.as_slice();
+        file.write_all(data)
             .map_err(|e| AppendError::Fatal(e.into()))?;
         let mp4_sample = Sample {
             track_kind: kind.into(),
@@ -1531,7 +1598,7 @@ impl Writer {
             duration,
             composition_time_offset: None,
             data_offset: self.next_position,
-            data_size: sample.data.len(),
+            data_size: data.len(),
             encryption_info: None,
         };
         self.muxer
@@ -1541,7 +1608,7 @@ impl Writer {
             .map_err(|e| {
                 AppendError::Fatal(Error::Other(format!("failed to append MP4 sample: {e}")))
             })?;
-        self.next_position += sample.data.len() as u64;
+        self.next_position += data.len() as u64;
         self.written_samples += 1;
         Ok(())
     }
@@ -3181,7 +3248,7 @@ mod tests {
             timescale: Some(1_000_000),
             keyframe: true,
             config: None,
-            data: VP8_KEYFRAME.to_vec(),
+            data: VP8_KEYFRAME.to_vec().into(),
         });
         recorder.finish().expect("MP4 を finalize できること");
 
@@ -3226,14 +3293,14 @@ mod tests {
             timescale: Some(1_000_000),
             keyframe: true,
             config: Some(AV1_CONFIG_OBUS.to_vec()),
-            data: vec![0x11; 4],
+            data: vec![0x11; 4].into(),
         });
         sender.video(VideoSample {
             timestamp: Some(0),
             timescale: Some(1_000_000),
             keyframe: false,
             config: None,
-            data: vec![0x22; 4],
+            data: vec![0x22; 4].into(),
         });
         recorder.finish().expect("MP4 を finalize できること");
 
@@ -3271,7 +3338,7 @@ mod tests {
             timescale: Some(1_000_000),
             keyframe: true,
             config: None,
-            data: VP9_KEYFRAME.to_vec(),
+            data: VP9_KEYFRAME.to_vec().into(),
         });
         recorder.finish().expect("MP4 を finalize できること");
 
@@ -3333,7 +3400,7 @@ mod tests {
             timescale: Some(1_000_000),
             keyframe: true,
             config: None,
-            data: VP8_KEYFRAME.to_vec(),
+            data: VP8_KEYFRAME.to_vec().into(),
         });
         for timestamp in [0u64, 20_000] {
             sender.audio(AudioSample {
@@ -3396,7 +3463,7 @@ mod tests {
             timescale: Some(1_000_000),
             keyframe: true,
             config: None,
-            data: VP9_KEYFRAME.to_vec(),
+            data: VP9_KEYFRAME.to_vec().into(),
         });
         for timestamp in [0u64, 960] {
             sender.audio(AudioSample {
@@ -3468,7 +3535,7 @@ mod tests {
             timescale: Some(1_000_000),
             keyframe: true,
             config: None,
-            data: VP9_KEYFRAME.to_vec(),
+            data: VP9_KEYFRAME.to_vec().into(),
         });
         // キーフレーム到着後の音声は映像と一緒に録画される
         for timestamp in [1_920u64, 2_880, 3_840] {
@@ -3526,7 +3593,7 @@ mod tests {
             timescale: Some(1_000_000),
             keyframe: true,
             config: None,
-            data: VP9_KEYFRAME.to_vec(),
+            data: VP9_KEYFRAME.to_vec().into(),
         });
         // 基準時刻より 90 秒前の delta は破棄されずに受理され、先に flush されうる
         sender.video(VideoSample {
@@ -3534,7 +3601,7 @@ mod tests {
             timescale: Some(1_000_000),
             keyframe: false,
             config: None,
-            data: vec![0x00; 8],
+            data: vec![0x00; 8].into(),
         });
         recorder.finish().expect("MP4 を finalize できること");
 
@@ -3707,7 +3774,7 @@ mod tests {
             timescale: Some(1_000_000),
             keyframe: true,
             config: Some(AV1_CONFIG_OBUS.to_vec()),
-            data: vec![0x11; 4],
+            data: vec![0x11; 4].into(),
         });
         for timestamp in [960u64, 1_920] {
             sender.audio(AudioSample {
@@ -3765,7 +3832,7 @@ mod tests {
             timescale: Some(1_000_000),
             keyframe: true,
             config: Some(AV1_CONFIG_OBUS.to_vec()),
-            data: vec![0x11; 4],
+            data: vec![0x11; 4].into(),
         });
         // 解析できない Audio Config は Invalid として渡る
         sender.audio(AudioSample {
@@ -4020,7 +4087,7 @@ mod tests {
                 timescale: Some(90_000),
                 keyframe: false,
                 config: None,
-                data: vec![0x33; 4],
+                data: vec![0x33; 4].into(),
             });
             writer.finish().expect("finalize に成功すること");
         }
@@ -4200,7 +4267,7 @@ mod tests {
                 timescale: Some(90_000),
                 keyframe: true,
                 config: Some(AV1_CONFIG_OBUS.to_vec()),
-                data: vec![0x11; 4],
+                data: vec![0x11; 4].into(),
             });
             // 基準の 20 ms 後に始まる audio は先頭にオフセットが加算される
             for timestamp in [48_960u64, 49_920] {
@@ -4275,7 +4342,7 @@ mod tests {
                 timescale: Some(90_000),
                 keyframe: true,
                 config: Some(vec![2, 0x64, 0x00, 0x1E, 0xFF, 0xE1, 0x00]),
-                data: vec![0x11; 4],
+                data: vec![0x11; 4].into(),
             });
             for timestamp in [0u64, 960] {
                 writer.handle_audio(AudioSample {
@@ -4332,7 +4399,7 @@ mod tests {
                 timescale: Some(90_000),
                 keyframe: true,
                 config: Some(AV1_CONFIG_OBUS.to_vec()),
-                data: vec![0x11; 4],
+                data: vec![0x11; 4].into(),
             });
             for timestamp in [1_700_000_000_000_000u64, 1_700_000_001_000_000] {
                 writer.handle_audio(AudioSample {
@@ -4442,7 +4509,7 @@ mod tests {
                 timescale: Some(90_000),
                 keyframe: true,
                 config: Some(AV1_CONFIG_OBUS.to_vec()),
-                data: vec![0x11; 4],
+                data: vec![0x11; 4].into(),
             });
             writer.handle_audio(AudioSample {
                 timestamp: Some(960),
@@ -4510,7 +4577,7 @@ mod tests {
                 timescale: Some(90_000),
                 keyframe: true,
                 config: Some(AV1_CONFIG_OBUS.to_vec()),
-                data: vec![0x11; 4],
+                data: vec![0x11; 4].into(),
             });
             // audio は 40 ms 遅れて始まり、60 ms / 80 ms と続く (1920 / 2880 / 3840 ticks)
             for timestamp in [1_920u64, 2_880, 3_840] {
@@ -4633,7 +4700,7 @@ mod tests {
                 timescale: Some(1_000_000),
                 keyframe: true,
                 config: None,
-                data: vec![0xAA; 4],
+                data: vec![0xAA; 4].into(),
             });
             recorder.finish().expect("finalize に成功すること");
             assert_eq!(
@@ -4724,7 +4791,7 @@ mod fragmented_writer_tests {
             timestamp,
             duration,
             keyframe: true,
-            data: data.to_vec(),
+            data: data.to_vec().into(),
             encryption_info: Some(SampleEncryptionInfo {
                 iv,
                 subsamples,
@@ -5139,7 +5206,7 @@ mod fragmented_writer_tests {
                 timestamp: 0,
                 duration: SAMPLE_DURATION,
                 keyframe: true,
-                data: b"keyframe".to_vec(),
+                data: b"keyframe".to_vec().into(),
                 encryption_info: Some(SampleEncryptionInfo {
                     iv: Vec::new(),
                     subsamples: Vec::new(),
@@ -5229,7 +5296,7 @@ mod fragmented_writer_tests {
                 timestamp: 0,
                 duration: SAMPLE_DURATION,
                 keyframe: true,
-                data: b"keyframe".to_vec(),
+                data: b"keyframe".to_vec().into(),
                 encryption_info: Some(SampleEncryptionInfo {
                     iv: Vec::new(),
                     subsamples: vec![subsample(2, 6)],
@@ -5302,7 +5369,7 @@ mod fragmented_writer_tests {
                 timestamp: 0,
                 duration: AUDIO_DURATION,
                 keyframe: true,
-                data: b"audio".to_vec(),
+                data: b"audio".to_vec().into(),
                 encryption_info: None,
             }],
         );

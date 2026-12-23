@@ -35,6 +35,8 @@ tokio-moq = { path = "../tokio-moq" }
 
 # カタログの initDataList の inline にある CMAF Header の Base64 デコード
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+# Bytes 型の payload を扱う
+bytes = "1.12"
 # CLI 引数パース
 noargs = "0.4"
 # 非同期ランタイム

@@ -20,6 +20,8 @@ aws-lc-rs = { version = "1.20", optional = true }
 # base64url のエンコード / デコード (CAT compact 形式と URL 埋め込みに使用する)
 # draft-ietf-moq-c4m-02 の付録 A の COSE ベクタはパディング無しの base64url を使う
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+# 受信 payload をコピーせずに扱うためのバイト列型 (no_std + alloc)
+bytes = { version = "1.12", default-features = false }
 # no_std 環境向けハッシュマップ / ハッシュセット
 hashbrown = "0.17"
 # no_std 環境向け数学関数 (std の f64::sin / f64::powf などは no_std では使えないため、libm を使う)

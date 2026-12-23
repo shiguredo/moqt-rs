@@ -188,7 +188,7 @@ impl H264Encoder {
                 None
             };
             frames.push(EncodedFrame {
-                data: encoded.data,
+                data: encoded.data.into(),
                 is_keyframe,
                 timestamp,
                 video_config,

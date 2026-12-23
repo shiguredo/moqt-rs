@@ -13,6 +13,7 @@ use crate::decode_buffer::DecodeBuffer;
 use crate::{error::MessageError, object_properties::ObjectProperties};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
+use bytes::Bytes;
 
 /// デコード済み Subgroup オブジェクトの情報
 ///
@@ -131,6 +132,14 @@ impl SubgroupStreamDecoder {
         self.buffer.push(data);
     }
 
+    /// バッファに `Bytes` を追加する
+    ///
+    /// バッファが空の場合は入力を所有権ごと保持し、payload の切り出しでデータを
+    /// コピーしない。未処理のデータが残っている場合は内部バッファへ追記する。
+    pub fn push_bytes(&mut self, data: Bytes) {
+        self.buffer.push_bytes(data);
+    }
+
     /// バッファから SubgroupHeader のデコードを試みる
     ///
     /// - `Ok(Some(header))` — デコード成功、バッファから消費済み。内部状態を初期化済み
@@ -245,7 +254,7 @@ impl SubgroupStreamDecoder {
     ///
     /// - `Some(payload)` — ペイロード読み出し成功、次のオブジェクトに進める
     /// - `None` — データ不足、追加データが必要
-    pub fn try_read_payload(&mut self) -> Option<Vec<u8>> {
+    pub fn try_read_payload(&mut self) -> Option<Bytes> {
         match self.state {
             SubgroupDecoderState::ConsumingPayload { remaining } => {
                 // remaining は wire 由来の payload_length (u64)。32bit 環境で as usize の
@@ -689,6 +698,14 @@ impl FetchStreamDecoder {
     /// バッファにデータを追加する
     pub fn push(&mut self, data: &[u8]) {
         self.buffer.push(data);
+    }
+
+    /// バッファに `Bytes` を追加する
+    ///
+    /// バッファが空の場合は入力を所有権ごと保持し、payload の切り出しでデータを
+    /// コピーしない。未処理のデータが残っている場合は内部バッファへ追記する。
+    pub fn push_bytes(&mut self, data: Bytes) {
+        self.buffer.push_bytes(data);
     }
 
     /// バッファから FetchHeader のデコードを試みる
@@ -1185,7 +1202,7 @@ impl FetchStreamDecoder {
     /// バッファに `payload_length` バイト分のデータが揃っていれば、
     /// ペイロードを返して状態を AwaitingEntry に遷移する。
     /// データが不足している場合は `None` を返す。
-    pub fn try_read_payload(&mut self) -> Option<Vec<u8>> {
+    pub fn try_read_payload(&mut self) -> Option<Bytes> {
         match self.state {
             FetchDecoderState::ConsumingPayload { remaining } => {
                 // remaining は wire 由来の payload_length (u64)。32bit 環境で as usize の

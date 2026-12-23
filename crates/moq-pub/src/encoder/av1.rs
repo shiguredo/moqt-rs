@@ -121,7 +121,7 @@ impl Av1Encoder {
                 None
             };
             frames.push(EncodedFrame {
-                data,
+                data: data.into(),
                 is_keyframe,
                 timestamp,
                 video_config,

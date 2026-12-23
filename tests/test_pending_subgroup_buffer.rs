@@ -20,6 +20,7 @@
 //!
 //! 任意の操作列に対する性質は `pbt/tests/prop_pending_subgroup_buffer.rs` が固定する。
 
+use bytes::Bytes;
 use shiguredo_moqt::pending_subgroup_buffer::{
     DEFAULT_PENDING_SUBGROUP_BUFFER_OPTIONS, MAX_PENDING_SUBGROUP_ENTRIES, PendingNotifyReason,
     PendingSubgroupBuffer, PendingSubgroupBufferOptions,
@@ -95,7 +96,7 @@ fn default_options_match_documented_limits() {
     // 既定値でも add / push / take / remove が動く
     let mut buffer = PendingSubgroupBuffer::new(DEFAULT_PENDING_SUBGROUP_BUFFER_OPTIONS);
     let id = buffer.add(1, 0);
-    buffer.push(id, &[1, 2, 3]);
+    buffer.push(id, Bytes::from_static(&[1, 2, 3]));
     assert_eq!(buffer.total_bytes(), 3, "既定値でもチャンクを保持できる");
     buffer.note_subscriber(1);
     let ready = buffer
@@ -132,8 +133,8 @@ fn add_registers_entry_with_no_bytes() {
 fn push_accumulates_chunks_in_order() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let id = buffer.add(1, 0);
-    buffer.push(id, &[1, 2, 3]);
-    buffer.push(id, &[4, 5]);
+    buffer.push(id, Bytes::from_static(&[1, 2, 3]));
+    buffer.push(id, Bytes::from_static(&[4, 5]));
     assert_eq!(buffer.total_bytes(), 5, "積んだチャンクの合計が集計される");
     buffer.note_subscriber(1);
     let ready = buffer
@@ -162,8 +163,8 @@ fn push_accumulates_chunks_in_order() {
 fn per_stream_overflow_abandons_and_releases_bytes() {
     let mut buffer = PendingSubgroupBuffer::new(options_per_stream(8));
     let id = buffer.add(1, 0);
-    buffer.push(id, &[0; 5]);
-    buffer.push(id, &[0; 5]);
+    buffer.push(id, Bytes::from_static(&[0; 5]));
+    buffer.push(id, Bytes::from_static(&[0; 5]));
     assert_eq!(
         buffer.total_bytes(),
         0,
@@ -187,9 +188,9 @@ fn per_session_overflow_discards_last_pushed_entry_only() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 8));
     let first = buffer.add(1, 0);
     let second = buffer.add(2, 0);
-    buffer.push(first, &[0; 5]);
+    buffer.push(first, Bytes::from_static(&[0; 5]));
     assert_eq!(buffer.total_bytes(), 5, "上限内のチャンクは保持される");
-    buffer.push(second, &[0; 5]);
+    buffer.push(second, Bytes::from_static(&[0; 5]));
     assert_eq!(
         buffer.total_bytes(),
         5,
@@ -227,8 +228,8 @@ fn per_session_overflow_discards_last_pushed_entry_only() {
 fn discarded_entry_accepts_no_more_chunks() {
     let mut buffer = PendingSubgroupBuffer::new(options_per_stream(8));
     let id = buffer.add(1, 0);
-    buffer.push(id, &[0; 5]);
-    buffer.push(id, &[0; 5]);
+    buffer.push(id, Bytes::from_static(&[0; 5]));
+    buffer.push(id, Bytes::from_static(&[0; 5]));
     let ready = buffer
         .take_ready_for(id, 0)
         .expect("上限超過で通知済みになるはずである");
@@ -236,7 +237,7 @@ fn discarded_entry_accepts_no_more_chunks() {
     // 上限に触れない小さなチャンクは、破棄済みでなければ加算される大きさである。
     // 加算されないことを確かめる (加算されると破棄したはずのバイトが集計に残る)
     for _ in 0..10 {
-        buffer.push(id, &[0; 1]);
+        buffer.push(id, Bytes::from_static(&[0; 1]));
     }
     assert_eq!(
         buffer.total_bytes(),
@@ -245,7 +246,7 @@ fn discarded_entry_accepts_no_more_chunks() {
     );
     // 上限を超える大きなチャンクは再び上限判定に当たるだけで、集計は変わらない
     for _ in 0..10 {
-        buffer.push(id, &[0; 100]);
+        buffer.push(id, Bytes::from_static(&[0; 100]));
     }
     assert_eq!(
         buffer.total_bytes(),
@@ -269,8 +270,8 @@ fn discarded_entry_does_not_overflow_other_stream() {
     let healthy = buffer.add(2, 0);
 
     // 1 本目が per-stream の上限 (64) を超えて破棄される
-    buffer.push(abandoned, &[0; 40]);
-    buffer.push(abandoned, &[0; 40]);
+    buffer.push(abandoned, Bytes::from_static(&[0; 40]));
+    buffer.push(abandoned, Bytes::from_static(&[0; 40]));
     let ready = buffer
         .take_ready_for(abandoned, 0)
         .expect("上限超過で通知済みになるはずである");
@@ -279,13 +280,13 @@ fn discarded_entry_does_not_overflow_other_stream() {
 
     // 破棄された entry へ大量のチャンクが届いても集計は増えない
     for _ in 0..10 {
-        buffer.push(abandoned, &[0; 100]);
+        buffer.push(abandoned, Bytes::from_static(&[0; 100]));
     }
     assert_eq!(buffer.total_bytes(), 0, "破棄後のチャンクは集計に残らない");
 
     // 健在なストリームは per-stream の上限 (64) と per-session の上限 (100) の内側で
     // 受け取り続けられる
-    buffer.push(healthy, &[0; 15]);
+    buffer.push(healthy, Bytes::from_static(&[0; 15]));
     assert_eq!(buffer.total_bytes(), 15, "健在なストリームは保持できる");
     assert!(
         buffer.take_ready_for(healthy, 0).is_none(),
@@ -301,7 +302,7 @@ fn discarded_entry_does_not_overflow_other_stream() {
 fn remove_subtracts_bytes_from_totals() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let id = buffer.add(1, 0);
-    buffer.push(id, &[0; 10]);
+    buffer.push(id, Bytes::from_static(&[0; 10]));
     assert_eq!(buffer.total_bytes(), 10, "積んだ分が集計される");
     buffer.remove(id);
     assert_eq!(buffer.total_bytes(), 0, "削除で集計が 0 に戻る");
@@ -313,7 +314,7 @@ fn remove_subtracts_bytes_from_totals() {
 fn remove_after_take_is_noop() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let id = buffer.add(1, 0);
-    buffer.push(id, &[0; 10]);
+    buffer.push(id, Bytes::from_static(&[0; 10]));
     buffer.note_subscriber(1);
     let ready = buffer
         .take_ready_for(id, 0)
@@ -330,7 +331,7 @@ fn push_to_removed_entry_is_noop() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let id = buffer.add(1, 0);
     buffer.remove(id);
-    buffer.push(id, &[0; 100]);
+    buffer.push(id, Bytes::from_static(&[0; 100]));
     assert_eq!(buffer.total_bytes(), 0, "削除済みの entry には積まない");
     assert_eq!(buffer.stream_count(), 0, "削除済みの entry は復活しない");
 }
@@ -343,13 +344,13 @@ fn push_to_removed_entry_is_noop() {
 fn push_after_take_is_ignored() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let id = buffer.add(1, 0);
-    buffer.push(id, &[0; 3]);
+    buffer.push(id, Bytes::from_static(&[0; 3]));
     buffer.note_subscriber(1);
     let ready = buffer
         .take_ready_for(id, 0)
         .expect("購読の確立で引き取れるはずである");
     assert_eq!(ready.chunks, vec![vec![0, 0, 0]], "引き取ったチャンク");
-    buffer.push(id, &[0; 100]);
+    buffer.push(id, Bytes::from_static(&[0; 100]));
     assert_eq!(buffer.total_bytes(), 0, "引き取り後のチャンクは集計しない");
     assert_eq!(buffer.stream_count(), 1, "remove するまで entry は残る");
     buffer.remove(ready.id);
@@ -361,8 +362,8 @@ fn note_subscriber_releases_only_that_alias() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let first = buffer.add(1, 0);
     let second = buffer.add(2, 0);
-    buffer.push(first, &[0; 3]);
-    buffer.push(second, &[0; 3]);
+    buffer.push(first, Bytes::from_static(&[0; 3]));
+    buffer.push(second, Bytes::from_static(&[0; 3]));
     buffer.note_subscriber(1);
     let ready = buffer
         .take_ready_for(first, 0)
@@ -391,8 +392,8 @@ fn multiple_entries_on_same_alias_are_released_together() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let first = buffer.add(5, 0);
     let second = buffer.add(5, 0);
-    buffer.push(first, &[0; 2]);
-    buffer.push(second, &[0; 3]);
+    buffer.push(first, Bytes::from_static(&[0; 2]));
+    buffer.push(second, Bytes::from_static(&[0; 3]));
     buffer.note_subscriber(5);
     let ready = buffer
         .take_ready_for(first, 0)
@@ -414,8 +415,8 @@ fn note_session_close_releases_all_entries() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let first = buffer.add(1, 0);
     let second = buffer.add(2, 0);
-    buffer.push(first, &[0; 4]);
-    buffer.push(second, &[0; 5]);
+    buffer.push(first, Bytes::from_static(&[0; 4]));
+    buffer.push(second, Bytes::from_static(&[0; 5]));
     buffer.note_session_close();
     let ready = buffer
         .take_ready_for(first, 0)
@@ -439,7 +440,7 @@ fn note_end_of_stream_releases_the_entry_with_chunks() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let id = buffer.add(9, 0);
     let other = buffer.add(10, 0);
-    buffer.push(id, &[0; 6]);
+    buffer.push(id, Bytes::from_static(&[0; 6]));
     buffer.note_end_of_stream(id);
     let ready = buffer
         .take_ready_for(id, 0)
@@ -470,8 +471,8 @@ fn note_end_of_stream_does_not_end_other_entries_on_same_alias() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let ended = buffer.add(5, 0);
     let open = buffer.add(5, 0);
-    buffer.push(ended, &[1; 2]);
-    buffer.push(open, &[2; 3]);
+    buffer.push(ended, Bytes::from_static(&[1; 2]));
+    buffer.push(open, Bytes::from_static(&[2; 3]));
     buffer.note_end_of_stream(ended);
 
     assert!(
@@ -495,7 +496,7 @@ fn note_end_of_stream_does_not_end_other_entries_on_same_alias() {
     buffer.remove(ended);
 
     // 終端していない entry は保持を続け、後から購読が確立すればチャンクごと引き取れる
-    buffer.push(open, &[3; 1]);
+    buffer.push(open, Bytes::from_static(&[3; 1]));
     buffer.note_subscriber(5);
     let ready = buffer
         .take_ready_for(open, 0)
@@ -549,8 +550,8 @@ fn timeout_releases_only_expired_entries() {
     let mut buffer = PendingSubgroupBuffer::new(options_with_timeout(100));
     let first = buffer.add(1, 0);
     let second = buffer.add(2, 50);
-    buffer.push(first, &[0; 3]);
-    buffer.push(second, &[0; 3]);
+    buffer.push(first, Bytes::from_static(&[0; 3]));
+    buffer.push(second, Bytes::from_static(&[0; 3]));
     assert!(
         buffer.take_ready_for(first, 99).is_none(),
         "期限前の entry は引き取れない"
@@ -587,8 +588,8 @@ fn timeout_releases_only_expired_entries() {
 fn overflow_reason_is_not_overwritten_by_later_notification() {
     let mut buffer = PendingSubgroupBuffer::new(options_per_stream(8));
     let id = buffer.add(1, 0);
-    buffer.push(id, &[0; 5]);
-    buffer.push(id, &[0; 5]);
+    buffer.push(id, Bytes::from_static(&[0; 5]));
+    buffer.push(id, Bytes::from_static(&[0; 5]));
     buffer.note_subscriber(1);
     buffer.note_session_close();
     buffer.note_end_of_stream(id);
@@ -614,10 +615,10 @@ fn overflow_reason_is_not_overwritten_by_later_notification() {
 fn subscriber_notified_entry_keeps_chunks_until_take() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let id = buffer.add(1, 0);
-    buffer.push(id, &[0; 3]);
+    buffer.push(id, Bytes::from_static(&[0; 3]));
     buffer.note_subscriber(1);
     // 引き取る前に届いたチャンクも保持する (破棄済みではないため)
-    buffer.push(id, &[0; 2]);
+    buffer.push(id, Bytes::from_static(&[0; 2]));
     assert_eq!(buffer.total_bytes(), 5, "通知後もチャンクは保持される");
     let ready = buffer
         .take_ready_for(id, 0)
@@ -644,7 +645,7 @@ fn caller_dropped_objects_are_not_retained() {
     assert_eq!(buffer.total_bytes(), 0, "捨てる Object は push しない");
     // Discarded / FilteredOut として entry を作ってしまった場合の後始末
     let id = buffer.add(1, 0);
-    buffer.push(id, &[1, 2, 3]);
+    buffer.push(id, Bytes::from_static(&[1, 2, 3]));
     assert_eq!(buffer.total_bytes(), 3, "push したバイトが集計される");
     buffer.remove(id);
     assert_eq!(buffer.stream_count(), 0, "remove で entry は残らない");
@@ -661,8 +662,8 @@ fn reset_clears_entries_and_totals() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let first = buffer.add(1, 0);
     let second = buffer.add(2, 0);
-    buffer.push(first, &[0; 10]);
-    buffer.push(second, &[0; 20]);
+    buffer.push(first, Bytes::from_static(&[0; 10]));
+    buffer.push(second, Bytes::from_static(&[0; 20]));
     assert_eq!(buffer.total_bytes(), 30, "削除前に集計へ載る");
     buffer.reset();
     assert_eq!(buffer.stream_count(), 0, "reset で entry が消える");
@@ -687,8 +688,8 @@ fn take_ready_for_returns_only_the_specified_entry() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let first = buffer.add(1, 0);
     let second = buffer.add(2, 0);
-    buffer.push(first, &[0; 3]);
-    buffer.push(second, &[0; 5]);
+    buffer.push(first, Bytes::from_static(&[0; 3]));
+    buffer.push(second, Bytes::from_static(&[0; 5]));
     buffer.note_subscriber(1);
     assert!(
         buffer.take_ready_for(second, 0).is_none(),
@@ -739,8 +740,8 @@ fn take_ready_for_does_not_consume_other_entries() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let first = buffer.add(1, 0);
     let second = buffer.add(2, 0);
-    buffer.push(first, &[0; 3]);
-    buffer.push(second, &[0; 4]);
+    buffer.push(first, Bytes::from_static(&[0; 3]));
+    buffer.push(second, Bytes::from_static(&[0; 4]));
     buffer.note_session_close();
     // 追加が遅い方 (second) を entry 指定で引き取る
     let ready = buffer
@@ -778,7 +779,7 @@ fn take_ready_for_does_not_consume_other_entries() {
 fn take_ready_for_returns_none_for_unnotified_taken_and_removed_entries() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let id = buffer.add(1, 0);
-    buffer.push(id, &[0; 3]);
+    buffer.push(id, Bytes::from_static(&[0; 3]));
     assert!(
         buffer.take_ready_for(id, 0).is_none(),
         "まだ通知されていない entry は引き取れない"
@@ -816,8 +817,8 @@ fn take_ready_for_expires_only_the_specified_entry() {
     let mut buffer = PendingSubgroupBuffer::new(options_with_timeout(100));
     let first = buffer.add(1, 0);
     let second = buffer.add(2, 0);
-    buffer.push(first, &[0; 3]);
-    buffer.push(second, &[0; 4]);
+    buffer.push(first, Bytes::from_static(&[0; 3]));
+    buffer.push(second, Bytes::from_static(&[0; 4]));
     let ready = buffer
         .take_ready_for(second, 100)
         .expect("指定した entry は期限切れで引き取れるはずである");
@@ -845,7 +846,7 @@ fn take_ready_for_expires_only_the_specified_entry() {
     );
     // 期限前は指定しても引き取れず、期限ちょうどで期限切れになる
     let third = buffer.add(3, 50);
-    buffer.push(third, &[0; 2]);
+    buffer.push(third, Bytes::from_static(&[0; 2]));
     assert!(
         buffer.take_ready_for(third, 149).is_none(),
         "期限前の entry は指定しても引き取れない"
@@ -866,8 +867,8 @@ fn take_ready_for_expires_only_the_specified_entry() {
 fn take_ready_for_returns_overflow_reason_for_discarded_entry() {
     let mut buffer = PendingSubgroupBuffer::new(options_per_stream(8));
     let id = buffer.add(1, 0);
-    buffer.push(id, &[0; 5]);
-    buffer.push(id, &[0; 5]);
+    buffer.push(id, Bytes::from_static(&[0; 5]));
+    buffer.push(id, Bytes::from_static(&[0; 5]));
     assert_eq!(buffer.total_bytes(), 0, "破棄で集計は 0 に戻る");
     let ready = buffer
         .take_ready_for(id, 0)
@@ -892,7 +893,7 @@ fn take_ready_for_returns_overflow_reason_for_discarded_entry() {
 fn entry_count_is_bounded_and_the_oldest_entries_are_evicted() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let first = buffer.add(1, 0);
-    buffer.push(first, &[1, 2, 3, 4, 5]);
+    buffer.push(first, Bytes::from_static(&[1, 2, 3, 4, 5]));
     assert_eq!(buffer.total_bytes(), 5, "保持したチャンクが集計される");
 
     // 上限まで entry を埋めた後、さらに 1 件追加して最も古い entry を押し出す

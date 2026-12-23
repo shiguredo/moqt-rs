@@ -13,6 +13,7 @@ use super::{
     MAX_MDAT_PAYLOAD, ObjectBody, StateFields,
 };
 use alloc::{vec, vec::Vec};
+use bytes::Bytes;
 
 impl LocmafGroupState {
     /// 再構成の既定値から空の group state を作る
@@ -148,7 +149,7 @@ fn build_chunk(
     base_media_decode_time: u64,
     sequence_number: u32,
     gen_boxes: &[LocmafGenBox],
-    mdat_payload: &[u8],
+    mdat_payload: &Bytes,
     track_defaults: &LocmafTrackDefaults,
 ) -> Result<LocmafChunk, LocmafError> {
     let sample_durations = fields.effective_durations(sample_count, &track_defaults.trex)?;
@@ -175,7 +176,7 @@ fn build_chunk(
         composition_time_offsets,
         cenc,
         gen_boxes: gen_boxes.to_vec(),
-        mdat_payload: mdat_payload.to_vec(),
+        mdat_payload: mdat_payload.clone(),
     };
     validate_chunk(&chunk, track_defaults)?;
     Ok(chunk)

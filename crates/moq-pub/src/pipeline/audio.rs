@@ -159,7 +159,7 @@ pub(super) async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()
                 AUDIO_TRACK_NAME.as_bytes(),
                 object_location,
                 &properties,
-                &payload,
+                payload.into(),
             )?;
         }
     } else {
@@ -187,14 +187,14 @@ pub(super) async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()
                     AUDIO_TRACK_NAME.as_bytes(),
                     object_location,
                     &properties,
-                    &payload,
+                    payload.into(),
                 )?;
             } else {
                 media_cache.insert_without_properties(
                     namespace,
                     AUDIO_TRACK_NAME.as_bytes(),
                     object_location,
-                    &payload,
+                    payload.into(),
                 );
             }
         }
@@ -595,7 +595,7 @@ pub(super) struct AudioSendContext<'a> {
 /// 音声 Object を datagram で送信する
 pub(super) async fn send_audio_datagram(
     context: AudioDatagramContext<'_>,
-    encoded: &[u8],
+    encoded: &Bytes,
     properties: &LocProperties,
 ) -> Result<AudioObjectSent> {
     let AudioDatagramContext {
@@ -636,7 +636,7 @@ pub(super) async fn send_audio_datagram(
             AUDIO_TRACK_NAME.as_bytes(),
             object_location,
             properties,
-            encoded,
+            encoded.clone(),
         )?;
     }
     Ok(AudioObjectSent {
@@ -649,7 +649,7 @@ pub(super) async fn send_audio_datagram(
 /// 音声 Object を stream で送信する
 pub(super) async fn send_audio_stream(
     context: AudioStreamContext<'_>,
-    encoded: &[u8],
+    encoded: &Bytes,
     properties: &LocProperties,
     has_properties: bool,
 ) -> Result<AudioObjectSent> {
@@ -698,14 +698,14 @@ pub(super) async fn send_audio_stream(
                 AUDIO_TRACK_NAME.as_bytes(),
                 object_location,
                 properties,
-                encoded,
+                encoded.clone(),
             )?;
         } else {
             media_cache.insert_without_properties(
                 namespace,
                 AUDIO_TRACK_NAME.as_bytes(),
                 object_location,
-                encoded,
+                encoded.clone(),
             );
         }
     }
@@ -750,7 +750,7 @@ pub(super) struct AudioStreamContext<'a> {
 
 pub(super) async fn send_audio_object(
     context: AudioSendContext<'_>,
-    encoded: &[u8],
+    encoded: &Bytes,
     properties: &LocProperties,
 ) -> Result<AudioObjectSent> {
     let AudioSendContext {
@@ -1024,9 +1024,10 @@ pub(super) fn build_cmaf_audio_chunk(
 /// エラーになる。
 pub(super) fn build_locmaf_audio_chunk(
     cmaf: &mut Option<CmafPublishState>,
-    encoded: Vec<u8>,
+    encoded: impl Into<Bytes>,
     timestamp: u64,
 ) -> Result<LocmafChunk> {
+    let encoded = encoded.into();
     let cmaf = cmaf
         .as_mut()
         .ok_or_else(|| Error::Other("LOCMAF publishing state is not initialized".to_string()))?;
@@ -1038,7 +1039,7 @@ pub(super) fn build_locmaf_audio_chunk(
     let (payload, cenc) = match encryption {
         Some(encryption) => {
             let (payload, cenc) = encrypt_locmaf_sample(encryption, &encoded, Vec::new())?;
-            (Some(payload), Some(cenc))
+            (Some(Bytes::from(payload)), Some(cenc))
         }
         None => (None, None),
     };
@@ -1189,7 +1190,7 @@ impl LocmafAudioGrouping {
 /// エンコード済み音声 1 チャンクを送信し、購読・カウンタを更新する
 pub(super) async fn deliver_audio_chunk(
     context: AudioDeliverContext<'_>,
-    encoded: Vec<u8>,
+    encoded: Bytes,
     timestamp: u64,
     send_timestamp_us: i64,
     send_duration_us: i64,
@@ -1276,7 +1277,7 @@ pub(super) async fn deliver_audio_chunk(
     // ここで 1 回だけ組み立て、PUBLISH / 受信 SUBSCRIBE / media_cache で同じものを使う
     let (payload, properties) = if config.packaging == Packaging::Cmaf {
         (
-            Cow::Owned(build_cmaf_audio_chunk(cmaf, &encoded, timestamp)?),
+            Bytes::from(build_cmaf_audio_chunk(cmaf, &encoded, timestamp)?),
             LocProperties::new(),
         )
     } else {
@@ -1286,7 +1287,7 @@ pub(super) async fn deliver_audio_chunk(
             audio_config.as_deref()
         };
         (
-            Cow::Borrowed(encoded.as_slice()),
+            encoded,
             build_audio_loc_properties(timestamp, *audio_timescale, audio_config),
         )
     };
@@ -1490,7 +1491,7 @@ pub(super) async fn process_audio_chunks(
             })?;
             cmaf.gate.record_audio_sample(encoded.len())?;
             cmaf.buffer.audio.push_back(BufferedCmafSample {
-                data: encoded,
+                data: encoded.into(),
                 video_config: None,
                 timestamp,
                 keyframe: true,
@@ -1522,7 +1523,7 @@ pub(super) async fn process_audio_chunks(
                 locmaf_audio_grouping: &mut *locmaf_audio_grouping,
                 session_ended: &mut *session_ended,
             },
-            encoded,
+            encoded.into(),
             timestamp,
             send_timestamp_us,
             send_duration_us,
@@ -1649,7 +1650,7 @@ pub(super) async fn begin_locmaf_audio_group(context: &mut LocmafAudioContext<'_
 /// 経路ごとに組み立てると同じ Location の payload が変わり、MOQT の Malformed 条件に触れる。
 pub(super) async fn send_locmaf_audio_object(
     context: &mut LocmafAudioContext<'_>,
-    payload: &[u8],
+    payload: Bytes,
 ) -> Result<AudioObjectSent> {
     let properties = LocProperties::new();
     // 送信の遅れを測るため、送信 API を呼ぶ直前の壁時計を控える
@@ -1659,7 +1660,7 @@ pub(super) async fn send_locmaf_audio_object(
         .as_mut()
         .expect("LOCMAF audio subgroup writer is open");
     let location = writer.next_object_location();
-    let outcome = writer.write_object(payload, &properties).await?;
+    let outcome = writer.write_object(&payload, &properties).await?;
     // 送信の遅れは PUBLISH 購読への送出までを測る。受信 SUBSCRIBE の購読者への送出は
     // 含めない
     let completed_wall_clock_ms = wall_clock_now_us()? / 1_000;
@@ -1670,7 +1671,7 @@ pub(super) async fn send_locmaf_audio_object(
             context.namespace,
             AUDIO_TRACK_NAME.as_bytes(),
             location,
-            payload,
+            payload.clone(),
         );
     }
     // 受信 SUBSCRIBE の購読者にも同じ bytes を送る
@@ -1681,7 +1682,7 @@ pub(super) async fn send_locmaf_audio_object(
         let Some(writer) = peer.writer.as_mut() else {
             continue;
         };
-        if let Err(e) = writer.write_object(payload, &properties).await {
+        if let Err(e) = writer.write_object(&payload, &properties).await {
             if is_peer_stream_reset(&e) {
                 tracing::info!(
                     "Peer audio stream was reset by peer; dropping the subscription: request_id={}",
@@ -1741,7 +1742,9 @@ pub(super) async fn send_locmaf_audio_input(
             payload
         }
     };
-    send_locmaf_audio_object(context, &payload).await.map(Some)
+    send_locmaf_audio_object(context, payload.into())
+        .await
+        .map(Some)
 }
 
 pub(super) async fn run_audio_input_body(

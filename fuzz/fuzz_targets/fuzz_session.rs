@@ -310,7 +310,7 @@ fuzz_target!(|input: FuzzInput| {
                     object_id,
                     payload_length: if status.is_some() { 0 } else { 1 },
                     status,
-                    properties_bytes,
+                    properties_bytes: properties_bytes.map(Into::into),
                 };
                 let _ = session.recv_subgroup_object(DataStreamId(stream_id), &object);
             }
@@ -371,7 +371,7 @@ fuzz_target!(|input: FuzzInput| {
                         publisher_priority: PUBLISHER_PRIORITY_DEFAULT,
                         is_datagram_origin: false,
                         payload_length: if status.is_some() { 0 } else { 1 },
-                        properties_bytes,
+                        properties_bytes: properties_bytes.map(Into::into),
                     };
                     let entry = DecodedFetchEntry::Object(object);
                     let _ = session.recv_fetch_entry(stream_id, &entry);

@@ -354,7 +354,7 @@ pub(super) async fn deliver_datagram(
                 .deliver(
                     Some(location),
                     datagram.properties_data.as_deref(),
-                    payload,
+                    &Bytes::copy_from_slice(payload),
                     decoder.as_deref_mut(),
                 )
                 .await
@@ -415,7 +415,7 @@ pub(super) async fn deliver_datagram(
             };
             let delivered = deliver_cmaf_audio_object(
                 location,
-                payload,
+                &Bytes::copy_from_slice(payload),
                 CmafAudioReceiver {
                     receiver: &mut receiver,
                     unsupported,

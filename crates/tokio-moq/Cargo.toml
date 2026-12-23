@@ -42,6 +42,8 @@ tobi_quic = { git = "https://github.com/shiguredo/tobi-quic", branch = "main" }
 
 # Base64 デコード (MSF fragment の cat パラメータ)
 base64ct = "1.8"
+# 送受信データをコピーせずに受け渡すためのバイト列型
+bytes = "1.12"
 # テスト用 peer harness の自己署名証明書生成 (test-support feature で有効にする)
 #
 # peer_harness は `#[cfg(test)]` のビルドでは dev-dependencies の rcgen を使うが、

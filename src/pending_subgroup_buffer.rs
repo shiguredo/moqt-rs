@@ -55,6 +55,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use bytes::Bytes;
 use core::fmt;
 use core::mem;
 use hashbrown::{HashMap, HashSet};
@@ -155,7 +156,7 @@ pub struct PendingSubgroupReady {
     ///
     /// [`PendingNotifyReason::OverflowPerStream`] と
     /// [`PendingNotifyReason::OverflowPerSession`] では破棄済みのため空になる。
-    pub chunks: Vec<Vec<u8>>,
+    pub chunks: Vec<Bytes>,
 }
 
 /// 保持中の entry
@@ -165,7 +166,7 @@ struct PendingEntry {
     /// タイムアウトの期限 (追加時刻 + `timeout_us`)
     deadline_us: i64,
     /// 受信順のチャンク列
-    chunks: Vec<Vec<u8>>,
+    chunks: Vec<Bytes>,
     /// `chunks` の合計バイト数
     total_bytes: usize,
     /// 確定した通知理由 (最初の 1 回だけ設定する)
@@ -288,7 +289,7 @@ impl PendingSubgroupBuffer {
     /// どちらの場合もチャンクは entry へ積まず、それまで保持していたチャンクも捨てて集計から
     /// 外す。積んでから判定すると、破棄したはずのバイトが `total_bytes` に残り、合計が
     /// `per_session_max_bytes` を超えるためである。
-    pub fn push(&mut self, id: PendingSubgroupEntryId, chunk: &[u8]) {
+    pub fn push(&mut self, id: PendingSubgroupEntryId, chunk: Bytes) {
         // 未登録・削除済みの識別子への push は no-op。引き渡し済み (taken) と
         // 破棄済み (discarded) の entry にも足さない (足すと集計から外したはずの
         // バイトが積み上がり、無関係な stream を巻き込んで上限超過させる)
@@ -312,7 +313,7 @@ impl PendingSubgroupBuffer {
             .entries
             .get_mut(&id)
             .expect("entry presence already checked");
-        entry.chunks.push(chunk.to_vec());
+        entry.chunks.push(chunk);
         entry.total_bytes += chunk_len;
         self.total_bytes += chunk_len;
     }

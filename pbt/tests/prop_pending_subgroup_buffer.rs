@@ -24,6 +24,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 
+use bytes::Bytes;
 use pbt::common::test_runner;
 use shiguredo_moqt::pending_subgroup_buffer::{
     PendingNotifyReason, PendingSubgroupBuffer, PendingSubgroupBufferOptions,
@@ -567,7 +568,7 @@ fn pending_subgroup_buffer_matches_model() -> noprop::TestResult {
                 Command::Push { index, len } => {
                     let chunk = vec![0u8; len];
                     let id = model.entries[index].id;
-                    sut.push(id, &chunk);
+                    sut.push(id, Bytes::copy_from_slice(&chunk));
                     match model.push(index, &chunk, &options) {
                         PushOutcome::Stored => bump(&stored_pushes),
                         PushOutcome::Ignored => bump(&ignored_pushes),

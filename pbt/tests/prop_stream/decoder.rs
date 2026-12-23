@@ -4,6 +4,7 @@
 //! 一致しない。受信バッファへの蓄積と分割デコードで結果が変わってはならない
 //! (draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header) / §11.4.1 (Fetch Header))。
 
+use bytes::Bytes;
 use pbt::common::{sample_varint, test_runner};
 use shiguredo_moqt::stream::decoder::{
     DecodedFetchEntry, DecodedSubgroupObject, FetchStreamDecoder, SubgroupStreamDecoder,
@@ -81,7 +82,7 @@ fn sample_subgroup_stream(ctx: &mut noprop::TestCaseContext) -> Vec<u8> {
 /// Subgroup バイト列を chunks で与えて、デコード済みオブジェクトとペイロードを列挙する
 fn drive_subgroup(
     chunks: &[&[u8]],
-) -> Result<Vec<(DecodedSubgroupObject, Vec<u8>)>, shiguredo_moqt::error::MessageError> {
+) -> Result<Vec<(DecodedSubgroupObject, Bytes)>, shiguredo_moqt::error::MessageError> {
     let mut decoder = SubgroupStreamDecoder::new();
     let mut header_decoded = false;
     let mut pending: Option<DecodedSubgroupObject> = None;
@@ -115,7 +116,7 @@ fn drive_subgroup(
                             }
                         }
                     } else {
-                        out.push((object, Vec::new()));
+                        out.push((object, Bytes::new()));
                     }
                 }
                 None => break,
@@ -215,7 +216,7 @@ fn sample_fetch_stream(ctx: &mut noprop::TestCaseContext) -> Vec<u8> {
 /// Fetch バイト列を chunks で与えて、デコード済みエントリとペイロードを列挙する (昇順)
 fn drive_fetch(
     chunks: &[&[u8]],
-) -> Result<Vec<(DecodedFetchEntry, Vec<u8>)>, shiguredo_moqt::error::MessageError> {
+) -> Result<Vec<(DecodedFetchEntry, Bytes)>, shiguredo_moqt::error::MessageError> {
     drive_fetch_with_group_order(chunks, 0x01)
 }
 
@@ -226,7 +227,7 @@ fn drive_fetch(
 pub(crate) fn drive_fetch_with_group_order(
     chunks: &[&[u8]],
     group_order: u8,
-) -> Result<Vec<(DecodedFetchEntry, Vec<u8>)>, shiguredo_moqt::error::MessageError> {
+) -> Result<Vec<(DecodedFetchEntry, Bytes)>, shiguredo_moqt::error::MessageError> {
     let mut decoder = FetchStreamDecoder::new_with_group_order(group_order)
         .expect("0x01 / 0x02 は有効な Group Order");
     let mut header_decoded = false;
@@ -270,7 +271,7 @@ pub(crate) fn drive_fetch_with_group_order(
                             }
                         }
                     } else {
-                        out.push((entry, Vec::new()));
+                        out.push((entry, Bytes::new()));
                     }
                 }
                 None => break,

@@ -63,7 +63,7 @@ pub(super) async fn read_subgroup_object(
             }
             Ok(None) => {
                 match receive_registered_stream_data_outcome(stream, data_plane, stream_id).await {
-                    Ok(RegisteredStreamData::Data(data)) => sg_decoder.push(&data),
+                    Ok(RegisteredStreamData::Data(data)) => sg_decoder.push_bytes(data),
                     Ok(RegisteredStreamData::End(end)) => {
                         report_mid_object_fin_if_needed(
                             data_plane,
@@ -97,13 +97,13 @@ pub(super) async fn read_subgroup_payload(
     data_plane: &DataPlaneHandle,
     stream_id: DataStreamId,
     sg_decoder: &mut SubgroupStreamDecoder,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Bytes>> {
     loop {
         if let Some(payload) = sg_decoder.try_read_payload() {
             return Ok(Some(payload));
         }
         match receive_registered_stream_data_outcome(stream, data_plane, stream_id).await? {
-            RegisteredStreamData::Data(data) => sg_decoder.push(&data),
+            RegisteredStreamData::Data(data) => sg_decoder.push_bytes(data),
             RegisteredStreamData::End(end) => {
                 report_mid_object_fin_if_needed(data_plane, stream_id, &end, &sg_decoder.finish());
                 return Ok(None);
@@ -126,7 +126,7 @@ pub(super) struct ObjectModeVideoObject {
     /// Object Properties の生バイト (Properties フィールドが無い場合は `None`)
     pub(super) properties_bytes: Option<Vec<u8>>,
     /// Object の payload
-    pub(super) payload: Vec<u8>,
+    pub(super) payload: Bytes,
     /// Object を受信した時刻 (受信側の壁時計、Unix epoch マイクロ秒)
     ///
     /// 欠けた Object を待つ期限は、並べ替えへ渡した時刻ではなくこの時刻から数える。
@@ -297,14 +297,14 @@ fn parse_object_mode_cmaf_object(
     cmaf: &ObjectModeCmaf,
     group_id: u64,
     object_id: u64,
-    payload: &[u8],
+    payload: &Bytes,
     delivery: &VideoObjectDelivery<'_>,
 ) -> Option<Vec<CmafObjectSegment>> {
     if cmaf.unsupported.is_marked() {
         return None;
     }
     let mut receiver = CmafObjectReceiver::new(std::sync::Arc::clone(&cmaf.track));
-    match receiver.accept_object(object_id, payload) {
+    match receiver.accept_object_bytes(object_id, payload.clone()) {
         CmafObjectOutcome::Segments(segments) => Some(segments),
         CmafObjectOutcome::Dropped => None,
         CmafObjectOutcome::UnsupportedCompositionOffset => {
@@ -508,7 +508,7 @@ impl ObjectModeVideo {
         group_id: u64,
         object_id: u64,
         properties_bytes: Option<&[u8]>,
-        payload: &[u8],
+        payload: &Bytes,
         delivery: &VideoObjectDelivery<'_>,
     ) -> VideoDelivery {
         let mut cmaf_segments = None;
@@ -792,7 +792,7 @@ pub(super) struct AudioObjectModeObject {
     /// Group 内の Object ID
     pub(super) object_id: u64,
     /// cmaf の Object payload (moof + mdat の列)
-    pub(super) payload: Vec<u8>,
+    pub(super) payload: Bytes,
     /// Object を受信した時刻 (受信側の壁時計、Unix epoch マイクロ秒)
     pub(super) received_at_us: i64,
 }
@@ -1419,7 +1419,7 @@ pub(super) async fn deliver_video_object(
     group_id: u64,
     object_id: u64,
     properties_bytes: Option<&[u8]>,
-    payload: &[u8],
+    payload: &Bytes,
     video_decoder: Option<&mut decoder::VideoDecoder>,
     delivery: &VideoObjectDelivery<'_>,
 ) -> VideoDelivery {
@@ -1573,7 +1573,7 @@ pub(super) struct CmafAudioReceiver<'a> {
 pub(super) async fn deliver_locmaf_video_object(
     location: Location,
     properties_bytes: Option<&[u8]>,
-    payload: &[u8],
+    payload: &Bytes,
     receiver: LocmafVideoReceiver<'_>,
     video_decoder: Option<&mut decoder::VideoDecoder>,
     delivery: &VideoObjectDelivery<'_>,
@@ -1587,7 +1587,7 @@ pub(super) async fn deliver_locmaf_video_object(
         // 対応外になった track の Object は、読み捨てるだけで復号も録画もしない
         return VideoDelivery::Delivered(0);
     }
-    let samples = match receiver.accept_object(location.object_id, payload) {
+    let samples = match receiver.accept_object_bytes(location.object_id, payload.clone()) {
         LocmafObjectOutcome::Samples(samples) => samples,
         LocmafObjectOutcome::Dropped => return VideoDelivery::Delivered(0),
         LocmafObjectOutcome::UnsupportedCompositionOffset => {
@@ -1630,7 +1630,7 @@ pub(super) async fn deliver_locmaf_video_object(
 pub(super) async fn deliver_cmaf_video_object(
     location: Location,
     properties_bytes: Option<&[u8]>,
-    payload: &[u8],
+    payload: &Bytes,
     receiver: CmafVideoReceiver<'_>,
     video_decoder: Option<&mut decoder::VideoDecoder>,
     delivery: &VideoObjectDelivery<'_>,
@@ -1645,7 +1645,7 @@ pub(super) async fn deliver_cmaf_video_object(
         // 対応外になった track の Object は、読み捨てるだけで復号も録画もしない
         return VideoDelivery::Delivered(0);
     }
-    let mut segments = match receiver.accept_object(location.object_id, payload) {
+    let mut segments = match receiver.accept_object_bytes(location.object_id, payload.clone()) {
         CmafObjectOutcome::Segments(segments) => segments,
         CmafObjectOutcome::Dropped => return VideoDelivery::Delivered(0),
         CmafObjectOutcome::UnsupportedCompositionOffset => {
@@ -1895,7 +1895,7 @@ pub(super) fn decode_video_samples(
 /// 表す)。
 pub(super) async fn deliver_cmaf_audio_object(
     location: Location,
-    payload: &[u8],
+    payload: &Bytes,
     receiver: CmafAudioReceiver<'_>,
     delivery: &AudioDelivery<'_>,
     decoder: Option<&mut AudioDecoder>,
@@ -1912,7 +1912,7 @@ pub(super) async fn deliver_cmaf_audio_object(
         // 対応外になった track の Object は読み捨てる
         return true;
     }
-    let mut segments = match receiver.accept_object(location.object_id, payload) {
+    let mut segments = match receiver.accept_object_bytes(location.object_id, payload.clone()) {
         CmafObjectOutcome::Segments(segments) => segments,
         CmafObjectOutcome::Dropped => return true,
         CmafObjectOutcome::UnsupportedCompositionOffset => {
@@ -1964,7 +1964,11 @@ pub(super) fn record_cmaf_video_samples(
     timescale: u32,
 ) {
     if recorder.is_fragmented() {
-        recorder.fragmented_chunk(TrackId::Video, timescale, fragmented_samples(samples));
+        recorder.fragmented_chunk(
+            TrackId::Video,
+            timescale,
+            fragmented_samples(samples, TrackId::Video),
+        );
         return;
     }
     for sample in samples {
@@ -1991,7 +1995,11 @@ pub(super) fn record_cmaf_audio_samples(
     timescale: u32,
 ) {
     if recorder.is_fragmented() {
-        recorder.fragmented_chunk(TrackId::Audio, timescale, fragmented_samples(samples));
+        recorder.fragmented_chunk(
+            TrackId::Audio,
+            timescale,
+            fragmented_samples(samples, TrackId::Audio),
+        );
         return;
     }
     for sample in samples {
@@ -2001,7 +2009,7 @@ pub(super) fn record_cmaf_audio_samples(
             timescale: Some(1_000_000),
             // CMAF Header の sample entry を録画器が持つため、sample ごとの設定は不要
             config: AudioConfigState::None,
-            data: sample.data.clone(),
+            data: sample.data.to_vec(),
         });
     }
 }
@@ -2011,14 +2019,17 @@ pub(super) fn record_cmaf_audio_samples(
 /// CENC の per-sample 情報は demux した `Sample::encryption_info` をそのまま写す。保護された
 /// track では全 sample が `Some` であり、`cbcs` の full-sample 暗号化 + constant IV では
 /// 全フィールドが空の `Some` になる (draft-einarsson-moq-locmaf-02 §15.8)。
-pub(super) fn fragmented_samples(samples: &[LocmafSample]) -> Vec<FragmentedSample> {
+pub(super) fn fragmented_samples(samples: &[LocmafSample], kind: TrackId) -> Vec<FragmentedSample> {
     samples
         .iter()
         .map(|sample| FragmentedSample {
             timestamp: sample.decode_time,
             duration: sample.duration,
             keyframe: sample.keyframe,
-            data: sample.data.clone(),
+            data: match kind {
+                TrackId::Video => FragmentedSampleData::Bytes(sample.data.clone()),
+                TrackId::Audio => FragmentedSampleData::Vec(sample.data.to_vec()),
+            },
             encryption_info: sample.encryption_info.clone(),
         })
         .collect()
@@ -2178,7 +2189,7 @@ pub(super) fn record_video_object(
     recorder: &RecorderSender,
     properties_bytes: Option<&[u8]>,
     video_config: Option<&[u8]>,
-    payload: &[u8],
+    payload: &Bytes,
 ) -> ExtractResult<()> {
     let keyframe = is_video_keyframe(properties_bytes, video_config)?;
     let (timestamp, timescale) = extract_timestamp_timescale(properties_bytes)?;
@@ -2187,7 +2198,7 @@ pub(super) fn record_video_object(
         timescale,
         keyframe,
         config: video_config.map(<[u8]>::to_vec),
-        data: payload.to_vec(),
+        data: payload.clone(),
     });
     Ok(())
 }
@@ -2203,7 +2214,7 @@ pub(super) fn record_audio_object(
     timescale: Option<u64>,
     audio_config: Option<&[u8]>,
     codec: AudioCodecKind,
-    payload: &[u8],
+    payload: &Bytes,
 ) {
     recorder.audio(AudioSample {
         timestamp,
@@ -2628,7 +2639,7 @@ pub(super) async fn decode_audio_stream(
                 .expect("the receiver is created from the LOCMAF track");
             let decryption = setup.decryption();
             let timescale = track.track_defaults().timescale;
-            match receiver.accept_object(object.object_id, &payload) {
+            match receiver.accept_object_bytes(object.object_id, payload.clone()) {
                 LocmafObjectOutcome::Samples(samples) => {
                     if !delivery
                         .deliver_locmaf_object(
@@ -2709,7 +2720,7 @@ mod tests {
         AudioObjectModeObject {
             group_id,
             object_id,
-            payload: vec![0],
+            payload: vec![0].into(),
             received_at_us,
         }
     }

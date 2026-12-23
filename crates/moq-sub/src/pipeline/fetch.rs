@@ -67,7 +67,7 @@ pub(super) async fn read_fetch_entry(
     data_plane: &DataPlaneHandle,
     stream_id: DataStreamId,
     decoder: &mut FetchStreamDecoder,
-) -> Result<Option<(DecodedFetchEntry, Vec<u8>)>> {
+) -> Result<Option<(DecodedFetchEntry, Bytes)>> {
     loop {
         let entry = match decoder.try_decode_entry()? {
             Some(entry) => entry,
@@ -75,7 +75,7 @@ pub(super) async fn read_fetch_entry(
                 .await?
             {
                 RegisteredStreamData::Data(data) => {
-                    decoder.push(&data);
+                    decoder.push_bytes(data);
                     continue;
                 }
                 RegisteredStreamData::End(end) => {
@@ -97,7 +97,7 @@ pub(super) async fn read_fetch_entry(
                     break payload;
                 }
                 match receive_registered_stream_data_outcome(stream, data_plane, stream_id).await? {
-                    RegisteredStreamData::Data(data) => decoder.push(&data),
+                    RegisteredStreamData::Data(data) => decoder.push_bytes(data),
                     RegisteredStreamData::End(end) => {
                         report_mid_object_fin_if_needed(
                             data_plane,
@@ -116,7 +116,7 @@ pub(super) async fn read_fetch_entry(
                     }
                 }
             },
-            _ => Vec::new(),
+            _ => Bytes::new(),
         };
         return Ok(Some((entry, payload)));
     }
