@@ -257,7 +257,7 @@ mod tests {
     ///
     /// モックを使わず、同じ Audio Toolbox の `Encoder` で生成したパケットをデコーダへ
     /// 入力する。
-    fn encode_aac_lc_packets() -> Vec<Vec<u8>> {
+    fn encode_aac_lc_packets() -> Vec<Bytes> {
         let mut encoder = Encoder::new(EncoderConfig {
             codec: EncoderCodec::AacLc,
             sample_rate: TEST_SAMPLE_RATE,
@@ -273,13 +273,13 @@ mod tests {
             let pcm = sine_pcm(frame_index * 1024);
             encoder.encode(&pcm).expect("PCM を入力できること");
             while let Some(frame) = encoder.next_frame() {
-                packets.push(frame.data);
+                packets.push(Bytes::from(frame.data));
             }
         }
         // 内部バッファに残った PCM をすべてエンコードして回収する
         encoder.finish().expect("エンコーダを終端できること");
         while let Some(frame) = encoder.next_frame() {
-            packets.push(frame.data);
+            packets.push(Bytes::from(frame.data));
         }
         packets
     }
