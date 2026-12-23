@@ -26,9 +26,24 @@ use crate::webtransport_h3::{WtRecvStream, WtSendStream, WtSession};
 /// 受信ストリームから取り出した 1 要素
 pub enum RecvChunk {
     /// 受信したデータ
+    ///
+    /// 実長ちょうどの割り当てで保持する。受信バッファの容量をそのまま残さない。
     Data(Bytes),
     /// peer によるストリームの終端
     End(RequestStreamEnd),
+}
+
+/// 受信した `Vec` を実長の `Bytes` にする
+///
+/// QUIC の受信バッファは 64 KiB を確保して `truncate` するため、`Vec` の容量が
+/// 実長より大きいまま `Bytes::from` すると、小さい受信でも 64 KiB の割り当てが残る。
+/// 容量が実長と一致する場合はその割り当てを引き継ぎ、異なる場合は実長ちょうどへ写す。
+fn bytes_from_receive_vec(data: Vec<u8>) -> Bytes {
+    if data.capacity() == data.len() {
+        Bytes::from(data)
+    } else {
+        Bytes::copy_from_slice(&data)
+    }
 }
 
 /// peer が transport 層でセッションを終了したときに観測した終了コードと理由
@@ -209,7 +224,7 @@ impl RecvStream {
     pub async fn receive_chunk(&mut self) -> Result<RecvChunk, TransportError> {
         match self {
             RecvStream::Quic(stream) => match stream.receive().await {
-                Ok(Some(data)) => Ok(RecvChunk::Data(Bytes::from(data))),
+                Ok(Some(data)) => Ok(RecvChunk::Data(bytes_from_receive_vec(data))),
                 Ok(None) => Ok(RecvChunk::End(RequestStreamEnd::Fin)),
                 Err(QuicError::Reset {
                     error_code,
@@ -228,13 +243,13 @@ impl RecvStream {
             },
             RecvStream::WtH3(s) => match s.recv_chunk().await? {
                 crate::webtransport_h3::RecvChunk::Data(data) => {
-                    Ok(RecvChunk::Data(Bytes::from(data)))
+                    Ok(RecvChunk::Data(bytes_from_receive_vec(data)))
                 }
                 crate::webtransport_h3::RecvChunk::End(end) => Ok(RecvChunk::End(end)),
             },
             RecvStream::WtH2(s) => match s.recv_chunk().await? {
                 crate::webtransport_h2::RecvChunk::Data(data) => {
-                    Ok(RecvChunk::Data(Bytes::from(data)))
+                    Ok(RecvChunk::Data(bytes_from_receive_vec(data)))
                 }
                 crate::webtransport_h2::RecvChunk::End(end) => Ok(RecvChunk::End(end)),
             },
@@ -965,6 +980,35 @@ mod tests {
         assert!(
             matches!(error, TransportError::Unsupported(_)),
             "Unsupported になること: {error:?}"
+        );
+    }
+
+    /// 容量が実長と同じ受信 `Vec` は、割り当てを引き継いで `Bytes` になること
+    #[test]
+    fn receive_vec_with_exact_capacity_keeps_allocation() {
+        let data = vec![1u8, 2, 3];
+        let pointer = data.as_ptr();
+        let bytes = bytes_from_receive_vec(data);
+        assert_eq!(&bytes[..], &[1, 2, 3], "受信データが保たれること");
+        assert_eq!(
+            bytes.as_ptr(),
+            pointer,
+            "容量が実長と同じなら割り当てを引き継ぐこと"
+        );
+    }
+
+    /// 余剰容量を持つ受信 `Vec` は、実長ちょうどの `Bytes` へ写すこと
+    #[test]
+    fn receive_vec_with_extra_capacity_is_copied_to_exact_bytes() {
+        let mut data = Vec::with_capacity(crate::qmux::READ_BUFFER_SIZE);
+        data.extend_from_slice(&[1u8, 2, 3]);
+        let pointer = data.as_ptr();
+        let bytes = bytes_from_receive_vec(data);
+        assert_eq!(&bytes[..], &[1, 2, 3], "受信データが保たれること");
+        assert_ne!(
+            bytes.as_ptr(),
+            pointer,
+            "余剰容量を残さないよう、実長ちょうどの割り当てへ写すこと"
         );
     }
 }

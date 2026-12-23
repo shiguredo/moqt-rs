@@ -276,11 +276,15 @@ pub struct LocmafGenBox {
     /// ISO BMFF の box type (FourCC)
     pub box_name: [u8; 4],
     /// box header を除いた box の内容
+    ///
+    /// `Bytes` をそのまま保持する。スライスを渡すと元の割り当て全体が残る。
     pub payload: Bytes,
 }
 
 impl LocmafGenBox {
     /// box 名と payload から genBox を作る
+    ///
+    /// `payload` は `Bytes` をそのまま保持する。スライスを渡すと元の割り当て全体が残る。
     pub fn new(box_name: [u8; 4], payload: impl Into<Bytes>) -> Self {
         Self {
             box_name,
@@ -469,6 +473,8 @@ pub struct LocmafChunk {
     /// moof より前に置く genBox 列
     pub gen_boxes: Vec<LocmafGenBox>,
     /// mdat の生 payload
+    ///
+    /// `Bytes` をそのまま保持する。スライスを渡すと元の割り当て全体が残る。
     pub mdat_payload: Bytes,
 }
 

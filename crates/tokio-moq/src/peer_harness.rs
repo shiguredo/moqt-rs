@@ -1302,6 +1302,7 @@ mod tests {
     use std::future::Future;
     use std::time::{Duration, Instant};
 
+    use bytes::Bytes;
     use shiguredo_moqt::c4m::cat::MOQT_AUTH_TOKEN_TYPE_CAT;
     use shiguredo_moqt::error::{
         REQUEST_DOES_NOT_EXIST, SESSION_CLOSED_CONTROL_STREAM, SESSION_CONTROL_MESSAGE_TIMEOUT,
@@ -3568,7 +3569,7 @@ mod tests {
                     DecodedFetchEntry::Object(object) if object.payload_length > 0 => {
                         decoder.try_read_payload().expect("payload を読めること")
                     }
-                    _ => Vec::new().into(),
+                    _ => Bytes::new(),
                 };
                 decoded.push((entry, payload));
             }
@@ -3726,7 +3727,7 @@ mod tests {
                     DecodedFetchEntry::Object(object) if object.payload_length > 0 => {
                         decoder.try_read_payload().expect("payload を読めること")
                     }
-                    _ => Vec::new().into(),
+                    _ => Bytes::new(),
                 };
                 decoded.push((entry, payload));
             }
@@ -3896,7 +3897,7 @@ mod tests {
                     DecodedFetchEntry::Object(object) if object.payload_length > 0 => {
                         decoder.try_read_payload().expect("payload を読めること")
                     }
-                    _ => Vec::new().into(),
+                    _ => Bytes::new(),
                 };
                 decoded.push((entry, payload));
             }
@@ -4175,7 +4176,7 @@ mod tests {
                     DecodedFetchEntry::Object(object) if object.payload_length > 0 => {
                         decoder.try_read_payload().expect("payload を読めること")
                     }
-                    _ => Vec::new().into(),
+                    _ => Bytes::new(),
                 };
                 decoded.push((entry, payload));
             }

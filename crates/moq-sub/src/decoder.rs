@@ -247,8 +247,23 @@ impl AudioDecoder {
 
     /// 1 パケットをデコードして PCM (S16 interleaved) を返す
     ///
-    /// AAC はデコードを専用スレッドが行うため、完了を待って返す。
-    pub(crate) async fn decode(&mut self, data: &Bytes) -> Result<Vec<i16>> {
+    /// AAC は入力を `Bytes` へ写してから専用スレッドへ渡し、完了を待って返す。
+    pub(crate) async fn decode(&mut self, data: &[u8]) -> Result<Vec<i16>> {
+        match self {
+            AudioDecoder::Opus(d) => Ok(d.decode(data)?),
+            #[cfg(target_os = "macos")]
+            AudioDecoder::Aac(d) => {
+                let payload = Bytes::copy_from_slice(data);
+                d.decode(&payload).await
+            }
+        }
+    }
+
+    /// `Bytes` を受け取って 1 パケットをデコードして PCM (S16 interleaved) を返す
+    ///
+    /// AAC は専用スレッドへ `Bytes` を clone して渡す。受信チャンクの範囲を共有した
+    /// `Bytes` を渡すと、復号が終わるまで入力チャンク全体の割り当てが残る。
+    pub(crate) async fn decode_bytes(&mut self, data: &Bytes) -> Result<Vec<i16>> {
         match self {
             AudioDecoder::Opus(d) => Ok(d.decode(data)?),
             #[cfg(target_os = "macos")]

@@ -7,7 +7,7 @@
 //! - CMAF Header (ftyp + moov) から [`CmafTrack`] を組み立てる (§4.1 / §6)
 //! - LOCMAF Object を [`LocmafGroupReceiver`] で CMAF chunk に戻し、
 //!   `Fmp4SegmentDemuxer` で sample を取り出す (§7 / §9 / §15)
-//! - cmaf の Object payload を [`parse_cmaf_object`] で moof + mdat の組に分割し、
+//! - cmaf の Object payload を [`parse_cmaf_object_bytes`] で moof + mdat の組に分割し、
 //!   `Fmp4SegmentDemuxer` で sample を取り出す (CMSF-02 §3.3 / §3.4)。moof より前の
 //!   prft を解析し、media time と壁時計の対応を組ごとに返す (ISO/IEC 14496-12:2022 §8.16.5)。
 //!   moof より前の Event Message Box (`emsg`) も解析する (ISO/IEC 23009-1:2022)
@@ -915,10 +915,15 @@ fn sample_entry_name(entry: &SampleEntry) -> String {
 /// CMAF chunk (LOCMAF の再構成結果、または cmaf の Object) から demux した sample
 ///
 /// `Fmp4SegmentDemuxer` の sample は入力の chunk を借用するため、呼び出し側へ渡す前に
-/// 所有する値へ写す。時刻はトラックの timescale 単位の decode time である。
+/// 所有する `Bytes` の範囲として切り出す。入力または再構成した `Bytes` の割り当てを
+/// 共有するため、長く保持する場合は必要に応じて独立した領域へ写すこと。時刻はトラックの timescale
+/// 単位の decode time である。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LocmafSample {
     /// サンプルデータ (mdat payload の該当範囲)
+    ///
+    /// 入力または再構成した `Bytes` の割り当てを共有する。長く保持すると元の割り当て
+    /// 全体が残るため、小さい payload を長く保持する場合は必要に応じて写すこと。
     pub(crate) data: Bytes,
     /// decode time (トラックの timescale 単位)
     pub(crate) decode_time: u64,
@@ -1123,7 +1128,8 @@ impl LocmafGroupReceiver {
 
     /// `Bytes` を受け取り、payload のコピーを作らずに LOCMAF Object を受け取る
     ///
-    /// `payload` の範囲は decode した Object と sample に共有される。
+    /// rawBoxes の Object と sample は `payload` の範囲を共有する。moof を持つ Object の
+    /// sample は再構成したバッファを共有する。
     pub(crate) fn accept_object_bytes(
         &mut self,
         object_id: u64,
@@ -1295,7 +1301,7 @@ impl LocmafGroupReceiverSet {
 ///
 /// draft-ietf-moq-cmsf-02 §3.3: cmaf の Object payload は CMAF chunk (moof + mdat) の列である。
 /// LOCMAF と違い Object 間の参照状態を持たないため、初期化済みの demuxer だけを保持する。
-/// stream や datagram の受信ごとに 1 つ作り、[`Self::accept_object`] へ Object を順に渡す。
+/// stream や datagram の受信ごとに 1 つ作り、[`Self::accept_object_bytes`] へ Object を順に渡す。
 pub(crate) struct CmafObjectReceiver {
     /// track の情報
     track: std::sync::Arc<CmafTrack>,
@@ -1354,8 +1360,8 @@ impl CmafObjectReceiver {
 /// `UnsupportedCompositionOffset` を返す。B フレームは CMSF の違反ではないため、Object を
 /// 破棄するだけの `Dropped` とは分ける。
 ///
-/// demux した sample は入力の chunk を借用するため、呼び出し側へ渡す前に所有する値
-/// ([`LocmafSample`]) へ写す。
+/// demux した sample は入力の `Bytes` の範囲として切り出す。入力の `Bytes` の割り当てを
+/// 共有するため、長く保持する場合は必要に応じて独立した領域へ写すこと。
 ///
 /// 戻り値の組ごとに、moof より前の prft の解析結果を [`CmafSegmentPrft`] として返す。
 /// 対応の参照も時刻の換算もしない (呼び出し側が [`CmafPrftState`] で行う)。
@@ -1363,8 +1369,9 @@ impl CmafObjectReceiver {
 /// 戻り値の組ごとに、moof より前の Event Message Box (`emsg`) の解析結果も
 /// [`CmafObjectSegment::event_messages`] として返す。1 つの組に複数の emsg を置ける。
 /// 不正な emsg はその box だけ警告を残して読み飛ばし、media の受理と sample の復号は止めない。
+///
 /// `Bytes` を受け取り、payload のコピーを作らずに cmaf の Object を解析する
-pub(crate) fn parse_cmaf_object_bytes(
+fn parse_cmaf_object_bytes(
     track: &CmafTrack,
     demuxer: &mut Fmp4SegmentDemuxer,
     object_id: u64,

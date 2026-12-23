@@ -133,8 +133,12 @@ fn add_registers_entry_with_no_bytes() {
 fn push_accumulates_chunks_in_order() {
     let mut buffer = PendingSubgroupBuffer::new(options(1024, 4096));
     let id = buffer.add(1, 0);
-    buffer.push(id, Bytes::from_static(&[1, 2, 3]));
-    buffer.push(id, Bytes::from_static(&[4, 5]));
+    let first = Bytes::from_static(&[1, 2, 3]);
+    let first_ptr = first.as_ptr();
+    let second = Bytes::from_static(&[4, 5]);
+    let second_ptr = second.as_ptr();
+    buffer.push(id, first);
+    buffer.push(id, second);
     assert_eq!(buffer.total_bytes(), 5, "積んだチャンクの合計が集計される");
     buffer.note_subscriber(1);
     let ready = buffer
@@ -144,6 +148,16 @@ fn push_accumulates_chunks_in_order() {
         ready.chunks,
         vec![vec![1, 2, 3], vec![4, 5]],
         "チャンクは受信順に引き取れる"
+    );
+    assert_eq!(
+        ready.chunks[0].as_ptr(),
+        first_ptr,
+        "1 つ目のチャンクの割り当てをコピーせずに保持すること"
+    );
+    assert_eq!(
+        ready.chunks[1].as_ptr(),
+        second_ptr,
+        "2 つ目のチャンクの割り当てをコピーせずに保持すること"
     );
     assert_eq!(
         buffer.total_bytes(),

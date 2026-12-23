@@ -11,8 +11,8 @@
 //! 先頭のバイト列を連続したスライスとして見せる必要がある varint デコードとは
 //! `available` がそのスライスを返すことで両立する。返却した `Bytes` を保持したまま
 //! 次のデータを push すると、`BytesMut` が残りのバイト列を新しい割り当てへ移す場合が
-//! ある。このコピーオンライトのコストは、受信側が payload を長く保持する場合に
-//! 計測して評価する。
+//! ある。コピーオンライトのコストは計測済みで、`take` は受信バッファと割り当てを
+//! 共有する契約とし、長く保持する呼び出し側が独立させる。
 
 use bytes::{Buf, Bytes, BytesMut};
 
@@ -47,13 +47,7 @@ impl DecodeBuffer {
         if data.is_empty() {
             return;
         }
-        if let Some(bytes) = self.held.take() {
-            debug_assert!(
-                self.buf.is_empty(),
-                "held input and append buffer must not coexist"
-            );
-            self.buf = BytesMut::from(bytes);
-        }
+        self.materialize_held(data.len());
         self.buf.extend_from_slice(data);
     }
 
@@ -70,14 +64,34 @@ impl DecodeBuffer {
             self.held = Some(data);
             return;
         }
-        if let Some(bytes) = self.held.take() {
-            debug_assert!(
-                self.buf.is_empty(),
-                "held input and append buffer must not coexist"
-            );
-            self.buf = BytesMut::from(bytes);
-        }
+        self.materialize_held(data.len());
         self.buf.extend_from_slice(&data);
+    }
+
+    /// 保持している入力を、追記できる `BytesMut` へ移す
+    ///
+    /// 共有中の入力を `BytesMut::from` で移すと、長さちょうどの割り当てへコピーした後に
+    /// `extend_from_slice` で再確保される場合がある。共有中の場合は追記分を含めた容量を
+    /// 一度だけ確保し、共有が解けている場合は既存の割り当てを再利用する。
+    fn materialize_held(&mut self, additional: usize) {
+        let Some(bytes) = self.held.take() else {
+            return;
+        };
+        debug_assert!(
+            self.buf.is_empty(),
+            "held input and append buffer must not coexist"
+        );
+        self.buf = match bytes.try_into_mut() {
+            Ok(mut buf) => {
+                buf.reserve(additional);
+                buf
+            }
+            Err(bytes) => {
+                let mut buf = BytesMut::with_capacity(bytes.len().saturating_add(additional));
+                buf.extend_from_slice(&bytes);
+                buf
+            }
+        };
     }
 
     /// 未消費のバイト列を返す
@@ -103,8 +117,7 @@ impl DecodeBuffer {
 
     /// 先頭 `n` バイトを消費済みにする
     ///
-    /// 呼び出し側は `n <= self.len()` を保証すること。デコード済みのバイト列は
-    /// 移動せず、読み出し位置だけを進める。
+    /// 呼び出し側は `n <= self.len()` を保証すること。先頭を `n` バイト進める。
     pub(crate) fn advance(&mut self, n: usize) {
         debug_assert!(n <= self.len(), "advance beyond buffered bytes");
         let clear = match &mut self.held {
@@ -126,6 +139,8 @@ impl DecodeBuffer {
     ///
     /// ペイロードのように呼び出し側へ所有権ごと渡すデータに使う。返却した `Bytes` は
     /// 受信バッファと割り当てを共有するため、この時点で payload をコピーしない。
+    /// 返却した `Bytes` を長く保持すると、受信バッファ全体の割り当てが残る。小さい
+    /// payload を長く保持する呼び出し側は、必要に応じて独立した領域へ写すこと。
     /// バッファが `n` バイト未満の場合は何もせず `None` を返す。
     pub(crate) fn take(&mut self, n: usize) -> Option<Bytes> {
         if n > self.len() {
@@ -170,7 +185,7 @@ mod tests {
 
     /// 消費した分だけ先頭が進み、残りは変わらないこと
     #[test]
-    fn advance_moves_start_without_copying_remaining() {
+    fn advance_keeps_remaining_bytes() {
         let mut buffer = DecodeBuffer::new();
         buffer.push(&[1, 2, 3, 4, 5]);
         buffer.advance(2);
@@ -247,6 +262,18 @@ mod tests {
         assert_eq!(buffer.available(), &[7, 7, 7, 8]);
     }
 
+    /// `push` で積んだ `BytesMut` に `push_bytes` で追記できること
+    #[test]
+    fn push_bytes_after_push_appends_to_buffer() {
+        let mut buffer = DecodeBuffer::new();
+        buffer.push(&[1, 2]);
+        buffer.push_bytes(Bytes::from(vec![3u8, 4]));
+        assert_eq!(buffer.available(), &[1, 2, 3, 4]);
+        let taken = buffer.take(2).expect("take できること");
+        assert_eq!(&taken[..], &[1, 2]);
+        assert_eq!(buffer.available(), &[3, 4]);
+    }
+
     /// `Bytes` を消費し切った後の `push_bytes` が新しい入力を保持すること
     #[test]
     fn push_bytes_after_full_consume_holds_new_input() {
@@ -258,6 +285,37 @@ mod tests {
         buffer.push_bytes(input);
         assert_eq!(buffer.available().as_ptr(), input_ptr);
         assert_eq!(buffer.available(), &[3, 4, 5]);
+    }
+
+    /// 共有中の `Bytes` から切り出した残りへ追記すると、新しい領域へ写して連結すること
+    #[test]
+    fn push_bytes_after_take_materializes_shared_input() {
+        let input = Bytes::from(vec![1u8, 2, 3, 4]);
+        let _keep_shared = input.clone();
+        let mut buffer = DecodeBuffer::new();
+        buffer.push_bytes(input);
+        let taken = buffer.take(2).expect("take できること");
+        assert_eq!(&taken[..], &[1, 2]);
+        buffer.push_bytes(Bytes::from(vec![5u8, 6]));
+        assert_eq!(buffer.available(), &[3, 4, 5, 6]);
+    }
+
+    /// 共有されていない `Bytes` の残りへ追記すると、既存の割り当てを再利用すること
+    #[test]
+    fn push_after_advance_reuses_unique_input_allocation() {
+        let input = Bytes::from(vec![1u8, 2, 3, 4]);
+        let start = input.as_ptr() as usize;
+        let end = start + input.len();
+        let mut buffer = DecodeBuffer::new();
+        buffer.push_bytes(input);
+        buffer.advance(2);
+        buffer.push(&[5, 6]);
+        let available = buffer.available();
+        assert_eq!(available, &[3, 4, 5, 6]);
+        assert!(
+            available.as_ptr() as usize >= start && (available.as_ptr() as usize) < end,
+            "共有されていない入力の割り当てを再利用すること"
+        );
     }
 
     /// `Bytes` を保持している状態でスライスを追加しても、未消費列が保たれること

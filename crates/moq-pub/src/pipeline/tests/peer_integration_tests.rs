@@ -10040,7 +10040,7 @@ async fn run_cmaf_audio_input_publishes_locmaf_audio_objects() {
             }
         };
         let catalog = catalog.expect("catalog の Object を受信できること");
-        let text = String::from_utf8(catalog.to_vec()).expect("catalog は UTF-8 の JSON であること");
+        let text = std::str::from_utf8(&catalog).expect("catalog は UTF-8 の JSON であること");
         assert!(
             text.contains(r#""packaging":"locmaf""#),
             "catalog の packaging が locmaf であること: {text}"
@@ -11011,8 +11011,7 @@ async fn run_cmaf_input_publishes_locmaf_objects() {
 
         // catalog が LOCMAF の signaling を持つこと
         let catalog = catalog.expect("catalog の Object を受信できること");
-        let text =
-            String::from_utf8(catalog.to_vec()).expect("catalog は UTF-8 の JSON であること");
+        let text = std::str::from_utf8(&catalog).expect("catalog は UTF-8 の JSON であること");
         assert!(
             text.contains(r#""packaging":"locmaf""#),
             "catalog の packaging が locmaf であること: {text}"

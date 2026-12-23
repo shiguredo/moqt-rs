@@ -45,6 +45,9 @@ pub struct CachedObject {
     /// `has_properties` が偽のときは空である。
     pub properties_data: Vec<u8>,
     /// Object のペイロード
+    ///
+    /// 入力の `Bytes` をそのまま保持する。大きな受信バッファのスライスを渡すと、
+    /// 保持している間は元の割り当て全体が残る。
     pub payload: Bytes,
 }
 
@@ -279,6 +282,9 @@ impl MediaCache {
     /// # Errors
     ///
     /// LOC Properties のエンコードに失敗した場合はエラーになる。
+    ///
+    /// `payload` は `Bytes` をそのまま保持する。大きな受信バッファのスライスを渡すと、
+    /// 保持している間は元の割り当て全体が残るため、小さい payload は独立した領域へ写すこと。
     pub fn insert(
         &mut self,
         namespace: &TrackNamespace,
@@ -308,6 +314,9 @@ impl MediaCache {
     /// (draft-einarsson-moq-locmaf-02 §7: Object payload は genBox / locmafHeader / mdat だけである)。
     /// FETCH 応答でも Properties Length を載せないよう、保持する Object の `has_properties` を
     /// 偽にする。Properties のエンコードを行わないため失敗しない。
+    ///
+    /// `payload` は `Bytes` をそのまま保持する。大きな受信バッファのスライスを渡すと、
+    /// 保持している間は元の割り当て全体が残るため、小さい payload は独立した領域へ写すこと。
     pub fn insert_without_properties(
         &mut self,
         namespace: &TrackNamespace,
@@ -1264,14 +1273,10 @@ mod tests {
     fn insert_stores_properties_with_the_length_prefix() {
         let mut cache = MediaCache::new(60_000);
         let props = properties(1_234);
+        let payload = Bytes::from_static(b"payload");
+        let payload_ptr = payload.as_ptr();
         cache
-            .insert(
-                &namespace(),
-                TRACK,
-                loc(1, 0),
-                &props,
-                Bytes::from_static(b"payload"),
-            )
+            .insert(&namespace(), TRACK, loc(1, 0), &props, payload)
             .expect("Object を保持できること");
 
         let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0), false);
@@ -1295,6 +1300,11 @@ mod tests {
             &objects[0].payload[..],
             b"payload".as_slice(),
             "payload も保持すること (FETCH 応答には両方が要る)"
+        );
+        assert_eq!(
+            objects[0].payload.as_ptr(),
+            payload_ptr,
+            "payload の割り当てをコピーせずに保持すること"
         );
     }
 
@@ -1329,12 +1339,9 @@ mod tests {
     #[test]
     fn insert_without_properties_keeps_the_object_without_a_properties_block() {
         let mut cache = MediaCache::new(60_000);
-        cache.insert_without_properties(
-            &namespace(),
-            TRACK,
-            loc(1, 0),
-            Bytes::from_static(b"payload"),
-        );
+        let payload = Bytes::from_static(b"payload");
+        let payload_ptr = payload.as_ptr();
+        cache.insert_without_properties(&namespace(), TRACK, loc(1, 0), payload);
 
         let plan = cache.plan(&namespace(), TRACK, None, loc(1, 0), loc(1, 0), false);
         let (_, _, objects) = serve_parts(plan);
@@ -1350,6 +1357,11 @@ mod tests {
             &objects[0].payload[..],
             b"payload".as_slice(),
             "payload は Properties なしでも保持すること"
+        );
+        assert_eq!(
+            objects[0].payload.as_ptr(),
+            payload_ptr,
+            "payload の割り当てをコピーせずに保持すること"
         );
         assert_eq!(
             cache.largest(&namespace(), TRACK),

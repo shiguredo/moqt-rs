@@ -44,7 +44,7 @@ use crate::varint;
 pub struct MessageDecoder {
     /// 受信済みで未デコードのバイト列
     ///
-    /// `Vec::drain(..n)` をメッセージごとに呼ばず読み出し位置だけを進めることで、
+    /// メッセージごとに残りを詰め直さず `BytesMut` の先頭を `advance` で進めることで、
     /// 小さなメッセージを大量に含むチャンクでも二乗のコピーを避ける。
     buffer: DecodeBuffer,
     max_control_message_size: u64,

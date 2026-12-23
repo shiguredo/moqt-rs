@@ -8,19 +8,18 @@
 
 - 共有・保持する不変のバイト列は `Bytes` にする。
 - 構築・変更する作業バッファは `Vec<u8>` または `BytesMut` にする。
-- wire エンコードの出力は `Vec<u8>` のままにし、transport へ渡す境界で `Bytes::from` にする。
+- wire エンコードの出力は `Vec<u8>` のままにし、送信 API も `Vec<u8>` を受け取る。受信境界で `Bytes` にする (QUIC / WebTransport は容量が実長と一致すれば `Bytes::from`、異なれば `Bytes::copy_from_slice`。QMux / Prefetched は `Bytes::copy_from_slice`)。
 - 小さなメタデータは、共有頻度とサイズを計測してから判断する。`Bytes::clone` は 1 KiB 付近では `Vec<u8>::clone` より遅い。
 - transport や暗号処理の API が `Vec<u8>` を要求する場合は、境界で変換する。型の統一のために内側の API まで変えない。
 
 ## すでに Bytes になっている範囲
 
 - `DecodeBuffer`、`SubgroupStreamDecoder::try_read_payload`、`FetchStreamDecoder::try_read_payload`
-- `DecodedSubgroupObject::properties_bytes`、`DecodedFetchObject::properties_bytes` は小さな metadata なので `Vec<u8>` のまま
 - `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject` の payload
 - `CachedObject::payload`、`PendingSubgroupBuffer` のチャンク（`CachedObject::properties_data` は `Vec<u8>`）
-- `moq-sub` の録画 sample（映像は `Bytes`、音声は `Vec`）、`AacDecoder` の要求、LOCMAF / CMAF の受信 sample
+- `moq-sub` の録画 sample（映像は `Bytes`、音声は `Vec`）、`AacDecoder` の要求、LOCMAF / CMAF の受信 sample（映像・音声とも `Bytes`）
 - `moq-pub` の `EncodedFrame`、`BufferedCmafSample`、`MediaCache` の呼び出し
-- `tokio-moq` の `RecvChunk::Data`
+- `tokio-moq` の `RecvChunk::Data`（実長ちょうどの割り当て）
 
 ## 実装して計測した候補
 
@@ -31,8 +30,8 @@
 - 対象: `crates/moq-pub/src/pipeline.rs` の `TrackObject::payload`
 - 現在: `Vec<u8>`
 - 判断: 計測の結果、`Vec<u8>` のままにする。
-- 理由: アプリが供給するメディア payload であり、`EncodedFrame` や `MediaCache` と役割が同じである。`moq-pub` の公開 API なので変更範囲は限定的で、テストの追従も比較的少ない。
-- 注意: 現在の `SubgroupWriter::write_object_at` と datagram 組み立ては payload を内部バッファへコピーする。`TrackObject::payload` を `Bytes` にしても、このコピーはすぐには消えない。送信側のゼロコピーは、header を payload の前に差し込む送信 API か vectored send が必要である。実際に分割送信を計測したが、安定した改善は得られなかった。
+- 理由: 送信側の `SubgroupWriter::write_object_at` と datagram 組み立てが payload を内部バッファへコピーするため、`Bytes` にしてもこのコピーは消えない。実際に分割送信を計測したが、8〜64 KiB では遅くなり、80 KiB 以上も安定した改善は得られなかった。
+- 注意: `EncodedFrame` や `MediaCache` と役割は同じだが、`moq-pub` の公開 API なので変更範囲は限定的で、テストの追従も比較的少ない。送信側のゼロコピーは、header を payload の前に差し込む送信 API か vectored send が必要である。
 
 ### 2. datagram 経路
 
@@ -43,7 +42,7 @@
   `crates/moq-sub/src/pipeline/migration.rs` の `Datagrams`
 - 現在: `Vec<u8>` または `Vec<Vec<u8>>`
 - 判断: 計測の結果、小さい音声 datagram で性能が下がるため revert した。大きな payload が多い場合に再検討する。
-- 理由: `moq-sub` の音声 datagram 配送では、LOC 音声の `AudioObjectDelivery::deliver` と CMAF 音声の `deliver_cmaf_audio_object` が raw datagram の payload を `Bytes::copy_from_slice` で写している。transport の datagram API を `Bytes` にし、`ObjectDatagram::decode` も `Bytes` を受けるようにすると、このコピーをなくせる。
+- 理由: `moq-sub` の音声 datagram 配送では、CMAF 音声の互換経路が raw datagram の payload を `Bytes::copy_from_slice` で写している。LOC 音声は `AudioDelivery::deliver_slice` でスライスのまま渡す。transport の datagram API を `Bytes` にし、`ObjectDatagram::decode` も `Bytes` を受けるようにすると、このコピーをなくせる。
 - 注意: datagram の payload は音声フレームが中心で小さく、コピー削減の絶対量は小さい。`ObjectDatagram::properties_data` だけを `Bytes` にしても、`decode` が `&[u8]` のままなら初期コピーは残る。transport の `send_datagram` は下位 API が `&[u8]` を受けるため、Bytes にしても送信側のコピーは残る。
 
 ### 3. `tokio-moq` の prefetched prefix
@@ -108,8 +107,8 @@
 
 ## Vec のままにするもの
 
-- `src/stream/encoder.rs`、`src/stream/subgroup.rs`、`src/stream/fetch.rs`、`src/message.rs` の `&mut Vec<u8>` と `Result<Vec<u8>, _>`: wire エンコードの構築バッファ。transport へ渡す境界で `Bytes::from` にする。
-- `src/stream/subgroup.rs` の `SubgroupObject::decode` と `src/stream/fetch.rs` の `FetchStreamObject::decode` が返す properties の `Option<Vec<u8>>`: 低レベルのワイヤパーサ。上位の `SubgroupStreamDecoder` / `FetchStreamDecoder` が `Bytes` に変換する。
+- `src/stream/encoder.rs`、`src/stream/subgroup.rs`、`src/stream/fetch.rs`、`src/message.rs` の `&mut Vec<u8>` と `Result<Vec<u8>, _>`: wire エンコードの構築バッファ。送信 API は `Vec<u8>` を受け取るため、transport へ渡す境界でも `Vec` のままである。
+- `src/stream/subgroup.rs` の `SubgroupObject::decode` と `src/stream/fetch.rs` の `FetchStreamObject::decode` が返す properties の `Option<Vec<u8>>`: 低レベルのワイヤパーサ。上位の `SubgroupStreamDecoder` / `FetchStreamDecoder` も `Option<Vec<u8>>` のまま保持する。
 - `crates/moq-pub/src/mp4.rs` の `Mp4VideoReader::data`、`crates/moq-pub/src/mp4/reencode.rs` の `Mp4ReencodeReader::data`、`crates/moq-pub/src/cmaf.rs` の `CmafReader::data`: ファイル全体の入力バッファ。所有権を読者側に持つ。
 - `crates/moq-pub/src/mp4.rs` の `VideoSample::data`: ファイルから demux した sample。`EncodedFrame::data` へ移すときに `Vec` から `Bytes` へゼロコピーで変換している。
 - `crates/moq-pub/src/mp4/reencode.rs` の `ReencodeSample::data`: 再エンコード用の入力 sample。デコーダへスライスで渡し、clone 共有しないため `Vec` のままにする。
@@ -117,8 +116,8 @@
 - `crates/moq-sub/src/pipeline/track.rs` の `decrypt` の戻り値: 復号処理が新しく作る sample データ。復号器へはスライスで渡す。
 - `crates/moq-pub/src/pipeline.rs` の `TrackSpec::track_name`、`crates/moq-pub/src/encoder.rs` の `video_config`、`crates/moq-sub/src/mp4.rs` の `VideoSample::config`、`crates/moq-sub/src/locmaf.rs` の `video_config`: 設定や名前のメタデータ。
 - `crates/moq-cenc/src/cenc.rs` の `SampleEncryption::iv`、`crates/moq-codec/src/emsg.rs` の `message_data`、`src/locmaf.rs` の `LocmafCenc` の IV 類: 暗号・イベントのメタデータ。
-- `crates/tokio-moq/src/webtransport_h2.rs` と `crates/tokio-moq/src/webtransport_h3.rs` の内部送信バッファ、`crates/tokio-moq/src/qmux.rs` の受信バッファ: 下位 transport が `Vec` / `&mut [u8]` を要求する境界。union API で `Bytes` に変換する。
-- `crates/tokio-moq/src/transport.rs` の `send_goaway` の URI、`crates/tokio-moq/src/moqt_client.rs` の `subscription_track_name`: 制御メッセージのメタデータ。
+- `crates/tokio-moq/src/webtransport_h2.rs` と `crates/tokio-moq/src/webtransport_h3.rs` の内部送信バッファ、`crates/tokio-moq/src/qmux.rs` の受信バッファ: 下位 transport が `Vec` / `&mut [u8]` を要求する境界。送信バッファは `Vec` のまま `SendStream::send` へ渡す。`Bytes` への変換は受信側の `RecvChunk::Data` だけである。
+- `crates/tokio-moq/src/moqt_client.rs` の `send_goaway` の URI、`subscription_track_name`: 制御メッセージのメタデータ。
 - `crates/moq-sub/src/pipeline/datagram.rs` の `deferred_datagrams` と `crates/moq-sub/src/pipeline/migration.rs` の `Datagrams`: datagram API を Bytes にする場合に一緒に変わる。現時点では `Vec` のまま。
 
 ## 実装と計測の結果
@@ -194,17 +193,28 @@ properties_bytes の `Bytes::from(Vec<u8>)` 変換も、4 B では 13.5 ns か�
 ### 小さい音声 payload
 
 media payload の共有を計測したところ、100 B では `Bytes` の clone が `Vec` の clone より遅く、
-1 KiB では同等、4 KiB 以上では `Bytes` が速かった。このため、録画側の `AudioSample` と
-`FragmentedSample` は、映像を `Bytes`、音声を `Vec` とする enum で持ち分けるようにした。
-`AudioSample` は `PendingSampleData`、`FragmentedSample` は `FragmentedSampleData` を使う。
+1 KiB では同等、4 KiB 以上では `Bytes` が速かった。このため、録画側の `AudioSample` は
+`Vec<u8>`、`FragmentedSample` は `FragmentedSampleData` で映像を `Bytes`、音声を `Vec<u8>` に
+持ち分け、`PendingSample` は `FragmentedSampleData` を使う。
 
 音声は受信した `Bytes` から `Vec` へ写す。bytes.md の「受け取った `Bytes` を `to_vec()` で
-`Vec<u8>` に戻さない」と衝突するため、この判断は確認が必要である。
+`Vec<u8>` に戻さない」と衝突するが、小さい音声を `Vec` とする使い分けと 100 B の計測結果から、
+この例外を採用する。
 
-`moq-pub` の音声送出では、LOC packaging の payload を作るために行っていた `encoded.clone()`
-を削除し、`encoded` を payload へ move するようにした。`BufferedCmafSample` の音声 payload は
-`Bytes` のままで、下流の `send_audio_object` と `MediaCache` が `Bytes` を受け取る。
-バッファだけを `Vec` に戻しても下流の `Bytes` clone は消えないため、変更していない。
+`moq-pub` の音声送出と SAP timeline は、`MediaCache` が `Bytes` を受け取るため
+`Bytes` を維持する。音声の送信は `send_audio_object` を通るが、writer が payload を
+`Vec<u8>` へコピーする。SAP timeline の購読者への送信も writer が `Vec` へコピーし、
+`Bytes` を共有するのは `MediaCache` だけである。経路全体の時間計測は未実施である。
+
+`DecodeBuffer` は、小さい payload を独立コピーする 1 KiB / 4 KiB のしきい値を計測したが、
+`push_bytes` 経路の小サイズや `push` 経路の 4 KiB drop が悪化したため採用しなかった。
+`take` は受信バッファと割り当てを共有する契約とし、長く保持する呼び出し側が独立させる。
+
+`moq-pub` の音声送出では、LOC packaging の旧実装の `Cow::Borrowed` をやめて `encoded` を
+payload へ move するようにした。削除した `Bytes` clone はない。`BufferedCmafSample` の音声 payload は
+`Bytes` のままで、`deliver_audio_chunk` が `Bytes` を受け取る。送信経路の writer は payload を
+`Vec` へコピーする。バッファだけを `Vec` に戻しても `MediaCache` の `Bytes` clone は
+消えないため、変更していない。
 
 ### 認可トークン、track name、property 値
 
@@ -219,16 +229,16 @@ media payload の共有を計測したところ、100 B では `Bytes` の clone
 | 1 KiB | 11.8 ns | 15.7 ns |
 | 2 KiB | 42.6 ns | 15.7 ns |
 
-2 KiB 付近までは `Vec<u8>::clone` の方が速い。テストベクタの CAT トークンは 110〜287 文字程度、Base64 で包まれた COSE トークンはデコード後 82〜180 バイト程度であり、認可トークンを `Bytes` にすると clone が遅くなる可能性が高い。track name と property 値も同様に小さい。
+1 KiB 付近までは `Vec<u8>::clone` の方が速く、2 KiB 以上では `Bytes::clone` の方が速い。テストベクタの CAT トークンは 110〜287 文字程度、Base64 で包まれた COSE トークンはデコード後 82〜180 バイト程度であり、認可トークンを `Bytes` にすると clone が遅くなる可能性が高い。track name と property 値も同様に小さい。
 
 このため、認可トークン、track name、property 値は `Bytes` 化しなかった。実トークンが大きい場合や、C4M の decode を `Bytes` で共有する場合は、別途計測して判断する。
 
 ## 計測メモ
 
 - `Vec<u8>::clone` と `Bytes::clone` の交点は約 1 KiB から 2 KiB の間である。
-- `Bytes::clone` は約 15.7 ns、1 KiB の `Vec<u8>::clone` は約 11.5 ns だった。
+- `Bytes::clone` は約 15.7 ns、1 KiB の `Vec<u8>::clone` は約 11.8 ns だった。
 - `Bytes::from(Vec<u8>)` は約 5 ns で、`Vec` の割り当てをコピーせずに引き継ぐ。
-- テストベクタの CAT トークンは 110〜287 文字程度で、Base64 で包まれた COSE トークンはデコード後 82〜180 バイト程度だった。認可トークンを Bytes にするかは、実トークンのサイズ分布と clone 回数を計測してから決める。
+- この文書の clone 値は [bytes-payload.md](bytes-payload.md) の表とは別の計測である。重複するサイズの数値が一致しない箇所は、別計測として扱う。
 
 ## 推奨する進め方
 

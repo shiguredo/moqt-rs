@@ -23,12 +23,11 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::ops::Bound::{Excluded, Unbounded};
-
-use bytes::Bytes;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use shiguredo_mp4::TrackKind;
 use shiguredo_mp4::bitstream::aac::{
     AudioObjectType, AudioSpecificConfig, ChannelConfiguration, Mp4aSampleEntryConfig,
@@ -180,6 +179,8 @@ pub(crate) struct AudioSample {
     /// 先頭サンプルに付与される Audio Config の解釈結果
     pub config: AudioConfigState,
     /// エンコード済みペイロード
+    ///
+    /// 小さい音声では `Bytes` の clone より `Vec<u8>` の clone が速いため、`Vec` で保持する。
     pub data: Vec<u8>,
 }
 
@@ -406,30 +407,9 @@ struct PendingSample {
     /// キーフレームかどうか
     keyframe: bool,
     /// エンコード済みペイロード
-    data: PendingSampleData,
+    data: FragmentedSampleData,
     /// ライタースレッドが受け取った時刻 (後続到着の待ち時間の判定に使う)
     arrived_at: Instant,
-}
-
-/// 書き出し待ちのサンプルのペイロード
-///
-/// 映像は大きいので `Bytes` のまま保持し、音声は小さいので `Vec<u8>` で保持する。
-#[derive(Debug)]
-enum PendingSampleData {
-    /// 映像など共有する payload
-    Bytes(Bytes),
-    /// 音声など小さく長く保持する payload
-    Vec(Vec<u8>),
-}
-
-impl PendingSampleData {
-    /// 書き出すバイト列を返す
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Bytes(bytes) => bytes,
-            Self::Vec(vec) => vec,
-        }
-    }
 }
 
 /// サンプルエントリーの構築状態
@@ -1352,7 +1332,7 @@ impl Writer {
             TrackId::Video,
             pts_us,
             sample.keyframe,
-            PendingSampleData::Bytes(sample.data),
+            FragmentedSampleData::Bytes(sample.data),
         );
         self.flush_ready(false)
     }
@@ -1386,7 +1366,7 @@ impl Writer {
             TrackId::Audio,
             pts_us,
             true,
-            PendingSampleData::Vec(sample.data),
+            FragmentedSampleData::Vec(sample.data),
         );
         self.flush_ready(false)
     }
@@ -1403,7 +1383,7 @@ impl Writer {
     }
 
     /// reorder buffer にサンプルを追加する
-    fn insert(&mut self, kind: TrackId, pts_us: u64, keyframe: bool, data: PendingSampleData) {
+    fn insert(&mut self, kind: TrackId, pts_us: u64, keyframe: bool, data: FragmentedSampleData) {
         // 書き出し済みのサンプルが覆う区間に入るサンプルは、トラック内の昇順を保てないため
         // 破棄する。その区間は直前のサンプルの duration が吸収する。
         if let Some(end) = self.track(kind).last_flushed_end_us

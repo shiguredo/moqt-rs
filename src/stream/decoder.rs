@@ -99,8 +99,8 @@ enum SubgroupDecoderState {
 pub struct SubgroupStreamDecoder {
     /// 受信済みで未デコードのバイト列
     ///
-    /// オブジェクトごとに `Vec::drain(..n)` で残りを詰め直すと二乗のコピーになるため、
-    /// 読み出し位置だけを進める。
+    /// オブジェクトごとに残りを詰め直すと二乗のコピーになるため、`BytesMut` の先頭を
+    /// `advance` / `split_to` で進める。
     buffer: DecodeBuffer,
     state: SubgroupDecoderState,
     /// SubgroupHeader の has_properties フラグ
@@ -254,6 +254,9 @@ impl SubgroupStreamDecoder {
     ///
     /// - `Some(payload)` — ペイロード読み出し成功、次のオブジェクトに進める
     /// - `None` — データ不足、追加データが必要
+    ///
+    /// 返却した `Bytes` は受信バッファと割り当てを共有する。長く保持すると入力チャンク
+    /// 全体が残るため、小さい payload を長く保持する場合は独立した領域へ写すこと。
     pub fn try_read_payload(&mut self) -> Option<Bytes> {
         match self.state {
             SubgroupDecoderState::ConsumingPayload { remaining } => {
@@ -634,7 +637,7 @@ const FETCH_GROUP_ORDER_DESCENDING: u8 = 0x02;
 /// }
 /// ```
 pub struct FetchStreamDecoder {
-    /// 受信済みで未デコードのバイト列 (読み出し位置だけを進める)
+    /// 受信済みで未デコードのバイト列 (`BytesMut` の先頭を `advance` で進める)
     buffer: DecodeBuffer,
     state: FetchDecoderState,
     /// FETCH response の Group 順序 (draft-ietf-moq-transport-23 §3.2.1 (Fetch Object Delivery) / §9.19.8 (GROUP ORDER Parameter))
@@ -1202,6 +1205,9 @@ impl FetchStreamDecoder {
     /// バッファに `payload_length` バイト分のデータが揃っていれば、
     /// ペイロードを返して状態を AwaitingEntry に遷移する。
     /// データが不足している場合は `None` を返す。
+    ///
+    /// 返却した `Bytes` は受信バッファと割り当てを共有する。長く保持すると入力チャンク
+    /// 全体が残るため、小さい payload を長く保持する場合は独立した領域へ写すこと。
     pub fn try_read_payload(&mut self) -> Option<Bytes> {
         match self.state {
             FetchDecoderState::ConsumingPayload { remaining } => {

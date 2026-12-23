@@ -1780,10 +1780,10 @@ pub(super) async fn run_side_session(
                                     location,
                                 );
                                 if !delivery
-                                    .deliver(
+                                    .deliver_slice(
                                         Some(location),
                                         datagram.properties_data.as_deref(),
-                                        &Bytes::copy_from_slice(payload),
+                                        payload,
                                         decoder.as_deref_mut(),
                                     )
                                     .await
@@ -1861,6 +1861,10 @@ pub(super) async fn run_side_session(
                                     .and_then(|setup| setup.prft())
                                     .map(|state| state.as_ref())
                                     .expect("the cmaf audio track carries the prft state");
+                                // CMAF 音声 datagram は draft-ietf-moq-cmsf-02 §3.5 でこの版の
+                                // 配送が定義されない互換経路である。ドラフト改定で扱いが
+                                // 変わる可能性がある。payload を Bytes にして
+                                // accept_object_bytes へ渡す。
                                 if !deliver_cmaf_audio_object(
                                     location,
                                     &Bytes::copy_from_slice(payload),

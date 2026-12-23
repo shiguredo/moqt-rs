@@ -79,16 +79,53 @@ fn sample_subgroup_stream(ctx: &mut noprop::TestCaseContext) -> Vec<u8> {
     bytes
 }
 
+/// チャンクをどちらの API でデコーダへ渡すか
+#[derive(Clone, Copy)]
+enum PushMode {
+    /// スライスを受け取る `push`
+    Slice,
+    /// `Bytes` を受け取る `push_bytes`
+    Bytes,
+    /// チャンクごとに `push` と `push_bytes` を交互に呼ぶ
+    Alternating,
+}
+
 /// Subgroup バイト列を chunks で与えて、デコード済みオブジェクトとペイロードを列挙する
 fn drive_subgroup(
     chunks: &[&[u8]],
+) -> Result<Vec<(DecodedSubgroupObject, Bytes)>, shiguredo_moqt::error::MessageError> {
+    drive_subgroup_with_mode(chunks, PushMode::Slice)
+}
+
+/// `push_bytes` で Subgroup バイト列を chunks に分割してデコードする
+fn drive_subgroup_bytes(
+    chunks: &[&[u8]],
+) -> Result<Vec<(DecodedSubgroupObject, Bytes)>, shiguredo_moqt::error::MessageError> {
+    drive_subgroup_with_mode(chunks, PushMode::Bytes)
+}
+
+/// `push` と `push_bytes` を交互に呼んで Subgroup バイト列をデコードする
+fn drive_subgroup_alternating(
+    chunks: &[&[u8]],
+) -> Result<Vec<(DecodedSubgroupObject, Bytes)>, shiguredo_moqt::error::MessageError> {
+    drive_subgroup_with_mode(chunks, PushMode::Alternating)
+}
+
+fn drive_subgroup_with_mode(
+    chunks: &[&[u8]],
+    mode: PushMode,
 ) -> Result<Vec<(DecodedSubgroupObject, Bytes)>, shiguredo_moqt::error::MessageError> {
     let mut decoder = SubgroupStreamDecoder::new();
     let mut header_decoded = false;
     let mut pending: Option<DecodedSubgroupObject> = None;
     let mut out = Vec::new();
-    for chunk in chunks {
-        decoder.push(chunk);
+    for (index, chunk) in chunks.iter().enumerate() {
+        match mode {
+            PushMode::Slice => decoder.push(chunk),
+            PushMode::Bytes => decoder.push_bytes(Bytes::copy_from_slice(chunk)),
+            PushMode::Alternating if index % 2 == 0 => decoder.push(chunk),
+            PushMode::Alternating => decoder.push_bytes(Bytes::copy_from_slice(chunk)),
+        }
         if !header_decoded {
             match decoder.try_decode_header()? {
                 Some(_) => header_decoded = true,
@@ -137,6 +174,26 @@ fn subgroup_decoder_split_invariance() -> noprop::TestResult {
         let whole = drive_subgroup(&[&bytes]);
         let split = drive_subgroup(&[&bytes[..at], &bytes[at..]]);
         assert_eq!(whole, split, "分割してもデコード結果が一致すること");
+        let whole_bytes = drive_subgroup_bytes(&[&bytes]);
+        let split_bytes = drive_subgroup_bytes(&[&bytes[..at], &bytes[at..]]);
+        assert_eq!(
+            whole_bytes, whole,
+            "push と push_bytes でデコード結果が一致すること"
+        );
+        assert_eq!(
+            whole_bytes, split_bytes,
+            "push_bytes でも分割してデコード結果が一致すること"
+        );
+        let mixed_whole = drive_subgroup_alternating(&[&bytes]);
+        let mixed_split = drive_subgroup_alternating(&[&bytes[..at], &bytes[at..]]);
+        assert_eq!(
+            mixed_whole, whole,
+            "push と push_bytes を混在させてもデコード結果が一致すること"
+        );
+        assert_eq!(
+            mixed_whole, mixed_split,
+            "混在させても分割してデコード結果が一致すること"
+        );
         if whole.as_ref().is_ok_and(|objects| !objects.is_empty()) {
             decoded_seen.set(true);
         }
@@ -220,6 +277,20 @@ fn drive_fetch(
     drive_fetch_with_group_order(chunks, 0x01)
 }
 
+/// `push_bytes` で Fetch バイト列を chunks に分割してデコードする (昇順)
+fn drive_fetch_bytes(
+    chunks: &[&[u8]],
+) -> Result<Vec<(DecodedFetchEntry, Bytes)>, shiguredo_moqt::error::MessageError> {
+    drive_fetch_with_group_order_and_mode(chunks, 0x01, PushMode::Bytes)
+}
+
+/// `push` と `push_bytes` を交互に呼んで Fetch バイト列をデコードする (昇順)
+fn drive_fetch_alternating(
+    chunks: &[&[u8]],
+) -> Result<Vec<(DecodedFetchEntry, Bytes)>, shiguredo_moqt::error::MessageError> {
+    drive_fetch_with_group_order_and_mode(chunks, 0x01, PushMode::Alternating)
+}
+
 /// Group Order を指定して Fetch バイト列をデコードする
 ///
 /// `0x01` は昇順、`0x02` は降順 (draft-ietf-moq-transport-23 §9.19.8 (GROUP ORDER Parameter))。
@@ -228,13 +299,26 @@ pub(crate) fn drive_fetch_with_group_order(
     chunks: &[&[u8]],
     group_order: u8,
 ) -> Result<Vec<(DecodedFetchEntry, Bytes)>, shiguredo_moqt::error::MessageError> {
+    drive_fetch_with_group_order_and_mode(chunks, group_order, PushMode::Slice)
+}
+
+fn drive_fetch_with_group_order_and_mode(
+    chunks: &[&[u8]],
+    group_order: u8,
+    mode: PushMode,
+) -> Result<Vec<(DecodedFetchEntry, Bytes)>, shiguredo_moqt::error::MessageError> {
     let mut decoder = FetchStreamDecoder::new_with_group_order(group_order)
         .expect("0x01 / 0x02 は有効な Group Order");
     let mut header_decoded = false;
     let mut pending: Option<DecodedFetchEntry> = None;
     let mut out = Vec::new();
-    for chunk in chunks {
-        decoder.push(chunk);
+    for (index, chunk) in chunks.iter().enumerate() {
+        match mode {
+            PushMode::Slice => decoder.push(chunk),
+            PushMode::Bytes => decoder.push_bytes(Bytes::copy_from_slice(chunk)),
+            PushMode::Alternating if index % 2 == 0 => decoder.push(chunk),
+            PushMode::Alternating => decoder.push_bytes(Bytes::copy_from_slice(chunk)),
+        }
         if !header_decoded {
             match decoder.try_decode_header()? {
                 Some(_) => header_decoded = true,
@@ -292,6 +376,26 @@ fn fetch_decoder_split_invariance() -> noprop::TestResult {
         let whole = drive_fetch(&[&bytes]);
         let split = drive_fetch(&[&bytes[..at], &bytes[at..]]);
         assert_eq!(whole, split, "分割してもデコード結果が一致すること");
+        let whole_bytes = drive_fetch_bytes(&[&bytes]);
+        let split_bytes = drive_fetch_bytes(&[&bytes[..at], &bytes[at..]]);
+        assert_eq!(
+            whole_bytes, whole,
+            "push と push_bytes でデコード結果が一致すること"
+        );
+        assert_eq!(
+            whole_bytes, split_bytes,
+            "push_bytes でも分割してデコード結果が一致すること"
+        );
+        let mixed_whole = drive_fetch_alternating(&[&bytes]);
+        let mixed_split = drive_fetch_alternating(&[&bytes[..at], &bytes[at..]]);
+        assert_eq!(
+            mixed_whole, whole,
+            "push と push_bytes を混在させてもデコード結果が一致すること"
+        );
+        assert_eq!(
+            mixed_whole, mixed_split,
+            "混在させても分割してデコード結果が一致すること"
+        );
         if whole.as_ref().is_ok_and(|entries| !entries.is_empty()) {
             decoded_seen.set(true);
         }
@@ -401,6 +505,16 @@ fn fetch_decoder_split_invariance_with_markers() -> noprop::TestResult {
         let whole = drive_fetch(&[&bytes]);
         let split = drive_fetch(&[&bytes[..at], &bytes[at..]]);
         assert_eq!(whole, split, "分割してもデコード結果が一致すること");
+        let whole_bytes = drive_fetch_bytes(&[&bytes]);
+        let split_bytes = drive_fetch_bytes(&[&bytes[..at], &bytes[at..]]);
+        assert_eq!(
+            whole_bytes, whole,
+            "push と push_bytes でデコード結果が一致すること"
+        );
+        assert_eq!(
+            whole_bytes, split_bytes,
+            "push_bytes でも分割してデコード結果が一致すること"
+        );
         if let Ok(entries) = &whole {
             for (entry, _) in entries {
                 match entry {

@@ -289,6 +289,9 @@ impl PendingSubgroupBuffer {
     /// どちらの場合もチャンクは entry へ積まず、それまで保持していたチャンクも捨てて集計から
     /// 外す。積んでから判定すると、破棄したはずのバイトが `total_bytes` に残り、合計が
     /// `per_session_max_bytes` を超えるためである。
+    ///
+    /// `Bytes` はそのまま保持する。大きな受信バッファのスライスを渡すと、そのスライスを
+    /// 保持している間は元の割り当て全体が残るため、小さいチャンクは独立した領域へ写すこと。
     pub fn push(&mut self, id: PendingSubgroupEntryId, chunk: Bytes) {
         // 未登録・削除済みの識別子への push は no-op。引き渡し済み (taken) と
         // 破棄済み (discarded) の entry にも足さない (足すと集計から外したはずの

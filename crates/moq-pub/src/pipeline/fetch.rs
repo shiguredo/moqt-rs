@@ -588,7 +588,9 @@ pub(super) async fn write_fetch_response_entries(
                     is_datagram_origin: false,
                     payload_length: object.payload.len() as u64,
                 };
-                let properties_data = object.has_properties.then_some(&object.properties_data[..]);
+                let properties_data = object
+                    .has_properties
+                    .then_some(object.properties_data.as_slice());
                 writer
                     .write_object(&input, &object.payload, properties_data)
                     .await?;

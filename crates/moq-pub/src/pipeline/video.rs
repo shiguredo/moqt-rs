@@ -162,8 +162,9 @@ pub(super) async fn begin_video_group(
         context.handle,
         context.data_plane,
     );
-    // cmaf の Object は Properties を載せないため、SUBGROUP_HEADER の PROPERTIES ビットを
-    // 立てない (draft-ietf-moq-cmsf-02 §3.3 / draft-ietf-moq-transport-23 §11.3.1)
+    // cmaf の Object は Properties を載せない実装判断である (draft-ietf-moq-cmsf-02 §3.3 は
+    // payload が moof + mdat を含むことを定める)。SUBGROUP_HEADER の PROPERTIES ビットを
+    // 立てない (draft-ietf-moq-transport-23 §11.3.1)
     let has_properties = !is_deferred_packaging(context.config.packaging);
     // 映像は 1 group = 1 unidirectional stream で送る
     // (draft-ietf-moq-loc-05 §4.2)。datagram 配送は音声トラックだけに
@@ -501,13 +502,13 @@ pub(super) async fn send_cmaf_video_frame(
     } else {
         None
     };
-    let payload = match encrypted_payload {
-        Some(payload) => Cow::Owned(payload),
-        None => Cow::Borrowed(&ef.data[..]),
+    let input_payload: &[u8] = match &encrypted_payload {
+        Some(payload) => payload,
+        None => &ef.data,
     };
-    let (payload, _) = match &mut track.writer {
+    let (chunk_payload, _) = match &mut track.writer {
         DeferredTrackWriter::Cmaf(writer) => writer.write_with_encryption_and_emsg(
-            &payload,
+            input_payload,
             duration,
             keyframe,
             timestamp,
@@ -520,7 +521,7 @@ pub(super) async fn send_cmaf_video_frame(
             ));
         }
     };
-    let payload = Bytes::from(payload);
+    let payload = Bytes::from(chunk_payload);
     let properties = LocProperties::new();
     let object_mode = context.config.stream_mapping == StreamMapping::Object;
     // object モードでは Group の開始より前の Object を送れない。writer を持たない

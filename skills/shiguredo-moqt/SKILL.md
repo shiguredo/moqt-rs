@@ -11,7 +11,7 @@ draft-ietf-moq-transport-23 に基づく Sans I/O / no_std な Media over QUIC T
 
 - **Sans I/O**: I/O を完全に分離。Tokio / async-std / 同期 I/O など任意の環境で使用可能
 - **no_std 対応**: `alloc` のみ必要 (`std` 非依存)
-- **依存は 4 つのみ**: `hashbrown` / `noflate` / `nojson` / `base64ct` (暗号処理は optional feature `aws-lc-rs`)
+- **依存は 6 つのみ**: `bytes` / `hashbrown` / `libm` / `noflate` / `nojson` / `base64ct` (暗号処理は optional feature `aws-lc-rs`)
 - **Session 状態機械**: 1 本の Transport Session に閉じた endpoint-local な状態管理
 - **インクリメンタルデコード**: フレーム境界に依存せず受信バッファに蓄積しながらデコード
 - **音声の再生補助**: 到着の揺らぎと実出力の先行量からの再生予算、鳴らす時刻の決定、A/V 同期の遅延制御、時間圧縮 / 伸長と欠落の補間 (no_std / Sans I/O)
@@ -795,15 +795,17 @@ fn ObjectDatagram::decode(buf: &[u8]) -> Result<(ObjectDatagram, usize), Message
 ### デコーダ / エンコーダ
 
 ```rust
+use bytes::Bytes;
 use shiguredo_moqt::stream::decoder::{SubgroupStreamDecoder, FetchStreamDecoder};
 use shiguredo_moqt::stream::encoder::{FetchStreamEncoder, FetchObjectInput};
 
 // SubgroupStreamDecoder
 fn new() -> SubgroupStreamDecoder
 fn push(&mut self, data: &[u8])
+fn push_bytes(&mut self, data: Bytes)
 fn try_decode_header(&mut self) -> Result<Option<SubgroupHeader>, MessageError>
 fn try_decode_object(&mut self) -> Result<Option<DecodedSubgroupObject>, MessageError>
-fn try_read_payload(&mut self) -> Option<Vec<u8>>
+fn try_read_payload(&mut self) -> Option<Bytes>
 fn consume_payload(&mut self, length: u64) -> Result<(), MessageError>
 fn resolved_subgroup_id(&self) -> Option<u64>
 fn finish(&self) -> Result<(), MessageError>
@@ -818,9 +820,10 @@ fn set_subgroup_final_object(
     final_object_id: u64,
 ) -> Result<(), MessageError>
 fn push(&mut self, data: &[u8])
+fn push_bytes(&mut self, data: Bytes)
 fn try_decode_header(&mut self) -> Result<Option<FetchHeader>, MessageError>
 fn try_decode_entry(&mut self) -> Result<Option<DecodedFetchEntry>, MessageError>
-fn try_read_payload(&mut self) -> Option<Vec<u8>>
+fn try_read_payload(&mut self) -> Option<Bytes>
 fn consume_payload(&mut self, length: u64) -> Result<(), MessageError>
 fn finish(&self) -> Result<(), MessageError>
 
@@ -1478,6 +1481,7 @@ mdat payload をそのまま MOQT Object の payload として運ぶ低遅延向
 ```rust
 use core::ops::Range;
 
+use bytes::Bytes;
 use shiguredo_moqt::locmaf::{
     ELEMENT_TYPE_DELTA_HEADER, ELEMENT_TYPE_FULL_HEADER, ELEMENT_TYPE_GEN_BOX,
     ELEMENT_TYPE_RAW_BOXES, LOCMAF_VERSION, LocmafCenc, LocmafChunk, LocmafError,
@@ -1486,13 +1490,15 @@ use shiguredo_moqt::locmaf::{
 };
 
 // genBox と tenc 既定値の構築
-fn LocmafGenBox::new(box_name: [u8; 4], payload: Vec<u8>) -> LocmafGenBox
+fn LocmafGenBox::new(box_name: [u8; 4], payload: impl Into<Bytes>) -> LocmafGenBox
 fn LocmafTencDefaults::unprotected() -> LocmafTencDefaults
 
 // Object の要素列 codec (§7, §9)
 fn LocmafObject::decode(payload: &[u8]) -> Result<LocmafObject, LocmafError>
-fn LocmafObject::new_raw_boxes(boxes: Vec<u8>) -> Result<LocmafObject, LocmafError>
+fn LocmafObject::decode_bytes(payload: Bytes) -> Result<LocmafObject, LocmafError>
+fn LocmafObject::new_raw_boxes(boxes: impl Into<Bytes>) -> Result<LocmafObject, LocmafError>
 fn LocmafObject::raw_boxes(&self) -> Option<&[u8]>
+fn LocmafObject::raw_boxes_bytes(&self) -> Option<&Bytes>
 fn LocmafObject::header_kind(&self) -> Option<LocmafHeaderKind>
 fn LocmafObject::gen_boxes(&self) -> &[LocmafGenBox]
 fn LocmafObject::mdat_payload(&self) -> &[u8]
@@ -1549,8 +1555,9 @@ fn LocmafChunk::sample_subsample_ranges(&self) -> impl Iterator<Item = Range<usi
 `trex` / `tenc` を持ち、CMAF Header の単一 trak、mdhd、trex、tenc から組み立てる (§6)。`handler_type` と
 `has_edit_list` は hdlr と elst から取り、正規形の `trun` version の決定に使う (§15.1)。
 
-受信側は `LocmafGroupState::new` で track の既定値を渡し、`LocmafObject::decode` → `LocmafGroupState::apply` →
+受信側は `LocmafGroupState::new` で track の既定値を渡し、`LocmafObject::decode_bytes` → `LocmafGroupState::apply` →
 `LocmafChunk::reconstruct` の順に呼ぶ。
+`decode_bytes` は入力の `Bytes` の範囲を共有するため、小さい payload を長く保持する場合は独立した領域へ写す。
 `apply` は rawBoxes Object で `Ok(None)` を返し、参照状態を reset する (§9.3)。group の開始時と Object 欠落時には
 `reset` を呼び、次の full chunk または rawBoxes Object から再開する (§3)。rawBoxes Object は `raw_boxes()` の
 bytes をそのまま CMAF chunk として使う (§9.4)。
@@ -1579,6 +1586,7 @@ ISO BMFF 構造は検証しないため、media pipeline に渡す前に利用�
 publish 済み Object を Group 単位で時間窓だけ保持し、FETCH に配る Object と End of Unknown Range の位置を決める。
 
 ```rust
+use bytes::Bytes;
 use shiguredo_moqt::fetch_cache::{FetchPlan, MediaCache};
 
 impl MediaCache {
@@ -1591,8 +1599,15 @@ impl MediaCache {
         track_name: &[u8],
         location: Location,
         properties: &LocProperties,
-        payload: &[u8],
+        payload: Bytes,
     ) -> Result<(), MessageError>
+    pub fn insert_without_properties(
+        &mut self,
+        namespace: &TrackNamespace,
+        track_name: &[u8],
+        location: Location,
+        payload: Bytes,
+    )
     pub fn largest(&self, namespace: &TrackNamespace, track_name: &[u8]) -> Option<Location>
     pub fn plan(
         &mut self,
@@ -1606,6 +1621,7 @@ impl MediaCache {
 ```
 
 現在時刻は `tick` で渡す。`FetchPlan::entries` が応答に書く entry の並びを返す。
+`payload` は `Bytes` をそのまま保持する。大きな受信バッファのスライスを渡すと、保持している間は元の割り当て全体が残るため、小さい payload は独立した領域へ写す。
 
 ## MOQT URI (`moqt_uri`)
 

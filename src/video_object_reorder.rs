@@ -98,6 +98,8 @@ pub struct VideoObjectToReorder<T> {
     /// ([`crate::video_decode_order::prior_object_id_gap_of`] で読む)。
     pub prior_object_id_gap: u64,
     /// 保留の上限に数えるバイト数 (payload と Properties の長さの和)
+    ///
+    /// `payload` が `Bytes` のスライスの場合、元の受信バッファの割り当て全体は含まない。
     pub bytes: usize,
     /// Object を受信した時刻 (マイクロ秒)。保留の期限はこの時刻から数える
     ///

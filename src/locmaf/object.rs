@@ -36,6 +36,9 @@ impl LocmafObject {
     /// 復号する (§10.3, §18)。box_name ごとの ISO BMFF 構造検証は行わない (モジュールの
     /// 境界を参照)。
     ///
+    /// この関数は入力を全体コピーしてから検証する。コピーを避ける場合は
+    /// [`Self::decode_bytes`] を使う。
+    ///
     /// # Errors
     ///
     /// - 入力が途中で終わっている: [`LocmafError::UnexpectedEof`]
@@ -63,6 +66,12 @@ impl LocmafObject {
     /// `Bytes` を受け取り、payload のコピーを作らずに Object を decode する
     ///
     /// `mdat_payload`、rawBoxes、genBox の payload は入力の `Bytes` の範囲を共有する。
+    /// 入力の `Bytes` の範囲を長く保持すると、元の割り当て全体が残る。小さい payload を
+    /// 長く保持する場合は、必要に応じて独立した領域へ写すこと。
+    ///
+    /// # Errors
+    ///
+    /// [`Self::decode`] と同じ条件で失敗する。
     pub fn decode_bytes(payload: Bytes) -> Result<Self, LocmafError> {
         let (first_element_type, first_len) =
             varint::decode(&payload).map_err(|_| LocmafError::UnexpectedEof)?;
@@ -122,6 +131,7 @@ impl LocmafObject {
     ///
     /// `boxes` は 1 つ以上の完全な ISO BMFF box を連結したものでなければならない
     /// (draft-einarsson-moq-locmaf-02 §9.1)。各 box のサイズを検証する。
+    /// `boxes` の `Bytes` はそのまま保持する。スライスを渡すと元の割り当て全体が残る。
     ///
     /// # Errors
     ///
@@ -150,6 +160,8 @@ impl LocmafObject {
     /// rawBoxes Object の boxes を `Bytes` として返す
     ///
     /// 入力の `Bytes` と割り当てを共有するため、呼び出し側はコピーせずに保持できる。
+    /// 長く保持すると元の割り当て全体が残るため、小さい payload を長く保持する場合は
+    /// 必要に応じて独立した領域へ写すこと。
     pub fn raw_boxes_bytes(&self) -> Option<&Bytes> {
         match &self.body {
             ObjectBody::RawBoxes(boxes) => Some(boxes),

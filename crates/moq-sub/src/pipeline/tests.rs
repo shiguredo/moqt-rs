@@ -3012,13 +3012,13 @@ async fn audio_datagram_object_is_decoded_into_a_frame() {
         AudioDecoder::build("opus", 48_000, 1).expect("Opus デコーダを生成できること");
 
     let deliver = delivery
-        .deliver(
+        .deliver_slice(
             Some(Location {
                 group_id: datagram.group_id,
                 object_id: datagram.object_id,
             }),
             datagram.properties_data.as_deref(),
-            &bytes(payload),
+            payload,
             Some(&mut decoder),
         )
         .await;
@@ -3513,12 +3513,7 @@ async fn audio_delivery_records_a_datagram_audio_object() {
         .encode()
         .expect("LOC プロパティを encode できること");
     let deliver = delivery
-        .deliver(
-            Some(loc(0, 0)),
-            Some(&properties_bytes),
-            &bytes(&packet),
-            None,
-        )
+        .deliver_slice(Some(loc(0, 0)), Some(&properties_bytes), &packet, None)
         .await;
     assert!(deliver, "録画のみの経路でも配送を継続すること");
     recorder.finish().expect("MP4 を finalize できること");

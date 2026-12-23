@@ -126,6 +126,9 @@ pub(super) struct ObjectModeVideoObject {
     /// Object Properties の生バイト (Properties フィールドが無い場合は `None`)
     pub(super) properties_bytes: Option<Vec<u8>>,
     /// Object の payload
+    ///
+    /// 受信バッファの範囲を共有する。並べ替えのバイト上限はスライス長の合計で数え、
+    /// 元の割り当て全体は含まない。
     pub(super) payload: Bytes,
     /// Object を受信した時刻 (受信側の壁時計、Unix epoch マイクロ秒)
     ///
@@ -792,6 +795,9 @@ pub(super) struct AudioObjectModeObject {
     /// Group 内の Object ID
     pub(super) object_id: u64,
     /// cmaf の Object payload (moof + mdat の列)
+    ///
+    /// 受信バッファの範囲を共有する。並べ替えのバイト上限はスライス長の合計で数え、
+    /// 元の割り当て全体は含まない。
     pub(super) payload: Bytes,
     /// Object を受信した時刻 (受信側の壁時計、Unix epoch マイクロ秒)
     pub(super) received_at_us: i64,
@@ -851,6 +857,8 @@ const AUDIO_OBJECT_REORDER_MAX_WAIT_US: i64 = 20_000;
 /// 保留する Object 数の上限
 const AUDIO_OBJECT_REORDER_MAX_PENDING: usize = 32;
 /// 保留する payload の上限 (bytes)
+///
+/// `payload.len()` の合計で数える。`Bytes` が共有する元の割り当ては含まない。
 const AUDIO_OBJECT_REORDER_MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 
 impl AudioObjectReorderBuffer {
@@ -1620,7 +1628,7 @@ pub(super) async fn deliver_locmaf_video_object(
 /// cmaf の映像 Object 1 つを sample 単位の配送経路へ流す
 ///
 /// draft-ietf-moq-cmsf-02 §3.3: cmaf の Object payload は CMAF chunk (moof + mdat) の列で
-/// ある。分割と検証は [`parse_cmaf_object`] が行い、得た sample の配送は LOCMAF と同じ
+/// ある。分割と検証は `parse_cmaf_object_bytes` が行い、得た sample の配送は LOCMAF と同じ
 /// [`deliver_video_samples`] に任せる。
 ///
 /// Object が運んだ Event Message は、Object の配送が確定した後に info ログへ出す。
@@ -1886,7 +1894,7 @@ pub(super) fn decode_video_samples(
 /// cmaf の音声 Object 1 つをサンプル単位の配送経路へ流す
 ///
 /// draft-ietf-moq-cmsf-02 §3.3: cmaf の音声 Object も moof + mdat の列である。分割と検証は
-/// [`parse_cmaf_object`] が行い、重複と購読境界の判定 (Object 単位)、復号・送出・録画
+/// `parse_cmaf_object_bytes` が行い、重複と購読境界の判定 (Object 単位)、復号・送出・録画
 /// (sample 単位) は LOCMAF と同じ [`AudioDelivery::deliver_locmaf_object_with_events`] に
 /// 任せる。Object が運んだ Event Message は、重複・購読境界以下・陳腐化として落とさなかった
 /// Object についてだけ info ログへ出す。
@@ -2009,12 +2017,16 @@ pub(super) fn record_cmaf_audio_samples(
             timescale: Some(1_000_000),
             // CMAF Header の sample entry を録画器が持つため、sample ごとの設定は不要
             config: AudioConfigState::None,
+            // 小さい音声は Bytes の clone より Vec の clone が速いため、録画用に to_vec で Vec へ写す
             data: sample.data.to_vec(),
         });
     }
 }
 
 /// cmaf の sample 列を fragmented MP4 用の sample 列へ写す
+///
+/// `kind` が保存型を決める。映像は `Bytes` を clone して共有し、音声は小さいので
+/// `Vec<u8>` へ写す (100 B の音声では `Bytes` の clone より `Vec` の clone が速い)。
 ///
 /// CENC の per-sample 情報は demux した `Sample::encryption_info` をそのまま写す。保護された
 /// track では全 sample が `Some` であり、`cbcs` の full-sample 暗号化 + constant IV では
@@ -2028,6 +2040,7 @@ pub(super) fn fragmented_samples(samples: &[LocmafSample], kind: TrackId) -> Vec
             keyframe: sample.keyframe,
             data: match kind {
                 TrackId::Video => FragmentedSampleData::Bytes(sample.data.clone()),
+                // 小さい音声は Bytes の clone より Vec の clone が速いため、録画用に to_vec で Vec へ写す
                 TrackId::Audio => FragmentedSampleData::Vec(sample.data.to_vec()),
             },
             encryption_info: sample.encryption_info.clone(),
@@ -2214,12 +2227,13 @@ pub(super) fn record_audio_object(
     timescale: Option<u64>,
     audio_config: Option<&[u8]>,
     codec: AudioCodecKind,
-    payload: &Bytes,
+    payload: &[u8],
 ) {
     recorder.audio(AudioSample {
         timestamp,
         timescale,
         config: parse_audio_config(codec, audio_config),
+        // 小さい音声は Bytes の clone より Vec の clone が速いため、録画用に to_vec で Vec へ写す
         data: payload.to_vec(),
     });
 }
@@ -2639,7 +2653,7 @@ pub(super) async fn decode_audio_stream(
                 .expect("the receiver is created from the LOCMAF track");
             let decryption = setup.decryption();
             let timescale = track.track_defaults().timescale;
-            match receiver.accept_object_bytes(object.object_id, payload.clone()) {
+            match receiver.accept_object_bytes(object.object_id, payload) {
                 LocmafObjectOutcome::Samples(samples) => {
                     if !delivery
                         .deliver_locmaf_object(

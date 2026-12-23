@@ -169,6 +169,28 @@ pub(super) fn claim_audio_config_generation(
         < session_generation
 }
 
+/// 音声 Object の payload 表現
+///
+/// `Bytes` は受信バッファの範囲を共有し、スライスは datagram の一時バッファを借用する。
+/// 録画とログはスライスを使い、復号は入力の表現に応じてコピーを避ける。
+#[derive(Debug, Clone, Copy)]
+enum AudioPayload<'a> {
+    /// `Bytes` の範囲を共有する payload
+    Bytes(&'a Bytes),
+    /// datagram などから借用した payload
+    Slice(&'a [u8]),
+}
+
+impl AudioPayload<'_> {
+    /// 録画とログに使うスライスを返す
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(payload) => payload.as_ref(),
+            Self::Slice(payload) => payload,
+        }
+    }
+}
+
 impl AudioDelivery<'_> {
     /// 音声 Object 1 つを再生経路へ流す
     ///
@@ -198,6 +220,42 @@ impl AudioDelivery<'_> {
         payload: &Bytes,
         decoder: Option<&mut AudioDecoder>,
     ) -> bool {
+        self.deliver_inner(
+            location,
+            properties_bytes,
+            AudioPayload::Bytes(payload),
+            decoder,
+        )
+        .await
+    }
+
+    /// スライスで受け取った音声 Object 1 つを再生経路へ流す
+    ///
+    /// datagram の payload を `Bytes` へ写さずに配送する経路で使う。
+    pub(super) async fn deliver_slice(
+        &self,
+        location: Option<Location>,
+        properties_bytes: Option<&[u8]>,
+        payload: &[u8],
+        decoder: Option<&mut AudioDecoder>,
+    ) -> bool {
+        self.deliver_inner(
+            location,
+            properties_bytes,
+            AudioPayload::Slice(payload),
+            decoder,
+        )
+        .await
+    }
+
+    async fn deliver_inner(
+        &self,
+        location: Option<Location>,
+        properties_bytes: Option<&[u8]>,
+        payload: AudioPayload<'_>,
+        decoder: Option<&mut AudioDecoder>,
+    ) -> bool {
+        let payload_slice = payload.as_slice();
         // 書式違反は配送の有無や検証済み世代に関わらず毎 Object で検出するため、
         // ここでは常に抽出する (検証は下の世代判定で session ごとに 1 回に絞る)
         let audio_config = match extract_audio_config(properties_bytes) {
@@ -248,7 +306,7 @@ impl AudioDelivery<'_> {
                 timescale,
                 audio_config.as_deref(),
                 self.codec,
-                payload,
+                payload_slice,
             );
         }
         // Audio Config を含む Object を受信した session ごとに、最初の 1 回だけ
@@ -343,10 +401,17 @@ impl AudioDelivery<'_> {
         // 復号は入力と 1 対 1 で対応するため (Opus は同期、AAC は専用スレッドの完了待ち)、
         // この観測はそのまま復号の出力の観測と対応する
         let arrival_us = crate::wall_clock_us();
-        let pcm = match decoder.decode(payload).await {
+        let pcm = match &payload {
+            AudioPayload::Bytes(payload) => decoder.decode_bytes(payload).await,
+            AudioPayload::Slice(payload) => decoder.decode(payload).await,
+        };
+        let pcm = match pcm {
             Ok(pcm) => pcm,
             Err(e) => {
-                tracing::warn!("Audio decode error: {e}, payload_len={}", payload.len());
+                tracing::warn!(
+                    "Audio decode error: {e}, payload_len={}",
+                    payload_slice.len()
+                );
                 return true;
             }
         };
@@ -592,9 +657,9 @@ impl AudioDelivery<'_> {
         let pcm = match decrypted {
             Some(decrypted) => {
                 let payload = Bytes::from(decrypted);
-                decoder.decode(&payload).await
+                decoder.decode_bytes(&payload).await
             }
-            None => decoder.decode(&sample.data).await,
+            None => decoder.decode_bytes(&sample.data).await,
         };
         let pcm = match pcm {
             Ok(pcm) => pcm,

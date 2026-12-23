@@ -385,7 +385,6 @@ pub(super) struct AudioPeerContext<'a> {
     pub(super) client: &'a mut MoqtClient,
 }
 
-/// 受信 SUBSCRIBE の peer へ音声 Object を送る
 /// peer へ音声 Object を datagram で送る
 pub(super) async fn send_audio_to_peer_datagram(
     config: &mut Config,
@@ -591,7 +590,6 @@ pub(super) struct AudioSendContext<'a> {
     pub(super) client: &'a mut MoqtClient,
 }
 
-/// 音声 Object を datagram または stream で送信する
 /// 音声 Object を datagram で送信する
 pub(super) async fn send_audio_datagram(
     context: AudioDatagramContext<'_>,
@@ -765,10 +763,9 @@ pub(super) async fn send_audio_object(
         data_plane,
         client,
     } = context;
-    let (_audio_handle, _audio_data_plane) =
-        publish_sink(audio_publish_target.as_ref(), handle, data_plane);
     // cmaf の Object は Subgroup 0 に置く (draft-ietf-moq-msf-02 §6)。音声も datagram を
-    // 使わず subgroup で送り、Properties を載せない (draft-ietf-moq-cmsf-02 §3.3)
+    // 使わず subgroup で送る (draft-ietf-moq-cmsf-02 §3.5)。Properties を載せないのは、
+    // CMAF payload が自己完結しているための実装判断である (§3.3 は payload の要件を定める)
     let has_properties = !is_deferred_packaging(config.packaging);
     if config.audio_datagram && has_properties {
         return send_audio_datagram(
@@ -1013,7 +1010,7 @@ pub(super) fn build_cmaf_audio_chunk(
     Ok(payload)
 }
 
-/// LOCMAF の音声 1 サンプルを、暗号化して chunk に組み立てる
+/// LOCMAF の音声 1 サンプルを、必要なら暗号化して chunk に組み立てる
 ///
 /// 音声は full-sample 暗号化なので subsample を渡さない。ライブ入力の通常の音声と、
 /// 入力が尽きたときに送る [`flush_locmaf_audio_fade`] の最後のチャンクが同じ組み立てを通る。
@@ -1027,7 +1024,6 @@ pub(super) fn build_locmaf_audio_chunk(
     encoded: impl Into<Bytes>,
     timestamp: u64,
 ) -> Result<LocmafChunk> {
-    let encoded = encoded.into();
     let cmaf = cmaf
         .as_mut()
         .ok_or_else(|| Error::Other("LOCMAF publishing state is not initialized".to_string()))?;
@@ -1036,6 +1032,7 @@ pub(super) fn build_locmaf_audio_chunk(
         .audio
         .as_mut()
         .ok_or_else(|| Error::Other("LOCMAF audio track is not configured".to_string()))?;
+    let encoded = encoded.into();
     let (payload, cenc) = match encryption {
         Some(encryption) => {
             let (payload, cenc) = encrypt_locmaf_sample(encryption, &encoded, Vec::new())?;

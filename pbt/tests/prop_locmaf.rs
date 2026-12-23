@@ -431,6 +431,32 @@ fn full_chunk_roundtrip() -> noprop::TestResult {
         let bytes = object.encode().expect("full Object の encode は成功すること");
         let decoded_object =
             LocmafObject::decode(&bytes).expect("encode した full Object を decode できること");
+        let input = Bytes::from(bytes.clone());
+        let input_start = input.as_ptr() as usize;
+        let input_end = input_start + input.len();
+        let decoded_bytes = LocmafObject::decode_bytes(input)
+            .expect("encode した full Object を Bytes 入力で decode できること");
+        let mdat_payload = decoded_bytes.mdat_payload();
+        if !mdat_payload.is_empty() {
+            assert!(
+                mdat_payload.as_ptr() as usize >= input_start
+                    && (mdat_payload.as_ptr() as usize) < input_end,
+                "decode_bytes の mdat payload が入力の Bytes の範囲を共有すること"
+            );
+        }
+        for gen_box in decoded_bytes.gen_boxes() {
+            if !gen_box.payload.is_empty() {
+                assert!(
+                    gen_box.payload.as_ptr() as usize >= input_start
+                        && (gen_box.payload.as_ptr() as usize) < input_end,
+                    "decode_bytes の genBox payload が入力の Bytes の範囲を共有すること"
+                );
+            }
+        }
+        assert_eq!(
+            decoded_bytes, object,
+            "Bytes 入力の full Object の decode / encode が往復すること"
+        );
         assert_eq!(
             decoded_object, object,
             "full Object の decode / encode が往復すること"
@@ -918,6 +944,11 @@ fn raw_boxes_roundtrip() -> noprop::TestResult {
             "rawBoxes Object は運ばれた bytes をそのまま返すこと"
         );
         assert_eq!(
+            object.raw_boxes_bytes().map(|bytes| bytes.as_ref()),
+            Some(boxes.as_slice()),
+            "rawBoxes Object の Bytes アクセサーが同じ bytes を返すこと"
+        );
+        assert_eq!(
             object.header_kind(),
             None,
             "rawBoxes Object は moof header を持たないこと"
@@ -926,6 +957,23 @@ fn raw_boxes_roundtrip() -> noprop::TestResult {
         let bytes = object
             .encode()
             .expect("rawBoxes Object の encode は成功すること");
+        let input = Bytes::from(bytes.clone());
+        let input_start = input.as_ptr() as usize;
+        let input_end = input_start + input.len();
+        let decoded_bytes = LocmafObject::decode_bytes(input)
+            .expect("encode した rawBoxes Object を Bytes 入力で decode できること");
+        let raw_boxes = decoded_bytes
+            .raw_boxes_bytes()
+            .expect("decode した rawBoxes Object が boxes を返すこと");
+        assert!(
+            raw_boxes.as_ptr() as usize >= input_start && (raw_boxes.as_ptr() as usize) < input_end,
+            "decode_bytes の rawBoxes が入力の Bytes の範囲を共有すること"
+        );
+        assert_eq!(
+            raw_boxes.as_ref(),
+            boxes.as_slice(),
+            "Bytes 入力の rawBoxes が元の box 列と一致すること"
+        );
         let decoded =
             LocmafObject::decode(&bytes).expect("encode した rawBoxes Object を decode できること");
         assert_eq!(
