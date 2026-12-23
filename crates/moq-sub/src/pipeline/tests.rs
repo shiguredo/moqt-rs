@@ -6574,7 +6574,7 @@ mod locmaf_delivery_tests {
             timestamp: Some(0),
             timescale: Some(1_000_000),
             config: AudioConfigState::None,
-            data: b"audio-before".to_vec(),
+            data: b"audio-before".to_vec().into(),
         });
 
         let (frame_tx, _frame_rx) = std::sync::mpsc::channel();
@@ -6633,7 +6633,7 @@ mod locmaf_delivery_tests {
             timestamp: Some(20_000),
             timescale: Some(1_000_000),
             config: AudioConfigState::None,
-            data: b"audio-after".to_vec(),
+            data: b"audio-after".to_vec().into(),
         });
         recorder.finish().expect("MP4 を finalize できること");
         let samples = read_mp4_samples(&path);
@@ -7897,7 +7897,7 @@ mod cmaf_delivery_tests {
             timestamp: Some(0),
             timescale: Some(1_000_000),
             config: AudioConfigState::None,
-            data: b"audio-before".to_vec(),
+            data: b"audio-before".to_vec().into(),
         });
 
         let (frame_tx, _frame_rx) = std::sync::mpsc::channel();
@@ -8622,7 +8622,7 @@ mod protected_locmaf_tests {
                 timestamp: Some(timestamp),
                 timescale: Some(1_000_000),
                 config: AudioConfigState::None,
-                data: vec![0xAA; 16],
+                data: vec![0xAA; 16].into(),
             });
         }
         recorder.finish().expect("録画を確定できること");

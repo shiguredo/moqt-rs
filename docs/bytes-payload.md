@@ -4,9 +4,9 @@
 
 `moqt-rs` の受信 payload と、LOCMAF / FETCH キャッシュ / 保留バッファが保持する payload を `Bytes` で扱い、payload のコピーと割り当てを減らす。
 `DecodeBuffer` は `BytesMut` を使い、`take` で `split_to` して `Bytes` を返す。`push_bytes` では受信した `Bytes` を所有権ごと保持し、追記が必要な場合だけ `BytesMut` を使う。
-これにより payload の取り出しで `to_vec` によるコピーをしない。録画する小さい音声だけは、長く保持する小さなデータとして独立した `Vec<u8>` へ写す。
+これにより payload の取り出しで `to_vec` によるコピーをしない。
 
-計測は criterion 0.8.2 で行った。CPU は AMD Ryzen 9 9955HX、release ビルドである。受信経路の `push_bytes` の再現用ベンチは `benches/decode_hold_bytes.rs`、`Bytes::to_vec` の比較は `benches/bytes_to_vec.rs` に置く。それ以外の計測は一時ハーネスで行った。
+計測は criterion 0.8.2 で行った。CPU は AMD Ryzen 9 9955HX、release ビルドである。受信経路の `push_bytes` の再現用ベンチは `benches/decode_hold_bytes.rs`、`Bytes::to_vec` の unique / shared 比較は `benches/bytes_to_vec.rs`、実受信経路の音声変換は `benches/decode_audio_convert.rs` に置く。それ以外の計測は一時ハーネスで行った。
 表の判定欄は criterion の統計判定に基づく。同じ判定でも数値の比が大きく見える箇所がある。
 
 ## Vec と Bytes の clone コスト
@@ -41,7 +41,8 @@
 
 確保回数と確保バイト数は、旧経路が全サイズで 2.000 回 / 2 × サイズ、新経路が全サイズで
 1.000 回 / 24 B だった。新経路は確保を大きく減らすが、100 B では時間が悪化し、
-1 KiB では同等だった。小さい音声 payload を録画で保持する場合は `Vec<u8>` にする。
+1 KiB では同等だった。受信した `Bytes` を `Vec` に戻す `to_vec` は `Bytes::clone` より遅いため、
+録画では、単一 Object の小さい音声は `Vec`、複数 Object を共有する音声は `Bytes` を使う。
 4 KiB 以上の映像 payload では時間と確保の両方が改善する。
 
 ### 1 回だけ共有する経路
@@ -58,19 +59,27 @@
 
 確保回数と確保バイト数は、旧経路が 1.000 回 / サイズ、新経路が 1.000 回 / 24 B だった。
 
-1 回の clone でも 100 B は悪化した。そこで `AudioSample::data` を `Vec<u8>` に戻し、
-録画側の `PendingSample` は `FragmentedSampleData` で `Bytes` と `Vec` を持ち分けるようにした。
-音声の録画は `Vec` の clone になり、100 B の回帰を避ける。映像は `Bytes` のままである。
+受信した `Bytes` を `Vec` に戻す `Bytes::to_vec` は、共有状態の `Bytes` では
+`Bytes::clone` より遅い。一方、単独の `Bytes` では小さいサイズで `to_vec` の方が速い。
+criterion で 5 回反復した中央値は次のとおりである。
 
-音声は受信した `Bytes` から `Vec` へ写している。これは bytes.md の「長く保持する小さなデータは
-切り出さず、コピーして独立させる」に従うコピーとして導入したが、`Bytes::to_vec` を直接計測すると
-100 B で 14.8 ns、1 KiB で 65.6 ns、4 KiB で 321.9 ns であり、`Bytes::clone` の
-14.1 ns、17.7 ns、24.9 ns より遅い。`to_vec` は確保も伴う。このため、現在の Vec 例外は
-`to_vec` の直接計測では支持されない。`AudioSample` と `FragmentedSampleData` を `Bytes` に
-戻すかを再検討する。
-`FragmentedSample` の音声経路も `Vec` にした。`FragmentedSampleData` で映像は `Bytes`、
-音声は `Vec` を持ち分ける。`moq-pub` の音声 `BufferedCmafSample` は `EncodedFrame` と共通の
-型で、`deliver_audio_chunk` が `Bytes` を受け取るため `Bytes` のままにする。
+| サイズ | 状態 | `to_vec` | `Bytes::clone` |
+| --- | --- | --- | --- |
+| 100 B | unique | 7.6 ns | 26.4 ns |
+| 100 B | shared | 20.7 ns | 13.2 ns |
+| 1 KiB | unique | 41.4 ns | 26.5 ns |
+| 1 KiB | shared | 45.0 ns | 16.2 ns |
+
+実際の `SubgroupStreamDecoder` を通した計測でも、1 Object/chunk の 100 B は
+`to_vec` が 1 個あたり 49.7 ns、`Bytes::clone` が 76.6 ns だった。8 Object/chunk の 100 B は
+`to_vec` が 62.6 ns、`Bytes::clone` が 47.3 ns だった。1 Object/chunk の小さい音声は
+`to_vec` が速く、複数 Object を共有する音声は `Bytes::clone` が速い。
+
+このため、単一 Object の音声は `AudioSampleData::Vec`、LOCMAF のように複数 Object を
+共有する音声は `AudioSampleData::Bytes` とし、`FragmentedSample` と `PendingSample` は
+`Bytes` を持つ。音声の経路によって `Vec` と `Bytes` を使い分ける。
+`moq-pub` の音声 `BufferedCmafSample` は `EncodedFrame` と共通の型で、
+`deliver_audio_chunk` が `Bytes` を受け取るため `Bytes` のままにする。
 
 ## moq-pub の音声送出
 
@@ -236,7 +245,7 @@ LOCMAF は `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject
 `CachedObject::payload` と `PendingSubgroupBuffer` のチャンクも `Bytes` になり、`MediaCache::insert` と `PendingSubgroupBuffer::push` は受け取った `Bytes` をそのまま保持する。
 `CachedObject::properties_data` は `Vec<u8>` のままである。
 
-`moq-sub` の録画では、`VideoSample` は `Bytes`、`AudioSample` は `Vec<u8>`、`FragmentedSample` は `FragmentedSampleData` で映像を `Bytes`、音声を `Vec<u8>` に持ち分ける。`record_video_object` は受け取った `Bytes` を clone で共有し、`AacDecoder` の `DecodeRequest` も `Bytes` を clone する。
+`moq-sub` の録画では、映像と LOCMAF の音声を `Bytes` で共有し、単一 Object の小さい音声は `Vec` にする。`AudioSampleData` で経路ごとに `Vec` と `Bytes` を使い分ける。`record_video_object` は受け取った `Bytes` を clone で共有し、`AacDecoder` の `DecodeRequest` も `Bytes` を clone する。
 
 `moq-sub` の LOCMAF / CMAF 受信では、`LocmafObject::decode_bytes` と `accept_object_bytes` を追加し、mdat / rawBoxes / genBox の payload を入力の `Bytes` の範囲として共有する。`parse_cmaf_object_bytes` と `demux_chunk` も sample を入力の `Bytes` の範囲として共有する。既存の `decode(&[u8])` は公開 API として残し、`accept_object(&[u8])` はテスト用のラッパーとして残している。
 

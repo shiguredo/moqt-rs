@@ -22,6 +22,10 @@ name = "decode_hold_bytes"
 harness = false
 name = "bytes_to_vec"
 
+[[bench]]
+harness = false
+name = "decode_audio_convert"
+
 [dependencies]
 # COSE の署名 / 検証 (C4M: draft-ietf-moq-c4m-02)。optional feature "aws-lc-rs" で有効にする
 aws-lc-rs = { version = "1.20", optional = true }

@@ -6,11 +6,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 
-const SIZES: [usize; 5] = [100, 1024, 4096, 8192, 20480];
+const SIZES: [usize; 6] = [100, 200, 400, 800, 1024, 4096];
+
+fn unique_bytes(size: usize) -> Bytes {
+    Bytes::from(vec![0xABu8; size])
+}
 
 fn shared_bytes(size: usize) -> Bytes {
-    let data = Bytes::from(vec![0xABu8; size]);
-    // 参照カウントを共有状態にしてから計測する
+    let data = unique_bytes(size);
     let shared = data.clone();
     black_box(data);
     shared
@@ -23,24 +26,31 @@ fn bytes_to_vec(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(5));
 
     for size in SIZES {
-        group.bench_function(format!("to_vec_{size}"), |b| {
+        group.bench_function(format!("unique_to_vec_{size}"), |b| {
+            b.iter_batched(
+                || unique_bytes(size),
+                |bytes| black_box(bytes.to_vec()),
+                BatchSize::SmallInput,
+            );
+        });
+        group.bench_function(format!("unique_clone_{size}"), |b| {
+            b.iter_batched(
+                || unique_bytes(size),
+                |bytes| black_box(bytes.clone()),
+                BatchSize::SmallInput,
+            );
+        });
+        group.bench_function(format!("shared_to_vec_{size}"), |b| {
             b.iter_batched(
                 || shared_bytes(size),
                 |bytes| black_box(bytes.to_vec()),
                 BatchSize::SmallInput,
             );
         });
-        group.bench_function(format!("bytes_clone_{size}"), |b| {
+        group.bench_function(format!("shared_clone_{size}"), |b| {
             b.iter_batched(
                 || shared_bytes(size),
                 |bytes| black_box(bytes.clone()),
-                BatchSize::SmallInput,
-            );
-        });
-        group.bench_function(format!("vec_clone_{size}"), |b| {
-            b.iter_batched(
-                || vec![0xABu8; size],
-                |data| black_box(data.clone()),
                 BatchSize::SmallInput,
             );
         });

@@ -179,9 +179,41 @@ pub(crate) struct AudioSample {
     /// 先頭サンプルに付与される Audio Config の解釈結果
     pub config: AudioConfigState,
     /// エンコード済みペイロード
-    ///
-    /// 小さい音声では `Bytes` の clone より `Vec<u8>` の clone が速いため、`Vec` で保持する。
-    pub data: Vec<u8>,
+    pub data: AudioSampleData,
+}
+
+/// 録画する audio sample の payload
+///
+/// 単一 Object の小さい音声は `to_vec` の方が `Bytes::clone` より速いため `Vec`、
+/// LOCMAF のように複数 Object を共有する音声は `Bytes` を使う。
+#[derive(Debug)]
+pub(crate) enum AudioSampleData {
+    /// 受信した `Bytes` を共有する payload
+    Bytes(Bytes),
+    /// 小さな音声を録画用に独立させた payload
+    Vec(Vec<u8>),
+}
+
+impl AudioSampleData {
+    /// 録画器へ渡す `Bytes` にする
+    pub(crate) fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Vec(bytes) => Bytes::from(bytes),
+        }
+    }
+}
+
+impl From<Bytes> for AudioSampleData {
+    fn from(bytes: Bytes) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl From<Vec<u8>> for AudioSampleData {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Vec(bytes)
+    }
 }
 
 /// 録画する audio サンプルが運ぶ Audio Config の解釈結果
@@ -275,42 +307,9 @@ pub(crate) struct FragmentedSample {
     /// キーフレームかどうか
     pub keyframe: bool,
     /// エンコード済みペイロード (保護された track では暗号化されたまま)
-    pub data: FragmentedSampleData,
+    pub data: Bytes,
     /// CENC の per-sample 暗号化情報 (保護されていない track は `None`)
     pub encryption_info: Option<SampleEncryptionInfo>,
-}
-
-/// fragmented MP4 の sample payload
-///
-/// 映像は大きいので `Bytes` のまま保持し、音声は小さいので `Vec<u8>` で保持する。
-#[derive(Debug, Clone)]
-pub(crate) enum FragmentedSampleData {
-    /// 映像など共有する payload
-    Bytes(Bytes),
-    /// 音声など小さく長く保持する payload
-    Vec(Vec<u8>),
-}
-
-impl FragmentedSampleData {
-    /// 書き出すバイト列を返す
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Bytes(bytes) => bytes,
-            Self::Vec(vec) => vec,
-        }
-    }
-}
-
-impl From<Bytes> for FragmentedSampleData {
-    fn from(bytes: Bytes) -> Self {
-        Self::Bytes(bytes)
-    }
-}
-
-impl From<Vec<u8>> for FragmentedSampleData {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self::Vec(bytes)
-    }
 }
 
 impl FragmentedChunk {
@@ -407,7 +406,7 @@ struct PendingSample {
     /// キーフレームかどうか
     keyframe: bool,
     /// エンコード済みペイロード
-    data: FragmentedSampleData,
+    data: Bytes,
     /// ライタースレッドが受け取った時刻 (後続到着の待ち時間の判定に使う)
     arrived_at: Instant,
 }
@@ -1118,11 +1117,11 @@ fn build_fragmented_samples(
             // composition time offset は 0 でない track を録画対象にしないため常に `None`
             composition_time_offset: None,
             data_offset,
-            data_size: sample.data.as_slice().len(),
+            data_size: sample.data.as_ref().len(),
             encryption_info: sample.encryption_info.clone(),
         });
         data_offset = data_offset
-            .checked_add(sample.data.as_slice().len() as u64)
+            .checked_add(sample.data.as_ref().len() as u64)
             .ok_or_else(|| Error::Other("the fragmented MP4 payload overflows u64".to_string()))?;
     }
     Ok(samples)
@@ -1132,7 +1131,7 @@ fn build_fragmented_samples(
 fn chunk_payload(chunk: &FragmentedChunk) -> Vec<u8> {
     let mut payload = Vec::new();
     for sample in &chunk.samples {
-        payload.extend_from_slice(sample.data.as_slice());
+        payload.extend_from_slice(sample.data.as_ref());
     }
     payload
 }
@@ -1328,12 +1327,7 @@ impl Writer {
                 });
             }
         }
-        self.insert(
-            TrackId::Video,
-            pts_us,
-            sample.keyframe,
-            FragmentedSampleData::Bytes(sample.data),
-        );
+        self.insert(TrackId::Video, pts_us, sample.keyframe, sample.data);
         self.flush_ready(false)
     }
 
@@ -1362,12 +1356,7 @@ impl Writer {
             self.drop_sample(TrackId::Audio, "timestamp is not present");
             return Ok(());
         };
-        self.insert(
-            TrackId::Audio,
-            pts_us,
-            true,
-            FragmentedSampleData::Vec(sample.data),
-        );
+        self.insert(TrackId::Audio, pts_us, true, sample.data.into_bytes());
         self.flush_ready(false)
     }
 
@@ -1383,7 +1372,7 @@ impl Writer {
     }
 
     /// reorder buffer にサンプルを追加する
-    fn insert(&mut self, kind: TrackId, pts_us: u64, keyframe: bool, data: FragmentedSampleData) {
+    fn insert(&mut self, kind: TrackId, pts_us: u64, keyframe: bool, data: Bytes) {
         // 書き出し済みのサンプルが覆う区間に入るサンプルは、トラック内の昇順を保てないため
         // 破棄する。その区間は直前のサンプルの duration が吸収する。
         if let Some(end) = self.track(kind).last_flushed_end_us
@@ -1567,7 +1556,7 @@ impl Writer {
         let duration = u32::try_from(duration_us.min(u64::from(u32::MAX)))
             .expect("duration is clamped to u32::MAX");
         let file = self.file.as_mut().expect("file is opened by ensure_file");
-        let data = sample.data.as_slice();
+        let data = sample.data.as_ref();
         file.write_all(data)
             .map_err(|e| AppendError::Fatal(e.into()))?;
         let mp4_sample = Sample {
@@ -3387,7 +3376,7 @@ mod tests {
                 timestamp: Some(timestamp),
                 timescale: Some(1_000_000),
                 config: AudioConfigState::None,
-                data: vec![0xAA; 16],
+                data: vec![0xAA; 16].into(),
             });
         }
         recorder.finish().expect("MP4 を finalize できること");
@@ -3450,7 +3439,7 @@ mod tests {
                 timestamp: Some(timestamp),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xAA; 16],
+                data: vec![0xAA; 16].into(),
             });
         }
         recorder.finish().expect("MP4 を finalize できること");
@@ -3506,7 +3495,7 @@ mod tests {
                 timestamp: Some(timestamp),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xAA; 16],
+                data: vec![0xAA; 16].into(),
             });
         }
         // キーフレームが届いて映像の録画が始まる
@@ -3523,7 +3512,7 @@ mod tests {
                 timestamp: Some(timestamp),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xBB; 16],
+                data: vec![0xBB; 16].into(),
             });
         }
         recorder.finish().expect("MP4 を finalize できること");
@@ -3633,7 +3622,7 @@ mod tests {
                 timestamp: Some(timestamp),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xAA; 16],
+                data: vec![0xAA; 16].into(),
             });
         }
         recorder.finish().expect("MP4 を finalize できること");
@@ -3688,7 +3677,7 @@ mod tests {
                 } else {
                     AudioConfigState::None
                 },
-                data: vec![0xAA; 16],
+                data: vec![0xAA; 16].into(),
             });
         }
         recorder.finish().expect("MP4 を finalize できること");
@@ -3747,7 +3736,7 @@ mod tests {
                 parse_audio_specific_config(AAC_LC_48K_MONO_ASC)
                     .expect("テストデータの ASC を解析できること"),
             ),
-            data: vec![0xAA; 16],
+            data: vec![0xAA; 16].into(),
         });
         sender.video(VideoSample {
             timestamp: Some(0),
@@ -3761,7 +3750,7 @@ mod tests {
                 timestamp: Some(timestamp),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xBB; 16],
+                data: vec![0xBB; 16].into(),
             });
         }
         recorder.finish().expect("MP4 を finalize できること");
@@ -3819,14 +3808,14 @@ mod tests {
             timestamp: Some(0),
             timescale: Some(48_000),
             config: AudioConfigState::Invalid,
-            data: vec![0xAA; 16],
+            data: vec![0xAA; 16].into(),
         });
         for timestamp in [960u64, 1_920] {
             sender.audio(AudioSample {
                 timestamp: Some(timestamp),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xBB; 16],
+                data: vec![0xBB; 16].into(),
             });
         }
         recorder.finish().expect("MP4 を finalize できること");
@@ -3863,7 +3852,7 @@ mod tests {
                 timestamp: Some(timestamp),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xAA; 16],
+                data: vec![0xAA; 16].into(),
             });
         }
         recorder.finish().expect("finalize に成功すること");
@@ -4089,7 +4078,7 @@ mod tests {
                     timestamp: Some(timestamp),
                     timescale: Some(48_000),
                     config: AudioConfigState::None,
-                    data: vec![0xAA; 4],
+                    data: vec![0xAA; 4].into(),
                 });
             }
             writer.finish().expect("finalize に成功すること");
@@ -4123,7 +4112,7 @@ mod tests {
                     timestamp: Some(timestamp),
                     timescale: Some(1_000_000),
                     config: AudioConfigState::None,
-                    data: vec![0xAA; 4],
+                    data: vec![0xAA; 4].into(),
                 });
             }
             writer.finish().expect("finalize に成功すること");
@@ -4153,7 +4142,7 @@ mod tests {
                     timestamp: Some(timestamp),
                     timescale: Some(48_000),
                     config: AudioConfigState::None,
-                    data: vec![0xAA; 4],
+                    data: vec![0xAA; 4].into(),
                 });
             }
             writer.finish().expect("finalize に成功すること");
@@ -4184,7 +4173,7 @@ mod tests {
                     timestamp: Some(timestamp),
                     timescale: Some(1_000_000),
                     config: AudioConfigState::None,
-                    data: vec![0xAA; 4],
+                    data: vec![0xAA; 4].into(),
                 });
             }
             // 20 ms は書き出し済みのため、10 ms のサンプルは昇順を保てず破棄される
@@ -4192,7 +4181,7 @@ mod tests {
                 timestamp: Some(10_000),
                 timescale: Some(1_000_000),
                 config: AudioConfigState::None,
-                data: vec![0xCC; 4],
+                data: vec![0xCC; 4].into(),
             });
             writer.finish().expect("finalize に成功すること");
         }
@@ -4239,7 +4228,7 @@ mod tests {
                 timestamp: Some(0),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0x00; 4],
+                data: vec![0x00; 4].into(),
             });
             // video のキーフレーム (timescale 90000 の 90000 = 1 秒) が基準になる
             writer.handle_video(VideoSample {
@@ -4255,7 +4244,7 @@ mod tests {
                     timestamp: Some(timestamp),
                     timescale: Some(48_000),
                     config: AudioConfigState::None,
-                    data: vec![0x22; 4],
+                    data: vec![0x22; 4].into(),
                 });
             }
             writer.finish().expect("finalize に成功すること");
@@ -4329,7 +4318,7 @@ mod tests {
                     timestamp: Some(timestamp),
                     timescale: Some(48_000),
                     config: AudioConfigState::None,
-                    data: vec![0x22; 4],
+                    data: vec![0x22; 4].into(),
                 });
             }
             writer.finish().expect("finalize に成功すること");
@@ -4386,7 +4375,7 @@ mod tests {
                     timestamp: Some(timestamp),
                     timescale: None,
                     config: AudioConfigState::None,
-                    data: vec![0x22; 4],
+                    data: vec![0x22; 4].into(),
                 });
             }
             writer.finish().expect("finalize に成功すること");
@@ -4416,20 +4405,20 @@ mod tests {
                 timestamp: Some(0),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xAA; 4],
+                data: vec![0xAA; 4].into(),
             });
             writer.handle_audio(AudioSample {
                 timestamp: Some(960),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xBB; 4],
+                data: vec![0xBB; 4].into(),
             });
             // 書き出し済み終端 (20 ms) と同時刻のサンプルは遅着でも受理される
             writer.handle_audio(AudioSample {
                 timestamp: Some(960),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xCC; 4],
+                data: vec![0xCC; 4].into(),
             });
             writer.finish().expect("finalize に成功すること");
         }
@@ -4482,7 +4471,7 @@ mod tests {
                     input_sample_rate: 48_000,
                     output_gain: 0,
                 }),
-                data: vec![0xAA; 4],
+                data: vec![0xAA; 4].into(),
             });
             writer.handle_video(VideoSample {
                 timestamp: Some(0),
@@ -4495,7 +4484,7 @@ mod tests {
                 timestamp: Some(960),
                 timescale: Some(48_000),
                 config: AudioConfigState::None,
-                data: vec![0xBB; 4],
+                data: vec![0xBB; 4].into(),
             });
             writer.finish().expect("finalize に成功すること");
         }
@@ -4565,7 +4554,7 @@ mod tests {
                     timestamp: Some(timestamp),
                     timescale: Some(48_000),
                     config: AudioConfigState::None,
-                    data: vec![0x22; 4],
+                    data: vec![0x22; 4].into(),
                 });
             }
             writer.finish().expect("finalize に成功すること");
@@ -4613,7 +4602,7 @@ mod tests {
             timestamp: Some(0),
             timescale: Some(1_000_000),
             config: AudioConfigState::None,
-            data: vec![0xAA; 4],
+            data: vec![0xAA; 4].into(),
         });
         let result = writer.finish();
         assert!(
@@ -4634,7 +4623,7 @@ mod tests {
             timestamp: Some(0),
             timescale: Some(1_000_000),
             config: AudioConfigState::None,
-            data: vec![0xAA; 4],
+            data: vec![0xAA; 4].into(),
         });
         // sender を drop せずに finish する
         recorder.finish().expect("finalize に成功すること");
@@ -4720,7 +4709,7 @@ mod tests {
             timestamp: Some(0),
             timescale: Some(1_000_000),
             config: AudioConfigState::None,
-            data: vec![0xBB; 4],
+            data: vec![0xBB; 4].into(),
         });
         recorder.finish().expect("finalize に成功すること");
         assert_eq!(

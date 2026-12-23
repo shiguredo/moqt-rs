@@ -17,7 +17,7 @@
 - `DecodeBuffer`、`SubgroupStreamDecoder::try_read_payload`、`FetchStreamDecoder::try_read_payload`
 - `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject` の payload
 - `CachedObject::payload`、`PendingSubgroupBuffer` のチャンク（`CachedObject::properties_data` は `Vec<u8>`）
-- `moq-sub` の録画 sample（映像は `Bytes`、音声は `Vec`）、`AacDecoder` の要求、LOCMAF / CMAF の受信 sample（映像・音声とも `Bytes`）
+- `moq-sub` の録画 sample（映像は `Bytes`、単一 Object の音声は `Vec`、LOCMAF の共有音声は `Bytes`）、`AacDecoder` の要求、LOCMAF / CMAF の受信 sample（映像・音声とも `Bytes`）
 - `moq-pub` の `EncodedFrame`、`BufferedCmafSample`、`MediaCache` の呼び出し
 - `tokio-moq` の `RecvChunk::Data`（実長ちょうどの割り当て）
 
@@ -194,16 +194,14 @@ properties_bytes の `Bytes::from(Vec<u8>)` 変換も、4 B では 13.5 ns か�
 
 media payload の共有を計測したところ、100 B では `Bytes` の clone が `Vec` の clone より遅く、
 1 KiB では同等、4 KiB 以上では `Bytes` が速かった。このため、録画側の `AudioSample` は
-`Vec<u8>`、`FragmentedSample` は `FragmentedSampleData` で映像を `Bytes`、音声を `Vec<u8>` に
-持ち分け、`PendingSample` は `FragmentedSampleData` を使う。ただし、これは clone の比較であり、
-受信した `Bytes` を `Vec` に戻す `to_vec` の計測ではない。
-
-音声は受信した `Bytes` から `Vec` へ写す。bytes.md の「長く保持する小さなデータは切り出さず、
-コピーして独立させる」に従うコピーとしてこの例外を採用したが、`Bytes::to_vec` を直接計測すると
-100 B で 14.8 ns、1 KiB で 65.6 ns、4 KiB で 321.9 ns であり、`Bytes::clone` の
-14.1 ns、17.7 ns、24.9 ns より遅い。`to_vec` は確保も伴う。このため、現在の Vec 例外は
-直接計測では支持されない。`AudioSample` と `FragmentedSampleData` を `Bytes` に戻すかを
-再検討する。
+単一 Object の音声を `Vec`、複数 Object を共有する LOCMAF 音声を `Bytes` にし、
+`FragmentedSample` と `PendingSample` は `Bytes` を持つ。
+ただし、これは clone の比較であり、受信した `Bytes` を `Vec` に戻す `to_vec` の計測ではない。
+`Bytes::to_vec` を直接 5 回計測した中央値は、unique 100 B で 7.6 ns、`Bytes::clone` が
+26.4 ns、shared 100 B で `to_vec` 20.7 ns、`Bytes::clone` 13.2 ns だった。実受信経路でも
+1 Object/chunk の 100 B は `to_vec` が 49.7 ns、`Bytes::clone` が 76.6 ns、8 Object/chunk の
+100 B は `to_vec` が 62.6 ns、`Bytes::clone` が 47.3 ns だった。単一 Object の小さい音声は
+`Vec`、複数 Object を共有する音声は `Bytes` が速い。
 
 `moq-pub` の音声送出は、`MediaCache` が `Bytes` を受け取るため `Bytes` を維持する。
 音声の送信は `send_audio_object` を通るが、writer が payload を `Vec<u8>` へコピーする。

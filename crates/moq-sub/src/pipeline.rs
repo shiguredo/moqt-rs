@@ -91,9 +91,9 @@ use crate::locmaf::{
     LocmafGroupReceiver, LocmafGroupReceiverSet, LocmafObjectOutcome, LocmafSample, decode_time_us,
 };
 use crate::mp4::{
-    AudioCodecKind, AudioConfigState, AudioSample, AudioSetup, FragmentedSample,
-    FragmentedSampleData, Recorder, RecorderSender, Setup, TrackId, VideoSample, VideoSetup,
-    is_recordable_audio_codec, parse_audio_config,
+    AudioCodecKind, AudioConfigState, AudioSample, AudioSampleData, AudioSetup, FragmentedSample,
+    Recorder, RecorderSender, Setup, TrackId, VideoSample, VideoSetup, is_recordable_audio_codec,
+    parse_audio_config,
 };
 use crate::stream_reader::{self, StreamType};
 

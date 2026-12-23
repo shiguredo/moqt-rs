@@ -1972,11 +1972,7 @@ pub(super) fn record_cmaf_video_samples(
     timescale: u32,
 ) {
     if recorder.is_fragmented() {
-        recorder.fragmented_chunk(
-            TrackId::Video,
-            timescale,
-            fragmented_samples(samples, TrackId::Video),
-        );
+        recorder.fragmented_chunk(TrackId::Video, timescale, fragmented_samples(samples));
         return;
     }
     for sample in samples {
@@ -2003,11 +1999,7 @@ pub(super) fn record_cmaf_audio_samples(
     timescale: u32,
 ) {
     if recorder.is_fragmented() {
-        recorder.fragmented_chunk(
-            TrackId::Audio,
-            timescale,
-            fragmented_samples(samples, TrackId::Audio),
-        );
+        recorder.fragmented_chunk(TrackId::Audio, timescale, fragmented_samples(samples));
         return;
     }
     for sample in samples {
@@ -2017,34 +2009,24 @@ pub(super) fn record_cmaf_audio_samples(
             timescale: Some(1_000_000),
             // CMAF Header の sample entry を録画器が持つため、sample ごとの設定は不要
             config: AudioConfigState::None,
-            // 小さい音声は bytes.md の「長く保持する小さなデータは切り出さず、コピーして独立させる」に
-            // 従い、Bytes の clone より Vec の clone が速いため to_vec で Vec へ写す
-            data: sample.data.to_vec(),
+            data: AudioSampleData::Bytes(sample.data.clone()),
         });
     }
 }
 
 /// cmaf の sample 列を fragmented MP4 用の sample 列へ写す
 ///
-/// `kind` が保存型を決める。映像は `Bytes` を clone して共有し、音声は小さいので
-/// `Vec<u8>` へ写す (100 B の音声では `Bytes` の clone より `Vec` の clone が速い)。
-///
 /// CENC の per-sample 情報は demux した `Sample::encryption_info` をそのまま写す。保護された
 /// track では全 sample が `Some` であり、`cbcs` の full-sample 暗号化 + constant IV では
 /// 全フィールドが空の `Some` になる (draft-einarsson-moq-locmaf-02 §15.8)。
-pub(super) fn fragmented_samples(samples: &[LocmafSample], kind: TrackId) -> Vec<FragmentedSample> {
+pub(super) fn fragmented_samples(samples: &[LocmafSample]) -> Vec<FragmentedSample> {
     samples
         .iter()
         .map(|sample| FragmentedSample {
             timestamp: sample.decode_time,
             duration: sample.duration,
             keyframe: sample.keyframe,
-            data: match kind {
-                TrackId::Video => FragmentedSampleData::Bytes(sample.data.clone()),
-                // 小さい音声は bytes.md の「長く保持する小さなデータは切り出さず、コピーして独立させる」に
-                // 従い、Bytes の clone より Vec の clone が速いため to_vec で Vec へ写す
-                TrackId::Audio => FragmentedSampleData::Vec(sample.data.to_vec()),
-            },
+            data: sample.data.clone(),
             encryption_info: sample.encryption_info.clone(),
         })
         .collect()
@@ -2235,9 +2217,7 @@ pub(super) fn record_audio_object(
         timestamp,
         timescale,
         config: parse_audio_config(codec, audio_config),
-        // 小さい音声は bytes.md の「長く保持する小さなデータは切り出さず、コピーして独立させる」に
-        // 従い、Bytes の clone より Vec の clone が速いため to_vec で Vec へ写す
-        data: payload.to_vec(),
+        data: AudioSampleData::Vec(payload.to_vec()),
     });
 }
 
