@@ -58,7 +58,7 @@ pub(super) async fn send_sap_timeline_object(
     };
     let records = [record];
     let timeline = MsfEventTimeline::try_from(records.as_slice())?;
-    let payload = Bytes::from(encode_event_timeline(&timeline, MsfCompression::None)?);
+    let payload = encode_event_timeline(&timeline, MsfCompression::None)?;
     let properties = LocProperties::new();
 
     if location.object_id == 0 {
@@ -150,7 +150,7 @@ pub(super) async fn send_sap_timeline_object(
             context.namespace,
             SAP_TIMELINE_TRACK_NAME.as_bytes(),
             location,
-            payload.clone(),
+            Bytes::copy_from_slice(&payload),
         );
     }
 

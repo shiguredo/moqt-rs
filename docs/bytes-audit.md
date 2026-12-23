@@ -8,7 +8,7 @@
 
 - 共有・保持する不変のバイト列は `Bytes` にする。
 - 構築・変更する作業バッファは `Vec<u8>` または `BytesMut` にする。
-- wire エンコードの出力は `Vec<u8>` のままにし、送信 API も `Vec<u8>` を受け取る。受信境界で `Bytes` にする (QUIC / WebTransport は容量が実長と一致すれば `Bytes::from`、異なれば `Bytes::copy_from_slice`。QMux / Prefetched は `Bytes::copy_from_slice`)。
+- wire エンコードの出力は `Vec<u8>` のままにし、送信 API も `Vec<u8>` を受け取る。受信境界で `Bytes` にする (QUIC / WebTransport は容量が実長と一致すれば `Bytes::from`、異なれば `shrink_to_fit` で実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice`。QMux / Prefetched は `Bytes::copy_from_slice`)。
 - 小さなメタデータは、共有頻度とサイズを計測してから判断する。`Bytes::clone` は 1 KiB 付近では `Vec<u8>::clone` より遅い。
 - transport や暗号処理の API が `Vec<u8>` を要求する場合は、境界で変換する。型の統一のために内側の API まで変えない。
 
@@ -195,16 +195,20 @@ properties_bytes の `Bytes::from(Vec<u8>)` 変換も、4 B では 13.5 ns か�
 media payload の共有を計測したところ、100 B では `Bytes` の clone が `Vec` の clone より遅く、
 1 KiB では同等、4 KiB 以上では `Bytes` が速かった。このため、録画側の `AudioSample` は
 `Vec<u8>`、`FragmentedSample` は `FragmentedSampleData` で映像を `Bytes`、音声を `Vec<u8>` に
-持ち分け、`PendingSample` は `FragmentedSampleData` を使う。
+持ち分け、`PendingSample` は `FragmentedSampleData` を使う。ただし、これは clone の比較であり、
+受信した `Bytes` を `Vec` に戻す `to_vec` の計測ではない。
 
-音声は受信した `Bytes` から `Vec` へ写す。bytes.md の「受け取った `Bytes` を `to_vec()` で
-`Vec<u8>` に戻さない」と衝突するが、小さい音声を `Vec` とする使い分けと 100 B の計測結果から、
-この例外を採用する。
+音声は受信した `Bytes` から `Vec` へ写す。bytes.md の「長く保持する小さなデータは切り出さず、
+コピーして独立させる」に従うコピーとしてこの例外を採用したが、`Bytes::to_vec` を直接計測すると
+100 B で 14.8 ns、1 KiB で 65.6 ns、4 KiB で 321.9 ns であり、`Bytes::clone` の
+14.1 ns、17.7 ns、24.9 ns より遅い。`to_vec` は確保も伴う。このため、現在の Vec 例外は
+直接計測では支持されない。`AudioSample` と `FragmentedSampleData` を `Bytes` に戻すかを
+再検討する。
 
-`moq-pub` の音声送出と SAP timeline は、`MediaCache` が `Bytes` を受け取るため
-`Bytes` を維持する。音声の送信は `send_audio_object` を通るが、writer が payload を
-`Vec<u8>` へコピーする。SAP timeline の購読者への送信も writer が `Vec` へコピーし、
-`Bytes` を共有するのは `MediaCache` だけである。経路全体の時間計測は未実施である。
+`moq-pub` の音声送出は、`MediaCache` が `Bytes` を受け取るため `Bytes` を維持する。
+音声の送信は `send_audio_object` を通るが、writer が payload を `Vec<u8>` へコピーする。
+SAP timeline は小さい metadata なので `Vec` で組み立て、writer と購読者へ `Vec` で渡し、
+`MediaCache` への挿入時だけ `Bytes` に写す。経路全体の時間計測は未実施である。
 
 `DecodeBuffer` は、小さい payload を独立コピーする 1 KiB / 4 KiB のしきい値を計測したが、
 `push_bytes` 経路の小サイズや `push` 経路の 4 KiB drop が悪化したため採用しなかった。

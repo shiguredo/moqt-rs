@@ -42,7 +42,7 @@
 - `moq-sub`、`moq-pub`、tests、PBT、fuzz がコンパイルしてテストに通ること。
 - `moq-sub` の録画は映像を `Bytes`、小さい音声を `Vec<u8>` として扱い、AAC デコードと LOCMAF / CMAF の stream 受信は受信した `Bytes` の範囲をコピーせずに共有すること。CMAF 音声の datagram 互換経路は datagram API が `&[u8]` を返すため copy する既知の例外とする。
 - `moq-pub` の `MediaCache` への挿入境界で payload を `Bytes::copy_from_slice` しないこと。LOC packaging では `EncodedFrame::data` を clone で共有すること。
-- `tokio-moq` の `SendStream::send` は `Vec<u8>` のまま、`RecvChunk::Data` が実長ちょうどの `Bytes` を返すこと。`tobi-quic` の `Vec<u8>` 境界では容量が実長と一致する場合は `Bytes::from`、異なる場合は `Bytes::copy_from_slice` で `Bytes` にすること。
+- `tokio-moq` の `SendStream::send` は `Vec<u8>` のまま、`RecvChunk::Data` が実長ちょうどの `Bytes` を返すこと。`tobi-quic` の `Vec<u8>` 境界では容量が実長と一致する場合は `Bytes::from`、異なる場合は `shrink_to_fit` で実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice` で `Bytes` にすること。
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`no_std` のビルドが通ること。
 - `cargo check --manifest-path fuzz/Cargo.toml --bins` が通ること。
 - 変更前後のコピー回数または criterion による計測結果を `docs/` に残すこと。

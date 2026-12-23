@@ -37,8 +37,16 @@ pub enum RecvChunk {
 ///
 /// QUIC の受信バッファは 64 KiB を確保して `truncate` するため、`Vec` の容量が
 /// 実長より大きいまま `Bytes::from` すると、小さい受信でも 64 KiB の割り当てが残る。
-/// 容量が実長と一致する場合はその割り当てを引き継ぎ、異なる場合は実長ちょうどへ写す。
+/// 余剰容量がある場合は `shrink_to_fit` で実長へ寄せ、縮まない場合だけ実長へ写す。
+fn shrink_receive_vec(mut data: Vec<u8>) -> Vec<u8> {
+    if data.capacity() != data.len() {
+        data.shrink_to_fit();
+    }
+    data
+}
+
 fn bytes_from_receive_vec(data: Vec<u8>) -> Bytes {
+    let data = shrink_receive_vec(data);
     if data.capacity() == data.len() {
         Bytes::from(data)
     } else {
@@ -997,18 +1005,18 @@ mod tests {
         );
     }
 
-    /// 余剰容量を持つ受信 `Vec` は、実長ちょうどの `Bytes` へ写すこと
+    /// 余剰容量を持つ受信 `Vec` は、実長ちょうどへ縮めること
     #[test]
-    fn receive_vec_with_extra_capacity_is_copied_to_exact_bytes() {
+    fn receive_vec_with_extra_capacity_is_shrunk_to_exact_length() {
         let mut data = Vec::with_capacity(crate::qmux::READ_BUFFER_SIZE);
         data.extend_from_slice(&[1u8, 2, 3]);
-        let pointer = data.as_ptr();
-        let bytes = bytes_from_receive_vec(data);
-        assert_eq!(&bytes[..], &[1, 2, 3], "受信データが保たれること");
-        assert_ne!(
-            bytes.as_ptr(),
-            pointer,
-            "余剰容量を残さないよう、実長ちょうどの割り当てへ写すこと"
+        let data = shrink_receive_vec(data);
+        assert_eq!(
+            data.capacity(),
+            data.len(),
+            "余剰容量を残さず実長へ縮めること"
         );
+        let bytes = Bytes::from(data);
+        assert_eq!(&bytes[..], &[1, 2, 3], "受信データが保たれること");
     }
 }

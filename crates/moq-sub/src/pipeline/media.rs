@@ -2017,7 +2017,8 @@ pub(super) fn record_cmaf_audio_samples(
             timescale: Some(1_000_000),
             // CMAF Header の sample entry を録画器が持つため、sample ごとの設定は不要
             config: AudioConfigState::None,
-            // 小さい音声は Bytes の clone より Vec の clone が速いため、録画用に to_vec で Vec へ写す
+            // 小さい音声は bytes.md の「長く保持する小さなデータは切り出さず、コピーして独立させる」に
+            // 従い、Bytes の clone より Vec の clone が速いため to_vec で Vec へ写す
             data: sample.data.to_vec(),
         });
     }
@@ -2040,7 +2041,8 @@ pub(super) fn fragmented_samples(samples: &[LocmafSample], kind: TrackId) -> Vec
             keyframe: sample.keyframe,
             data: match kind {
                 TrackId::Video => FragmentedSampleData::Bytes(sample.data.clone()),
-                // 小さい音声は Bytes の clone より Vec の clone が速いため、録画用に to_vec で Vec へ写す
+                // 小さい音声は bytes.md の「長く保持する小さなデータは切り出さず、コピーして独立させる」に
+                // 従い、Bytes の clone より Vec の clone が速いため to_vec で Vec へ写す
                 TrackId::Audio => FragmentedSampleData::Vec(sample.data.to_vec()),
             },
             encryption_info: sample.encryption_info.clone(),
@@ -2233,7 +2235,8 @@ pub(super) fn record_audio_object(
         timestamp,
         timescale,
         config: parse_audio_config(codec, audio_config),
-        // 小さい音声は Bytes の clone より Vec の clone が速いため、録画用に to_vec で Vec へ写す
+        // 小さい音声は bytes.md の「長く保持する小さなデータは切り出さず、コピーして独立させる」に
+        // 従い、Bytes の clone より Vec の clone が速いため to_vec で Vec へ写す
         data: payload.to_vec(),
     });
 }

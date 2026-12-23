@@ -47,7 +47,7 @@ impl DecodeBuffer {
         if data.is_empty() {
             return;
         }
-        self.materialize_held(data.len());
+        self.materialize_held();
         self.buf.extend_from_slice(data);
     }
 
@@ -64,16 +64,16 @@ impl DecodeBuffer {
             self.held = Some(data);
             return;
         }
-        self.materialize_held(data.len());
+        self.materialize_held();
         self.buf.extend_from_slice(&data);
     }
 
     /// 保持している入力を、追記できる `BytesMut` へ移す
     ///
-    /// 共有中の入力を `BytesMut::from` で移すと、長さちょうどの割り当てへコピーした後に
-    /// `extend_from_slice` で再確保される場合がある。共有中の場合は追記分を含めた容量を
-    /// 一度だけ確保し、共有が解けている場合は既存の割り当てを再利用する。
-    fn materialize_held(&mut self, additional: usize) {
+    /// 共有が解けている場合は既存の割り当てを再利用する。共有中の入力は
+    /// `BytesMut::from` で実長へ写し、その後の追記で再確保される場合がある。
+    /// 入力由来の長さで事前確保はしない (bytes.md の受信バッファの規則)。
+    fn materialize_held(&mut self) {
         let Some(bytes) = self.held.take() else {
             return;
         };
@@ -82,14 +82,10 @@ impl DecodeBuffer {
             "held input and append buffer must not coexist"
         );
         self.buf = match bytes.try_into_mut() {
-            Ok(mut buf) => {
-                buf.reserve(additional);
-                buf
-            }
+            Ok(buf) => buf,
             Err(bytes) => {
-                let mut buf = BytesMut::with_capacity(bytes.len().saturating_add(additional));
-                buf.extend_from_slice(&bytes);
-                buf
+                // 入力由来の長さで事前確保しない (bytes.md の受信バッファの規則)
+                BytesMut::from(bytes)
             }
         };
     }
