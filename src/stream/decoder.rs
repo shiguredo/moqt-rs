@@ -99,8 +99,8 @@ enum SubgroupDecoderState {
 pub struct SubgroupStreamDecoder {
     /// 受信済みで未デコードのバイト列
     ///
-    /// オブジェクトごとに残りを詰め直すと二乗のコピーになるため、`BytesMut` の先頭を
-    /// `advance` / `split_to` で進める。
+    /// オブジェクトごとに残りを詰め直すと二乗のコピーになるため、`DecodeBuffer` の
+    /// 先頭を `advance` / `split_to` で進める。
     buffer: DecodeBuffer,
     state: SubgroupDecoderState,
     /// SubgroupHeader の has_properties フラグ
@@ -637,7 +637,7 @@ const FETCH_GROUP_ORDER_DESCENDING: u8 = 0x02;
 /// }
 /// ```
 pub struct FetchStreamDecoder {
-    /// 受信済みで未デコードのバイト列 (`BytesMut` の先頭を `advance` で進める)
+    /// 受信済みで未デコードのバイト列 (`DecodeBuffer` の先頭を `advance` で進める)
     buffer: DecodeBuffer,
     state: FetchDecoderState,
     /// FETCH response の Group 順序 (draft-ietf-moq-transport-23 §3.2.1 (Fetch Object Delivery) / §9.19.8 (GROUP ORDER Parameter))

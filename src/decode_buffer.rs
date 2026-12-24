@@ -15,27 +15,23 @@
 //! 共有する契約とし、長く保持する呼び出し側が独立させる。
 
 use bytes::{Buf, Bytes, BytesMut};
+use core::mem;
 
 /// インクリメンタルデコーダ用の受信バッファ
 ///
 /// 受信した `Bytes` を所有権ごと保持するか、`BytesMut` に追記して保持する。
 #[derive(Debug, Clone)]
-pub(crate) struct DecodeBuffer {
+pub(crate) enum DecodeBuffer {
     /// 受信入力を所有権ごと保持している状態
-    ///
-    /// `Some` のとき `buf` は空である。
-    held: Option<Bytes>,
+    Held(Bytes),
     /// 追記が必要になった受信バッファ
-    buf: BytesMut,
+    Buf(BytesMut),
 }
 
 impl DecodeBuffer {
     /// 空のバッファを作成する
     pub(crate) fn new() -> Self {
-        Self {
-            held: None,
-            buf: BytesMut::new(),
-        }
+        Self::Buf(BytesMut::new())
     }
 
     /// 受信データを末尾に追加する
@@ -47,68 +43,69 @@ impl DecodeBuffer {
         if data.is_empty() {
             return;
         }
-        self.materialize_held();
-        self.buf.extend_from_slice(data);
+        match self {
+            Self::Buf(buf) => buf.extend_from_slice(data),
+            Self::Held(_) => {
+                let current = mem::replace(self, Self::Buf(BytesMut::new()));
+                if let Self::Held(bytes) = current {
+                    let mut buf = BytesMut::from(bytes);
+                    buf.extend_from_slice(data);
+                    *self = Self::Buf(buf);
+                }
+            }
+        }
     }
 
     /// 受信した `Bytes` を末尾に追加する
     ///
     /// バッファが空の場合は入力を所有権ごと保持し、payload を切り出すときに
-    /// データをコピーしない。未処理のデータが残っている場合は `BytesMut` に
-    /// 追記するため、その時点で 1 回コピーする。
+    /// データをコピーしない。未処理のデータが残っている場合や保持中の入力がある
+    /// 場合は `BytesMut` へ移して追記する。共有中の入力を移すときは新しい割り当て
+    /// へ写し、容量が足りなければ追記でも再確保する。
     pub(crate) fn push_bytes(&mut self, data: Bytes) {
         if data.is_empty() {
             return;
         }
-        if self.held.is_none() && self.buf.is_empty() {
-            self.held = Some(data);
+        if matches!(self, Self::Buf(buf) if buf.is_empty()) {
+            // 空の追記バッファは捨て、入力を所有権ごと保持する
+            *self = Self::Held(data);
             return;
         }
-        self.materialize_held();
-        self.buf.extend_from_slice(&data);
-    }
-
-    /// 保持している入力を、追記できる `BytesMut` へ移す
-    ///
-    /// 共有が解けている場合は既存の割り当てを再利用する。共有中の入力は
-    /// `BytesMut::from` で実長へ写し、その後の追記で再確保される場合がある。
-    /// 入力由来の長さで事前確保はしない (bytes.md の受信バッファの規則)。
-    fn materialize_held(&mut self) {
-        let Some(bytes) = self.held.take() else {
-            return;
-        };
-        debug_assert!(
-            self.buf.is_empty(),
-            "held input and append buffer must not coexist"
-        );
-        self.buf = match bytes.try_into_mut() {
-            Ok(buf) => buf,
-            Err(bytes) => {
-                // 入力由来の長さで事前確保しない (bytes.md の受信バッファの規則)
-                BytesMut::from(bytes)
+        match self {
+            Self::Buf(buf) => buf.extend_from_slice(&data),
+            Self::Held(_) => {
+                let current = mem::replace(self, Self::Buf(BytesMut::new()));
+                if let Self::Held(existing) = current {
+                    let mut buf = BytesMut::from(existing);
+                    buf.extend_from_slice(&data);
+                    *self = Self::Buf(buf);
+                }
             }
-        };
+        }
     }
 
     /// 未消費のバイト列を返す
     pub(crate) fn available(&self) -> &[u8] {
-        match &self.held {
-            Some(bytes) => bytes.as_ref(),
-            None => self.buf.as_ref(),
+        match self {
+            Self::Held(bytes) => bytes.as_ref(),
+            Self::Buf(buf) => buf.as_ref(),
         }
     }
 
     /// 未消費のバイト数を返す
     pub(crate) fn len(&self) -> usize {
-        match &self.held {
-            Some(bytes) => bytes.len(),
-            None => self.buf.len(),
+        match self {
+            Self::Held(bytes) => bytes.len(),
+            Self::Buf(buf) => buf.len(),
         }
     }
 
     /// 未消費のバイト列が空かを返す
     pub(crate) fn is_empty(&self) -> bool {
-        self.held.is_none() && self.buf.is_empty()
+        match self {
+            Self::Held(_) => false,
+            Self::Buf(buf) => buf.is_empty(),
+        }
     }
 
     /// 先頭 `n` バイトを消費済みにする
@@ -116,18 +113,16 @@ impl DecodeBuffer {
     /// 呼び出し側は `n <= self.len()` を保証すること。先頭を `n` バイト進める。
     pub(crate) fn advance(&mut self, n: usize) {
         debug_assert!(n <= self.len(), "advance beyond buffered bytes");
-        let clear = match &mut self.held {
-            Some(bytes) => {
+        match self {
+            Self::Held(bytes) => {
                 bytes.advance(n);
-                bytes.is_empty()
+                if bytes.is_empty() {
+                    *self = Self::Buf(BytesMut::new());
+                }
             }
-            None => {
-                self.buf.advance(n);
-                false
+            Self::Buf(buf) => {
+                buf.advance(n);
             }
-        };
-        if clear {
-            self.held = None;
         }
     }
 
@@ -142,17 +137,17 @@ impl DecodeBuffer {
         if n > self.len() {
             return None;
         }
-        let (bytes, clear) = match &mut self.held {
-            Some(bytes) => {
+        match self {
+            Self::Held(bytes) => {
                 let taken = bytes.split_to(n);
-                (taken, bytes.is_empty())
+                let empty = bytes.is_empty();
+                if empty {
+                    *self = Self::Buf(BytesMut::new());
+                }
+                Some(taken)
             }
-            None => (self.buf.split_to(n).freeze(), false),
-        };
-        if clear {
-            self.held = None;
+            Self::Buf(buf) => Some(buf.split_to(n).freeze()),
         }
-        Some(bytes)
     }
 }
 
@@ -202,6 +197,20 @@ mod tests {
         assert_eq!(buffer.available(), &[9]);
     }
 
+    /// 追記バッファを消費し切った後に `Bytes` を渡すと、追記バッファの割り当てを残さないこと
+    #[test]
+    fn push_bytes_after_full_consume_drops_append_buffer() {
+        let mut buffer = DecodeBuffer::new();
+        buffer.push(&[1, 2, 3]);
+        buffer.advance(3);
+        assert!(matches!(buffer, DecodeBuffer::Buf(_)));
+        let input = Bytes::from(vec![4u8, 5]);
+        let ptr = input.as_ptr();
+        buffer.push_bytes(input);
+        assert!(matches!(buffer, DecodeBuffer::Held(_)));
+        assert_eq!(buffer.available().as_ptr(), ptr);
+    }
+
     /// 一部を消費した後に push しても、未消費のバイト列が保たれること
     #[test]
     fn push_after_partial_consume_keeps_remaining() {
@@ -241,6 +250,7 @@ mod tests {
         let input_ptr = input.as_ref().as_ptr();
         let mut buffer = DecodeBuffer::new();
         buffer.push_bytes(input);
+        assert!(matches!(buffer, DecodeBuffer::Held(_)));
         assert_eq!(buffer.available().as_ptr(), input_ptr);
         let taken = buffer.take(2).expect("take できること");
         assert_eq!(taken.as_ref().as_ptr(), input_ptr);
@@ -287,13 +297,33 @@ mod tests {
     #[test]
     fn push_bytes_after_take_materializes_shared_input() {
         let input = Bytes::from(vec![1u8, 2, 3, 4]);
+        let input_start = input.as_ptr() as usize;
+        let input_end = input_start + input.len();
         let _keep_shared = input.clone();
         let mut buffer = DecodeBuffer::new();
         buffer.push_bytes(input);
         let taken = buffer.take(2).expect("take できること");
         assert_eq!(&taken[..], &[1, 2]);
         buffer.push_bytes(Bytes::from(vec![5u8, 6]));
-        assert_eq!(buffer.available(), &[3, 4, 5, 6]);
+        let available = buffer.available();
+        assert_eq!(available, &[3, 4, 5, 6]);
+        let start = available.as_ptr() as usize;
+        assert!(
+            start < input_start || start >= input_end,
+            "共有中の入力は写して独立させること"
+        );
+    }
+
+    /// `push` で積んだバッファから `take` で切り出しても、割り当てを共有すること
+    #[test]
+    fn take_from_append_buffer_shares_allocation() {
+        let mut buffer = DecodeBuffer::new();
+        buffer.push(&[1, 2, 3, 4]);
+        let start = buffer.available().as_ptr() as usize;
+        let taken = buffer.take(2).expect("take できること");
+        assert_eq!(taken.as_ref().as_ptr() as usize, start);
+        assert_eq!(&taken[..], &[1, 2]);
+        assert_eq!(buffer.available(), &[3, 4]);
     }
 
     /// 共有されていない `Bytes` の残りへ追記すると、既存の割り当てを再利用すること

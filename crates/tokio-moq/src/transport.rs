@@ -1005,18 +1005,25 @@ mod tests {
         );
     }
 
-    /// 余剰容量を持つ受信 `Vec` は、実長ちょうどへ縮めること
+    /// 余剰容量を持つ受信 `Vec` は、実長へ寄せて `Bytes` にすること
     #[test]
-    fn receive_vec_with_extra_capacity_is_shrunk_to_exact_length() {
+    fn receive_vec_with_extra_capacity_is_converted_to_exact_bytes() {
         let mut data = Vec::with_capacity(crate::qmux::READ_BUFFER_SIZE);
         data.extend_from_slice(&[1u8, 2, 3]);
-        let data = shrink_receive_vec(data);
-        assert_eq!(
-            data.capacity(),
-            data.len(),
-            "余剰容量を残さず実長へ縮めること"
-        );
-        let bytes = Bytes::from(data);
+        let bytes = bytes_from_receive_vec(data);
         assert_eq!(&bytes[..], &[1, 2, 3], "受信データが保たれること");
+        assert_eq!(bytes.len(), 3, "実長の Bytes を返すこと");
+
+        // shrink_to_fit は allocator が縮めない場合がある。その場合も
+        // bytes_from_receive_vec が実長へ写すので、容量は元の容量を超えない。
+        let mut data = Vec::with_capacity(crate::qmux::READ_BUFFER_SIZE);
+        data.extend_from_slice(&[1u8, 2, 3]);
+        let original_capacity = data.capacity();
+        let data = shrink_receive_vec(data);
+        assert_eq!(&data[..], &[1, 2, 3], "受信データが保たれること");
+        assert!(
+            data.capacity() >= data.len() && data.capacity() <= original_capacity,
+            "余剰容量を元の容量より大きくしないこと"
+        );
     }
 }

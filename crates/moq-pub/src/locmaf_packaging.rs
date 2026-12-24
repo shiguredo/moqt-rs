@@ -172,6 +172,22 @@ mod tests {
         assert_eq!(second.sequence_number, 2);
     }
 
+    /// 受け取った `Bytes` をコピーせずに `mdat_payload` へ移すこと
+    #[test]
+    fn write_moves_bytes_payload() {
+        let mut writer = LocmafWriter::new();
+        let payload = Bytes::from_static(b"payload");
+        let ptr = payload.as_ptr();
+        let chunk = writer
+            .write(payload, 3_000, true, 90_000, None)
+            .expect("LOCMAF chunk を組み立てられること");
+        assert_eq!(
+            chunk.mdat_payload.as_ptr(),
+            ptr,
+            "Bytes の割り当てをコピーせずに mdat_payload へ移すこと"
+        );
+    }
+
     /// full-sample の cenc を組み立てられること
     #[test]
     fn builds_full_sample_cenc() {

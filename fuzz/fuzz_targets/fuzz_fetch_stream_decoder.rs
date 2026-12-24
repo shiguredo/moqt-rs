@@ -1,6 +1,7 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
+use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use shiguredo_moqt::{stream::decoder::DecodedFetchEntry, stream::decoder::FetchStreamDecoder};
 
@@ -10,20 +11,27 @@ struct Input {
     chunks: Vec<Vec<u8>>,
 }
 
-fuzz_target!(|input: Input| {
-    // 0x01 は昇順、0x02 は降順
-    let group_order = if input.group_order_ascending {
-        0x01
-    } else {
-        0x02
-    };
+/// チャンクをどちらの API でデコーダへ渡すか
+#[derive(Clone, Copy)]
+enum PushMode {
+    /// スライスを受け取る `push`
+    Slice,
+    /// `Bytes` を受け取る `push_bytes`
+    Bytes,
+}
+
+/// 任意入力のチャンク列を指定した API でデコードする
+fn run(group_order: u8, chunks: &[Vec<u8>], mode: PushMode) {
     let mut decoder = FetchStreamDecoder::new_with_group_order(group_order)
         .expect("group_order は 0x01 または 0x02 のみを渡す");
     let mut header_decoded = false;
     let mut awaiting_payload = false;
 
-    for chunk in &input.chunks {
-        decoder.push(chunk);
+    for chunk in chunks {
+        match mode {
+            PushMode::Slice => decoder.push(chunk),
+            PushMode::Bytes => decoder.push_bytes(Bytes::from(chunk.clone())),
+        }
 
         if !header_decoded {
             match decoder.try_decode_header() {
@@ -66,4 +74,15 @@ fuzz_target!(|input: Input| {
     }
 
     let _ = decoder.finish();
+}
+
+fuzz_target!(|input: Input| {
+    // 0x01 は昇順、0x02 は降順
+    let group_order = if input.group_order_ascending {
+        0x01
+    } else {
+        0x02
+    };
+    run(group_order, &input.chunks, PushMode::Slice);
+    run(group_order, &input.chunks, PushMode::Bytes);
 });

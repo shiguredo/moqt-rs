@@ -1780,7 +1780,7 @@ pub(super) async fn run_side_session(
                                     location,
                                 );
                                 if !delivery
-                                    .deliver_slice(
+                                    .deliver(
                                         Some(location),
                                         datagram.properties_data.as_deref(),
                                         payload,

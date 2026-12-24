@@ -1,4 +1,7 @@
 //! 実受信経路で `to_vec` と `Bytes::clone` を比較する。
+//!
+//! 入力は `RecvChunk::Data` と同じく `Bytes` として setup で作り、計測区間に
+//! `Vec<u8>` から `Bytes` への変換を含めない。payload の保持と drop は計測区間に含む。
 
 use std::hint::black_box;
 use std::time::Duration;
@@ -23,7 +26,7 @@ fn header() -> SubgroupHeader {
     }
 }
 
-fn build_chunks(payload_size: usize, objects_per_chunk: usize) -> Vec<Vec<u8>> {
+fn build_chunks(payload_size: usize, objects_per_chunk: usize) -> Vec<Bytes> {
     let mut chunks = Vec::new();
     let mut first = true;
     for _ in 0..32 {
@@ -43,19 +46,19 @@ fn build_chunks(payload_size: usize, objects_per_chunk: usize) -> Vec<Vec<u8>> {
                 .expect("encode object");
             chunk.extend(std::iter::repeat_n(0xABu8, payload_size));
         }
-        chunks.push(chunk);
+        chunks.push(Bytes::from(chunk));
     }
     chunks
 }
 
-fn decode_chunks(chunks: Vec<Vec<u8>>, to_vec: bool) {
+fn decode_chunks(chunks: Vec<Bytes>, to_vec: bool) {
     let mut decoder = SubgroupStreamDecoder::new();
     let mut header_decoded = false;
     let mut awaiting_payload = false;
     let mut held_vec = Vec::new();
     let mut held_bytes = Vec::new();
     for chunk in chunks {
-        decoder.push_bytes(Bytes::from(chunk));
+        decoder.push_bytes(chunk);
         if !header_decoded {
             header_decoded = decoder
                 .try_decode_header()

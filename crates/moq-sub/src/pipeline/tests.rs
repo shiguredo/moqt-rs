@@ -3012,7 +3012,7 @@ async fn audio_datagram_object_is_decoded_into_a_frame() {
         AudioDecoder::build("opus", 48_000, 1).expect("Opus デコーダを生成できること");
 
     let deliver = delivery
-        .deliver_slice(
+        .deliver(
             Some(Location {
                 group_id: datagram.group_id,
                 object_id: datagram.object_id,
@@ -3252,7 +3252,7 @@ async fn audio_delivery_requests_session_termination_on_malformed_loc_properties
 
     // Properties Length の宣言に対して実データが足りない壊れたバイト列
     let deliver = delivery
-        .deliver(
+        .deliver_bytes(
             Some(loc(1, 0)),
             Some(&[0xFF, 0xFF, 0xFF]),
             &bytes(b"payload"),
@@ -3322,7 +3322,7 @@ async fn audio_delivery_does_not_request_session_termination_on_malformed_track(
     // TIMESTAMP (0x10) を 2 インスタンス持つ Object Properties
     let properties = duplicate_loc_properties(0x10, &[1_000, 2_000]);
     let deliver = delivery
-        .deliver(Some(loc(1, 0)), Some(&properties), &bytes(b"payload"), None)
+        .deliver_bytes(Some(loc(1, 0)), Some(&properties), &bytes(b"payload"), None)
         .await;
 
     assert!(
@@ -3364,7 +3364,7 @@ async fn audio_delivery_accepts_unknown_duplicate_loc_properties() {
     // 未知 ID (0x1000) を同値・異値で 2 インスタンス持つ Object Properties
     let properties = duplicate_loc_properties(0x1000, &[1, 2]);
     let deliver = delivery
-        .deliver(Some(loc(1, 0)), Some(&properties), &bytes(b"payload"), None)
+        .deliver_bytes(Some(loc(1, 0)), Some(&properties), &bytes(b"payload"), None)
         .await;
 
     assert!(deliver, "未知 ID の重複は配送を妨げないこと");
@@ -3513,7 +3513,7 @@ async fn audio_delivery_records_a_datagram_audio_object() {
         .encode()
         .expect("LOC プロパティを encode できること");
     let deliver = delivery
-        .deliver_slice(Some(loc(0, 0)), Some(&properties_bytes), &packet, None)
+        .deliver(Some(loc(0, 0)), Some(&properties_bytes), &packet, None)
         .await;
     assert!(deliver, "録画のみの経路でも配送を継続すること");
     recorder.finish().expect("MP4 を finalize できること");
@@ -3577,7 +3577,7 @@ async fn deliver_audio_at(
         .encode()
         .expect("LOC プロパティを encode できること");
     delivery
-        .deliver(
+        .deliver_bytes(
             location,
             Some(&properties_bytes),
             &bytes(payload),
@@ -3930,7 +3930,7 @@ async fn audio_delivery_preserves_a_backward_wall_clock_step_in_location_order()
             .expect("LOC プロパティを encode できること");
         assert!(
             delivery
-                .deliver(
+                .deliver_bytes(
                     Some(position),
                     Some(&properties),
                     &bytes(&packet),
@@ -4180,7 +4180,7 @@ async fn audio_delivery_passes_the_input_lag_to_the_catch_up() {
         .expect("LOC プロパティを encode できること");
     assert!(
         delivery
-            .deliver(
+            .deliver_bytes(
                 None,
                 Some(&properties_bytes),
                 &bytes(&packet),
@@ -4220,7 +4220,7 @@ async fn audio_delivery_passes_the_input_lag_to_the_catch_up() {
         .expect("LOC プロパティを encode できること");
     assert!(
         delivery
-            .deliver(
+            .deliver_bytes(
                 None,
                 Some(&properties_bytes),
                 &bytes(&packet),
@@ -4349,7 +4349,7 @@ async fn audio_delivery_validates_audio_config_before_the_subscription_boundary(
         AudioDecoder::build("opus", 48_000, 1).expect("Opus デコーダを生成できること");
 
     let deliver = delivery
-        .deliver(
+        .deliver_bytes(
             Some(loc(10, 0)),
             Some(&properties_bytes),
             &bytes(&packet),
@@ -4438,7 +4438,7 @@ async fn audio_delivery_does_not_record_objects_before_the_subscription_boundary
     // 境界以下の音声は録画しない
     assert!(
         delivery
-            .deliver(
+            .deliver_bytes(
                 Some(loc(10, 0)),
                 Some(&boundary_below),
                 &bytes(boundary_below_payload),
@@ -4450,7 +4450,7 @@ async fn audio_delivery_does_not_record_objects_before_the_subscription_boundary
     // 境界より後の live の音声は録画する
     assert!(
         delivery
-            .deliver(Some(loc(10, 1)), Some(&live), &bytes(live_payload), None)
+            .deliver_bytes(Some(loc(10, 1)), Some(&live), &bytes(live_payload), None)
             .await,
         "live の音声でも配送を継続すること"
     );
@@ -5983,7 +5983,7 @@ mod audio_config_generation_tests {
         );
         assert!(
             delivery
-                .deliver(
+                .deliver_bytes(
                     Some(loc(0, 0)),
                     Some(&properties_bytes),
                     &bytes(&packet),
@@ -6010,7 +6010,7 @@ mod audio_config_generation_tests {
         );
         assert!(
             migrated
-                .deliver(
+                .deliver_bytes(
                     Some(loc(1, 0)),
                     Some(&properties_bytes),
                     &bytes(&packet),
@@ -6037,7 +6037,7 @@ mod audio_config_generation_tests {
         );
         assert!(
             stale
-                .deliver(
+                .deliver_bytes(
                     Some(loc(2, 0)),
                     Some(&properties_bytes),
                     &bytes(&packet),

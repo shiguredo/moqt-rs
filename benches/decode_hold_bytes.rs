@@ -1,4 +1,7 @@
 //! 受信した Subgroup の `push_bytes` と payload の取り出しを計測する。
+//!
+//! 入力は `RecvChunk::Data` と同じく `Bytes` として setup で作り、計測区間に
+//! `Vec<u8>` から `Bytes` への変換を含めない。
 
 use std::hint::black_box;
 use std::time::Duration;
@@ -11,7 +14,7 @@ use shiguredo_moqt::stream::subgroup::{SubgroupHeader, SubgroupIdMode, SubgroupO
 const OBJECT_COUNT: usize = 32;
 const SIZES: [usize; 6] = [100, 1024, 4096, 8192, 20480, 81920];
 
-fn build_chunks(payload_size: usize, object_count: usize) -> Vec<Vec<u8>> {
+fn build_chunks(payload_size: usize, object_count: usize) -> Vec<Bytes> {
     let header = SubgroupHeader {
         track_alias: 1,
         group_id: 0,
@@ -36,19 +39,19 @@ fn build_chunks(payload_size: usize, object_count: usize) -> Vec<Vec<u8>> {
             .encode(false, None, &mut chunk)
             .expect("encode object");
         chunk.extend(std::iter::repeat_n(0xABu8, payload_size));
-        chunks.push(chunk);
+        chunks.push(Bytes::from(chunk));
     }
     chunks
 }
 
-fn decode_chunks(chunks: Vec<Vec<u8>>, hold: bool) {
+fn decode_chunks(chunks: Vec<Bytes>, hold: bool) {
     let mut decoder = SubgroupStreamDecoder::new();
     let mut held = Vec::new();
     let mut header_decoded = false;
     let mut awaiting_payload = false;
 
     for chunk in chunks {
-        decoder.push_bytes(Bytes::from(chunk));
+        decoder.push_bytes(chunk);
         if !header_decoded {
             header_decoded = decoder
                 .try_decode_header()

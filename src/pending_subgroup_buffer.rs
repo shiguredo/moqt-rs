@@ -156,6 +156,8 @@ pub struct PendingSubgroupReady {
     ///
     /// [`PendingNotifyReason::OverflowPerStream`] と
     /// [`PendingNotifyReason::OverflowPerSession`] では破棄済みのため空になる。
+    /// 各 `Bytes` は入力の割り当てを共有し得る。長く保持すると元の割り当て全体が残る
+    /// ため、小さいチャンクを長く保持する場合は必要に応じて独立した領域へ写すこと。
     pub chunks: Vec<Bytes>,
 }
 

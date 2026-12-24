@@ -1,6 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use bytes::Bytes;
 
 use shiguredo_moqt::locmaf::{
     LocmafCenc, LocmafChunk, LocmafGroupState, LocmafObject, LocmafTencDefaults,
@@ -55,12 +56,19 @@ fn reference_chunk(defaults: &LocmafTrackDefaults) -> LocmafChunk {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // LOCMAF Object payload の decode が任意入力で panic しないこと。
-    let Ok(object) = LocmafObject::decode(data) else {
+    // LOCMAF Object payload の decode と decode_bytes が任意入力で panic しないこと。
+    let decoded = LocmafObject::decode(data);
+    let decoded_bytes = LocmafObject::decode_bytes(Bytes::copy_from_slice(data));
+    // decode できた Object の encode が panic しないこと。
+    if let Ok(object) = &decoded {
+        let _ = object.encode();
+    }
+    if let Ok(object) = &decoded_bytes {
+        let _ = object.encode();
+    }
+    let Ok(object_bytes) = decoded_bytes else {
         return;
     };
-    // decode できた Object の encode が panic しないこと。
-    let _ = object.encode();
 
     // 未保護 / per-sample IV あり / constant IV の 3 種類の track で参照状態を作り、
     // fuzz 入力を full または delta として適用する。成功した chunk は再構成も行い、
@@ -87,7 +95,7 @@ fuzz_target!(|data: &[u8]| {
         if state.apply(&reference_object).is_err() {
             continue;
         }
-        if let Ok(Some(chunk)) = state.apply(&object) {
+        if let Ok(Some(chunk)) = state.apply(&object_bytes) {
             let _ = chunk.reconstruct(&defaults);
         }
     }

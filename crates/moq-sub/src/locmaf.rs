@@ -1116,11 +1116,9 @@ impl LocmafGroupReceiver {
         self.last_object_id = None;
     }
 
-    /// LOCMAF Object を受け取り、demux した sample を返す
+    /// スライスで受け取った LOCMAF Object を受け取り、demux した sample を返す
     ///
-    /// Object ID が 1 ずつ増えない場合は、Object 欠落とみなして in-group の参照状態を捨てる
-    /// (§3)。捨てた後に delta だけが届いた場合は参照が無いため適用せず、次の full chunk
-    /// または rawBoxes Object から再開する。
+    /// テスト用のラッパーであり、入力をコピーして [`Self::accept_object_bytes`] へ渡す。
     #[cfg(test)]
     pub(crate) fn accept_object(&mut self, object_id: u64, payload: &[u8]) -> LocmafObjectOutcome {
         self.accept_object_bytes(object_id, Bytes::copy_from_slice(payload))
@@ -1128,6 +1126,9 @@ impl LocmafGroupReceiver {
 
     /// `Bytes` を受け取り、payload のコピーを作らずに LOCMAF Object を受け取る
     ///
+    /// Object ID が 1 ずつ増えない場合は、Object 欠落とみなして in-group の参照状態を捨てる
+    /// (§3)。捨てた後に delta だけが届いた場合は参照が無いため適用せず、次の full chunk
+    /// または rawBoxes Object から再開する。
     /// rawBoxes の Object と sample は `payload` の範囲を共有する。moof を持つ Object の
     /// sample は再構成したバッファを共有する。
     pub(crate) fn accept_object_bytes(
@@ -1321,23 +1322,20 @@ impl CmafObjectReceiver {
         &self.track
     }
 
-    /// cmaf の Object を受け取り、demux した sample を返す
-    ///
-    /// 戻り値は [`CmafObjectOutcome`] の 3 通りである。`object_id` は Group 内の
-    /// Object ID であり、Group の先頭 Object (Object ID 0) の keyframe 検査に使う
-    /// (draft-ietf-moq-cmsf-02 §3.4)。
     #[cfg(test)]
     pub(crate) fn accept_object(&mut self, object_id: u64, payload: &[u8]) -> CmafObjectOutcome {
-        self.accept_object_bytes(object_id, Bytes::copy_from_slice(payload))
+        self.accept_object_bytes(object_id, &Bytes::copy_from_slice(payload))
     }
 
     /// `Bytes` を受け取り、payload のコピーを作らずに cmaf の Object を受け取る
     ///
-    /// `payload` の範囲は demux した sample に共有される。
+    /// 戻り値は [`CmafObjectOutcome`] の 3 通りである。`object_id` は Group 内の
+    /// Object ID であり、Group の先頭 Object (Object ID 0) の keyframe 検査に使う
+    /// (draft-ietf-moq-cmsf-02 §3.4)。`payload` の範囲は demux した sample に共有される。
     pub(crate) fn accept_object_bytes(
         &mut self,
         object_id: u64,
-        payload: Bytes,
+        payload: &Bytes,
     ) -> CmafObjectOutcome {
         parse_cmaf_object_bytes(&self.track, &mut self.demuxer, object_id, payload)
     }
@@ -1375,9 +1373,9 @@ fn parse_cmaf_object_bytes(
     track: &CmafTrack,
     demuxer: &mut Fmp4SegmentDemuxer,
     object_id: u64,
-    payload: Bytes,
+    payload: &Bytes,
 ) -> CmafObjectOutcome {
-    let segments = match split_media_segments(&payload) {
+    let segments = match split_media_segments(payload) {
         Ok(segments) => segments,
         Err(e) => {
             tracing::warn!("Failed to split a cmaf object into CMAF chunks: {e}");
@@ -2807,6 +2805,57 @@ mod receive_tests {
         assert!(!second[0].keyframe, "delta chunk はキーフレームでないこと");
     }
 
+    /// rawBoxes Object の sample が入力の `Bytes` の範囲を共有すること
+    #[test]
+    fn raw_boxes_samples_share_input_allocation() {
+        let chunks = [(true, KEYFRAME)];
+        let (track, chunk_bytes) = build_track(&chunks);
+        let track = Arc::new(track);
+        let mut receiver = LocmafGroupReceiver::new(track);
+        let input = Bytes::from(raw_boxes_payload(&chunk_bytes[0]));
+        let start = input.as_ptr() as usize;
+        let end = start + input.len();
+        let samples = match receiver.accept_object_bytes(0, input) {
+            LocmafObjectOutcome::Samples(samples) => samples,
+            other => panic!("rawBoxes Object から sample を取り出せること: {other:?}"),
+        };
+        assert!(!samples.is_empty(), "rawBoxes Object は sample を返すこと");
+        for sample in &samples {
+            let ptr = sample.data.as_ptr() as usize;
+            assert!(
+                ptr >= start && ptr < end,
+                "rawBoxes Object の sample が入力の Bytes の範囲を共有すること"
+            );
+        }
+    }
+
+    /// moof を持つ Object の sample が再構成したバッファを共有すること
+    #[test]
+    fn moof_samples_share_reconstructed_allocation() {
+        let chunks = [(true, KEYFRAME)];
+        let (track, _) = build_track(&chunks);
+        let track = Arc::new(track);
+        let mut receiver = LocmafGroupReceiver::new(Arc::clone(&track));
+        let input = Bytes::from(full_object_payload(&track, KEYFRAME, 0, 0));
+        let start = input.as_ptr() as usize;
+        let end = start + input.len();
+        let samples = match receiver.accept_object_bytes(0, input) {
+            LocmafObjectOutcome::Samples(samples) => samples,
+            other => panic!("full header Object から sample を取り出せること: {other:?}"),
+        };
+        assert!(
+            !samples.is_empty(),
+            "full header Object は sample を返すこと"
+        );
+        for sample in &samples {
+            let ptr = sample.data.as_ptr() as usize;
+            assert!(
+                ptr < start || ptr >= end,
+                "moof を持つ Object の sample は再構成したバッファを共有し、入力の範囲を指さないこと"
+            );
+        }
+    }
+
     /// group をまたいだら前の group の参照状態を引き継がないこと
     #[test]
     fn group_boundary_starts_without_the_previous_reference() {
@@ -3286,6 +3335,30 @@ mod cmaf_object_tests {
             "先頭の sample はキーフレームであること"
         );
         assert!(!samples[1].keyframe, "delta chunk はキーフレームでないこと");
+    }
+
+    /// cmaf の Object の sample が入力の `Bytes` の範囲を共有すること
+    #[test]
+    fn cmaf_samples_share_input_allocation() {
+        let entry = vp8_sample_entry();
+        let (init, chunks) = build_init_and_chunks_with_entry(&entry, &[(true, KEYFRAME)]);
+        let track = Arc::new(
+            decode_cmaf_init_segment(&init, TrackRole::Video, TEST_CODEC)
+                .expect("CMAF Header を解析できること"),
+        );
+        let input = Bytes::from(chunks[0].clone());
+        let start = input.as_ptr() as usize;
+        let end = start + input.len();
+        let mut receiver = CmafObjectReceiver::new(track);
+        let samples = cmaf_samples(receiver.accept_object_bytes(0, &input));
+        assert!(!samples.is_empty(), "cmaf Object は sample を返すこと");
+        for sample in &samples {
+            let ptr = sample.data.as_ptr() as usize;
+            assert!(
+                ptr >= start && ptr < end,
+                "cmaf Object の sample が入力の Bytes の範囲を共有すること"
+            );
+        }
     }
 
     /// moof の前の prft を直後の組に対応づけて分割できること

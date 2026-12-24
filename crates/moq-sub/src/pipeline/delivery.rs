@@ -181,9 +181,9 @@ enum AudioPayload<'a> {
     Slice(&'a [u8]),
 }
 
-impl AudioPayload<'_> {
+impl<'a> AudioPayload<'a> {
     /// 録画とログに使うスライスを返す
-    fn as_slice(&self) -> &[u8] {
+    fn as_slice(self) -> &'a [u8] {
         match self {
             Self::Bytes(payload) => payload.as_ref(),
             Self::Slice(payload) => payload,
@@ -192,7 +192,7 @@ impl AudioPayload<'_> {
 }
 
 impl AudioDelivery<'_> {
-    /// 音声 Object 1 つを再生経路へ流す
+    /// `Bytes` で受け取った音声 Object 1 つを再生経路へ流す
     ///
     /// `location` は Object の位置であり、購読の境界と比べて
     /// 購読より前に publish された音声を落とす。位置が分からない場合は境界と比べられないため
@@ -213,7 +213,7 @@ impl AudioDelivery<'_> {
     /// 復号の出力を観測するときは、受信の入口の入力の遅れ (Object の到着 − LOC TIMESTAMP) も
     /// 渡す。判定は、出力の遅れから入力の遅れを引いた「復号が足している遅れ」で行う
     /// ([`shiguredo_moqt::playout::catch_up`] を参照)。
-    pub(super) async fn deliver(
+    pub(super) async fn deliver_bytes(
         &self,
         location: Option<Location>,
         properties_bytes: Option<&[u8]>,
@@ -232,7 +232,7 @@ impl AudioDelivery<'_> {
     /// スライスで受け取った音声 Object 1 つを再生経路へ流す
     ///
     /// datagram の payload を `Bytes` へ写さずに配送する経路で使う。
-    pub(super) async fn deliver_slice(
+    pub(super) async fn deliver(
         &self,
         location: Option<Location>,
         properties_bytes: Option<&[u8]>,

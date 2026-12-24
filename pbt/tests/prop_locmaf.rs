@@ -477,6 +477,24 @@ fn full_chunk_roundtrip() -> noprop::TestResult {
             applied, chunk,
             "full header の往復で effective 値 (sample size / duration / flags / CTO / CENC) が一致すること"
         );
+        assert!(
+            decoded_object.raw_boxes_bytes().is_none(),
+            "moof を持つ Object は rawBoxes の Bytes を返さないこと"
+        );
+
+        // apply が返す mdat_payload も decode_bytes の入力の範囲を共有する
+        let mut bytes_apply_state = LocmafGroupState::new(defaults.clone());
+        let applied_bytes = bytes_apply_state
+            .apply(&decoded_bytes)
+            .expect("Bytes 入力の Object を apply できること")
+            .expect("moof を持つ Object は chunk を返すこと");
+        if !applied_bytes.mdat_payload.is_empty() {
+            assert!(
+                applied_bytes.mdat_payload.as_ptr() as usize >= input_start
+                    && (applied_bytes.mdat_payload.as_ptr() as usize) < input_end,
+                "apply が返す mdat_payload が decode_bytes の入力の Bytes の範囲を共有すること"
+            );
+        }
 
         // draft-einarsson-moq-locmaf-02 §16: sample の byte range は sample size の累積である
         let mut start = 0usize;

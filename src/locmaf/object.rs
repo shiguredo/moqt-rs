@@ -36,8 +36,11 @@ impl LocmafObject {
     /// 復号する (§10.3, §18)。box_name ごとの ISO BMFF 構造検証は行わない (モジュールの
     /// 境界を参照)。
     ///
-    /// この関数は入力を全体コピーしてから検証する。コピーを避ける場合は
-    /// [`Self::decode_bytes`] を使う。
+    /// この関数は入力を全体コピーしてから検証する。呼び出し側が `Bytes` を所有している
+    /// 場合は [`Self::decode_bytes`] を使う。返す Object の `mdat_payload`、rawBoxes、
+    /// genBox の payload は、このコピーした割り当てを共有する。長く保持すると元の
+    /// 割り当て全体が残るため、小さい payload を長く保持する場合は必要に応じて独立した
+    /// 領域へ写すこと。
     ///
     /// # Errors
     ///
@@ -63,9 +66,10 @@ impl LocmafObject {
         Self::decode_bytes(Bytes::copy_from_slice(payload))
     }
 
-    /// `Bytes` を受け取り、payload のコピーを作らずに Object を decode する
+    /// `Bytes` を受け取り、payload 全体のコピーを作らずに Object を decode する
     ///
     /// `mdat_payload`、rawBoxes、genBox の payload は入力の `Bytes` の範囲を共有する。
+    /// header field の一部 (delta header のリストなど) は `Vec` へ写す。
     /// 入力の `Bytes` の範囲を長く保持すると、元の割り当て全体が残る。小さい payload を
     /// 長く保持する場合は、必要に応じて独立した領域へ写すこと。
     ///
@@ -159,9 +163,10 @@ impl LocmafObject {
 
     /// rawBoxes Object の boxes を `Bytes` として返す
     ///
-    /// 入力の `Bytes` と割り当てを共有するため、呼び出し側はコピーせずに保持できる。
-    /// 長く保持すると元の割り当て全体が残るため、小さい payload を長く保持する場合は
-    /// 必要に応じて独立した領域へ写すこと。
+    /// [`Self::raw_boxes`] と同じ内容を、入力の `Bytes` と割り当てを共有したまま
+    /// `Bytes` として取り出す。呼び出し側はコピーせずに保持できる。長く保持すると
+    /// 元の割り当て全体が残るため、小さい payload を長く保持する場合は必要に応じて
+    /// 独立した領域へ写すこと。
     pub fn raw_boxes_bytes(&self) -> Option<&Bytes> {
         match &self.body {
             ObjectBody::RawBoxes(boxes) => Some(boxes),

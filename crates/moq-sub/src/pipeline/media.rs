@@ -307,7 +307,7 @@ fn parse_object_mode_cmaf_object(
         return None;
     }
     let mut receiver = CmafObjectReceiver::new(std::sync::Arc::clone(&cmaf.track));
-    match receiver.accept_object_bytes(object_id, payload.clone()) {
+    match receiver.accept_object_bytes(object_id, payload) {
         CmafObjectOutcome::Segments(segments) => Some(segments),
         CmafObjectOutcome::Dropped => None,
         CmafObjectOutcome::UnsupportedCompositionOffset => {
@@ -1653,7 +1653,7 @@ pub(super) async fn deliver_cmaf_video_object(
         // 対応外になった track の Object は、読み捨てるだけで復号も録画もしない
         return VideoDelivery::Delivered(0);
     }
-    let mut segments = match receiver.accept_object_bytes(location.object_id, payload.clone()) {
+    let mut segments = match receiver.accept_object_bytes(location.object_id, payload) {
         CmafObjectOutcome::Segments(segments) => segments,
         CmafObjectOutcome::Dropped => return VideoDelivery::Delivered(0),
         CmafObjectOutcome::UnsupportedCompositionOffset => {
@@ -1920,7 +1920,7 @@ pub(super) async fn deliver_cmaf_audio_object(
         // 対応外になった track の Object は読み捨てる
         return true;
     }
-    let mut segments = match receiver.accept_object_bytes(location.object_id, payload.clone()) {
+    let mut segments = match receiver.accept_object_bytes(location.object_id, payload) {
         CmafObjectOutcome::Segments(segments) => segments,
         CmafObjectOutcome::Dropped => return true,
         CmafObjectOutcome::UnsupportedCompositionOffset => {
@@ -2003,14 +2003,20 @@ pub(super) fn record_cmaf_audio_samples(
         return;
     }
     for sample in samples {
-        let timestamp_us = decode_time_us(sample.decode_time, timescale);
-        recorder.audio(AudioSample {
-            timestamp: Some(u64::try_from(timestamp_us).unwrap_or(u64::MAX)),
-            timescale: Some(1_000_000),
-            // CMAF Header の sample entry を録画器が持つため、sample ごとの設定は不要
-            config: AudioConfigState::None,
-            data: AudioSampleData::Bytes(sample.data.clone()),
-        });
+        recorder.audio(cmaf_audio_sample(sample, timescale));
+    }
+}
+
+/// CMAF / LOCMAF の sample から録画する音声 sample を作る
+fn cmaf_audio_sample(sample: &LocmafSample, timescale: u32) -> AudioSample {
+    let timestamp_us = decode_time_us(sample.decode_time, timescale);
+    AudioSample {
+        timestamp: Some(u64::try_from(timestamp_us).unwrap_or(u64::MAX)),
+        timescale: Some(1_000_000),
+        // CMAF Header の sample entry を録画器が持つため、sample ごとの設定は不要
+        config: AudioConfigState::None,
+        // sample は受信した Bytes の割り当てを共有する
+        data: AudioSampleData::Bytes(sample.data.clone()),
     }
 }
 
@@ -2213,12 +2219,31 @@ pub(super) fn record_audio_object(
     codec: AudioCodecKind,
     payload: &[u8],
 ) {
-    recorder.audio(AudioSample {
+    recorder.audio(loc_audio_sample(
+        timestamp,
+        timescale,
+        audio_config,
+        codec,
+        payload,
+    ));
+}
+
+/// LOC 音声の Object から録画する音声 sample を作る
+///
+/// 単一 Object の音声なので `to_vec` で独立した `Vec` へ写す。
+fn loc_audio_sample(
+    timestamp: Option<u64>,
+    timescale: Option<u64>,
+    audio_config: Option<&[u8]>,
+    codec: AudioCodecKind,
+    payload: &[u8],
+) -> AudioSample {
+    AudioSample {
         timestamp,
         timescale,
         config: parse_audio_config(codec, audio_config),
         data: AudioSampleData::Vec(payload.to_vec()),
-    });
+    }
 }
 
 /// 端末間遅延 (publisher の壁時計 TIMESTAMP から受信まで) の定期ログ
@@ -2695,7 +2720,7 @@ pub(super) async fn decode_audio_stream(
             continue;
         }
         if !delivery
-            .deliver(
+            .deliver_bytes(
                 Some(location),
                 object.properties_bytes.as_deref(),
                 &payload,
@@ -2791,5 +2816,42 @@ mod tests {
             vec![0],
             "重複を捨てたと記録すること"
         );
+    }
+
+    /// LOC 音声の録画 sample が独立した `Vec` を持つこと
+    #[test]
+    fn loc_audio_sample_uses_vec() {
+        let sample = loc_audio_sample(Some(1), Some(48_000), None, AudioCodecKind::Opus, b"audio");
+        assert!(
+            matches!(sample.data, AudioSampleData::Vec(_)),
+            "LOC 音声は送信した Bytes を共有せず Vec へ写すこと"
+        );
+    }
+
+    /// CMAF / LOCMAF 音声の録画 sample が受信した `Bytes` を共有すること
+    #[test]
+    fn cmaf_audio_sample_shares_bytes() {
+        let data = Bytes::from_static(b"audio");
+        let ptr = data.as_ptr();
+        let sample = LocmafSample {
+            data: data.clone(),
+            decode_time: 0,
+            duration: 960,
+            keyframe: true,
+            composition_time_offset: None,
+            encryption_info: None,
+            wall_clock_us: None,
+        };
+        let recorded = cmaf_audio_sample(&sample, 48_000);
+        match &recorded.data {
+            AudioSampleData::Bytes(bytes) => {
+                assert_eq!(
+                    bytes.as_ptr(),
+                    ptr,
+                    "受信した Bytes の割り当てを共有すること"
+                );
+            }
+            AudioSampleData::Vec(_) => panic!("CMAF / LOCMAF 音声は Bytes を共有すること"),
+        }
     }
 }

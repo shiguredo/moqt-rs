@@ -6,7 +6,8 @@
 `DecodeBuffer` は `BytesMut` を使い、`take` で `split_to` して `Bytes` を返す。`push_bytes` では受信した `Bytes` を所有権ごと保持し、追記が必要な場合だけ `BytesMut` を使う。
 これにより payload の取り出しで `to_vec` によるコピーをしない。
 
-計測は criterion 0.8.2 で行った。CPU は AMD Ryzen 9 9955HX、release ビルドである。受信経路の `push_bytes` の再現用ベンチは `benches/decode_hold_bytes.rs`、`Bytes::to_vec` の unique / shared 比較は `benches/bytes_to_vec.rs`、実受信経路の音声変換は `benches/decode_audio_convert.rs` に置く。それ以外の計測は一時ハーネスで行った。
+計測は criterion 0.8.2 で行った。CPU は AMD Ryzen 9 9955HX、release ビルドである。受信経路の `push_bytes` の再現用ベンチは `benches/decode_hold_bytes.rs`、`Bytes::to_vec` の unique / shared 比較は `benches/bytes_to_vec.rs`、実受信経路の音声変換は `benches/decode_audio_convert.rs` に置く。
+これらのベンチは入力の `Bytes` を setup で作り、計測区間に `Vec<u8>` から `Bytes` への変換を含めない。時間は 1 サイズあたり 3 回実行した criterion の中央値の中央値である。それ以外の計測は一時ハーネスで行った。
 表の判定欄は criterion の統計判定に基づく。同じ判定でも数値の比が大きく見える箇所がある。
 
 ## Vec と Bytes の clone コスト
@@ -41,9 +42,8 @@
 
 確保回数と確保バイト数は、旧経路が全サイズで 2.000 回 / 2 × サイズ、新経路が全サイズで
 1.000 回 / 24 B だった。新経路は確保を大きく減らすが、100 B では時間が悪化し、
-1 KiB では同等だった。受信した `Bytes` を `Vec` に戻す `to_vec` は `Bytes::clone` より遅いため、
-録画では、単一 Object の小さい音声は `Vec`、複数 Object を共有する音声は `Bytes` を使う。
-4 KiB 以上の映像 payload では時間と確保の両方が改善する。
+1 KiB では同等だった。4 KiB 以上の映像 payload では時間と確保の両方が改善する。
+音声の録画で受信した `Bytes` をどう保持するかは、サイズと経路に応じて後述のとおり使い分ける。
 
 ### 1 回だけ共有する経路
 
@@ -59,32 +59,36 @@
 
 確保回数と確保バイト数は、旧経路が 1.000 回 / サイズ、新経路が 1.000 回 / 24 B だった。
 
-受信した `Bytes` を `Vec` に戻す `Bytes::to_vec` は、共有状態の `Bytes` では
-`Bytes::clone` より遅い。一方、単独の `Bytes` では小さいサイズで `to_vec` の方が速い。
-criterion で 5 回反復した中央値は次のとおりである。
+`benches/bytes_to_vec.rs` で `Bytes::to_vec`、`Bytes::clone`、`Vec::clone` を計測した。
+unique は Shared 表現へ昇格していない `Bytes`、shared は 2 つのハンドルで共有する
+`Bytes` を毎回作り直して測る。時間は 1 回の操作の値である。
 
-| サイズ | 状態 | `to_vec` | `Bytes::clone` |
-| --- | --- | --- | --- |
-| 100 B | unique | 7.6 ns | 26.4 ns |
-| 100 B | shared | 20.7 ns | 13.2 ns |
-| 1 KiB | unique | 41.4 ns | 26.5 ns |
-| 1 KiB | shared | 45.0 ns | 16.2 ns |
+| サイズ | unique `to_vec` | unique `clone` | shared `to_vec` | shared `clone` | `Vec::clone` |
+| --- | --- | --- | --- | --- | --- |
+| 100 B | 7.4 ns | 26.5 ns | 27.4 ns | 19.5 ns | 7.2 ns |
+| 1 KiB | 43.1 ns | 26.8 ns | 47.7 ns | 22.7 ns | 38.9 ns |
+| 4 KiB | 194.7 ns | 27.0 ns | 188.5 ns | 22.1 ns | 165.6 ns |
+| 8 KiB | 402.4 ns | 27.6 ns | 374.7 ns | 19.3 ns | 278.3 ns |
+| 20 KiB | 742.2 ns | 29.2 ns | 717.3 ns | 20.0 ns | 817.4 ns |
 
-実際の `SubgroupStreamDecoder` を通した計測でも、1 Object/chunk の 100 B は
-`to_vec` が 1 個あたり 49.7 ns、`Bytes::clone` が 76.6 ns だった。8 Object/chunk の 100 B は
-`to_vec` が 62.6 ns、`Bytes::clone` が 47.3 ns だった。1 Object/chunk の小さい音声は
-`to_vec` が速く、複数 Object を共有する音声は `Bytes::clone` が速い。
+`to_vec` は `Bytes::clone` より遅い。`Bytes::clone` は unique では Shared 表現への
+昇格のため約 27 ns かかり、shared では 19〜23 ns である。
 
-このため、単一 Object の音声は `AudioSampleData::Vec`、LOCMAF のように複数 Object を
-共有する音声は `AudioSampleData::Bytes` とし、`FragmentedSample` と `PendingSample` は
-`Bytes` を持つ。音声の経路によって `Vec` と `Bytes` を使い分ける。
-`moq-pub` の音声 `BufferedCmafSample` は `EncodedFrame` と共通の型で、
-`deliver_audio_chunk` が `Bytes` を受け取るため `Bytes` のままにする。
+実際の `SubgroupStreamDecoder` を通した計測 (`benches/decode_audio_convert.rs`) では、
+1 Object/chunk の 100 B は `to_vec` が 1 個あたり 44.7 ns、`Bytes::clone` が 74.4 ns だった。
+8 Object/chunk の 100 B は `to_vec` が 62.3 ns、`Bytes::clone` が 46.3 ns だった。
+1 Object/chunk では `to_vec` が速く、1 チャンクに複数 Object が入る場合は `Bytes::clone` が
+速い。計測区間にはデコード、payload の保持、drop を含む。
+
+このため、LOC 音声 (1 Object が 1 sample) は `AudioSampleData::Vec`、CMAF / LOCMAF 音声
+(1 Object 内の複数 sample が割り当てを共有する) は `AudioSampleData::Bytes` とし、
+`FragmentedSample` と `PendingSample` は `Bytes` を持つ。音声の経路によって `Vec` と
+`Bytes` を使い分ける。サイズによる分岐はしない。
 
 ## moq-pub の音声送出
 
-`BufferedCmafSample` の音声 payload は `Bytes` のままにした。`EncodedFrame` と共通の型で、
-`deliver_audio_chunk` が `Bytes` を受け取るためである。`MediaCache` へは chunk / Object の
+`BufferedCmafSample` の `data` は `Bytes` である。`flush_cmaf_samples` が `sample.data` を
+`deliver_audio_chunk` へ渡し、`deliver_audio_chunk` が `Bytes` を受け取るためである。`MediaCache` へは chunk / Object の
 `Bytes` を clone して挿入する。送信経路の writer は payload を `Vec<u8>` へコピーする。
 バッファだけを `Vec` に戻しても、`MediaCache` の `Bytes` clone は消えない。
 
@@ -92,10 +96,16 @@ criterion で 5 回反復した中央値は次のとおりである。
 `encoded` を payload へ move するようにした。旧実装は payload を参照で渡しており、
 この変更で `Bytes` clone を削除したわけではない。1 回だけ共有する経路 (`single_share`) では 100 B の
 `Bytes` clone を含む操作が 43.3 ns だった。音声経路全体の時間計測はまだ取っていない。
-音声 100 B では `Bytes` clone が `Vec` clone より遅い単体計測がある。しかし
-`deliver_audio_chunk` が `Bytes` を受け取るため、`BufferedCmafSample` の音声は `Bytes` を維持する。
 SAP timeline の小さい JSON は `Vec` で組み立て、writer と購読者へ `Vec` で渡す。
-`MediaCache` への挿入時だけ `Bytes::copy_from_slice` で写す。経路全体の時間計測は未実施である。
+`MediaCache` への挿入時だけ `Bytes::copy_from_slice` で写す。これは issue の完了条件
+「`MediaCache` への挿入境界で `Bytes::copy_from_slice` しないこと」の既知の例外である。
+`Bytes::from` で組み立てて `MediaCache` へ clone で渡す案も一時ハーネスで計測した
+(encode から `MediaCache::insert_without_properties` まで、1 Object あたりの値)。`Vec` で組み立てて
+copy する案が 433.0 ns、`Bytes::from` で組み立てて clone する案が 431.0 ns で時間の差は
+なく、確保回数はどちらも 18 回、確保バイト数は 2,699 B と 2,694 B だった。一方、
+`MediaCache` が保持する量は 1 Object あたり 27 B 増えた (`Vec` の容量 32 B と Shared の
+ヘッダ 24 B が残り、copy の 29 B より大きい)。小さい metadata を `Bytes` にする利点が
+ないため、`Vec` のままにする。
 
 ## 保留バッファのチャンク
 
@@ -117,7 +127,8 @@ SAP timeline の小さい JSON は `Vec` で組み立て、writer と購読者�
 新経路が全サイズで 0.375 回 / 52 B だった。100 B は時間が同等で確保だけが減るが、
 1 KiB 以上では時間と確保の両方が改善する。
 bytes.md の判定では、100 B のように時間が同等で確保だけが減る場合は導入しない。
-現状は小さいチャンクも `Bytes` のままなので、保持側の設計と合わせて調整する。
+`PendingSubgroupBuffer` のチャンクは受信した `Bytes` をそのまま保持する API とし、
+100 B は時間が同等でも確保回数が減るため `Bytes` を維持する既知の例外とする。
 
 ## FETCH キャッシュへの挿入
 
@@ -204,6 +215,12 @@ bytes.md の判定では、100 B のように時間が同等で確保だけが�
 読んだ先頭 prefix は `Vec` へコピーしてから `push` する経路が残る。
 共有中の入力を `BytesMut` へ移すときは、入力由来の長さで `BytesMut::with_capacity` をせず、
 `BytesMut::from` で写してから追記する。
+受信バッファの状態は、入力を所有権ごと保持する `Held(Bytes)` と追記用の `Buf(BytesMut)`
+を enum で持ち分ける。`push_bytes` で `Held` へ切り替えるときは空の `BytesMut` の
+割り当てを落とす。8 KiB の `push` で積んで消費し切った後に 100 B の `Bytes` を渡すと、
+旧 `Option<Bytes>` + `BytesMut` 実装では 8,192 B の追記バッファが残って保持量が
+9,864 B だったのに対し、enum 実装では 8,192 B を解放して 1,672 B になった
+(カウンティングアロケータによる計測)。
 
 1 回の計測で 32 Object を処理し、1 Object を 1 チャンクで受け取る。最初の
 チャンクには SubgroupHeader を含む。時間は criterion 0.8.2 の `--save-baseline before`
@@ -219,6 +236,14 @@ bytes.md の判定では、100 B のように時間が同等で確保だけが�
 
 100 B の drop は同等で、それ以外は改善した。drop は payload をすぐに捨てる場合、
 hold は payload を保持したまま次の Object を push する場合である。
+この表の旧列は `Vec<u8>` + 読み出し位置のモデル実装による一時ハーネスの計測であり、
+`benches/decode_hold_bytes.rs` は新実装 (`push_bytes`) を計測する。ベンチの入力は
+`RecvChunk::Data` と同じく setup で `Bytes` にし、`Vec<u8>` から `Bytes` への変換は
+計測区間に含めない。criterion 0.8.2 の `--save-baseline` / `--baseline` で前後を比較できる。
+同じく `Option<Bytes>` + `BytesMut` で保持していた状態を enum に変えた前後を同一プロセスで
+交互に計測した結果、32 Object の `push_bytes` + `take` は drop で同等 (100 B で
+558.4 ns 対 559.1 ns)、hold で 100 B が 629.5 ns 対 619.8 ns、4 KiB が 626.4 ns 対 611.6 ns と
+1.5〜2.4 % 改善した。値は 200 ラウンドの中央値である。
 
 確保回数と確保バイト数は、`#[global_allocator]` に置いたカウンティングアロケータで
 計測した。値は 1 Object あたりの「確保回数 / 確保バイト数」である。
@@ -245,11 +270,14 @@ LOCMAF は `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject
 `CachedObject::payload` と `PendingSubgroupBuffer` のチャンクも `Bytes` になり、`MediaCache::insert` と `PendingSubgroupBuffer::push` は受け取った `Bytes` をそのまま保持する。
 `CachedObject::properties_data` は `Vec<u8>` のままである。
 
-`moq-sub` の録画では、映像と LOCMAF の音声を `Bytes` で共有し、単一 Object の小さい音声は `Vec` にする。`AudioSampleData` で経路ごとに `Vec` と `Bytes` を使い分ける。`record_video_object` は受け取った `Bytes` を clone で共有し、`AacDecoder` の `DecodeRequest` も `Bytes` を clone する。
+`moq-sub` の録画では、映像と CMAF / LOCMAF の音声を `Bytes` で共有し、LOC 音声は `Vec` にする。`AudioSampleData` で経路ごとに `Vec` と `Bytes` を使い分ける。`record_video_object` は受け取った `Bytes` を clone で共有し、`AacDecoder` の `DecodeRequest` も `Bytes` を clone する。
 
-`moq-sub` の LOCMAF / CMAF 受信では、`LocmafObject::decode_bytes` と `accept_object_bytes` を追加し、mdat / rawBoxes / genBox の payload を入力の `Bytes` の範囲として共有する。`parse_cmaf_object_bytes` と `demux_chunk` も sample を入力の `Bytes` の範囲として共有する。既存の `decode(&[u8])` は公開 API として残し、`accept_object(&[u8])` はテスト用のラッパーとして残している。
+`moq-sub` の LOCMAF / CMAF 受信では、`LocmafObject::decode_bytes` と `accept_object_bytes` を追加し、mdat / rawBoxes / genBox の payload を入力の `Bytes` の範囲として共有する。
+`parse_cmaf_object_bytes` と `demux_chunk` も sample を入力の `Bytes` の範囲として共有する。ただし LOCMAF の moof を持つ Object は再構成したバッファを共有する。
+`CmafObjectReceiver::accept_object_bytes` は `&Bytes` を受け取り、呼び出し側の clone をなくした。CMAF の audio / video Object ごとに 1 回の `Bytes::clone` (shared で約 20 ns、100 B では 19.5 ns、20 KiB では 20.0 ns) がなくなる。
+既存の `decode(&[u8])` は公開 API として残し、`accept_object(&[u8])` はテスト用のラッパーとして残している。
 
-`moq-pub` では `EncodedFrame` と `BufferedCmafSample` の `data` を `Bytes` にし、`LocmafWriter::write` と `build_locmaf_audio_chunk` は `impl Into<Bytes>` で受け取る。`MediaCache` の呼び出しは、旧実装の `Vec` コピーから `Bytes` の clone または move に変わる。音声の `BufferedCmafSample` は `deliver_audio_chunk` が `Bytes` を受け取るため `Bytes` のままである。
+`moq-pub` では `EncodedFrame` と `BufferedCmafSample` の `data` を `Bytes` にし、`LocmafWriter::write` と `build_locmaf_audio_chunk` は `impl Into<Bytes>` で受け取る。`MediaCache` の呼び出しは、旧実装の `Vec` コピーから `Bytes` の clone または move に変わる。
 
 `tokio-moq` では `SendStream::send` は `Vec<u8>` を受け取り、`RecvChunk::Data` が `Bytes` を返す。tobi-quic は `&[u8]` を受け取り内部で `Arc<[u8]>` にコピーするため、送信側を `Bytes` にしてもコピーは減らない。送信側は元の `Vec<u8>` の API に戻した。
 受信側は QUIC / WebTransport が容量と実長の一致時に `Bytes::from`、不一致時に `shrink_to_fit` で実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice` を使う。QMux / Prefetched は `Bytes::copy_from_slice` で `Bytes` にし、`DecodeBuffer::push_bytes` が所有権ごと保持する経路でコピーを減らす。
@@ -315,8 +343,10 @@ LOCMAF は `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject
   実 QUIC 接続で header と payload の分割送信を計測したが、8〜64 KiB では遅くなり、80 KiB 以上も安定した改善は得られなかった。
   現在の tobi-quic の `send_all(&[u8])` は内部で `Arc<[u8]>` へコピーし、`send_vectored` も複数バッファを `Vec` に連結するため、分割だけではコピーは消えない。
   tobi-quic が所有権付きの `Bytes` / `Arc<[u8]>` を受け取れるようになった後、quiche の `BufFactory` / `BufSplit` のように header を payload の前に差し込む方式を検討する。
-- `moq-sub` の datagram 受信は、LOC 音声を `deliver_slice` でスライスのまま渡す。CMAF 音声の互換経路は `Bytes::copy_from_slice` で写す箇所が残る。
-- `moq-pub` の `BufferedCmafSample` 音声は `MediaCache` の `Bytes` 境界に合わせて `Bytes` のままである。小さいデータの `Bytes` 保持であり、bytes.md の使い分けとは要調整である。
+- `moq-sub` の datagram 受信は、LOC 音声を `deliver_slice` でスライスのまま渡す。CMAF 音声の互換経路は `Bytes::copy_from_slice` で写す箇所が残る。LOC 音声 datagram の AAC デコードは `AudioDecoder::decode(&[u8])` を通り、`Bytes::copy_from_slice` で写す。
+- `moq-pub` の `BufferedCmafSample` 音声は `Bytes` のままである。`flush_cmaf_samples` が `deliver_audio_chunk` へ `Bytes` を渡し、`deliver_audio_chunk` が `Bytes` を受け取るためである。小さい音声を `Vec` にするには音声送出の型を変える必要があり、bytes.md の「小さなデータは `Vec`」とはずれる既知の例外とする。
+- `moq-pub` の SAP timeline は 29 B の小さい JSON を `Vec` で組み立て、`MediaCache` への挿入時だけ `Bytes::copy_from_slice` で写す。`Bytes` 化しても時間の差がなく、保持メモリが増えるため、既知の例外とする。
+- LOCMAF の moof を持つ Object は `LocmafChunk::reconstruct` で mdat を新しい `Vec<u8>` へ写し、sample はその再構成バッファを共有する。受信した `Bytes` の範囲を共有するのは rawBoxes と CMAF だけである。
 - `tokio-moq` の QMux 受信は、QMux の `read` が呼び出し側のバッファへ書くため、`Bytes::copy_from_slice` で写す箇所が残る。
 - QUIC / WebTransport の受信 `Vec` は 64 KiB の容量を持つため、`shrink_to_fit` で実長へ寄せる。allocator が縮めない場合だけ `Bytes::copy_from_slice` で写すコピーが残る。
 - `tokio-moq` の Prefetched prefix は `Bytes::copy_from_slice` で写し、moq-sub の stream type 判定で読んだ先頭 prefix は `Vec` へ写す箇所が残る。

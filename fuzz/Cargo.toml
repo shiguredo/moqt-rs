@@ -261,6 +261,8 @@ path = "fuzz_targets/fuzz_playout_stretch.rs"
 [dependencies]
 # 構造化入力生成に使用 (Arbitrary derive)
 arbitrary = { version = "1.5", features = ["derive"] }
+# `Bytes` 入力を受け取る API を fuzz するために使う
+bytes = "1.12"
 # fuzz ターゲットのランタイム
 libfuzzer-sys = "0.4"
 

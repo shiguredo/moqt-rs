@@ -184,8 +184,9 @@ pub(crate) struct AudioSample {
 
 /// 録画する audio sample の payload
 ///
-/// 単一 Object の小さい音声は `to_vec` の方が `Bytes::clone` より速いため `Vec`、
-/// LOCMAF のように複数 Object を共有する音声は `Bytes` を使う。
+/// LOC 音声は受信した `Bytes` が単独なので `to_vec` が速く、`Vec` を使う。
+/// CMAF / LOCMAF 音声は 1 Object の複数 sample が同じ割り当てを共有するため、
+/// `Bytes::clone` が速く、`Bytes` を使う。
 #[derive(Debug)]
 pub(crate) enum AudioSampleData {
     /// 受信した `Bytes` を共有する payload
@@ -196,17 +197,11 @@ pub(crate) enum AudioSampleData {
 
 impl AudioSampleData {
     /// 録画器へ渡す `Bytes` にする
-    pub(crate) fn into_bytes(self) -> Bytes {
+    fn into_bytes(self) -> Bytes {
         match self {
             Self::Bytes(bytes) => bytes,
             Self::Vec(bytes) => Bytes::from(bytes),
         }
-    }
-}
-
-impl From<Bytes> for AudioSampleData {
-    fn from(bytes: Bytes) -> Self {
-        Self::Bytes(bytes)
     }
 }
 

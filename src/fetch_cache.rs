@@ -279,12 +279,12 @@ impl MediaCache {
     /// 途中の Object で期限を延ばすと、Group の先頭の Object が自身の受信から窓を超えて
     /// 配られる (draft-ietf-moq-transport-23 §10.3 (MAX CACHE DURATION))。
     ///
+    /// `payload` は `Bytes` をそのまま保持する。大きな受信バッファのスライスを渡すと、
+    /// 保持している間は元の割り当て全体が残るため、小さい payload は独立した領域へ写すこと。
+    ///
     /// # Errors
     ///
     /// LOC Properties のエンコードに失敗した場合はエラーになる。
-    ///
-    /// `payload` は `Bytes` をそのまま保持する。大きな受信バッファのスライスを渡すと、
-    /// 保持している間は元の割り当て全体が残るため、小さい payload は独立した領域へ写すこと。
     pub fn insert(
         &mut self,
         namespace: &TrackNamespace,

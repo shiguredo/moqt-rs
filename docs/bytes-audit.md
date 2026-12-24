@@ -17,7 +17,7 @@
 - `DecodeBuffer`、`SubgroupStreamDecoder::try_read_payload`、`FetchStreamDecoder::try_read_payload`
 - `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject` の payload
 - `CachedObject::payload`、`PendingSubgroupBuffer` のチャンク（`CachedObject::properties_data` は `Vec<u8>`）
-- `moq-sub` の録画 sample（映像は `Bytes`、単一 Object の音声は `Vec`、LOCMAF の共有音声は `Bytes`）、`AacDecoder` の要求、LOCMAF / CMAF の受信 sample（映像・音声とも `Bytes`）
+- `moq-sub` の録画 sample（映像と CMAF / LOCMAF の音声は `Bytes`、LOC 音声は `Vec`）、`AacDecoder` の要求、LOCMAF / CMAF の受信 sample（映像・音声とも `Bytes`）
 - `moq-pub` の `EncodedFrame`、`BufferedCmafSample`、`MediaCache` の呼び出し
 - `tokio-moq` の `RecvChunk::Data`（実長ちょうどの割り当て）
 
@@ -194,14 +194,15 @@ properties_bytes の `Bytes::from(Vec<u8>)` 変換も、4 B では 13.5 ns か�
 
 media payload の共有を計測したところ、100 B では `Bytes` の clone が `Vec` の clone より遅く、
 1 KiB では同等、4 KiB 以上では `Bytes` が速かった。このため、録画側の `AudioSample` は
-単一 Object の音声を `Vec`、複数 Object を共有する LOCMAF 音声を `Bytes` にし、
+LOC 音声を `Vec`、CMAF / LOCMAF の 1 Object 内の複数 sample が割り当てを共有する音声を `Bytes` にし、
 `FragmentedSample` と `PendingSample` は `Bytes` を持つ。
 ただし、これは clone の比較であり、受信した `Bytes` を `Vec` に戻す `to_vec` の計測ではない。
-`Bytes::to_vec` を直接 5 回計測した中央値は、unique 100 B で 7.6 ns、`Bytes::clone` が
-26.4 ns、shared 100 B で `to_vec` 20.7 ns、`Bytes::clone` 13.2 ns だった。実受信経路でも
-1 Object/chunk の 100 B は `to_vec` が 49.7 ns、`Bytes::clone` が 76.6 ns、8 Object/chunk の
-100 B は `to_vec` が 62.6 ns、`Bytes::clone` が 47.3 ns だった。単一 Object の小さい音声は
-`Vec`、複数 Object を共有する音声は `Bytes` が速い。
+`benches/bytes_to_vec.rs` の計測では、100 B の `Bytes::to_vec` が unique で 7.4 ns、
+shared で 27.4 ns、`Bytes::clone` が unique で 26.5 ns、shared で 19.5 ns だった。
+実受信経路 (`benches/decode_audio_convert.rs`) でも 1 Object/chunk の 100 B は `to_vec` が
+44.7 ns、`Bytes::clone` が 74.4 ns、8 Object/chunk の 100 B は `to_vec` が 62.3 ns、
+`Bytes::clone` が 46.3 ns だった。LOC 音声は `Vec`、CMAF / LOCMAF 音声は `Bytes` が速い。
+詳細とサイズ別の値は [bytes-payload.md](bytes-payload.md) を参照する。
 
 `moq-pub` の音声送出は、`MediaCache` が `Bytes` を受け取るため `Bytes` を維持する。
 音声の送信は `send_audio_object` を通るが、writer が payload を `Vec<u8>` へコピーする。

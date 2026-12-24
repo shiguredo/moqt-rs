@@ -27,7 +27,7 @@
 - `moqt-rs` の `DecodeBuffer` も `BytesMut` を使い、`take` で `Bytes` を返す。`try_read_payload` は `Option<Bytes>`、`properties_bytes` は小さな metadata なので `Option<Vec<u8>>` のままにする。
 - LOCMAF は `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject` の payload を `Bytes` にする。`LocmafGroupState` は可能な箇所を所有権移動にし、共有が必要な箇所だけ `Bytes::clone` にする。
 - `CachedObject` の payload と `PendingSubgroupBuffer` のチャンクも `Bytes` にし、`MediaCache::insert` と `PendingSubgroupBuffer` の push で不要なコピーをなくす。`CachedObject::properties_data` は小さな metadata なので `Vec<u8>` のままにする。
-- `moq-sub`、`moq-pub`、tests、PBT、fuzz を新しい API に追従させる。`moq-sub` の録画は映像を `Bytes`、単一 Object の小さい音声を `Vec`、複数 Object を共有する LOCMAF 音声を `Bytes` として扱い、AAC デコードでは `Bytes` を共有する。`moq-pub` の `EncodedFrame` と `MediaCache` の境界から payload のコピーをなくす。
+- `moq-sub`、`moq-pub`、tests、PBT、fuzz を新しい API に追従させる。`moq-sub` の録画は映像と CMAF / LOCMAF の音声を `Bytes`、LOC 音声を `Vec` として扱い、AAC デコードでは `Bytes` を共有する。`moq-pub` の `EncodedFrame` と `MediaCache` の境界から payload のコピーをなくす。
 - `tokio-moq` の `SendStream::send` は `Vec<u8>` のまま、`RecvChunk::Data` は `Bytes` を返す。`tobi-quic`、WebTransport、QMux の境界では `Vec<u8>` を `Bytes` に変換する。`tobi-quic` はまだ `&[u8]` を受け取るため、`tobi-quic` の Bytes 化は `moqt-rs` の完了後に別途進める。
 - 送信側は s2n-quic の `SendStream::send(Bytes)` と quiche の `BufFactory` / `BufSplit` / `stream_send_zc` を参考にする。ただし `moqt-rs` は Sans I/O であり、transport のゼロコピー送信バッファと `tobi-quic` の Bytes 化はこの issue の範囲外とする。
 - `DecodeBuffer` の `BytesMut` 化は、返却した `Bytes` が残っている間の push でコピーオンライトが増えないか計測する。受信性能が悪化する場合は、チャンクキューなど別のバッファ設計を検討する。
@@ -40,8 +40,11 @@
 - `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject` の payload、`CachedObject::payload`、`PendingSubgroupBuffer` のチャンクが `Bytes` であること。`CachedObject::properties_data` は `Vec<u8>` のままであること。
 - `LocmafGroupState`、`MediaCache::insert`、`PendingSubgroupBuffer` から不要な payload コピーがなくなっていること。
 - `moq-sub`、`moq-pub`、tests、PBT、fuzz がコンパイルしてテストに通ること。
-- `moq-sub` の録画は映像と LOCMAF の音声を `Bytes`、単一 Object の小さい音声を `Vec` として扱い、AAC デコードと LOCMAF / CMAF の stream 受信は受信した `Bytes` の範囲をコピーせずに共有すること。CMAF 音声の datagram 互換経路は datagram API が `&[u8]` を返すため copy する既知の例外とする。
+- `moq-sub` の録画は映像と CMAF / LOCMAF の音声を `Bytes`、LOC 音声を `Vec` として扱い、AAC デコードと LOCMAF / CMAF の stream 受信は受信した `Bytes` の範囲をコピーせずに共有すること。
+  LOCMAF の moof を持つ Object の sample は再構成したバッファを共有し、再構成時に mdat を 1 回コピーする。
+  CMAF 音声の datagram 互換経路は datagram API が `&[u8]` を返すため copy する既知の例外、LOC 音声 datagram の AAC デコードは `AudioDecoder::decode(&[u8])` で `Bytes` へ写す既知の例外とする。
 - `moq-pub` の `MediaCache` への挿入境界で payload を `Bytes::copy_from_slice` しないこと。LOC packaging では `EncodedFrame::data` を clone で共有すること。
+  SAP Type timeline の小さい JSON は `Vec` で組み立て、`MediaCache` への挿入時だけ `Bytes::copy_from_slice` で写す既知の例外とする (計測では `Bytes` 化に時間の利点がなく、保持メモリが 1 Object あたり 27 B 増えた)。
 - `tokio-moq` の `SendStream::send` は `Vec<u8>` のまま、`RecvChunk::Data` が実長ちょうどの `Bytes` を返すこと。`tobi-quic` の `Vec<u8>` 境界では容量が実長と一致する場合は `Bytes::from`、異なる場合は `shrink_to_fit` で実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice` で `Bytes` にすること。
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`no_std` のビルドが通ること。
 - `cargo check --manifest-path fuzz/Cargo.toml --bins` が通ること。

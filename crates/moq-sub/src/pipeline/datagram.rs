@@ -351,7 +351,7 @@ pub(super) async fn deliver_datagram(
             let location = datagram_object_location(&datagram);
             record_last_location(&context.last_received_locations, TrackKind::Audio, location);
             delivery
-                .deliver_slice(
+                .deliver(
                     Some(location),
                     datagram.properties_data.as_deref(),
                     payload,

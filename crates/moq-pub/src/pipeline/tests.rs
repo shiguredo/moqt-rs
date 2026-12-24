@@ -1034,12 +1034,18 @@ fn the_final_audio_chunk_becomes_a_locmaf_object() {
 
     // 平文の配信ではサンプルをそのまま 1 sample の chunk にする
     let mut cmaf = Some(test_locmaf_audio_publish_state(None));
-    let first = build_locmaf_audio_chunk(&mut cmaf, SAMPLE.to_vec(), 960)
+    let sample = Bytes::from_static(&SAMPLE);
+    let first = build_locmaf_audio_chunk(&mut cmaf, sample.clone(), 960)
         .expect("最後の音声チャンクを LOCMAF の chunk に組み立てられること");
     assert_eq!(
         &first.mdat_payload[..],
         SAMPLE.as_slice(),
         "サンプルがそのまま入ること"
+    );
+    assert_eq!(
+        first.mdat_payload.as_ptr(),
+        sample.as_ptr(),
+        "受け取った Bytes をコピーせずに mdat_payload へ移すこと"
     );
     assert_eq!(
         first.base_media_decode_time, 960,
