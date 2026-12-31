@@ -1,7 +1,7 @@
 # moqt-rs のメディア payload を Bytes 化する
 
 - Created: 2026-12-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-31
 - Branch: feature/change-moqt-bytes-payload
 - Polished: {YYYY-MM-DD}
 
@@ -54,3 +54,19 @@
 
 - control message、track name、property の値型 (`LocPropertyValue::Bytes`、`TrackPropertyValue::Bytes` など)、C4M、MSF、wire エンコード用の出力 `Vec<u8>`。
 - `tobi-quic` の Bytes 化と、transport のゼロコピー送信バッファ抽象。`moqt-rs` の完了後に、quiche の `BufFactory` / `BufSplit` と s2n-quic の `SendStream::send(Bytes)` を参考に別 issue で進める。
+
+## 解決方法
+
+- `bytes` を `default-features = false` で追加し、`no_std` + `alloc` を維持した。
+- `DecodeBuffer` を `Held(Bytes)` と `Buf(BytesMut)` の enum にし、`take` は `split_to().freeze()` で payload をコピーせずに `Bytes` を返すようにした。`push_bytes` は空のときに入力を所有権ごと保持し、未処理データがある場合だけ `BytesMut` へ写して追記する。`SubgroupStreamDecoder` と `FetchStreamDecoder` に `push_bytes` を追加し、`try_read_payload` を `Option<Bytes>` にした。
+- `DecodedSubgroupObject::properties_bytes` と `DecodedFetchObject::properties_bytes` は小さな metadata なので `Option<Vec<u8>>` のままにした。
+- `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject` の payload を `Bytes` にした。`LocmafObject::decode_bytes` と `raw_boxes_bytes` を追加し、mdat / rawBoxes / genBox の payload を入力の `Bytes` の範囲として共有する。`LocmafGroupState` の再構成では mdat を 1 回だけコピーし、sample は再構成したバッファの範囲を共有する。
+- `CachedObject::payload` と `PendingSubgroupBuffer` のチャンクを `Bytes` にし、`MediaCache::insert` / `insert_without_properties` と `PendingSubgroupBuffer::push` が受け取った `Bytes` をそのまま保持するようにした。`CachedObject::properties_data` は `Vec<u8>` のままにした。
+- `moq-sub` の録画は、映像と CMAF / LOCMAF の音声を `Bytes`、LOC 音声を `Vec` として `AudioSampleData` で扱い分けるようにした。`AacDecoder` の要求を `Bytes` にし、`LocmafGroupReceiver` と `CmafObjectReceiver` に `accept_object_bytes` を追加して、LOCMAF / CMAF の stream 受信で受信した `Bytes` の範囲をコピーせずに共有するようにした。
+- `moq-pub` の `EncodedFrame` と `BufferedCmafSample` を `Bytes` にし、LOC packaging では `EncodedFrame::data` を clone で共有し、`MediaCache` への挿入境界で payload を写さないようにした。SAP Type timeline の小さい JSON は `Vec` で組み立て、挿入時だけ `Bytes::copy_from_slice` で写す既知の例外とした。
+- `tokio-moq` の `SendStream::send` は `Vec<u8>` のままとし、`RecvChunk::Data` を実長ちょうどの `Bytes` にした。QUIC / WebTransport の受信 `Vec` は容量と実長が一致すれば `Bytes::from`、異なれば `shrink_to_fit` で実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice` で写す。QMux / Prefetched は `Bytes::copy_from_slice` で `Bytes` にする。
+- datagram 経路、`RecvStream::Prefetched::prefix`、`moq-pub` の `TrackObject::payload`、認可トークン、track name、property 値、MSF、C4M は計測の結果 `Vec<u8>` のままにした。計測結果と判断理由は `docs/bytes-payload.md` と `docs/bytes-audit.md` にまとめた。
+- 検証として `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace`、`cargo build -p shiguredo_moqt --target thumbv7em-none-eabihf`、
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p shiguredo_moqt`、
+  `cargo check --manifest-path fuzz/Cargo.toml --bins` が成功した。
