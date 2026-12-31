@@ -1094,6 +1094,26 @@ fn catalog_track_names(json: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// 指定した Track が載った catalog Object が届くまで読み、Group ID と JSON を返す
+///
+/// 起動直後の catalog や別の更新で送られた catalog を読み飛ばし、対象の Track を
+/// 含む catalog を待つ。動的 Track は PUBLISH_OK を処理して Established になってから
+/// catalog に載るため、購読の前にこの関数で更新を確認する。
+async fn recv_catalog_with_track(
+    peer: &mut TestPeer,
+    alias: u64,
+    track_name: &str,
+) -> (u64, Bytes) {
+    loop {
+        let (group_id, json) = recv_catalog_object(peer, alias).await;
+        if catalog_track_names(&json)
+            .iter()
+            .any(|name| name == track_name)
+        {
+            return (group_id, json);
+        }
+    }
+}
 /// peer から SUBSCRIBE を送り、SUBSCRIBE_OK の Track Alias を返す
 async fn peer_subscribe(
     peer: &mut TestPeer,
@@ -3495,7 +3515,7 @@ async fn subscribe_tracks_track_property_filter_update_republishes_newly_passing
         wait_for(peer.send_request_ok(dynamic_request_id))
             .await
             .expect("動的 Track の PUBLISH に PUBLISH_OK を返せること");
-        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let _ = recv_catalog_with_track(&mut peer, CATALOG_TRACK_ALIAS, "camera").await;
         assert!(
             tokio::time::timeout(Duration::from_millis(100), peer.recv_request_start())
                 .await
@@ -5006,7 +5026,7 @@ async fn received_subscribe_and_update_evaluate_object_id_filter() {
         wait_for(peer.send_request_ok(publish_request_id))
             .await
             .expect("PUBLISH_OK を返せること");
-        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let _ = recv_catalog_with_track(&mut peer, CATALOG_TRACK_ALIAS, "camera").await;
 
         let subscribe_request_id = peer
             .next_request_id()
@@ -11919,7 +11939,7 @@ async fn dynamic_track_add_and_end_sends_publish_done() {
             .await
             .expect("PUBLISH_OK を返せること");
         // PUBLISH_OK の処理で catalog が再公開されたことを確認してから終了コマンドを送る
-        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let _ = recv_catalog_with_track(&mut peer, CATALOG_TRACK_ALIAS, "camera").await;
 
         commands
             .send(TrackCommand::End(b"camera".to_vec()))
@@ -12221,7 +12241,7 @@ async fn dynamic_track_objects_reach_publish_and_subscribe_subscriptions() {
             .await
             .expect("PUBLISH_OK を返せること");
         // PUBLISH_OK の処理で catalog が再公開されるまで待ち、Established になってから購読する
-        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let _ = recv_catalog_with_track(&mut peer, CATALOG_TRACK_ALIAS, "camera").await;
         let (_subscribe_request_id, subscribe_alias) =
             peer_subscribe(&mut peer, &namespace, b"camera").await;
         assert_ne!(
@@ -12316,7 +12336,7 @@ async fn ending_dynamic_track_closes_streams_and_sends_track_ended() {
             .await
             .expect("camera の PUBLISH_OK を返せること");
         // PUBLISH_OK の処理で catalog が再公開されるまで待ち、Established になってから購読する
-        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let _ = recv_catalog_with_track(&mut peer, CATALOG_TRACK_ALIAS, "camera").await;
         let (camera_subscribe_request_id, camera_subscribe_alias) =
             peer_subscribe(&mut peer, &namespace, b"camera").await;
 
@@ -12328,7 +12348,7 @@ async fn ending_dynamic_track_closes_streams_and_sends_track_ended() {
             .await
             .expect("sensor の PUBLISH_OK を返せること");
         // PUBLISH_OK の処理で catalog が再公開されるまで待ち、Established になってから購読する
-        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let _ = recv_catalog_with_track(&mut peer, CATALOG_TRACK_ALIAS, "sensor").await;
         let (sensor_subscribe_request_id, sensor_subscribe_alias) =
             peer_subscribe(&mut peer, &namespace, b"sensor").await;
 
@@ -12809,7 +12829,7 @@ async fn stop_sending_on_dynamic_subscription_keeps_publisher_and_other_subscrip
             .await
             .expect("camera の PUBLISH_OK を返せること");
         // PUBLISH_OK の処理で catalog が再公開されるまで待ち、Established になってから購読する
-        let _ = recv_catalog_object(&mut peer, CATALOG_TRACK_ALIAS).await;
+        let _ = recv_catalog_with_track(&mut peer, CATALOG_TRACK_ALIAS, "camera").await;
         let (_, subscribe_alias) = peer_subscribe(&mut peer, &namespace, b"camera").await;
 
         send_track_object(&objects_tx, 0, 0, b"first").await;
