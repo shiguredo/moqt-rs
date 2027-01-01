@@ -1932,7 +1932,7 @@ Ok(())
 }
 ```
 
-- `CwtDpopProofCodec::new` は `actx` と `ath` が同じ値になる設定、および CWT の登録済み claim key (1〜8) と衝突する設定を拒否する
+- `CwtDpopProofCodec::new` は `actx` と `ath` が同じ値になる設定、および CWT の予約・登録済み claim key (0〜8) と衝突する設定を拒否する
 - `CwtDpopProof::verify_against_cat_token` は CAT の署名、クレーム、scope、proof の署名、`ckt` / `jkt` の鍵束縛、`ath`、`actx`、鮮度、`cti` の replay をまとめて検証する。`moqt-reval` の受理可否は `claim_options` で判定し、再検証そのものは実行しない
 - `CwtDpopReplayCache` は proof の `cti` 用で、bearer の `BearerReplayCache` と代用し合わない
 - CWT 形式の proof を MOQT の AUTHORIZATION_TOKEN に載せる方法は仕様で未定義である。独自の envelope を決めない

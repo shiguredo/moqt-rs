@@ -1,8 +1,8 @@
 # moq-pub / moq-sub と仕様の差分 (足りていない機能)
 
-調査日: 2026-10-14。
+調査日: 2027-01-01。
 
-基準: develop の `08f38d2` (2026-11-22) 時点のスナップショット。
+基準: develop の `91f81a7` (2027-01-01) 時点のスナップショット。
 
 この文書はコードと仕様の差分を把握するためのスナップショットであり、最新の実装状況は
 常にコードを参照すること。
@@ -33,8 +33,8 @@ relay による namespace の集約 / forwarding) は本稿の対象外とする
    `msf::metrics` で実装済みであり、publishTracks への配置と role の MUST ペア検証だけが
    残っている。
 2. **ライブラリには API があるのに、moq-pub / moq-sub から使われていない機能**:
-   FETCH (要求側 API は transport 層で削除済み)、TRACK_STATUS、Media / Event Timeline、
-   パディング、`publishTracks`、Audio Level、`END_OF_GROUP` など。
+   TRACK_STATUS、Media / Event Timeline (SAP Type timeline 以外)、パディング、
+   `publishTracks`、Audio Level、`END_OF_GROUP` など。
 3. **アプリ機能として欠けているもの**: REQUEST_ERROR の REDIRECT 追随、トラック選択と切替、
    シーク / 巻き戻し、ライブ中の track 追加への追随、配信終了のシグナリング、統計表示。
 4. **MUST 未達 / 仕様違反になりうる箇所**:
@@ -50,15 +50,15 @@ relay による namespace の集約 / forwarding) は本稿の対象外とする
 | --- | --- | --- | --- |
 | Secure Objects による E2E 暗号化と復号 | LOC §3、MSF §4.4 | 未実装。MSF の signaling フィールドは扱うが、`ENCRYPTED_LIST` (`0x0A`) / `PADDING` (`0x32`) Object Property と暗号処理が無い | 未着手 |
 | MSF_COMPRESSION property による catalog 圧縮 | MSF §5.5 / §12.1 | 実装済み。0x78 の Track Property / Object Property を `MsfCompression` で解釈し、catalog / timeline の encode / decode が signal を受け取る | - |
-| Log / Metrics track の payload | MSF §9 / §10 | payload codec は実装済み。`msf::log` の Log Record (MOQLOG §5.3) と `msf::metrics` の Catalog Header / Metric Description / Capture Info / Metric Value (MOQMETRICS §5.3 / §5.4) を扱う。publishTracks への配置と role の MUST ペア検証は未対応 | 未着手 |
+| Log / Metrics track の payload | MSF §9 / §10 | payload codec は実装済み。publishTracks 配置と role の MUST ペア検証は未対応。MOQLOG-04 §5.2 の End of Group Object Status / 単一 Subgroup 0 / Datagram 禁止、§5.4 の Track Properties、MOQMETRICS-03 §5.3 の catalog group 先行 / §5.4 の Prior Object ID Gap / End of Group も未対応 | 未着手 |
 | LOC の Video Payload Format | LOC §2.1 | 部分実装。`loc::video_payload` で 1〜4 バイト length prefix / 3 / 4 バイト start code / length 1 = start code を扱う。example の annexB 統合と payload 内 parameter set は未対応 | 未着手 |
 | LOC の Track スコープ Property | LOC §6.1 Table 1 | PUBLISH / SUBSCRIBE_OK で受信した場合、受信側は `Subscription::peer_track_properties` から `TrackProperties::find_varint` / `find_bytes` と `codec_string` (0x11 CODEC_STRING、UTF-8 検証) で取得できる。publisher example からの送信は未対応 | 未起票 |
 | DPoP proof の送信 | C4M §4.2 / §4.3 | CWT 形式 proof の codec と一括検証 API は実装済み。CWT proof を MOQT の AUTHORIZATION_TOKEN に載せる方法は仕様で未定義であり、example の URL 経路も proof を送らない | 未起票 |
-| C4M の複合クレーム評価 | C4M §2.1.1 / 付録 A.6 | 未実装。`CatClaims::raw` に保持するだけで、nested claim set の or / and / nor を評価しない。複合クレームだけを持つトークンは `moqt` が読めず認可されない。top-level の `moqt` と複合クレームが併存するトークンは top-level だけで認可されるため、複合クレームによる制限を評価する利用側は fail-closed に扱うこと | 未起票 |
+| C4M の複合クレーム評価 | C4M §2.1.1 / 付録 A.6 | 未実装。claim key 0 を含む公式 A.6 の複合クレームは decode で `ReservedClaimKey(0)` として拒否する。claim key が 0 でない複合クレームは `CatClaims::raw` に保持し、or / and / nor を評価しない。複合クレームだけのトークンは認可されず、top-level の `moqt` と併存する場合は top-level だけで認可されるため、制限を評価する利用側は fail-closed に扱うこと | 未起票 |
 | C4M の RSA 署名 | C4M §4.2 (DPoP proof の alg) / CAT の COSE alg | 未実装。ES256 / ES384 / ES512 / EdDSA のみ | 未起票 |
 | C4M の `catreplay` 2 | C4M §3 | 未実装。2 は実装定義であり、bearer 検証では未対応として拒否する | 未起票 |
 | C4M の `moqt-reval` 再検証 | C4M §2.2 | 受理可否の判定は実装済み。既定 (再検証できない) では `moqt-reval` を持つトークンを拒否し、`revalidation_interval_seconds` で宣言した再検証能力に応じて受理する。ライブラリは Sans-I/O のため再検証そのものは実行せず、非ゼロの `moqt-reval` を持つトークンを受理した利用側がその間隔以内で検証し直す必要がある (0 は再検証しない) | 未起票 |
-| C4M の PBT モデルと fuzz の穴 | C4M 全体 (2026-11-04 時点は draft-02) | PBT の一部のモデルが実装の写経で、仕様の解釈違いを検出できない。旧 JWT 形式 proof の encode 経路 (`DpopProofBuilder::build`) や `CatClaims::validate` が fuzz の対象になっていない。テストが通っていても違反を検出できない状態が残る | 未着手 |
+| C4M の PBT モデルと fuzz の穴 | C4M 全体 (2026-11-04 時点は draft-02) | PBT の予約 claim label モデルは 0〜8 に合わせて更新済みであり、`CatClaims::validate` は fuzz 対象に追加済みである。旧 JWT 形式 proof の encode 経路 (`DpopProofBuilder::build`) の fuzz は未対応である | 未着手 |
 
 C4M draft-02 の `moqt` クレームの map 化と未知キーの fail-closed、Private Use の暫定 claim label、
 アクション 1 〜 9、`catreplay` 1 の接続束縛、CWT 形式 proof の codec と一括検証、公式ベクタへの
@@ -75,7 +75,7 @@ C4M draft-02 の `moqt` クレームの map 化と未知キーの fail-closed、
 
 | 機能 | API / 現状 | 仕様 | 影響 |
 | --- | --- | --- | --- |
-| FETCH の要求 | `Session::send_fetch` はあるが、`MoqtClient` に発行 API が無い (削除済み) | §3.2 / §9.11 | moq-sub は過去の Object を取得できない。シーク、巻き戻し、切断後の追いつきができない |
+| FETCH の任意位置指定 | `MoqtClient::fetch` と `Session::send_fetch` があり、moq-sub は映像の直近 Group と catalog の fill fetch に使う。任意の過去位置へのシークや音声の明示 FETCH は未対応 (§6.1) | §3.2 / §9.11 | シーク、巻き戻し、切断後の追いつきができない |
 | TRACK_STATUS | `send_track_status` / `forget_track_status` | §9.12 | 購読前にトラックの存在・最新 Object を確認できない。moq-pub 側は受信しても `NOT_SUPPORTED` で拒否する |
 | Media / Event Timeline | `msf::encode_media_timeline` / `encode_event_timeline` | MSF §7 / §8 | SAP Type timeline 以外のタイムラインは moq-pub が配信せず、moq-sub も受信しない |
 | Timeline のテンプレート展開 | `MsfTemplate::resolve_entry` | MSF §7.4 | テンプレート形式の Timeline を使えない |
@@ -100,7 +100,7 @@ C4M draft-02 の `moqt` クレームの map 化と未知キーの fail-closed、
 | `PUBLISH_STATE_NOTIFY` の送信 | `Session::send_publish_state_notify` に `MoqtClient` のラッパーが無い | §9.10 | publisher から状態変化を通知できない |
 | PUBLISH_OK 前の Object 送信 | `send_subgroup_header` / `send_object_datagram` が `Established` を要求する | §3.1 (MAY) | publisher は PUBLISH_OK を待つ分だけ購読確立が遅れる (違反ではない) |
 | FETCH_OK 前の Object 送信 | `send_fetch_header` が `FetchState::Established` を要求する | §3.2 (MAY) | 応答範囲の終端 (LARGEST_OBJECT が要求範囲内か) が確定するまで FETCH 応答 Object を送れない。fill fetch は `Pending` を許容するため非対称 |
-| moqt URI のパース | `msf::uri` は `moqt://authority/path?query#msf:...` を分解し、authority / path / query を RFC 3986 で検証する。`validate_moqt_endpoint_uri` は fragment なしの endpoint URI も検証し、catalog の `connectionURI` は decode / encode で検証される | §6.1 / §6.1.1 / §6.1.2 | 新規接続の確立は transport / example 層の責務である |
+| moqt URI のパース | `msf::uri` は `moqt://authority/path?query#msf:...` を分解し、authority / path / query を RFC 3986 で検証する。`validate_moqt_endpoint_uri` は endpoint URI も検証し、catalog の `connectionURI` は decode / encode で検証される。`?` だけの空 query は拒否する | §6.1 / §6.1.1 / §6.1.2 | 新規接続の確立は transport / example 層の責務 |
 
 Multipath QUIC (RFC 10069) は MOQT の仕様ではなく QUIC の拡張である。Windows 以外の
 ビルドでは `tokio_moq::multipath::MultipathOptions` と moq-pub / moq-sub の `--multipath`
@@ -125,18 +125,24 @@ Value が定義された serialization と一致しなければ MALFORMED_KEY_VA
   セッション終了に写す
 - Track スコープ側は PUBLISH / SUBSCRIBE_OK で受信した場合に
   `Subscription::peer_track_properties` で公開済みであり、最上位と内側の両方を探索できる。
-  FETCH_OK / TRACK_STATUS_OK の Track Properties は公開していない
+  FETCH_OK の Track Properties は `Session::fetch` の `Fetch::track_properties`、TRACK_STATUS_OK の
+  Track Properties は `SessionEvent::RequestOkReceived` の `track_properties` で参照できる
 - 残る制約: `LocProperties` 単体は最上位と `IMMUTABLE_PROPERTIES` の内側をまたぐ単一 ID の
   重複を検出しない (§8.4 / §12.1 条件 9)。`ObjectProperties::validate` は両リストを合わせて
   検出し、購読の cancel へ渡す。`OBJECT_PROPERTY_FILTER` の送信側フィルタは Object Properties
   の decode エラーをフィルタ不通過に畳む
+- LOC の不変プロパティ (§3.1.2): `LocProperties::video_object` / `audio_object` は `TIMESCALE` と
+  `VIDEO_CONFIG` / `AUDIO_CONFIG` を `IMMUTABLE_PROPERTIES` (0x0B) の内側に置く。`TIMESTAMP` と
+  `VIDEO_FRAME_MARKING` は Object ごとに変わるため最上位のままである
 
 ### 4.2 `isLive=false` の `targetLatency` を使う (MSF §5.2.9、moq-sub)
 
 MSF §5.2.9 は「If isLive is false, this field MUST be ignored.」と定める。
-moq-sub は `targetLatency` を無条件に再生遅延へ反映する
-(`crates/moq-sub/src/pipeline.rs`、`2150-2175`)。
-`is_live` は example から参照されていない (grep で 0 件)。VOD のトラックで不要な遅延を入れる。
+moq-sub は `targetLatency` を再生遅延へ反映するとき `isLive` を見ない
+(`crates/moq-sub/src/pipeline/runtime.rs` が `catalog_target_latency_ms` を呼び、
+`src/msf/selection.rs` の `catalog_target_latency_ms` は `MsfTrack::is_live` を参照しない)。
+`is_live` 自体は example でも参照されている (`crates/moq-sub/src/pipeline/events.rs` の
+PUBLISH 終了判定など) が、`targetLatency` の選択には使われない。VOD のトラックで不要な遅延を入れる。
 
 ### 4.3 catalog 更新をまたいだ `isLive` の False → True (MSF §5.2.8、moq-sub)
 
@@ -145,7 +151,7 @@ moq-sub は `targetLatency` を無条件に再生遅延へ反映する
 独立した Full catalog を順に観測する `MsfCatalogTracker::observe` を提供する。
 moq-sub の `MsfCatalogReceiver` は Full catalog の置き換え時と delta 適用時に tracker を更新し、
 `isLive` の False → True と `isComplete` の削除を検出する
-(`crates/moq-sub/src/catalog.rs`)。
+(`crates/moq-sub/src/pipeline/catalog.rs`)。
 
 ### 4.4 `connectionURI` の新規接続 (MSF §5.2.37)
 
@@ -261,7 +267,7 @@ Track Property としても Object Property としても設定していない
 
 publisher priority は `const DEFAULT_PUBLISHER_PRIORITY: u8 = 128;`
 (`crates/moq-pub/src/pipeline.rs`) を subgroup header と datagram の双方へ
-そのまま渡している (`:917`、`:1001`、`:1017`、`:1187`、`:1206`)。
+そのまま渡している (`DEFAULT_PUBLISHER_PRIORITY` を参照する video / audio / sap_timeline / events / fetch の送信箇所)。
 `DEFAULT_PUBLISHER_PRIORITY` Track Property (§10.4) も `SUBSCRIBER_PRIORITY` も設定せず、
 CLI に優先度のオプションも無い。音声と映像が同じ優先度になり、
 輻輳時に音声を優先する制御ができない (§5.1.3)。
@@ -325,14 +331,14 @@ publisher 起点 data stream を破棄対象へ移し、`SessionEvent::StopSendi
 (`STREAM_CANCELLED`) を発行する (`src/session/subscription/dispatch.rs`)。STOP_SENDING フレームの
 送出は I/O 層が行う。
 
-### 5.8 メディアの FETCH に応答しない
+### 5.8 メディアの FETCH の対応範囲が限定的
 
-FETCH に応答するのは catalog track だけで、映像 / 音声の FETCH は `DOES_NOT_EXIST` で
-拒否する (`crates/moq-pub/src/pipeline.rs`)。一方、SUBSCRIBE に起源を持つ fill fetch
-stream には、catalog に加えて映像 / 音声も `MediaCache` から応答する。fill fetch は
-`FETCH_HEADER` の後に fill range の Object と End of Range を書いて FIN で閉じる。
-draft-23 §3.2 は FETCH を「過去の Object を取得する」機構として定義しており、
-publisher が保持していれば応答できる。通常のメディア FETCH は未対応のままである。
+catalog track と配信中の映像 / 音声 track の FETCH は `crates/moq-pub/src/pipeline/peer.rs` から
+`serve_media_fetch` (`crates/moq-pub/src/pipeline/fetch.rs`) へ渡して応答する。`MediaCache` が
+保持する範囲だけを返し、Range Filters 付きの FETCH は `REQUEST_NOT_SUPPORTED`、未公開 track は
+`INVALID_RANGE`、降順 Group Order は未対応として拒否する。SUBSCRIBE に起源を持つ fill fetch
+stream にも catalog に加えて映像 / 音声を `MediaCache` から応答する。保持範囲外の過去 Object を
+返すことや、複数のフィルタを組み合わせた FETCH には未対応である。
 
 ### 5.9 REQUEST_UPDATE の扱いが限定的
 
@@ -359,7 +365,8 @@ MSF §5.6.2 (simulcast) / §5.6.3 (SVC) や LOC §4.4〜§4.6 が想定する
 - 音声は 48 kHz / モノラル固定 (`crates/moq-pub/src/pipeline.rs`、
   `audio_capture.rs`)。CLI にチャンネル指定が無く、ステレオ入力は
   libopus のダウンミックスに任せる (`decoder/opus.rs`)
-- `--input-mp4` のパススルーは B フレームを含む MP4 を拒否する (`mp4.rs,143,179-186`)
+- `--input-mp4` のパススルーは B フレームを含む MP4 を拒否する
+  (`crates/moq-pub/src/mp4.rs` の `open_with_options`)
 - HDR / 色情報の扱いが無い。MSF の `displayWidth` / `displayHeight` も設定しない
 - 解像度は起動時に確定し、配信中の変更ができない (`pipeline.rs`)
 
@@ -405,7 +412,7 @@ subscriber は SHOULD の前提を満たさない。
 
 ## 6. subscriber (moq-sub) に足りない機能
 
-### 6.1 FETCH を使わない (シーク、巻き戻し、欠落回収ができない)
+### 6.1 FETCH の利用が限定的 (任意位置のシーク、巻き戻し、欠落回収ができない)
 
 `MoqtClient::fetch` は存在し、`crates/moq-sub/src/pipeline.rs` の
 `fetch_recent_video_groups` が映像の購読直後に直近 Group を FETCH する。音声の明示 FETCH は
@@ -418,7 +425,7 @@ subscriber は SHOULD の前提を満たさない。
 次はできない。
 
 - 任意の過去位置へのシーク / 巻き戻し
-- 受信が途切れた任意区間の後追い填补 (直近 Group 以外)
+- 受信が途切れた任意区間の後追い補填 (直近 Group 以外)
 - 切断後に購読をまたいだ継続的な追いつき
 - VOD (MSF §5.6.7) の任意位置からの再生
 
@@ -448,8 +455,9 @@ MSF §11.5.1 は「購読者は track ごとに `authInfo` を見て認可要件
 
 残る制約:
 
-- `--subscribe-tracks` モードとそのフォールバック経路は `authInfo` を認可判定に使わず、
-  既存の URL `cat_tokens` の挙動を維持する。
+- `--subscribe-tracks` モードの SUBSCRIBE_TRACKS 要求自体には URL の `cat_tokens` を付けない
+  (`MessageParameters::new()` を渡す)。そのモードで PUBLISH を受けた per-track の SUBSCRIBE は
+  `authInfo` を認可判定に使わず、既存の URL `cat_tokens` の挙動を維持する。
 - 対応する scheme は `cat` だけである。`privacy-pass` など未対応の scheme しかない track は
   通常の per-track 経路では購読しない。
 - catalog の delta update で追加された track の購読と `authInfo` の再評価は行わない。
@@ -561,8 +569,8 @@ moq-sub が実際に載せるのは catalog の `LOCATION_FILTER` + `FILL_PARAME
 
 - Object Status (`0x3` End of Group / `0x4` End of Track、§11.1.1) の意味を解釈しない。
   Subgroup / Fetch stream では status を見ずに `payload_length == 0` を一律 skip し
-  (`pipeline.rs`、音声は `:3435-3437`)、datagram は status 付きを
-  `Ignore` にするだけである (`pipeline.rs`)。デコーダは status を保持している
+  (`crates/moq-sub/src/pipeline/stream.rs` / `media.rs` の `payload_length == 0` の分岐)、
+  datagram は status 付きを `Ignore` にするだけである。デコーダは status を保持している
   (`src/stream/decoder.rs`) ため、Group / Track の終端を PUBLISH_DONE 頼みでしか
   検知できない
 - PUBLISH_DONE (§9.9) は PUBLISH 起点の video / audio について恒久終了の判定に使わず、
@@ -580,7 +588,10 @@ Media / Event Timeline (§7 / §8)、`msf::uri` の範囲パラメータ (§11.1
 SAP Type timeline は moq-pub が発行し moq-sub が
 自動購読するが、受信した record は再生・表示に使わず、公開 API やイベントチャネルへも出さない。
 SAP Type timeline には `CmsfSapTypeTimeline` の逐次適用状態があり、independent / incremental の
-規則を扱う。一方、一般の Media Timeline / Event Timeline の状態型は無い。
+規則を扱う。moq-pub の `SapTimelineRecords` は Group 先頭 Object の independent timeline に
+アクセス可能な全 record を Location 昇順で載せ、media_cache の保持窓と `accessibleWindowTime` の
+小さい方で窓外の record を捨てる (16,384 件の防御的上限あり)。一方、一般の Media Timeline /
+Event Timeline の状態型は無い。
 
 ### 6.13 再生面の機能が無い
 
@@ -652,7 +663,8 @@ moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 4
 `crates/tokio-moq/README.md` に明記されている内容の再掲を含む。
 
 - `wt-h3` は data stream の reset で `RESET_STREAM_AT` を送出できる。request stream の
-  cancel は `reliable_size: None` のため従来の `RESET_STREAM` を使う。`wt-h2` / QUIC /
+  cancel も、ピアが `reset_stream_at` に対応していれば `reliable_size: None` で
+  `RESET_STREAM_AT` (Reliable Size はストリームヘッダー長) を使う。`wt-h2` / QUIC /
   QMux は Reliable Size 付き reset に未対応で `Unsupported` を返す
 - `wt-h2` の reset は `WT_RESET_STREAM` capsule に依存し、リレーの対応が要る。
   また §6.2 により datagram が reliable / ordered になるため、音声を datagram で
@@ -661,10 +673,33 @@ moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 4
   無いため native QUIC と同じ `moqt-23` を広告する。QMux 自身の §8.1 は「QUIC マッピングと
   異なる識別子」を MUST で求めるため、この選択は同節から外れる (interop を優先した)。
   両 draft が決着したら見直す
+- QMux の ALPN 交渉に失敗した場合、QMux §8.1 は TLS ハンドシェイクを
+  `no_application_protocol` alert で中断する MUST を課すが、rustls 0.23.49 の TCP TLS
+  クライアントはこの alert を送れない。rustls 0.23.49 は 2026-12-18 時点の最新 stable であり、
+  0.24.0-dev.4 は pre-release である。本実装はハンドシェイク完了後に ALPN を確認し、
+  一致しなければ接続を閉じる (上流の制約)
 - `qmux` の DATAGRAM は経路での損失を下位の TCP が再送するため起きないが、TCP が再送した
   分だけ遅延が伸びる。加えて QMux はアプリへ速やかに配送できない DATAGRAM の破棄を許すため
   (draft-ietf-quic-qmux-02 Section 6)、受信側のバッファが溢れると欠落しうる。また
   `RESET_STREAM_AT` を実装しないため、reset の `reliable_size` は常に `None` になる
+- `MoqtClient::max_datagram_size` で送信可能な datagram payload の最大を取得できる。native QUIC は
+  tobi-quic の DATAGRAM 上限、H3 は HTTP/3 datagram のヘッダーを差し引いた値、H2 は
+  `SETTINGS_MAX_FRAME_SIZE` から求めた保守的上限、QMux はピアの `max_datagram_frame_size` と
+  `max_record_size` から求めた上限を返す
+- `MoqtClient::export_keying_material` は WebTransport over HTTP/2 で利用できる。WebTransport over
+  HTTP/3 は tobi-quic が TLS keying material exporter を公開しないため `Unsupported` を返す。
+  上流の tobi-quic への申し送りは、`Connection::export_keying_material` 相当の API を追加し、
+  内部の rustls `ConnectionCommon::export_keying_material` を呼べるようにすることである。
+  tokio-moq 側でラベル `EXPORTER-WebTransport` と WebTransport Exporter Context を組み立てる。
+  native QUIC と QMux も WebTransport セッションでは
+  ないため `Unsupported` を返す
+- WebTransport over HTTP/3 のセッション終了時は、待機中でないアイドルなストリームも
+  `WT_SESSION_GONE` の `RESET_STREAM_AT` (ピアが未対応なら `RESET_STREAM`) と
+  `STOP_SENDING` で中断する。WebTransport over HTTP/2 には H3 §6 と同等の全ストリーム中断の
+  MUST がないことを確認した
+- WebTransport over HTTP/2 の CONNECT stream の clean な終了は code 0 / 空理由の peer close として
+  扱い、MOQT へ `PeerClosed` を通知する。`WT_CLOSE_SESSION` の code / reason は保持し、
+  接続エラー (`Event::StreamReset`) は従来どおり `ConnectionFailed` として扱う
 - QMux 上の MOQT を扱う individual draft
   (`refs/moq/draft-nandakumar-moq-qmux-moqt-00.txt`) は MOQT draft-16 を前提としており、
   同 draft の control stream (双方向 stream 0) は draft-ietf-moq-transport-23 §6.4.1
@@ -676,8 +711,14 @@ moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 4
   MUST で要求するためである。DNS の非同期解決と SVCB/HTTPS レコードの解釈は対象外であり、
   SETUP は勝者だけで交換するため SETUP の失敗は別経路へのフォールバックを起こさない
   (`docs/happy-eyeballs.md`)
+- Happy Eyeballs §5.3 の RFC 6724 Destination Address Selection は、Rule 6 (Precedence) /
+  Rule 7 (native transport) / Rule 8 (scope) / Rule 10 (安定順序) を実装する。Rule 1〜5 と 9 は
+  送信元アドレス選択や到達性・deprecation などの状態を必要とするため OS の解決器と送信元
+  アドレス選択に委ねており、それらを必要とする環境では §5.3 の MUST の一部が OS 依存である
+  (`docs/happy-eyeballs.md`)
 - 証明書検証は既定で `rustls-platform-verifier` を使う。`--cert` で CA 証明書を指定した場合はその証明書だけで検証し、`--insecure` を明示したときだけ検証をスキップする。mTLS (§15.3.1) には対応しない
-- 0-RTT (§6.3.1) と再接続 / セッション再開は未対応 (`rg 'early_data|0-rtt|resumption' crates/` が 0 件)
+- 0-RTT (§6.3.1) と再接続 / セッション再開は未対応 (`crates/tokio-moq/src/webtransport_h3.rs` は
+  0-RTT を使わないと明記し、`connect_early` を呼ばない。`crates/tokio-moq/README.md` も同じ)
 - 無通信時の切断対策が無い。§15.6.1 が挙げる 3 つの選択肢 (transport の keep-alive、
   定期 control message、切断後の再接続) のいずれも実装していない
 - §15.6 (Timeouts) が挙げる待機箇所と、ライブラリが自前のタイマーで課す上限の対応は次のとおり。
@@ -706,12 +747,6 @@ moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 4
 
 実装漏れではないが、調査中に見つかった記述のずれを記す。
 
-- moq-pub のフラグ名: 実際は `--audio-subgroup` (既定が datagram) だが、
-  `crates/moq-pub/src/error.rs` と `:213` のメッセージは
-  `--audio-datagram` と案内している
-- `crates/moq-sub/README.md:76` は「moq-pub は `--audio-datagram` でこの配送を選べる」と
-  書くが、そのようなフラグは無い (既定が datagram で、subgroup にするのが `--audio-subgroup`)。
-  `crates/moq-sub/src/pipeline.rs` のコメントも同じ
 - MSF v02 §11.4 は `PUBLISH_DONE` を使う (v01 §11.3 の `SUBSCRIBE_DONE` から改名されている)。
   実装は改名後に追従している
 
@@ -719,21 +754,18 @@ moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 4
 
 利用者に直接見える欠落から順に並べる。
 
-1. request stream GOAWAY の同一移行先 URL を指す複数 request の session 共有と、FETCH の
-   request 単位移行 (6.6) — side session を URL 単位で共有し、FETCH の要求を追跡する必要がある
-2. メディアの FETCH 不在 (5.8 / 6.1) — シーク、巻き戻し、欠落回収ができない
+1. side session 自身が GOAWAY / 切断を受けた場合の再移行 (6.6) — 現在はログを残して配送を止める
+2. メディア FETCH の対応範囲の限定 (5.8 / 6.1) — 任意の過去位置へのシーク、巻き戻し、欠落回収ができない
 3. 配信終了のシグナリング (5.1) — 正常終了、VOD 化、恒久終了を伝えられない (MSF §11.4)
 4. authInfo (6.4) — `--subscribe-tracks` モード、未対応 scheme、delta 追加 track、移行先 catalog の再評価は未対応
 5. catalog delta で増えた track への追随 (6.3) — 動的な配信構成に追随できない
 6. Object Status と PUBLISH_DONE の未解釈 (6.11) — トラック終端を正しく検知できない
 7. 配送タイムアウトの未設定 (5.3) — ライブ遅延が伸びる
 8. トラック選択 (6.2) と `isLive=false` の扱い (4.2 / 4.3) — 意図しないトラックを選ぶ
-9. Object 側 `IMMUTABLE_PROPERTIES` 内側の Audio Level / Video Frame Marking 違反の
-   `MALFORMED_KEY_VALUE` によるセッション終了が未対応 (4.1) — 探索は実装済み、エラー分類が残る
-10. `END_OF_GROUP` (3 章) / Track Properties / `EXPIRES` (5.2〜5.5) — リレーと購読者への情報不足
-11. Range Filters の FETCH / fill fetch 対応 (5.6 / 6.10)、TRACK_STATUS (5.7 / 6.8)、REDIRECT (6.7)、pause (6.9)
-12. Timeline / Metrics (5.13、6.12)、複数トラック配信 (5.10)
-13. extension negotiation の API 非公開 (4.8)、PUBLISH_OK / FETCH_OK 前の Object 送信 (3 章、いずれも MAY)
+9. `END_OF_GROUP` (3 章) / Track Properties / `EXPIRES` (5.2〜5.5) — リレーと購読者への情報不足
+10. Range Filters の FETCH / fill fetch 対応 (5.6 / 6.10)、TRACK_STATUS (5.7 / 6.8)、REDIRECT (6.7)、pause (6.9)
+11. Timeline / Metrics (5.13、6.12)、複数トラック配信 (5.10)
+12. PUBLISH_OK / FETCH_OK 前の Object 送信 (3 章、いずれも MAY)
 
 ## 10. 要確認
 
@@ -749,8 +781,8 @@ moqt-rs の `playout::stretch` は 8 kHz / 16 kHz / 32 kHz / 48 kHz / 24 kHz / 4
 - 0-RTT: rustls の `enable_early_data` 既定は false。tobi-quic の `connect_early` を使うかは未検討
 - `connectionURI` で指定された MOQT endpoint へ新しい接続を張る処理を
   transport / example 層のどちらに置くか (§5.2.37 / §6.1)
-- 送信パラメータ検証の残存ギャップ (`src/session/subscription/send.rs` / `:307` /
-  `:323` / `:927` のコメント) を encode 前に閉じるか
+- 送信パラメータ検証の残存ギャップ (`src/session/subscription/send.rs` の
+  `send_subscribe` / `send_publish` / `send_publish_state_notify` のコメント) を encode 前に閉じるか
 - リレー経由でない直接 subscriber の受け入れは、moq-pub が client 専用 (待ち受け API 無し) の
   ため不可。要件次第で判断が必要
 - MSF §7.1 は template 形式と explicit payload の併用を MUST NOT とする。library は

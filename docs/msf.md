@@ -15,6 +15,7 @@
   - Catalog の encode / decode は `MsfCompression` を引数に取る。`Gzip` のときだけ gzip 圧縮 / 展開し、`None` では magic byte があっても自動展開しない (§5.5 / §12.1.1)
   - `msf::receiver::MsfCatalogObject::decode_with_compression` は、呼び出し側が渡す `MsfCompression` と catalog を取得した URI の fragment を受け取り、圧縮展開の後に `msf::resolve_catalog_variables` で変数置換してから decode する
   - `msf::receiver::MsfCatalogObject::decode_with_object_properties` は、Track Property と Object Property の併用を §12.1 の MUST NOT として拒否する (`MalformedTrack`)。fragment は `decode_with_compression` へ渡す
+  - INCLUDE_PROPERTIES=0 の OK 応答でも、publisher は MSF_COMPRESSION Track Property を残す (§12.1.1 の MUST include を §9.19.22 の SHOULD より優先する)。SUBSCRIBE_OK / FETCH_OK / TRACK_STATUS_OK / PUBLISH が対象であり、IMMUTABLE_PROPERTIES の内側に置かれた MSF_COMPRESSION を残すため IMMUTABLE_PROPERTIES 自体も残す
 - Delta 適用 (`MsfCatalog::apply_delta`)
   - clone の継承解決 (`MsfCloneTrack::into_track`) と add / remove / clone / update の順次適用
   - 途中で失敗した場合は適用済みの変更を逆順に巻き戻し、呼び出し前のカタログ (tracks / removedTracks / generatedAt) を保つ
@@ -22,7 +23,7 @@
   - clone 以外の track は、namespace を省略すると catalog track の MOQT Track Namespace を継承する。clone は clone 固有の規則 (§5.1.6) により、namespace を明示すればそれを使い、省略すれば親トラックの namespace を継承する。clone の parentNamespace を省略した場合は catalog namespace を親の namespace と仮定する (§5.2.35)。名前の比較はカタログの `/` 区切り文字列ではなく、§11.2 の写像後のバイト値で行う
   - add するトラックは適用時点で §5.2 各フィールドの MUST を検証し、add 操作内の全トラックを検証してから追加する
   - 適用後の Full Track Name の一意性と、宣言された targetLatency / buffers のグループ内一致を再検証する (省略は player の裁量のため比較対象外、isLive=false は無視)
-  - 削除済みの同じ Full Track Name の再追加は属性変更を許可し、isLive の false から true への変更だけを拒否する (§5.2.7)。v02 は v01 の属性不変 MUST を削除した
+  - 削除済みの同じ Full Track Name の再追加は属性変更を許可し、isLive の false から true への変更だけを拒否する (§5.2.8)。v02 は v01 の属性不変 MUST を削除した
 - カタログトラック名 (`MSF_CATALOG_TRACK_NAME` = "catalog")
 - Track (`MsfTrack`)：Codec / Video / Audio は draft 上の論理的な分類で、実体は単一の `MsfTrack` のフィールド
   - 共通：name / namespace / packaging / packagingMetadata / eventType / role / isLive / label / lang / targetLatency / buffers / trackDuration / renderGroup / altGroup / initRef / depends / parentName / template / maxGopDuration / maxGroupDuration
@@ -43,7 +44,10 @@
     対象外であり、altGroup 内の全 Object の media duration の一致は `VariantObject` も catalog も media duration を
     持たないため検証しない。catalog 単体から multi-variant switching の利用有無は判定できないため、catalog の
     検証では keyframeSpacing を必須にしない
-  - `accessibleWindowTime` は DVR ウィンドウを wallclock ms で表す (§5.2.45)。同じ altGroup の track は、すべて値を持たないか、すべて同じ値を持つこと。isLive による例外はない。timeline の trim と subscriber の取得制約は timeline 経路の実装に依存するため未実装である
+  - `accessibleWindowTime` は DVR ウィンドウを wallclock ms で表す (§5.2.45)。同じ altGroup の track は、すべて値を持たないか、
+    すべて同じ値を持つこと。isLive による例外はない。SAP Type timeline の moq-pub 経路は media_cache の保持窓と
+    `accessibleWindowTime` の小さい方で record を刈る (現状 moq-pub は `accessibleWindowTime` を設定しないため
+    保持窓だけを使う)。一般の Media Timeline の trim と subscriber の取得制約は timeline 経路の実装に依存するため未実装である
   - `depends` は track name (JSON String) または renderGroup (JSON Number) の配列 (§5.2.15)。String は依存元以外の
     track にちょうど 1 つ、Number はカタログ内の renderGroup に一致しなければならず、未解決、同名複数、自己参照を
     拒否する。公開型は `MsfDependency` で、`Vec<String>` からの破壊的変更である。`eventType` が
@@ -64,7 +68,9 @@
   - `catalog_track_name_bytes`：カタログの track name を MOQT のバイト列に写像する
   - `MsfCatalog::validate_track_names`：基準 namespace を渡して Full Track Name の一意性と 4,096 バイト制限を検証する
   - `MsfCatalogTracker::observe`：独立した Full catalog を順に観測し、`isComplete` の削除
-    (§5.1.3) と `isLive` の False → True (§5.2.8) を拒否する
+    (§5.1.3) と `isLive` の False → True (§5.2.8)、同じ Full Track Name の template の変更
+    (§7.4.2) を拒否する。template 属性の有無 (None) も変更として扱い、履歴のメモリ上限には
+    template の保持分も含める
 - 関連型
   - clone 用 `MsfCloneTrack` (parentNamespace / packagingMetadata の継承に対応)
   - `MsfAuthInfo::cat_token_value`：`cat` scheme の `value_raw` を JSON 文字列として読み、
@@ -75,15 +81,29 @@
     percent-encoding が不正な場合は `None`（draft-ietf-moq-msf-02 §5.2.42 / §5.2.43、
     draft-ietf-moq-c4m-02 §8.2.1。draft 由来であり将来変更されうる）
   - media timeline は depends 必須で、renderGroup 内の全 track が対象なら renderGroup を参照し個別名を併記しない (§7.2)
-  - event timeline の depends は index が MediaPtsMs を参照する場合だけ必須で、`validate_event_timeline_depends(catalog, timeline)` で検証する (§8.3)。CMSF の SAP Type timeline track は eventType が `org.ietf.moq.cmsf.sap` の場合に media track 名ちょうど 1 要素の depends を MUST とし、完全カタログと depends を明示した clone / update の断片で検証する (§3.8.2)
+  - event timeline の depends は index が MediaPtsMs (M) を参照する場合だけ必須で、
+    `validate_event_timeline_depends(catalog, timeline)` (catalog 全体) と
+    `validate_event_timeline_depends_for_track(catalog, track, timeline)` (track 単位) で検証する (§8.3)。
+    T (wallclock) / L (Location) index は Media Timeline track を参照しないため depends を要求しない。
+    複数の event timeline track がある場合は per-track API を使う。CMSF の SAP Type timeline track は
+    eventType が `org.ietf.moq.cmsf.sap` の場合に media track 名ちょうど 1 要素の depends を MUST とし、
+    完全カタログと depends を明示した clone / update の断片で検証する (§3.8.2)
   - 両 timeline とも mimeType の値を要求しない。renderGroup の一部だけが対象という判定は catalog からできないため publisher の責務である
   - 削除用 `MsfRemoveTrack`
   - `MsfInitData` / `MsfBuffers` / `MsfPackaging` (loc / mediatimeline / eventtimeline / moqlog / moqmetrics / catalog / cmaf / locmaf)
-- multi-variant switching: `msf::variant` の `select_initial_variant` が帯域と keyframeSpacing から初期購読先を選び、`switch_target` が `(G - G0) * S + N` の switch point 判定と target Group ID を返す。`TrackSwitchState::switch_to` は旧購読の解除、target の Object 0 からの受信、decoder 再初期化を含む action を返す (§6.3)
+- multi-variant switching: `msf::variant` の `select_initial_variant` が帯域と keyframeSpacing から初期購読先を選び、
+  `switch_target` が `(G - G0) * S + N` の switch point 判定と target Group ID を返す。`TrackSwitchState::switch_to` は
+  旧購読の解除、target の Object 0 からの受信、decoder 再初期化を含む action を返す (§6.3)。MSF §6.3.2 の式は
+  `(G * S + N) / T` と G0 を引かないが、§4.3 が alternate group 内の共有開始 Group ID を許すため、実装は開始 Group ID G0 を
+  引いた式を使う (仕様の式が G0 = 0 を暗黙前提にしていると解釈している)
 - 優先度: カタログの publisher priority は 64、カタログ購読の SUBSCRIBER_PRIORITY は 64 とし、media の既定値 128 より高くする (Appendix A.1.3 の SHOULD)
 - 検証規則
   - targetLatency / buffers のグループ内一致 (宣言値のみ。isLive=false は無視)
   - isComplete=false 禁止
+  - template は同じ Full Track Name の track で変更禁止 (§7.4.2)。catalog 更新をまたぐ変更は `MsfCatalogTracker::observe` が拒否する
+  - framerate / maxGopDuration / width / height / displayWidth / displayHeight は audio-only の track と media 以外の packaging の track で拒否する (§5.2.21 / §5.2.25 / §5.2.27 / §5.2.28 / §5.2.31 / §5.2.32 の SHOULD NOT)。種別を判定できない track では判定しない
+  - samplerate / channelConfig は video-only の track と media 以外の packaging の track で拒否する (§5.2.4.1 の SHOULD NOT)。ただし §5.2.29 / §5.2.30 は audio codec の track に samplerate / channelConfig を MUST とするため、audio と判定できる track では拒否しない (§5.2.4.1 の「個別フィールドの厳しい制約が優先する」に従う)。種別を判定できない media track では判定しない
+  - Event Timeline の record は同じ index reference type (T / L / M) を使う (§8.2 の SHOULD)。混在する timeline は decode と encode で拒否する
   - timeline の depends / mimeType 必須
   - initRef の initDataList 参照整合性
   - initDataList の type は `inline` / `track-property` / `object-property`。property 型の data は `0x` + 1〜16 桁の hex (2^62 - 1 以下) で、inline の Base64 検証は 0342 が担当する。cmaf の initRef は `inline` または `track-property` だけを許し、`object-property` と role に対応しない `track-property` を拒否する (§3.1)。locmaf の initRef は type を問わない
@@ -187,6 +207,7 @@ CENC の signaling を型として扱う。signaling に加えて、ライブ LO
 - `MsfCatalog` に `content_protections: Vec<CmsfContentProtection>` を持つ。JSON のキーは `contentProtections`。空のときは出力しない
 - `CmsfContentProtection` は `ref_id` (`refID`) / `default_kids` (`defaultKID`) / `scheme` / `drm_system` (`drmSystem`) を持つ
   - `scheme` は `CmsfScheme` (`Cenc` / `Cbcs`)。CMSF-02 §5.2.1.3 Table 10 の許容値は `cenc` / `cbcs` だけであり、`cbc1` / `cens` は拒否する
+  - 同じ `altGroup` を持つ switching set の track 群は、`contentProtectionRefIDs` が参照する `scheme` を揃えなければならない (§5.2.1.3)。full catalog の decode / encode と delta 適用後で検証し、異なる scheme が混在する場合は `InvalidCatalog` で拒否する
   - `defaultKID` は 1 要素以上を要求する (実装判断。要素が無い entry は既定の鍵を 1 つも示さず意味を持たないためである)
   - `refID` はカタログ内で一意でなければならない
 - `CmsfDrmSystem` は `system_id` (`systemID`) / `la_url` (`laURL`) / `cert_url` (`certURL`) / `authz_url`
@@ -196,6 +217,7 @@ CENC の signaling を型として扱う。signaling に加えて、ライブ LO
 - 値の検証 (decode と完全カタログの encode の両方)
   - `defaultKID` の各要素と `systemID` は `8-4-4-4-12` の 16 進表記であること。大文字小文字は問わない
   - `pssh` は Base64 として decode できること
+  - §5.2.1.4.5 の「ライセンス取得に PSSH データを要する DRM システム (e.g., Widevine, PlayReady) では `pssh` が SHOULD」は、仕様が名指しする Widevine (`edef8ba9-79d6-4ace-a3c8-27dcd51d21ed`) と PlayReady (`9a04f079-9840-4286-ab92-e65be0885f95`) の entry で `pssh` の欠落と空文字列を拒否する。他の DRM システム (FairPlay など) の `pssh` 欠落は受理する
   - `refID` と `drmSystem` の `URL` (`laURL` / `certURL` / `authzURL`) は空文字列でないこと (実装判断。空の ID は
     識別子として意味を持たず、空の URL は取得先を示さないためである)
   - §5.2.1.4.3 の「サーバー証明書を要する DRM (e.g., FairPlay Streaming) では `certURL` が REQUIRED」は、仕様が名指しする FairPlay (`CMSF_FAIRPLAY_SYSTEM_ID`) だけを検査する。他の DRM が証明書を要するかはカタログから判定できない
@@ -297,9 +319,12 @@ SAP Type timeline は Event Timeline の特別な形で、各 Object の SAP typ
   `--stream-mapping group` / `object` と併用でき、カタログは
   `build_catalog_json_with_event_timelines_and_emsg` で emsg と同時に組み立てる
 - moq-pub は cmaf 映像の各 Object と同じ Group ID / Object ID で timeline Object を 1 つ生成する。Object ID 0 は
-  independent timeline (record 1 件)、Object ID 1 以降は incremental update (record 1 件) であり、record は Group
-  先頭 Object が SAP type 1、それ以降が SAP type 0、`time_ms` は Object の timestamp を track の timescale から
-  ミリ秒へ floor 換算した値である。timeline Object は Subgroup ID 0 の 1 本の stream で送り、PUBLISH、受信 SUBSCRIBE、
+  independent timeline で、その時点でアクセス可能な全 record を Location 昇順に載せる。Object ID 1 以降は
+  incremental update で、その Object の record 1 件だけを載せる。record は Group 先頭 Object が SAP type 1、
+  それ以降が SAP type 0、`time_ms` は Object の timestamp を track の timescale からミリ秒へ floor 換算した値である。
+  履歴は `SapTimelineRecords` が保持し、media_cache の保持窓 (`cache_duration_ms`) と、指定があれば
+  `accessibleWindowTime` の小さい方で窓外の record を捨てる。実装上の防御的上限として 16,384 件を超えたら
+  古い record から捨てる。timeline Object は Subgroup ID 0 の 1 本の stream で送り、PUBLISH、受信 SUBSCRIBE、
   FETCH、FILL fetch、media_cache、shutdown、PUBLISH_DONE、GOAWAY migration (session / request) の経路に載せる。
   Track Properties は `MAX_CACHE_DURATION` を告知する。timeline track は暗号化対象外であり、`--clear-key` は映像・
   音声の cmaf Object だけを暗号化する
@@ -308,10 +333,13 @@ SAP Type timeline は Event Timeline の特別な形で、各 Object の SAP typ
   テストは無く、request 単位の GOAWAY migration は実 stream テストで確認している
 - moq-sub は映像 track を選んだあと、その track 名を `depends` に持つ SAP Type timeline track を
   `select_sap_type_timeline_track` で探して namespace を解決し、自動で SUBSCRIBE する。映像 track を選ばない場合は
-  購読しない。timeline Object は Track Property の `MSF_COMPRESSION` に従って `decode_event_timeline` で decode し、
+  購読しない。timeline Object は Track Property と Object Property の `MSF_COMPRESSION` から解決した圧縮方式で
+  `decode_event_timeline` で decode し、
   `CmsfSapTypeTimeline::apply_object` で適用する。成功時は `tracing::info!`、解析・検証失敗は警告、古い Group・重複・
   逆順は debug ログを出す。record 列は `SapTimelineState` に保持するが再生には使わず、公開 API やイベントチャネルは
   追加していない。`MSF_EVENT_TIMELINE_HEADER` は読まず、SAP timeline の datagram は無視し、明示 FETCH も発行しない
+- SAP Type timeline でも Track Property と Object Property の `MSF_COMPRESSION` の併用は §12.1 の MUST NOT であり、
+  Session が Malformed Track として購読を cancel する。未サポートの値を持つ Object の payload は処理しない
 - moq-sub は timeline の購読に失敗しても、または `MSF_COMPRESSION` が不正でも、警告を出して SAP timeline なしで
   映像 / 音声の再生を続ける。移行時は record を保持したまま最後に受信した Location から再購読し、incremental を
   追加する。独立 timeline を受け取っていない空状態でも Object ID 1 以上の incremental を適用し、途中参加では購読前の
@@ -354,7 +382,11 @@ moq-pub は `--packaging cmaf` で cmaf packaging の track を配信する。
 moq-sub は cmaf packaging の映像 / 音声 track を購読し、デコードと `--mp4` 録画に載せる。受信側の判断は次のとおりである。
 
 - Object の payload をトップレベルの box の境界で分割し、`moof` + `mdat` の組ごとに `Fmp4SegmentDemuxer` で sample を取り出す。1 Object に複数の CMAF Chunk を載せる publisher も受理する (§3.3)。
-- `moof` の `traf` / `tfhd` の track_ID が init segment の media trak と一致することを、`MoofBox` を直接 decode して確かめる。`Fmp4SegmentDemuxer` は init segment で読み飛ばした track の `traf` をエラーにせず捨てるため、demux の結果だけでは「1 Object が単一の track だけを運ぶ」ことを確かめられない。traf の数は問わない (ISO/IEC 14496-12 は同じ track の `traf` を複数置くことを認めている)。
+- `moof` の `traf` / `tfhd` の track_ID が init segment の media trak と一致することを、`MoofBox` を直接 decode して確かめる。
+  `Fmp4SegmentDemuxer` は init segment で読み飛ばした track の `traf` をエラーにせず捨てるため、demux の結果だけでは
+  「1 Object が単一の track だけを運ぶ」ことを確かめられない。`traf` が 0 個の `moof` は CMSF-02 §3.3 の MUST に反する
+  ため拒否し、複数ある場合はすべての `track_ID` が一致することを要求する (ISO/IEC 14496-12 は同じ track の `traf` を
+  複数置くことを認めている)。
 - Group の先頭 Object の先頭 sample がキーフレームであることを確かめる (§3.4)。満たさない Object は破棄する。
 - group mapping では 1 Group = 1 Subgroup (Subgroup 0) を受信する。group mapping で 1 Group を複数の Subgroup に
   分ける publisher には対応しない。moq-sub の group 経路は stream ごとに復号器を作るため、Subgroup をまたぐ参照が
@@ -412,7 +444,8 @@ cmaf の `tfdt` は media time であり、それ自体には壁時計の情報�
 - §5.3 の protection scheme specific data (CMAF Header に `sinf` / `schm` / `schi` / `tenc` を含める MUST) は、CMAF Header が inline / track-property のどちらで運ばれても、コアでは同じ理由で検証しない。moq-sub の受信側は CMAF Header を解析して検証する
 - SAP Type timeline (§3.8) は moq-pub の `--sap-timeline` による発行と moq-sub による自動購読まで実装するが、受信した
   record は再生・表示に使わず、公開 API やイベントチャネルへも出さない。`MSF_EVENT_TIMELINE_HEADER` の内容は
-  ライブラリが解釈せず、`accessibleWindowTime` の窓による record 除外も呼び出し側の責務のままである
+  ライブラリが解釈しない。`accessibleWindowTime` の窓による record 除外は moq-pub の `SapTimelineRecords` が行い、
+  ライブラリの `CmsfSapTypeTimeline` は行わない
 - `emsg` (§3.7.5) はカタログの track フィールド、`CmsfEmsg::matches`、Event Message box の codec を実装する。
   moq-pub は cmaf 映像のキーフレーム Object にだけ Event Message box を生成し、音声の Object や任意のイベントには
   対応しない。moq-sub は受信した Event Message box をログに出すだけで、利用者向けのイベントチャネル API を
@@ -431,13 +464,13 @@ cmaf の `tfdt` は media time であり、それ自体には壁時計の情報�
 次の規則はカタログから判定できないため、ライブラリでは検証しない。
 
 - §3.1 の CMAF Header が track の寿命の間変わらないこと、および publisher が MSF-02 §12.2 の Track property を送ること
-- §3.2 の switching set：altGroup を共有し、Group 番号を media time で揃えること。altGroup 内の streamMapping 一致は別途検証する
+- §3.2 の switching set：altGroup を共有し、Group 番号を media time で揃えること。altGroup 内の streamMapping と content protection scheme の一致は別途検証する
 - §3.3 の Object Packaging：Object が moof と mdat を持ち、単一 track であること
 - §3.4 の Group Packaging：Group が SAP type 1 か 2 で始まり、Group 境界が CMAF Fragment 境界に揃うこと
 - §3.5 の group mapping で Subgroup 0 に置く SHOULD、object mapping で Subgroup ID を Object ID と一致させること、mapping ごとに altGroup を分けること
 - §3.6 の altGroup 内の Object の media duration の一致 (Object 数と `keyframeSpacing` の一致は `validate_multi_variant_packaging` が入力メタデータから検証する)
 - §3.8.1 の T_SAP の値の正しさ、§3.8.3 の更新規則のうち `accessibleWindowTime` の窓による record 除外
-  (更新規則の逐次適用は `CmsfSapTypeTimeline` が担い、moq-sub が受信時に適用する)
+  (更新規則の逐次適用は `CmsfSapTypeTimeline` が担い、moq-sub が受信時に適用する。moq-pub の `SapTimelineRecords` は record 除外を行う)
 - §5.1 の `encryptionScheme` が Common Encryption の signaling に使われていないこと
 
 ## LOCMAF
@@ -468,7 +501,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 - Object の欠落 (Object ID の飛び、subgroup stream の reset) を検出したら、以降の delta を適用してはならない (MUST NOT)。次の full chunk、次の rawBoxes Object、または次の group から再開する。欠落の検出と state の reset は session / application の責務である
 - Object の形は 2 つある。moof を持つ形は `genBox* → locmafHeader → mdat raw payload`、もう 1 つは Object 全体が単一の rawBoxes 要素になる形である (§7)
 - element_type は 1 = genBox、2 = locmafFullHeader、3 = locmafDeltaHeader、4 = rawBoxes である (§7.1 Table 2)。full と delta の区別は element_type だけで行い、Object の位置から推測してはならない
-- 未知の先頭 element_type は malformed として拒否する。未知の要素は自己区切りではないため読み飛ばせない。rawBoxes が先頭以外に現れる Object は拒否する。header の property block より後ろのバイト列は mdat payload として扱うため (§7.1)、header の後に genBox が続く Object は受理され、その genBox は mdat payload の一部になる
+- 未知の先頭 element_type は malformed として拒否する。未知の要素は自己区切りではないため読み飛ばせない。rawBoxes が先頭以外に現れる Object は拒否する。header の property block より後ろのバイト列は mdat payload として扱う (§7.1)。仕様 §7.1 は header の後に genBox が続く Object を malformed とするが、mdat payload は任意バイト列であり、実装は header 以降を mdat payload として扱うため genBox の混入を検出しない
 - rawBoxes Object は in-group の delta state を reset する (§9.3)。直後の moof を持つ Object は full header でなければならない
 - sample を持たない event-only track の full header は、`trunSampleCount = 0`、`tfdtBaseMediaDecodeTime`、対象 chunk の `emsg` genBox、空の mdat payload で表す (§14)
 - field ID は LOC-05 の Properties ではなく、LOCMAF-02 §10 が独自に定める (§7.3)。偶奇の framing だけを LOC と共有する。未知の field ID は偶奇の framing で読み飛ばし、同じ field ID の重複は拒否する
@@ -518,6 +551,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
   - Catalog Header (`CatalogHeader`) と Metric Description (`MetricDescription`) の
     encode / decode (draft-jennings-moq-metrics-03 §5.3)。Metric Index は catalog group の
     Object ID であり payload には含めない
+  - Catalog Header の `version` は `CATALOG_FORMAT_VERSION` (= 1) だけを受理し、decode と encode の両方で他の version を `InvalidMsfPayload` として拒否する (§5.3: "Version: The catalog format version. This document defines version 1.")。現行仕様が version 1 だけを定義するため未対応 version を拒否する
   - Capture Info (`CaptureInfo`) と Metric Value (`MetricValue`) の encode / decode (§5.4)。
     Value Representation は unsigned (vi64) / signed (64-bit two's complement) /
     float (IEEE 754 binary64)。Capture Timestamp Offset は Group ID (ミリ秒) からの
@@ -529,14 +563,21 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
     (`metrics_track_namespace` / `metrics_track_namespace_string` / `MetricGranularity`)
   - MSF catalog の packaging / role 値 (`METRICS_TRACK_PACKAGING` = moqmetrics /
     `METRICS_TRACK_ROLE` = metrics、draft-ietf-moq-msf-02 §10.4)
-- publishTracks への配置、role の MUST ペア検証、example への統合は未対応
+- publishTracks への配置、role の MUST ペア検証、example への統合は未対応。MOQLOG-04 §5.2 の
+  End of Group Object Status / 単一 Subgroup 0 / Datagram 禁止、§5.4 の Track Properties、
+  MOQMETRICS-03 §5.3 の catalog group 先行 / §5.4 の Prior Object ID Gap / End of Group も未実装
 - Track Namespace / Track Name / payload / Group / Object 規則は MOQLOG-04 / MOQMETRICS-03 を
   一次資料とし、MSF-02 §9.1 / §9.3 / §10.1 / §10.3 / §5.6.17 の食い違う記述は使わない。
 
 ## Timeline
 
 - Media Timeline (`[[pts_ms, [group_id, object_id], wallclock_ms], ...]` 形式)。pts_ms は i64 の整数ミリ秒 (負値を許す) で非降順、`validate_media_timeline_format` が template 属性との併用を拒否する。`2002.0` / `2.002e3` のような整数値表現は受理し、`2002.5` は拒否する。encode は整数リテラルに正規化する
-- Event Timeline (`{T / L / M + data}` 形式、`data` は任意の JSON 値の生バイト列)。header data は MSF_EVENT_TIMELINE_HEADER (0x7B) Track property で運び、track の寿命を通じて不変である。`TrackProperties::event_timeline_header` で取得し、`MsfEventTimeline::decode_with_header` は header を解釈せず entry 列だけを decode する
+- Event Timeline (`{T / L / M + data}` 形式、`data` は任意の JSON 値の生バイト列)。record 間で
+  index reference type (T / L / M) が混在する場合は decode と encode で拒否する (§8.2 の SHOULD)。
+  index が M (MediaPtsMs) の場合、track の depends が catalog 内の Media Timeline track (track name または renderGroup) を参照することを `validate_event_timeline_depends_for_track` で検証する (§8.3)。T (wallclock) / L (Location) は Media Timeline track を参照しないため depends を要求しない。
+  header data は MSF_EVENT_TIMELINE_HEADER (0x7B) Track property で運び、track の寿命を通じて不変である。
+  `TrackProperties::event_timeline_header` で取得し、`MsfEventTimeline::decode_with_header` は
+  header を解釈せず entry 列だけを decode する
 - Gzip 圧縮と signal に基づく展開 (`msf::MsfCompression` / `encode_media_timeline` 等)
   - Timeline の encode / decode 関数は `MsfCompression` を引数に取る。これは MSF_COMPRESSION property (0x78) の値であり、`Gzip` のときだけ gzip 圧縮 / 展開する
   - property が無い場合 (`MsfCompression::None`) は payload を非圧縮として扱い、gzip の magic byte があっても自動展開しない (draft-ietf-moq-msf-02 §12.1.1)
@@ -556,7 +597,11 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 - MSF URI / fragment のパース (`msf::uri`)
   - `parse_msf_uri` / `parse_msf_fragment`
   - authority / path / query は RFC 3986 の構文で検証し、authority の userinfo は拒否する
+  - 空の query (`?` の直後が空) は `parse_msf_uri` / `validate_moqt_endpoint_uri` / `moqt_uri::parse_url` で拒否する (§11.1: "If the query is absent, the ? separator MUST be omitted.")。SETUP の PATH option は RFC 3986 の規則のまま空の query を受理する
   - track-identifier の Track Name は 1 バイト以上を必須とする (draft-ietf-moq-transport-23 §2.4.1)
+  - track name のパーセントエンコーディングは、MSF §11.1.2 の MUST (a-z / A-Z / 0-9 / _ 以外を
+    `.` + 小文字 hex にエスケープ) と §11.1 ABNF (生 pchar を許す) が食い違う。実装は ABNF 側の
+    生 pchar を受理する (`parse_name_with_percent_encoding`)
   - 予約パラメータ (`connection` / `wallclock-range` / `mediatime-range` / `location-range` / `cat`) の値型アクセサ
     - `wallclock-range` / `mediatime-range` / `location-range` は
       `wallclock_range_union` / `mediatime_range_union` / `location_range_union` で
@@ -564,6 +609,7 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 - カタログの変数置換 (`msf::resolve_catalog_variables`)
   - JSON の文字列リテラルの内側 (catalog field value) だけを置換する
   - 文字列の外、オブジェクトのキー、JSON エスケープの `\u0025` に現れる `%` は拒否する (§5.4.1)
+  - `MsfCatalogDocument::encode` / `decode` 単体でも、変数参照でない `%` を `InvalidCatalog` で拒否する
   - `MsfCatalogDocument::decode_with_variables` は圧縮展開の後に変数置換してから decode する
   - moq-sub は `MsfCatalogObject::decode_with_object_properties` / `decode_with_compression` 経由で `decode_with_variables` を使い、その session の URL の fragment を渡す
   - fragment は `#` 以降全体 (`msf:` を含む) を渡し、無い場合は空文字列を渡す。percent-decode は行わない
@@ -571,5 +617,8 @@ CMSF カタログでは packaging 値 `locmaf` で通知する (§5)。
 
 ## 未対応
 
-- §9 / §10 (Log / Metrics track)：payload codec (`msf::log` / `msf::metrics`) は実装済み。publishTracks への配置、role の MUST ペア検証、example への統合は未実装
+- §9 / §10 (Log / Metrics track)：payload codec (`msf::log` / `msf::metrics`) は実装済み。
+  publishTracks への配置、role の MUST ペア検証、example への統合は未実装。MOQLOG-04 §5.2 の
+  End of Group Object Status / 単一 Subgroup 0 / Datagram 禁止、§5.4 の Track Properties、
+  MOQMETRICS-03 §5.3 の catalog group 先行 / §5.4 の Prior Object ID Gap / End of Group も未実装
 - §4.4 (Content protection and encryption)：catalog の signaling と、ライブ LOCMAF / cmaf の ClearKey / CENC による暗号化 (moq-pub) と復号 (moq-sub) を実装済みである。moq-pub の cmaf 暗号化は ClearKey 限定で、映像は VP8 を除く H.264 / H.265 / AV1 / VP9、音声は full-sample である。未実装なのは `cbcs`、VP8 の暗号化、ブラウザ EME、ライセンスサーバーである

@@ -15,6 +15,15 @@
 偶数 ID は varint 値、奇数 ID は長さ付きバイト列として encode / decode します。
 Public / Private の配置はアプリケーション層の責務です。
 
+`Audio Config` の OpusHead は RFC 7845 §5.1 に従い version 1〜15 を受理し、version 0 と
+16 以上を拒否します。
+
+`Timestamp` と `Timescale` は、`Timescale` が無いか 0 のとき `Timestamp` を Unix epoch からの
+マイクロ秒 (壁時計) として扱い、`Timescale` が 0 より大きいとき publisher のメディア時刻として
+`Timestamp * 1_000_000 / Timescale` でマイクロ秒へ直します (draft-ietf-moq-loc-05 §2.3.1.1 /
+§2.3.1.2)。`Timescale` 0 は 1 秒あたりの Timestamp 単位数が 0 で単位を定義できないため、
+指定が無いものとして扱います。`TimestampKind` と `timestamp_us` は同じ前提で判定します。
+
 `Codec String` は WebCodecs Codec Registry の codec 値の UTF-8 文字列です
 (draft-ietf-moq-loc-05 §2.3.1.3)。`codec_string` は欠落を `Ok(None)`、不正な UTF-8 を
 `MalformedKeyValue` で返します。内側の `IMMUTABLE_PROPERTIES` の KVP が解析 / 検証できない
@@ -28,6 +37,15 @@ UTF-8 を検証し、`IMMUTABLE_PROPERTIES` の内側の `0x11` も検証しま�
 `find_varint` / `find_bytes` が探索します (draft-ietf-moq-transport-23 §10.7
 (Immutable Properties) の "MUST search both")。`iter` / `len` / `is_empty` は最上位リストだけを
 対象にし、`IMMUTABLE_PROPERTIES` の内側は含みません。
+
+`LocProperties::video_object` / `LocProperties::audio_object` は、track の寿命で変わらない
+`Timescale` / `Video Config` / `Audio Config` を `IMMUTABLE_PROPERTIES` (`0x0B`) の内側に置き、
+Object ごとに変わる `Timestamp` / `Video Frame Marking` は最上位に置きます
+(draft-ietf-moq-loc-05 §3.1.2 (Immutable Properties) の "LOC Properties that should be immutable
+but visible to relays SHOULD be encoded as Immutable Properties as defined in [MoQTransport]")。
+そのため `iter` / `len` / `is_empty` が扱う最上位リストには `0x0B` 自体が 1 エントリとして
+現れ、内側のプロパティは数えません。`timescale` / `video_config` / `audio_config` などの
+accessor は最上位と内側の両方を探索します。
 
 ## Video Payload Format
 

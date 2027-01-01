@@ -30,7 +30,7 @@ macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では�
   `publish_track_with_parameters` / `send_publish_track` /
   `subscribe_track` / `send_subscribe_ok` / `send_request_error` /
   `forget_track_subscription` / `next_event` / `tick` などで
-  MOQT メッセージをやり取りする (`establish_wt` は Windows ビルドでは提供しない)
+  MOQT メッセージをやり取りする
 - `moqt_client::DataPlaneHandle`：subgroup stream (`send_subgroup_header` / `send_subgroup_object`) と datagram (`send_object_datagram` / `recv_datagram`) を `Session` へ通知する
 - `error::TransportError`：4 経路と MOQT メッセージのエラーを 1 つに統一する
 - `error::TransportErrorKind`：`TransportError` を各バイナリのエラー型へ写すときの分類と文言

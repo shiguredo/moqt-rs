@@ -37,23 +37,36 @@ SETUP の二重受信は拒否します。制御ストリームの FIN / RESET �
   - 単一形式のみ (range は LOCATION_FILTER で指定、Standalone / Joining の種別とメッセージ内 Start / End Location は廃止済み)
   - Group Order が Descending (0x02) のときは `FetchStreamDecoder::new_with_group_order` に 0x02 を渡す必要があり、ギャップの意味解釈 (非存在 / 不明の区別、末尾ギャップの FIN 判定) はアプリ責務
   - 相対 Location Filter (Location Filter Type 0x01 / 0x05) を含む FETCH は受信時に REQUEST_ERROR の INVALID_RANGE (`0x11`) で拒否し、送信時は送出前に拒否する (§3.2 / §9.19.9)
+  - 未公開トラックへの FETCH は、publisher 役 subscription があり Largest Object が未観測なら
+    REQUEST_ERROR の INVALID_RANGE で自動拒否する。publisher 役 subscription が無いトラックは Pending で受理し、
+    アプリが §3.2 に従って REQUEST_ERROR(INVALID_RANGE) または `send_fetch_ok` で応答する (キャッシュ / relay 応答の契約)
 - TRACK_STATUS (subscriber 側の送信と応答受信、publisher 側の受信と応答送信の両方。受信側は subscription state も Track Alias も作らない)
   - TRACK_STATUS_OK の EXPIRES は同じ Track の SUBSCRIBE_OK で提示される見込みの購読期限であり、要求自体の期限ではない。
     単発要求のため期限タイマーは起動せず、`TrackStatusEntry::expires_ms` で参照する (FIN と破棄の条件は EXPIRES の有無で変わらない)
+  - TRACK_STATUS_OK の Track Properties は INCLUDE_PROPERTIES=0 でも MSF_COMPRESSION と
+    IMMUTABLE_PROPERTIES を残し、他の Track Property だけを空化する (SUBSCRIBE_OK / PUBLISH /
+    FETCH_OK と同じ。§9.12 が SUBSCRIBE_OK と同じ Track Properties を返すと定め、§9.19.22 の
+    空化は SHOULD、draft-ietf-moq-msf-02 §12.1.1 の MSF_COMPRESSION は MUST include であるため)
 
 ## Data stream / Datagram
 
 - Subgroup Header (Subgroup ID mode 含む)
 - Fetch Header
 - Subgroup Object / Fetch Stream Object
-- Fetch の End of Non-Existent Range / End of Unknown Range / End of Timed-Out Range / End of Gone Range マーカー (Group Order が Descending (0x02) のときは Group 降順 / 同 Group 内 Object ID 昇順でデルタを解決し、End of Range (0x8C / 0x10C / 0x20C / 0x40C) の Group ID / Object ID は絶対値)
+- Fetch の End of Non-Existent Range / End of Unknown Range / End of Timed-Out Range / End of Gone Range マーカー
+  (Group Order が Descending (0x02) のときは Group 降順 / 同 Group 内 Object ID 昇順でデルタを解決する。
+  End of Range (0x8C / 0x10C / 0x20C / 0x40C) の Group ID / Object ID は FETCH_HEADER 直後の最初の entry だけが
+  絶対値で、後続は直前の値との delta を Group Order に従って解決する。Group ID Delta が 0 なら Object ID は
+  直前の Object ID + Object ID Delta + 1、非ゼロなら Object ID Delta が新しい Group の絶対 Object ID になる
+  (§11.4.2.1))
   - Gone は元の publisher が再配送できないが存在自体は否定しない状態であり (draft-ietf-moq-transport-23 §2.1.2)、Non-Existent (存在しないと確定した状態) とは区別する
 - Object Datagram
 - Object の Delivery Mode (Subgroup / Datagram) を Object 単位で追跡し、重複 Object の Malformed 検出 (§12.1 の条件 7) に使う。送信側の強制は行わない
-- Malformed Track (§12.1) の検出は条件 1〜10 のうち、重複 Object の Payload / Immutable Properties の不一致 (条件 6)、
-  Delivery Mode の不一致 (条件 7)、サポートする Property のスコープ外受信 (条件 8)、複数を許さない Property の
-  重複 (条件 9)、不存在と記録した Object の受信と受信済み Object の不存在通知 (条件 10) に対応する。
-  検出時は同じ Track の購読を取消し、アプリへ `MalformedTrack` を通知する (送信側の強制は行わない)
+- Malformed Track (§12.1) の検出は条件 1〜10 に対応する。同じ Subgroup の Publisher Priority の不一致 (条件 1)、
+  Subgroup / Group / Track の最終 Object より後ろの Object (条件 2〜5)、重複 Object の Payload / Immutable Properties の
+  不一致 (条件 6)、Delivery Mode の不一致 (条件 7)、サポートする Property のスコープ外受信 (条件 8)、
+  複数を許さない Property の重複 (条件 9)、不存在と記録した Object の受信と受信済み Object の不存在通知 (条件 10) を
+  検出する。検出時は同じ Track の購読を取消し、アプリへ `MalformedTrack` を通知する (送信側の強制は行わない)
 - Object Status (Normal / End of Group / End of Track)
 - Object Properties
 - Padding (stream / datagram、stream 側は読み捨て)
@@ -85,7 +98,9 @@ SETUP の二重受信は拒否します。制御ストリームの FIN / RESET �
   fill fetch stream に対応する)
 - Paused / Unpaused (旧 FORWARD を置き換えた PAUSED。Type `0x11`、0 = unpaused / 1 = paused、既定 0)
 - Group Order
-- Include Properties
+- Include Properties (0 のとき OK 応答と resulting PUBLISH の Track Properties を空化する。
+  MSF_COMPRESSION と IMMUTABLE_PROPERTIES は draft-ietf-moq-msf-02 §12.1.1 の MUST include を
+  優先して残す。SUBSCRIBE_OK / PUBLISH / FETCH_OK / TRACK_STATUS_OK が対象)
 - Largest Object (SUBSCRIBE_OK / PUBLISH / 購読と FETCH の REQUEST_UPDATE_OK / TRACK_STATUS_OK / PUBLISH_STATE_NOTIFY では
   session 層が Track 単位で自動補完する。自動補完は利用者指定値と観測最大の大きい方を載せ、指定値を下げない。
   観測値は publisher 役 subscription の送信記録に限られ、FETCH 応答で送った Object は含まれない。
@@ -282,10 +297,13 @@ SUBSCRIBE_TRACKS へは載せられない (§3.6.2) ため、受信すると `IN
 | Stateful helper | `subgroup_tracker`, `session::auth_token_cache::AuthTokenCache`, `session::request_id::RequestIdGenerator`, `session::request_id::RequestIdTracker` | セッション実装で使う状態付き補助コンポーネント |
 | Session | `session` | 1 本の `MOQT Transport Session` に閉じた endpoint-local な protocol state を管理する |
 
-`session` は SETUP と Request ID 管理に加えて、SUBSCRIBE / PUBLISH / FETCH / TRACK_STATUS の bidi request stream を扱います。
+`session` は SETUP と Request ID 管理に加えて、SUBSCRIBE / PUBLISH / FETCH / TRACK_STATUS と
+namespace 系 (PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS) の bidi request stream を扱います。
 uni data stream と datagram の送受信 state も扱います。
 REQUEST_UPDATE / PUBLISH_DONE / STOP_SENDING、FETCH、GOAWAY ハンドシェイクと drain、delivery timeout などの deadline 管理 (`tick` 駆動) も行います。
-一方で I/O、非同期処理、MoQ リレーが担う namespace 発見 / 告知と forwarding は含みません。
+namespace 発見 / 告知のプロトコルメッセージ (PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS /
+NAMESPACE / NAMESPACE_DONE / PUBLISH_SKIPPED) は `session` が扱います。一方で I/O、非同期処理、
+MoQ リレーが担う forwarding は含みません。
 
 ## セッション終了コードの分類
 
@@ -357,7 +375,8 @@ End of Unknown Range (`0x10C`、§11.4.2 (End of Range)) で示して残りの�
 `Session` は GOAWAY を移行の合図として扱い、接続の張り替え自体は I/O 層とアプリに任せます (Sans-I/O)。仕様と実装の責務は次のとおりです。
 
 - 受信側: `GoawayReceived { new_session_uri, timeout, on_request_stream }` を発行し、`peer_goaway()` でも同じ情報を参照できます。control stream の GOAWAY は session 全体、request stream の GOAWAY は当該 request だけが対象です (`on_request_stream`)。control GOAWAY の受信後、自側からの
-  新規 SUBSCRIBE / PUBLISH / FETCH / TRACK_STATUS は `SendRequestError::PeerGoawayReceived` で拒否されます (draft-ietf-moq-transport-23 §9.2 の SHOULD NOT)。
+  新規 SUBSCRIBE / PUBLISH / FETCH / TRACK_STATUS と namespace 系 (PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE /
+  SUBSCRIBE_TRACKS) は `SendRequestError::PeerGoawayReceived` で拒否されます (draft-ietf-moq-transport-23 §9.2 の SHOULD NOT)。
 - 送信側: `send_goaway` / `send_goaway_on_request_stream` で送ります。client は空の New Session URI を送る MUST、URI は 8192 バイト以下です。二重受信は `UNEXPECTED_MESSAGE` (`0x303`)、client からの非空 URI は `ROLE_VIOLATION` (`0x304`)、8192 バイト超は `FIELD_LENGTH_EXCEEDED` (`0x401`) です。`tick(now_ms)` が期限を進め、
   open request が残ったまま期限を過ぎると `CloseSession(GOAWAY_TIMEOUT)` を積みます (control stream)。request stream の GOAWAY は期限で当該 request stream を `GOING_AWAY` で reset します。
 - request stream の GOAWAY の role: 送れるのは request の receiver だけです (draft-ietf-moq-transport-23 §9.2 (GOAWAY) の "Only the receiver of a request can send GOAWAY on its request stream.")。
@@ -365,7 +384,7 @@ End of Unknown Range (`0x10C`、§11.4.2 (End of Range)) で示して残りの�
   追跡中の request が必要なため同じく拒否します。受信側では、追跡中の request は request 種別ごとの role 判定を維持し、追跡中でない request は Request ID の偶奇 (client は偶数、server は奇数) と自側 role から receiver を判定します。自側が receiver (応答側) のときに sender から GOAWAY を受け取ると、
   同節の "If the receiver of a request receives a GOAWAY on that request stream, it MUST close the session with a PROTOCOL_VIOLATION." に従って
   `PROTOCOL_VIOLATION` でセッションを閉じます。sender が receiver から受け取る GOAWAY は正当であり、`GoawayReceived { on_request_stream: Some(..) }` で通知します。
-- drain 完了: 自側が control GOAWAY を送ったあと、open request が無くなると `GoawayDrainReady` を 1 回発行します (`goaway_drain_ready()` でも参照可能)。アプリはこの時点で NO_ERROR で閉じるのが RECOMMENDED です (§6.6.1)。期限まで待つ必要はありません。
+- drain 完了: 自側が control GOAWAY を送ったあと、open な購読 / FETCH / TRACK_STATUS が無くなると `GoawayDrainReady` を 1 回発行します (`goaway_drain_ready()` でも参照可能)。namespace 系 request と未送信の `PUBLISH_DONE` は blocker に含めない (既知 issue 0503)。アプリはこの時点で NO_ERROR で閉じるのが RECOMMENDED です (§6.6.1)。期限まで待つ必要はありません。
 - example の client は受信した control GOAWAY で新 session をバックグラウンドで確立し、期限付きで
   再試行しながら購読 / 配信を張り直してから旧 session を NO_ERROR で閉じます。subscriber は
   移行中に届いた catalog を fill fetch stream から `MsfCatalogReceiver` へ適用し、音声は最後に受信した
@@ -375,7 +394,8 @@ End of Unknown Range (`0x10C`、§11.4.2 (End of Range)) で示して残りの�
   request だけを専用タスクで確立した side session で受信 / 送信し、旧 session は他の request と
   data plane の処理を続けます。subscriber は catalog / video / audio の SUBSCRIBE、publisher は
   video / audio / catalog の PUBLISH を移行できます。New Session URI が空なら現在の URI を
-  再利用します。認可トークンは同一 origin のときだけ引き継ぎます (draft-ietf-moq-msf-02 §11.5.4)。
+  再利用します。認可トークンは同一 origin のときだけ引き継ぎます。別 origin へ送ると credential の漏洩になるためで、
+  移行先ではトークンを再取得します (実装側の設計。再取得は draft-ietf-moq-msf-02 §11.5.4 (Authorization Failures) の対象)。
 
 送信側の運用手順:
 

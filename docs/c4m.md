@@ -46,7 +46,7 @@ use shiguredo_moqt::c4m::{MoqtAction, MoqtClaim, MoqtScope};
   - CAT のクレーム (RFC 8392 の `iss` / `sub` / `aud` / `exp` / `nbf` / `iat` / `cti` と RFC 8747 の `cnf`、IANA 登録の CAT クレームキー)
   - 直列化は COSE 形式 (COSE_Sign1 / COSE_Mac0、CWT タグは任意) と、旧 draft-01 の compact 形式、URL 埋め込み用の Base64
   - 発行 (署名) と検証。アルゴリズムは HMAC 256/384/512、ES256/384/512、EdDSA (Ed25519)
-  - draft-02 付録 A のテストベクタ (A.2 の CBOR、A.3 のトークン構造、A.4 の DPoP バインディング、A.5 の scope、A.6 の複合クレームを raw として保持、A.7 の検証) をテストで固定
+  - draft-02 付録 A のテストベクタ (A.2 の CBOR、A.3 のトークン構造、A.4 の DPoP バインディング、A.5 の scope、A.6 の複合クレームの予約 claim key 0 拒否、A.7 の検証) をテストで固定
 - `moqt` クレーム
   - claim value の CBOR map、キー 0 の scopes、キー 0 以外の未知キーの拒否 (§2.1.1)
   - アクション 1〜9 (§2.1 Table 1)。未知のアクション整数は保持するが、既知のアクションの許可には使わない
@@ -197,10 +197,10 @@ draft-02 付録 A.3 のトークンは CWT タグを付けない COSE 構造で�
 | --- | --- | --- |
 | 1 | `alg` | protected ヘッダに必須。unprotected にしかない場合は拒否 |
 | 2 | `crit` | protected ヘッダのみ。配列は 1 要素以上。ラベルは同じ protected ヘッダに実在し、理解できる必要がある |
-| 3 | `content type` | protected と unprotected のどちらでも可 |
+| 3 | `content type` | protected と unprotected のどちらでも可。値は `tstr` または `uint` (RFC 9052 §3.1 Table 3) |
 | 4 | `kid` | バイト文字列とテキスト文字列の両方を受理 |
 | 14 | `kccs` | CWT 形式の DPoP proof が確認用の COSE_Key を運ぶ CWT Claims Set (RFC 9528) |
-| 16 | `typ` | protected ヘッダのみ (RFC 9596 §2) |
+| 16 | `typ` | protected ヘッダのみ (RFC 9596 §2)。値は `tstr` または `uint` |
 
 同じラベルが protected と unprotected の両方にある場合は `DuplicateHeaderParameter` で拒否します。
 未知のヘッダパラメータは `Header::raw` に保持します。`crit` が指す counter signature (ラベル 7) は理解できないものとして拒否します (fail-closed)。
@@ -265,12 +265,13 @@ let signing_input = message.signing_input()?;
 | 4 | `exp` | 整数または浮動小数点数 (UNIX 秒) |
 | 5 | `nbf` | 整数または浮動小数点数 (UNIX 秒) |
 | 6 | `iat` | 整数または浮動小数点数 (UNIX 秒) |
-| 7 | `cti` | バイト文字列、またはテキスト文字列 |
+| 7 | `cti` | バイト文字列 (RFC 8392 §3.1.7) |
 | 8 | `cnf` | マップ (RFC 8747)。後述 |
 
-- `exp` の `tolerance` は `clock_tolerance_seconds` で指定します。`exp + tolerance` より現在時刻が大きければ `Expired`、`nbf` より現在時刻が小さければ `NotYetValid` です
+- `exp` と `nbf` の `tolerance` は `clock_tolerance_seconds` で指定します。`exp + tolerance` より現在時刻が大きければ `Expired`、現在時刻 + `tolerance` が `nbf` より小さければ `NotYetValid` です
 - 非有限値 (NaN / 無限大) の数値クレームは decode の時点で拒否します。手組みのクレームは `validate` が拒否します
 - claim key は整数とテキスト文字列を受理します。それ以外の型は `UnexpectedType` で拒否します
+- claim key 0 は RFC 8392 §9.1.2 の予約であり、decode / encode で `ReservedClaimKey(0)` として拒否します
 - 型付きフィールドを持つ claim key を `raw` に置いたクレームセットは encode で拒否します (decode との解釈のずれを防ぐため)
 
 ```rust
@@ -310,6 +311,9 @@ let uri_restriction = claims.get(CLAIM_CAT_URI);
 
 `CatToken::decode` は compact 形式、COSE 形式の CBOR、base64url または標準 Base64 で包んだテキストの順に自動判別します。
 パディングの有無はどちらも受理します。
+MOQT の AUTHORIZATION_TOKEN の Token Value を扱う `decode_moqt_auth_token` は、
+draft-02 §8.2.1 のとおり CBOR の CWT だけを受理し、compact 形式や Base64 テキストは受理しません。
+URL 埋め込みや旧形式の自動判別が必要な場合は `CatToken::decode` を使ってください。
 
 draft-02 §8.2.1 は CAT を CBOR エンコードした CWT と定めており、付録 A.3 のベクタは
 CWT タグを付けない COSE 構造の base64url です。RFC 8392 §6 は CWT タグを任意としている
@@ -457,6 +461,11 @@ let scope = MoqtScope::new([MoqtAction::Publish])
 - `cnf` の `jkt` は JWK サムプリント (confirmation key 323、RFC 7638) で、既存の CAT 発行者との互換のために MAY で認められています
 - `ckt` と `jkt` が併存する場合、CWT 形式の proof の鍵束縛では両方の一致を要求します。片方だけの一致では受理しません
 - `cnf` に `ckt` も `jkt` も無い場合は鍵束縛を確認できないため、CWT 形式の proof では拒否します
+- `cnf` は単一の proof-of-possession 鍵だけを表さなければなりません (RFC 8747 §3.1)。`COSE_Key` (1) や
+  `Encrypted_COSE_Key` (2) を他の鍵表現と併存させる場合、および `COSE_Key` と `Encrypted_COSE_Key` の併存は
+  `CatError::MultipleConfirmationKeys` で拒否します (検証 API では `DpopError::Cat(CatError::MultipleConfirmationKeys)`)。
+  未知の confirmation method は RFC 8747 §3.1 に従って無視します。`COSE_Key` / `Encrypted_COSE_Key` だけの `cnf` は
+  `ckt` / `jkt` による照合ができないため `MissingThumbprint` で拒否します
 - `cnf` の confirmation key 3 は IANA では `kid` です (RFC 8747 §3.4)。旧 draft-01 のベクタが `jkt` として使っています。`Confirmation::jkt()` は IANA 登録の 323 だけを返し、key 3 を `jkt` として扱うか `kid` として扱うかは `ConfirmationKey3Interpretation` で指定します。既定は `IanaKid` です。CWT 形式の鍵束縛は 323 だけを扱い、3 は使いません
 - `Confirmation::jkt_with(interpretation)` は 323 を優先し、323 が無い場合だけ `C4mDraftJkt` のときに限り key 3 を返します。`Confirmation::kid(interpretation)` は `IanaKid` のときだけ key 3 を返します。kid から検証鍵を解決して PoP を検証することはライブラリでは行わないため、利用側が `kid` から鍵を解決してください
 - `catdpop` (claim key 321) は label 0 が受理ウィンドウ (秒)、label 1 がリプレイ保護の有無です (§4.1)。CWT 形式の proof は `cti` を、旧 JWT 形式の proof は `jti` を使います
@@ -536,6 +545,8 @@ let token = CatToken::decode_moqt_auth_token(MOQT_AUTH_TOKEN_TYPE_CAT, token_val
 ```
 
 `decode_moqt_auth_token` もデコードだけを行います。署名、クレーム、scope の検証は別の API で行ってください。
+Token Value は draft-02 §8.2.1 の CBOR エンコードされた CWT だけを受理します。
+compact 形式や Base64 テキストを渡すとエラーになります。
 MOQT の AUTHORIZATION_TOKEN に CWT 形式の DPoP proof をどう載せるかは draft-02 でも定義されていません。独自の envelope を割り当てず、proof の運搬方法は利用側のプロトコル設計に委ねてください。
 
 ### 仕様側の未確定事項
@@ -548,18 +559,18 @@ MOQT の AUTHORIZATION_TOKEN に CWT 形式の DPoP proof をどう載せるか�
 - HMAC-SHA256 の識別子: draft-02 のベクタは `5`、旧 draft-01 の compact ベクタは `-4` です。検証は両方、発行は `5` です
 - `cnf` の `jkt` と key 3: 旧 draft-01 のベクタは confirmation key 3 を `jkt` に使いますが、IANA では `kid` です。旧 JWT 形式の検証は既定 (`ConfirmationKey3Interpretation::IanaKid`) で 3 を `kid` として扱い、旧 draft-01 のベクタを扱うときだけ `ConfirmationKey3Interpretation::C4mDraftJkt` を明示します。CWT 形式の鍵束縛は 3 を使いません
 - 付録 A.5 の `moqt_admin_wildcard`: actions が `0 〜 8` で action 0 の認可期待値が true のままで、§2.1 Table 1 (SETUP=1 〜 SUBSCRIBE_TRACKS=9) と不整合です。本ライブラリは action 0 を既知 action にせず認可しません
-- 付録 A.6 の複合クレーム: claim key がすべて暫定の 0 で、wire だけでは演算子 (or / and / nor) を区別できません。本ライブラリは raw として保持し、認可には使いません
+- 付録 A.6 の複合クレーム: 公式ベクタの claim key は暫定の 0 で、wire だけでは演算子 (or / and / nor) を区別できません。本ライブラリは RFC 8392 §9.1.2 と付録 A.6 の「0 is not a valid claim key」に従い、claim key 0 を含む複合クレームを decode で `ReservedClaimKey(0)` として拒否します。claim key が 0 でない複合クレームは raw として保持し、認可には使いません
 
 ### 残る制約
 
 - draft-lemmons-cose-composite-claims の複合論理クレーム (`or` / `and` / `nor` など) は
-  評価しません。`CatClaims::raw` に保持するだけです。複合クレームの中の `moqt` は
+  評価しません。claim key 0 を含む公式 A.6 の複合クレームは decode で拒否し、claim key が
+  0 でない複合クレームは `CatClaims::raw` に保持するだけです。複合クレームの中の `moqt` は
   読めないため、複合クレームだけを持つトークンはどのアクションも認可されません。
   複数スコープを並べる `moqt` クレーム内の OR には対応しています
 - top-level の `moqt` と複合クレームが併存するトークンでは、top-level の `moqt` だけで
   認可されます。複合クレームによる制限を評価したい場合は、複合クレームを含むトークンを
-  受理しないでください (fail-closed)。付録 A.6 自体も、複合クレームの key 0 を有効な
-  claim key としない前提で書かれています
+  受理しないでください (fail-closed)
 - CWT 形式の DPoP proof を MOQT の AUTHORIZATION_TOKEN に載せる方法は仕様で未定義です。ライブラリは proof の codec と検証だけを提供し、運搬用の envelope を独自に定義しません
 - `catreplay` 2 は実装定義ですが、本ライブラリの bearer 検証では未対応として拒否します
 - `moqt-reval` の再検証そのものは実行しません。`revalidation_interval_seconds` に `Some` を渡して非ゼロの `moqt-reval` を持つトークンを受理した利用側が、その間隔以内で検証し直してください (0 は再検証しません)
@@ -582,7 +593,7 @@ proof は COSE_Sign1 で、protected ヘッダに `alg` / `typ` / `kccs` を持�
 
 - `alg` (ラベル 1): 非対称署名アルゴリズム。対称アルゴリズムは使えません
 - `typ` (ラベル 16): `dpop-proof+cwt`
-- `kccs` (ラベル 14): CWT Claims Set。`cnf` (8) にクライアントの公開鍵を COSE_Key (1) として入れます
+- `kccs` (ラベル 14): CWT Claims Set。`cnf` (8) にクライアントの公開鍵を COSE_Key (1) として入れます。`kccs` の `cnf` も単一の PoP 鍵要件 (RFC 8747 §3.1) を検証し、`COSE_Key` (1) と他の鍵表現の併存は拒否します
 
 ペイロードの CWT Claims Set は次のクレームを持ちます。
 
@@ -607,13 +618,14 @@ ath-label = TBD_ATH
 
 - `actx` の action は `moqt` クレームと同じアクションコードです
 - `actx` の namespace / track は MOQT のメッセージが運ぶバイト列をそのまま入れます。シリアライズも正規化もしません
+- `actx` の CDDL は閉じた map であり、未知のメンバーは decode / encode で拒否します (`DpopError::UnknownActxMember`)。既知ラベルを `raw` に重複させた場合は `DpopError::DuplicateClaim` で拒否します。旧 JWT 形式の `AuthorizationContext` の `raw` は互換のため維持します
 - 本ライブラリでは namespace / track の要否を action ごとに定めています。SETUP はどちらも持たず、PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS は namespace だけ、SUBSCRIBE / REQUEST_UPDATE / PUBLISH / FETCH / TRACK_STATUS は両方を要求します。欠落と空の値は区別します。REQUEST_UPDATE は MOQT のメッセージに FQN を持ちませんが、本ライブラリでは track 更新を対象として両方を要求します
 - `actx` の `type` は `moqt` 固定です。他のプロトコル向けの proof を流用できないようにします
 - `ath` はリレーに提示された CAT トークンのバイト列そのものの SHA-256 です。再エンコードや Base64 の正規化をした表現ではありません。`CatToken::raw_token()` が返すバイト列を使います
 
 `actx` と `ath` の claim label はドラフトでも TBD のため、ライブラリは値を割り当てません。
 呼び出し側が label を指定して `CwtDpopProofCodec::new(actx_label, ath_label)` を作り、発行、デコード、検証のすべてで同じ設定を使ってください。
-`actx` と `ath` が同じ値になる設定、および CWT の登録済み claim key (1〜8) と衝突する設定は拒否します。
+`actx` と `ath` が同じ値になる設定、および CWT の予約・登録済み claim key (0〜8) と衝突する設定は拒否します。
 `verify_against_cat_token` は、proof をデコードした codec と検証に渡した codec の label が一致することも確認します。
 `CwtDpopProofCodec::build` は CWT タグを付けず、COSE_Sign1 タグ (18) だけを付けます。
 `build` は `actx.action` に対する `namespace` / `track` の有無も検証します。受信側の検証を意図的に失敗させる proof を組み立てる場合は `build_unchecked` を使います。
@@ -688,7 +700,7 @@ proof.verify_against_cat_token(&crypto, &CwtDpopVerification {
 3. CAT のクレーム (`exp` / `nbf` / `iss` / `aud` と `moqt-reval` の受理可否)
 4. proof のクレームが codec の label 設定と一致すること
 5. proof の署名 (`kccs` の公開鍵)
-6. `kccs` の公開鍵と `cnf` の `ckt` / `jkt` の一致
+6. `cnf` が単一の proof-of-possession 鍵だけを表すことと、`kccs` の公開鍵と `cnf` の `ckt` / `jkt` の一致
 7. `ath` と提示された CAT のバイト列の SHA-256 の一致
 8. `actx` の `type` / action / namespace / track と要求の一致
 9. `iat` の鮮度 (`catdpop` の label 0、無ければ既定のウィンドウ)
@@ -716,7 +728,10 @@ replay 検出を要求しない proof も、ウィンドウが cache の最大�
 
 1. proof の署名 (埋め込み JWK で検証。JWK に秘密鍵がある proof は拒否)
 2. `ath` (トークンの `raw_token()` と照合。アクセストークンを伴う proof は `ath` が必須)
-3. `cnf` の JWK サムプリントと proof の JWK サムプリントの一致。IANA 登録の 323 を優先し、323 が無い場合は `ConfirmationKey3Interpretation::C4mDraftJkt` を指定したときだけ key 3 にフォールバックします。既定の `IanaKid` では key 3 は `kid` であり、323 が無ければ `MissingThumbprint` になります
+3. `cnf` の JWK サムプリントと proof の JWK サムプリントの一致。IANA 登録の 323 を優先し、323 が無い場合は
+   `ConfirmationKey3Interpretation::C4mDraftJkt` を指定したときだけ key 3 にフォールバックします。既定の `IanaKid` では
+   key 3 は `kid` であり、323 が無ければ `MissingThumbprint` になります。`ckt` (5) が併存する場合は同じ proof 鍵の
+   COSE Key Thumbprint とも一致することを要求します。`cnf` が複数の鍵表現を含む場合は `MultipleConfirmationKeys` で拒否します
 4. Authorization Context (`actx.type` は `moqt`、action、action に応じた `resource` の検証、`tns` / `tn` と target の一致)
 5. `iat` の鮮度 (`catdpop` のウィンドウ)
 6. `jti` のリプレイ (`catdpop` が jti を要求する場合は `DpopReplayCache` が必須)
@@ -729,7 +744,7 @@ replay 検出を要求しない proof も、ウィンドウが cache の最大�
   旧 JWT 形式の actx は SUBSCRIBE_TRACKS を表現できないため、`verify_authorization_context` では action の検証で `ActionMismatch` になります
 - track 操作 (SUBSCRIBE / REQUEST_UPDATE / PUBLISH / FETCH / TRACK_STATUS): クエリの `tns` と actx の `tns` の一致を要求します。actx に `tn` がある場合はクエリの `tn` の一致も要求し、actx に `tn` が無い場合は `verify_target` が `MissingTrackName` で拒否します
 - SETUP 以外の action でも、`resource` は小文字 `moqt://` で始まり、authority が空でなく、`#` `/` `@` と空白 / 制御文字を含まないことを検証します
-- `resource` が無い場合は任意です。クエリパラメータの重複は最後の値を使います。パーセントエンコーディングは解釈しません。endpoint (host / port) が接続先と一致することは検証しません
+- `resource` が無い場合は任意です。クエリパラメータが重複した場合は、すべての値が actx の値と一致するときだけ受理します。パーセントエンコーディングは解釈しません。endpoint (host / port) が接続先と一致することは検証しません
 
 SETUP 以外では `verify_target` が `tns` / `tn` を target と比較します。§3.1.2 は resource が `tns` / `tn` と一致することを MUST としますが、§3.1.3 の SETUP と namespace 操作の resource 形式には比較対象のパラメータが無いため、本実装は §3.1.3 の action 別形式を優先します。
 
