@@ -305,6 +305,92 @@ pub(super) async fn begin_video_group(
     Ok(())
 }
 
+/// object モードの peer へ Object を書くときの接続情報
+struct PeerVideoSink<'a> {
+    /// 送信ストリームを開くハンドル
+    handle: &'a StreamHandle,
+    /// Session を駆動するデータプレーンハンドル
+    data_plane: &'a DataPlaneHandle,
+    /// フィルタの Start Location を引くクライアント
+    client: &'a MoqtClient,
+}
+
+/// 受信 SUBSCRIBE の peer の stream へ Object を書く
+///
+/// peer が STOP_SENDING で終端した場合は購読を破棄し、それ以外の失敗は呼び出し側へ伝播する。
+async fn write_video_object_to_peer_stream(
+    peer: &mut PeerSubscription,
+    payload: &Bytes,
+    properties: &LocProperties,
+) -> Result<()> {
+    let Some(writer) = peer.writer.as_mut() else {
+        return Ok(());
+    };
+    if let Err(e) = writer.write_object(payload, properties).await {
+        if is_peer_stream_reset(&e) {
+            // `write_object` は STOP_SENDING に起因する失敗を返す前に Session へ終端を
+            // 通知済みである。writer を捨てても Session の追跡は終端され、後着の
+            // STOP_SENDING 観測が再オープン禁止を記録する
+            tracing::info!(
+                "Peer video stream was reset by peer; dropping the subscription: request_id={}",
+                peer.request_id
+            );
+            peer.writer = None;
+            peer.ended = true;
+        } else {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// 受信 SUBSCRIBE の peer の object モードの Subgroup へ Object を書く
+///
+/// 1 Object だけを載せる Subgroup を開いて書き、FIN で閉じる。
+/// `has_properties` は Object Properties を載せるかどうかである。
+async fn write_video_object_to_peer_object_mode(
+    sink: &PeerVideoSink<'_>,
+    peer: &mut PeerSubscription,
+    location: Location,
+    payload: &Bytes,
+    properties: &LocProperties,
+    has_properties: bool,
+) -> Result<()> {
+    let mut writer = SubgroupWriter::new(
+        sink.handle,
+        sink.data_plane,
+        peer.request_id,
+        peer.alias,
+        location.group_id,
+        SubgroupIdMode::FirstObjectId,
+        location.object_id,
+        DEFAULT_PUBLISHER_PRIORITY,
+        has_properties,
+        sink.client.subscription_filter_start(peer.request_id),
+    )
+    .await?;
+    let write_result = writer.write_object(payload, properties).await;
+    let finish_result = writer
+        .finish(sink.client.subscription_filter_start(peer.request_id))
+        .await;
+    if let Err(e) = write_result.and(finish_result) {
+        if is_peer_stream_reset(&e) {
+            // writer の `write_object` / `finish` は、peer の STOP_SENDING に起因する失敗を
+            // 返す前に Session へ終端 (`send_data_stream_closed(Reset)`) を通知済みである。
+            // ここで writer を捨てても Session の追跡は終端され、保留 PUBLISH_DONE の
+            // flush 条件を満たす
+            tracing::info!(
+                "Peer video stream was reset by peer; dropping the subscription: request_id={}",
+                peer.request_id
+            );
+            peer.ended = true;
+        } else {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// 受信 SUBSCRIBE の peer へ同じ Object を送る
 pub(super) async fn send_video_to_peer_subscriptions(
     context: &mut VideoInputContext<'_>,
@@ -312,70 +398,36 @@ pub(super) async fn send_video_to_peer_subscriptions(
     object_id: u64,
 ) -> Result<()> {
     let properties = build_video_loc_properties(ef, *context.video_timescale);
+    let object_mode = context.config.stream_mapping == StreamMapping::Object;
+    let started_group_id = *context.started_video_group_id;
+    let sink = PeerVideoSink {
+        handle: &*context.handle,
+        data_plane: &*context.data_plane,
+        client: &*context.client,
+    };
     for peer in context.peer_subscriptions.iter_mut() {
         if peer.track != PublishedTrack::Video || peer.ended {
             continue;
         }
-        if context.config.stream_mapping == StreamMapping::Object
-            && let Some(group_id) = context.started_video_group_id
-        {
+        if object_mode && let Some(group_id) = started_group_id {
             // object モードの購読にも、この Object だけを載せる Subgroup を
             // 開く。PUBLISH 済みの購読と同じ Object ID と Subgroup ID に
             // なる (draft-ietf-moq-transport-23 §3.1 の MUST)
-            let mut writer = SubgroupWriter::new(
-                context.handle,
-                context.data_plane,
-                peer.request_id,
-                peer.alias,
-                *group_id,
-                SubgroupIdMode::FirstObjectId,
-                object_id,
-                DEFAULT_PUBLISHER_PRIORITY,
+            write_video_object_to_peer_object_mode(
+                &sink,
+                peer,
+                Location {
+                    group_id,
+                    object_id,
+                },
+                &ef.data,
+                &properties,
                 true,
-                context.client.subscription_filter_start(peer.request_id),
             )
             .await?;
-            let write_result = writer.write_object(&ef.data, &properties).await;
-            let finish_result = writer
-                .finish(context.client.subscription_filter_start(peer.request_id))
-                .await;
-            if let Err(e) = write_result.and(finish_result) {
-                if is_peer_stream_reset(&e) {
-                    // writer の `write_object` / `finish` は、peer の
-                    // STOP_SENDING に起因する失敗を返す前に Session へ
-                    // 終端 (`send_data_stream_closed(Reset)`) を通知済み
-                    // である。ここで writer を捨てても Session の追跡は
-                    // 終端され、保留 PUBLISH_DONE の flush 条件を満たす
-                    tracing::info!(
-                        "Peer video stream was reset by peer; dropping the subscription: request_id={}",
-                        peer.request_id
-                    );
-                    peer.ended = true;
-                } else {
-                    return Err(e);
-                }
-            }
             continue;
         }
-        let Some(writer) = peer.writer.as_mut() else {
-            continue;
-        };
-        if let Err(e) = writer.write_object(&ef.data, &properties).await {
-            if is_peer_stream_reset(&e) {
-                // `write_object` は STOP_SENDING に起因する失敗を返す前に
-                // Session へ終端を通知済みである。writer を捨てても Session
-                // の追跡は終端され、後着の STOP_SENDING 観測が再オープン
-                // 禁止を記録する
-                tracing::info!(
-                    "Peer video stream was reset by peer; dropping the subscription: request_id={}",
-                    peer.request_id
-                );
-                peer.writer = None;
-                peer.ended = true;
-            } else {
-                return Err(e);
-            }
-        }
+        write_video_object_to_peer_stream(peer, &ef.data, &properties).await?;
     }
     Ok(())
 }
@@ -646,59 +698,35 @@ pub(super) async fn send_cmaf_video_frame(
         }
     }
     // 受信 SUBSCRIBE の購読者にも同じ bytes を送る
+    let sink = PeerVideoSink {
+        handle: &*context.handle,
+        data_plane: &*context.data_plane,
+        client: &*context.client,
+    };
+    let started_group_id = *context.started_video_group_id;
     for peer in context.peer_subscriptions.iter_mut() {
         if peer.track != PublishedTrack::Video || peer.ended {
             continue;
         }
         if object_mode {
-            let Some(group_id) = *context.started_video_group_id else {
+            let Some(group_id) = started_group_id else {
                 continue;
             };
-            let mut writer = SubgroupWriter::new(
-                context.handle,
-                context.data_plane,
-                peer.request_id,
-                peer.alias,
-                group_id,
-                SubgroupIdMode::FirstObjectId,
-                object_id,
-                DEFAULT_PUBLISHER_PRIORITY,
+            write_video_object_to_peer_object_mode(
+                &sink,
+                peer,
+                Location {
+                    group_id,
+                    object_id,
+                },
+                &payload,
+                &properties,
                 false,
-                context.client.subscription_filter_start(peer.request_id),
             )
             .await?;
-            let write_result = writer.write_object(&payload, &properties).await;
-            let finish_result = writer
-                .finish(context.client.subscription_filter_start(peer.request_id))
-                .await;
-            if let Err(e) = write_result.and(finish_result) {
-                if is_peer_stream_reset(&e) {
-                    tracing::info!(
-                        "Peer video stream was reset by peer; dropping the subscription: request_id={}",
-                        peer.request_id
-                    );
-                    peer.ended = true;
-                } else {
-                    return Err(e);
-                }
-            }
             continue;
         }
-        let Some(writer) = peer.writer.as_mut() else {
-            continue;
-        };
-        if let Err(e) = writer.write_object(&payload, &properties).await {
-            if is_peer_stream_reset(&e) {
-                tracing::info!(
-                    "Peer video stream was reset by peer; dropping the subscription: request_id={}",
-                    peer.request_id
-                );
-                peer.writer = None;
-                peer.ended = true;
-            } else {
-                return Err(e);
-            }
-        }
+        write_video_object_to_peer_stream(peer, &payload, &properties).await?;
     }
     if context.config.sap_timeline
         && let Some(location) = media_location
@@ -965,21 +993,7 @@ pub(super) async fn send_locmaf_object(
         if peer.track != PublishedTrack::Video || peer.ended {
             continue;
         }
-        let Some(writer) = peer.writer.as_mut() else {
-            continue;
-        };
-        if let Err(e) = writer.write_object(&payload, &properties).await {
-            if is_peer_stream_reset(&e) {
-                tracing::info!(
-                    "Peer video stream was reset by peer; dropping the subscription: request_id={}",
-                    peer.request_id
-                );
-                peer.writer = None;
-                peer.ended = true;
-            } else {
-                return Err(e);
-            }
-        }
+        write_video_object_to_peer_stream(peer, &payload, &properties).await?;
     }
     Ok(())
 }

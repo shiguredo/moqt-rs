@@ -809,42 +809,22 @@ impl Session {
         // alias ではなく stream が保持する request_id を使う。alias は同一 Track の複数
         // subscription で共有されうる (draft §5.1) が、送信 stream は必ず 1 subscription に
         // 属するため、alias 索引を引くと共有時に別 subscription の状態を更新してしまう。
-        {
-            let published_location = Location {
-                group_id,
-                object_id,
-            };
-            let track = self.subscriptions.get(&request_id).map(|subscription| {
-                (
-                    subscription.track_namespace.clone(),
-                    subscription.track_name.clone(),
-                )
-            });
-            if let Some((track_namespace, track_name)) = track {
-                if let Some(subscription) = self.subscriptions.get_mut(&request_id) {
-                    subscription.record_largest_received_location(published_location);
-                    // 検査に使った effective OBJECT_DELIVERY_TIMEOUT (override 反映済み) が
-                    // Some かつ未記録の場合のみ記録する。Track Property だけでは None でも
-                    // override により Some になる場合は記録する。
-                    // last_tick_ms が None の場合は None で挿入し、最初の tick で確定する。
-                    // draft-ietf-moq-transport-23 §5.2: object 単位で object header 提供完了時刻を保持する (MUST)。
-                    // `send_subgroup_object` 呼び出し tick が last header byte 提供時刻の近似になる。
-                    let _ = subscription;
-                    if effective_object_ms.is_some() {
-                        self.timing
-                            .object_delivery_header_complete_ms
-                            .entry((stream_id, object_id))
-                            .or_insert(self.timing.last_tick_ms);
-                    }
-                }
-                // publisher 役 subscription を forget した後も Track 最大を応答に載せるため、
-                // Track 単位でも最大を保持する (§9.19.17 の MUST)。
-                self.record_published_track_largest(
-                    &track_namespace,
-                    &track_name,
-                    published_location,
-                );
-            }
+        let published_location = Location {
+            group_id,
+            object_id,
+        };
+        let had_subscription = self.record_published_location(request_id, published_location);
+        if had_subscription && effective_object_ms.is_some() {
+            // 検査に使った effective OBJECT_DELIVERY_TIMEOUT (override 反映済み) が
+            // Some かつ未記録の場合のみ記録する。Track Property だけでは None でも
+            // override により Some になる場合は記録する。
+            // last_tick_ms が None の場合は None で挿入し、最初の tick で確定する。
+            // draft-ietf-moq-transport-23 §5.2: object 単位で object header 提供完了時刻を保持する (MUST)。
+            // `send_subgroup_object` 呼び出し tick が last header byte 提供時刻の近似になる。
+            self.timing
+                .object_delivery_header_complete_ms
+                .entry((stream_id, object_id))
+                .or_insert(self.timing.last_tick_ms);
         }
         Ok(())
     }
@@ -2871,6 +2851,20 @@ impl Session {
         self.resolve_pending_fetch_gap_set(request_id, Some(stream_id), &context, pending)
     }
 
+    /// 指定した request に属する受信中の FETCH data stream の id を集める
+    fn incoming_fetch_stream_ids(&self, request_id: u64) -> Vec<DataStreamId> {
+        self.data_streams
+            .incoming
+            .iter()
+            .filter_map(|(&stream_id, stream)| match stream {
+                IncomingDataStream::Fetch(stream) if stream.request_id == request_id => {
+                    Some(stream_id)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// request ID だけで通知された FETCH 応答 stream の終端を処理する
     ///
     /// [`recv_fetch_data_stream_closed`](Self::recv_fetch_data_stream_closed) は data stream の
@@ -2891,17 +2885,7 @@ impl Session {
                     && fetch.state != FetchState::Terminated => {}
             _ => return Ok(()),
         }
-        let stream_ids: Vec<DataStreamId> = self
-            .data_streams
-            .incoming
-            .iter()
-            .filter_map(|(&stream_id, stream)| match stream {
-                IncomingDataStream::Fetch(stream) if stream.request_id == request_id => {
-                    Some(stream_id)
-                }
-                _ => None,
-            })
-            .collect();
+        let stream_ids = self.incoming_fetch_stream_ids(request_id);
         for stream_id in stream_ids {
             let Some(IncomingDataStream::Fetch(stream)) =
                 self.data_streams.incoming.remove(&stream_id)
@@ -2930,17 +2914,7 @@ impl Session {
         if let Some(pending) = self.pending_fetch_tails.remove(&request_id) {
             self.resolve_pending_fetch_gap_set(request_id, None, &context, pending)?;
         }
-        let stream_ids: Vec<DataStreamId> = self
-            .data_streams
-            .incoming
-            .iter()
-            .filter_map(|(&stream_id, stream)| match stream {
-                IncomingDataStream::Fetch(stream) if stream.request_id == request_id => {
-                    Some(stream_id)
-                }
-                _ => None,
-            })
-            .collect();
+        let stream_ids = self.incoming_fetch_stream_ids(request_id);
         for stream_id in stream_ids {
             let Some(IncomingDataStream::Fetch(stream)) =
                 self.data_streams.incoming.get(&stream_id)
@@ -3520,25 +3494,33 @@ impl Session {
         // サブスクリプション経由で公開または受信された Object で最大位置を更新し、
         // status は問わず対象とする。
         // 節番号・規定は draft 由来であり将来の draft 改版で変更される可能性がある。
-        let published_location = Location {
-            group_id,
-            object_id,
-        };
-        let track = self.subscriptions.get(&request_id).map(|subscription| {
-            (
-                subscription.track_namespace.clone(),
-                subscription.track_name.clone(),
-            )
-        });
-        if let Some((track_namespace, track_name)) = track {
-            if let Some(subscription) = self.subscriptions.get_mut(&request_id) {
-                subscription.record_largest_received_location(published_location);
-            }
-            // publisher 役 subscription を forget した後も Track 最大を応答に載せるため、
-            // Track 単位でも最大を保持する (§9.19.17 の MUST)。
-            self.record_published_track_largest(&track_namespace, &track_name, published_location);
-        }
+        self.record_published_location(
+            request_id,
+            Location {
+                group_id,
+                object_id,
+            },
+        );
         Ok(())
+    }
+
+    /// 送信した Object の位置で publisher 役 subscription の最大位置を更新する
+    ///
+    /// draft-ietf-moq-transport-23 §3.3.1 (Location Filters) と §9.19.17 (LARGEST OBJECT):
+    /// subscription の最大位置を更新し、publisher 役 subscription を forget した後も
+    /// Track 最大を応答に載せるため、Track 単位でも最大を保持する。
+    /// 対象の subscription が無い場合は何もせず `false` を返す。
+    fn record_published_location(&mut self, request_id: u64, location: Location) -> bool {
+        let Some(subscription) = self.subscriptions.get_mut(&request_id) else {
+            return false;
+        };
+        subscription.record_largest_received_location(location);
+        // subscription を可変借用したまま `self.record_published_track_largest` を呼べないため、
+        // Track の識別子を先に複製する
+        let track_namespace = subscription.track_namespace.clone();
+        let track_name = subscription.track_name.clone();
+        self.record_published_track_largest(&track_namespace, &track_name, location);
+        true
     }
 
     /// 受信 datagram を type で分岐して Session に取り込む (draft §11 (Data Streams and Datagrams))
