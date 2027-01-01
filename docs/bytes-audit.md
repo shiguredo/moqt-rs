@@ -8,7 +8,7 @@
 
 - 共有・保持する不変のバイト列は `Bytes` にする。
 - 構築・変更する作業バッファは `Vec<u8>` または `BytesMut` にする。
-- wire エンコードの出力は `Vec<u8>` のままにし、送信 API も `Vec<u8>` を受け取る。受信境界で `Bytes` にする (QUIC / WebTransport は容量が実長と一致すれば `Bytes::from`、異なれば `shrink_to_fit` で実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice`。QMux / Prefetched は `Bytes::copy_from_slice`)。
+- wire エンコードの出力は `Vec<u8>` のままにし、送信 API も `Vec<u8>` を受け取る。tobi-quic の境界では所有権を渡して `Bytes` にする (`Bytes::from(Vec<u8>)` は割り当てを引き継ぐ)。WebTransport over HTTP/2 は容量が実長と一致すれば `Bytes::from`、異なれば `shrink_to_fit` で実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice`。QMux / Prefetched は `Bytes::copy_from_slice`。
 - 小さなメタデータは、共有頻度とサイズを計測してから判断する。`Bytes::clone` は 1 KiB 付近では `Vec<u8>::clone` より遅い。
 - transport や暗号処理の API が `Vec<u8>` を要求する場合は、境界で変換する。型の統一のために内側の API まで変えない。
 
@@ -19,7 +19,8 @@
 - `CachedObject::payload`、`PendingSubgroupBuffer` のチャンク（`CachedObject::properties_data` は `Vec<u8>`）
 - `moq-sub` の録画 sample（映像と CMAF / LOCMAF の音声は `Bytes`、LOC 音声は `Vec`）、`AacDecoder` の要求、LOCMAF / CMAF の受信 sample（映像・音声とも `Bytes`）
 - `moq-pub` の `EncodedFrame`、`BufferedCmafSample`、`MediaCache` の呼び出し
-- `tokio-moq` の `RecvChunk::Data`（実長ちょうどの割り当て）
+- `tokio-moq` の `RecvChunk::Data`（QUIC と WebTransport over HTTP/3 は tobi-quic の `Bytes` をそのまま渡し、WebTransport over HTTP/2 は実長ちょうどに寄せる）
+- `tokio-moq` の datagram API (`StreamHandle::send_datagram` / `recv_datagrams`)、`moq-sub` の `deferred_datagrams` / `Datagrams`
 
 ## 実装して計測した候補
 
@@ -40,10 +41,14 @@
   `src/session/data.rs` の `send_object_datagram` / `recv_datagram`、
   `crates/moq-sub/src/pipeline/datagram.rs` の `deferred_datagrams`、
   `crates/moq-sub/src/pipeline/migration.rs` の `Datagrams`
-- 現在: `Vec<u8>` または `Vec<Vec<u8>>`
-- 判断: 計測の結果、小さい音声 datagram で性能が下がるため revert した。大きな payload が多い場合に再検討する。
-- 理由: `moq-sub` の音声 datagram 配送では、CMAF 音声の互換経路が raw datagram の payload を `Bytes::copy_from_slice` で写している。LOC 音声は `AudioDelivery::deliver_slice` でスライスのまま渡す。transport の datagram API を `Bytes` にし、`ObjectDatagram::decode` も `Bytes` を受けるようにすると、このコピーをなくせる。
-- 注意: datagram の payload は音声フレームが中心で小さく、コピー削減の絶対量は小さい。`ObjectDatagram::properties_data` だけを `Bytes` にしても、`decode` が `&[u8]` のままなら初期コピーは残る。transport の `send_datagram` は下位 API が `&[u8]` を受けるため、Bytes にしても送信側のコピーは残る。
+- 現在: transport と `moq-sub` の境界は `Bytes`。`ObjectDatagram::properties_data` と `Session` の datagram 処理は `Vec<u8>` のままである。
+- 判断: tobi-quic が datagram を `Bytes` で送受信するようになったため、transport の datagram API と `moq-sub` の待機バッファを `Bytes` にした。
+- 理由: tobi-quic の `receive_datagram` は `Bytes` を返し、`send_datagram_wait` は `Bytes` を受け取る。`Vec<u8>` のまま境界で変換すると、受信では `to_vec` のコピーが増え、送信では `Bytes::copy_from_slice` のコピーが残る。`Bytes::from(Vec<u8>)` は割り当てを引き継ぐため、WebTransport / QMux の `Vec` もコピーせずに `Bytes` にできる。
+- 注意: `moq-sub` の音声 datagram 配送は、CMAF 音声の互換経路が payload を `Bytes::copy_from_slice` で写し、
+  LOC 音声は `deliver_slice` でスライスのまま渡す。`ObjectDatagram::decode` は `&[u8]` のままであるため、
+  このコピーは残る。以前の計測では小さい音声 payload で `Bytes::from(Vec<u8>)` と `slice` のオーバーヘッドが
+  コピー削減を上回ったが、今回は tobi-quic の API が `Bytes` に変わったことに追従し、transport 境界の
+  コピーをなくすことを優先した。
 
 ### 3. `tokio-moq` の prefetched prefix
 
@@ -107,7 +112,7 @@
 
 ## Vec のままにするもの
 
-- `src/stream/encoder.rs`、`src/stream/subgroup.rs`、`src/stream/fetch.rs`、`src/message.rs` の `&mut Vec<u8>` と `Result<Vec<u8>, _>`: wire エンコードの構築バッファ。送信 API は `Vec<u8>` を受け取るため、transport へ渡す境界でも `Vec` のままである。
+- `src/stream/encoder.rs`、`src/stream/subgroup.rs`、`src/stream/fetch.rs`、`src/message.rs` の `&mut Vec<u8>` と `Result<Vec<u8>, _>`: wire エンコードの構築バッファ。`SendStream::send` は `Vec<u8>` を受け取り、QUIC / WebTransport over HTTP/3 の境界で `Bytes::from` により割り当てを引き継いで `Bytes` にする。
 - `src/stream/subgroup.rs` の `SubgroupObject::decode` と `src/stream/fetch.rs` の `FetchStreamObject::decode` が返す properties の `Option<Vec<u8>>`: 低レベルのワイヤパーサ。上位の `SubgroupStreamDecoder` / `FetchStreamDecoder` も `Option<Vec<u8>>` のまま保持する。
 - `crates/moq-pub/src/mp4.rs` の `Mp4VideoReader::data`、`crates/moq-pub/src/mp4/reencode.rs` の `Mp4ReencodeReader::data`、`crates/moq-pub/src/cmaf.rs` の `CmafReader::data`: ファイル全体の入力バッファ。所有権を読者側に持つ。
 - `crates/moq-pub/src/mp4.rs` の `VideoSample::data`: ファイルから demux した sample。`EncodedFrame::data` へ移すときに `Vec` から `Bytes` へゼロコピーで変換している。
@@ -116,9 +121,8 @@
 - `crates/moq-sub/src/pipeline/track.rs` の `decrypt` の戻り値: 復号処理が新しく作る sample データ。復号器へはスライスで渡す。
 - `crates/moq-pub/src/pipeline.rs` の `TrackSpec::track_name`、`crates/moq-pub/src/encoder.rs` の `video_config`、`crates/moq-sub/src/mp4.rs` の `VideoSample::config`、`crates/moq-sub/src/locmaf.rs` の `video_config`: 設定や名前のメタデータ。
 - `crates/moq-cenc/src/cenc.rs` の `SampleEncryption::iv`、`crates/moq-codec/src/emsg.rs` の `message_data`、`src/locmaf.rs` の `LocmafCenc` の IV 類: 暗号・イベントのメタデータ。
-- `crates/tokio-moq/src/webtransport_h2.rs` と `crates/tokio-moq/src/webtransport_h3.rs` の内部送信バッファ、`crates/tokio-moq/src/qmux.rs` の受信バッファ: 下位 transport が `Vec` / `&mut [u8]` を要求する境界。送信バッファは `Vec` のまま `SendStream::send` へ渡す。`Bytes` への変換は受信側の `RecvChunk::Data` だけである。
+- `crates/tokio-moq/src/webtransport_h2.rs` の内部送信バッファと受信データ、`crates/tokio-moq/src/qmux.rs` の受信バッファ: 下位 transport が `Vec` / `&mut [u8]` を要求する境界。`webtransport_h3.rs` の送受信は tobi-quic の `Bytes` を使うため、`Vec` のままにするのは内部の組み立てバッファだけである。
 - `crates/tokio-moq/src/moqt_client.rs` の `send_goaway` の URI、`subscription_track_name`: 制御メッセージのメタデータ。
-- `crates/moq-sub/src/pipeline/datagram.rs` の `deferred_datagrams` と `crates/moq-sub/src/pipeline/migration.rs` の `Datagrams`: datagram API を Bytes にする場合に一緒に変わる。現時点では `Vec` のまま。
 
 ## 実装と計測の結果
 
@@ -131,6 +135,12 @@ transport の `recv_datagrams`、`ObjectDatagram` の payload 配送、`moq-sub`
 2 回の計測で、100 B の payload は旧実装が 21.8〜26.8 ns、新実装が 33.1〜33.4 ns だった。4 KiB では旧実装が 167.7〜324.0 ns、新実装が 59.2〜88.3 ns だった。200 B から 1 KiB は同等から数 ns の差で、サイズによって有利不利が分かれた。
 
 音声 datagram は 100〜400 B 程度が中心であり、小さい payload ではコピーをなくしても `Bytes::from(Vec<u8>)` と `slice` のオーバーヘッドの方が大きい。このため、datagram 経路の `Bytes` 化は revert し、`Vec<u8>` のままにした。
+
+その後 tobi-quic がストリームと datagram を `Bytes` で送受信する API に変わったため、transport の
+`send_datagram` / `recv_datagrams` と `moq-sub` の `deferred_datagrams` / `Datagrams` を `Bytes` にした。
+tobi-quic の `receive_datagram` は `Bytes` を返し、`send_datagram_wait` は `Bytes` を受け取るため、
+`Vec<u8>` のままだと境界で `to_vec` / `Bytes::copy_from_slice` のコピーが増える。WebTransport / QMux の
+`Vec` は `Bytes::from(Vec<u8>)` で割り当てを引き継ぐ。
 
 ### prefetched prefix
 
@@ -171,11 +181,19 @@ transport の `recv_datagrams`、`ObjectDatagram` の payload 配送、`moq-sub`
 
 アロケーション回数と割当バイト数も、カウンティングアロケータで計測した。8 KiB では旧方式が 1 オブジェクトあたり約 377.7 回、約 314,766 バイト、新方式が約 474.8 回、約 506,372 バイトだった。80 KiB では旧方式が約 3,362.2 回、約 1,768,799 バイト、新方式が約 3,138.9 回、約 1,455,494 バイトだったが、64 KiB から 96 KiB の範囲では実行ごとに大小が入れ替わった。数値には受信側の reader と transport のアロケーションも含まれる。
 
-現在の tobi-quic の `SendStream::send_all(&[u8])` は、内部で `Arc<[u8]>` へデータをコピーする。`send_vectored` も複数バッファを 1 つの `Vec` に連結してから送るため、分割しても transport のコピーは残る。`SubgroupWriter` の分割だけではコピーを消せず、性能改善も安定しないため、この変更は実装しなかった。
+この計測時点の tobi-quic の `SendStream::send_all(&[u8])` は、内部で `Arc<[u8]>` へデータをコピーしていた。
+現在の tobi-quic は `send_all_bytes(Bytes)` を持ち、`tokio-moq` の `SendStream::send` は `Vec<u8>` を
+`Bytes::from` で割り当てごと渡すため、transport のコピーはなくなった。`send_vectored` は複数バッファを
+1 つの `Vec` に連結してから送るため、分割しても vectored 経路ではコピーが残る。`SubgroupWriter` の分割だけでは
+性能改善も安定しないため、この変更は実装しなかった。
 
 ### `SendStream::send` の型
 
-`SendStream::send` は一時的に `Bytes` を受け取る形にしていたが、tobi-quic の `send_all(&[u8])` が内部で `Arc<[u8]>` にコピーするため、型を `Bytes` にしてもコピーは減らない。`Bytes` から `Vec` への変換が入る呼び出しもあり得るため、`Vec<u8>` を受け取る元の API に戻した。受信側の `RecvChunk::Data` は `Bytes` のままで、`DecodeBuffer::push_bytes` が所有権ごと保持する経路でコピーを減らす。
+`SendStream::send` は `Vec<u8>` を受け取るままにし、QUIC と WebTransport over HTTP/3 の内部で
+`Bytes::from(data)` により割り当てごと `Bytes` にする。tobi-quic の `send_all_bytes(Bytes)` は入力を
+複製しないため、transport の送信コピーはなくなった。受信側の `RecvChunk::Data` も `Bytes` で、tobi-quic の
+`receive_bytes` が返す `Bytes` をそのまま渡す。`DecodeBuffer::push_bytes` が所有権ごと保持する経路で
+コピーを減らす。
 
 ### properties_data と properties_bytes
 
@@ -246,7 +264,7 @@ payload へ move するようにした。削除した `Bytes` clone はない。
 ## 推奨する進め方
 
 1. `moq-pub` の `TrackObject::payload` は `Vec<u8>` のままにする。型だけ `Bytes` にしても送信側のコピーは減らず、送信バッファの分割も安定した改善にならなかった。
-2. datagram 経路と prefetched prefix は、小さい payload で性能が下がるため `Vec` のままにする。大きな payload が多いと分かった場合だけ再検討する。
+2. datagram 経路は tobi-quic の Bytes 化に追従して `Bytes` にした。prefetched prefix は小さい payload で性能が下がるため `Vec` のままにする。大きな payload が多いと分かった場合だけ再検討する。
 3. 認可トークン、track name、property 値、MSF、C4M は、小さいデータでは `Vec` の方が速いため、現時点では `Bytes` にしない。実データのサイズと clone 回数を計測してから個別に判断する。
-4. 次の実質的なコピー削減には、tobi-quic が所有権付きの `Bytes` / `Arc<[u8]>` を受け取れる送信 API が必要である。現在の `send_all(&[u8])` は内部で `Arc<[u8]>` にコピーし、`send_vectored` も複数バッファを `Vec` に連結する。tobi-quic 側の API 変更とセットで計測する。
+4. tobi-quic の `send_all_bytes(Bytes)` と `receive_bytes` への追従により、transport の送受信コピーはなくなった。次の実質的な削減は header を payload の前に差し込む送信 API か vectored send で、分割送信は小さい payload で遅くなるため採用していない。
 5. wire エンコード、ファイル入力、復号プレーン、transport の内部バッファは `Vec<u8>` のままにする。

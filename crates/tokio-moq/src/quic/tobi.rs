@@ -2,6 +2,7 @@
 //!
 //! ネイティブ QUIC と、WebTransport over HTTP/3 の QUIC 層が共有する。
 
+use bytes::Bytes;
 use tobi_quic::PathEvent;
 use tobi_quic::core::connection::ConnectionConfig;
 use tobi_quic::core::time::Duration as TobiDuration;
@@ -204,7 +205,10 @@ pub(crate) fn multipath_congestion_control(
             CongestionControl::NewReno => tobi_quic::CongestionControlAlgorithm::NewReno,
             CongestionControl::Cubic => tobi_quic::CongestionControlAlgorithm::Cubic,
             CongestionControl::BbrV2 => tobi_quic::CongestionControlAlgorithm::BbrV2,
-            CongestionControl::BbrV3 => tobi_quic::CongestionControlAlgorithm::BbrV3,
+            // ProbeRTT は tobi-quic の既定 (仕様どおりの設定) を使う
+            CongestionControl::BbrV3 => tobi_quic::CongestionControlAlgorithm::BbrV3 {
+                probe_rtt: Default::default(),
+            },
             CongestionControl::Cuback => tobi_quic::CongestionControlAlgorithm::Cuback,
             // Balm のアンカーは自動推定し、推定頑健化は tobi-quic の既定を使う。
             CongestionControl::Balm => tobi_quic::CongestionControlAlgorithm::Balm {
@@ -214,8 +218,11 @@ pub(crate) fn multipath_congestion_control(
             CongestionControl::Lia => tobi_quic::CongestionControlAlgorithm::Lia,
         });
     }
-    (options.mode == MultipathMode::Aggregate)
-        .then_some(tobi_quic::CongestionControlAlgorithm::BbrV3)
+    (options.mode == MultipathMode::Aggregate).then_some(
+        tobi_quic::CongestionControlAlgorithm::BbrV3 {
+            probe_rtt: Default::default(),
+        },
+    )
 }
 
 /// WebTransport over HTTP/3 用の transport parameter を構築する
@@ -238,7 +245,7 @@ pub(crate) fn datagram_config() -> DatagramConfig {
 
 /// 受信ストリーム
 ///
-/// tobi-quic の `receive_vec` が所有 `Vec<u8>` を返すため、バッファの管理も写しも要らない。
+/// tobi-quic の `receive_bytes` が所有 `Bytes` を返すため、バッファの管理も写しも要らない。
 /// FIN とリセットの再読み取りは tobi-quic 側が冪等に扱うため、終端を覚える必要はない。
 #[derive(Debug)]
 pub struct RecvStream {
@@ -261,10 +268,10 @@ impl RecvStream {
     ///
     /// `Ok(Some(data))` はデータ、`Ok(None)` は FIN を表す。RESET_STREAM は
     /// [`QuicError::Reset`] として返す (Reliable Size を含む)。
-    pub(crate) async fn receive(&mut self) -> std::result::Result<Option<Vec<u8>>, QuicError> {
+    pub(crate) async fn receive(&mut self) -> std::result::Result<Option<Bytes>, QuicError> {
         let chunk = self
             .inner
-            .receive_vec(crate::qmux::READ_BUFFER_SIZE)
+            .receive_bytes(crate::qmux::READ_BUFFER_SIZE)
             .await
             .map_err(map_error)?;
         if !chunk.data.is_empty() {
@@ -724,7 +731,9 @@ mod tests {
             (MultipathMode::Backup, None),
             (
                 MultipathMode::Aggregate,
-                Some(CongestionControlAlgorithm::BbrV3),
+                Some(CongestionControlAlgorithm::BbrV3 {
+                    probe_rtt: Default::default(),
+                }),
             ),
         ] {
             let options = MultipathOptions {
@@ -744,7 +753,12 @@ mod tests {
             ),
             (CongestionControl::Cubic, CongestionControlAlgorithm::Cubic),
             (CongestionControl::BbrV2, CongestionControlAlgorithm::BbrV2),
-            (CongestionControl::BbrV3, CongestionControlAlgorithm::BbrV3),
+            (
+                CongestionControl::BbrV3,
+                CongestionControlAlgorithm::BbrV3 {
+                    probe_rtt: Default::default(),
+                },
+            ),
             (
                 CongestionControl::Cuback,
                 CongestionControlAlgorithm::Cuback,

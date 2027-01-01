@@ -14,6 +14,7 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use bytes::Bytes;
 use shiguredo_http3::event::WebTransportEvent;
 use shiguredo_http3::webtransport::ApplicationErrorCode;
 use shiguredo_http3::webtransport::ErrorCode as WtErrorCode;
@@ -25,7 +26,7 @@ use shiguredo_http3::webtransport::stream::{
 use shiguredo_http3::{ClientConnection, ErrorCode as H3ErrorCode, Event, Settings as H3Settings};
 use shiguredo_moqt::session::types::RequestStreamEnd;
 use tobi_quic::SendStream;
-use tobi_quic::{Client, ClientTlsConfig, Connect, IoConfig};
+use tobi_quic::{Client, Connect, IoConfig};
 
 use crate::quic::tobi::RecvStream as QuicRecvStream;
 use tokio::sync::Notify;
@@ -1090,15 +1091,15 @@ impl WtClient {
 async fn connect_quic_connection(
     config: &ClientConfig,
 ) -> Result<(tobi_quic::Connection, ConnectionCloseGuard)> {
-    let tls = crate::tls::build_client_config(
+    let tls = crate::tls::wrap_quic_client_tls_config(crate::tls::build_client_config(
         config.ca_cert_pem.as_deref(),
         config.disable_cert_validation,
         H3_ALPN,
-    )?;
+    )?)?;
 
     // WebTransport over HTTP/3 は draft-ietf-webtrans-http3-17 §3.1 の ALPN
     let client = Client::builder()
-        .with_tls(ClientTlsConfig::new(tls))
+        .with_tls(tls)
         .with_io(IoConfig::new(crate::local_bind_addr(config.remote_addr)))
         // ビルダーに保持した設定は `start()` で固定順に適用されるため、呼ぶ順序に
         // 依存しない
@@ -1202,15 +1203,15 @@ async fn init_h3_streams(
     };
 
     control_send
-        .send_all(&init_data.control_data)
+        .send_all_bytes(Bytes::from(init_data.control_data))
         .await
         .map_err(crate::quic::QuicError::from)?;
     encoder_send
-        .send_all(&init_data.encoder_data)
+        .send_all_bytes(Bytes::from(init_data.encoder_data))
         .await
         .map_err(crate::quic::QuicError::from)?;
     decoder_send
-        .send_all(&init_data.decoder_data)
+        .send_all_bytes(Bytes::from(init_data.decoder_data))
         .await
         .map_err(crate::quic::QuicError::from)?;
     Ok((control_send, encoder_send, decoder_send))
@@ -1406,7 +1407,7 @@ async fn open_connect_request(
     // draft-ietf-webtrans-http3-16 §3.2: クライアントは応答前に capsule を楽観送信してよい (MAY)。
     // 本実装は 2xx 受信まで capsule を送らない (非対応)。
     send_stream
-        .send_all(&request_data)
+        .send_all_bytes(Bytes::from(request_data))
         .await
         .map_err(crate::quic::QuicError::from)?;
     Ok((send_stream, recv_stream, connect_stream_id))
@@ -1443,7 +1444,7 @@ async fn wait_for_connect_response(
             received = recv_stream.receive() => {
                 let (data, fin) = match received {
                     Ok(Some(data)) => (data, false),
-                    Ok(None) => (vec![], true),
+                    Ok(None) => (Bytes::new(), true),
                     Err(crate::quic::QuicError::Reset { error_code, .. }) => {
                         // draft-ietf-webtrans-http3-16 §6: CONNECT stream の RESET_STREAM は
                         // セッション終了である。確立後の CONNECT stream の受信タスクと同じ
@@ -1978,10 +1979,10 @@ impl WtSession {
         StreamHeader::new(self.session_id)
             .expect("session_id must be a client-initiated bidirectional stream ID")
             .encode_unidirectional(&mut header);
-        send.send_all(&header)
+        let header_len = header.len() as u64;
+        send.send_all_bytes(Bytes::from(header))
             .await
             .map_err(crate::quic::QuicError::from)?;
-        let header_len = header.len() as u64;
 
         Ok(WtSendStream {
             stream_id,
@@ -2070,10 +2071,10 @@ impl WtSession {
         StreamHeader::new(self.session_id)
             .expect("session_id must be a client-initiated bidirectional stream ID")
             .encode_bidirectional(&mut header);
-        send.send_all(&header)
+        let header_len = header.len() as u64;
+        send.send_all_bytes(Bytes::from(header))
             .await
             .map_err(crate::quic::QuicError::from)?;
-        let header_len = header.len() as u64;
 
         Ok(WtBiStream {
             stream_id,
@@ -2141,7 +2142,7 @@ impl WtSession {
         // は DATA フレームの種別と長さを前置する。
         capsule.encode_as_data_frame(&mut buf);
         self.connect_send
-            .send_all(&buf)
+            .send_all_bytes(Bytes::from(buf))
             .await
             .map_err(crate::quic::QuicError::from)?;
         // draft-ietf-webtrans-http3-16 §6 (Session Termination):
@@ -2204,7 +2205,7 @@ impl WtSession {
         };
         // 送信キューの空きができるまで待つ。待たずに捨てるとメディアが飛ぶ
         self.handle
-            .send_datagram_wait(datagram_bytes)
+            .send_datagram_wait(Bytes::from(datagram_bytes))
             .await
             .map_err(TransportError::transport)
     }
@@ -2443,9 +2444,12 @@ impl WtSendStream {
     ///
     /// セッション終了 (§6) を観測した場合は送信を待たずに送信方向を `WT_SESSION_GONE` で
     /// 中断し、MOQT 層へ `ConnectionClosed` を返す (受信経路と同じ扱い)。
-    pub async fn send(&mut self, data: &[u8]) -> Result<()> {
+    ///
+    /// 所有 `Bytes` を受け取り、複製せずに QUIC の送信キューへ渡す。
+    pub async fn send(&mut self, data: Bytes) -> Result<()> {
+        let len = data.len() as u64;
         let result = tokio::select! {
-            sent = self.send.send_all(data) => {
+            sent = self.send.send_all_bytes(data) => {
                 sent.map_err(|e| {
                     TransportError::from_send_error(crate::quic::QuicError::from(e), TransportError::transport)
                 })
@@ -2456,7 +2460,7 @@ impl WtSendStream {
             }
         };
         if result.is_ok() {
-            self.sent_data_len += data.len() as u64;
+            self.sent_data_len += len;
         }
         result
     }
@@ -2609,7 +2613,9 @@ pub struct WtRecvStream {
 #[derive(PartialEq, Eq)]
 pub enum RecvChunk {
     /// 受信データ
-    Data(Vec<u8>),
+    ///
+    /// QUIC の `receive_bytes` が返す `Bytes` をそのまま渡す。
+    Data(Bytes),
     /// ストリーム終端
     End(RequestStreamEnd),
 }
@@ -2646,7 +2652,10 @@ impl WtRecvStream {
     /// 中断し、MOQT 層へ `ConnectionClosed` を返す (受信ループを永久に待たせない)。
     pub async fn recv_chunk(&mut self) -> Result<RecvChunk> {
         if !self.pending.is_empty() {
-            return Ok(RecvChunk::Data(std::mem::take(&mut self.pending)));
+            // 型判定で読みすぎたバイトは `Vec` に溜めている。所有権ごと `Bytes` へ移す
+            return Ok(RecvChunk::Data(Bytes::from(std::mem::take(
+                &mut self.pending,
+            ))));
         }
         tokio::select! {
             received = self.recv.receive() => match received {

@@ -44,6 +44,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use shiguredo_moqt::message::ControlMessage;
 #[cfg(test)]
 use shiguredo_moqt::message::Setup;
@@ -504,13 +505,15 @@ impl TestPeer {
     ///
     /// 音声の OBJECT_DATAGRAM が届くことを検証するテストが使う。
     pub async fn send_datagram(&self, data: &[u8]) -> Result<()> {
-        self.handle.send_datagram(data).await
+        self.handle
+            .send_datagram(Bytes::copy_from_slice(data))
+            .await
     }
 
     /// datagram を 1 つ以上受信する
     ///
     /// 1 件届くまで待ち、到着済みをまとめて返す (`StreamHandle::recv_datagrams` と同じ契約)。
-    pub async fn recv_datagrams(&self) -> Result<Vec<Vec<u8>>> {
+    pub async fn recv_datagrams(&self) -> Result<Vec<Bytes>> {
         self.handle.recv_datagrams().await
     }
 

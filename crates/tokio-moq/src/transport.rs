@@ -27,7 +27,8 @@ use crate::webtransport_h3::{WtRecvStream, WtSendStream, WtSession};
 pub enum RecvChunk {
     /// 受信したデータ
     ///
-    /// 実長ちょうどの割り当てで保持する。受信バッファの容量をそのまま残さない。
+    /// QUIC は tobi-quic の `receive_bytes` が返す `Bytes` をそのまま渡す。
+    /// WebTransport は受信した `Vec` を実長へ寄せてから `Bytes` にする。
     Data(Bytes),
     /// peer によるストリームの終端
     End(RequestStreamEnd),
@@ -35,9 +36,10 @@ pub enum RecvChunk {
 
 /// 受信した `Vec` を実長の `Bytes` にする
 ///
-/// QUIC の受信バッファは 64 KiB を確保して `truncate` するため、`Vec` の容量が
-/// 実長より大きいまま `Bytes::from` すると、小さい受信でも 64 KiB の割り当てが残る。
-/// 余剰容量がある場合は `shrink_to_fit` で実長へ寄せ、縮まない場合だけ実長へ写す。
+/// WebTransport (HTTP/3 / HTTP/2) の受信バッファは 64 KiB を確保して `truncate` するため、
+/// `Vec` の容量が実長より大きいまま `Bytes::from` すると、小さい受信でも 64 KiB の
+/// 割り当てが残る。余剰容量がある場合は `shrink_to_fit` で実長へ寄せ、縮まない場合だけ
+/// 実長へ写す。
 fn shrink_receive_vec(mut data: Vec<u8>) -> Vec<u8> {
     if data.capacity() != data.len() {
         data.shrink_to_fit();
@@ -81,13 +83,16 @@ pub enum SendStream {
 
 impl SendStream {
     /// データを送信する
+    ///
+    /// 所有 `Vec<u8>` を受け取る。QUIC と WebTransport over HTTP/3 は `Bytes::from` で
+    /// 割り当てを引き継いで渡すため、transport の内部で payload を写さない。
     pub async fn send(&mut self, data: Vec<u8>) -> Result<(), TransportError> {
         match self {
-            SendStream::Quic(s) => s.send_all(&data).await.map_err(|e| {
+            SendStream::Quic(s) => s.send_all_bytes(Bytes::from(data)).await.map_err(|e| {
                 TransportError::from_send_error(e, |e| TransportError::Quic(format!("{e}")))
             }),
-            SendStream::WtH3(s) => s.send(&data).await,
-            SendStream::WtH2(s) => s.send(&data).await,
+            SendStream::WtH3(s) => s.send(Bytes::from(data)).await,
+            SendStream::WtH2(s) => s.send(&data[..]).await,
             SendStream::Qmux(s) => {
                 // shiguredo_tokio_qmux の `write` は渡したデータをすべて受け付けるまで待つ
                 // (フロー制御の調整はドライバが行う)。戻り値は常に `data.len()` になる
@@ -232,7 +237,7 @@ impl RecvStream {
     pub async fn receive_chunk(&mut self) -> Result<RecvChunk, TransportError> {
         match self {
             RecvStream::Quic(stream) => match stream.receive().await {
-                Ok(Some(data)) => Ok(RecvChunk::Data(bytes_from_receive_vec(data))),
+                Ok(Some(data)) => Ok(RecvChunk::Data(data)),
                 Ok(None) => Ok(RecvChunk::End(RequestStreamEnd::Fin)),
                 Err(QuicError::Reset {
                     error_code,
@@ -250,9 +255,7 @@ impl RecvStream {
                 Err(e) => Err(TransportError::from(e)),
             },
             RecvStream::WtH3(s) => match s.recv_chunk().await? {
-                crate::webtransport_h3::RecvChunk::Data(data) => {
-                    Ok(RecvChunk::Data(bytes_from_receive_vec(data)))
-                }
+                crate::webtransport_h3::RecvChunk::Data(data) => Ok(RecvChunk::Data(data)),
                 crate::webtransport_h3::RecvChunk::End(end) => Ok(RecvChunk::End(end)),
             },
             RecvStream::WtH2(s) => match s.recv_chunk().await? {
@@ -608,22 +611,24 @@ impl StreamHandle {
     /// QUIC の送信のキューが満杯のときは、空きができるまで待つ。datagram は再送されないため、
     /// ここで捨てると音声が飛ぶ。満杯になるのは回線が詰まっているときであり、待てば送れる。
     /// 待たずにエラーを返すと、購読側は音声を一切受け取れないまま publisher が終了する。
-    pub async fn send_datagram(&self, data: &[u8]) -> Result<(), TransportError> {
+    /// `data` は所有 `Bytes` で受け取る。QUIC は複製せずに送信キューへ渡し、
+    /// WebTransport / QMux は下位 API が `&[u8]` を要求するため参照で渡す。
+    pub async fn send_datagram(&self, data: Bytes) -> Result<(), TransportError> {
         match self {
             StreamHandle::Quic(handle) => {
                 // 送信キューの空きができるまで待つ。待たずに捨てると音声が飛ぶ
                 handle
-                    .send_datagram_wait(data.to_vec())
+                    .send_datagram_wait(data)
                     .await
                     .map_err(|e| TransportError::Quic(format!("datagram send error: {e}")))
             }
             StreamHandle::WtH3(session) => {
                 let session = session.lock().await;
-                session.send_datagram(data).await
+                session.send_datagram(&data[..]).await
             }
             StreamHandle::WtH2(session) => {
                 let session = session.lock().await;
-                session.send_datagram(data).await
+                session.send_datagram(&data[..]).await
             }
             StreamHandle::Qmux(handle) => {
                 // shiguredo_tokio_qmux の `send_datagram` は、ピアが DATAGRAM を広告していない場合や
@@ -632,7 +637,7 @@ impl StreamHandle {
                 // 接続確立時に `qmux::warn_if_datagram_too_large` が 1 度だけ警告する
                 handle
                     .connection()
-                    .send_datagram(data)
+                    .send_datagram(&data[..])
                     .await
                     .map_err(TransportError::from_qmux)
             }
@@ -646,7 +651,10 @@ impl StreamHandle {
     /// から取得する。
     /// WebTransport ではセッション終了を検知した場合に `ConnectionClosed` を返し、
     /// MOQT 層の受信ループを待たせない。
-    pub async fn recv_datagrams(&self) -> Result<Vec<Vec<u8>>, TransportError> {
+    ///
+    /// 各 datagram は `Bytes` で返す。QUIC は tobi-quic が返す `Bytes` をそのまま渡し、
+    /// WebTransport / QMux は受信した `Vec` を `Bytes::from` で割り当てごと移す。
+    pub async fn recv_datagrams(&self) -> Result<Vec<Bytes>, TransportError> {
         match self {
             StreamHandle::Quic(handle) => {
                 // 1 つ届くまで待つ。空のまま返すと呼び出し側の受信ループが空回りして
@@ -660,11 +668,15 @@ impl StreamHandle {
             }
             StreamHandle::WtH3(session) => {
                 let session = session.lock().await;
-                session.take_buffered_datagrams()
+                session
+                    .take_buffered_datagrams()
+                    .map(|datagrams| datagrams.into_iter().map(Bytes::from).collect())
             }
             StreamHandle::WtH2(session) => {
                 let session = session.lock().await;
-                session.take_buffered_datagrams()
+                session
+                    .take_buffered_datagrams()
+                    .map(|datagrams| datagrams.into_iter().map(Bytes::from).collect())
             }
             StreamHandle::Qmux(handle) => {
                 // 破棄された datagram が増えていれば記録する (QMux は速やかに配送できない
@@ -674,7 +686,7 @@ impl StreamHandle {
                     // 1 件以上届くまで待ち、到着済みをまとめて返す。取り出しと返却の間に
                     // await が無いため、呼び出し側が `select!` で future を捨てても
                     // 取り出し済みの datagram は失われない (cancel safe)
-                    Ok(Some(datagrams)) => Ok(datagrams),
+                    Ok(Some(datagrams)) => Ok(datagrams.into_iter().map(Bytes::from).collect()),
                     Ok(None) => Err(TransportError::ConnectionClosed),
                     Err(e) => Err(TransportError::from_qmux(e)),
                 }

@@ -1,5 +1,6 @@
 //! qmux の単体テスト
 
+use bytes::Bytes;
 use shiguredo_moqt::error::STREAM_CANCELLED;
 use shiguredo_moqt::message::ControlMessage;
 use shiguredo_moqt::message::common::TrackNamespace;
@@ -549,13 +550,13 @@ async fn qmux_carries_subgroup_stream_and_datagram() {
         .expect("datagram を受信できること");
     assert_eq!(
         datagrams,
-        vec![b"audio".to_vec()],
+        vec![Bytes::from_static(b"audio")],
         "送った datagram がそのまま届くこと"
     );
 
     // 音声: client から peer へ datagram が届く
     handle
-        .send_datagram(b"audio-up")
+        .send_datagram(Bytes::from_static(b"audio-up"))
         .await
         .expect("datagram を送れること");
     let datagrams = peer
@@ -564,7 +565,7 @@ async fn qmux_carries_subgroup_stream_and_datagram() {
         .expect("peer が datagram を受信できること");
     assert_eq!(
         datagrams,
-        vec![b"audio-up".to_vec()],
+        vec![Bytes::from_static(b"audio-up")],
         "逆向きの datagram も届くこと"
     );
 
@@ -573,7 +574,7 @@ async fn qmux_carries_subgroup_stream_and_datagram() {
     // (Record の上限と同じ 16382) に収まる
     let audio_object = vec![0x5a_u8; DEFAULT_DATAGRAM_MAX_SIZE];
     handle
-        .send_datagram(&audio_object)
+        .send_datagram(Bytes::from(audio_object))
         .await
         .expect("既定の上限の datagram を送れること");
     let datagrams = peer
@@ -581,7 +582,7 @@ async fn qmux_carries_subgroup_stream_and_datagram() {
         .await
         .expect("peer が datagram を受信できること");
     assert_eq!(
-        datagrams.first().map(Vec::len),
+        datagrams.first().map(Bytes::len),
         Some(DEFAULT_DATAGRAM_MAX_SIZE),
         "既定の上限の datagram が欠落せず届くこと"
     );

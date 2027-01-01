@@ -930,7 +930,7 @@ pub(super) enum SideSessionStep {
     /// side session が data stream を受理した結果
     Accepted(std::result::Result<Option<transport::RecvStream>, TransportError>),
     /// side session の datagram 受信結果 (受信タスクが終了したら `None`)
-    Datagrams(Option<std::result::Result<Vec<Vec<u8>>, TransportError>>),
+    Datagrams(Option<std::result::Result<Vec<Bytes>, TransportError>>),
     /// 100 ms 周期の tick
     Tick,
     /// side session で検出した書式違反による終了依頼
@@ -1486,7 +1486,7 @@ pub(super) async fn run_side_session(
     // side session に音声の購読が相乗りすることがあるため、移行対象の種別によらず受ける
     // (音声の購読が無ければ `plan_datagram` が配送先なしとして捨てる)
     let (datagram_tx, mut datagram_rx) =
-        tokio::sync::mpsc::channel::<std::result::Result<Vec<Vec<u8>>, TransportError>>(8);
+        tokio::sync::mpsc::channel::<std::result::Result<Vec<Bytes>, TransportError>>(8);
     let datagram_task = tokio::spawn(async move {
         loop {
             match handle.recv_datagrams().await {
@@ -1744,7 +1744,7 @@ pub(super) async fn run_side_session(
                     let batch_len = datagrams.len();
                     for raw in datagrams {
                         // type 分岐と wire の書式検証は Session が行う (main ループと同じ)
-                        let acceptance = match data_plane.recv_datagram(&raw) {
+                        let acceptance = match data_plane.recv_datagram(&raw[..]) {
                             Ok(acceptance) => acceptance,
                             Err(e) => {
                                 tracing::warn!(
@@ -1759,7 +1759,7 @@ pub(super) async fn run_side_session(
                             continue;
                         };
                         match plan_datagram(
-                            &raw,
+                            &raw[..],
                             &track_map,
                             shared.video.as_ref().map(|setup| setup.packaging),
                             shared.audio.as_ref().map(|setup| setup.packaging),

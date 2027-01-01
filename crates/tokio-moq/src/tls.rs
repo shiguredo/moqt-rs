@@ -11,8 +11,44 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use crate::error::{Result, TransportError};
 
 /// rustls の暗号プロバイダ (aws-lc-rs) を返す
+///
+/// tobi-quic の TLS 設定が要求する provider と同一のものを返す。tobi_rustls の
+/// provider はプロセスで 1 個だけ作られ、`TlsClientConfig::new` /
+/// `TlsServerConfig::new` は rustls 設定の provider がこれと同一の `Arc` で
+/// あることを要求する。
 pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    tobi_rustls::aws_lc::crypto_provider().rustls_provider()
+}
+
+/// rustls のクライアント設定を tobi-quic の TLS 設定へ包む
+///
+/// tobi-quic は rustls 設定と暗号プロバイダを 1 つに束ねた設定を要求する。
+/// rustls 設定は [`crypto_provider`] で構築したものでなければならない。
+pub(crate) fn wrap_quic_client_tls_config(
+    rustls: Arc<rustls::ClientConfig>,
+) -> Result<tobi_quic::ClientTlsConfig> {
+    let inner =
+        tobi_rustls::crypto::TlsClientConfig::new(tobi_rustls::aws_lc::crypto_provider(), rustls)
+            .map_err(|e| {
+            TransportError::Internal(format!("failed to configure the QUIC client TLS: {e}"))
+        })?;
+    Ok(tobi_quic::ClientTlsConfig::new(Arc::new(inner)))
+}
+
+/// rustls のサーバー設定を tobi-quic の TLS 設定へ包む
+///
+/// rustls 設定は [`crypto_provider`] で構築したものでなければならない。
+/// テスト用の QUIC サーバーでだけ使う。
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn wrap_quic_server_tls_config(
+    rustls: Arc<rustls::ServerConfig>,
+) -> Result<tobi_quic::ServerTlsConfig> {
+    let inner =
+        tobi_rustls::crypto::TlsServerConfig::new(tobi_rustls::aws_lc::crypto_provider(), rustls)
+            .map_err(|e| {
+            TransportError::Internal(format!("failed to configure the QUIC server TLS: {e}"))
+        })?;
+    Ok(tobi_quic::ServerTlsConfig::new(Arc::new(inner)))
 }
 
 /// rustls のクライアント設定を構築する

@@ -4,11 +4,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tobi_quic::{
-    Client, ClientTlsConfig, Connect, Connection as TobiConnection, IoConfig, NewPath, PathHandle,
-};
+use bytes::Bytes;
 #[cfg(any(test, feature = "test-support"))]
-use tobi_quic::{Server as TobiServer, ServerTlsConfig};
+use tobi_quic::Server as TobiServer;
+use tobi_quic::{Client, Connect, Connection as TobiConnection, IoConfig, NewPath, PathHandle};
 
 use super::CloseReason;
 #[cfg(any(test, feature = "test-support"))]
@@ -142,7 +141,7 @@ impl Connection {
     /// 失われる。
     pub(crate) async fn send_datagram_wait(
         &self,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> std::result::Result<(), QuicError> {
         self.inner
             .send_datagram_wait(data)
@@ -151,7 +150,7 @@ impl Connection {
     }
 
     /// datagram を 1 つ受信する
-    pub(crate) async fn receive_datagram(&self) -> std::result::Result<Vec<u8>, QuicError> {
+    pub(crate) async fn receive_datagram(&self) -> std::result::Result<Bytes, QuicError> {
         self.inner.receive_datagram().await.map_err(tobi::map_error)
     }
 
@@ -193,9 +192,15 @@ pub struct SendStream {
 }
 
 impl SendStream {
-    /// データをすべて送信する
-    pub(crate) async fn send_all(&mut self, data: &[u8]) -> std::result::Result<(), QuicError> {
-        self.inner.send_all(data).await.map_err(tobi::map_error)
+    /// 所有 `Bytes` を複製せずにすべて送信する
+    pub(crate) async fn send_all_bytes(
+        &mut self,
+        data: Bytes,
+    ) -> std::result::Result<(), QuicError> {
+        self.inner
+            .send_all_bytes(data)
+            .await
+            .map_err(tobi::map_error)
     }
 
     /// 送信方向を終了する (FIN)
@@ -333,7 +338,9 @@ pub(crate) async fn connect(
     insecure: bool,
     multipath: &MultipathOptions,
 ) -> Result<(Connected, StopSendingReceiver)> {
-    let tls = crate::tls::build_quic_client_config(cert_path, insecure, ALPN)?;
+    let tls = crate::tls::wrap_quic_client_tls_config(crate::tls::build_quic_client_config(
+        cert_path, insecure, ALPN,
+    )?)?;
 
     // qlog は QLOGDIR が設定されているときだけ有効にする (診断用)
     let qlog_factory = crate::quic::qlog::DirFactory::from_env();
@@ -364,7 +371,7 @@ pub(crate) async fn connect(
     // ビルダーに保持した設定は `start()` で固定順に適用されるため、呼ぶ順序に
     // 依存しない
     let mut builder = Client::builder()
-        .with_tls(ClientTlsConfig::new(tls))
+        .with_tls(tls)
         .with_io(IoConfig::new(local_bind))
         .with_transport(transport)
         .with_datagram(tobi::datagram_config())
@@ -557,8 +564,9 @@ pub(crate) async fn start_server_with_multipath(
     // 輻輳制御を反映する。モードの既定もクライアントと揃う。
     let scheduler = tobi::multipath_scheduler_config(multipath, transport.scheduler);
     let congestion_control = tobi::multipath_congestion_control(multipath);
+    let tls = crate::tls::wrap_quic_server_tls_config(Arc::new(config))?;
     let mut builder = TobiServer::builder()
-        .with_tls(ServerTlsConfig::new(Arc::new(config)))
+        .with_tls(tls)
         .with_io(IoConfig::new(bind_addr))
         .with_transport(transport)
         .with_datagram(tobi::datagram_config())
@@ -688,11 +696,12 @@ mod tests {
             .await
             .expect("サーバーが単方向ストリームを受理できること");
         let chunk = recv
-            .receive_vec(1024)
+            .receive_bytes(1024)
             .await
             .expect("Multipath 接続でデータを受信できること");
         assert_eq!(
-            chunk.data, b"multipath",
+            &chunk.data[..],
+            b"multipath",
             "追加パスの検証後もデータが欠けずに届くこと"
         );
     }

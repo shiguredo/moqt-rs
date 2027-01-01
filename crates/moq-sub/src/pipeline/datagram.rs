@@ -161,7 +161,7 @@ pub(super) async fn run_datagram_task(
     // いるのに配送経路へ流れていないのかを切り分けるために出す
     let mut datagram_received = false;
     // 引き継ぎ待ちの新しい PUBLISH の datagram を activate まで保持する
-    let mut deferred_datagrams: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut deferred_datagrams: Vec<(u64, Bytes)> = Vec::new();
     let mut current = session.borrow_and_update().clone();
     // `recv_datagrams` は transport から datagram を取り出した後に await しないため
     // (`StreamHandle::recv_datagrams`)、select が `changed()` を選んで future を捨てても
@@ -266,7 +266,7 @@ pub(super) async fn run_datagram_task(
 ///
 /// まだ引き継ぎが完了していない datagram は `deliver_datagram` が再び待機バッファへ戻す。
 async fn retry_deferred_datagrams(
-    deferred: &mut Vec<(u64, Vec<u8>)>,
+    deferred: &mut Vec<(u64, Bytes)>,
     session: &DatagramSession,
     context: &mut DatagramTaskContext,
     unsupported_aliases: &mut HashSet<u64>,
@@ -303,20 +303,20 @@ async fn retry_deferred_datagrams(
 /// メディアとして扱えない track の datagram を 1 回だけ記録するために使う。
 /// `locmaf_aliases` は、LOCMAF の track の datagram を 1 回だけ記録するために使う。
 pub(super) async fn deliver_datagram(
-    raw: &[u8],
+    raw: &Bytes,
     session: &DatagramSession,
     context: &mut DatagramTaskContext,
     unsupported_aliases: &mut HashSet<u64>,
     locmaf_aliases: &mut HashSet<u64>,
     cmaf_audio_object_mode_aliases: &mut HashSet<u64>,
-    deferred: &mut Vec<(u64, Vec<u8>)>,
+    deferred: &mut Vec<(u64, Bytes)>,
 ) -> bool {
     context.refresh_media();
     // type 分岐は Session が行う。未知 type は
     // draft-ietf-moq-transport-23 §11 (Data Streams and Datagrams) に従いセッションクローズになる。
     // アプリ側で decode を代行せず raw を渡すのは、wire の検証順序と終了コードを
     // Session に一本化するためである (payload は改めて decode する)
-    let acceptance = match session.data_plane.recv_datagram(raw) {
+    let acceptance = match session.data_plane.recv_datagram(&raw[..]) {
         Ok(acceptance) => acceptance,
         Err(e) => {
             // Session がセッションを閉じる経路である。close は main ループが送る
@@ -332,7 +332,7 @@ pub(super) async fn deliver_datagram(
     };
     // 種別の判定には、この handle と同時に受け取った表を使う
     match plan_datagram(
-        raw,
+        &raw[..],
         &session.track_map,
         context.video_packaging,
         context.audio_packaging,
@@ -428,7 +428,7 @@ pub(super) async fn deliver_datagram(
             tracing::info!(
                 "Deferring a datagram for the pending PUBLISH handoff: alias={track_alias}"
             );
-            deferred.push((session.generation, raw.to_vec()));
+            deferred.push((session.generation, raw.clone()));
             true
         }
         DatagramAction::Ignore => true,

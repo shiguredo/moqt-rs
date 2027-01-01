@@ -1721,6 +1721,7 @@ pub(super) async fn handle_track_object(
                 let mut buf = Vec::new();
                 buf.extend_from_slice(&header);
                 buf.extend_from_slice(&object.payload);
+                let buf = Bytes::from(buf);
                 if let Err(e) = crate::datagram_writer::check_datagram_size(
                     buf.len(),
                     state.config.datagram_max_size,
@@ -1731,7 +1732,7 @@ pub(super) async fn handle_track_object(
                     );
                     continue;
                 }
-                if let Err(e) = state.handle.send_datagram(&buf).await {
+                if let Err(e) = state.handle.send_datagram(buf).await {
                     let error: Error = e.into();
                     if is_peer_stream_reset(&error) {
                         tracing::warn!(

@@ -24,7 +24,10 @@ fn start_h3_loopback_server() -> (
         .expect("サーバーの TLS 設定を構築できること");
     tls.alpn_protocols = vec![H3_ALPN.to_vec()];
     let server = tobi_quic::Server::builder()
-        .with_tls(tobi_quic::ServerTlsConfig::new(Arc::new(tls)))
+        .with_tls(
+            crate::tls::wrap_quic_server_tls_config(Arc::new(tls))
+                .expect("QUIC サーバーの TLS 設定を構築できること"),
+        )
         .with_io(IoConfig::new(SocketAddr::from(([127, 0, 0, 1], 0))))
         .with_transport(crate::quic::tobi::build_webtransport_transport_config())
         .with_datagram(crate::quic::tobi::datagram_config())
@@ -52,7 +55,10 @@ async fn h3_critical_streams_are_retained_until_quic_connection_closes() {
                 .with_no_client_auth();
         client_tls.alpn_protocols = vec![H3_ALPN.to_vec()];
         let client = Client::builder()
-            .with_tls(ClientTlsConfig::new(Arc::new(client_tls)))
+            .with_tls(
+                crate::tls::wrap_quic_client_tls_config(Arc::new(client_tls))
+                    .expect("QUIC クライアントの TLS 設定を構築できること"),
+            )
             .with_io(IoConfig::new(SocketAddr::from(([127, 0, 0, 1], 0))))
             .with_transport(crate::quic::tobi::build_webtransport_transport_config())
             .with_background_driver(true)
@@ -94,9 +100,9 @@ async fn h3_critical_streams_are_retained_until_quic_connection_closes() {
 }
 
 /// ハンドシェイク中の QUIC ストリームから 1 チャンク読む。
-async fn recv_h3_loopback_chunk(recv: &mut tobi_quic::ReceiveStream) -> Vec<u8> {
+async fn recv_h3_loopback_chunk(recv: &mut tobi_quic::ReceiveStream) -> Bytes {
     let chunk = recv
-        .receive_vec(crate::qmux::READ_BUFFER_SIZE)
+        .receive_bytes(crate::qmux::READ_BUFFER_SIZE)
         .await
         .expect("QUIC ストリームを読み取れること");
     assert!(!chunk.fin, "ハンドシェイク中はストリームが閉じないこと");
@@ -611,7 +617,7 @@ async fn recv_wt_close_session(
 ) -> (u32, String) {
     loop {
         let chunk = recv
-            .receive_vec(crate::qmux::READ_BUFFER_SIZE)
+            .receive_bytes(crate::qmux::READ_BUFFER_SIZE)
             .await
             .expect("CONNECT ストリームを読み取れること");
         let feed_result = h3.feed_stream(recv.id(), &chunk.data, chunk.fin);

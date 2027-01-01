@@ -279,8 +279,13 @@ LOCMAF は `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject
 
 `moq-pub` では `EncodedFrame` と `BufferedCmafSample` の `data` を `Bytes` にし、`LocmafWriter::write` と `build_locmaf_audio_chunk` は `impl Into<Bytes>` で受け取る。`MediaCache` の呼び出しは、旧実装の `Vec` コピーから `Bytes` の clone または move に変わる。
 
-`tokio-moq` では `SendStream::send` は `Vec<u8>` を受け取り、`RecvChunk::Data` が `Bytes` を返す。tobi-quic は `&[u8]` を受け取り内部で `Arc<[u8]>` にコピーするため、送信側を `Bytes` にしてもコピーは減らない。送信側は元の `Vec<u8>` の API に戻した。
-受信側は QUIC / WebTransport が容量と実長の一致時に `Bytes::from`、不一致時に `shrink_to_fit` で実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice` を使う。QMux / Prefetched は `Bytes::copy_from_slice` で `Bytes` にし、`DecodeBuffer::push_bytes` が所有権ごと保持する経路でコピーを減らす。
+`tokio-moq` では `SendStream::send` は `Vec<u8>` を受け取り、`RecvChunk::Data` が `Bytes` を返す。
+QUIC と WebTransport over HTTP/3 の送信は `Bytes::from(Vec<u8>)` で割り当てを引き継いで tobi-quic の
+`send_all_bytes(Bytes)` へ渡し、受信は tobi-quic の `receive_bytes` が返す `Bytes` をそのまま
+`RecvChunk::Data` にする。WebTransport over HTTP/2 の受信は容量と実長の一致時に `Bytes::from`、
+不一致時に `shrink_to_fit` で実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice` を使う。
+QMux / Prefetched は `Bytes::copy_from_slice` で `Bytes` にし、`DecodeBuffer::push_bytes` が所有権ごと
+保持する経路でコピーを減らす。
 
 ## 追加の計測
 
@@ -300,7 +305,12 @@ LOCMAF は `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject
 `MediaCache` への保持、映像の録画、AAC の要求は、旧実装の `Vec` の clone / copy から
 `Bytes::clone` に変わる。80 KiB の映像フレームでは、1 回あたり約 837 ns のコピーがなくなる。
 
-`Bytes::from(Vec<u8>)` は約 5 ns で、`Vec<u8>` の割り当てをコピーせずに引き継ぐ。`tokio-moq` では QUIC / WebTransport の受信データも容量が実長と一致すればこの変換を使い、異なる場合は `shrink_to_fit` で実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice` で写す。QMux / Prefetched は `Bytes::copy_from_slice` を使う。QUIC の受信 `Vec` は 64 KiB を確保して `truncate` するため、通常は shrink 側になる。
+`Bytes::from(Vec<u8>)` は約 5 ns で、`Vec<u8>` の割り当てをコピーせずに引き継ぐ。`tokio-moq` では
+QUIC と WebTransport over HTTP/3 の送信 (`SendStream::send` の `Vec<u8>`) でこの変換を使う。
+WebTransport over HTTP/2 の受信は容量が実長と一致すればこの変換を使い、異なる場合は `shrink_to_fit` で
+実長へ寄せ、縮まない場合だけ `Bytes::copy_from_slice` で写す。QMux / Prefetched は
+`Bytes::copy_from_slice` を使う。QUIC の受信は tobi-quic の `receive_bytes` が `Bytes` を返すため、
+ここでの変換はない。
 
 ### 受信 Vec の実長化
 
@@ -341,16 +351,16 @@ LOCMAF は `LocmafChunk::mdat_payload`、`LocmafGenBox::payload`、`LocmafObject
 
 - `moq-pub` の `SubgroupWriter::write_object` は header と payload を 1 つの `Vec<u8>` に連結してから `SendStream::send` へ渡す。payload のコピーはここに残る。
   実 QUIC 接続で header と payload の分割送信を計測したが、8〜64 KiB では遅くなり、80 KiB 以上も安定した改善は得られなかった。
-  現在の tobi-quic の `send_all(&[u8])` は内部で `Arc<[u8]>` へコピーし、`send_vectored` も複数バッファを `Vec` に連結するため、分割だけではコピーは消えない。
-  tobi-quic が所有権付きの `Bytes` / `Arc<[u8]>` を受け取れるようになった後、quiche の `BufFactory` / `BufSplit` のように header を payload の前に差し込む方式を検討する。
-- `moq-sub` の datagram 受信は、LOC 音声を `deliver_slice` でスライスのまま渡す。CMAF 音声の互換経路は `Bytes::copy_from_slice` で写す箇所が残る。LOC 音声 datagram の AAC デコードは `AudioDecoder::decode(&[u8])` を通り、`Bytes::copy_from_slice` で写す。
+  tobi-quic は `send_all_bytes(Bytes)` で所有 `Bytes` を複製せずに受け取り、`tokio-moq` は `Vec<u8>` を `Bytes::from` で割り当てごと渡すため、transport のコピーはなくなった。
+  header を payload の前に差し込む送信 API (quiche の `BufFactory` / `BufSplit` 相当) は、小さい payload での分割送信の計測結果が変わらないため採用していない。
+- `moq-sub` の datagram 受信は、transport から受け取った `Bytes` を `&[u8]` として扱い、LOC 音声を `deliver_slice` でスライスのまま渡す。CMAF 音声の互換経路は `Bytes::copy_from_slice` で写す箇所が残る。LOC 音声 datagram の AAC デコードは `AudioDecoder::decode(&[u8])` を通り、`Bytes::copy_from_slice` で写す。
 - `moq-pub` の `BufferedCmafSample` 音声は `Bytes` のままである。`flush_cmaf_samples` が `deliver_audio_chunk` へ `Bytes` を渡し、`deliver_audio_chunk` が `Bytes` を受け取るためである。小さい音声を `Vec` にするには音声送出の型を変える必要があり、bytes.md の「小さなデータは `Vec`」とはずれる既知の例外とする。
 - `moq-pub` の SAP timeline は 29 B の小さい JSON を `Vec` で組み立て、`MediaCache` への挿入時だけ `Bytes::copy_from_slice` で写す。`Bytes` 化しても時間の差がなく、保持メモリが増えるため、既知の例外とする。
 - LOCMAF の moof を持つ Object は `LocmafChunk::reconstruct` で mdat を新しい `Vec<u8>` へ写し、sample はその再構成バッファを共有する。受信した `Bytes` の範囲を共有するのは rawBoxes と CMAF だけである。
 - `tokio-moq` の QMux 受信は、QMux の `read` が呼び出し側のバッファへ書くため、`Bytes::copy_from_slice` で写す箇所が残る。
-- QUIC / WebTransport の受信 `Vec` は 64 KiB の容量を持つため、`shrink_to_fit` で実長へ寄せる。allocator が縮めない場合だけ `Bytes::copy_from_slice` で写すコピーが残る。
+- WebTransport over HTTP/2 の受信 `Vec` は 64 KiB の容量を持つため、`shrink_to_fit` で実長へ寄せる。allocator が縮めない場合だけ `Bytes::copy_from_slice` で写すコピーが残る。QUIC と WebTransport over HTTP/3 の受信は tobi-quic の `Bytes` をそのまま使う。
 - `tokio-moq` の Prefetched prefix は `Bytes::copy_from_slice` で写し、moq-sub の stream type 判定で読んだ先頭 prefix は `Vec` へ写す箇所が残る。
-- `tokio-moq` の datagram API (`send_datagram` / `recv_datagrams`) は `Vec` のままである。
+- `tokio-moq` の datagram API (`send_datagram` / `recv_datagrams`) は `Bytes` である。QUIC は tobi-quic の `Bytes` をそのまま使い、WebTransport / QMux は `Vec` を `Bytes::from` で移す。`moq-sub` の `deferred_datagrams` は `Bytes` を clone で共有する。
 - `LocmafObject::decode(&[u8])` は既存のスライス API であり、入力を `Bytes::copy_from_slice` する。受信経路は `decode_bytes` を使う。
 - `moq-pub` の `EncodedFrame` や CMAF chunk は `Vec` から `Bytes` へ変換する箇所があり、`Vec` の容量が実長より大きい場合は余剰容量が残る。容量は未計測である。
 

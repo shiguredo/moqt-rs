@@ -8,6 +8,7 @@ use shiguredo_moqt::message::common::Location;
 use shiguredo_moqt::stream::datagram::ObjectDatagram;
 
 use crate::error::{Error, Result};
+use bytes::Bytes;
 use tokio_moq::moqt_client::{DataPlaneHandle, ObjectFilterOutcome};
 use tokio_moq::transport;
 
@@ -142,6 +143,9 @@ impl DatagramWriter {
         let mut buf = Vec::with_capacity(header.len() + payload.len());
         buf.extend_from_slice(&header);
         buf.extend_from_slice(payload);
+        // transport へ所有 `Bytes` で渡す。QUIC と WebTransport over HTTP/3 は割り当てを
+        // 引き継いで複製せずに送り、冗長送信は同じ `Bytes` を clone して共有する。
+        let buf = Bytes::from(buf);
 
         // フィルタ評価は doc のとおりワイヤ送信より先に行う
         let outcome = self.data_plane.send_object_datagram(
@@ -181,7 +185,7 @@ impl DatagramWriter {
             );
         }
         for _ in 0..copies {
-            self.handle.send_datagram(&buf).await?;
+            self.handle.send_datagram(buf.clone()).await?;
         }
 
         self.next_object_id = object_id + 1;
