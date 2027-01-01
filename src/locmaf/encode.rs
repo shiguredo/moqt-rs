@@ -686,20 +686,27 @@ fn push_scalar_u8_delta(
     }
 }
 
-/// Option<Vec<u32>> のリスト差分を組み立てる
-fn push_u32_list_delta(
+/// 数値リストの差分を組み立てる
+///
+/// 各要素を前のリストの同じ位置の値からの差分にして zigzag 符号化する。先頭要素の
+/// 基準値は 0 とする。リストが消えた場合は削除として記録する。
+fn push_list_delta<T: Copy + PartialEq>(
     fields: &mut Vec<HeaderField>,
     deleted: &mut Vec<u64>,
     id: u64,
-    new: &Option<Vec<u32>>,
-    old: &Option<Vec<u32>>,
+    new: &Option<Vec<T>>,
+    old: &Option<Vec<T>>,
+    to_i64: impl Fn(T) -> i64,
 ) {
     match (new.as_deref(), old.as_deref()) {
         (Some(new), old) if old != Some(new) => {
             let mut bytes = Vec::new();
             for (index, value) in new.iter().enumerate() {
-                let previous = old.and_then(|list| list.get(index)).copied().unwrap_or(0);
-                varint::encode(zigzag_encode(*value as i64 - previous as i64), &mut bytes);
+                let previous = old
+                    .and_then(|list| list.get(index))
+                    .map(|value| to_i64(*value))
+                    .unwrap_or(0);
+                varint::encode(zigzag_encode(to_i64(*value) - previous), &mut bytes);
             }
             fields.push(HeaderField {
                 id,
@@ -709,6 +716,17 @@ fn push_u32_list_delta(
         (None, Some(_)) => deleted.push(id),
         _ => {}
     }
+}
+
+/// Option<Vec<u32>> のリスト差分を組み立てる
+fn push_u32_list_delta(
+    fields: &mut Vec<HeaderField>,
+    deleted: &mut Vec<u64>,
+    id: u64,
+    new: &Option<Vec<u32>>,
+    old: &Option<Vec<u32>>,
+) {
+    push_list_delta(fields, deleted, id, new, old, i64::from);
 }
 
 /// Option<Vec<u16>> のリスト差分を組み立てる
@@ -719,21 +737,7 @@ fn push_u16_list_delta(
     new: &Option<Vec<u16>>,
     old: &Option<Vec<u16>>,
 ) {
-    match (new.as_deref(), old.as_deref()) {
-        (Some(new), old) if old != Some(new) => {
-            let mut bytes = Vec::new();
-            for (index, value) in new.iter().enumerate() {
-                let previous = old.and_then(|list| list.get(index)).copied().unwrap_or(0);
-                varint::encode(zigzag_encode(*value as i64 - previous as i64), &mut bytes);
-            }
-            fields.push(HeaderField {
-                id,
-                value: FieldValue::SignedListBytes(bytes),
-            });
-        }
-        (None, Some(_)) => deleted.push(id),
-        _ => {}
-    }
+    push_list_delta(fields, deleted, id, new, old, i64::from);
 }
 
 /// Option<Vec<i32>> のリスト差分を組み立てる
@@ -744,21 +748,7 @@ fn push_i32_list_delta(
     new: &Option<Vec<i32>>,
     old: &Option<Vec<i32>>,
 ) {
-    match (new.as_deref(), old.as_deref()) {
-        (Some(new), old) if old != Some(new) => {
-            let mut bytes = Vec::new();
-            for (index, value) in new.iter().enumerate() {
-                let previous = old.and_then(|list| list.get(index)).copied().unwrap_or(0);
-                varint::encode(zigzag_encode(*value as i64 - previous as i64), &mut bytes);
-            }
-            fields.push(HeaderField {
-                id,
-                value: FieldValue::SignedListBytes(bytes),
-            });
-        }
-        (None, Some(_)) => deleted.push(id),
-        _ => {}
-    }
+    push_list_delta(fields, deleted, id, new, old, i64::from);
 }
 
 /// Option<Vec<u8>> の生バイト列差分を組み立てる

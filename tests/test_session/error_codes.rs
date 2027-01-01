@@ -19,19 +19,6 @@ use shiguredo_moqt::message_parameter::{
     MessageParameter, MessageParameterValue, MessageParameters, PARAM_FILL_TIMEOUT,
 };
 
-/// 制御メッセージのヘッダ (Type + Length) を組み立てる
-///
-/// `ControlMessage::decode` はメッセージ型と Length を先に読み、Length ぶんの本文を
-/// 切り出してから本文を解析する。wire 入力のテストでは、本文の不正だけを切り分けるために
-/// ヘッダを自前で組み立てる。
-fn frame(type_id: u64, payload: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    shiguredo_moqt::varint::encode(type_id, &mut buf);
-    shiguredo_moqt::varint::encode(payload.len() as u64, &mut buf);
-    buf.extend_from_slice(payload);
-    buf
-}
-
 /// SUBSCRIBE の Request ID / Track Namespace / Track Name / Parameters を組み立てる
 ///
 /// `payload` は Parameters ブロックの生バイト列である。

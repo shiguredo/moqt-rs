@@ -5,6 +5,7 @@
 //! transport 失敗を区別するため [`SendPublishTrackError`] を返す。
 //! 各バイナリのアプリケーションエラー型は `From<TransportError>` を実装して
 //! `?` で伝播できるようにする。
+//! バイナリのエラー型へ写すときの分類と文言は [`TransportErrorKind`] に集約する。
 //!
 //! MOQT メッセージの encode / decode 失敗をどのセッション終了コードで閉じるかも、この層の
 //! [`session_error_code`] に集約する (`moq-pub` / `moq-sub` / 確立前の `MoqtClient` が共有する)。
@@ -200,6 +201,98 @@ impl std::fmt::Display for TransportError {
 }
 
 impl std::error::Error for TransportError {}
+
+/// アプリケーションのエラー型へ写すためのトランスポートエラーの分類
+///
+/// publisher / subscriber の example が同じ表示方針で [`TransportError`] を写せるよう、
+/// トランスポート層で分類と本文を確定させる。`QUIC:` / `WebTransport:` の接頭辞は
+/// アプリケーションの `Error` 側が付ける。
+#[derive(Debug)]
+pub enum TransportErrorKind {
+    /// QUIC 接続 / ストリームのエラー (`QUIC:` を付ける)
+    Quic(String),
+    /// WebTransport のエラー (`WebTransport:` を付ける)
+    WebTransport(String),
+    /// トランスポートがセッション終了を検知した
+    ConnectionClosed,
+    /// peer がこのストリームの送信方向を終端した (STOP_SENDING)
+    StreamReset {
+        /// peer が載せた wire のエラーコード
+        error_code: u64,
+    },
+    /// MOQT メッセージの encode / decode 失敗
+    Moqt(shiguredo_moqt::error::MessageError),
+    /// その他のエラー
+    Other(String),
+}
+
+impl From<TransportError> for TransportErrorKind {
+    fn from(e: TransportError) -> Self {
+        // トランスポート種別に依存しない失敗 (Internal / InvalidAuthority /
+        // ResolutionFailed / Transport / Unsupported) は Other にして `QUIC:` や
+        // `WebTransport:` を付けない。セッション終了とストリーム終端は専用 variant に分け、
+        // WebTransport 系は表示を保ったまま明示 match する。catch-all を置かないことで、
+        // TransportError に variant が増えたときにコンパイルエラーになる。
+        match e {
+            TransportError::Quic(msg) => Self::Quic(msg),
+            // 統合した MoqtClient 由来の内部エラーは従来の Other 表示に合わせる
+            TransportError::Internal(msg) => Self::Other(msg),
+            // catch-all に落とすと WebTransport variant になり `WebTransport:` が付くため明示する
+            TransportError::InvalidAuthority(msg) | TransportError::ResolutionFailed(msg) => {
+                Self::Other(msg)
+            }
+            // セッション終了は表示文字列ではなく variant で判定できるように専用にする
+            TransportError::ConnectionClosed | TransportError::PeerSessionClosed { .. } => {
+                Self::ConnectionClosed
+            }
+            // peer の STOP_SENDING によるストリーム終端も、セッション終了と区別して
+            // 判定できるように専用にする (pipeline は致命エラーにしない)
+            TransportError::StreamReset { error_code } => Self::StreamReset { error_code },
+            // encode / decode 失敗は main ループが終了コード (PROTOCOL_VIOLATION など) を
+            // 決めるため MessageError の variant を保って伝える
+            TransportError::Moqt(e) => Self::Moqt(e),
+            // QMux 経路のエラーは WebTransport と区別して表示する
+            TransportError::Qmux(e) => Self::Other(format!("QMux: {e}")),
+            // 下位トランスポートと未実装操作は特定のトランスポートに紐づかないため Other
+            TransportError::Transport(e) => Self::Other(e.to_string()),
+            TransportError::Unsupported(msg) => Self::Other(msg),
+            // WebTransport 系は表示を変えずに明示する
+            TransportError::Http3(e) => Self::WebTransport(format!("http3 error: {e}")),
+            TransportError::Http2(e) => Self::WebTransport(format!("http2 error: {e}")),
+            TransportError::WtH2(e) => {
+                Self::WebTransport(format!("webtransport over http2 error: {e}"))
+            }
+            TransportError::ConnectFailed { status } => Self::WebTransport(match status {
+                Some(status) => format!("CONNECT failed with status {status}"),
+                None => "CONNECT failed with no :status header".to_string(),
+            }),
+            TransportError::ProtocolNegotiationFailed { error_code } => Self::WebTransport(
+                format!("application protocol negotiation failed (error code {error_code:#010x})"),
+            ),
+            TransportError::StreamClosed => Self::WebTransport("stream closed".to_string()),
+            TransportError::InvalidState(msg) => {
+                Self::WebTransport(format!("invalid state: {msg}"))
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for TransportErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Quic(msg) => write!(f, "QUIC: {msg}"),
+            Self::WebTransport(msg) => write!(f, "WebTransport: {msg}"),
+            Self::ConnectionClosed => write!(f, "session closed"),
+            Self::StreamReset { error_code } => {
+                write!(f, "stream reset by peer (error code {error_code:#x})")
+            }
+            Self::Moqt(e) => write!(f, "MOQT: {e}"),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportErrorKind {}
 
 impl From<shiguredo_http3::Error> for TransportError {
     fn from(e: shiguredo_http3::Error) -> Self {
@@ -426,6 +519,122 @@ mod tests {
                 session_error_code(error),
                 *expected,
                 "メッセージ {message}: {error:?}"
+            );
+        }
+    }
+
+    /// トランスポート種別に依存しない失敗は `Other` になり `QUIC:` が付かない
+    #[test]
+    fn transport_error_kind_omits_quic_prefix() {
+        let cases = [
+            TransportError::InvalidAuthority(
+                "invalid server address ':4443': empty host".to_string(),
+            ),
+            TransportError::ResolutionFailed(
+                "failed to resolve 'relay.invalid': no address".to_string(),
+            ),
+        ];
+        for case in cases {
+            let kind = TransportErrorKind::from(case);
+            assert!(
+                matches!(kind, TransportErrorKind::Other(_)),
+                "Other に振り分けられること: {kind}"
+            );
+            assert!(
+                !kind.to_string().contains("QUIC"),
+                "QUIC を付けないこと: {kind}"
+            );
+        }
+    }
+
+    /// QUIC 由来のエラーは `Quic` になり `QUIC:` を付ける
+    #[test]
+    fn transport_error_kind_keeps_quic_prefix() {
+        let kind = TransportErrorKind::from(TransportError::Quic("connection failed".to_string()));
+        assert!(
+            matches!(kind, TransportErrorKind::Quic(_)),
+            "Quic に振り分けられること: {kind}"
+        );
+        assert_eq!(kind.to_string(), "QUIC: connection failed");
+    }
+
+    /// セッション終了は専用の `ConnectionClosed` になり `WebTransport:` を付けない
+    #[test]
+    fn transport_error_kind_uses_connection_closed() {
+        let kind = TransportErrorKind::from(TransportError::ConnectionClosed);
+        assert!(
+            matches!(kind, TransportErrorKind::ConnectionClosed),
+            "ConnectionClosed に振り分けられること: {kind}"
+        );
+        assert_eq!(kind.to_string(), "session closed");
+    }
+
+    /// peer のストリーム終端は専用の `StreamReset` になりセッション終了と区別できる
+    ///
+    /// 該当ストリームだけの終端でありセッションは継続するため、pipeline が
+    /// `ConnectionClosed` と同じ扱いをしないよう variant で判定できる必要がある。
+    #[test]
+    fn transport_error_kind_uses_stream_reset() {
+        let kind = TransportErrorKind::from(TransportError::StreamReset { error_code: 0x1 });
+        assert!(
+            matches!(kind, TransportErrorKind::StreamReset { error_code } if error_code == 0x1),
+            "StreamReset に振り分けられること: {kind}"
+        );
+        assert_eq!(
+            kind.to_string(),
+            "stream reset by peer (error code 0x1)",
+            "wire のコードが表示に残ること"
+        );
+    }
+
+    /// encode / decode 失敗は `Moqt` になり、main ループが終了コードを決められる
+    #[test]
+    fn transport_error_kind_keeps_message_error() {
+        let kind = TransportErrorKind::from(TransportError::Moqt(
+            shiguredo_moqt::error::MessageError::ProtocolViolation("out of scope parameter"),
+        ));
+        assert!(
+            matches!(kind, TransportErrorKind::Moqt(_)),
+            "Moqt に振り分けられること: {kind}"
+        );
+        assert_eq!(
+            kind.to_string(),
+            "MOQT: protocol violation: out of scope parameter"
+        );
+    }
+
+    /// 下位トランスポートと未実装操作は `Other` になり `WebTransport:` を付けない
+    #[test]
+    fn transport_error_kind_uses_other_for_transport_and_unsupported() {
+        let unsupported =
+            TransportErrorKind::from(TransportError::Unsupported("not supported".to_string()));
+        assert!(matches!(unsupported, TransportErrorKind::Other(_)));
+        assert_eq!(unsupported.to_string(), "not supported");
+        let transport = TransportErrorKind::from(TransportError::Transport(Box::new(
+            std::io::Error::other("transport boom"),
+        )));
+        assert!(matches!(transport, TransportErrorKind::Other(_)));
+        assert!(!transport.to_string().contains("WebTransport:"));
+    }
+
+    /// WebTransport 系の variant は `WebTransport:` を付けたままにする
+    #[test]
+    fn transport_error_kind_keeps_webtransport_prefix() {
+        let cases = [
+            TransportError::ConnectFailed { status: Some(404) },
+            TransportError::ProtocolNegotiationFailed { error_code: 1 },
+            TransportError::StreamClosed,
+            TransportError::InvalidState("bad state".to_string()),
+        ];
+        for case in cases {
+            let kind = TransportErrorKind::from(case);
+            assert!(
+                matches!(kind, TransportErrorKind::WebTransport(_)),
+                "WebTransport に振り分けられること: {kind}"
+            );
+            assert!(
+                kind.to_string().starts_with("WebTransport: "),
+                "エラー: {kind}"
             );
         }
     }

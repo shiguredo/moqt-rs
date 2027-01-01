@@ -24,6 +24,8 @@
 //! publisher は能動的に送信ストリームを open する側、subscriber は受動的に
 //! 受信ストリームを accept する側という非対称があるため、両者の union API を
 //! ここに置き、各バイナリは必要なメソッドだけを呼び出す。
+//! 両者が共有する接続オプションの CLI パース ([`cli`]) と終了シグナルの待ち受け
+//! ([`shutdown`]) もここに置く。
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -70,6 +72,7 @@ pub fn sanitize_for_log(value: &str) -> String {
 /// draft-23 として受け入れない。
 pub const MOQT_PROTOCOL: &str = "moqt-23";
 
+pub mod cli;
 mod connection_race;
 
 pub mod error;
@@ -78,6 +81,7 @@ pub mod moqt_client;
 pub mod multipath;
 pub mod qmux;
 pub mod quic;
+pub mod shutdown;
 pub mod transport;
 pub mod webtransport;
 pub mod webtransport_h2;

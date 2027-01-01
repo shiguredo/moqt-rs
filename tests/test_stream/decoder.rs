@@ -1311,23 +1311,23 @@ fn test_fetch_descending_end_of_range_entries_are_resolved_from_previous_locatio
     assert_eq!(
         entries,
         vec![
-            decoded_fetch_object(10, 2),
+            decoded_fetch_object(10, 2, 1),
             DecodedFetchEntry::EndOfNonExistentRange {
                 group_id: 9,
                 object_id: 5
             },
-            decoded_fetch_object(5, 7),
-            decoded_fetch_object(5, 8),
+            decoded_fetch_object(5, 7, 1),
+            decoded_fetch_object(5, 8, 1),
             DecodedFetchEntry::EndOfUnknownRange {
                 group_id: 4,
                 object_id: 9
             },
-            decoded_fetch_object(2, 10),
+            decoded_fetch_object(2, 10, 1),
             DecodedFetchEntry::EndOfTimedOutRange {
                 group_id: 1,
                 object_id: 11
             },
-            decoded_fetch_object(1, 12),
+            decoded_fetch_object(1, 12, 1),
         ],
         "End of Range が prior Location を更新し、絶対位置が解決されること"
     );

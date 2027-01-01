@@ -17,7 +17,7 @@ Object 系 Range Filter はライブラリが評価します。
 
 - [moq-pub](moq-pub/README.md)：catalog / audio / video track を PUBLISH する publisher
 - [moq-sub](moq-sub/README.md)：catalog と audio / video を SUBSCRIBE して再生する subscriber
-- [tokio-moq](tokio-moq/README.md)：publisher / subscriber が共有するトランスポート層 (ライブラリ)
+- [tokio-moq](tokio-moq/README.md)：publisher / subscriber が共有するトランスポート層と接続オプションの CLI パース (ライブラリ)
 - [happy-eyeballs](happy-eyeballs/README.md)：Sans I/O の Happy Eyeballs v3 接続候補スケジューラ
 
 [Tokio](https://github.com/tokio-rs/tokio)、[tobi-quic](https://github.com/shiguredo/tobi-quic)、[http3-rs](https://github.com/shiguredo/http3-rs)、[http2-rs](https://github.com/shiguredo/http2-rs)、[qmux-rs](https://github.com/shiguredo/qmux-rs) を利用しています。

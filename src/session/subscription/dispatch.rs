@@ -9,7 +9,7 @@ use crate::message::{
     ControlMessage, ErrorDetails, PUBLISH_OK_ALLOWED_PARAMS, PublishDone,
     REQUEST_UPDATE_OK_ALLOWED_PARAMS, ReasonPhrase, common::Location,
 };
-use crate::message_parameter::{LocationFilterContext, LocationFilterUpdate, MessageParameters};
+use crate::message_parameter::{LocationFilterUpdate, MessageParameters};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -24,7 +24,8 @@ use super::delivery::{
     update_subscription_subscriber_delivery_timeouts_if_present,
 };
 use super::fill::{compute_fill_context, compute_fill_context_with_range_filters};
-use super::validation::{apply_range_filter_update, resolve_location_filter, validate_paused};
+use super::validation::{apply_range_filter_update, validate_paused};
+use super::{apply_subscription_location_filter_update, resolve_subscription_location_filter};
 
 /// `send_ok_for_subscription` が実際に送った応答
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,23 +285,14 @@ impl Session {
                             pending_params.location_filter_update(),
                             Ok(LocationFilterUpdate::Set(_))
                         ) {
-                            let (start, end) = resolve_location_filter(
-                                subscription.filter.as_ref(),
+                            resolve_subscription_location_filter(
+                                subscription,
                                 response_largest.as_ref(),
-                                LocationFilterContext::Subscription,
                             );
-                            subscription.filter_start = start;
-                            subscription.filter_end = end;
                         }
                     } else {
                         let largest = subscription.largest_received_location;
-                        let (start, end) = resolve_location_filter(
-                            subscription.filter.as_ref(),
-                            largest.as_ref(),
-                            LocationFilterContext::Subscription,
-                        );
-                        subscription.filter_start = start;
-                        subscription.filter_end = end;
+                        resolve_subscription_location_filter(subscription, largest.as_ref());
                     }
                 }
                 if subscription
@@ -678,24 +670,11 @@ impl Session {
                 // 経路は範囲外であり、既存挙動を維持する。
                 if subscription.my_role == TrackRole::Subscriber {
                     if let Some(update) = subscription.pending_outgoing_update_filters.pop_front() {
-                        match update {
-                            LocationFilterUpdate::Unchanged => {}
-                            LocationFilterUpdate::Removed => {
-                                subscription.filter = None;
-                                subscription.filter_start = None;
-                                subscription.filter_end = None;
-                            }
-                            LocationFilterUpdate::Set(filter) => {
-                                subscription.filter = Some(filter);
-                                let (start, end) = resolve_location_filter(
-                                    subscription.filter.as_ref(),
-                                    ok_largest.as_ref(),
-                                    LocationFilterContext::Subscription,
-                                );
-                                subscription.filter_start = start;
-                                subscription.filter_end = end;
-                            }
-                        }
+                        apply_subscription_location_filter_update(
+                            subscription,
+                            update,
+                            ok_largest.as_ref(),
+                        );
                     }
                     outgoing_fill_request_id = subscription
                         .pending_outgoing_update_fill_ids

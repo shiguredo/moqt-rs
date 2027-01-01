@@ -2,15 +2,6 @@ use super::*;
 
 // ─── cmaf packaging (CMSF-02) ────────────────────────────────────────────────
 
-/// inline の initDataList entry を作る
-fn inline_init(id: &str) -> MsfInitData {
-    MsfInitData {
-        id: id.to_string(),
-        kind: MsfInitDataKind::Inline,
-        data: "AAEC".to_string(),
-    }
-}
-
 /// cmaf の track を必須フィールドだけで作る
 fn cmaf_track(name: &str, init_ref: &str) -> MsfTrack {
     let mut track = MsfTrack::new(name.to_string(), MsfPackaging::Cmaf, true);

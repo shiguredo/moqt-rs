@@ -165,3 +165,26 @@ fn validate_properties_blob(data: &[u8]) -> Result<u64, MessageError> {
     }
     Ok(prop_len)
 }
+
+/// Properties Length を含む Properties の生バイト列を読み進める
+///
+/// `has_properties` が false の場合は `None` を返し、`pos` を進めない。返すバイト列は
+/// Properties Length の varint と Properties データを含む。
+/// draft-ietf-moq-transport-23 §11.4.1 (Fetch Header): Fetch object でも
+/// Properties Length = 0 は合法である。Subgroup object でも同じく合法である
+/// (§11.3.1 (Subgroup Header))。
+pub(crate) fn decode_properties_bytes(
+    buf: &[u8],
+    pos: &mut usize,
+    has_properties: bool,
+) -> Result<Option<Vec<u8>>, MessageError> {
+    if !has_properties {
+        return Ok(None);
+    }
+    let prop_start = *pos;
+    let (prop_len, n) = varint::decode(&buf[*pos..])?;
+    *pos += n;
+    let prop_len = varint::checked_len(prop_len, buf[*pos..].len())?;
+    *pos += prop_len;
+    Ok(Some(buf[prop_start..*pos].to_vec()))
+}

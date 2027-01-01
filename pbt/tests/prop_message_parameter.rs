@@ -15,14 +15,9 @@ use shiguredo_moqt::{
     varint,
 };
 
-use pbt::common::{RANGE_FILTER_TYPES, has_property_type_field, sample_small_varint, test_runner};
-
-fn sample_location(ctx: &mut noprop::TestCaseContext) -> Location {
-    Location {
-        group_id: sample_small_varint(ctx),
-        object_id: sample_small_varint(ctx),
-    }
-}
+use pbt::common::{
+    RANGE_FILTER_TYPES, has_property_type_field, sample_location, sample_small_varint, test_runner,
+};
 
 /// Range Filter インスタンス 1 件の生成指示
 ///

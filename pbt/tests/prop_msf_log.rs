@@ -4,19 +4,13 @@
 //! encode → decode が元の値を復元すること、定義済みフィールドを欠く payload が拒否される
 //! こと、定義済みフィールドの後ろのバイトが無視されることを検証する。
 
-use pbt::common::test_runner;
+use pbt::common::{sample_utf8_string, test_runner};
 use shiguredo_moqt::msf::log::{LogRecord, LogRecordAttribute, LogSeverity};
 
 /// 空を含む ASCII 文字列を生成する
 fn sample_ascii_string(ctx: &mut noprop::TestCaseContext, max_len: usize) -> String {
     let len = noprop::sample_usize_in(ctx, 0..=max_len);
     noprop::sample_ascii_printable_string(ctx, len)
-}
-
-/// 空を含む UTF-8 文字列を生成する
-fn sample_utf8_string(ctx: &mut noprop::TestCaseContext, max_len: usize) -> String {
-    let len = noprop::sample_usize_in(ctx, 0..=max_len);
-    noprop::sample_string(ctx, len)
 }
 
 /// §5.3 の制約を満たす Log Record を生成する

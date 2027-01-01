@@ -389,16 +389,6 @@ fn request_update_with_fill_opens_fill_stream() {
     );
 }
 
-/// PAUSED 1 件を持つ MessageParameters を作る
-fn paused_params(value: u8) -> MessageParameters {
-    let mut params = MessageParameters::new();
-    params.push(MessageParameter {
-        param_type: PARAM_PAUSED,
-        value: MessageParameterValue::Uint8(value),
-    });
-    params
-}
-
 /// FILL_PARAMETERS と PAUSED を併せ持つ MessageParameters を作る
 fn fill_params_with_paused(inner: MessageParameters, paused: u8) -> MessageParameters {
     let mut params = MessageParameters::new();

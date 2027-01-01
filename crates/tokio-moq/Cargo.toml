@@ -44,6 +44,8 @@ tobi_quic = { git = "https://github.com/shiguredo/tobi-quic", branch = "main" }
 base64ct = "1.8"
 # 受信データを `Bytes` で保持して受け渡すためのバイト列型
 bytes = "1.12"
+# 接続オプションの CLI パース (publisher / subscriber が共有する)
+noargs = "0.4"
 # テスト用 peer harness の自己署名証明書生成 (test-support feature で有効にする)
 #
 # peer_harness は `#[cfg(test)]` のビルドでは dev-dependencies の rcgen を使うが、

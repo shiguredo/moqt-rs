@@ -83,20 +83,6 @@ fn properties_with_object_only_property() -> TrackProperties {
     properties
 }
 
-/// TRACK_STATUS_OK の wire 表現 (Type 0x07) を組み立てる
-///
-/// Parameters は 0 個、Track Properties は引数の生バイト列をそのまま載せる。
-fn track_status_ok_wire(track_properties: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::new();
-    shiguredo_moqt::varint::encode(0, &mut payload);
-    payload.extend_from_slice(track_properties);
-    let mut wire = Vec::new();
-    shiguredo_moqt::varint::encode(0x07, &mut wire);
-    shiguredo_moqt::varint::encode(payload.len() as u64, &mut wire);
-    wire.extend_from_slice(&payload);
-    wire
-}
-
 /// TRACK_STATUS_OK で許可されない AUTHORIZATION_TOKEN を 1 つ持つパラメータ列
 ///
 /// draft-ietf-moq-transport-23 §9.3 (REQUEST_OK): TRACK_STATUS_OK が運べるのは EXPIRES と

@@ -200,6 +200,28 @@ pub(super) async fn register_fetch_stream(
     Some((fetch_decoder, fetch_header))
 }
 
+/// 映像 Object の配送経路を組み立てる
+///
+/// 呼び出し側が `ctx` の `frame_tx` と `display_backlog` を借りた [`FrameSink`] を
+/// 用意し、本関数で配送経路を作る。
+fn video_object_delivery<'a>(
+    ctx: &'a StreamTaskContext,
+    sink: &'a FrameSink<'a>,
+) -> VideoObjectDelivery<'a> {
+    VideoObjectDelivery {
+        video_decode_order: &ctx.video_decode_order,
+        video_delivery_order: &ctx.video_delivery_order,
+        sink,
+        recorder: ctx.recorder.as_ref(),
+        last_received_locations: &ctx.last_received_locations,
+        termination_tx: &ctx.termination_tx,
+        track_video_config: ctx
+            .video
+            .as_ref()
+            .and_then(MediaTrackSetup::track_video_config),
+    }
+}
+
 /// 映像の FETCH 応答を live と同じ配送経路へ流す
 pub(super) async fn deliver_video_fetch_response(
     stream: &mut transport::RecvStream,
@@ -220,18 +242,7 @@ pub(super) async fn deliver_video_fetch_response(
         frame_tx: &ctx.frame_tx,
         display_backlog: &ctx.display_backlog,
     };
-    let delivery = VideoObjectDelivery {
-        video_decode_order: &ctx.video_decode_order,
-        video_delivery_order: &ctx.video_delivery_order,
-        sink: &sink,
-        recorder: ctx.recorder.as_ref(),
-        last_received_locations: &ctx.last_received_locations,
-        termination_tx: &ctx.termination_tx,
-        track_video_config: ctx
-            .video
-            .as_ref()
-            .and_then(MediaTrackSetup::track_video_config),
-    };
+    let delivery = video_object_delivery(ctx, &sink);
     // object モードの cmaf は、live と同じ並べ替えと共有復号器で FETCH 応答も処理する。
     // cmaf の Group モードは初期化済み demuxer を使う sample 単位の配送経路へ流す。
     // LOCMAF は streamMapping を定義しないため常に Group モードである。
@@ -656,18 +667,7 @@ pub(super) async fn handle_subgroup_video_stream(
         frame_tx: &ctx.frame_tx,
         display_backlog: &ctx.display_backlog,
     };
-    let delivery = VideoObjectDelivery {
-        video_decode_order: &ctx.video_decode_order,
-        video_delivery_order: &ctx.video_delivery_order,
-        sink: &sink,
-        recorder: ctx.recorder.as_ref(),
-        last_received_locations: &ctx.last_received_locations,
-        termination_tx: &ctx.termination_tx,
-        track_video_config: ctx
-            .video
-            .as_ref()
-            .and_then(MediaTrackSetup::track_video_config),
-    };
+    let delivery = video_object_delivery(ctx, &sink);
     if ctx.object_mode_video.is_object_mode() {
         decode_subgroup_video_object_mode(stream, stream_id, header, sg_decoder, ctx, &delivery)
             .await;

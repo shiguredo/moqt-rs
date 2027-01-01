@@ -2211,6 +2211,7 @@ dependencies = [
  "base64ct",
  "bytes",
  "happy-eyeballs",
+ "noargs",
  "rcgen",
  "rustls",
  "rustls-platform-verifier",

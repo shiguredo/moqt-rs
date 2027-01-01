@@ -25,7 +25,6 @@ use shiguredo_moqt::{
     message::SubscribeTracks,
     message::TrackStatus,
     message::UnsupportedProperty,
-    message::common::Location,
     message_parameter::AuthorizationToken,
     message_parameter::LocationFilter,
     message_parameter::MessageParameter,
@@ -46,9 +45,9 @@ use shiguredo_moqt::{
 // ─── 共通ヘルパー ────────────────────────────────────────────────
 
 use pbt::common::{
-    SETUP_SAMPLING_SMALL, is_range_filter_type, sample_bytes, sample_namespace_prefix,
-    sample_nonempty_bytes, sample_setup_options_with, sample_small_varint, sample_track_properties,
-    test_runner,
+    SETUP_SAMPLING_SMALL, is_range_filter_type, sample_bytes, sample_location,
+    sample_namespace_prefix, sample_nonempty_bytes, sample_setup_options_with, sample_small_varint,
+    sample_track_properties, test_runner,
 };
 /// 指定されたパラメータ型に対応する 1 つの MessageParameter を生成する
 fn sample_parameter_from(ctx: &mut noprop::TestCaseContext, param_type: u64) -> MessageParameter {
@@ -214,13 +213,6 @@ fn sample_redirect(ctx: &mut noprop::TestCaseContext) -> Redirect {
         connect_uri: sample_bytes(ctx, 40),
         track_namespace: sample_namespace_prefix(ctx),
         track_name: sample_bytes(ctx, 40),
-    }
-}
-
-fn sample_location(ctx: &mut noprop::TestCaseContext) -> Location {
-    Location {
-        group_id: sample_small_varint(ctx),
-        object_id: sample_small_varint(ctx),
     }
 }
 

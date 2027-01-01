@@ -16,8 +16,52 @@ use super::types::{
     RequestKind, SessionEvent, Subscription, SubscriptionState, TerminationReason, TrackRole,
 };
 use crate::error::STREAM_CANCELLED;
-use crate::message::common::TrackNamespace;
+use crate::message::common::{Location, TrackNamespace};
+use crate::message_parameter::{LocationFilterContext, LocationFilterUpdate};
 use alloc::vec::Vec;
+
+use self::validation::resolve_location_filter;
+
+/// subscription の Location Filter を更新する
+///
+/// draft-ietf-moq-transport-23 §3.3.1 (Location Filters) / §9.19.9 (LOCATION FILTER Parameter):
+/// `Unchanged` は既存の解決値を変更せず、`Removed` (Type 0x00) は削除し、`Set` は
+/// `largest` (省略時は Largest Object なし) で相対フィルタを解決して保存する。
+pub(super) fn apply_subscription_location_filter_update(
+    subscription: &mut Subscription,
+    filter_update: LocationFilterUpdate,
+    largest: Option<&Location>,
+) {
+    match filter_update {
+        LocationFilterUpdate::Unchanged => {}
+        LocationFilterUpdate::Removed => {
+            subscription.filter = None;
+            subscription.filter_start = None;
+            subscription.filter_end = None;
+        }
+        LocationFilterUpdate::Set(filter) => {
+            subscription.filter = Some(filter);
+            resolve_subscription_location_filter(subscription, largest);
+        }
+    }
+}
+
+/// 保持中の Location Filter を `largest` で解決し直す
+///
+/// 相対フィルタは `largest` が確定した時点で 1 度だけ解決し、結果を状態として固定する
+/// (draft-ietf-moq-transport-23 §3.3.1 (Location Filters))。
+pub(super) fn resolve_subscription_location_filter(
+    subscription: &mut Subscription,
+    largest: Option<&Location>,
+) {
+    let (start, end) = resolve_location_filter(
+        subscription.filter.as_ref(),
+        largest,
+        LocationFilterContext::Subscription,
+    );
+    subscription.filter_start = start;
+    subscription.filter_end = end;
+}
 
 impl Session {
     // ─── クエリ API ─────────────────────────────────────────

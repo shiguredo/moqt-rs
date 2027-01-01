@@ -61,7 +61,7 @@ async fn main() {
 
     // Ctrl+C (SIGINT) と SIGTERM で graceful shutdown を起動する
     tokio::spawn(async move {
-        let received = wait_for_shutdown_signal().await;
+        let received = tokio_moq::shutdown::wait_for_shutdown_signal().await;
         tracing::info!("Received {received}, initiating graceful shutdown");
         shutdown.shutdown().await;
     });
@@ -70,39 +70,5 @@ async fn main() {
     if let Err(e) = pipeline::run(config, task_monitor, shutdown_monitor, track_commands_rx).await {
         tracing::error!("Fatal: {e}");
         std::process::exit(1);
-    }
-}
-
-/// 終了を要求するシグナルを待ち、受け取ったシグナルの名前を返す
-///
-/// Ctrl+C (SIGINT) と SIGTERM を待つ。どちらも graceful shutdown の起動に使う。
-/// SIGTERM を登録できない環境では Ctrl+C だけを待つ (終了の手段を残すため)。
-async fn wait_for_shutdown_signal() -> &'static str {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        let mut terminate = match signal(SignalKind::terminate()) {
-            Ok(terminate) => Some(terminate),
-            Err(e) => {
-                tracing::warn!("Failed to listen for SIGTERM: {e}");
-                None
-            }
-        };
-        match terminate.as_mut() {
-            Some(terminate) => tokio::select! {
-                _ = tokio::signal::ctrl_c() => "Ctrl+C",
-                _ = terminate.recv() => "SIGTERM",
-            },
-            None => {
-                tokio::signal::ctrl_c().await.ok();
-                "Ctrl+C"
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await.ok();
-        "Ctrl+C"
     }
 }

@@ -14,7 +14,7 @@
 //!
 //! 節番号・規則は draft 由来であり将来 draft 改版で変わる可能性がある。
 
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 
 use crate::error::{
     REQUEST_DOES_NOT_EXIST, SESSION_FIELD_LENGTH_EXCEEDED, SESSION_INVALID_PARAMETER,
@@ -36,6 +36,53 @@ use crate::session::types::{
     TerminationReason, TrackKeySet, TrackRole, TrackSubscription, terminationreason_from_end,
 };
 use crate::track_properties::TrackProperties;
+
+/// REQUEST_UPDATE で要求された namespace prefix を検証して返す
+///
+/// draft-ietf-moq-transport-23 §9.5.2 (Updating Namespace Subscriptions): 予約済みの
+/// single period / session level namespace への更新は PROTOCOL_VIOLATION で拒否する。
+fn validate_namespace_update_prefix(
+    parameters: &MessageParameters,
+) -> Result<Option<TrackNamespace>, crate::session::types::SessionError> {
+    let new_prefix = parameters.track_namespace_prefix().cloned();
+    if let Some(prefix) = &new_prefix
+        && (prefix.is_single_period() || prefix.is_session_level())
+    {
+        return Err(crate::session::types::SessionError::new(
+            SESSION_PROTOCOL_VIOLATION,
+            "application cannot update to a reserved namespace",
+        ));
+    }
+    Ok(new_prefix)
+}
+
+/// namespace 系 REQUEST_UPDATE の送信前に role と状態を検証し、要求パラメータを反映する
+///
+/// 検証に失敗した場合は状態を変更しない (REQUEST_UPDATE 送信経路と同じ設計判断)。
+fn apply_namespace_update_request(
+    my_role: TrackRole,
+    state: NamespaceRequestState,
+    parameters: &mut MessageParameters,
+    outstanding_updates: &mut u64,
+    requested: &MessageParameters,
+    request_kind: &str,
+) -> Result<(), crate::session::types::SessionError> {
+    if my_role != TrackRole::Subscriber {
+        return Err(crate::session::types::SessionError::new(
+            SESSION_PROTOCOL_VIOLATION,
+            format!("REQUEST_UPDATE for {request_kind} can only be sent by the requester side"),
+        ));
+    }
+    if state != NamespaceRequestState::Established {
+        return Err(crate::session::types::SessionError::new(
+            SESSION_PROTOCOL_VIOLATION,
+            format!("REQUEST_UPDATE requires an established {request_kind}"),
+        ));
+    }
+    parameters.merge_from(requested);
+    *outstanding_updates = outstanding_updates.saturating_add(1);
+    Ok(())
+}
 
 /// prefix と suffix を結合して完全な Track Namespace を返す
 ///
@@ -548,15 +595,7 @@ impl Session {
         request_id: u64,
         parameters: &MessageParameters,
     ) -> Result<(), crate::session::types::SessionError> {
-        let new_prefix = parameters.track_namespace_prefix().cloned();
-        if let Some(prefix) = &new_prefix
-            && (prefix.is_single_period() || prefix.is_session_level())
-        {
-            return Err(crate::session::types::SessionError::new(
-                SESSION_PROTOCOL_VIOLATION,
-                "application cannot update to a reserved namespace",
-            ));
-        }
+        let new_prefix = validate_namespace_update_prefix(parameters)?;
         {
             let entry = self
                 .namespace_subscriptions
@@ -567,20 +606,14 @@ impl Session {
                         "SUBSCRIBE_NAMESPACE not found for send_request_update",
                     )
                 })?;
-            if entry.my_role != TrackRole::Subscriber {
-                return Err(crate::session::types::SessionError::new(
-                    SESSION_PROTOCOL_VIOLATION,
-                    "REQUEST_UPDATE for SUBSCRIBE_NAMESPACE can only be sent by the requester side",
-                ));
-            }
-            if entry.state != NamespaceRequestState::Established {
-                return Err(crate::session::types::SessionError::new(
-                    SESSION_PROTOCOL_VIOLATION,
-                    "REQUEST_UPDATE requires an established SUBSCRIBE_NAMESPACE",
-                ));
-            }
-            entry.parameters.merge_from(parameters);
-            entry.outstanding_updates = entry.outstanding_updates.saturating_add(1);
+            apply_namespace_update_request(
+                entry.my_role,
+                entry.state,
+                &mut entry.parameters,
+                &mut entry.outstanding_updates,
+                parameters,
+                "SUBSCRIBE_NAMESPACE",
+            )?;
         }
         self.push_pending_prefix_update(request_id, new_prefix);
         Ok(())
@@ -598,15 +631,7 @@ impl Session {
         request_id: u64,
         parameters: &MessageParameters,
     ) -> Result<(), crate::session::types::SessionError> {
-        let new_prefix = parameters.track_namespace_prefix().cloned();
-        if let Some(prefix) = &new_prefix
-            && (prefix.is_single_period() || prefix.is_session_level())
-        {
-            return Err(crate::session::types::SessionError::new(
-                SESSION_PROTOCOL_VIOLATION,
-                "application cannot update to a reserved namespace",
-            ));
-        }
+        let new_prefix = validate_namespace_update_prefix(parameters)?;
         {
             let entry = self
                 .track_subscriptions
@@ -617,20 +642,14 @@ impl Session {
                         "SUBSCRIBE_TRACKS not found for send_request_update",
                     )
                 })?;
-            if entry.my_role != TrackRole::Subscriber {
-                return Err(crate::session::types::SessionError::new(
-                    SESSION_PROTOCOL_VIOLATION,
-                    "REQUEST_UPDATE for SUBSCRIBE_TRACKS can only be sent by the requester side",
-                ));
-            }
-            if entry.state != NamespaceRequestState::Established {
-                return Err(crate::session::types::SessionError::new(
-                    SESSION_PROTOCOL_VIOLATION,
-                    "REQUEST_UPDATE requires an established SUBSCRIBE_TRACKS",
-                ));
-            }
-            entry.parameters.merge_from(parameters);
-            entry.outstanding_updates = entry.outstanding_updates.saturating_add(1);
+            apply_namespace_update_request(
+                entry.my_role,
+                entry.state,
+                &mut entry.parameters,
+                &mut entry.outstanding_updates,
+                parameters,
+                "SUBSCRIBE_TRACKS",
+            )?;
         }
         self.push_pending_prefix_update(request_id, new_prefix);
         Ok(())

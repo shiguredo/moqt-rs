@@ -5,17 +5,11 @@
 //! ついて、encode → decode が元の値を復元すること、定義済みフィールドを欠く payload が
 //! 拒否されること、定義済みフィールドの後ろのバイトが無視されることを検証する。
 
-use pbt::common::test_runner;
+use pbt::common::{sample_utf8_string, test_runner};
 use shiguredo_moqt::msf::metrics::{
     CaptureInfo, CatalogHeader, MetricAttribute, MetricDescription, MetricType, MetricValue,
     ValueRepresentation,
 };
-
-/// 空を含む UTF-8 文字列を生成する
-fn sample_utf8_string(ctx: &mut noprop::TestCaseContext, max_len: usize) -> String {
-    let len = noprop::sample_usize_in(ctx, 0..=max_len);
-    noprop::sample_string(ctx, len)
-}
 
 /// §4 の文字種だけから成る Metric 名を生成する
 ///

@@ -32,6 +32,7 @@ use super::super::types::{
     SubscriptionInitiator, SubscriptionState, TerminationReason, TrackRole,
     terminationreason_from_end,
 };
+use super::apply_subscription_location_filter_update;
 use super::delivery::{
     compute_effective_delivery_timeout_ms, set_subscription_expires,
     set_subscription_publisher_object_delivery_timeout,
@@ -1143,25 +1144,12 @@ impl Session {
                 .pending_outgoing_update_filters
                 .push_back(filter_update);
         } else {
-            match filter_update {
-                LocationFilterUpdate::Unchanged => {}
-                LocationFilterUpdate::Removed => {
-                    subscription.filter = None;
-                    subscription.filter_start = None;
-                    subscription.filter_end = None;
-                }
-                LocationFilterUpdate::Set(filter) => {
-                    subscription.filter = Some(filter);
-                    let largest = subscription.largest_received_location;
-                    let (start, end) = resolve_location_filter(
-                        subscription.filter.as_ref(),
-                        largest.as_ref(),
-                        LocationFilterContext::Subscription,
-                    );
-                    subscription.filter_start = start;
-                    subscription.filter_end = end;
-                }
-            }
+            let largest = subscription.largest_received_location;
+            apply_subscription_location_filter_update(
+                subscription,
+                filter_update,
+                largest.as_ref(),
+            );
         }
         // draft-ietf-moq-transport-23 §9.19.7 (SUBSCRIBER PRIORITY Parameter): REQUEST_UPDATE に SUBSCRIBER_PRIORITY が含まれる場合は更新
         if let Some(priority) = parameters.subscriber_priority() {
@@ -1272,24 +1260,11 @@ impl Session {
         // draft-ietf-moq-transport-23 §3.3.1 (Location Filters) / §9.19.9 (LOCATION FILTER Parameter):
         // LOCATION_FILTER が含まれる場合は更新し、Type 0x00 (None) なら削除する。
         // 省略時は値 unchanged であり、既存の解決値も変更しない。
-        match filter_update {
-            LocationFilterUpdate::Unchanged => {}
-            LocationFilterUpdate::Removed => {
-                subscription.filter = None;
-                subscription.filter_start = None;
-                subscription.filter_end = None;
-            }
-            LocationFilterUpdate::Set(filter) => {
-                subscription.filter = Some(filter);
-                let (start, end) = resolve_location_filter(
-                    subscription.filter.as_ref(),
-                    notify_largest.as_ref(),
-                    LocationFilterContext::Subscription,
-                );
-                subscription.filter_start = start;
-                subscription.filter_end = end;
-            }
-        }
+        apply_subscription_location_filter_update(
+            subscription,
+            filter_update,
+            notify_largest.as_ref(),
+        );
         let msg = ControlMessage::PublishStateNotify(PublishStateNotify { parameters });
         self.events.push_back(SessionEvent::SendOnStream {
             request_id,

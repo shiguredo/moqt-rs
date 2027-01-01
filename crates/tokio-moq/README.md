@@ -19,6 +19,8 @@ macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では�
   - `resolve_transport`：`--transport` の指定と `msf` fragment の `connection` から `Transport` を解決する。`auto` は候補の展開を `connect` に委ねる
   - `resolve_namespace`：`--namespace` の指定と `msf` fragment の track-identifier から Track Namespace を解決する
   - `shiguredo_moqt::moqt_uri::ServerUrl`：authority / path / fragment / MSF fragment の解釈結果 / C4M 認可トークン (`cat_tokens`) を保持する
+- `cli`：`--url` / `--transport` / `--cert` / `--insecure` / `--multipath*` / `--namespace` の CLI パース。publisher と subscriber が同じ接続オプションを共有する
+- `shutdown::wait_for_shutdown_signal`：Ctrl+C (SIGINT) と SIGTERM を待ち、graceful shutdown の起動点を返す
 - 接続確立：`quic` / `webtransport_h3` / `webtransport_h2` / `qmux` の各モジュールが TLS とハンドシェイクを行う。`happy-eyeballs` クレートの Sans I/O スケジューラが `--transport auto` の候補の並びと開始時刻を決め、`tokio-moq` のアダプタが接続 future とタイマーを駆動する
 - `transport`：4 経路を統一的に扱う `SendStream` / `RecvStream` / `StreamHandle` / `StreamAcceptor` / `BidiStreamAcceptor`
 - `happy_eyeballs::Config`：`--transport auto` と複数アドレスの競争に使う Connection Attempt Delay、最小値、最大値、倍率、Preferred Address Family Count を設定する
@@ -31,6 +33,7 @@ macOS / Windows に対応する。Multipath QUIC (RFC 10069) は Windows では�
   MOQT メッセージをやり取りする (`establish_wt` は Windows ビルドでは提供しない)
 - `moqt_client::DataPlaneHandle`：subgroup stream (`send_subgroup_header` / `send_subgroup_object`) と datagram (`send_object_datagram` / `recv_datagram`) を `Session` へ通知する
 - `error::TransportError`：4 経路と MOQT メッセージのエラーを 1 つに統一する
+- `error::TransportErrorKind`：`TransportError` を各バイナリのエラー型へ写すときの分類と文言
 - `error::SendPublishTrackError`：`send_publish_track` の `Session::send_publish` 失敗と
   `drain_events` 失敗を区別する
 - `metrics`：`tokio-metrics` のタスクメトリクスを一定間隔でログ出力するヘルパー

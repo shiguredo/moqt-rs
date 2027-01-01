@@ -9,70 +9,24 @@
 //! バイト列と、そのバイト列をデコーダが解決した絶対 Location の両方を検証する。
 use super::*;
 
-/// テスト用の FETCH_HEADER: type 0x05 + Request ID 1
-const FETCH_HEADER_BYTES: [u8; 2] = [0x05, 0x01];
-
 /// golden バイト列で使う Publisher Priority
 const PRIORITY: u8 = 200;
 
-/// golden バイト列を先頭から順にデコードし、Object のペイロードも読み出す
-fn decode_golden_stream(bytes: &[u8], group_order: u8) -> Vec<DecodedFetchEntry> {
-    let mut decoder = FetchStreamDecoder::new_with_group_order(group_order)
-        .expect("0x01 / 0x02 は有効な Group Order");
-    decoder.push(bytes);
-    decoder
-        .try_decode_header()
-        .expect("テストフィクスチャの前提条件を満たす")
-        .expect("テストフィクスチャに期待される内部値が入っている");
-    let mut entries = Vec::new();
-    while let Some(entry) = decoder
-        .try_decode_entry()
-        .expect("golden バイト列はデコードできる")
-    {
-        if let DecodedFetchEntry::Object(ref object) = entry
-            && object.payload_length > 0
-        {
-            decoder
-                .try_read_payload()
-                .expect("golden バイト列のペイロードを読み出せる");
-        }
-        entries.push(entry);
-    }
-    decoder
-        .finish()
-        .expect("エントリ境界で終端したストリームは finish で受容される");
-    entries
-}
-
 /// 期待する Object エントリを作る
+///
+/// Subgroup ID を指定でき、Publisher Priority は golden バイト列と同じ 200 に固定する。
 fn expected_object(
     group_id: u64,
     subgroup_id: u64,
     object_id: u64,
     payload_length: u64,
 ) -> DecodedFetchEntry {
-    DecodedFetchEntry::Object(DecodedFetchObject {
-        group_id,
-        subgroup_id,
-        object_id,
-        publisher_priority: PRIORITY,
-        is_datagram_origin: false,
-        payload_length,
-        properties_bytes: None,
-    })
+    decoded_fetch_object_with(group_id, subgroup_id, object_id, PRIORITY, payload_length)
 }
 
 /// エンコーダへ渡す絶対 Location の Object を作る
 fn object_input(group_id: u64, subgroup_id: u64, object_id: u64) -> FetchObjectInput {
-    FetchObjectInput {
-        group_id,
-        subgroup_id,
-        object_id,
-        publisher_priority: PRIORITY,
-        has_properties: false,
-        is_datagram_origin: false,
-        payload_length: 0,
-    }
+    decoded_fetch_object_input_with(group_id, subgroup_id, object_id, PRIORITY, 0)
 }
 
 /// prior Object ID 0 の次が 1 なら Object ID Delta を省略すること
@@ -89,7 +43,7 @@ fn prior_plus_one_omits_object_id_delta() {
     // Object: 同一 Group / Subgroup は prior と同じ / Object 1 は delta 省略 / payload 0
     golden.extend_from_slice(&[0x01, 0x00]);
     assert_eq!(
-        decode_golden_stream(&golden, 0x01),
+        decode_golden_stream(&golden, 0x01).expect("golden バイト列はデコードできる"),
         vec![expected_object(0, 0, 0, 0), expected_object(0, 0, 1, 0)],
         "prior 0 の次が 1 の Object は Object ID Delta の省略で解決されること"
     );
@@ -122,7 +76,7 @@ fn prior_plus_two_encodes_object_id_delta_zero() {
     // Object: 同一 Group / Object 2 は Object ID Delta 0 (+ 2) / payload 0
     golden.extend_from_slice(&[0x05, 0x00, 0x00]);
     assert_eq!(
-        decode_golden_stream(&golden, 0x01),
+        decode_golden_stream(&golden, 0x01).expect("golden バイト列はデコードできる"),
         vec![expected_object(0, 0, 0, 0), expected_object(0, 0, 2, 0)],
         "prior 0 の次が 2 の Object は Object ID Delta 0 で解決されること"
     );
@@ -180,7 +134,7 @@ fn ascending_golden() -> Vec<u8> {
 #[test]
 fn ascending_object_id_delta_golden_bytes_decode() {
     assert_eq!(
-        decode_golden_stream(&ascending_golden(), 0x01),
+        decode_golden_stream(&ascending_golden(), 0x01).expect("golden バイト列はデコードできる"),
         vec![
             expected_object(10, 3, 5, 0),
             expected_object(10, 3, 6, 0),
@@ -274,7 +228,7 @@ fn descending_golden() -> Vec<u8> {
 #[test]
 fn descending_object_id_delta_golden_bytes_decode() {
     assert_eq!(
-        decode_golden_stream(&descending_golden(), 0x02),
+        decode_golden_stream(&descending_golden(), 0x02).expect("golden バイト列はデコードできる"),
         vec![
             expected_object(10, 0, 5, 0),
             expected_object(10, 0, 6, 0),
@@ -334,7 +288,7 @@ fn object_after_end_of_range_uses_plus_two_rule() {
     // Object: Object 32 は prior + 1 の省略
     golden.extend_from_slice(&[0x01, 0x00]);
     assert_eq!(
-        decode_golden_stream(&golden, 0x01),
+        decode_golden_stream(&golden, 0x01).expect("golden バイト列はデコードできる"),
         vec![
             expected_object(5, 0, 10, 0),
             DecodedFetchEntry::EndOfUnknownRange {

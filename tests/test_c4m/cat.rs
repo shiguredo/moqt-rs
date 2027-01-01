@@ -19,6 +19,8 @@ use super::helpers::{decode_hex, encode_hex};
 use super::vectors::*;
 
 #[cfg(feature = "aws-lc-rs")]
+use super::helpers::{es256_private_key, es256_public_key};
+#[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::cat::{CatTokenBuilder, VerifyOptions};
 #[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::cose::{Algorithm, CoseEncodingOptions, KeyId};
@@ -33,27 +35,6 @@ use shiguredo_moqt::c4m::jwk::Jwk;
 #[cfg(feature = "aws-lc-rs")]
 fn hmac_key() -> CoseKey {
     CoseKey::symmetric(decode_hex(HMAC_KEY_HEX))
-}
-
-/// 付録 A.1 の ES256 公開鍵
-#[cfg(feature = "aws-lc-rs")]
-fn es256_public_key() -> CoseKey {
-    CoseKey::ec2(
-        EcCurve::P256,
-        decode_hex(ES256_PUBLIC_KEY_X_HEX),
-        decode_hex(ES256_PUBLIC_KEY_Y_HEX),
-    )
-}
-
-/// 付録 A.1 の ES256 秘密鍵
-#[cfg(feature = "aws-lc-rs")]
-fn es256_private_key() -> CoseKey {
-    CoseKey::ec2_with_private_key(
-        EcCurve::P256,
-        decode_hex(ES256_PUBLIC_KEY_X_HEX),
-        decode_hex(ES256_PUBLIC_KEY_Y_HEX),
-        decode_hex(ES256_PRIVATE_KEY_HEX),
-    )
 }
 
 #[test]

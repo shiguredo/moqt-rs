@@ -4,7 +4,7 @@ use shiguredo_moqt::track_properties::{
     TrackProperties, TrackProperty, TrackPropertyValue,
 };
 
-use pbt::common::{sample_track_properties, test_runner};
+use pbt::common::{even_kvp, sample_track_properties, test_runner};
 
 #[test]
 fn roundtrip() -> noprop::TestResult {
@@ -328,14 +328,6 @@ fn validate_scope_matches_independent_scope_table() -> noprop::TestResult {
 /// 複数インスタンスを許す (§8.4 の "MUST allow multiple instances of the Property")。
 /// この PBT は varint 値で生成するため偶数型だけを使う。
 const UNKNOWN_TYPES: &[u64] = &[0x1000, 0x1002, 0x1004, 0x1006];
-
-/// 偶数型 Property の KVP 生バイト列
-fn even_kvp(prop_type: u64, value: u64) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    shiguredo_moqt::varint::encode(prop_type, &mut bytes);
-    shiguredo_moqt::varint::encode(value, &mut bytes);
-    bytes
-}
 
 /// 未知の Type の同値・異値の複数インスタンスが lossless に往復し、多重違反にならないこと
 ///

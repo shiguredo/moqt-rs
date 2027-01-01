@@ -433,6 +433,79 @@ fn decode_request_id_and_namespace(
     Ok((request_id, ns))
 }
 
+/// request_id + TrackNamespace + Parameters のメッセージ本体をエンコードする
+///
+/// PUBLISH_NAMESPACE / SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS が共有する骨格である。
+/// `allowed_params` に含まれないパラメータは INVALID_PARAMETER で拒否する
+/// (draft-ietf-moq-transport-23 §9.19.1 (Parameter Scope))。
+fn encode_namespace_request_body(
+    request_id: u64,
+    track_namespace: &TrackNamespace,
+    parameters: &MessageParameters,
+    allowed_params: &[u64],
+    buf: &mut Vec<u8>,
+) -> Result<(), MessageError> {
+    parameters.validate_scope(allowed_params)?;
+    encode_request_id_and_namespace(request_id, track_namespace, buf)?;
+    parameters.encode(buf)?;
+    Ok(())
+}
+
+/// request_id + TrackNamespace + Parameters のメッセージ本体をデコードする
+fn decode_namespace_request_body(
+    payload: &[u8],
+    allowed_params: &[u64],
+) -> Result<(u64, TrackNamespace, MessageParameters, usize), MessageError> {
+    let mut pos = 0;
+    let (request_id, track_namespace) = decode_request_id_and_namespace(payload, &mut pos)?;
+    let (parameters, n) = MessageParameters::decode(&payload[pos..])?;
+    pos += n;
+    parameters.validate_scope(allowed_params)?;
+    Ok((request_id, track_namespace, parameters, pos))
+}
+
+/// request_id + TrackNamespace + Track Name + Parameters のメッセージ本体をエンコードする
+///
+/// SUBSCRIBE と TRACK_STATUS が共有する骨格である。Full Track Name の長さ制限
+/// (draft-ietf-moq-transport-23 §8.7 (Track Namespace Structure)) と空の Track Name の
+/// 禁止 (§2.4.1 (Track Naming)) を送出前に検証する。
+fn encode_track_request_body(
+    request_id: u64,
+    track_namespace: &TrackNamespace,
+    track_name: &[u8],
+    parameters: &MessageParameters,
+    allowed_params: &[u64],
+    buf: &mut Vec<u8>,
+) -> Result<(), MessageError> {
+    // draft-ietf-moq-transport-23 §8.7 (Track Namespace Structure): Full Track Name の 4096 バイト制限
+    validate_full_track_name(track_namespace, track_name)?;
+    // draft-ietf-moq-transport-23 §2.4.1 (Track Naming): 空の Track Name は送出しない
+    validate_track_name(track_name)?;
+    parameters.validate_scope(allowed_params)?;
+    encode_request_id_and_namespace(request_id, track_namespace, buf)?;
+    encode_track_name(track_name, buf);
+    parameters.encode(buf)?;
+    Ok(())
+}
+
+/// request_id + TrackNamespace + Track Name + Parameters のメッセージ本体をデコードする
+fn decode_track_request_body(
+    payload: &[u8],
+    allowed_params: &[u64],
+) -> Result<(u64, TrackNamespace, Vec<u8>, MessageParameters, usize), MessageError> {
+    let mut pos = 0;
+    let (request_id, track_namespace) = decode_request_id_and_namespace(payload, &mut pos)?;
+    let track_name = decode_track_name(payload, &mut pos)?;
+    // draft-ietf-moq-transport-23 §8.7 (Track Namespace Structure): Full Track Name の 4096 バイト制限
+    validate_full_track_name(&track_namespace, &track_name)?;
+    // draft-ietf-moq-transport-23 §2.4.1 (Track Naming): 空の Track Name は PROTOCOL_VIOLATION
+    validate_track_name(&track_name)?;
+    let (parameters, n) = MessageParameters::decode(&payload[pos..])?;
+    pos += n;
+    parameters.validate_scope(allowed_params)?;
+    Ok((request_id, track_namespace, track_name, parameters, pos))
+}
+
 /// Reason Phrase (draft-ietf-moq-transport-23 §8.5 (Reason Phrase Structure)) — UTF-8 文字列、最大 1024 バイト。
 /// 将来 draft 改定で上限値や節番号が変更される可能性がある。
 #[derive(Debug, Clone, PartialEq)]
@@ -1148,29 +1221,20 @@ pub struct Subscribe {
 impl Subscribe {
     /// 自身のペイロードを `buf` に追記する (type_id は ControlMessage 側が持つ)
     pub(crate) fn encode_message_body(&self, buf: &mut Vec<u8>) -> Result<(), MessageError> {
-        // draft-ietf-moq-transport-23 §8.7 (Track Namespace Structure): Full Track Name の 4096 バイト制限
-        validate_full_track_name(&self.track_namespace, &self.track_name)?;
-        // draft-ietf-moq-transport-23 §2.4.1 (Track Naming): 空の Track Name は送出しない
-        validate_track_name(&self.track_name)?;
-        self.parameters.validate_scope(SUBSCRIBE_ALLOWED_PARAMS)?;
-        encode_request_id_and_namespace(self.request_id, &self.track_namespace, buf)?;
-        encode_track_name(&self.track_name, buf);
-        self.parameters.encode(buf)?;
-        Ok(())
+        encode_track_request_body(
+            self.request_id,
+            &self.track_namespace,
+            &self.track_name,
+            &self.parameters,
+            SUBSCRIBE_ALLOWED_PARAMS,
+            buf,
+        )
     }
 
     /// `payload` 先頭から自身を構築し `(Self, 消費バイト数)` を返す
     pub(crate) fn decode_message_body(payload: &[u8]) -> Result<(Self, usize), MessageError> {
-        let mut pos = 0;
-        let (request_id, track_namespace) = decode_request_id_and_namespace(payload, &mut pos)?;
-        let track_name = decode_track_name(payload, &mut pos)?;
-        // draft-ietf-moq-transport-23 §8.7 (Track Namespace Structure): Full Track Name の 4096 バイト制限
-        validate_full_track_name(&track_namespace, &track_name)?;
-        // draft-ietf-moq-transport-23 §2.4.1 (Track Naming): 空の Track Name は PROTOCOL_VIOLATION
-        validate_track_name(&track_name)?;
-        let (parameters, n) = MessageParameters::decode(&payload[pos..])?;
-        pos += n;
-        parameters.validate_scope(SUBSCRIBE_ALLOWED_PARAMS)?;
+        let (request_id, track_namespace, track_name, parameters, pos) =
+            decode_track_request_body(payload, SUBSCRIBE_ALLOWED_PARAMS)?;
         Ok((
             Self {
                 request_id,
@@ -1470,30 +1534,20 @@ pub struct TrackStatus {
 impl TrackStatus {
     /// 自身のペイロードを `buf` に追記する (type_id は ControlMessage 側が持つ)
     pub(crate) fn encode_message_body(&self, buf: &mut Vec<u8>) -> Result<(), MessageError> {
-        // draft-ietf-moq-transport-23 §8.7 (Track Namespace Structure): Full Track Name の 4096 バイト制限
-        validate_full_track_name(&self.track_namespace, &self.track_name)?;
-        // draft-ietf-moq-transport-23 §2.4.1 (Track Naming): 空の Track Name は送出しない
-        validate_track_name(&self.track_name)?;
-        self.parameters
-            .validate_scope(TRACK_STATUS_ALLOWED_PARAMS)?;
-        encode_request_id_and_namespace(self.request_id, &self.track_namespace, buf)?;
-        encode_track_name(&self.track_name, buf);
-        self.parameters.encode(buf)?;
-        Ok(())
+        encode_track_request_body(
+            self.request_id,
+            &self.track_namespace,
+            &self.track_name,
+            &self.parameters,
+            TRACK_STATUS_ALLOWED_PARAMS,
+            buf,
+        )
     }
 
     /// `payload` 先頭から自身を構築し `(Self, 消費バイト数)` を返す
     pub(crate) fn decode_message_body(payload: &[u8]) -> Result<(Self, usize), MessageError> {
-        let mut pos = 0;
-        let (request_id, track_namespace) = decode_request_id_and_namespace(payload, &mut pos)?;
-        let track_name = decode_track_name(payload, &mut pos)?;
-        // draft-ietf-moq-transport-23 §8.7 (Track Namespace Structure): Full Track Name の 4096 バイト制限
-        validate_full_track_name(&track_namespace, &track_name)?;
-        // draft-ietf-moq-transport-23 §2.4.1 (Track Naming): 空の Track Name は PROTOCOL_VIOLATION
-        validate_track_name(&track_name)?;
-        let (parameters, n) = MessageParameters::decode(&payload[pos..])?;
-        pos += n;
-        parameters.validate_scope(TRACK_STATUS_ALLOWED_PARAMS)?;
+        let (request_id, track_namespace, track_name, parameters, pos) =
+            decode_track_request_body(payload, TRACK_STATUS_ALLOWED_PARAMS)?;
         Ok((
             Self {
                 request_id,
@@ -1532,24 +1586,19 @@ pub struct PublishNamespace {
 impl PublishNamespace {
     /// 自身のペイロードを `buf` に追記する (type_id は ControlMessage 側が持つ)
     pub(crate) fn encode_message_body(&self, buf: &mut Vec<u8>) -> Result<(), MessageError> {
-        // draft-ietf-moq-transport-23 §9.13: PUBLISH_NAMESPACE が運べるパラメータは
-        // AUTHORIZATION_TOKEN だけである
-        self.parameters
-            .validate_scope(PUBLISH_NAMESPACE_ALLOWED_PARAMS)?;
-        encode_request_id_and_namespace(self.request_id, &self.track_namespace, buf)?;
-        self.parameters.encode(buf)?;
-        Ok(())
+        encode_namespace_request_body(
+            self.request_id,
+            &self.track_namespace,
+            &self.parameters,
+            PUBLISH_NAMESPACE_ALLOWED_PARAMS,
+            buf,
+        )
     }
 
     /// `payload` 先頭から自身を構築し `(Self, 消費バイト数)` を返す
     pub(crate) fn decode_message_body(payload: &[u8]) -> Result<(Self, usize), MessageError> {
-        let mut pos = 0;
-        let (request_id, track_namespace) = decode_request_id_and_namespace(payload, &mut pos)?;
-        let (parameters, n) = MessageParameters::decode(&payload[pos..])?;
-        pos += n;
-        // draft-ietf-moq-transport-23 §9.19.1 (Parameter Scope): 許可されないパラメータの
-        // 受信は INVALID_PARAMETER でセッションを閉じる (MUST)
-        parameters.validate_scope(PUBLISH_NAMESPACE_ALLOWED_PARAMS)?;
+        let (request_id, track_namespace, parameters, pos) =
+            decode_namespace_request_body(payload, PUBLISH_NAMESPACE_ALLOWED_PARAMS)?;
         Ok((
             Self {
                 request_id,
@@ -1579,22 +1628,19 @@ pub struct SubscribeNamespace {
 impl SubscribeNamespace {
     /// 自身のペイロードを `buf` に追記する (type_id は ControlMessage 側が持つ)
     pub(crate) fn encode_message_body(&self, buf: &mut Vec<u8>) -> Result<(), MessageError> {
-        // draft-ietf-moq-transport-23 §9.14: SUBSCRIBE_NAMESPACE が運べるパラメータは
-        // AUTHORIZATION_TOKEN だけである
-        self.parameters
-            .validate_scope(SUBSCRIBE_NAMESPACE_ALLOWED_PARAMS)?;
-        encode_request_id_and_namespace(self.request_id, &self.track_namespace, buf)?;
-        self.parameters.encode(buf)?;
-        Ok(())
+        encode_namespace_request_body(
+            self.request_id,
+            &self.track_namespace,
+            &self.parameters,
+            SUBSCRIBE_NAMESPACE_ALLOWED_PARAMS,
+            buf,
+        )
     }
 
     /// `payload` 先頭から自身を構築し `(Self, 消費バイト数)` を返す
     pub(crate) fn decode_message_body(payload: &[u8]) -> Result<(Self, usize), MessageError> {
-        let mut pos = 0;
-        let (request_id, track_namespace) = decode_request_id_and_namespace(payload, &mut pos)?;
-        let (parameters, n) = MessageParameters::decode(&payload[pos..])?;
-        pos += n;
-        parameters.validate_scope(SUBSCRIBE_NAMESPACE_ALLOWED_PARAMS)?;
+        let (request_id, track_namespace, parameters, pos) =
+            decode_namespace_request_body(payload, SUBSCRIBE_NAMESPACE_ALLOWED_PARAMS)?;
         Ok((
             Self {
                 request_id,
@@ -1626,21 +1672,19 @@ pub struct SubscribeTracks {
 impl SubscribeTracks {
     /// 自身のペイロードを `buf` に追記する (type_id は ControlMessage 側が持つ)
     pub(crate) fn encode_message_body(&self, buf: &mut Vec<u8>) -> Result<(), MessageError> {
-        // draft-ietf-moq-transport-23 §9.17: 14 種の明示リストだけを許可する
-        self.parameters
-            .validate_scope(SUBSCRIBE_TRACKS_ALLOWED_PARAMS)?;
-        encode_request_id_and_namespace(self.request_id, &self.track_namespace, buf)?;
-        self.parameters.encode(buf)?;
-        Ok(())
+        encode_namespace_request_body(
+            self.request_id,
+            &self.track_namespace,
+            &self.parameters,
+            SUBSCRIBE_TRACKS_ALLOWED_PARAMS,
+            buf,
+        )
     }
 
     /// `payload` 先頭から自身を構築し `(Self, 消費バイト数)` を返す
     pub(crate) fn decode_message_body(payload: &[u8]) -> Result<(Self, usize), MessageError> {
-        let mut pos = 0;
-        let (request_id, track_namespace) = decode_request_id_and_namespace(payload, &mut pos)?;
-        let (parameters, n) = MessageParameters::decode(&payload[pos..])?;
-        pos += n;
-        parameters.validate_scope(SUBSCRIBE_TRACKS_ALLOWED_PARAMS)?;
+        let (request_id, track_namespace, parameters, pos) =
+            decode_namespace_request_body(payload, SUBSCRIBE_TRACKS_ALLOWED_PARAMS)?;
         Ok((
             Self {
                 request_id,

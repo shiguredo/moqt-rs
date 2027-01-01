@@ -442,33 +442,17 @@ impl AudioDelivery<'_> {
             if let Some(lag_us) = input_lag_us {
                 log_audio_end_to_end_lag(arrival_us, lag_us);
             }
-            // ロックは await をまたがない (観測と判定だけの同期処理)
-            let (decision, stats) = {
-                let mut catch_up = self
-                    .catch_up
-                    .lock()
-                    .expect("audio catch up の lock が poison されていないこと");
-                let decision = catch_up.observe(AudioReceiveCatchUpObservation {
+            observe_audio_receive_catch_up(
+                self.catch_up,
+                decoder,
+                AudioReceiveCatchUpObservation {
                     now_us,
                     lag_us,
                     input_lag_us,
                     duration_us: pcm_duration_us(pcm.len(), usize::from(channels), sample_rate),
                     timestamp_us: pts_us,
-                });
-                (decision, catch_up.snapshot())
-            };
-            if decision.rebuild_decoder {
-                tracing::info!(
-                    "Rebuilding the audio decoder to catch up (lag {}ms, input_lag {}ms, decode_lag {}ms, starts {})",
-                    lag_us / 1_000,
-                    optional_ms_log(stats.input_lag_ms),
-                    optional_ms_log(stats.decode_lag_ms),
-                    stats.catch_up_starts,
-                );
-                if let Err(e) = decoder.reset() {
-                    tracing::warn!("Failed to rebuild the audio decoder: {e}");
-                }
-            }
+                },
+            );
         }
         let frame = DecodedAudioFrame {
             pcm,
@@ -690,32 +674,17 @@ impl AudioDelivery<'_> {
         if let Some(input_lag_us) = input_lag_us {
             log_audio_end_to_end_lag(object_arrival_us, input_lag_us);
         }
-        let (decision, stats) = {
-            let mut catch_up = self
-                .catch_up
-                .lock()
-                .expect("audio catch up の lock が poison されていないこと");
-            let decision = catch_up.observe(AudioReceiveCatchUpObservation {
+        observe_audio_receive_catch_up(
+            self.catch_up,
+            decoder,
+            AudioReceiveCatchUpObservation {
                 now_us,
                 lag_us,
                 input_lag_us,
                 duration_us: pcm_duration_us(pcm.len(), usize::from(channels), sample_rate),
                 timestamp_us: pts_us,
-            });
-            (decision, catch_up.snapshot())
-        };
-        if decision.rebuild_decoder {
-            tracing::info!(
-                "Rebuilding the audio decoder to catch up (lag {}ms, input_lag {}ms, decode_lag {}ms, starts {})",
-                lag_us / 1_000,
-                optional_ms_log(stats.input_lag_ms),
-                optional_ms_log(stats.decode_lag_ms),
-                stats.catch_up_starts,
-            );
-            if let Err(e) = decoder.reset() {
-                tracing::warn!("Failed to rebuild the audio decoder: {e}");
-            }
-        }
+            },
+        );
         let frame = DecodedAudioFrame {
             pcm,
             sample_rate,
@@ -765,4 +734,34 @@ pub(super) fn pcm_duration_us(pcm_len: usize, channels: usize, sample_rate: u32)
 /// 数を出すと測れなかったことがログから分からなくなるためである。
 pub(super) fn optional_ms_log(value: Option<i64>) -> String {
     value.map_or_else(|| "none".to_string(), |value| value.to_string())
+}
+
+/// 音声の受信遅れを観測し、必要ならデコーダを作り直す
+///
+/// `catch_up` のロックは await をまたがない (観測と判定だけの同期処理)。復号器の中に
+/// 溜まった音で遅れが固定されたら、復号器を作り直して live へ戻す。
+fn observe_audio_receive_catch_up(
+    catch_up: &std::sync::Mutex<AudioReceiveCatchUp>,
+    decoder: &mut AudioDecoder,
+    observation: AudioReceiveCatchUpObservation,
+) {
+    let (decision, stats) = {
+        let mut catch_up = catch_up
+            .lock()
+            .expect("audio catch up の lock が poison されていないこと");
+        let decision = catch_up.observe(observation);
+        (decision, catch_up.snapshot())
+    };
+    if decision.rebuild_decoder {
+        tracing::info!(
+            "Rebuilding the audio decoder to catch up (lag {}ms, input_lag {}ms, decode_lag {}ms, starts {})",
+            observation.lag_us / 1_000,
+            optional_ms_log(stats.input_lag_ms),
+            optional_ms_log(stats.decode_lag_ms),
+            stats.catch_up_starts,
+        );
+        if let Err(e) = decoder.reset() {
+            tracing::warn!("Failed to rebuild the audio decoder: {e}");
+        }
+    }
 }

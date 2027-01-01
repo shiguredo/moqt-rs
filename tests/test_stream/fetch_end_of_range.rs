@@ -4,60 +4,6 @@
 //! バイト列と、そのバイト列をデコーダが解決した絶対 Location の両方を検証する。
 use super::*;
 
-/// テスト用の FETCH_HEADER: type 0x05 + Request ID 1
-const FETCH_HEADER_BYTES: [u8; 2] = [0x05, 0x01];
-
-/// golden バイト列を先頭から順にデコードし、Object のペイロードも読み出す
-///
-/// End of Range はペイロードを持たないため何も消費しない。
-fn decode_golden_stream(bytes: &[u8], group_order: u8) -> Vec<DecodedFetchEntry> {
-    let mut decoder = FetchStreamDecoder::new_with_group_order(group_order)
-        .expect("0x01 / 0x02 は有効な Group Order");
-    decoder.push(bytes);
-    let header = decoder
-        .try_decode_header()
-        .expect("テストフィクスチャの前提条件を満たす")
-        .expect("テストフィクスチャに期待される内部値が入っている");
-    assert_eq!(
-        header.request_id, 1,
-        "FETCH_HEADER の Request ID が復号されること"
-    );
-
-    let mut entries = Vec::new();
-    while let Some(entry) = decoder
-        .try_decode_entry()
-        .expect("golden バイト列はデコードできる")
-    {
-        if let DecodedFetchEntry::Object(ref object) = entry
-            && object.payload_length > 0
-        {
-            decoder
-                .try_read_payload()
-                .expect("golden バイト列のペイロードを読み出せる");
-        }
-        entries.push(entry);
-    }
-    decoder
-        .finish()
-        .expect("エントリ境界で終端したストリームは finish で受容される");
-    entries
-}
-
-/// 期待する Object エントリを作る
-///
-/// Subgroup ID 0 / Publisher Priority 128 / Datagram 起源でない / Properties なしを固定する。
-fn expected_object(group_id: u64, object_id: u64, payload_length: u64) -> DecodedFetchEntry {
-    DecodedFetchEntry::Object(DecodedFetchObject {
-        group_id,
-        subgroup_id: 0,
-        object_id,
-        publisher_priority: 128,
-        is_datagram_origin: false,
-        payload_length,
-        properties_bytes: None,
-    })
-}
-
 /// FETCH_HEADER 直後の End of Range は絶対 ID、Object の直後は直前 Location のデルタになること
 ///
 /// draft-ietf-moq-transport-23 §11.4.2.1 (ID Decoding): 最初の entry の
@@ -74,7 +20,7 @@ fn first_end_of_range_after_header_is_absolute_and_after_object_is_delta() {
         0x04, // Object ID Delta = 4 (絶対 Object ID)
     ]);
     assert_eq!(
-        decode_golden_stream(&first, 0x01),
+        decode_golden_stream(&first, 0x01).expect("golden バイト列はデコードできる"),
         vec![DecodedFetchEntry::EndOfNonExistentRange {
             group_id: 3,
             object_id: 4
@@ -96,9 +42,9 @@ fn first_end_of_range_after_header_is_absolute_and_after_object_is_delta() {
         0x04, // Object ID Delta = 4 (Group が変わるので新しい Group の絶対 Object ID)
     ]);
     assert_eq!(
-        decode_golden_stream(&after_object, 0x01),
+        decode_golden_stream(&after_object, 0x01).expect("golden バイト列はデコードできる"),
         vec![
-            expected_object(1, 0, 0),
+            decoded_fetch_object(1, 0, 0),
             DecodedFetchEntry::EndOfNonExistentRange {
                 group_id: 4,
                 object_id: 4
@@ -128,7 +74,7 @@ fn consecutive_end_of_range_indicators_chain_previous_locations() {
         0x80, 0x8C, 0x00, 0x04,
     ]);
     assert_eq!(
-        decode_golden_stream(&bytes, 0x01),
+        decode_golden_stream(&bytes, 0x01).expect("golden バイト列はデコードできる"),
         vec![
             DecodedFetchEntry::EndOfNonExistentRange {
                 group_id: 5,
@@ -177,14 +123,14 @@ fn ascending_golden() -> Vec<u8> {
 #[test]
 fn ascending_end_of_range_golden_bytes_decode() {
     assert_eq!(
-        decode_golden_stream(&ascending_golden(), 0x01),
+        decode_golden_stream(&ascending_golden(), 0x01).expect("golden バイト列はデコードできる"),
         vec![
-            expected_object(1, 0, 1),
+            decoded_fetch_object(1, 0, 1),
             DecodedFetchEntry::EndOfNonExistentRange {
                 group_id: 3,
                 object_id: 2
             },
-            expected_object(3, 3, 1),
+            decoded_fetch_object(3, 3, 1),
             DecodedFetchEntry::EndOfUnknownRange {
                 group_id: 3,
                 object_id: 4
@@ -277,19 +223,19 @@ fn descending_golden() -> Vec<u8> {
 #[test]
 fn descending_end_of_range_golden_bytes_decode() {
     assert_eq!(
-        decode_golden_stream(&descending_golden(), 0x02),
+        decode_golden_stream(&descending_golden(), 0x02).expect("golden バイト列はデコードできる"),
         vec![
-            expected_object(10, 5, 0),
+            decoded_fetch_object(10, 5, 0),
             DecodedFetchEntry::EndOfUnknownRange {
                 group_id: 7,
                 object_id: 2
             },
-            expected_object(7, 3, 0),
+            decoded_fetch_object(7, 3, 0),
             DecodedFetchEntry::EndOfTimedOutRange {
                 group_id: 7,
                 object_id: 6
             },
-            expected_object(4, 0, 0),
+            decoded_fetch_object(4, 0, 0),
         ],
         "降順の End of Range が減算で解決されること"
     );
@@ -519,7 +465,7 @@ fn end_of_range_preserves_prior_actual_object_fields() {
         0x00, // Object Payload Length = 0
     ]);
 
-    let entries = decode_golden_stream(&bytes, 0x01);
+    let entries = decode_golden_stream(&bytes, 0x01).expect("golden バイト列はデコードできる");
     assert_eq!(entries.len(), 3);
     let DecodedFetchEntry::Object(first) = &entries[0] else {
         panic!("1 件目は Object であること: {:?}", entries[0]);

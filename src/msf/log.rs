@@ -14,6 +14,7 @@
 use crate::error::MessageError;
 use crate::message::common::TrackNamespace;
 use crate::msf::MsfPackaging;
+use crate::msf::{decode_ascii_field, decode_utf8_field, decode_utf8_field_limited};
 use alloc::{
     format,
     string::{String, ToString},
@@ -383,54 +384,4 @@ fn validate_ascii_field(field: &'static str, value: &str) -> Result<(), MessageE
         )));
     }
     Ok(())
-}
-
-/// length-prefixed の ASCII 文字列フィールドを読み出す
-fn decode_ascii_field(
-    buf: &[u8],
-    pos: &mut usize,
-    field: &'static str,
-) -> Result<String, MessageError> {
-    let bytes = crate::msf::decode_length_prefixed_bytes(buf, pos)?;
-    if !bytes.is_ascii() {
-        return Err(MessageError::InvalidMsfPayload(format!(
-            "{field} MUST be an ASCII string"
-        )));
-    }
-    core::str::from_utf8(bytes)
-        .map(|text| text.to_string())
-        .map_err(|_| MessageError::InvalidMsfPayload(format!("{field} MUST be an ASCII string")))
-}
-
-/// length-prefixed の UTF-8 文字列フィールドを読み出す
-fn decode_utf8_field(
-    buf: &[u8],
-    pos: &mut usize,
-    field: &'static str,
-) -> Result<String, MessageError> {
-    let bytes = crate::msf::decode_length_prefixed_bytes(buf, pos)?;
-    core::str::from_utf8(bytes)
-        .map(|text| text.to_string())
-        .map_err(|_| MessageError::InvalidMsfPayload(format!("{field} MUST be valid UTF-8")))
-}
-
-/// 長さの上限を設けて length-prefixed の UTF-8 文字列フィールドを読み出す
-///
-/// `String` へ複製する前に長さを判定し、上限を超える入力で管理領域を含む保持量が
-/// 増えないようにする。UTF-8 の検証は上限判定の後で行う (長すぎる入力は複製せずに拒否する)。
-fn decode_utf8_field_limited(
-    buf: &[u8],
-    pos: &mut usize,
-    field: &'static str,
-    max_bytes: usize,
-) -> Result<String, MessageError> {
-    let bytes = crate::msf::decode_length_prefixed_bytes(buf, pos)?;
-    if bytes.len() > max_bytes {
-        return Err(MessageError::InvalidMsfPayload(format!(
-            "{field} exceeds {max_bytes} bytes"
-        )));
-    }
-    core::str::from_utf8(bytes)
-        .map(|text| text.to_string())
-        .map_err(|_| MessageError::InvalidMsfPayload(format!("{field} MUST be valid UTF-8")))
 }

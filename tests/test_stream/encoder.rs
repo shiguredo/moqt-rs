@@ -369,15 +369,7 @@ const PRIORITY_CHANGE_MESSAGE: &str =
 
 /// 非 Datagram 起源 / Properties なしの Object 入力を作る
 fn object_input(group_id: u64, object_id: u64, publisher_priority: u8) -> FetchObjectInput {
-    FetchObjectInput {
-        group_id,
-        subgroup_id: 0,
-        object_id,
-        publisher_priority,
-        has_properties: false,
-        is_datagram_origin: false,
-        payload_length: 1,
-    }
+    decoded_fetch_object_input_with(group_id, 0, object_id, publisher_priority, 1)
 }
 
 /// Priority の変更を拒否したとき、出力バッファに部分バイトを残さないこと
@@ -1035,23 +1027,23 @@ fn test_descending_end_of_range_mixed_with_objects() {
     assert_eq!(
         entries,
         vec![
-            decoded_fetch_object(10, 2),
+            decoded_fetch_object(10, 2, 1),
             DecodedFetchEntry::EndOfNonExistentRange {
                 group_id: 9,
                 object_id: 5
             },
-            decoded_fetch_object(5, 0),
-            decoded_fetch_object(5, 3),
+            decoded_fetch_object(5, 0, 1),
+            decoded_fetch_object(5, 3, 1),
             DecodedFetchEntry::EndOfUnknownRange {
                 group_id: 4,
                 object_id: 9
             },
-            decoded_fetch_object(2, 0),
+            decoded_fetch_object(2, 0, 1),
             DecodedFetchEntry::EndOfTimedOutRange {
                 group_id: 1,
                 object_id: 11
             },
-            decoded_fetch_object(1, 12),
+            decoded_fetch_object(1, 12, 1),
             DecodedFetchEntry::EndOfGoneRange {
                 group_id: 0,
                 object_id: 3

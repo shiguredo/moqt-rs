@@ -14,7 +14,9 @@
 //! - bit6 = FIRST_OBJECT
 //!
 //! この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
-use super::{OBJECT_STATUS_NORMAL, validate_object_status, validate_properties_blob};
+use super::{
+    OBJECT_STATUS_NORMAL, decode_properties_bytes, validate_object_status, validate_properties_blob,
+};
 use crate::{error::MessageError, varint};
 use alloc::vec::Vec;
 
@@ -312,16 +314,7 @@ impl SubgroupObject {
         // draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header):
         // "Objects with no properties or non-Normal status set Properties Length to 0."
         // Subgroup object では Properties Length = 0 は合法 (Datagram とは異なる)
-        let properties_bytes = if has_properties {
-            let prop_start = pos;
-            let (prop_len, n) = varint::decode(&buf[pos..])?;
-            pos += n;
-            let prop_len = varint::checked_len(prop_len, buf[pos..].len())?;
-            pos += prop_len;
-            Some(buf[prop_start..pos].to_vec())
-        } else {
-            None
-        };
+        let properties_bytes = decode_properties_bytes(buf, &mut pos, has_properties)?;
 
         let (payload_length, n) = varint::decode(&buf[pos..])?;
         pos += n;

@@ -16,18 +16,6 @@ use shiguredo_moqt::{
     stream::subgroup::SubgroupIdMode,
 };
 
-/// PAUSED 1 件を持つパラメータ群を作る
-///
-/// draft-ietf-moq-transport-23 §9.19.18 (PAUSED Parameter): 0 は unpaused、1 は paused。
-fn paused_params(value: u8) -> MessageParameters {
-    let mut params = MessageParameters::new();
-    params.push(MessageParameter {
-        param_type: PARAM_PAUSED,
-        value: MessageParameterValue::Uint8(value),
-    });
-    params
-}
-
 /// SUBSCRIBE を Established にし、server 側で {group, object} を公開する
 fn establish_sub_with_object(group: u64, object: u64) -> (Session, Session, u64) {
     let (mut client, mut server) = establish_pair();

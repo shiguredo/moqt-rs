@@ -40,6 +40,15 @@ fn full_doc(
     })
 }
 
+/// inline の initDataList entry を作る
+fn inline_init(id: &str) -> MsfInitData {
+    MsfInitData {
+        id: id.to_string(),
+        kind: MsfInitDataKind::Inline,
+        data: "AAEC".to_string(),
+    }
+}
+
 #[path = "test_msf/catalog_decode.rs"]
 mod catalog_decode;
 

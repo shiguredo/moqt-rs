@@ -33,6 +33,7 @@ use super::super::types::{
     PendingUpdateGroup, PendingUpdateRejection, RequestKind, SessionError, SessionEvent,
     Subscription, SubscriptionInitiator, SubscriptionState, TerminationReason, TrackRole,
 };
+use super::apply_subscription_location_filter_update;
 use super::delivery::{
     compute_effective_delivery_timeout_ms, record_publish_done, set_subscription_expires,
     set_subscription_publisher_object_delivery_timeout,
@@ -1651,24 +1652,11 @@ impl Session {
         // Location Filter Type 0x00 (None) はフィルタ削除、省略時は値 unchanged。
         // フィルタを含む通知は、通知の LARGEST_OBJECT (省略時は Largest Object なし) で
         // 解決する。含まない通知では既存の filter_start / filter_end を変更しない。
-        match filter_update {
-            LocationFilterUpdate::Unchanged => {}
-            LocationFilterUpdate::Removed => {
-                subscription.filter = None;
-                subscription.filter_start = None;
-                subscription.filter_end = None;
-            }
-            LocationFilterUpdate::Set(filter) => {
-                subscription.filter = Some(filter);
-                let (start, end) = resolve_location_filter(
-                    subscription.filter.as_ref(),
-                    notify_largest.as_ref(),
-                    LocationFilterContext::Subscription,
-                );
-                subscription.filter_start = start;
-                subscription.filter_end = end;
-            }
-        }
+        apply_subscription_location_filter_update(
+            subscription,
+            filter_update,
+            notify_largest.as_ref(),
+        );
         // draft-ietf-moq-transport-23 §9.19.17 (LARGEST OBJECT Parameter):
         // 通知された Largest Object を広告値として保存する。
         if let Some(location) = notify_largest {

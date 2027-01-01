@@ -396,23 +396,7 @@ pub(super) async fn deliver_datagram(
             // 移行後の再購読で使う「最後に受信した位置」を記録する
             let location = datagram_object_location(&datagram);
             record_last_location(&context.last_received_locations, TrackKind::Audio, location);
-            let delivery = AudioDelivery {
-                audio_tx: &context.audio_tx,
-                audio_config_validated_generation: &context.audio_config_validated_generation,
-                session_generation: session.generation,
-                codec: context
-                    .audio_codec
-                    .as_deref()
-                    .map_or(AudioCodecKind::Other, AudioCodecKind::from_codec),
-                catalog_sample_rate: context
-                    .audio_params
-                    .map_or(0, |(sample_rate, _)| sample_rate),
-                catalog_channels: context.audio_params.map_or(0, |(_, channels)| channels),
-                recorder: context.recorder.as_ref(),
-                termination_tx: &context.termination_tx,
-                catch_up: context.audio_catch_up.as_ref(),
-                delivery_order: context.audio_delivery_order.as_ref(),
-            };
+            let delivery = datagram_audio_delivery(context, session.generation);
             // CMAF 音声 datagram は draft-ietf-moq-cmsf-02 §3.5 でこの版の配送が定義されない
             // 互換経路である。ドラフト改定で扱いが変わる可能性がある。payload を
             // Bytes にして accept_object_bytes へ渡す。

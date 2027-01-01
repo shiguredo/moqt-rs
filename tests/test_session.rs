@@ -19,8 +19,8 @@ use shiguredo_moqt::message::{
 };
 use shiguredo_moqt::message_parameter::{
     AuthorizationToken, MessageParameter, MessageParameterValue, MessageParameters, PARAM_EXPIRES,
-    PARAM_OBJECT_DELIVERY_TIMEOUT, PARAM_OBJECT_PROPERTY_FILTER, PARAM_SUBGROUP_DELIVERY_TIMEOUT,
-    PARAM_SUBGROUP_FILTER,
+    PARAM_OBJECT_DELIVERY_TIMEOUT, PARAM_OBJECT_PROPERTY_FILTER, PARAM_PAUSED,
+    PARAM_SUBGROUP_DELIVERY_TIMEOUT, PARAM_SUBGROUP_FILTER,
 };
 use shiguredo_moqt::object_properties::{
     ObjectProperties, ObjectProperty, ObjectPropertyValue, PROP_PRIOR_OBJECT_ID_GAP,
@@ -865,6 +865,118 @@ fn subgroup_header() -> SubgroupHeader {
         has_properties: false,
         end_of_group: false,
         first_object: false,
+    }
+}
+
+/// PAUSED 1 件を持つ MessageParameters を作る
+///
+/// draft-ietf-moq-transport-23 §9.19.18 (PAUSED Parameter): 0 は unpaused、1 は paused。
+fn paused_params(value: u8) -> MessageParameters {
+    let mut params = MessageParameters::new();
+    params.push(MessageParameter {
+        param_type: PARAM_PAUSED,
+        value: MessageParameterValue::Uint8(value),
+    });
+    params
+}
+
+/// Track Namespace を wire 形式で書き出す
+fn encode_namespace(namespace: &TrackNamespace, buf: &mut Vec<u8>) {
+    let fields = namespace.fields();
+    shiguredo_moqt::varint::encode(fields.len() as u64, buf);
+    for field in fields {
+        shiguredo_moqt::varint::encode(field.len() as u64, buf);
+        buf.extend_from_slice(field);
+    }
+}
+
+/// 制御メッセージのヘッダ (Type + Length) と本文を組み立てる
+///
+/// `ControlMessage::decode` はメッセージ型と Length を先に読み、Length ぶんの本文を
+/// 切り出してから本文を解析する。wire 入力のテストでは、本文の不正だけを切り分けるために
+/// ヘッダを自前で組み立てる。
+fn frame(type_id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    shiguredo_moqt::varint::encode(type_id, &mut wire);
+    shiguredo_moqt::varint::encode(payload.len() as u64, &mut wire);
+    wire.extend_from_slice(payload);
+    wire
+}
+
+/// Track Properties の生バイト列を持つ PUBLISH の wire 表現 (Type 0x1D)
+fn publish_wire(request_id: u64, track_properties: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    shiguredo_moqt::varint::encode(request_id, &mut payload);
+    encode_namespace(&ns(&[b"live"]), &mut payload);
+    shiguredo_moqt::varint::encode(3, &mut payload);
+    payload.extend_from_slice(b"cam");
+    shiguredo_moqt::varint::encode(700, &mut payload); // Track Alias
+    shiguredo_moqt::varint::encode(0, &mut payload); // Number of Parameters
+    payload.extend_from_slice(track_properties);
+    frame(0x1D, &payload)
+}
+
+/// Track Properties の生バイト列を持つ SUBSCRIBE_OK の wire 表現 (Type 0x04)
+fn subscribe_ok_wire(track_alias: u64, track_properties: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    shiguredo_moqt::varint::encode(track_alias, &mut payload);
+    shiguredo_moqt::varint::encode(0, &mut payload); // Number of Parameters
+    payload.extend_from_slice(track_properties);
+    frame(0x04, &payload)
+}
+
+/// Parameters 0 個 + Track Properties の REQUEST_OK (Type 0x07) の wire 表現を作る
+///
+/// draft-ietf-moq-transport-23 §9.3 (REQUEST_OK): FETCH_OK と TRACK_STATUS_OK は
+/// REQUEST_OK (Type 0x07) の別名であり、本文は Number of Parameters + Parameters +
+/// Track Properties である。
+fn request_ok_wire(track_properties: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    shiguredo_moqt::varint::encode(0, &mut payload); // Number of Parameters
+    payload.extend_from_slice(track_properties);
+    frame(0x07, &payload)
+}
+
+/// Track Properties の生バイト列を持つ FETCH_OK の wire 表現 (Type 0x07)
+fn fetch_ok_wire(track_properties: &[u8]) -> Vec<u8> {
+    request_ok_wire(track_properties)
+}
+
+/// Track Properties の生バイト列を持つ TRACK_STATUS_OK の wire 表現 (Type 0x07)
+fn track_status_ok_wire(track_properties: &[u8]) -> Vec<u8> {
+    request_ok_wire(track_properties)
+}
+
+/// Malformed Track の cancel と終端イベントを request ごとに検証する
+///
+/// `expected` は `(request_id, RequestKind)` の列である。cancel (STOP_SENDING →
+/// RESET_STREAM、どちらも `STREAM_MALFORMED_TRACK`) と `RequestTerminated { MalformedTrack }`
+/// が request ごとに 1 回ずつ発行され、対象外の request には発行されないことを確かめる。
+fn assert_malformed_terminations(client: &mut Session, expected: &[(u64, RequestKind)]) {
+    let (mut per_request, reset_streams) = drain_malformed_events_by_request(client);
+    assert!(
+        reset_streams.is_empty(),
+        "制御メッセージ由来の malformed で data stream を reset しないこと"
+    );
+    assert_eq!(
+        per_request.len(),
+        expected.len(),
+        "malformed 終端の対象 request 数が一致すること"
+    );
+    for (request_id, kind) in expected {
+        let (cancels, kinds) = per_request
+            .remove(request_id)
+            .unwrap_or_else(|| panic!("request {request_id} に malformed イベントが無い"));
+        assert_eq!(
+            cancels,
+            vec!["stop_sending", "reset"],
+            "request {request_id} の cancel が STOP_SENDING → RESET_STREAM の順で発行されること"
+        );
+        assert_eq!(
+            kinds,
+            vec![*kind],
+            "request {request_id} の RequestTerminated が 1 回だけ発行されること"
+        );
     }
 }
 

@@ -34,6 +34,41 @@ pub(super) struct VideoInputContext<'a> {
     pub(super) client: &'a mut MoqtClient,
 }
 
+impl<'a> VideoInputContext<'a> {
+    /// パイプライン状態から映像入力の処理に必要な参照を借りて組み立てる
+    pub(super) fn from_state(state: &'a mut PublisherPipelineState<'_>) -> Self {
+        Self {
+            config: &mut *state.config,
+            namespace: &mut *state.namespace,
+            catalog: &mut *state.catalog,
+            cmaf: &mut *state.cmaf,
+            video_encoder: &mut *state.video_encoder,
+            video_timescale: &mut *state.video_timescale,
+            reencode_video_timescale: &mut *state.reencode_video_timescale,
+            handle: &mut *state.handle,
+            video_group_id: &mut *state.video_group_id,
+            started_video_group_id: &mut *state.started_video_group_id,
+            current_video_writer: &mut *state.current_video_writer,
+            locmaf_group_state: &mut *state.locmaf_group_state,
+            video_object_id: &mut *state.video_object_id,
+            peer_subscriptions: &mut *state.peer_subscriptions,
+            gop_tracker: &mut *state.gop_tracker,
+            session_ended: &mut *state.session_ended,
+            video_clock: &mut *state.video_clock,
+            capture_residuals: &mut *state.capture_residuals,
+            pending_video_timestamps: &mut *state.pending_video_timestamps,
+            media_cache: &mut *state.media_cache,
+            video_publish_target: &mut *state.video_publish_target,
+            video_request_id: &mut *state.video_request_id,
+            current_sap_timeline_writer: &mut *state.current_sap_timeline_writer,
+            sap_timeline_publish_target: &mut *state.sap_timeline_publish_target,
+            sap_timeline_request_id: &mut *state.sap_timeline_request_id,
+            data_plane: &mut *state.data_plane,
+            client: &mut *state.client,
+        }
+    }
+}
+
 /// 映像入力 1 件をエンコードして送信する
 /// 映像入力の変換・エンコード・送信の本体
 /// 入力フレームをエンコード済みフレーム列へ変換する
@@ -1074,35 +1109,6 @@ pub(super) async fn handle_video_input(
     state: &mut PublisherPipelineState<'_>,
     video_input: Option<VideoInput>,
 ) -> Result<LoopFlow> {
-    let mut context = VideoInputContext {
-        config: &mut *state.config,
-        namespace: &mut *state.namespace,
-        catalog: &mut *state.catalog,
-        cmaf: &mut *state.cmaf,
-        video_encoder: &mut *state.video_encoder,
-        video_timescale: &mut *state.video_timescale,
-        reencode_video_timescale: &mut *state.reencode_video_timescale,
-        handle: &mut *state.handle,
-        video_group_id: &mut *state.video_group_id,
-        started_video_group_id: &mut *state.started_video_group_id,
-        current_video_writer: &mut *state.current_video_writer,
-        locmaf_group_state: &mut *state.locmaf_group_state,
-        video_object_id: &mut *state.video_object_id,
-        peer_subscriptions: &mut *state.peer_subscriptions,
-        gop_tracker: &mut *state.gop_tracker,
-        session_ended: &mut *state.session_ended,
-        video_clock: &mut *state.video_clock,
-        capture_residuals: &mut *state.capture_residuals,
-        pending_video_timestamps: &mut *state.pending_video_timestamps,
-        media_cache: &mut *state.media_cache,
-        video_publish_target: &mut *state.video_publish_target,
-        video_request_id: &mut *state.video_request_id,
-        current_sap_timeline_writer: &mut *state.current_sap_timeline_writer,
-        sap_timeline_publish_target: &mut *state.sap_timeline_publish_target,
-        sap_timeline_request_id: &mut *state.sap_timeline_request_id,
-        data_plane: &mut *state.data_plane,
-        client: &mut *state.client,
-    };
     let Some(video_input) = video_input else {
         tracing::info!("Video input channel closed");
         // cmaf でカタログを確定できていないまま入力が尽きた場合、初期化に必要な sample を
@@ -1116,6 +1122,7 @@ pub(super) async fn handle_video_input(
         }
         return Ok(LoopFlow::Break);
     };
+    let mut context = VideoInputContext::from_state(state);
     let outcome = run_video_input_body(&mut context, video_input).await;
     handle_video_input_outcome(&mut context, outcome).await
 }

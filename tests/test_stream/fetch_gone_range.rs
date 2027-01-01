@@ -14,86 +14,11 @@
 //! §11.4.2.2 (Prior Object Fields)) を他の 3 種と共有する。
 use super::*;
 
-/// テスト用の FETCH_HEADER: type 0x05 + Request ID 1
-const FETCH_HEADER_BYTES: [u8; 2] = [0x05, 0x01];
-
 /// End of Gone Range の Serialization Flags (vi64 の 0x40C)
 const END_OF_GONE_RANGE_FLAGS: [u8; 2] = [0x84, 0x0C];
 
 /// End of Non-Existent Range の Serialization Flags (vi64 の 0x8C)
 const END_OF_NON_EXISTENT_RANGE_FLAGS: [u8; 2] = [0x80, 0x8C];
-
-/// 期待する Object エントリを作る
-///
-/// Subgroup ID 0 / Publisher Priority 128 / Datagram 起源でない / Properties なし /
-/// ペイロード長 0 を固定する。ペイロードを持たないため、分割受信のテストでも
-/// ペイロードの読み出し待ちが発生しない。
-fn expected_object(group_id: u64, object_id: u64) -> DecodedFetchEntry {
-    DecodedFetchEntry::Object(DecodedFetchObject {
-        group_id,
-        subgroup_id: 0,
-        object_id,
-        publisher_priority: 128,
-        is_datagram_origin: false,
-        payload_length: 0,
-        properties_bytes: None,
-    })
-}
-
-/// テスト用の Object 入力を作る
-///
-/// Subgroup ID 0 / Publisher Priority 128 / Properties なし / ペイロード長 0 を固定する。
-fn object_input(group_id: u64, object_id: u64) -> FetchObjectInput {
-    FetchObjectInput {
-        group_id,
-        subgroup_id: 0,
-        object_id,
-        publisher_priority: 128,
-        has_properties: false,
-        is_datagram_origin: false,
-        payload_length: 0,
-    }
-}
-
-/// golden バイト列をチャンク列として push し、デコードした entry を順に返す
-///
-/// ペイロード長 0 の Object だけを扱うため、ペイロードの読み出しは行わない。
-/// 各チャンクの境界でエントリが途中でも、残りが次のチャンクで揃えばデコードできる。
-fn decode_stream_in_chunks(chunks: &[&[u8]]) -> Vec<DecodedFetchEntry> {
-    let mut decoder = FetchStreamDecoder::new();
-    let mut header_decoded = false;
-    let mut entries = Vec::new();
-    for chunk in chunks {
-        decoder.push(chunk);
-        if !header_decoded {
-            match decoder
-                .try_decode_header()
-                .expect("FETCH_HEADER はデコードできる")
-            {
-                Some(header) => {
-                    assert_eq!(header.request_id, 1, "FETCH_HEADER の Request ID");
-                    header_decoded = true;
-                }
-                None => continue,
-            }
-        }
-        while let Some(entry) = decoder
-            .try_decode_entry()
-            .expect("golden バイト列はデコードできる")
-        {
-            entries.push(entry);
-        }
-    }
-    decoder
-        .finish()
-        .expect("エントリ境界で終端したストリームは finish で受容される");
-    entries
-}
-
-/// golden バイト列を一括で push してデコードした entry を順に返す
-fn decode_stream(bytes: &[u8]) -> Vec<DecodedFetchEntry> {
-    decode_stream_in_chunks(&[bytes])
-}
 
 /// End of Gone Range が 0x40C の 1 個の vi64 と 2 個の delta で往復すること
 ///
@@ -221,7 +146,7 @@ fn first_gone_range_is_absolute_and_after_object_is_delta() {
     assert_eq!(
         decode_stream(&after_object),
         vec![
-            expected_object(1, 0),
+            decoded_fetch_object(1, 0, 0),
             DecodedFetchEntry::EndOfGoneRange {
                 group_id: 4,
                 object_id: 4
@@ -313,17 +238,17 @@ fn gone_range_split_reception_matches_whole_push() {
     bytes.extend_from_slice(&[0x01, 0x00]);
 
     let expected = vec![
-        expected_object(2, 0),
+        decoded_fetch_object(2, 0, 0),
         DecodedFetchEntry::EndOfGoneRange {
             group_id: 4,
             object_id: 7,
         },
-        expected_object(4, 8),
+        decoded_fetch_object(4, 8, 0),
         DecodedFetchEntry::EndOfGoneRange {
             group_id: 4,
             object_id: 11,
         },
-        expected_object(4, 12),
+        decoded_fetch_object(4, 12, 0),
     ];
     assert_eq!(decode_stream(&bytes), expected, "一括 push の結果");
 
@@ -351,33 +276,33 @@ fn gone_range_mixed_with_objects_roundtrips() {
     let mut encoder = FetchStreamEncoder::new(1);
     let mut stream = encoder.encode_header();
     encoder
-        .encode_object(&object_input(1, 0), None, &mut stream)
+        .encode_object(&decoded_fetch_object_input(1, 0), None, &mut stream)
         .expect("Object はエンコードできる");
     encoder
         .encode_end_of_gone_range(3, 5, &mut stream)
         .expect("End of Gone Range はエンコードできる");
     encoder
-        .encode_object(&object_input(3, 6), None, &mut stream)
+        .encode_object(&decoded_fetch_object_input(3, 6), None, &mut stream)
         .expect("Object はエンコードできる");
     encoder
         .encode_end_of_gone_range(5, 0, &mut stream)
         .expect("End of Gone Range はエンコードできる");
     encoder
-        .encode_object(&object_input(5, 1), None, &mut stream)
+        .encode_object(&decoded_fetch_object_input(5, 1), None, &mut stream)
         .expect("Object はエンコードできる");
 
     let expected = vec![
-        expected_object(1, 0),
+        decoded_fetch_object(1, 0, 0),
         DecodedFetchEntry::EndOfGoneRange {
             group_id: 3,
             object_id: 5,
         },
-        expected_object(3, 6),
+        decoded_fetch_object(3, 6, 0),
         DecodedFetchEntry::EndOfGoneRange {
             group_id: 5,
             object_id: 0,
         },
-        expected_object(5, 1),
+        decoded_fetch_object(5, 1, 0),
     ];
     assert_eq!(decode_stream(&stream), expected, "Gone と Object の混在");
 
@@ -420,7 +345,7 @@ fn gone_range_then_object_resolves_locations() {
                 group_id: 2,
                 object_id: 5,
             },
-            expected_object(2, 6),
+            decoded_fetch_object(2, 6, 0),
         ],
         "Gone の直後に同一 Group の Object が来ても受理されること"
     );
@@ -444,7 +369,7 @@ fn gone_range_then_object_resolves_locations() {
                 group_id: 2,
                 object_id: 5,
             },
-            expected_object(3, 0),
+            decoded_fetch_object(3, 0, 0),
         ],
         "Gone の後に別 Group の Object が来ても受理されること"
     );
@@ -482,12 +407,12 @@ fn descending_gone_range_resolves_with_subtraction() {
     assert_eq!(
         entries,
         vec![
-            expected_object(10, 5),
+            decoded_fetch_object(10, 5, 0),
             DecodedFetchEntry::EndOfGoneRange {
                 group_id: 7,
                 object_id: 2,
             },
-            expected_object(7, 3),
+            decoded_fetch_object(7, 3, 0),
         ],
         "降順の Gone が減算で解決されること"
     );
@@ -554,7 +479,7 @@ fn encoder_rejects_gone_range_after_end_of_track() {
     let mut encoder = FetchStreamEncoder::new(1);
     let mut bytes = encoder.encode_header();
     encoder
-        .encode_object(&object_input(1, 0), None, &mut bytes)
+        .encode_object(&decoded_fetch_object_input(1, 0), None, &mut bytes)
         .expect("Object はエンコードできる");
     encoder
         .encode_end_of_track(&mut bytes)

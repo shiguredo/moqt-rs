@@ -88,6 +88,38 @@ pub(super) async fn read_subgroup_object(
     }
 }
 
+/// 映像の Subgroup ストリームから次の Object を読み出す
+///
+/// 終端に達したときと読み出しに失敗したときは `None` を返す。失敗時はログを出し、
+/// トランスポートのセッション終了かどうかを [`log_failure`] で切り分ける。
+async fn read_next_video_object(
+    stream: &mut transport::RecvStream,
+    data_plane: &DataPlaneHandle,
+    stream_id: DataStreamId,
+    sg_decoder: &mut SubgroupStreamDecoder,
+    termination_tx: &tokio::sync::mpsc::Sender<SessionError>,
+) -> Option<(DecodedSubgroupObject, bool)> {
+    match read_subgroup_object(stream, data_plane, stream_id, sg_decoder, termination_tx).await {
+        SubgroupObjectRead::Object { object, deliver } => Some((object, deliver)),
+        SubgroupObjectRead::Ended => None,
+        SubgroupObjectRead::DecodeFailed(e) => {
+            tracing::warn!("Failed to decode object: {e}");
+            None
+        }
+        SubgroupObjectRead::RegisterFailed(e) => {
+            tracing::warn!("Failed to register video object: {e}");
+            None
+        }
+        SubgroupObjectRead::ReadFailed(e) => {
+            log_failure(
+                format_args!("Failed to read object: {e}"),
+                is_transport_session_end(&e),
+            );
+            None
+        }
+    }
+}
+
 /// Subgroup stream から Object の payload を読み切る
 ///
 /// `Ok(None)` は stream の終端 (FIN / RESET_STREAM / Session からの STOP_SENDING 指示) を
@@ -1099,7 +1131,7 @@ pub(super) async fn decode_object_mode_video_stream(
 ) -> u64 {
     let mut frames: u64 = 0;
     loop {
-        let (object, deliver) = match read_subgroup_object(
+        let Some((object, deliver)) = read_next_video_object(
             stream,
             data_plane,
             stream_id,
@@ -1107,24 +1139,8 @@ pub(super) async fn decode_object_mode_video_stream(
             delivery.termination_tx,
         )
         .await
-        {
-            SubgroupObjectRead::Object { object, deliver } => (object, deliver),
-            SubgroupObjectRead::Ended => return frames,
-            SubgroupObjectRead::DecodeFailed(e) => {
-                tracing::warn!("Failed to decode object: {e}");
-                return frames;
-            }
-            SubgroupObjectRead::RegisterFailed(e) => {
-                tracing::warn!("Failed to register video object: {e}");
-                return frames;
-            }
-            SubgroupObjectRead::ReadFailed(e) => {
-                log_failure(
-                    format_args!("Failed to read object: {e}"),
-                    is_transport_session_end(&e),
-                );
-                return frames;
-            }
+        else {
+            return frames;
         };
         if object.payload_length == 0 {
             continue;
@@ -1201,7 +1217,7 @@ pub(super) async fn decode_video_stream(
         .map(|state| CmafObjectReceiver::new(std::sync::Arc::clone(state.track)));
     let mut frames: u64 = 0;
     loop {
-        let (object, deliver) = match read_subgroup_object(
+        let Some((object, deliver)) = read_next_video_object(
             stream,
             data_plane,
             stream_id,
@@ -1209,24 +1225,8 @@ pub(super) async fn decode_video_stream(
             delivery.termination_tx,
         )
         .await
-        {
-            SubgroupObjectRead::Object { object, deliver } => (object, deliver),
-            SubgroupObjectRead::Ended => return frames,
-            SubgroupObjectRead::DecodeFailed(e) => {
-                tracing::warn!("Failed to decode object: {e}");
-                return frames;
-            }
-            SubgroupObjectRead::RegisterFailed(e) => {
-                tracing::warn!("Failed to register video object: {e}");
-                return frames;
-            }
-            SubgroupObjectRead::ReadFailed(e) => {
-                log_failure(
-                    format_args!("Failed to read object: {e}"),
-                    is_transport_session_end(&e),
-                );
-                return frames;
-            }
+        else {
+            return frames;
         };
         if object.payload_length == 0 {
             // payload を持たない Object は Object Status であり、delta の参照連鎖を

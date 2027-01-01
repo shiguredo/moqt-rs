@@ -1,4 +1,4 @@
-use pbt::common::test_runner;
+use pbt::common::{even_kvp, test_runner};
 use shiguredo_moqt::loc::{PROP_AUDIO_LEVEL, PROP_CODEC_STRING, PROP_VIDEO_FRAME_MARKING};
 use shiguredo_moqt::object_properties::{ObjectProperties, ObjectProperty, ObjectPropertyValue};
 use shiguredo_moqt::track_properties::{
@@ -244,14 +244,6 @@ fn object_scope_rejects_track_only_property() -> noprop::TestResult {
 /// 複数インスタンスを許す (§8.4 の "MUST allow multiple instances of the Property")。
 /// この PBT は varint 値で生成するため偶数型だけを使う。
 const UNKNOWN_OBJECT_TYPES: &[u64] = &[0x1000, 0x1002, 0x1004, 0x1006];
-
-/// 偶数型 Property の KVP 生バイト列
-fn even_kvp(prop_type: u64, value: u64) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    shiguredo_moqt::varint::encode(prop_type, &mut bytes);
-    shiguredo_moqt::varint::encode(value, &mut bytes);
-    bytes
-}
 
 /// KVP 列を Properties Length 付きのブロックにする
 fn wrap(kvps: &[u8]) -> Vec<u8> {

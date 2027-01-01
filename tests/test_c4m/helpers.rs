@@ -1,5 +1,8 @@
 //! テスト用のヘルパー
 
+#[cfg(feature = "aws-lc-rs")]
+use shiguredo_moqt::c4m::crypto::{CoseKey, EcCurve};
+
 /// hex 文字列をバイト列に変換する
 ///
 /// テストベクタの hex は小文字だけなので、小文字 hex に限定する。
@@ -41,4 +44,25 @@ pub const ES384_PRIVATE_KEY_HEX: &str = "e3129db6c869a183e6ed6abc233723f7339b94e
 pub fn base64url(bytes: &[u8]) -> String {
     use base64ct::{Base64UrlUnpadded, Encoding};
     Base64UrlUnpadded::encode_string(bytes)
+}
+
+/// 付録 A.1 の ES256 公開鍵
+#[cfg(feature = "aws-lc-rs")]
+pub fn es256_public_key() -> CoseKey {
+    CoseKey::ec2(
+        EcCurve::P256,
+        decode_hex(super::vectors::ES256_PUBLIC_KEY_X_HEX),
+        decode_hex(super::vectors::ES256_PUBLIC_KEY_Y_HEX),
+    )
+}
+
+/// 付録 A.1 の ES256 秘密鍵
+#[cfg(feature = "aws-lc-rs")]
+pub fn es256_private_key() -> CoseKey {
+    CoseKey::ec2_with_private_key(
+        EcCurve::P256,
+        decode_hex(super::vectors::ES256_PUBLIC_KEY_X_HEX),
+        decode_hex(super::vectors::ES256_PUBLIC_KEY_Y_HEX),
+        decode_hex(super::vectors::ES256_PRIVATE_KEY_HEX),
+    )
 }

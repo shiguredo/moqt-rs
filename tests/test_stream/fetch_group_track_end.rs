@@ -7,69 +7,11 @@
 //! デコード結果とエラーの両方で検証する。
 use super::*;
 
-/// テスト用の FETCH_HEADER: type 0x05 + Request ID 1
-const FETCH_HEADER_BYTES: [u8; 2] = [0x05, 0x01];
-
 /// End of Group の Serialization Flags (vi64 の 0x80)
 const END_OF_GROUP_BYTES: [u8; 2] = [0x80, 0x80];
 
 /// End of Track の Serialization Flags (vi64 の 0x81)
 const END_OF_TRACK_BYTES: [u8; 2] = [0x80, 0x81];
-
-/// 期待する Object エントリを作る
-///
-/// Subgroup ID 0 / Publisher Priority 128 / Datagram 起源でない / Properties なし /
-/// ペイロード長 0 を固定する。Payload Length 0 は Object Status を持たない空 Object であり、
-/// marker との位置関係だけを検証するための最小表現である。
-fn expected_object(group_id: u64, object_id: u64) -> DecodedFetchEntry {
-    DecodedFetchEntry::Object(DecodedFetchObject {
-        group_id,
-        subgroup_id: 0,
-        object_id,
-        publisher_priority: 128,
-        is_datagram_origin: false,
-        payload_length: 0,
-        properties_bytes: None,
-    })
-}
-
-/// テスト用の Object 入力を作る
-fn object_input(group_id: u64, object_id: u64) -> FetchObjectInput {
-    FetchObjectInput {
-        group_id,
-        subgroup_id: 0,
-        object_id,
-        publisher_priority: 128,
-        has_properties: false,
-        is_datagram_origin: false,
-        payload_length: 0,
-    }
-}
-
-/// golden バイト列を先頭から順にデコードする
-///
-/// ペイロード長 0 の Object と marker だけを扱うため、ペイロードの読み出しは行わない。
-fn decode_golden_stream(
-    bytes: &[u8],
-    group_order: u8,
-) -> Result<Vec<DecodedFetchEntry>, MessageError> {
-    let mut decoder = FetchStreamDecoder::new_with_group_order(group_order)
-        .expect("0x01 / 0x02 は有効な Group Order");
-    decoder.push(bytes);
-    let header = decoder
-        .try_decode_header()
-        .expect("FETCH_HEADER をデコードできる")
-        .expect("FETCH_HEADER がある");
-    assert_eq!(header.request_id, 1, "FETCH_HEADER の Request ID");
-    let mut entries = Vec::new();
-    while let Some(entry) = decoder.try_decode_entry()? {
-        entries.push(entry);
-    }
-    decoder
-        .finish()
-        .expect("エントリ境界で終端したストリームは finish で受容される");
-    Ok(entries)
-}
 
 /// 1 バイトずつ push した結果が一括 push と一致すること
 fn decode_one_byte_at_a_time(
@@ -131,9 +73,9 @@ fn end_of_group_ends_the_group_and_restores_the_next_group() {
     assert_eq!(
         entries,
         vec![
-            expected_object(5, 3),
+            decoded_fetch_object(5, 3, 0),
             DecodedFetchEntry::EndOfGroup { group_id: 5 },
-            expected_object(6, 7),
+            decoded_fetch_object(6, 7, 0),
         ],
         "End of Group の前後の Group と Object ID が解決されること"
     );
@@ -167,7 +109,7 @@ fn end_of_track_ends_the_group_and_the_track() {
     assert_eq!(
         entries,
         vec![
-            expected_object(2, 1),
+            decoded_fetch_object(2, 1, 0),
             DecodedFetchEntry::EndOfTrack { group_id: 2 },
         ],
         "End of Track が直前の Object の Group を伴って通知されること"
@@ -224,7 +166,7 @@ fn entry_after_end_of_track_is_malformed_track() {
     assert_eq!(
         entries,
         vec![
-            expected_object(2, 1),
+            decoded_fetch_object(2, 1, 0),
             DecodedFetchEntry::EndOfTrack { group_id: 2 },
             DecodedFetchEntry::EndOfGroup { group_id: 2 },
         ],
@@ -322,7 +264,7 @@ fn end_of_group_after_end_of_range_keeps_the_decoded_group() {
                 object_id: 9
             },
             DecodedFetchEntry::EndOfGroup { group_id: 4 },
-            expected_object(5, 2),
+            decoded_fetch_object(5, 2, 0),
         ],
         "End of Range の Location を Group の終端として引き継ぐこと"
     );
@@ -344,9 +286,9 @@ fn end_of_group_restores_the_next_group_in_descending_order() {
     assert_eq!(
         entries,
         vec![
-            expected_object(10, 3),
+            decoded_fetch_object(10, 3, 0),
             DecodedFetchEntry::EndOfGroup { group_id: 10 },
-            expected_object(9, 7),
+            decoded_fetch_object(9, 7, 0),
         ],
         "降順でも End of Group の次の Group が復元されること"
     );
@@ -364,7 +306,7 @@ fn encoder_writes_end_of_group_and_end_of_track() {
     let mut encoder = FetchStreamEncoder::new(1);
     let mut bytes = encoder.encode_header();
     encoder
-        .encode_object(&object_input(5, 3), None, &mut bytes)
+        .encode_object(&decoded_fetch_object_input(5, 3), None, &mut bytes)
         .expect("Object (5, 3) はエンコードできる");
     encoder
         .encode_end_of_group(&mut bytes)
@@ -376,7 +318,7 @@ fn encoder_writes_end_of_group_and_end_of_track() {
         "End of Group は 1 個の vi64 だけを書くこと"
     );
     encoder
-        .encode_object(&object_input(6, 7), None, &mut bytes)
+        .encode_object(&decoded_fetch_object_input(6, 7), None, &mut bytes)
         .expect("Group 6 の Object はエンコードできる");
     encoder
         .encode_end_of_track(&mut bytes)
@@ -428,9 +370,9 @@ fn encoder_writes_end_of_group_and_end_of_track() {
     assert_eq!(
         decode_golden_stream(&bytes, 0x01).expect("エンコーダの出力はデコードできる"),
         vec![
-            expected_object(5, 3),
+            decoded_fetch_object(5, 3, 0),
             DecodedFetchEntry::EndOfGroup { group_id: 5 },
-            expected_object(6, 7),
+            decoded_fetch_object(6, 7, 0),
             DecodedFetchEntry::EndOfTrack { group_id: 6 },
         ],
         "エンコーダとデコーダで marker の位置が一致すること"
@@ -473,7 +415,7 @@ fn encoder_rejects_entries_after_end_of_track() {
     let mut encoder = FetchStreamEncoder::new(1);
     let mut bytes = encoder.encode_header();
     encoder
-        .encode_object(&object_input(2, 1), None, &mut bytes)
+        .encode_object(&decoded_fetch_object_input(2, 1), None, &mut bytes)
         .expect("Object (2, 1) はエンコードできる");
     encoder
         .encode_end_of_track(&mut bytes)
@@ -483,7 +425,7 @@ fn encoder_rejects_entries_after_end_of_track() {
     let mut buf = Vec::new();
     assert!(
         matches!(
-            encoder.encode_object(&object_input(3, 0), None, &mut buf),
+            encoder.encode_object(&decoded_fetch_object_input(3, 0), None, &mut buf),
             Err(MessageError::ProtocolViolation(_))
         ),
         "End of Track の後の Object は拒否されること"
@@ -521,7 +463,7 @@ fn encoder_rejects_object_in_the_ended_group() {
     let mut encoder = FetchStreamEncoder::new(1);
     let mut bytes = encoder.encode_header();
     encoder
-        .encode_object(&object_input(5, 3), None, &mut bytes)
+        .encode_object(&decoded_fetch_object_input(5, 3), None, &mut bytes)
         .expect("Object (5, 3) はエンコードできる");
     encoder
         .encode_end_of_group(&mut bytes)
@@ -530,7 +472,7 @@ fn encoder_rejects_object_in_the_ended_group() {
     let mut buf = Vec::new();
     assert!(
         matches!(
-            encoder.encode_object(&object_input(5, 4), None, &mut buf),
+            encoder.encode_object(&decoded_fetch_object_input(5, 4), None, &mut buf),
             Err(MessageError::ProtocolViolation(_))
         ),
         "終端した Group の Object は拒否されること"
@@ -539,14 +481,14 @@ fn encoder_rejects_object_in_the_ended_group() {
 
     // 次の Group の Object は書ける
     encoder
-        .encode_object(&object_input(6, 0), None, &mut bytes)
+        .encode_object(&decoded_fetch_object_input(6, 0), None, &mut bytes)
         .expect("次の Group の Object はエンコードできる");
     assert_eq!(
         decode_golden_stream(&bytes, 0x01).expect("エンコーダの出力はデコードできる"),
         vec![
-            expected_object(5, 3),
+            decoded_fetch_object(5, 3, 0),
             DecodedFetchEntry::EndOfGroup { group_id: 5 },
-            expected_object(6, 0),
+            decoded_fetch_object(6, 0, 0),
         ],
         "End of Group の後に次の Group の Object が続くこと"
     );

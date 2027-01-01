@@ -17,15 +17,6 @@ fn assert_invalid_catalog_contains(
     }
 }
 
-/// inline の initDataList entry を作る
-fn inline_init(id: &str) -> MsfInitData {
-    MsfInitData {
-        id: id.to_string(),
-        kind: MsfInitDataKind::Inline,
-        data: "AAEC".to_string(),
-    }
-}
-
 /// property type の initDataList entry を作る
 fn property_init(id: &str) -> MsfInitData {
     MsfInitData {

@@ -24,7 +24,7 @@
 //! prior Object ID + delta + 2 を表し、present のときは新しい Group の絶対 Object ID を
 //! 表す (§11.4.1.1 (Flags))。End of Range の同一 Group の +1 (§11.4.2.1 (ID Decoding))
 //! とは別規則である。
-use super::{FETCH_HEADER_TYPE, validate_properties_blob};
+use super::{FETCH_HEADER_TYPE, decode_properties_bytes, validate_properties_blob};
 use crate::{error::MessageError, varint};
 use alloc::vec::Vec;
 
@@ -770,16 +770,7 @@ impl FetchStreamObject {
 
         // Properties を Properties Length varint 込みの生バイト列として切り出す
         // draft-ietf-moq-transport-23 §11.4.1 (Fetch Header): Fetch object でも Properties Length = 0 は合法
-        let properties_bytes = if has_properties {
-            let prop_start = pos;
-            let (prop_len, n) = varint::decode(&buf[pos..])?;
-            pos += n;
-            let prop_len = varint::checked_len(prop_len, buf[pos..].len())?;
-            pos += prop_len;
-            Some(buf[prop_start..pos].to_vec())
-        } else {
-            None
-        };
+        let properties_bytes = decode_properties_bytes(buf, &mut pos, has_properties)?;
 
         let (payload_length, n) = varint::decode(&buf[pos..])?;
         pos += n;

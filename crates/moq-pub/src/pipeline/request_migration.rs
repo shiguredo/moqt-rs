@@ -417,6 +417,47 @@ pub(super) fn log_side_session_event(url: &ServerUrl, event: SessionEvent) {
     }
 }
 
+/// ログとキーに使う URL の構成要素
+///
+/// userinfo は含めない (認可情報であり、接続先の識別には authority の host / port で足りる)。
+/// query と fragment は実値を保持し、呼び出し側がハッシュへ変換する。
+struct SideSessionUrlParts<'a> {
+    authority: &'a str,
+    path: &'a str,
+    query: Option<&'a str>,
+    fragment_type: &'a str,
+    fragment_value: &'a str,
+}
+
+/// side session の URL から表示と同一性判定に使う構成要素を取り出す
+fn side_session_url_parts(url: &ServerUrl) -> SideSessionUrlParts<'_> {
+    let authority = url.authority.rsplit('@').next().unwrap_or(&url.authority);
+    let (path, query) = match url.path.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (url.path.as_str(), None),
+    };
+    let (fragment_type, fragment_value) = match &url.fragment {
+        Some(fragment) => (fragment.fragment_type.as_str(), fragment.value.as_str()),
+        None => ("", ""),
+    };
+    SideSessionUrlParts {
+        authority,
+        path,
+        query,
+        fragment_type,
+        fragment_value,
+    }
+}
+
+/// DefaultHasher で文字列を 64 bit に畳み込む
+fn hash_side_session_part(value: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// 同じ side session を共有する移行先 URL のキーを作る
 ///
 /// 1 本の side session を共有できるのは、接続先が同じ URL の PUBLISH だけである。
@@ -426,32 +467,15 @@ pub(super) fn log_side_session_event(url: &ServerUrl, event: SessionEvent) {
 ///
 /// この文字列はログに出さない。fragment には認可トークンが含まれうるためである。
 pub(super) fn side_session_key(url: &ServerUrl) -> String {
-    use std::hash::{Hash, Hasher};
-
-    fn hash(value: &str) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        value.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    // userinfo は同一性に使わない (認可情報であり、接続先の識別には authority の host / port で足りる)
-    let authority = url.authority.rsplit('@').next().unwrap_or(&url.authority);
-    let (path, query) = match url.path.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (url.path.as_str(), None),
-    };
-    let (fragment_type, fragment_value) = match &url.fragment {
-        Some(fragment) => (fragment.fragment_type.as_str(), fragment.value.as_str()),
-        None => ("", ""),
-    };
-    let query_state = if query.is_some() { "q1" } else { "q0" };
+    let parts = side_session_url_parts(url);
+    let query_state = if parts.query.is_some() { "q1" } else { "q0" };
     format!(
         "{}{}#{query_state}{:016x}#{}:{}",
-        authority,
-        path,
-        hash(query.unwrap_or("")),
-        hash(fragment_type),
-        hash(fragment_value),
+        parts.authority,
+        parts.path,
+        hash_side_session_part(parts.query.unwrap_or("")),
+        hash_side_session_part(parts.fragment_type),
+        hash_side_session_part(parts.fragment_value),
     )
 }
 
@@ -461,30 +485,20 @@ pub(super) fn side_session_key(url: &ServerUrl) -> String {
 /// 認可トークンを含み得る実値をログへ出さないための表示用関数であり、
 /// 同一性のキーには [`side_session_key`] を使う。
 pub(super) fn side_session_url_display(url: &ServerUrl) -> String {
-    use std::hash::{Hash, Hasher};
-
-    fn hash(value: &str) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        value.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    let authority = url.authority.rsplit('@').next().unwrap_or(&url.authority);
-    let (path, query) = match url.path.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (url.path.as_str(), None),
-    };
-    let (fragment_type, fragment_value) = match &url.fragment {
-        Some(fragment) => (fragment.fragment_type.as_str(), fragment.value.as_str()),
-        None => ("", ""),
-    };
-    let fragment = format!("{}:{}", hash(fragment_type), hash(fragment_value));
-    match query {
+    let parts = side_session_url_parts(url);
+    let fragment = format!(
+        "{}:{}",
+        hash_side_session_part(parts.fragment_type),
+        hash_side_session_part(parts.fragment_value)
+    );
+    match parts.query {
         Some(query) => format!(
-            "moqt://{authority}{path}?query={:016x}#{fragment}",
-            hash(query)
+            "moqt://{}{}?query={:016x}#{fragment}",
+            parts.authority,
+            parts.path,
+            hash_side_session_part(query)
         ),
-        None => format!("moqt://{authority}{path}#{fragment}"),
+        None => format!("moqt://{}{}#{fragment}", parts.authority, parts.path),
     }
 }
 

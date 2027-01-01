@@ -2,15 +2,15 @@
 
 use super::*;
 
-/// session のイベント 1 件を処理する
-/// control stream の GOAWAY を処理する
-/// 同じ session で request を再発行する GOAWAY を処理する
-/// GOAWAY の request から再発行対象の track を解決する
-pub(super) fn resolve_goaway_republish_kind(
+/// GOAWAY の request から再発行・移行対象の track を解決する
+///
+/// main ループが持つ request id と、request 単位移行で side session へ移した track の
+/// 旧 request id の両方を照合する。
+fn resolve_publish_track_for_goaway(
     context: &NextEventContext<'_>,
     request_id: u64,
-) -> Option<PublishTrack> {
-    let kind = publish_track_for_main_goaway(
+) -> PublishTrack {
+    publish_track_for_main_goaway(
         request_id,
         *context.video_request_id,
         *context.audio_request_id,
@@ -32,7 +32,18 @@ pub(super) fn resolve_goaway_republish_kind(
             .catalog_publish_target
             .as_ref()
             .map(|target| target.old_request_id),
-    );
+    )
+}
+
+/// session のイベント 1 件を処理する
+/// control stream の GOAWAY を処理する
+/// 同じ session で request を再発行する GOAWAY を処理する
+/// GOAWAY の request から再発行対象の track を解決する
+pub(super) fn resolve_goaway_republish_kind(
+    context: &NextEventContext<'_>,
+    request_id: u64,
+) -> Option<PublishTrack> {
+    let kind = resolve_publish_track_for_goaway(context, request_id);
     if track_migrated(
         kind,
         context.video_publish_target.is_some(),
@@ -151,29 +162,7 @@ pub(super) fn resolve_goaway_migration_kind(
     context: &NextEventContext<'_>,
     request_id: u64,
 ) -> Option<PublishTrack> {
-    let kind = publish_track_for_main_goaway(
-        request_id,
-        *context.video_request_id,
-        *context.audio_request_id,
-        *context.sap_timeline_request_id,
-        *context.catalog_request_id,
-        context
-            .video_publish_target
-            .as_ref()
-            .map(|target| target.old_request_id),
-        context
-            .audio_publish_target
-            .as_ref()
-            .map(|target| target.old_request_id),
-        context
-            .sap_timeline_publish_target
-            .as_ref()
-            .map(|target| target.old_request_id),
-        context
-            .catalog_publish_target
-            .as_ref()
-            .map(|target| target.old_request_id),
-    );
+    let kind = resolve_publish_track_for_goaway(context, request_id);
     if kind == PublishTrack::Unknown {
         tracing::warn!(
             "Ignoring a request-scoped GOAWAY with a new session URI for a request that is not a published track: request_id={request_id}"

@@ -6,7 +6,7 @@
 //! dead_code になるため使わない。
 
 use shiguredo_moqt::loc::PROP_CODEC_STRING;
-use shiguredo_moqt::message::common::TrackNamespace;
+use shiguredo_moqt::message::common::{Location, TrackNamespace};
 use shiguredo_moqt::message_parameter::{
     PARAM_OBJECT_PROPERTY_FILTER, PARAM_OBJECTID_FILTER, PARAM_PRIORITY_FILTER,
     PARAM_SUBGROUP_FILTER, PARAM_TRACK_PROPERTY_FILTER,
@@ -49,6 +49,39 @@ pub fn sample_namespace_prefix(ctx: &mut noprop::TestCaseContext) -> TrackNamesp
         .map(|_| sample_nonempty_bytes(ctx, 20))
         .collect();
     TrackNamespace::new(fields).expect("テストフィクスチャの前提条件を満たす")
+}
+
+/// フィールド数 0..=6、各フィールド 1..=16 バイトの小さな Track Namespace を生成する
+///
+/// TrackNamespace::new の制約 (空フィールド禁止) を満たす。
+pub fn sample_small_namespace(ctx: &mut noprop::TestCaseContext) -> TrackNamespace {
+    let field_count = noprop::sample_usize_in(ctx, 0..=6);
+    let fields = (0..field_count)
+        .map(|_| sample_nonempty_bytes(ctx, 16))
+        .collect();
+    TrackNamespace::new(fields).expect("小さな非空フィールドは正当である")
+}
+
+/// 空を含む UTF-8 文字列を生成する
+pub fn sample_utf8_string(ctx: &mut noprop::TestCaseContext, max_len: usize) -> String {
+    let len = noprop::sample_usize_in(ctx, 0..=max_len);
+    noprop::sample_string(ctx, len)
+}
+
+/// 小さな varint 値の Location を生成する
+pub fn sample_location(ctx: &mut noprop::TestCaseContext) -> Location {
+    Location {
+        group_id: sample_small_varint(ctx),
+        object_id: sample_small_varint(ctx),
+    }
+}
+
+/// 偶数型 Property の KVP 生バイト列を作る
+pub fn even_kvp(prop_type: u64, value: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    shiguredo_moqt::varint::encode(prop_type, &mut bytes);
+    shiguredo_moqt::varint::encode(value, &mut bytes);
+    bytes
 }
 
 /// varint (vi64) フィールド用のサンプラー。

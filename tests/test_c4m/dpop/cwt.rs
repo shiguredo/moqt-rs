@@ -383,6 +383,8 @@ fn claims_encode_rejects_raw_duplicates() {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "aws-lc-rs")]
+use super::super::helpers::{es256_private_key, es256_public_key};
+#[cfg(feature = "aws-lc-rs")]
 use super::super::vectors::{
     ES256_PRIVATE_KEY_HEX, ES256_PUBLIC_KEY_X_HEX, ES256_PUBLIC_KEY_Y_HEX, HMAC_KEY_HEX,
 };
@@ -405,27 +407,6 @@ use shiguredo_moqt::c4m::crypto::{CoseCrypto, CoseKey, CryptoError, EcCurve, Okp
 use shiguredo_moqt::c4m::dpop::{CwtDpopProof, DPOP_PROOF_CWT_TYPE};
 #[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::jwk::Jwk;
-
-/// 付録 A.1 の ES256 秘密鍵
-#[cfg(feature = "aws-lc-rs")]
-fn es256_private_key() -> CoseKey {
-    CoseKey::ec2_with_private_key(
-        EcCurve::P256,
-        decode_hex(ES256_PUBLIC_KEY_X_HEX),
-        decode_hex(ES256_PUBLIC_KEY_Y_HEX),
-        decode_hex(ES256_PRIVATE_KEY_HEX),
-    )
-}
-
-/// 付録 A.1 の ES256 公開鍵
-#[cfg(feature = "aws-lc-rs")]
-fn es256_public_key() -> CoseKey {
-    CoseKey::ec2(
-        EcCurve::P256,
-        decode_hex(ES256_PUBLIC_KEY_X_HEX),
-        decode_hex(ES256_PUBLIC_KEY_Y_HEX),
-    )
-}
 
 /// テスト専用に生成した固定の ES384 鍵
 #[cfg(feature = "aws-lc-rs")]

@@ -893,6 +893,30 @@ pub(super) struct RequestMigrationShared {
     pub(super) stream_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
+/// side session の音声配送経路を組み立てる
+///
+/// main ループの datagram タスクと同じ共有状態を使い、session の世代は side session のものを
+/// 渡す。
+fn side_session_audio_delivery(shared: &RequestMigrationShared) -> AudioDelivery<'_> {
+    AudioDelivery {
+        audio_tx: &shared.audio_tx,
+        audio_config_validated_generation: &shared.audio_config_validated_generation,
+        session_generation: shared.generation,
+        codec: shared
+            .audio_codec
+            .as_deref()
+            .map_or(AudioCodecKind::Other, AudioCodecKind::from_codec),
+        catalog_sample_rate: shared
+            .audio_params
+            .map_or(0, |(sample_rate, _)| sample_rate),
+        catalog_channels: shared.audio_params.map_or(0, |(_, channels)| channels),
+        recorder: shared.recorder.as_ref(),
+        termination_tx: &shared.termination_tx,
+        catch_up: shared.audio_catch_up.as_ref(),
+        delivery_order: shared.audio_delivery_order.as_ref(),
+    }
+}
+
 /// side session タスクの `tokio::select!` が返す「何が起きたか」
 ///
 /// `MoqtClient` はタスクが 1 つだけ所有するため、`select!` の腕では `client` を借用する
@@ -1747,26 +1771,7 @@ pub(super) async fn run_side_session(
                             DatagramAction::DeliverAudio { datagram, payload } => {
                                 // 音声の配送経路は main ループの datagram タスクと同じ状態を
                                 // 共有する。session の世代は side session のものを渡す
-                                let delivery = AudioDelivery {
-                                    audio_tx: &shared.audio_tx,
-                                    audio_config_validated_generation: &shared
-                                        .audio_config_validated_generation,
-                                    session_generation: shared.generation,
-                                    codec: shared
-                                        .audio_codec
-                                        .as_deref()
-                                        .map_or(AudioCodecKind::Other, AudioCodecKind::from_codec),
-                                    catalog_sample_rate: shared
-                                        .audio_params
-                                        .map_or(0, |(sample_rate, _)| sample_rate),
-                                    catalog_channels: shared
-                                        .audio_params
-                                        .map_or(0, |(_, channels)| channels),
-                                    recorder: shared.recorder.as_ref(),
-                                    termination_tx: &shared.termination_tx,
-                                    catch_up: shared.audio_catch_up.as_ref(),
-                                    delivery_order: shared.audio_delivery_order.as_ref(),
-                                };
+                                let delivery = side_session_audio_delivery(&shared);
                                 // デコーダは購読で 1 つを共有する (main ループと同じ)
                                 let mut decoder = match shared.audio_decoder.as_ref() {
                                     Some(decoder) => Some(decoder.lock().await),
@@ -1818,26 +1823,7 @@ pub(super) async fn run_side_session(
                             DatagramAction::CmafAudio { datagram, payload } => {
                                 // side session の音声も main ループの datagram タスクと同じ
                                 // 配送状態を共有する。session の世代は side session のものを渡す
-                                let delivery = AudioDelivery {
-                                    audio_tx: &shared.audio_tx,
-                                    audio_config_validated_generation: &shared
-                                        .audio_config_validated_generation,
-                                    session_generation: shared.generation,
-                                    codec: shared
-                                        .audio_codec
-                                        .as_deref()
-                                        .map_or(AudioCodecKind::Other, AudioCodecKind::from_codec),
-                                    catalog_sample_rate: shared
-                                        .audio_params
-                                        .map_or(0, |(sample_rate, _)| sample_rate),
-                                    catalog_channels: shared
-                                        .audio_params
-                                        .map_or(0, |(_, channels)| channels),
-                                    recorder: shared.recorder.as_ref(),
-                                    termination_tx: &shared.termination_tx,
-                                    catch_up: shared.audio_catch_up.as_ref(),
-                                    delivery_order: shared.audio_delivery_order.as_ref(),
-                                };
+                                let delivery = side_session_audio_delivery(&shared);
                                 let Some(receiver) = cmaf_audio.as_mut() else {
                                     continue;
                                 };
