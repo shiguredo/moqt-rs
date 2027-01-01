@@ -2385,9 +2385,8 @@ pub struct PendingUpdateRejection {
 /// 合体の境界としても扱う (後続の更新を拒否グループへ累積しない)。
 ///
 /// TRACK_NAMESPACE_PREFIX (0x34) も合体を禁止されるパラメータだが
-/// (§9.19.20 (TRACK_NAMESPACE_PREFIX Parameter))、SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS は
-/// 本 Session が request として受理しないため本キューには現れない。将来これらの request を
-/// 扱う場合も、同じ境界規則で他の更新と分離する必要がある。
+/// (§9.19.20 (TRACK_NAMESPACE_PREFIX Parameter))、SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS の
+/// REQUEST_UPDATE は `pending_prefix_updates` で直列化するため本キューには現れない。
 #[derive(Debug, Clone)]
 pub struct PendingUpdateGroup {
     /// このグループに属する REQUEST_UPDATE の累積パラメータ

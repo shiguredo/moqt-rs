@@ -1,6 +1,5 @@
 use super::*;
 
-use base64ct::{Base64UrlUnpadded, Encoding};
 use shiguredo_moqt::c4m::cat::{CatToken, MOQT_AUTH_TOKEN_TYPE_CAT};
 use shiguredo_moqt::c4m::{CLAIM_MOQT, MoqtAction, MoqtClaim, MoqtScope, cbor};
 use shiguredo_moqt::error::{SESSION_CONTROL_MESSAGE_TIMEOUT, SESSION_PROTOCOL_VIOLATION};
@@ -108,11 +107,13 @@ fn with_default_subscriber_priority_preserves_explicit_value() {
     );
 }
 
-/// `moqt` クレームを 1 つ持つ C4M トークンを compact 形式で組み立てる
+/// `moqt` クレームを 1 つ持つ C4M トークンを CBOR の COSE_Mac0 形式で組み立てる
 ///
 /// 署名検証は行わないため署名は任意のバイト列でよい。ヘッダの `alg` は
-/// RFC 9052 §3.1 の HMAC 256/256 (5) を使う。
-fn compact_c4m_token(scope: MoqtScope) -> Vec<u8> {
+/// RFC 9052 §3.1 の HMAC 256/256 (5) を使う。MOQT の AUTHORIZATION_TOKEN の
+/// Token Value は CBOR の CWT だけを受理する (draft-ietf-moq-c4m-02 §8.2.1) ため、
+/// compact 形式ではなく COSE_Mac0 の CBOR を返す。
+fn cbor_c4m_token(scope: MoqtScope) -> Vec<u8> {
     let protected = cbor::encode(&cbor::Value::Map(vec![(
         cbor::Value::integer(1),
         cbor::Value::integer(5),
@@ -127,13 +128,14 @@ fn compact_c4m_token(scope: MoqtScope) -> Vec<u8> {
         moqt,
     )]))
     .expect("クレームをエンコードできる");
-    format!(
-        "{}.{}.{}",
-        Base64UrlUnpadded::encode_string(&protected),
-        Base64UrlUnpadded::encode_string(&payload),
-        Base64UrlUnpadded::encode_string(&[0x00]),
-    )
-    .into_bytes()
+    let message = cbor::Value::Array(vec![
+        cbor::Value::ByteString(protected),
+        cbor::Value::Map(Vec::new()),
+        cbor::Value::ByteString(payload),
+        cbor::Value::ByteString(vec![0x00]),
+    ]);
+    cbor::encode(&cbor::Value::Tag(17, Box::new(message)))
+        .expect("COSE_Mac0 の CBOR をエンコードできる")
 }
 
 /// 送信経路のアクションを認可しない有効な C4M トークンでも選別せずに付与すること
@@ -148,7 +150,7 @@ fn compact_c4m_token(scope: MoqtScope) -> Vec<u8> {
 fn with_auth_parameters_attaches_c4m_token_outside_action_scope() {
     // 残る送信経路 (PUBLISH / PUBLISH_NAMESPACE / SUBSCRIBE / REQUEST_UPDATE) の
     // いずれも認可しないスコープ
-    let token_value = compact_c4m_token(MoqtScope::new([MoqtAction::Fetch]));
+    let token_value = cbor_c4m_token(MoqtScope::new([MoqtAction::Fetch]));
     let decoded = CatToken::decode_moqt_auth_token(MOQT_AUTH_TOKEN_TYPE_CAT, &token_value)
         .expect("テストフィクスチャはデコードできる C4M トークンであること");
     assert!(

@@ -842,6 +842,98 @@ fn header_type_errors() {
     );
 }
 
+/// `typ` と `content type` は tstr または uint だけを受理すること
+///
+/// RFC 9596 §2 は `typ` の構文を `content type` と同じにし、RFC 9052 §3.1 Table 3 は
+/// `content type` の値型を `tstr / uint` と定める。protected / unprotected の decode と
+/// encode の両方で不正型を拒否する。
+#[test]
+fn header_typ_and_content_type_accept_only_text_or_unsigned() {
+    // tstr と uint は受理し、ラウンドトリップでも値を保つ
+    for value in [Value::TextString(String::from("CAT")), Value::Unsigned(0)] {
+        let header =
+            Header::decode_protected(&Value::Map(vec![(Value::Unsigned(16), value.clone())]))
+                .expect("typ をデコードできる");
+        assert_eq!(header.typ, Some(value.clone()));
+        let encoded = header.encode().expect("typ をエンコードできる");
+        assert_eq!(
+            Header::decode_protected(&encoded).expect("再デコードできる"),
+            header
+        );
+
+        let header =
+            Header::decode_protected(&Value::Map(vec![(Value::Unsigned(3), value.clone())]))
+                .expect("content type をデコードできる");
+        assert_eq!(header.content_type, Some(value.clone()));
+        let encoded = header.encode().expect("content type をエンコードできる");
+        assert_eq!(
+            Header::decode_protected(&encoded).expect("再デコードできる"),
+            header
+        );
+    }
+
+    // tstr / uint 以外の型は protected / unprotected の decode と encode で拒否する
+    let invalid_values = [
+        Value::ByteString(vec![0x01]),
+        Value::integer(-1),
+        Value::Float(1.0),
+        Value::Bool(true),
+        Value::Null,
+        Value::Array(Vec::new()),
+        Value::Map(Vec::new()),
+        Value::Tag(1, Box::new(Value::Unsigned(0))),
+    ];
+    for value in invalid_values {
+        assert_eq!(
+            Header::decode_protected(&Value::Map(vec![(Value::Unsigned(16), value.clone(),)])),
+            Err(CoseError::UnexpectedType("typ")),
+            "typ の不正型を受理した: {value:?}"
+        );
+        assert_eq!(
+            Header::decode_unprotected(&Value::Map(vec![(Value::Unsigned(3), value.clone(),)])),
+            Err(CoseError::UnexpectedType("content type")),
+            "content type の不正型を受理した: {value:?}"
+        );
+        let header = Header {
+            typ: Some(value.clone()),
+            ..Header::default()
+        };
+        assert_eq!(
+            header.encode(),
+            Err(CoseError::UnexpectedType("typ")),
+            "typ の不正型をエンコードした: {value:?}"
+        );
+        let header = Header {
+            content_type: Some(value.clone()),
+            ..Header::default()
+        };
+        assert_eq!(
+            header.encode(),
+            Err(CoseError::UnexpectedType("content type")),
+            "content type の不正型をエンコードした: {value:?}"
+        );
+        // raw にラベルを置いた場合も同じ規則で拒否する
+        let header = Header {
+            raw: vec![(Value::Unsigned(16), value.clone())],
+            ..Header::default()
+        };
+        assert_eq!(
+            header.encode(),
+            Err(CoseError::UnexpectedType("typ")),
+            "raw の typ 不正型をエンコードした: {value:?}"
+        );
+        let header = Header {
+            raw: vec![(Value::Unsigned(3), value.clone())],
+            ..Header::default()
+        };
+        assert_eq!(
+            header.encode(),
+            Err(CoseError::UnexpectedType("content type")),
+            "raw の content type 不正型をエンコードした: {value:?}"
+        );
+    }
+}
+
 #[test]
 fn detached_payload_is_rejected() {
     let message = CoseMessage::Sign1(CoseSign1 {

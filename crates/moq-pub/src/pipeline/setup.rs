@@ -590,6 +590,11 @@ pub(super) struct PublisherLoopState {
     /// timeline は 1 Group の全 Object を単一の Subgroup (Subgroup ID 0) に載せるため、
     /// Group の間は開いたままにする。
     pub(super) current_sap_timeline_writer: Option<SubgroupWriter>,
+    /// SAP Type timeline の record 履歴
+    ///
+    /// Group 先頭 Object の independent timeline にアクセス可能な全 record を載せるため、
+    /// track ごとに保持する (draft-ietf-moq-cmsf-02 §3.8.3)。
+    pub(super) sap_timeline_records: SapTimelineRecords,
     /// LOCMAF の音声 track の in-group 参照状態 (`--input-cmaf-audio` を使わない場合は `None`)
     pub(super) locmaf_audio_group_state: Option<LocmafGroupState>,
     /// LOCMAF の音声 Group の境界を決める状態
@@ -780,6 +785,7 @@ impl PublisherLoopState {
             locmaf_group_state: locmaf_track_defaults.map(LocmafGroupState::new),
             current_audio_writer: None,
             current_sap_timeline_writer: None,
+            sap_timeline_records: SapTimelineRecords::new(),
             locmaf_audio_group_state: locmaf_audio_track_defaults.map(LocmafGroupState::new),
             locmaf_audio_grouping: LocmafAudioGrouping::new(),
             video_object_id: 0,
@@ -945,6 +951,7 @@ impl PublisherSetup {
             locmaf_group_state: &mut self.loop_state.locmaf_group_state,
             current_audio_writer: &mut self.loop_state.current_audio_writer,
             current_sap_timeline_writer: &mut self.loop_state.current_sap_timeline_writer,
+            sap_timeline_records: &mut self.loop_state.sap_timeline_records,
             locmaf_audio_group_state: &mut self.loop_state.locmaf_audio_group_state,
             locmaf_audio_grouping: &mut self.loop_state.locmaf_audio_grouping,
             video_object_id: &mut self.loop_state.video_object_id,

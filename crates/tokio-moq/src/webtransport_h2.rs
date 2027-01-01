@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use shiguredo_http2::settings::DEFAULT_INITIAL_WINDOW_SIZE;
 use shiguredo_http2::webtransport::stream::stream_id as wt_stream_id;
@@ -39,7 +40,8 @@ use crate::error::{Result, TransportError};
 use crate::quic::{StopSendingObserved, StopSendingReceiver};
 use crate::transport::PeerSessionClose;
 use crate::webtransport::{
-    WtSessionState, session_policy, update_session_state, wait_until_terminated,
+    MAX_BUFFERED_DATAGRAMS, MAX_BUFFERED_STREAMS, WT_BUFFERED_STREAM_REJECTED, WtSessionState,
+    session_policy, update_session_state, wait_until_terminated,
 };
 
 /// WebTransport over HTTP/2 の ALPN プロトコル識別子 (RFC 9113 §3.3)
@@ -55,6 +57,32 @@ const WEBTRANSPORT_PROTOCOL: &[u8] = b"webtransport";
 /// WT の capsule は capsule 境界と無関係に分割して送る
 /// (draft-ietf-webtrans-http2-16 §2 / RFC 9297 §3.1)。
 const WT_SEND_CHUNK_SIZE: usize = DEFAULT_INITIAL_WINDOW_SIZE as usize;
+
+/// 1 つの DATA フレームに収まる DATAGRAM capsule の payload の最大長
+///
+/// draft-ietf-webtrans-http2-16 §6.11 の DATAGRAM capsule は Type (0x00、1 バイト) +
+/// Length (可変長整数) + payload でエンコードされる。shiguredo_http2 には最大 datagram
+/// サイズの API が無く、HTTP/2 の仕様も datagram の最大サイズを定めないため、ピアの
+/// `SETTINGS_MAX_FRAME_SIZE` (RFC 9113 §6.5.2、最小 16384) を上限として、ヘッダーを
+/// 含めて 1 つの DATA フレームに収まる payload 長を保守的に返す。
+/// capsule は複数の DATA フレームに分割できるため、実際にはこれより大きくても送れる。
+fn max_datagram_payload_for_frame(max_frame_size: u32) -> Option<usize> {
+    let max_frame_size = u64::from(max_frame_size);
+    if max_frame_size < 2 {
+        return None;
+    }
+    let mut payload = max_frame_size;
+    loop {
+        let header = 1 + shiguredo_http2::webtransport::varint::encoded_len(payload) as u64;
+        if header + payload <= max_frame_size {
+            return usize::try_from(payload).ok();
+        }
+        if payload == 0 {
+            return None;
+        }
+        payload -= 1;
+    }
+}
 
 /// peer の SETTINGS を待つ上限 (ms)
 ///
@@ -390,6 +418,10 @@ impl WtH2Client {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (uni_tx, uni_rx) = mpsc::unbounded_channel();
         let (bi_tx, bi_rx) = mpsc::unbounded_channel();
+        // 受信チャネルへ積んだがアプリがまだ使い始めていないストリームの件数。
+        // チャネル自体は API の制約で unbounded のままにし、この件数で上限を判定する。
+        let uni_pending = Arc::new(AtomicUsize::new(0));
+        let bi_pending = Arc::new(AtomicUsize::new(0));
         // peer の STOP_SENDING を MOQT 層へ渡すチャネル。
         //
         // over HTTP/2 の WT_STOP_SENDING capsule はアプリケーションエラーコード
@@ -427,6 +459,9 @@ impl WtH2Client {
                 stop_sending_received: HashMap::new(),
                 stop_sending_tx,
                 session_consumed: 0,
+                dropped_datagrams: 0,
+                uni_pending,
+                bi_pending,
             };
             state.run().await;
         });
@@ -806,6 +841,74 @@ impl WtH2Session {
         rx.await.map_err(|_| TransportError::ConnectionClosed)?
     }
 
+    /// 送信可能な最大 datagram ペイロードサイズを返す
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.2: 「The application MUST be provided with the
+    /// maximum datagram size that it can send.」
+    /// HTTP/2 には datagram の最大サイズを定める仕様も shiguredo_http2 の API も無い。
+    /// driver がピアの `SETTINGS_MAX_FRAME_SIZE` から DATAGRAM capsule のヘッダー長を
+    /// 引いた値を返す。セッションが datagram を送れない状態の場合は `None`。
+    pub async fn max_datagram_size(&self) -> Option<usize> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx.send(Command::MaxDatagramSize { reply }).ok()?;
+        rx.await.ok()?
+    }
+
+    /// TLS keying material exporter で WebTransport セッション用の鍵素材を導出する
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.1 の「export keying material」と
+    /// draft-ietf-webtrans-http2-16 §5.3: 「If the application requests an exporter for a
+    /// given WebTransport session with a specified label and context, the resulting
+    /// exporter SHALL be a TLS exporter ... with the label set to "EXPORTER-WebTransport"
+    /// and the context set to the serialization of the "WebTransport Exporter Context"
+    /// struct」に対応する。
+    ///
+    /// label と context はそれぞれ 255 バイト以下、output は 0 バイトより長い必要がある。
+    /// driver が所有する TLS 接続で exporter を実行し、結果を output へ書き込む。
+    pub async fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        output: &mut [u8],
+    ) -> Result<()> {
+        if label.len() > 255 {
+            return Err(TransportError::InvalidState(format!(
+                "WebTransport exporter label length {} exceeds 255 bytes",
+                label.len()
+            )));
+        }
+        if context.len() > 255 {
+            return Err(TransportError::InvalidState(format!(
+                "WebTransport exporter context length {} exceeds 255 bytes",
+                context.len()
+            )));
+        }
+        if output.is_empty() {
+            return Err(TransportError::InvalidState(
+                "WebTransport exporter output length must not be zero".to_string(),
+            ));
+        }
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::ExportKeyingMaterial {
+                label: label.to_vec(),
+                context: context.to_vec(),
+                output_len: output.len(),
+                reply,
+            })
+            .map_err(|_| TransportError::ConnectionClosed)?;
+        let exported = rx.await.map_err(|_| TransportError::ConnectionClosed)??;
+        if exported.len() != output.len() {
+            return Err(TransportError::Internal(format!(
+                "TLS exporter returned {} bytes, expected {}",
+                exported.len(),
+                output.len()
+            )));
+        }
+        output.copy_from_slice(&exported);
+        Ok(())
+    }
+
     /// バッファリングされた datagram を取り出す (subscriber 側で使用)
     ///
     /// セッション終了後に呼ぶと `ConnectionClosed` を返し、MOQT 層の受信ループを
@@ -847,6 +950,42 @@ pub struct WtH2SendStream {
     stream_id: WtStreamId,
     cmd_tx: mpsc::UnboundedSender<Command>,
     session_state: watch::Receiver<WtSessionState>,
+    /// 受信チャネルへ積んでからアプリが使い始めるまでの件数を管理するガード
+    pending_guard: Option<Arc<PendingStreamGuard>>,
+}
+
+/// 受信チャネルへ積んだがアプリがまだ使い始めていないストリームの件数を管理するガード
+///
+/// H2 の uni_tx / bi_tx は API の都合で UnboundedSender のままにしている。tokio 1.54 の
+/// UnboundedSender にはチャネル内の件数を返す API が無く、UnboundedReceiver は
+/// take_uni_receiver / take_bi_receiver でアプリへ移るため driver は受信側の長さを観測できない。
+/// そこで driver がチャネルへ積いた時点で件数を増やし、アプリがストリームを使い始めたか
+/// drop した時点で減らし、この件数で防御的上限を判定する。
+struct PendingStreamGuard {
+    counter: Arc<AtomicUsize>,
+    released: AtomicBool,
+}
+
+impl PendingStreamGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Arc<Self> {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Arc::new(Self {
+            counter,
+            released: AtomicBool::new(false),
+        })
+    }
+
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for PendingStreamGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// WebTransport の Application Error Code が 32 ビットに収まるか検証する
@@ -864,6 +1003,13 @@ fn validate_wt_application_error_code(error_code: u64) -> Result<()> {
 }
 
 impl WtH2SendStream {
+    /// アプリがストリームを使い始めたことを記録する
+    fn release_pending(&mut self) {
+        if let Some(guard) = self.pending_guard.take() {
+            guard.release();
+        }
+    }
+
     /// データを送信する
     ///
     /// 返り値は driver が `WT_STREAM` capsule への変換を受理したことのみを表す。
@@ -876,6 +1022,7 @@ impl WtH2SendStream {
     /// [`TransportError::StreamReset`]、送信方向を既に閉じたストリームでは
     /// [`TransportError::StreamClosed`] を返す。
     pub async fn send(&mut self, data: &[u8]) -> Result<()> {
+        self.release_pending();
         let (reply, rx) = oneshot::channel();
         let cmd_tx = self.cmd_tx.clone();
         let stream_id = self.stream_id;
@@ -917,6 +1064,7 @@ impl WtH2SendStream {
     /// セッションの終端を観測しながら待つ。reply が既に完成している場合は reply の結果を
     /// 先に返す点も [`Self::send`] と同じである。
     pub async fn finish(&mut self) -> Result<()> {
+        self.release_pending();
         let (reply, rx) = oneshot::channel();
         let cmd_tx = self.cmd_tx.clone();
         let stream_id = self.stream_id;
@@ -952,11 +1100,13 @@ impl WtH2SendStream {
     /// Application Error Code は 32 ビット (`0x00000000-0xffffffff`) に限る
     /// (draft-ietf-webtrans-http2-16 §6.2)。超える値は [`TransportError::Internal`] を返す。
     ///
-    /// `reliable_size` が `Some` の場合は [`TransportError::Unsupported`] を返す。
-    /// `WT_RESET_STREAM` capsule は Reliable Size を運ばないため、RESET_STREAM_AT 相当は
-    /// この transport では実装しない。reply が既に完成している場合は reply の結果を
-    /// 先に返す点も [`Self::send`] と同じである。
+    /// `WT_RESET_STREAM` capsule は Reliable Size を運ぶ (draft-ietf-webtrans-http2-16 §6.2)。
+    /// ただし依存の shiguredo_http2 driver は Reliable Size を送信済みバイト数に固定して
+    /// 設定するため、本 API から任意の Reliable Size を指定できない。`reliable_size` が
+    /// `Some` の場合は [`TransportError::Unsupported`] を返す。reply が既に完成している場合は
+    /// reply の結果を先に返す点も [`Self::send`] と同じである。
     pub async fn reset(&mut self, error_code: u64, reliable_size: Option<u64>) -> Result<()> {
+        self.release_pending();
         validate_wt_application_error_code(error_code)?;
         if reliable_size.is_some() {
             return Err(TransportError::Unsupported(
@@ -1018,6 +1168,8 @@ pub struct WtH2RecvStream {
     cmd_tx: mpsc::UnboundedSender<Command>,
     data_rx: mpsc::UnboundedReceiver<StreamPacket>,
     session_state: watch::Receiver<WtSessionState>,
+    /// 受信チャネルへ積んでからアプリが使い始めるまでの件数を管理するガード
+    pending_guard: Option<Arc<PendingStreamGuard>>,
     /// 直近のデータに付いていた FIN をまだアプリへ返していない
     pending_fin: bool,
     /// FIN / reset を返し終えた終端 (以降は同じ値を返す)
@@ -1025,11 +1177,19 @@ pub struct WtH2RecvStream {
 }
 
 impl WtH2RecvStream {
+    /// アプリがストリームを使い始めたことを記録する
+    fn release_pending(&mut self) {
+        if let Some(guard) = self.pending_guard.take() {
+            guard.release();
+        }
+    }
+
     /// データまたは終端を 1 つ受信する
     ///
     /// セッション終了を観測した場合は受信を待たずに `ConnectionClosed` を返す
     /// (受信ループを永久に待たせない)。
     pub async fn recv_chunk(&mut self) -> Result<RecvChunk> {
+        self.release_pending();
         loop {
             if self.pending_fin {
                 self.pending_fin = false;
@@ -1089,6 +1249,7 @@ impl WtH2RecvStream {
     /// (draft-ietf-webtrans-http2-16 §6.3)。超える値は driver へ送らずに
     /// [`TransportError::Internal`] を返す。
     pub fn stop_sending(&mut self, error_code: u64) -> Result<()> {
+        self.release_pending();
         validate_wt_application_error_code(error_code)?;
         self.cmd_tx
             .send(Command::StopSending {
@@ -1145,6 +1306,21 @@ enum Command {
     SendDatagram {
         data: Vec<u8>,
         reply: oneshot::Sender<Result<()>>,
+    },
+    /// 送信可能な最大 datagram サイズを返す
+    MaxDatagramSize {
+        reply: oneshot::Sender<Option<usize>>,
+    },
+    /// TLS keying material exporter で WebTransport セッション用の鍵素材を導出する
+    ExportKeyingMaterial {
+        /// WebTransport の Application-Supplied Exporter Label
+        label: Vec<u8>,
+        /// WebTransport の Application-Supplied Exporter Context
+        context: Vec<u8>,
+        /// 出力する鍵素材の長さ (バイト)
+        output_len: usize,
+        /// 導出した鍵素材
+        reply: oneshot::Sender<Result<Vec<u8>>>,
     },
     /// セッションをクローズする
     Close {
@@ -1265,6 +1441,12 @@ struct DriverState {
     stop_sending_tx: mpsc::UnboundedSender<StopSendingObserved>,
     /// アプリが読み取ったか破棄したバイト数 (セッション全体)
     session_consumed: u64,
+    /// バッファ上限を超えて破棄した datagram の件数 (初回の破棄だけ warn に出す)
+    dropped_datagrams: u64,
+    /// 受信チャネルへ積んだがアプリがまだ使い始めていない単方向ストリームの件数
+    uni_pending: Arc<AtomicUsize>,
+    /// 受信チャネルへ積んだがアプリがまだ使い始めていない双方向ストリームの件数
+    bi_pending: Arc<AtomicUsize>,
 }
 
 /// 終端済みストリームへの操作に対するエラーを作る
@@ -1293,6 +1475,35 @@ fn next_recv_max(initial: u64, consumed: u64, current: u64) -> Option<u64> {
         Some(maximum)
     } else {
         None
+    }
+}
+
+/// CONNECT stream の clean な終了 (FIN) で peer close 情報が未設定なら既定値で記録する
+///
+/// draft-ietf-webtrans-http2-16 §3.4: 「A WebTransport session over HTTP/2 is terminated
+/// when either endpoint closes the stream associated with the CONNECT request that
+/// initiated the session.」§6.12: WT_CLOSE_SESSION は任意であり、送られない場合の
+/// Application Error Code と理由は既定値の 0 と空文字列である。
+/// ローカル起点の close (`ClosedLocally`) と接続エラー (`ConnectionFailed`) では記録しない。
+/// 既に WT_CLOSE_SESSION で記録済みの場合はそのコードと理由を保持し、上書きしない。
+fn record_clean_peer_close(
+    session_state: WtSessionState,
+    peer_close: &StdMutex<Option<PeerSessionClose>>,
+) {
+    if matches!(
+        session_state,
+        WtSessionState::ClosedLocally | WtSessionState::ConnectionFailed
+    ) {
+        return;
+    }
+    let mut guard = peer_close
+        .lock()
+        .expect("peer close info mutex must not be poisoned");
+    if guard.is_none() {
+        *guard = Some(PeerSessionClose {
+            code: 0,
+            reason: String::new(),
+        });
     }
 }
 
@@ -1354,7 +1565,7 @@ impl DriverState {
                     .wt_session
                     .open_uni_stream()
                     .map_err(TransportError::from)
-                    .map(|stream_id| self.create_send_stream(stream_id));
+                    .map(|stream_id| self.create_send_stream(stream_id, None));
                 let _ = reply.send(result);
                 true
             }
@@ -1364,7 +1575,7 @@ impl DriverState {
                     .open_bidi_stream()
                     .map_err(TransportError::from)
                     .map(|stream_id| {
-                        let (send, recv) = self.create_stream(stream_id, true);
+                        let (send, recv) = self.create_stream(stream_id, true, None);
                         (send.expect("bidirectional stream has a send part"), recv)
                     });
                 let _ = reply.send(result);
@@ -1494,6 +1705,20 @@ impl DriverState {
                 }
                 !failed
             }
+            Command::MaxDatagramSize { reply } => {
+                let _ = reply.send(self.max_datagram_size());
+                true
+            }
+            Command::ExportKeyingMaterial {
+                label,
+                context,
+                output_len,
+                reply,
+            } => {
+                let result = self.export_keying_material(&label, &context, output_len);
+                let _ = reply.send(result);
+                true
+            }
             Command::Close {
                 error_code,
                 reason,
@@ -1569,6 +1794,8 @@ impl DriverState {
                 if end_stream {
                     // CONNECT ストリームの終了はセッション終了である (§3.4)
                     tracing::info!("WebTransport session closed by peer: CONNECT stream ended");
+                    // WT_CLOSE_SESSION を伴わない clean な終了は既定の code 0 / 空理由で記録する (§6.12)
+                    record_clean_peer_close(*self.session_state.borrow(), &self.peer_close);
                     update_session_state(&self.session_state, WtSessionState::ClosedByPeer);
                     return Ok(false);
                 }
@@ -1589,6 +1816,8 @@ impl DriverState {
             }
             Event::StreamClosed { stream_id } if stream_id == self.connect_stream => {
                 tracing::info!("WebTransport session closed: CONNECT stream closed");
+                // CONNECT stream の clean な終了も peer close として記録する (§3.4 / §6.12)
+                record_clean_peer_close(*self.session_state.borrow(), &self.peer_close);
                 update_session_state(&self.session_state, WtSessionState::ClosedByPeer);
                 Ok(false)
             }
@@ -1640,7 +1869,35 @@ impl DriverState {
                 stream_id,
                 bidirectional,
             } => {
-                let (send, recv) = self.create_stream(stream_id, bidirectional);
+                let queued = if bidirectional {
+                    self.bi_pending.load(Ordering::Relaxed)
+                } else {
+                    self.uni_pending.load(Ordering::Relaxed)
+                };
+                if queued >= MAX_BUFFERED_STREAMS {
+                    // draft-ietf-webtrans-http2-16 には draft-ietf-webtrans-http3-17 §4.6 に
+                    // 相当する節が無く、WT_BUFFERED_STREAM_REJECTED の登録もない。ストリーム数は
+                    // §4.2 / §6.7 の WT_MAX_STREAMS で制限するのが本来の手段だが、アプリが
+                    // 受信しない間にチャネルへ無制限に積まないよう防御的上限を設け、H3 と同じ
+                    // 32 ビットの値を WT_STOP_SENDING / WT_RESET_STREAM で通知する。
+                    tracing::debug!(
+                        stream_id,
+                        queued,
+                        max_buffered_streams = MAX_BUFFERED_STREAMS,
+                        "Rejecting a WebTransport stream because the receive queue is full"
+                    );
+                    return Ok(self.reject_buffered_stream(stream_id, bidirectional).await);
+                }
+                let counter = if bidirectional {
+                    Arc::clone(&self.bi_pending)
+                } else {
+                    Arc::clone(&self.uni_pending)
+                };
+                let (send, recv) = self.create_stream(
+                    stream_id,
+                    bidirectional,
+                    Some(PendingStreamGuard::new(counter)),
+                );
                 if bidirectional {
                     let send = send.expect("bidirectional stream has a send part");
                     let _ = self.bi_tx.send((send, recv));
@@ -1723,10 +1980,29 @@ impl DriverState {
             }
             WtEvent::DatagramReceived { data } => {
                 if self.receive_datagrams {
-                    self.datagrams
-                        .lock()
-                        .expect("datagram buffer mutex must not be poisoned")
-                        .push_back(data);
+                    // draft-ietf-webtrans-http3-17 §4.6 の上限に合わせて防御的に制限する。
+                    // HTTP/2 では §5.1 / §6.11 がバッファできない datagram の破棄を許す。
+                    let dropped = {
+                        let mut datagrams = self
+                            .datagrams
+                            .lock()
+                            .expect("datagram buffer mutex must not be poisoned");
+                        if datagrams.len() < MAX_BUFFERED_DATAGRAMS {
+                            datagrams.push_back(data);
+                            false
+                        } else {
+                            true
+                        }
+                    };
+                    if dropped {
+                        if self.dropped_datagrams == 0 {
+                            tracing::warn!(
+                                max_buffered_datagrams = MAX_BUFFERED_DATAGRAMS,
+                                "Dropping received WebTransport datagrams because the buffer is full"
+                            );
+                        }
+                        self.dropped_datagrams += 1;
+                    }
                 }
                 Ok(true)
             }
@@ -1745,14 +2021,23 @@ impl DriverState {
                 // この capsule を受信したらセッションを終了することを定めるため、この経路は
                 // peer 起点である (自側の close は `WtSession::close` が送るのみで、
                 // このイベントを発行しない)。
-                *self
-                    .peer_close
-                    .lock()
-                    .expect("peer close info mutex must not be poisoned") =
-                    Some(PeerSessionClose {
-                        code: u64::from(error_code),
-                        reason,
-                    });
+                // 自側の close 起点では peer close を記録しない。既に clean な終了などで
+                // 記録済みの場合も、そのコードと理由を保持して上書きしない。
+                if !matches!(
+                    *self.session_state.borrow(),
+                    WtSessionState::ClosedLocally | WtSessionState::ConnectionFailed
+                ) {
+                    let mut guard = self
+                        .peer_close
+                        .lock()
+                        .expect("peer close info mutex must not be poisoned");
+                    if guard.is_none() {
+                        *guard = Some(PeerSessionClose {
+                            code: u64::from(error_code),
+                            reason,
+                        });
+                    }
+                }
                 update_session_state(&self.session_state, WtSessionState::ClosedByPeer);
                 let _ = self
                     .io
@@ -1773,20 +2058,23 @@ impl DriverState {
         &mut self,
         stream_id: WtStreamId,
         bidirectional: bool,
+        pending_guard: Option<Arc<PendingStreamGuard>>,
     ) -> (Option<WtH2SendStream>, WtH2RecvStream) {
         let (tx, rx) = mpsc::unbounded_channel();
         self.streams
             .insert(stream_id, StreamState { tx, consumed: 0 });
+        let recv_guard = pending_guard.as_ref().map(Arc::clone);
         let recv = WtH2RecvStream {
             stream_id,
             cmd_tx: self.cmd_tx.clone(),
             data_rx: rx,
             session_state: self.session_state.subscribe(),
+            pending_guard: recv_guard,
             pending_fin: false,
             terminal: None,
         };
         let send = if bidirectional {
-            Some(self.create_send_stream(stream_id))
+            Some(self.create_send_stream(stream_id, pending_guard))
         } else {
             None
         };
@@ -1794,11 +2082,16 @@ impl DriverState {
     }
 
     /// 送信ストリームのハンドルを作る
-    fn create_send_stream(&self, stream_id: WtStreamId) -> WtH2SendStream {
+    fn create_send_stream(
+        &self,
+        stream_id: WtStreamId,
+        pending_guard: Option<Arc<PendingStreamGuard>>,
+    ) -> WtH2SendStream {
         WtH2SendStream {
             stream_id,
             cmd_tx: self.cmd_tx.clone(),
             session_state: self.session_state.subscribe(),
+            pending_guard,
         }
     }
 
@@ -1998,6 +2291,31 @@ impl DriverState {
         true
     }
 
+    /// バッファ上限を超えたストリームを WT_BUFFERED_STREAM_REJECTED で拒否する
+    ///
+    /// draft-ietf-webtrans-http2-16 には draft-ietf-webtrans-http3-17 §4.6 に相当する
+    /// バッファ上限の MUST も WT_BUFFERED_STREAM_REJECTED の登録も無い。ストリーム数は
+    /// §4.2 / §6.7 の WT_MAX_STREAMS で制限する。ここではアプリが受信しない間に
+    /// チャネルへ無制限に積まないための防御的上限として、H3 と同じ 32 ビットの値を
+    /// §6.3 の WT_STOP_SENDING と §6.2 の WT_RESET_STREAM で通知する。
+    async fn reject_buffered_stream(&mut self, stream_id: WtStreamId, bidirectional: bool) -> bool {
+        let error_code = WT_BUFFERED_STREAM_REJECTED;
+        match self.wt_session.stop_sending(stream_id, error_code) {
+            Ok(()) => {
+                self.stop_sending_sent.insert(stream_id);
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "Failed to send WT_STOP_SENDING for rejected stream {stream_id}: {e}"
+                );
+            }
+        }
+        if bidirectional && let Err(e) = self.wt_session.reset_stream(stream_id, error_code) {
+            tracing::debug!("Failed to send WT_RESET_STREAM for rejected stream {stream_id}: {e}");
+        }
+        self.pump_and_flush().await
+    }
+
     /// WT のセッションエラーでセッションを中断する
     ///
     /// draft-ietf-webtrans-http2-16 §3.4 / §11.3: セッションエラーは CONNECT ストリームの
@@ -2010,6 +2328,56 @@ impl DriverState {
         }
         update_session_state(&self.session_state, WtSessionState::ConnectionFailed);
         TransportError::from(error)
+    }
+
+    /// 送信可能な最大 datagram サイズ (MOQT メッセージ全体の長さ) を返す
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.2 の「get maximum datagram size」に対応する。
+    /// HTTP/2 には datagram の最大サイズを定める仕様が無いため、ピアの
+    /// `SETTINGS_MAX_FRAME_SIZE` から DATAGRAM capsule のヘッダー長を引いた値を返す。
+    /// セッションが datagram を送れない状態 (終了・drain) の場合は `None`。
+    fn max_datagram_size(&self) -> Option<usize> {
+        if session_policy(*self.session_state.borrow()).reject_datagrams {
+            return None;
+        }
+        max_datagram_payload_for_frame(self.io.remote_settings().max_frame_size().get())
+    }
+
+    /// TLS keying material exporter で WebTransport セッション用の鍵素材を導出する
+    ///
+    /// draft-ietf-webtrans-http2-16 §5.3 のとおり、ラベルは `EXPORTER-WebTransport`、
+    /// コンテキストは CONNECT stream ID (Session ID) とアプリの label / context を
+    /// シリアライズした WebTransport Exporter Context にする。TLS 接続は driver が
+    /// 所有する `tokio_rustls::client::TlsStream` から rustls の公開 API で参照する。
+    fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        output_len: usize,
+    ) -> Result<Vec<u8>> {
+        if output_len == 0 {
+            return Err(TransportError::InvalidState(
+                "TLS exporter output length must not be zero".to_string(),
+            ));
+        }
+        let session_id = u64::from(self.connect_stream.as_u32());
+        let exporter_context = shiguredo_http2::webtransport::exporter::serialize_exporter_context(
+            session_id, label, context,
+        )?;
+        let mut output = vec![0u8; output_len];
+        self.io
+            .stream
+            .get_ref()
+            .1
+            .export_keying_material(
+                &mut output[..],
+                b"EXPORTER-WebTransport",
+                Some(&exporter_context),
+            )
+            .map_err(|e| {
+                TransportError::Internal(format!("TLS keying material exporter failed: {e}"))
+            })?;
+        Ok(output)
     }
 }
 

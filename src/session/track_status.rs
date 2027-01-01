@@ -233,7 +233,12 @@ impl Session {
     /// draft-ietf-moq-transport-23 §9.19.22 (INCLUDE_PROPERTIES Parameter): "If
     /// INCLUDE_PROPERTIES is 0, the Track Properties are still present in the message, but
     /// they SHOULD be empty." 空化は `Session::send_subscribe_ok` と同じく entry に保持した
-    /// 値で判断する。
+    /// 値で判断する。ただし draft-ietf-moq-msf-02 §12.1.1 (MSF_COMPRESSION Track Property) は
+    /// "publishers MUST include the MSF_COMPRESSION track property in the PUBLISH message
+    /// (publisher-initiated flow) or SUBSCRIBE_OK or FETCH_OK" と定め、TRACK_STATUS_OK は
+    /// §9.12 が SUBSCRIBE_OK と同じ Track Properties を返すと定めるため、SUBSCRIBE_OK と
+    /// 同じく MSF_COMPRESSION と IMMUTABLE_PROPERTIES を残し、他の Track Property だけを
+    /// 空化する ([crate::session::compression::retain_msf_compression])。
     ///
     /// 応答は 1 回だけであり、応答済みの entry への再送は `SESSION_PROTOCOL_VIOLATION` を
     /// 返す。呼び出し元 (`Session::send_request_ok`) が `fin: true` で bidi stream を閉じる。
@@ -310,11 +315,23 @@ impl Session {
             expires_ms: None,
         });
         self.clear_control_message_deadline(request_id);
-        Ok(if include_properties == Some(0) {
-            TrackProperties::new()
+        // draft-ietf-moq-transport-23 §9.19.22 (INCLUDE_PROPERTIES Parameter) の空化は SHOULD、
+        // draft-ietf-moq-msf-02 §12.1.1 (MSF_COMPRESSION Track Property) の "publishers MUST
+        // include the MSF_COMPRESSION track property in the PUBLISH message (publisher-initiated
+        // flow) or SUBSCRIBE_OK or FETCH_OK" は MUST であるため、MSF の MUST を優先する。
+        // TRACK_STATUS_OK は §9.12 が SUBSCRIBE_OK と同じ Track Properties を返すと定めるため、
+        // SUBSCRIBE_OK / PUBLISH / FETCH_OK と同じ retain_msf_compression で MSF_COMPRESSION と
+        // IMMUTABLE_PROPERTIES だけを残す。
+        // なお TRACK_STATUS は subscription state を作らず Object も送らないため、
+        // record_local_msf_compression は呼ばない (送信 Object のある subscription / fetch だけが
+        // Track Property と Object Property の併用検出の対象であり、ここで記録すると
+        // forget_track_status では消されない状態が残る)。
+        let track_properties = if include_properties == Some(0) {
+            crate::session::compression::retain_msf_compression(&track_properties)
         } else {
             track_properties
-        })
+        };
+        Ok(track_properties)
     }
 
     /// 受信した TRACK_STATUS への REQUEST_ERROR 送信時の状態遷移

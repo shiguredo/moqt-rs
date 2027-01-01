@@ -1059,7 +1059,8 @@ pub(super) async fn handle_subgroup_sap_timeline_stream(
                 .sap_timeline_state
                 .lock()
                 .expect("SAP timeline state lock must not be poisoned");
-            let outcome = state.apply_object(location, &payload);
+            let outcome =
+                state.apply_object(location, &payload, object.properties_bytes.as_deref());
             (outcome, state.records().len())
         };
         match outcome {

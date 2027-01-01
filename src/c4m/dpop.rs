@@ -32,7 +32,7 @@ use super::base64url;
 use super::cat::{
     CLAIM_CONFIRMATION, CLAIM_CWT_ID, CLAIM_ISSUED_AT, CONFIRMATION_COSE_KEY, CatClaims, CatError,
     CatReplay, CatToken, ClaimValidationOptions, Confirmation, ConfirmationKey3Interpretation,
-    VerifyOptions,
+    VerifyOptions, validate_confirmation_key_representations,
 };
 use super::cbor::{self, CborError, Value};
 use super::cose::{Algorithm, CoseEncodingOptions, CoseError, CoseMessage, CoseSign1, Header};
@@ -530,18 +530,36 @@ impl DpopProof {
     ///
     /// kid から検証鍵を解決して PoP を検証することはこのライブラリでは行わない。
     /// 利用側が [`Confirmation::kid`] で kid を取り出して鍵を解決すること。
+    ///
+    /// `cnf` が単一の proof-of-possession 鍵だけを表さない場合 (例えば `COSE_Key` (1) や
+    /// `Encrypted_COSE_Key` (2) を他の鍵表現と併存させる場合) は RFC 8747 §3.1 に従って
+    /// [`DpopError::Cat`] で拒否する。`ckt` (5) が併存する場合は、同じ proof 鍵の
+    /// COSE Key Thumbprint とも一致することを要求する。
     pub fn verify_key_binding(
         &self,
         crypto: &dyn CoseCrypto,
         confirmation: &Confirmation,
         interpretation: ConfirmationKey3Interpretation,
     ) -> Result<(), DpopError> {
+        confirmation
+            .validate_single_proof_of_possession_key()
+            .map_err(DpopError::Cat)?;
         let thumbprint = self.header.jwk.thumbprint_sha256(crypto)?;
         let expected = confirmation
             .jkt_with(interpretation)
             .ok_or(DpopError::MissingThumbprint)?;
         if expected != thumbprint.as_slice() {
             return Err(DpopError::KeyBindingMismatch);
+        }
+        // ckt (5) が併存する場合は、同じ proof 鍵の COSE Key Thumbprint とも一致する
+        // ことを要求する。RFC 8747 §3.1 の単一鍵要件を満たすため、jkt だけでなく ckt も
+        // 照合する
+        if let Some(expected_ckt) = confirmation.ckt() {
+            let key = self.header.jwk.to_cose_key()?;
+            let actual_ckt = key.cose_key_thumbprint_sha256(crypto)?;
+            if actual_ckt.as_slice() != expected_ckt {
+                return Err(DpopError::KeyBindingMismatch);
+            }
         }
         Ok(())
     }
@@ -1120,6 +1138,10 @@ pub struct CwtAuthorizationContext {
     /// `track` (Track Name を表す)
     pub track_name: Option<Vec<u8>>,
     /// 解釈しなかった actx のメンバー
+    ///
+    /// draft-ietf-moq-c4m-02 §4.2 の `moqt-actx` は閉じた CDDL map であり、未知の
+    /// メンバーは decode / encode で拒否する。このフィールドは互換性のために残して
+    /// おり、通常は空である。非空のまま encode するとエラーになる。
     pub raw: Vec<(Value, Value)>,
 }
 
@@ -1510,9 +1532,13 @@ impl CwtDpopProof {
     /// ため、併存する method は同じ鍵を指さなければならない。
     ///
     /// `cnf` に `ckt` も `jkt` も無い場合は [`DpopError::MissingThumbprint`] を返す。
-    /// この API が解釈しない method (COSE_Key (1) と未知の method) は RFC 8747 §3.1 に
-    /// 従って無視し、認可の根拠には使わない。draft-ietf-moq-c4m-01 のベクタが `jkt` に
-    /// 使う key 3 は IANA のレジストリでは `kid` であり、この API では解釈しない。
+    /// `cnf` が `COSE_Key` (1) や `Encrypted_COSE_Key` (2) を他の鍵表現と併存させる場合は
+    /// RFC 8747 §3.1 の単一 proof-of-possession 鍵要件を満たさないため
+    /// [`DpopError::Cat`] で拒否する。`COSE_Key` (1) / `Encrypted_COSE_Key` (2) だけの
+    /// `cnf` は `ckt` / `jkt` による照合ができないため [`DpopError::MissingThumbprint`] を
+    /// 返す。未知の confirmation method は RFC 8747 §3.1 に従って無視し、認可の根拠には
+    /// 使わない。draft-ietf-moq-c4m-01 のベクタが `jkt` に使う key 3 は IANA の
+    /// レジストリでは `kid` であり、この API では解釈しない。
     ///
     /// proof の署名検証 ([`CwtDpopProof::verify_signature`]) は行わない。呼び出し側が
     /// 両方を検証すること。
@@ -1521,6 +1547,9 @@ impl CwtDpopProof {
         crypto: &dyn CoseCrypto,
         confirmation: &Confirmation,
     ) -> Result<(), DpopError> {
+        confirmation
+            .validate_single_proof_of_possession_key()
+            .map_err(DpopError::Cat)?;
         let expected_ckt = confirmation.ckt();
         let expected_jkt = confirmation.jwk_thumbprint.as_deref();
         // 既知の confirmation method が無い cnf は、どの鍵とも照合できないため拒否する
@@ -1758,7 +1787,7 @@ impl CwtDpopProof {
 /// `TBD_ATH` のままであり、IANA の割当も未確定である。正式な label を捏造しない
 /// ため、発行・解析・検証のすべてで同じ label 設定を呼び出し側から受け取る。
 ///
-/// `actx` と `ath` が同じ値、またはいずれかが CWT の登録済み claim key (1〜8) と
+/// `actx` と `ath` が同じ値、またはいずれかが CWT の予約・登録済み claim key (0〜8) と
 /// 衝突する設定は [`CwtDpopProofCodec::new`] が拒否する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CwtDpopProofCodec {
@@ -1770,15 +1799,17 @@ impl CwtDpopProofCodec {
     /// claim label を指定してコーデックを作る
     ///
     /// `actx_label` と `ath_label` が同じ場合、またはいずれかが CWT の登録済み claim
-    /// key (1〜8) と衝突する場合はエラーを返す。
+    /// key (1〜8) と予約された claim key (0) に衝突する場合はエラーを返す。
+    /// RFC 8392 §9.1.2 は key 0 を予約し、C4M draft-02 付録 A.6 は 0 を有効な
+    /// claim key としない。
     pub fn new(actx_label: i64, ath_label: i64) -> Result<Self, DpopError> {
         if actx_label == ath_label {
             return Err(DpopError::ClaimLabelConflict);
         }
-        if (1..=8).contains(&actx_label) {
+        if (0..=8).contains(&actx_label) {
             return Err(DpopError::ReservedClaimLabel("actx"));
         }
-        if (1..=8).contains(&ath_label) {
+        if (0..=8).contains(&ath_label) {
             return Err(DpopError::ReservedClaimLabel("ath"));
         }
         Ok(Self {
@@ -1956,8 +1987,9 @@ impl CwtDpopProofCodec {
     /// クレームを CBOR のマップへエンコードする
     ///
     /// `raw` に必須クレームの label を置いた場合は [`DpopError::DuplicateClaim`] を
-    /// 返す。`raw` 同士の重複ラベルは、CBOR へのエンコード時に
-    /// [`CborError::DuplicateMapKey`] として拒否される。
+    /// 返す。`raw` に予約された claim key 0 を置いた場合は
+    /// [`DpopError::ReservedClaimKey`] を返す。`raw` 同士の重複ラベルは、
+    /// CBOR へのエンコード時に [`CborError::DuplicateMapKey`] として拒否される。
     pub fn encode_claims(&self, claims: &CwtDpopProofClaims) -> Result<Value, DpopError> {
         let mut entries = vec![
             (
@@ -1970,24 +2002,21 @@ impl CwtDpopProofCodec {
             ),
             (
                 Value::integer(self.actx_label),
-                encode_cwt_authorization_context(&claims.authorization_context),
+                encode_cwt_authorization_context(&claims.authorization_context)?,
             ),
             (
                 Value::integer(self.ath_label),
                 Value::ByteString(claims.access_token_hash.clone()),
             ),
         ];
-        for (key, _) in &claims.authorization_context.raw {
-            if let Some(label) = key.as_int()
-                && (ACTX_TYPE..=ACTX_TRACK_NAME).contains(&label)
-            {
-                return Err(DpopError::DuplicateClaim(label));
-            }
-        }
         for (key, value) in &claims.raw {
             // RFC 8392 §3: Claim Key は整数またはテキスト文字列である
             if key.as_int().is_none() && !matches!(key, Value::TextString(_)) {
                 return Err(DpopError::UnexpectedType("claim key"));
+            }
+            // RFC 8392 §9.1.2: 0 は予約された claim key であり、発行してはならない
+            if key.as_int() == Some(0) {
+                return Err(DpopError::ReservedClaimKey(0));
             }
             if let Some(label) = key.as_int()
                 && (label == CLAIM_ISSUED_AT
@@ -2006,6 +2035,8 @@ impl CwtDpopProofCodec {
     ///
     /// `cti` / `iat` / `actx` / `ath` を必須とし、型違反と重複を拒否する。これら
     /// 以外のクレームは値の型を問わず `raw` に保持する (RFC 8392 §3)。
+    /// ただし RFC 8392 §9.1.2 で予約された claim key 0 は
+    /// [`DpopError::ReservedClaimKey`] で拒否する。
     /// 必須クレームの代替にはしない。整数でもテキストでもない claim key は
     /// [`DpopError::UnexpectedType`] で拒否する。
     pub fn decode_claims(&self, value: &Value) -> Result<CwtDpopProofClaims, DpopError> {
@@ -2046,6 +2077,9 @@ impl CwtDpopProofCodec {
                 return Err(DpopError::UnexpectedType("claim key"));
             };
             match label {
+                // RFC 8392 §9.1.2: "Claim Name: (RESERVED) ... This registration reserves
+                // the key value 0." C4M draft-02 付録 A.6 も 0 を有効な claim key としない
+                0 => return Err(DpopError::ReservedClaimKey(0)),
                 CLAIM_CWT_ID => {
                     cti = Some(
                         entry
@@ -2083,15 +2117,15 @@ impl CwtDpopProofCodec {
 
 /// CWT 形式の actx をデコードする
 ///
-/// `type` と `action` を必須とし、`namespace` と `track` を任意とする。解釈しない
-/// メンバーは raw に保持する。
+/// `type` と `action` を必須とし、`namespace` と `track` を任意とする。
+/// draft-ietf-moq-c4m-02 §4.2 の `moqt-actx` は閉じた CDDL map であるため、
+/// 未知のメンバーは [`DpopError::UnknownActxMember`] で拒否する。
 fn decode_cwt_authorization_context(value: &Value) -> Result<CwtAuthorizationContext, DpopError> {
     let entries = value.as_map().ok_or(DpopError::UnexpectedType("actx"))?;
     let mut context_type = None;
     let mut action = None;
     let mut namespace = None;
     let mut track_name = None;
-    let mut raw = Vec::new();
     // actx の整数ラベルは数が少ないが、手組みの map でも二次関数的にならないよう
     // ソートして隣接比較する
     let mut labels: Vec<i64> = entries.iter().filter_map(|(key, _)| key.as_int()).collect();
@@ -2101,8 +2135,7 @@ fn decode_cwt_authorization_context(value: &Value) -> Result<CwtAuthorizationCon
     }
     for (key, entry) in entries {
         let Some(label) = key.as_int() else {
-            raw.push((key.clone(), entry.clone()));
-            continue;
+            return Err(DpopError::UnexpectedType("actx member"));
         };
         match label {
             ACTX_TYPE => {
@@ -2142,7 +2175,7 @@ fn decode_cwt_authorization_context(value: &Value) -> Result<CwtAuthorizationCon
                         .to_vec(),
                 );
             }
-            _ => raw.push((key.clone(), entry.clone())),
+            _ => return Err(DpopError::UnknownActxMember(label)),
         }
     }
     Ok(CwtAuthorizationContext {
@@ -2150,12 +2183,25 @@ fn decode_cwt_authorization_context(value: &Value) -> Result<CwtAuthorizationCon
         action: action.ok_or(DpopError::MissingClaim("actx.action"))?,
         namespace,
         track_name,
-        raw,
+        raw: Vec::new(),
     })
 }
 
 /// CWT 形式の actx をエンコードする
-fn encode_cwt_authorization_context(context: &CwtAuthorizationContext) -> Value {
+///
+/// draft-ietf-moq-c4m-02 §4.2 の `moqt-actx` は閉じた CDDL map であるため、
+/// 未知のメンバーを含む `raw` は [`DpopError::UnknownActxMember`] で拒否する。
+/// 既知ラベルを `raw` に置いた場合は重複として [`DpopError::DuplicateClaim`] を返す。
+fn encode_cwt_authorization_context(context: &CwtAuthorizationContext) -> Result<Value, DpopError> {
+    if let Some((key, _)) = context.raw.first() {
+        return Err(match key.as_int() {
+            Some(label) if (ACTX_TYPE..=ACTX_TRACK_NAME).contains(&label) => {
+                DpopError::DuplicateClaim(label)
+            }
+            Some(label) => DpopError::UnknownActxMember(label),
+            None => DpopError::UnexpectedType("actx member"),
+        });
+    }
     let mut entries = vec![
         (
             Value::integer(ACTX_TYPE),
@@ -2180,15 +2226,14 @@ fn encode_cwt_authorization_context(context: &CwtAuthorizationContext) -> Value 
             Value::ByteString(track_name.clone()),
         ));
     }
-    entries.extend(context.raw.iter().cloned());
-    Value::Map(entries)
+    Ok(Value::Map(entries))
 }
 
 /// `kccs` の `cnf` から確認用の公開鍵を取り出す
 ///
-/// `kccs` は CWT Claims Set であるため、`cnf` 以外のクレームは無視する。`cnf` の
-/// 中で `COSE_Key` (1) 以外の confirmation method も、RFC 8747 §3.1 の「理解しない
-/// confirmation method は無視する」に従って無視する。
+/// `kccs` は CWT Claims Set であるため、`cnf` 以外のクレームは無視する。`cnf` が
+/// 単一の proof-of-possession 鍵だけを表さない場合は RFC 8747 §3.1 に従って
+/// [`DpopError::Cat`] で拒否する。未知の confirmation method は無視する。
 fn decode_kccs_confirmation_key(
     kccs: &Value,
     expected_algorithm: Algorithm,
@@ -2200,6 +2245,7 @@ fn decode_kccs_confirmation_key(
         .map(|(_, value)| value)
         .ok_or(DpopError::MissingKccsConfirmation)?;
     let cnf_entries = cnf.as_map().ok_or(DpopError::UnexpectedType("cnf"))?;
+    validate_confirmation_key_representations(cnf_entries).map_err(DpopError::Cat)?;
     let key = cnf_entries
         .iter()
         .find(|(key, _)| key.as_int() == Some(CONFIRMATION_COSE_KEY))
@@ -2227,6 +2273,8 @@ pub enum DpopError {
     MissingClaim(&'static str),
     /// メンバーの型が期待と異なる
     UnexpectedType(&'static str),
+    /// `actx` に未知のメンバーがある (draft-ietf-moq-c4m-02 §4.2)
+    UnknownActxMember(i64),
     /// メンバー名が重複している
     DuplicateMember(String),
     /// CWT 形式の proof のクレームラベルが重複している
@@ -2277,8 +2325,10 @@ pub enum DpopError {
     ReplayCacheRequired,
     /// `actx` と `ath` の claim label が同じ
     ClaimLabelConflict,
-    /// `actx` / `ath` に登録済みの CWT claim key (1〜8) を指定した
+    /// `actx` / `ath` に予約・登録済みの CWT claim key (0〜8) を指定した
     ReservedClaimLabel(&'static str),
+    /// RFC 8392 §9.1.2 で予約された claim key が使われている
+    ReservedClaimKey(i64),
     /// CAT のエラー
     Cat(CatError),
     /// 要求 action に必要な target が要求に無い
@@ -2316,6 +2366,9 @@ impl fmt::Display for DpopError {
             Self::MissingHeader(name) => write!(f, "DPoP header member is missing: {name}"),
             Self::MissingClaim(name) => write!(f, "DPoP proof claim is missing: {name}"),
             Self::UnexpectedType(name) => write!(f, "unexpected DPoP member type: {name}"),
+            Self::UnknownActxMember(label) => {
+                write!(f, "unknown DPoP actx member: {label}")
+            }
             Self::DuplicateMember(name) => write!(f, "duplicate DPoP member: {name}"),
             Self::DuplicateClaim(label) => write!(f, "duplicate DPoP claim label: {label}"),
             Self::NonFiniteNumber(name) => write!(f, "{name} must be finite"),
@@ -2362,9 +2415,10 @@ impl fmt::Display for DpopError {
             Self::ReservedClaimLabel(name) => {
                 write!(
                     f,
-                    "{name} claim label must not be a registered CWT claim key"
+                    "{name} claim label must not be a reserved or registered CWT claim key"
                 )
             }
+            Self::ReservedClaimKey(key) => write!(f, "claim key {key} is reserved"),
             Self::Cat(error) => write!(f, "CAT error: {error}"),
             Self::MissingRequestTarget(name) => {
                 write!(f, "the request is missing the target: {name}")

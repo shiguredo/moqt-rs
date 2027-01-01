@@ -29,7 +29,7 @@ use shiguredo_moqt::c4m::cat::{CAT_CONTENT_TYPE, CatTokenBuilder, VerifyOptions}
 #[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::crypto::aws_lc_rs::AwsLcRsCrypto;
 #[cfg(feature = "aws-lc-rs")]
-use shiguredo_moqt::c4m::crypto::{CoseKey, CryptoError, EcCurve};
+use shiguredo_moqt::c4m::crypto::{CoseCrypto, CoseKey, CryptoError, EcCurve};
 
 /// 公式ベクタの payload は claims の CBOR なのでデコードして `CatClaims` にする
 fn decode_claims(payload_cbor_hex: &str) -> CatClaims {
@@ -781,9 +781,13 @@ fn subscribe_tracks_is_authorized_by_auxiliary_fixture() {
     );
 }
 
-/// A.6 の Composite claim を raw claim として保持し、認可には使わない
+/// A.6 の Composite claim は予約された claim key 0 を使うため、検証側は解析を拒否する
+///
+/// C4M draft-02 付録 A.6 は「0 is not a valid claim key, so a verifier fails to parse
+/// these claims.」と定める。公式の COSE 構造と payload のバイト列は保持し、
+/// `CatToken::decode` が `ReservedClaimKey(0)` で拒否することを固定する。
 #[test]
-fn composite_vectors_are_kept_as_raw_claims() {
+fn composite_vectors_are_rejected_as_reserved_claim_key() {
     for vector in DRAFT_02_COMPOSITE_VECTORS {
         // すべての Composite claim の key は暫定の 0 である
         assert_eq!(vector.claim_key, 0, "ベクタ {}", vector.id);
@@ -798,27 +802,16 @@ fn composite_vectors_are_kept_as_raw_claims() {
             vector.id
         );
 
-        let token = CatToken::decode(&decode_hex(vector.cose_hex))
-            .unwrap_or_else(|error| panic!("ベクタ {} のデコードに失敗した: {error}", vector.id));
-        assert_eq!(token.format(), TokenFormat::CoseMac0, "{}", vector.id);
+        // 公式の COSE 構造と payload のバイト列はベクタのまま保持されている
+        let bytes = decode_hex(vector.cose_hex);
+        let message = CoseMessage::decode(&bytes).expect("COSE メッセージをデコードできる");
+        let CoseMessage::Mac0(mac0) = &message else {
+            panic!("ベクタ {} は COSE_Mac0 である", vector.id);
+        };
         assert_eq!(
-            encode_hex(token.payload()),
+            encode_hex(mac0.payload.as_deref().expect("payload がある")),
             vector.payload_cbor_hex,
             "ベクタ {} の claims",
-            vector.id
-        );
-
-        // Composite claim (key 0) は raw に保持される。型付きクレームの再エンコードは
-        // キー順が変わるため、公式バイト列との一致は payload の比較で確認する
-        assert_eq!(
-            token
-                .claims()
-                .raw
-                .iter()
-                .filter(|(key, _)| key.as_int() == Some(0))
-                .count(),
-            1,
-            "ベクタ {} の Composite claim が raw に残る",
             vector.id
         );
         // cose_b64 は cose_hex のパディング無し base64url である
@@ -826,70 +819,43 @@ fn composite_vectors_are_kept_as_raw_claims() {
             Base64UrlUnpadded::decode_vec(vector.cose_b64)
                 .expect("cose_b64 をデコードできる")
                 .as_slice(),
-            decode_hex(vector.cose_hex).as_slice(),
+            bytes.as_slice(),
             "ベクタ {} の cose_b64",
             vector.id
         );
-        let from_b64 = CatToken::decode(vector.cose_b64.as_bytes())
-            .unwrap_or_else(|error| panic!("ベクタ {} の b64 デコード失敗: {error}", vector.id));
-        assert_eq!(
-            encode_hex(from_b64.payload()),
-            vector.payload_cbor_hex,
-            "ベクタ {} の b64 経由の claims",
-            vector.id
-        );
 
-        let claims = token.claims();
-        // key 0 は既知の claim key ではないため、raw にだけ保持する
-        assert!(
-            claims.moqt.is_none(),
-            "ベクタ {} に型付き moqt は無い",
-            vector.id
-        );
-        assert_eq!(claims.raw.len(), 1, "ベクタ {} の raw claim", vector.id);
-        assert_eq!(claims.raw[0].0, Value::integer(vector.claim_key));
-        let Value::Array(items) = &claims.raw[0].1 else {
-            panic!("ベクタ {} の Composite claim が配列ではない", vector.id);
-        };
-        let expected_count = if vector.operator == "NOR" { 1 } else { 2 };
-        assert_eq!(
-            items.len(),
-            expected_count,
-            "ベクタ {} の Composite claim の要素数",
-            vector.id
-        );
-        // raw に保持した値が公式 payload の key 0 の値と一致する
+        // 公式 payload には予約キー 0 が含まれる
         let payload_value =
             cbor::decode(&decode_hex(vector.payload_cbor_hex)).expect("CBOR をデコードできる");
-        let expected_raw = payload_value
-            .as_map()
-            .expect("claims は map である")
-            .iter()
-            .find_map(|(key, value)| {
-                if key.as_int() == Some(vector.claim_key) {
-                    Some(value)
-                } else {
-                    None
-                }
-            })
-            .expect("公式 payload に Composite claim がある");
-        assert_eq!(
-            claims.get(vector.claim_key),
-            Some(expected_raw),
-            "ベクタ {} の raw claim の値",
+        let payload_entries = payload_value.as_map().expect("claims は map である");
+        assert!(
+            payload_entries
+                .iter()
+                .any(|(key, _)| key.as_int() == Some(vector.claim_key)),
+            "ベクタ {} の公式 payload に key 0 がある",
             vector.id
         );
 
-        // Composite の評価は実装しない。型付き scope が無いため、どの既知 action も
-        // 認可されない (raw claim として保持できることと認可成功を混同しない)
-        for action in MoqtAction::ALL {
-            assert!(
-                !claims.authorize(action, &namespace_bytes(&["any.namespace"]), b"any-track"),
-                "ベクタ {} は Composite を評価せず {} を認可しない",
-                vector.id,
-                action.name()
-            );
-        }
+        // claim key 0 は予約されているため、クレームセットの decode は失敗する
+        assert_eq!(
+            CatClaims::decode(&payload_value),
+            Err(CatError::ReservedClaimKey(0)),
+            "ベクタ {} の claims が受理された",
+            vector.id
+        );
+        // トークンの decode も同じ理由で失敗する
+        assert_eq!(
+            CatToken::decode(&bytes).map(|_| ()),
+            Err(CatError::ReservedClaimKey(0)),
+            "ベクタ {} の COSE トークンが受理された",
+            vector.id
+        );
+        assert_eq!(
+            CatToken::decode(vector.cose_b64.as_bytes()).map(|_| ()),
+            Err(CatError::ReservedClaimKey(0)),
+            "ベクタ {} の base64url トークンが受理された",
+            vector.id
+        );
     }
 }
 
@@ -1180,24 +1146,34 @@ fn scope_vectors_verify_with_real_crypto() {
     }
 }
 
-/// A.6 の公式トークンの MAC を実暗号で検証し、認可とは分離する
+/// A.6 の公式トークンは予約キー 0 で拒否されるが、公式の COSE_Mac0 の MAC は固定する
 #[cfg(feature = "aws-lc-rs")]
 #[test]
 fn composite_vectors_verify_with_real_crypto() {
     let crypto = AwsLcRsCrypto::new();
     for vector in DRAFT_02_COMPOSITE_VECTORS {
-        let token = CatToken::decode(&decode_hex(vector.cose_hex))
-            .unwrap_or_else(|error| panic!("ベクタ {} のデコードに失敗した: {error}", vector.id));
-        // Composite claim を内包していても COSE_Mac0 として MAC は検証できる
-        token
-            .verify(&crypto, &hmac_key())
-            .unwrap_or_else(|error| panic!("ベクタ {} の検証に失敗した: {error}", vector.id));
-        // 署名検証の成功は Composite の評価・認可の成功ではない
-        assert!(!token.claims().authorize(
-            MoqtAction::Publish,
-            &namespace_bytes(&["any.namespace"]),
-            b"any-track"
-        ));
+        // 高レベルのトークン decode は予約キー 0 で拒否する
+        assert_eq!(
+            CatToken::decode(&decode_hex(vector.cose_hex)).map(|_| ()),
+            Err(CatError::ReservedClaimKey(0)),
+            "ベクタ {} の COSE トークンが受理された",
+            vector.id
+        );
+        // 公式の COSE_Mac0 の構造と MAC はそのまま検証できる
+        let bytes = decode_hex(vector.cose_hex);
+        let message = CoseMessage::decode(&bytes).expect("COSE メッセージをデコードできる");
+        let CoseMessage::Mac0(_) = &message else {
+            panic!("ベクタ {} は COSE_Mac0 である", vector.id);
+        };
+        let signing_input = message.signing_input().expect("署名対象を組み立てられる");
+        crypto
+            .verify(
+                Algorithm::HmacSha256,
+                &hmac_key(),
+                &signing_input,
+                message.signature(),
+            )
+            .unwrap_or_else(|error| panic!("ベクタ {} の MAC 検証に失敗した: {error}", vector.id));
     }
 }
 

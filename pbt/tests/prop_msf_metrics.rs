@@ -7,8 +7,8 @@
 
 use pbt::common::{sample_utf8_string, test_runner};
 use shiguredo_moqt::msf::metrics::{
-    CaptureInfo, CatalogHeader, MetricAttribute, MetricDescription, MetricType, MetricValue,
-    ValueRepresentation,
+    CATALOG_FORMAT_VERSION, CaptureInfo, CatalogHeader, MetricAttribute, MetricDescription,
+    MetricType, MetricValue, ValueRepresentation,
 };
 
 /// §4 の文字種だけから成る Metric 名を生成する
@@ -41,6 +41,10 @@ fn sample_representation(ctx: &mut noprop::TestCaseContext) -> ValueRepresentati
 }
 
 /// §5.3 の制約を満たす Catalog Header を生成する
+///
+/// draft-jennings-moq-metrics-03 §5.3 (Catalog Track): "Version: The catalog format version.
+/// This document defines version 1." encode と decode は version 1 以外を拒否するため、
+/// 往復できる正規形として version 1 だけを生成する。
 fn sample_catalog_header(ctx: &mut noprop::TestCaseContext) -> CatalogHeader {
     let attribute_count = noprop::sample_usize_in(ctx, 0..=3);
     let attributes = (0..attribute_count)
@@ -50,12 +54,7 @@ fn sample_catalog_header(ctx: &mut noprop::TestCaseContext) -> CatalogHeader {
         })
         .collect();
     CatalogHeader {
-        version: noprop::sample_with_boundaries(
-            ctx,
-            &[0, 1, u64::MAX],
-            noprop::Ratio::one_nth(5),
-            noprop::sample_u64,
-        ),
+        version: CATALOG_FORMAT_VERSION,
         attributes,
     }
 }
@@ -114,7 +113,9 @@ fn catalog_header_roundtrip() -> noprop::TestResult {
     let mut runner = test_runner()?;
     runner.run(256, |ctx| {
         let header = sample_catalog_header(ctx);
-        let encoded = header.encode();
+        let encoded = header
+            .encode()
+            .expect("version 1 の Catalog Header はエンコードできること");
         let decoded = CatalogHeader::decode(&encoded).expect("エンコード結果をデコードできること");
         assert_eq!(decoded, header, "Catalog Header の往復で値が変わらないこと");
         Ok(())
@@ -128,7 +129,9 @@ fn catalog_header_ignores_trailing_bytes() -> noprop::TestResult {
     let mut runner = test_runner()?;
     runner.run(256, |ctx| {
         let header = sample_catalog_header(ctx);
-        let mut encoded = header.encode();
+        let mut encoded = header
+            .encode()
+            .expect("version 1 の Catalog Header はエンコードできること");
         let extra_len = noprop::sample_usize_in(ctx, 0..=8);
         encoded.extend_from_slice(&noprop::sample_bytes_vec(ctx, extra_len));
         let decoded = CatalogHeader::decode(&encoded)
@@ -302,7 +305,9 @@ fn metric_value_ignores_trailing_bytes() -> noprop::TestResult {
 fn truncated_catalog_header_rejected() -> noprop::TestResult {
     let mut runner = test_runner()?;
     runner.run(256, |ctx| {
-        let encoded = sample_catalog_header(ctx).encode();
+        let encoded = sample_catalog_header(ctx)
+            .encode()
+            .expect("version 1 の Catalog Header はエンコードできること");
         for cut in 0..encoded.len() {
             assert!(
                 CatalogHeader::decode(&encoded[..cut]).is_err(),

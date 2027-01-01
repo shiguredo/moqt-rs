@@ -707,6 +707,73 @@ fn fetch_no_published_objects_rejected_with_invalid_range() {
     );
 }
 
+/// publisher 役 subscription が無い Track への FETCH は受理し、アプリが応答する
+///
+/// draft-ietf-moq-transport-23 §3.2 (Fetch): "If no Objects have been published for the track
+/// or Start Location is greater than the Largest Object (Section 3.1.4) the publisher MUST
+/// return FETCH_ERROR with error code INVALID_RANGE." 本 Session は Sans-I/O であり、
+/// `send_fetch_ok` の契約が「要求が End を省略している場合の End は Largest Object なので、
+/// 自前のキャッシュから Largest Object を把握している利用者は `parameters` に渡す」と定める。
+/// publisher 役 subscription が無く `publisher_track_largest` にも履歴が無いことは、アプリが
+/// 自前のキャッシュや別経路で Object を保持していないことを意味しない (FETCH 応答で送った
+/// Object は `publisher_track_largest` の観測値に含まれない)。そのため Session は未公開を
+/// 理由に自動拒否せず、アプリが INVALID_RANGE またはキャッシュに基づく FETCH_OK を返せるよう
+/// Pending で受理する。ここでは受理とアプリ指定 LARGEST_OBJECT による FETCH_OK 送信が
+/// 成立することを固定する。
+#[test]
+fn fetch_without_publisher_subscription_is_accepted_for_app_cache() {
+    use shiguredo_moqt::message::common::Location;
+    let (mut client, mut server) = establish_pair();
+    let rid = client
+        .send_fetch(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            fetch_range_params(
+                Location {
+                    group_id: 0,
+                    object_id: 0,
+                },
+                Location {
+                    group_id: 5,
+                    object_id: 0,
+                },
+            ),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, fetch_msg) = take_send_request(&mut client);
+    server
+        .recv_request(fetch_msg)
+        .expect("publisher 役 subscription が無くても FETCH は受理されること");
+    assert_eq!(
+        server
+            .fetch(rid)
+            .expect("受理された FETCH の entry が存在すること")
+            .state,
+        FetchState::Pending
+    );
+    // アプリが自前のキャッシュから Largest Object を指定して応答できる
+    server
+        .send_fetch_ok(
+            rid,
+            fetch_ok_params(Some(Location {
+                group_id: 5,
+                object_id: 0,
+            })),
+            TrackProperties::new(),
+        )
+        .expect("アプリ指定の LARGEST_OBJECT で FETCH_OK を送信できること");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    match ok_msg {
+        ControlMessage::RequestOk(ref ok) => {
+            assert_eq!(ok.parameters.largest_object(), Some((5, 0)));
+        }
+        other => panic!("REQUEST_OK (FETCH_OK) が期待されたが {other:?} を受け取った"),
+    }
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+}
+
 // ─── FETCH data stream の Object 送受信 (draft §11.4.1 / §11.4.2) ─────────
 
 /// FETCH を publisher / subscriber 両側で Established にする

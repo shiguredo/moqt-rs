@@ -904,7 +904,9 @@ pub struct ConnectParams<'a> {
     ///
     /// QMux は DATAGRAM の送信失敗を呼び出し元へ返さないため、ピアが広告した
     /// `max_datagram_frame_size` に収まるかを接続確立時に確認して警告する。`None` は
-    /// datagram を送らない経路 (subscriber) を表す。
+    /// datagram を送らない経路 (subscriber) を表す。実際に送れる上限は接続後に
+    /// [`MoqtClient::max_datagram_size`](crate::moqt_client::MoqtClient::max_datagram_size)
+    /// で取得できる。
     pub datagram_max_size: Option<usize>,
     /// Multipath QUIC (RFC 10069) の設定
     ///

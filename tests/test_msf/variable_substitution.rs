@@ -546,3 +546,115 @@ fn decode_with_variables_resolves_after_gzip_decompression() {
         "label の変数が fragment の値に置換されること"
     );
 }
+
+/// 変数参照でない `%` を decode 単体が拒否すること
+///
+/// draft-ietf-moq-msf-02 §5.4.1 (Variable Syntax): "The percent character (%) MUST NOT
+/// appear in catalog field values except as part of a variable reference. Literal percent
+/// characters are not permitted."
+#[test]
+fn decode_rejects_literal_percent_in_catalog_field_values() {
+    for (label, json) in [
+        (
+            "フィールド値の末尾のリテラル %",
+            br#"{"version":"draft-02","tracks":[{"name":"t","packaging":"loc","isLive":true,"label":"100%"}]}"#.as_slice(),
+        ),
+        (
+            "閉じない変数参照",
+            br#"{"version":"draft-02","tracks":[{"name":"%id","packaging":"loc","isLive":true}]}"#.as_slice(),
+        ),
+        (
+            "空名の変数参照",
+            br#"{"version":"draft-02","tracks":[{"name":"%%","packaging":"loc","isLive":true}]}"#.as_slice(),
+        ),
+        (
+            "変数名に使えない文字",
+            br#"{"version":"draft-02","tracks":[{"name":"%a b%","packaging":"loc","isLive":true}]}"#.as_slice(),
+        ),
+    ] {
+        assert!(
+            matches!(
+                MsfCatalogDocument::decode(json, MsfCompression::None),
+                Err(MessageError::InvalidCatalog(_))
+            ),
+            "{label} は decode で拒否されること"
+        );
+    }
+}
+
+/// 変数参照 (`%name%`) は decode 単体でも受理され、値が保持されること
+///
+/// draft-ietf-moq-msf-02 §5.4.1 (Variable Syntax): `%name%` は変数参照として許可される。
+#[test]
+fn decode_accepts_variable_reference_in_catalog_field_values() {
+    let json = br#"{"version":"draft-02","tracks":[{"name":"t","packaging":"loc","isLive":true,"namespace":"%resourceId%","label":"%label%","authInfo":{"cat":"%cat%"}}]}"#;
+    let doc = MsfCatalogDocument::decode(json, MsfCompression::None)
+        .expect("変数参照を含む catalog を decode できること");
+    let MsfCatalogDocument::Full(catalog) = doc else {
+        panic!("Full カタログであること");
+    };
+    assert_eq!(catalog.tracks[0].namespace.as_deref(), Some("%resourceId%"));
+    assert_eq!(catalog.tracks[0].label.as_deref(), Some("%label%"));
+    assert_eq!(
+        catalog.tracks[0]
+            .auth_info
+            .as_ref()
+            .and_then(|infos| infos.first())
+            .map(|info| info.value_raw.as_slice()),
+        Some(b"\"%cat%\"".as_slice()),
+        "authInfo の %cat% は変数参照として保持されること"
+    );
+}
+
+/// 変数参照でない `%` を encode 単体が拒否すること
+///
+/// draft-ietf-moq-msf-02 §5.4.1 (Variable Syntax): "The percent character (%) MUST NOT
+/// appear in catalog field values except as part of a variable reference. Literal percent
+/// characters are not permitted."
+#[test]
+fn encode_rejects_literal_percent_in_catalog_field_values() {
+    let mut track = MsfTrack::new("t".to_string(), MsfPackaging::Loc, true);
+    track.label = Some("100%".to_string());
+    let catalog = MsfCatalogDocument::Full(MsfCatalog {
+        version: MSF_VERSION.to_string(),
+        generated_at: None,
+        is_complete: false,
+        tracks: vec![track],
+        publish_tracks: Vec::new(),
+        removed_tracks: Default::default(),
+        content_protections: Vec::new(),
+        init_data_list: Vec::new(),
+    });
+    let result = catalog.encode(MsfCompression::None);
+    assert!(
+        matches!(result, Err(MessageError::InvalidCatalog(_))),
+        "リテラル % を含む catalog は encode で拒否されること: {result:?}"
+    );
+}
+
+/// 変数参照 (`%name%`) は encode 単体でも受理されること
+#[test]
+fn encode_accepts_variable_reference_in_catalog_field_values() {
+    let mut track = MsfTrack::new("t".to_string(), MsfPackaging::Loc, true);
+    track.label = Some("%label%".to_string());
+    track.auth_info = Some(vec![MsfAuthInfo {
+        scheme: "cat".to_string(),
+        value_raw: b"\"%cat%\"".to_vec(),
+    }]);
+    let catalog = MsfCatalogDocument::Full(MsfCatalog {
+        version: MSF_VERSION.to_string(),
+        generated_at: None,
+        is_complete: false,
+        tracks: vec![track],
+        publish_tracks: Vec::new(),
+        removed_tracks: Default::default(),
+        content_protections: Vec::new(),
+        init_data_list: Vec::new(),
+    });
+    let encoded = catalog
+        .encode(MsfCompression::None)
+        .expect("変数参照を含む catalog は encode できること");
+    let text = String::from_utf8(encoded).expect("JSON は UTF-8 であること");
+    assert!(text.contains("\"%label%\""));
+    assert!(text.contains("\"%cat%\""));
+}

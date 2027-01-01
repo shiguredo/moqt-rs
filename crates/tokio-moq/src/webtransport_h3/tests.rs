@@ -1,7 +1,10 @@
 use super::*;
 
 // HTTP/2 実装と共有する定義を明示的に import する (`super::*` には含まれない)
-use crate::webtransport::{SessionPolicy, moqt_close_code};
+use crate::webtransport::{
+    MAX_BUFFERED_DATAGRAMS, MAX_BUFFERED_STREAMS, SessionPolicy, WT_BUFFERED_STREAM_REJECTED,
+    moqt_close_code,
+};
 
 /// WT_APPLICATION_ERROR 範囲外のプロトコルエラーコード (draft-ietf-webtrans-http3-16 §9.5)
 const WT_SESSION_GONE: u64 = shiguredo_http3::webtransport::ErrorCode::SessionGone as u64;
@@ -374,6 +377,8 @@ async fn wt_h3_client_sends_moqt_setup_before_peer_setup() {
 struct H3LoopbackPeer {
     /// QUIC 接続の操作ハンドル (接続終了と STOP_SENDING の観測に使う)
     handle: tobi_quic::Connection,
+    /// クライアント開始ストリームの受理 (テストから追加のストリームを受け取る)
+    acceptor: tobi_quic::StreamAcceptor,
     /// HTTP/3 サーバーの状態機械
     h3: shiguredo_http3::ServerConnection,
     /// CONNECT ストリーム ID (= WebTransport セッション ID)
@@ -567,6 +572,7 @@ async fn accept_wt_h3_loopback_peer(server: &mut tobi_quic::Server) -> H3Loopbac
 
     H3LoopbackPeer {
         handle,
+        acceptor,
         h3,
         session_id,
         setup_bytes,
@@ -653,6 +659,28 @@ async fn recv_stream_bytes(stream: &mut crate::transport::RecvStream) -> Vec<u8>
         {
             crate::transport::RecvChunk::Data(data) => bytes.extend_from_slice(&data),
             crate::transport::RecvChunk::End(_) => return bytes,
+        }
+    }
+}
+
+/// 受信ストリームが reset されるまで読み、終了コードと Reliable Size を返す
+///
+/// tobi-quic は `RESET_STREAM_AT` を受信した場合だけ `reliable_size` を `Some` にし、
+/// `RESET_STREAM` の場合は `None` にする。自動 reset がどちらを使ったかを区別できる。
+async fn recv_until_reset(recv: &mut tobi_quic::ReceiveStream) -> (u64, Option<u64>, Vec<u8>) {
+    let mut data = Vec::new();
+    loop {
+        match recv.receive_bytes(crate::qmux::READ_BUFFER_SIZE).await {
+            Ok(chunk) => {
+                data.extend_from_slice(&chunk.data);
+                assert!(!chunk.fin, "reset より前に FIN が届かないこと");
+            }
+            Err(tobi_quic::Error::Stream(tobi_quic::StreamError::Reset {
+                error_code,
+                reliable_size,
+                ..
+            })) => return (error_code, reliable_size, data),
+            Err(error) => panic!("reset を待っていたが別のエラーになった: {error}"),
         }
     }
 }
@@ -1021,6 +1049,482 @@ async fn wt_h3_unknown_stream_type_before_control_stream_closes_with_invalid_str
         "未知のストリーム型でクライアントが INVALID_STREAM_HEADER で閉じること。クライアント: {}、サーバー: {}",
         client_phase.get(),
         peer_phase.get()
+    );
+}
+
+/// サーバー開始 bidi の不正 signal は H3_STREAM_CREATION_ERROR で接続を閉じる
+///
+/// draft-ietf-webtrans-http3-17 §4.3 はサーバー開始の双方向ストリームを signal 0x41 +
+/// session ID で始まると定める。RFC 9114 §6.1 は拡張が定義しないサーバー開始の双方向
+/// ストリームを H3_STREAM_CREATION_ERROR で接続エラーにすることを MUST とする。
+/// 実 QUIC / HTTP/3 / WebTransport で、0x41 でない signal を受けたクライアントが
+/// H3_STREAM_CREATION_ERROR (0x103) で接続を閉じることを確認する。
+#[tokio::test]
+async fn wt_h3_invalid_bidi_signal_closes_with_stream_creation_error() {
+    use crate::moqt_client::MoqtClient;
+
+    let client_phase = std::cell::Cell::new("WebTransport の接続");
+    let peer_phase = std::cell::Cell::new("QUIC の受理");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (mut server, _cert) = start_h3_loopback_server();
+        let config = ClientConfig::new(server.local_addr(), "localhost")
+            .enable_webtransport(wt_h3_settings())
+            .insecure();
+        let (established_tx, established_rx) = tokio::sync::oneshot::channel();
+        let client_phase_ref = &client_phase;
+        let client = async move {
+            let wt = WtClient::connect(config, "/moq")
+                .await
+                .expect("クライアントが WebTransport に接続できること");
+            client_phase_ref.set("MOQT SETUP の交換");
+            let client = MoqtClient::establish_wt(
+                wt,
+                "tokio-moq test",
+                &[],
+                None,
+                &tokio_metrics::TaskMonitor::new(),
+            )
+            .await
+            .expect("サーバーの SETUP を受けてセッションが確立すること");
+            let _ = established_tx.send(());
+            client
+        };
+        let peer_phase_ref = &peer_phase;
+        let peer = async move {
+            let mut peer = accept_wt_h3_loopback_peer(&mut server).await;
+
+            peer_phase_ref.set("サーバーの MOQT SETUP の送信");
+            let setup_bytes = peer.setup_bytes.clone();
+            let setup_send =
+                send_wt_h3_uni_stream(&peer.handle, &mut peer.h3, peer.session_id, &setup_bytes)
+                    .await;
+
+            established_rx
+                .await
+                .expect("クライアントの MOQT SETUP 完了を受け取れること");
+
+            peer_phase_ref.set("不正 signal の双方向ストリームの送信");
+            let stream = peer
+                .handle
+                .open_bidirectional_stream_wait()
+                .await
+                .expect("サーバーが双方向ストリームを開けること");
+            let (mut send, _recv) = stream.split();
+            send.send_all(&[0x00])
+                .await
+                .expect("0x41 でない signal を送れること");
+
+            peer_phase_ref.set("クライアントの H3_STREAM_CREATION_ERROR 終了の観測");
+            let close =
+                tokio::time::timeout(std::time::Duration::from_secs(5), peer.handle.closed())
+                    .await
+                    .expect("クライアントが接続を閉じること")
+                    .expect("QUIC 接続の終了理由を観測できること");
+            let code = match close {
+                tobi_quic::ConnectionError::Application { code, .. } => code,
+                other => panic!("アプリケーションエラーで閉じること: {other:?}"),
+            };
+            (peer, setup_send, send, code)
+        };
+        let (_client, (peer, _setup_send, _bidi_send, code)) = tokio::join!(client, peer);
+        assert_eq!(
+            code,
+            H3ErrorCode::StreamCreationError.code(),
+            "不正 signal の双方向ストリームは H3_STREAM_CREATION_ERROR (0x103) で閉じること"
+        );
+        let _ = peer;
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "不正 signal の双方向ストリームでクライアントが H3_STREAM_CREATION_ERROR で閉じること。クライアント: {}、サーバー: {}",
+        client_phase.get(),
+        peer_phase.get()
+    );
+}
+
+/// WebTransport H3 の自動 reset は RESET_STREAM_AT を使い、Reliable Size はヘッダー長 +
+/// アプリ指定 offset になる
+///
+/// draft-ietf-webtrans-http3-17 §4.4: 「WebTransport implementations MUST use the
+/// RESET_STREAM_AT frame ... when resetting a WebTransport data stream, with a Reliable Size set
+/// to the size of the WebTransport header on that stream plus any offset provided by the
+/// application」。
+/// STOP_SENDING 応答、未終端ストリームの drop、明示 reset の 3 経路を実 QUIC / HTTP/3 /
+/// WebTransport で確認する。
+#[tokio::test]
+async fn wt_h3_auto_reset_uses_reset_stream_at_with_header_prefix() {
+    use shiguredo_moqt::parameter::SetupOptions;
+    use shiguredo_moqt::session::core::Session;
+    use shiguredo_moqt::session::types::{SessionEvent, Transport};
+    use shiguredo_moqt::stream::encode_control_stream_setup;
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (mut server, _cert) = start_h3_loopback_server();
+        let config = ClientConfig::new(server.local_addr(), "localhost")
+            .enable_webtransport(wt_h3_settings())
+            .insecure();
+        let client = async move {
+            let mut wt = WtClient::connect(config, "/moq")
+                .await
+                .expect("クライアントが WebTransport に接続できること");
+
+            // accept_wt_h3_loopback_peer はクライアントの MOQT SETUP を待つため、
+            // WtSession を MOQT に引き渡さず、制御ストリームへ SETUP だけを送る。
+            let mut moqt = Session::new_client(Transport::WebTransport, SetupOptions::new())
+                .expect("クライアントの MOQT 状態機械を作れること");
+            let Some(SessionEvent::SendControl(setup)) = moqt.poll_event() else {
+                panic!("クライアントの SETUP が生成されること");
+            };
+            let setup_bytes = encode_control_stream_setup(
+                &setup,
+                moqt.peer_control_message_size_limit().bytes(),
+            )
+            .expect("MOQT SETUP をエンコードできること");
+            let mut control = wt
+                .open_uni_stream()
+                .await
+                .expect("MOQT 制御ストリームを開けること");
+            control
+                .send(Bytes::from(setup_bytes))
+                .await
+                .expect("クライアントの MOQT SETUP を送れること");
+
+            // STOP_SENDING 応答で自動 reset されるストリーム
+            let stop_sending_stream = wt
+                .open_uni_stream()
+                .await
+                .expect("STOP_SENDING 用のストリームを開けること");
+            // drop で自動 reset されるストリーム
+            let dropped_stream = wt
+                .open_uni_stream()
+                .await
+                .expect("drop 用のストリームを開けること");
+            drop(dropped_stream);
+            // 明示 reset のストリーム
+            let mut explicit_stream = wt
+                .open_uni_stream()
+                .await
+                .expect("明示 reset 用のストリームを開けること");
+            explicit_stream
+                .send(Bytes::from_static(b"abcd"))
+                .await
+                .expect("明示 reset 用のデータを送れること");
+            explicit_stream
+                .reset(0x1, Some(2))
+                .await
+                .expect("明示 reset を送れること");
+            // drop で自動 reset される双方向ストリーム (open_bi_stream 経路)
+            let bidi_stream = wt
+                .open_bi_stream()
+                .await
+                .expect("双方向ストリームを開けること");
+            let (bidi_send, bidi_recv) = bidi_stream.into_parts();
+            drop(bidi_send);
+            (
+                wt,
+                control,
+                stop_sending_stream,
+                explicit_stream,
+                bidi_recv,
+            )
+        };
+        let peer = async move {
+            let peer = accept_wt_h3_loopback_peer(&mut server).await;
+            let mut expected_header = Vec::new();
+            StreamHeader::new(peer.session_id)
+                .expect("CONNECT の ID が有効であること")
+                .encode_unidirectional(&mut expected_header);
+            let expected_header_len = expected_header.len() as u64;
+            let mut expected_bidi_header = Vec::new();
+            StreamHeader::new(peer.session_id)
+                .expect("CONNECT の ID が有効であること")
+                .encode_bidirectional(&mut expected_bidi_header);
+            let expected_bidi_header_len = expected_bidi_header.len() as u64;
+
+            // 1 本目: STOP_SENDING 応答による自動 reset
+            let mut stop_recv = peer
+                .acceptor
+                .accept_receive_stream()
+                .await
+                .expect("STOP_SENDING 用のストリームを受理できること");
+            stop_recv
+                .stop_sending(0x1)
+                .await
+                .expect("STOP_SENDING を送れること");
+            let (_code, reliable_size, data) = recv_until_reset(&mut stop_recv).await;
+            assert_eq!(
+                reliable_size,
+                Some(expected_header_len),
+                "STOP_SENDING 応答の RESET_STREAM_AT が WebTransport ヘッダー長を Reliable Size にすること"
+            );
+            assert!(
+                data.starts_with(&expected_header),
+                "reset 前に WebTransport ヘッダーが届くこと"
+            );
+
+            // 2 本目: drop による自動 reset
+            let mut drop_recv = peer
+                .acceptor
+                .accept_receive_stream()
+                .await
+                .expect("drop 用のストリームを受理できること");
+            let (_code, reliable_size, data) = recv_until_reset(&mut drop_recv).await;
+            assert_eq!(
+                reliable_size,
+                Some(expected_header_len),
+                "drop 時の RESET_STREAM_AT が WebTransport ヘッダー長を Reliable Size にすること"
+            );
+            assert!(
+                data.starts_with(&expected_header),
+                "reset 前に WebTransport ヘッダーが届くこと"
+            );
+
+            // 3 本目: 明示 reset はヘッダー長 + アプリ指定 offset になる
+            let mut explicit_recv = peer
+                .acceptor
+                .accept_receive_stream()
+                .await
+                .expect("明示 reset 用のストリームを受理できること");
+            let (_code, reliable_size, data) = recv_until_reset(&mut explicit_recv).await;
+            assert_eq!(
+                reliable_size,
+                Some(expected_header_len + 2),
+                "明示 reset の Reliable Size がヘッダー長 + offset になること"
+            );
+            assert!(
+                data.starts_with(&expected_header),
+                "reset 前に WebTransport ヘッダーが届くこと"
+            );
+
+            // 4 本目: 双方向ストリームの drop による自動 reset
+            let bidi_stream = peer
+                .acceptor
+                .accept_bidirectional_stream()
+                .await
+                .expect("双方向ストリームを受理できること");
+            let (_bidi_send, mut bidi_recv) = bidi_stream.split();
+            let (_code, reliable_size, data) = recv_until_reset(&mut bidi_recv).await;
+            assert_eq!(
+                reliable_size,
+                Some(expected_bidi_header_len),
+                "双方向ストリームの drop 時の RESET_STREAM_AT が WebTransport ヘッダー長を Reliable Size にすること"
+            );
+            assert!(
+                data.starts_with(&expected_bidi_header),
+                "reset 前に WebTransport の双方向ヘッダーが届くこと"
+            );
+            peer
+        };
+        let (_client, _peer) = tokio::join!(client, peer);
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "STOP_SENDING 応答、drop、明示 reset が RESET_STREAM_AT を使うこと"
+    );
+}
+
+/// バッファ上限を超えた単方向ストリームを WT_BUFFERED_STREAM_REJECTED で拒否する
+///
+/// draft-ietf-webtrans-http3-17 §4.6: 「When the number of buffered streams is exceeded, a
+/// stream MUST be closed by sending a RESET_STREAM and/or STOP_SENDING with the
+/// WT_BUFFERED_STREAM_REJECTED error code.」
+/// クライアントは uni_rx を取り出さず、上限までチャネルへ滞留させる。上限を超えた
+/// ストリームが STOP_SENDING で拒否されることをサーバー側で観測する。
+#[tokio::test]
+async fn wt_h3_rejects_buffered_uni_streams_when_channel_is_full() {
+    use shiguredo_moqt::parameter::SetupOptions;
+    use shiguredo_moqt::session::core::Session;
+    use shiguredo_moqt::session::types::{SessionEvent, Transport};
+    use shiguredo_moqt::stream::encode_control_stream_setup;
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (mut server, _cert) = start_h3_loopback_server();
+        let config = ClientConfig::new(server.local_addr(), "localhost")
+            .enable_webtransport(wt_h3_settings())
+            .insecure();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let client = async move {
+            let mut wt = WtClient::connect(config, "/moq")
+                .await
+                .expect("クライアントが WebTransport に接続できること");
+            // accept_wt_h3_loopback_peer はクライアントの MOQT SETUP を待つため、
+            // WtSession を MOQT に引き渡さず、制御ストリームへ SETUP だけを送る。
+            let mut moqt = Session::new_client(Transport::WebTransport, SetupOptions::new())
+                .expect("クライアントの MOQT 状態機械を作れること");
+            let Some(SessionEvent::SendControl(setup)) = moqt.poll_event() else {
+                panic!("クライアントの SETUP が生成されること");
+            };
+            let setup_bytes =
+                encode_control_stream_setup(&setup, moqt.peer_control_message_size_limit().bytes())
+                    .expect("MOQT SETUP をエンコードできること");
+            let mut control = wt
+                .open_uni_stream()
+                .await
+                .expect("MOQT 制御ストリームを開けること");
+            control
+                .send(Bytes::from(setup_bytes))
+                .await
+                .expect("クライアントの MOQT SETUP を送れること");
+            // uni_rx を取り出さないため、ストリームは上限までチャネルへ滞留する
+            let _ = done_rx.await;
+            (wt, control)
+        };
+        let peer = async move {
+            let mut peer = accept_wt_h3_loopback_peer(&mut server).await;
+            let mut sends = Vec::new();
+            for _ in 0..MAX_BUFFERED_STREAMS {
+                sends.push(
+                    send_wt_h3_uni_stream(&peer.handle, &mut peer.h3, peer.session_id, b"queued")
+                        .await,
+                );
+            }
+            let rejected =
+                send_wt_h3_uni_stream(&peer.handle, &mut peer.h3, peer.session_id, b"rejected")
+                    .await;
+            let rejected_id = rejected.id();
+            let (observed_id, error_code) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                peer.handle.accept_stop_sending(),
+            )
+            .await
+            .expect("STOP_SENDING が届くこと")
+            .expect("STOP_SENDING を観測できること");
+            assert_eq!(
+                observed_id, rejected_id,
+                "上限を超えたストリームが STOP_SENDING の対象になること"
+            );
+            assert_eq!(
+                error_code, WT_BUFFERED_STREAM_REJECTED,
+                "WT_BUFFERED_STREAM_REJECTED で拒否すること"
+            );
+            let _ = done_tx.send(());
+            (peer, sends, rejected)
+        };
+        let (_client, (peer, _sends, _rejected)) = tokio::join!(client, peer);
+        let _ = peer;
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "上限を超えた単方向ストリームが WT_BUFFERED_STREAM_REJECTED で拒否されること"
+    );
+}
+
+/// バッファ上限を超えた双方向ストリームを WT_BUFFERED_STREAM_REJECTED で拒否する
+///
+/// draft-ietf-webtrans-http3-17 §4.6 の MUST に従い、双方向ストリームは受信方向を
+/// STOP_SENDING、送信方向を RESET_STREAM (RESET_STREAM_AT 対応時は Reliable Size 0) で
+/// 閉じる。クライアントは bi_rx を取り出さず、上限までチャネルへ滞留させる。
+#[tokio::test]
+async fn wt_h3_rejects_buffered_bidi_streams_when_channel_is_full() {
+    use shiguredo_moqt::parameter::SetupOptions;
+    use shiguredo_moqt::session::core::Session;
+    use shiguredo_moqt::session::types::{SessionEvent, Transport};
+    use shiguredo_moqt::stream::encode_control_stream_setup;
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (mut server, _cert) = start_h3_loopback_server();
+        let config = ClientConfig::new(server.local_addr(), "localhost")
+            .enable_webtransport(wt_h3_settings())
+            .insecure();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let client = async move {
+            let mut wt = WtClient::connect(config, "/moq")
+                .await
+                .expect("クライアントが WebTransport に接続できること");
+            let mut moqt = Session::new_client(Transport::WebTransport, SetupOptions::new())
+                .expect("クライアントの MOQT 状態機械を作れること");
+            let Some(SessionEvent::SendControl(setup)) = moqt.poll_event() else {
+                panic!("クライアントの SETUP が生成されること");
+            };
+            let setup_bytes =
+                encode_control_stream_setup(&setup, moqt.peer_control_message_size_limit().bytes())
+                    .expect("MOQT SETUP をエンコードできること");
+            let mut control = wt
+                .open_uni_stream()
+                .await
+                .expect("MOQT 制御ストリームを開けること");
+            control
+                .send(Bytes::from(setup_bytes))
+                .await
+                .expect("クライアントの MOQT SETUP を送れること");
+            // bi_rx を取り出さないため、ストリームは上限までチャネルへ滞留する
+            let _ = done_rx.await;
+            (wt, control)
+        };
+        let peer = async move {
+            let peer = accept_wt_h3_loopback_peer(&mut server).await;
+            let mut header = Vec::new();
+            StreamHeader::new(peer.session_id)
+                .expect("CONNECT の ID が有効であること")
+                .encode_bidirectional(&mut header);
+            let mut sends = Vec::new();
+            let mut recvs = Vec::new();
+            for _ in 0..MAX_BUFFERED_STREAMS {
+                let stream = peer
+                    .handle
+                    .open_bidirectional_stream_wait()
+                    .await
+                    .expect("サーバーが双方向ストリームを開けること");
+                let (mut send, recv) = stream.split();
+                let mut data = header.clone();
+                data.extend_from_slice(b"queued");
+                send.send_all(&data)
+                    .await
+                    .expect("WebTransport の双方向ストリームを送れること");
+                sends.push(send);
+                recvs.push(recv);
+            }
+            let stream = peer
+                .handle
+                .open_bidirectional_stream_wait()
+                .await
+                .expect("サーバーが上限超過の双方向ストリームを開けること");
+            let (mut rejected_send, mut rejected_recv) = stream.split();
+            let mut data = header.clone();
+            data.extend_from_slice(b"rejected");
+            rejected_send
+                .send_all(&data)
+                .await
+                .expect("上限超過の双方向ストリームを送れること");
+            let rejected_id = rejected_send.id();
+            let (observed_id, error_code) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                peer.handle.accept_stop_sending(),
+            )
+            .await
+            .expect("STOP_SENDING が届くこと")
+            .expect("STOP_SENDING を観測できること");
+            assert_eq!(
+                observed_id, rejected_id,
+                "上限を超えた双方向ストリームが STOP_SENDING の対象になること"
+            );
+            assert_eq!(
+                error_code, WT_BUFFERED_STREAM_REJECTED,
+                "受信方向を WT_BUFFERED_STREAM_REJECTED で拒否すること"
+            );
+            let (reset_code, reliable_size, _data) = recv_until_reset(&mut rejected_recv).await;
+            assert_eq!(
+                reset_code, WT_BUFFERED_STREAM_REJECTED,
+                "送信方向を WT_BUFFERED_STREAM_REJECTED で reset すること"
+            );
+            assert_eq!(
+                reliable_size,
+                Some(0),
+                "RESET_STREAM_AT の Reliable Size がヘッダーを含まない 0 になること"
+            );
+            let _ = done_tx.send(());
+            (peer, sends, recvs, rejected_send)
+        };
+        let (_client, (peer, _sends, _recvs, _rejected_send)) = tokio::join!(client, peer);
+        let _ = peer;
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "上限を超えた双方向ストリームが WT_BUFFERED_STREAM_REJECTED で拒否されること"
     );
 }
 
@@ -1415,7 +1919,7 @@ fn established_connect_state() -> (
         let outcome = state.feed_stream_and_drain(session_id, &data, fin);
         outcome.result.expect("CONNECT 応答を受信できること");
         observation.observe_events(&outcome.events);
-        let _ = process_h3_events(outcome.events, &session_state, &peer_close);
+        let _ = process_h3_events(outcome.events, &session_state, &peer_close, None);
     }
     assert_eq!(
         connect_outcome(&observation),
@@ -1485,7 +1989,7 @@ fn background_event_processing_keeps_received_datagrams_until_consumed() {
             .expect("サーバーが datagram を生成できること");
         let outcome = state.feed_datagram(&datagram);
         outcome.result.expect("datagram を受信できること");
-        let _ = process_h3_events(outcome.events, &session_state, &peer_close);
+        let _ = process_h3_events(outcome.events, &session_state, &peer_close, None);
     }
 
     // 購読側が取り出す前に終了イベントを処理しても、直前までの受信分は捨てない。
@@ -1495,7 +1999,7 @@ fn background_event_processing_keeps_received_datagrams_until_consumed() {
     while let Some((data, fin)) = server.take_stream_data(session_id) {
         let outcome = state.feed_stream_and_drain(session_id, &data, fin);
         outcome.result.expect("CONNECT の FIN を受信できること");
-        let _ = process_h3_events(outcome.events, &session_state, &peer_close);
+        let _ = process_h3_events(outcome.events, &session_state, &peer_close, None);
     }
     assert_eq!(
         *session_receiver.borrow(),
@@ -1510,6 +2014,45 @@ fn background_event_processing_keeps_received_datagrams_until_consumed() {
     assert!(
         state.take_datagrams().is_empty(),
         "一度取り出した datagram を重複して配送しないこと"
+    );
+}
+
+/// 受信 datagram のバッファは上限で打ち切り、超過分を破棄する
+///
+/// draft-ietf-webtrans-http3-17 §4.6: 「When the number of buffered datagrams is exceeded, a
+/// datagram MUST be dropped.」受信ループが取り出さない間もメモリを抑える防御的上限である。
+#[test]
+fn buffered_datagrams_are_capped_and_excess_is_dropped() {
+    let (mut state, server, session_id) = established_connect_state();
+    let total = MAX_BUFFERED_DATAGRAMS + 4;
+    for index in 0..total {
+        let payload = vec![index as u8];
+        let datagram = server
+            .send_datagram(session_id, &payload)
+            .expect("サーバーが datagram を生成できること");
+        let outcome = state.feed_datagram(&datagram);
+        outcome.result.expect("datagram を受信できること");
+    }
+    let datagrams = state.take_datagrams();
+    assert_eq!(
+        datagrams.len(),
+        MAX_BUFFERED_DATAGRAMS,
+        "バッファ上限を超えた分を破棄すること"
+    );
+    assert_eq!(
+        datagrams.first().map(Vec::as_slice),
+        Some(&[0_u8][..]),
+        "上限内は受信順の先頭から保持すること"
+    );
+    assert_eq!(
+        datagrams.last().map(Vec::as_slice),
+        Some(&[(MAX_BUFFERED_DATAGRAMS - 1) as u8][..]),
+        "上限ちょうどまで保持すること"
+    );
+    assert_eq!(
+        state.dropped_datagrams,
+        (total - MAX_BUFFERED_DATAGRAMS) as u64,
+        "破棄した件数を記録すること"
     );
 }
 
@@ -2028,16 +2571,30 @@ fn decide_route_continues_and_discards() {
             "{direction:?} は追加受信を待つこと"
         );
         assert_eq!(
-            decide_route(direction, RouteInput::InvalidFormat),
-            RouteAction::Discard,
-            "{direction:?} の形式不正は読み捨てること"
-        );
-        assert_eq!(
             decide_route(direction, RouteInput::Http3),
             RouteAction::ForwardToH3,
             "{direction:?} の HTTP/3 ストリームは HTTP/3 層へ渡すこと"
         );
     }
+    assert_eq!(
+        decide_route(StreamDirection::Uni, RouteInput::InvalidFormat),
+        RouteAction::Discard,
+        "単方向の形式不正は読み捨てること"
+    );
+}
+
+/// サーバー開始の双方向ストリームの不正 signal は H3_STREAM_CREATION_ERROR で閉じる
+///
+/// draft-ietf-webtrans-http3-17 §4.3 はサーバー開始の双方向ストリームを signal 0x41 +
+/// session ID で始まると定める。RFC 9114 §6.1 は拡張が定義しないサーバー開始の双方向
+/// ストリームを H3_STREAM_CREATION_ERROR で接続エラーにすることを MUST とする。
+#[test]
+fn decide_route_closes_connection_for_invalid_bidi_signal() {
+    assert_eq!(
+        decide_route(StreamDirection::Bi, RouteInput::InvalidFormat),
+        RouteAction::CloseConnection(H3ErrorCode::StreamCreationError),
+        "双方向ストリームの signal が 0x41 でなければ H3_STREAM_CREATION_ERROR で閉じること"
+    );
 }
 
 /// 自セッションのストリームは MOQT 層へ、他セッションのストリームは MOQT 層へ渡さない
@@ -2717,6 +3274,7 @@ fn process_h3_events_terminates_session_and_keeps_datagrams() {
         ],
         &state_tx,
         &peer_close,
+        None,
     );
     assert_eq!(
         datagrams,
@@ -2760,6 +3318,7 @@ fn process_h3_events_does_not_record_peer_close_when_closed_locally() {
         })],
         &state_tx,
         &peer_close,
+        None,
     );
     assert!(
         peer_close
@@ -2781,6 +3340,7 @@ fn process_h3_events_marks_draining_without_terminating() {
         })],
         &state_tx,
         &peer_close,
+        None,
     );
     assert!(
         datagrams.is_empty(),
@@ -3516,5 +4076,370 @@ fn protocol_negotiation_failed_message_includes_registered_error_code() {
     assert!(
         message.contains(&format!("{:#010x}", WtErrorCode::AlpnError as u64)),
         "表示に §9.5 の登録値と同じ桁数の終了コードが含まれること: {message}"
+    );
+}
+
+/// 実ループバック接続で WebTransport over HTTP/3 の最大 datagram サイズを取得できること
+///
+/// draft-ietf-webtrans-overview-14 §4.2: 「The application MUST be provided with the
+/// maximum datagram size that it can send.」QUIC の DATAGRAM ペイロード上限から
+/// HTTP/3 datagram のヘッダー長 (Quarter Stream ID の可変長整数) を引いた値を返す。
+#[tokio::test]
+async fn wt_h3_max_datagram_size_subtracts_http3_datagram_overhead() {
+    use shiguredo_moqt::parameter::SetupOptions;
+    use shiguredo_moqt::session::core::Session;
+    use shiguredo_moqt::session::types::{SessionEvent, Transport};
+    use shiguredo_moqt::stream::encode_control_stream_setup;
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (mut server, _cert) = start_h3_loopback_server();
+        let config = ClientConfig::new(server.local_addr(), "localhost")
+            .enable_webtransport(wt_h3_settings())
+            .insecure();
+        let client = async move {
+            let mut wt = WtClient::connect(config, "/moq")
+                .await
+                .expect("クライアントが WebTransport に接続できること");
+            // accept_wt_h3_loopback_peer はクライアントの MOQT SETUP を待つため、
+            // WtSession を MOQT に引き渡さず、制御ストリームへ SETUP だけを送る。
+            let mut moqt = Session::new_client(Transport::WebTransport, SetupOptions::new())
+                .expect("クライアントの MOQT 状態機械を作れること");
+            let Some(SessionEvent::SendControl(setup)) = moqt.poll_event() else {
+                panic!("クライアントの SETUP が生成されること");
+            };
+            let setup_bytes =
+                encode_control_stream_setup(&setup, moqt.peer_control_message_size_limit().bytes())
+                    .expect("MOQT SETUP をエンコードできること");
+            let mut control = wt
+                .open_uni_stream()
+                .await
+                .expect("MOQT 制御ストリームを開けること");
+            control
+                .send(Bytes::from(setup_bytes))
+                .await
+                .expect("クライアントの MOQT SETUP を送れること");
+
+            let overhead = {
+                let s = wt
+                    .state
+                    .lock()
+                    .expect("接続状態の mutex が poison されていないこと");
+                s.h3_conn
+                    .send_datagram(wt.session_id, &[])
+                    .expect("空の HTTP/3 datagram をエンコードできること")
+                    .len()
+            };
+            let quic_max = wt
+                .handle
+                .max_datagram_size()
+                .await
+                .expect("QUIC の DATAGRAM ペイロード上限を取得できること");
+            let max = wt
+                .max_datagram_size()
+                .await
+                .expect("WebTransport の最大 datagram サイズを取得できること");
+            assert!(overhead > 0, "HTTP/3 datagram のヘッダー長が正であること");
+            assert!(
+                quic_max > overhead,
+                "QUIC の上限が HTTP/3 datagram のヘッダー長より大きいこと: {quic_max} <= {overhead}"
+            );
+            assert_eq!(
+                max,
+                quic_max - overhead,
+                "QUIC の上限から HTTP/3 datagram のヘッダー長を引いた値になること"
+            );
+            (wt, control)
+        };
+        let peer = async move { accept_wt_h3_loopback_peer(&mut server).await };
+        let (_client, _peer) = tokio::join!(client, peer);
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "WebTransport over HTTP/3 の最大 datagram サイズを取得できること"
+    );
+}
+
+/// セッション終了テスト用に、MOQT SETUP を送り待機中のストリームを開く
+///
+/// 制御ストリーム (SETUP)、クライアント開始の単方向ストリーム、双方向ストリームを
+/// 開いたまま送受信を待機させない。返り値は順に制御、単方向、双方向の送信側、双方向の
+/// 受信側である。
+async fn open_idle_streams_for_session_gone_test(
+    wt: &mut WtSession,
+) -> (WtSendStream, WtSendStream, WtSendStream, WtRecvStream) {
+    use shiguredo_moqt::parameter::SetupOptions;
+    use shiguredo_moqt::session::core::Session;
+    use shiguredo_moqt::session::types::{SessionEvent, Transport};
+    use shiguredo_moqt::stream::encode_control_stream_setup;
+
+    // accept_wt_h3_loopback_peer はクライアントの MOQT SETUP を待つため、
+    // WtSession を MOQT に引き渡さず、制御ストリームへ SETUP だけを送る。
+    let mut moqt = Session::new_client(Transport::WebTransport, SetupOptions::new())
+        .expect("クライアントの MOQT 状態機械を作れること");
+    let Some(SessionEvent::SendControl(setup)) = moqt.poll_event() else {
+        panic!("クライアントの SETUP が生成されること");
+    };
+    let setup_bytes =
+        encode_control_stream_setup(&setup, moqt.peer_control_message_size_limit().bytes())
+            .expect("MOQT SETUP をエンコードできること");
+    let mut control = wt
+        .open_uni_stream()
+        .await
+        .expect("MOQT 制御ストリームを開けること");
+    control
+        .send(Bytes::from(setup_bytes))
+        .await
+        .expect("クライアントの MOQT SETUP を送れること");
+    // 送受信を待機しないストリームを開いたまま保持する
+    let uni = wt
+        .open_uni_stream()
+        .await
+        .expect("単方向ストリームを開けること");
+    let bidi = wt
+        .open_bi_stream()
+        .await
+        .expect("双方向ストリームを開けること");
+    let (bidi_send, bidi_recv) = bidi.into_parts();
+    (control, uni, bidi_send, bidi_recv)
+}
+
+/// クライアントが開いた待機中の単方向・双方向ストリームをサーバー側で受理する
+async fn accept_idle_client_streams_for_session_gone_test(
+    peer: &mut H3LoopbackPeer,
+) -> (tobi_quic::ReceiveStream, tobi_quic::BidirectionalStream) {
+    let uni_recv = peer
+        .acceptor
+        .accept_receive_stream()
+        .await
+        .expect("クライアント開始の単方向ストリームを受理できること");
+    let bidi = peer
+        .acceptor
+        .accept_bidirectional_stream()
+        .await
+        .expect("クライアント開始の双方向ストリームを受理できること");
+    (uni_recv, bidi)
+}
+
+/// 待機中だったクライアント開始ストリームが WT_SESSION_GONE で中断されたことを確認する
+///
+/// draft-ietf-webtrans-http3-17 §6: 「the endpoint MUST reset the send side and abort
+/// reading on the receive side of all unidirectional and bidirectional streams associated
+/// with the session ... using the WT_SESSION_GONE error code」。
+async fn assert_idle_client_streams_aborted_with_session_gone(
+    peer: &H3LoopbackPeer,
+    mut uni_recv: tobi_quic::ReceiveStream,
+    bidi: tobi_quic::BidirectionalStream,
+) {
+    let mut expected_uni_header = Vec::new();
+    StreamHeader::new(peer.session_id)
+        .expect("CONNECT の ID が有効であること")
+        .encode_unidirectional(&mut expected_uni_header);
+    let (uni_code, uni_reliable_size, uni_data) = recv_until_reset(&mut uni_recv).await;
+    assert_eq!(
+        uni_code, WT_SESSION_GONE,
+        "待機中の単方向ストリームが WT_SESSION_GONE で reset されること"
+    );
+    assert_eq!(
+        uni_reliable_size,
+        Some(expected_uni_header.len() as u64),
+        "RESET_STREAM_AT の Reliable Size が WebTransport ヘッダー長になること"
+    );
+    assert!(
+        uni_data.starts_with(&expected_uni_header),
+        "reset 前に WebTransport の単方向ヘッダーが届くこと"
+    );
+
+    let (_bidi_send, mut bidi_recv) = bidi.split();
+    let bidi_id = bidi_recv.id();
+    let mut expected_bidi_header = Vec::new();
+    StreamHeader::new(peer.session_id)
+        .expect("CONNECT の ID が有効であること")
+        .encode_bidirectional(&mut expected_bidi_header);
+    let (bidi_code, bidi_reliable_size, bidi_data) = recv_until_reset(&mut bidi_recv).await;
+    assert_eq!(
+        bidi_code, WT_SESSION_GONE,
+        "待機中の双方向ストリームの送信側が WT_SESSION_GONE で reset されること"
+    );
+    assert_eq!(
+        bidi_reliable_size,
+        Some(expected_bidi_header.len() as u64),
+        "RESET_STREAM_AT の Reliable Size が WebTransport ヘッダー長になること"
+    );
+    assert!(
+        bidi_data.starts_with(&expected_bidi_header),
+        "reset 前に WebTransport の双方向ヘッダーが届くこと"
+    );
+
+    // 双方向ストリームの受信側は STOP_SENDING で中断される。サーバー側の送信方向に
+    // STOP_SENDING が届く。CONNECT stream 自身にも STOP_SENDING (stream id 0) が送られる
+    // ため (draft-ietf-webtrans-http3-17 §6 の全ストリームが対象)、目的のストリーム ID が
+    // 届くまで読み飛ばす。
+    let (stop_id, stop_code) = loop {
+        let (stop_id, stop_code) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            peer.handle.accept_stop_sending(),
+        )
+        .await
+        .expect("STOP_SENDING が届くこと")
+        .expect("STOP_SENDING を観測できること");
+        if stop_id == bidi_id {
+            break (stop_id, stop_code);
+        }
+        assert_eq!(
+            stop_id, 0,
+            "双方向ストリーム以外では CONNECT stream の STOP_SENDING だけを観測すること"
+        );
+        assert_eq!(
+            stop_code, WT_SESSION_GONE,
+            "CONNECT stream の STOP_SENDING も WT_SESSION_GONE であること"
+        );
+    };
+    assert_eq!(
+        stop_id, bidi_id,
+        "待機中の双方向ストリームの受信側が STOP_SENDING の対象になること"
+    );
+    assert_eq!(
+        stop_code, WT_SESSION_GONE,
+        "STOP_SENDING が WT_SESSION_GONE で送られること"
+    );
+}
+
+/// ローカル close で待機中のストリームが WT_SESSION_GONE で中断されること
+///
+/// ストリームを開いたまま送受信を待機させずにセッションをローカルから閉じ、
+/// ピアが WT_SESSION_GONE の RESET_STREAM_AT と STOP_SENDING を観測することを確認する。
+#[tokio::test]
+async fn wt_h3_idle_streams_aborted_with_session_gone_on_local_close() {
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (mut server, _cert) = start_h3_loopback_server();
+        let config = ClientConfig::new(server.local_addr(), "localhost")
+            .enable_webtransport(wt_h3_settings())
+            .insecure();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let client = async move {
+            let mut wt = WtClient::connect(config, "/moq")
+                .await
+                .expect("クライアントが WebTransport に接続できること");
+            let idle = open_idle_streams_for_session_gone_test(&mut wt).await;
+            wt.close(MoqtCloseCode::Capsule(0), "bye")
+                .await
+                .expect("セッションをローカルから閉じられること");
+            // サーバーが中断を観測するまでストリームとセッションを保持する
+            let _ = done_rx.await;
+            (wt, idle)
+        };
+        let peer = async move {
+            let mut peer = accept_wt_h3_loopback_peer(&mut server).await;
+            let (uni_recv, bidi) =
+                accept_idle_client_streams_for_session_gone_test(&mut peer).await;
+            assert_idle_client_streams_aborted_with_session_gone(&peer, uni_recv, bidi).await;
+            let _ = done_tx.send(());
+            peer
+        };
+        let (_client, _peer) = tokio::join!(client, peer);
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "ローカル close で待機中のストリームが WT_SESSION_GONE で中断されること"
+    );
+}
+
+/// peer からの WT_CLOSE_SESSION で待機中のストリームが WT_SESSION_GONE で中断されること
+///
+/// ストリームを開いたまま送受信を待機させずに peer が WT_CLOSE_SESSION を送って
+/// セッションを終了し、クライアントが WT_SESSION_GONE の RESET_STREAM_AT と
+/// STOP_SENDING を送ることを確認する。
+#[tokio::test]
+async fn wt_h3_idle_streams_aborted_with_session_gone_on_peer_close() {
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (mut server, _cert) = start_h3_loopback_server();
+        let config = ClientConfig::new(server.local_addr(), "localhost")
+            .enable_webtransport(wt_h3_settings())
+            .insecure();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let client = async move {
+            let mut wt = WtClient::connect(config, "/moq")
+                .await
+                .expect("クライアントが WebTransport に接続できること");
+            let idle = open_idle_streams_for_session_gone_test(&mut wt).await;
+            // サーバーが中断を観測するまでストリームとセッションを保持する
+            let _ = done_rx.await;
+            (wt, idle)
+        };
+        let peer = async move {
+            let mut peer = accept_wt_h3_loopback_peer(&mut server).await;
+            let (uni_recv, bidi) =
+                accept_idle_client_streams_for_session_gone_test(&mut peer).await;
+
+            // peer からの WT_CLOSE_SESSION を CONNECT stream に DATA フレームとして送り、
+            // 直後に FIN で CONNECT stream を閉じる (draft-ietf-webtrans-http3-17 §6)。
+            let capsule = shiguredo_http3::webtransport::capsule::Capsule::CloseSession {
+                error_code: 0,
+                message: "bye".to_string(),
+            };
+            let mut buf = Vec::new();
+            capsule.encode_as_data_frame(&mut buf);
+            peer._connect_send
+                .send_all(&buf)
+                .await
+                .expect("WT_CLOSE_SESSION を送れること");
+            peer._connect_send
+                .finish()
+                .await
+                .expect("CONNECT stream を FIN できること");
+
+            assert_idle_client_streams_aborted_with_session_gone(&peer, uni_recv, bidi).await;
+            let _ = done_tx.send(());
+            peer
+        };
+        let (_client, _peer) = tokio::join!(client, peer);
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "peer からの WT_CLOSE_SESSION で待機中のストリームが WT_SESSION_GONE で中断されること"
+    );
+}
+
+/// WebTransport over HTTP/3 の exporter は tobi-quic が公開していないため Unsupported になること
+///
+/// draft-ietf-webtrans-http3-17 §4.8 は TLS keying material exporter を定めるが、
+/// 依存する tobi-quic の公開 API に exporter が無く、TLS 接続を tobi-quic が所有するため
+/// 実装できない。必要な上流 API は `tobi_quic::Connection` の exporter
+/// (例: `export_keying_material`) である。
+#[tokio::test]
+async fn wt_h3_export_keying_material_is_unsupported() {
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (mut server, _cert) = start_h3_loopback_server();
+        let config = ClientConfig::new(server.local_addr(), "localhost")
+            .enable_webtransport(wt_h3_settings())
+            .insecure();
+        let client = async move {
+            let mut wt = WtClient::connect(config, "/moq")
+                .await
+                .expect("クライアントが WebTransport に接続できること");
+            let idle = open_idle_streams_for_session_gone_test(&mut wt).await;
+            let handle =
+                crate::transport::StreamHandle::WtH3(Arc::new(tokio::sync::Mutex::new(wt)));
+            let mut output = [0u8; 16];
+            let error = handle
+                .export_keying_material(b"label", b"context", &mut output)
+                .await
+                .expect_err("WebTransport over HTTP/3 の exporter は Unsupported になること");
+            assert!(
+                matches!(error, TransportError::Unsupported(_)),
+                "Unsupported として返ること: {error:?}"
+            );
+            (handle, idle)
+        };
+        let peer = async move { accept_wt_h3_loopback_peer(&mut server).await };
+        let (_client, _peer) = tokio::join!(client, peer);
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "WebTransport over HTTP/3 の exporter が Unsupported として返ること"
     );
 }

@@ -347,6 +347,58 @@ fn advertised_datagram_limit_fits_in_a_record() {
     );
 }
 
+/// ピアの上限から送信可能な最大 datagram サイズ (MOQT メッセージ長) を求める
+///
+/// draft-ietf-webtrans-overview-14 §4.2 の「get maximum datagram size」に対応する。
+/// QMux の `send_datagram` は DATAGRAM フレーム全体をピアの `max_datagram_frame_size` と
+/// `max_record_size` の両方と比較するため、小さい方の上限からフレームのヘッダーを
+/// 引いた最大 payload 長を返す。
+#[test]
+fn max_datagram_size_follows_peer_limits() {
+    let mut peer = shiguredo_qmux::transport_params::TransportParameters::default();
+    // DATAGRAM 非対応 (パラメータなし / 値 0) は None
+    assert_eq!(max_datagram_payload(&peer), None);
+    peer.max_datagram_frame_size = Some(0);
+    assert_eq!(max_datagram_payload(&peer), None);
+
+    // max_datagram_frame_size が小さい場合はその上限に収まる payload 長
+    peer.max_datagram_frame_size = Some(1162);
+    assert_eq!(max_datagram_payload(&peer), Some(1159));
+    assert_eq!(
+        datagram_frame_size(1159),
+        Some(1162),
+        "返した payload 長が上限ちょうどになること"
+    );
+    assert!(
+        datagram_frame_size(1160).is_some_and(|size| size > 1162),
+        "1 バイト大きくすると上限を超えること"
+    );
+
+    // max_record_size が小さい場合は Record の上限に収まる payload 長
+    peer.max_datagram_frame_size = Some(65535);
+    peer.max_record_size = shiguredo_qmux::record::DEFAULT_MAX_RECORD_SIZE;
+    assert_eq!(max_datagram_payload(&peer), Some(16379));
+    assert_eq!(
+        datagram_frame_size(16379),
+        Some(shiguredo_qmux::record::DEFAULT_MAX_RECORD_SIZE),
+        "Record の上限ちょうどになること"
+    );
+
+    // 両方の上限が大きい場合は小さい方 (ここでは両方 65535) に収まる payload 長
+    peer.max_record_size = 65535;
+    assert_eq!(max_datagram_payload(&peer), Some(65530));
+    assert_eq!(datagram_frame_size(65530), Some(65535));
+    assert!(
+        datagram_frame_size(65531).is_some_and(|size| size > 65535),
+        "1 バイト大きくすると上限を超えること"
+    );
+
+    // フレームの最小構成 (Type 1 + Length 1) の境界
+    assert_eq!(max_payload_for_datagram_frame(1), None);
+    assert_eq!(max_payload_for_datagram_frame(2), Some(0));
+    assert_eq!(max_payload_for_datagram_frame(3), Some(1));
+}
+
 /// QMux 経由で SETUP を交換し、PUBLISH と SUBSCRIBE が成立する
 ///
 /// TCP + TLS + QMux のテスト peer (`QmuxTestPeerServer`) を立て、実 relay なしで

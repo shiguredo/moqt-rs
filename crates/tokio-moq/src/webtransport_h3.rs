@@ -11,6 +11,7 @@
 //! や、未実装の任意要件 (応答前の optimistic capsule 送信) は対象外とする。
 //! 対象外の詳細は `WtClient::connect` / `WtSession::close` のコメントを参照。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -31,12 +32,14 @@ use tobi_quic::{Client, Connect, IoConfig};
 use crate::quic::tobi::RecvStream as QuicRecvStream;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 
 use crate::error::{Result, TransportError};
 use crate::transport::PeerSessionClose;
 use crate::webtransport::{
-    MoqtCloseCode, WtSessionState, session_policy, update_session_state, wait_until_terminated,
+    MAX_BUFFERED_DATAGRAMS, MAX_BUFFERED_STREAMS, MoqtCloseCode, WT_BUFFERED_STREAM_REJECTED,
+    WtSessionState, session_policy, update_session_state, wait_until_terminated,
 };
 
 /// WebTransport over HTTP/3 の ALPN プロトコル識別子 (RFC 9114 §3.1)
@@ -175,6 +178,8 @@ struct ClientConnectionState {
     h3_conn: ClientConnection,
     /// バックグラウンドのイベント処理後も、購読処理が取り出すまで保持する datagram
     received_datagrams: Vec<Vec<u8>>,
+    /// バッファ上限を超えて破棄した datagram の件数 (初回の破棄だけ warn に出す)
+    dropped_datagrams: u64,
 }
 
 impl ClientConnectionState {
@@ -182,6 +187,7 @@ impl ClientConnectionState {
         Self {
             h3_conn: ClientConnection::new(settings),
             received_datagrams: Vec::new(),
+            dropped_datagrams: 0,
         }
     }
 
@@ -263,7 +269,20 @@ impl ClientConnectionState {
         for event in self.h3_conn.drain_events()? {
             match event {
                 Event::WebTransport(WebTransportEvent::Datagram { payload, .. }) => {
-                    self.received_datagrams.push(payload);
+                    // draft-ietf-webtrans-http3-17 §4.6: 「When the number of buffered datagrams is
+                    // exceeded, a datagram MUST be dropped.」受信ループは直ちに取り出すため、
+                    // これはアプリが取り出さない異常時にメモリを抑える防御的上限である。
+                    if self.received_datagrams.len() < MAX_BUFFERED_DATAGRAMS {
+                        self.received_datagrams.push(payload);
+                    } else {
+                        if self.dropped_datagrams == 0 {
+                            tracing::warn!(
+                                max_buffered_datagrams = MAX_BUFFERED_DATAGRAMS,
+                                "Dropping received WebTransport datagrams because the buffer is full"
+                            );
+                        }
+                        self.dropped_datagrams += 1;
+                    }
                 }
                 event => events.push(event),
             }
@@ -398,7 +417,7 @@ fn process_h3_outcome(
     handle: &tobi_quic::Connection,
     stream_kind: &str,
 ) -> Result<()> {
-    let _ = process_h3_events(outcome.events, session_state, peer_close);
+    let _ = process_h3_events(outcome.events, session_state, peer_close, Some(handle));
     process_h3_result(outcome.result, session_state, handle, stream_kind)
 }
 
@@ -421,6 +440,7 @@ fn process_h3_events(
     events: Vec<Event>,
     session_state: &watch::Sender<WtSessionState>,
     peer_close: &Arc<StdMutex<Option<PeerSessionClose>>>,
+    handle: Option<&tobi_quic::Connection>,
 ) -> Vec<Vec<u8>> {
     let mut datagrams = Vec::new();
     for event in events {
@@ -468,6 +488,37 @@ fn process_h3_events(
                 // 発火するため、`Event::GoawayReceived` は使わない。
                 tracing::info!("WebTransport session draining: session_id={session_id}");
                 update_session_state(session_state, WtSessionState::Draining);
+            }
+            Event::WebTransport(WebTransportEvent::BufferedStreamRejected {
+                stream_id,
+                error_code,
+            }) => {
+                // draft-ietf-webtrans-http3-17 §4.6: バッファ上限を超えたストリームは
+                // RESET_STREAM と STOP_SENDING で WT_BUFFERED_STREAM_REJECTED を使って閉じる
+                // (MUST)。h3 層が保留したストリームを本実装が処理できないため、拒否コードを
+                // 送って閉じる。
+                let Some(handle) = handle else {
+                    tracing::debug!(
+                        stream_id,
+                        error_code,
+                        "Skipping buffered stream rejection without a connection handle"
+                    );
+                    continue;
+                };
+                let handle = handle.clone();
+                // RFC 9000 §2.1: 0x02 ビットが 0 なら双方向、1 なら単方向
+                let bidirectional = stream_id & 0x2 == 0;
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    tracing::warn!(
+                        stream_id,
+                        error_code,
+                        "Cannot reject a buffered WebTransport stream outside a Tokio runtime"
+                    );
+                    continue;
+                };
+                runtime.spawn(async move {
+                    reject_buffered_stream(&handle, stream_id, bidirectional, error_code).await;
+                });
             }
             other => {
                 tracing::debug!("HTTP/3 event: {other:?}");
@@ -985,8 +1036,8 @@ impl WtClient {
         let uni_acceptor = stream_acceptor;
 
         let unblock_notify = Arc::new(Notify::new());
-        let (uni_tx, uni_rx) = mpsc::channel::<WtRecvStream>(16);
-        let (bi_tx, bi_rx) = mpsc::channel::<(WtSendStream, WtRecvStream)>(16);
+        let (uni_tx, uni_rx) = mpsc::channel::<WtRecvStream>(MAX_BUFFERED_STREAMS);
+        let (bi_tx, bi_rx) = mpsc::channel::<(WtSendStream, WtRecvStream)>(MAX_BUFFERED_STREAMS);
         // CONNECT の stream id (= session ID) を単方向ストリームのルーティングタスクへ共有する。
         // 単方向ストリームのタスクは CONNECT より前に spawn されるため、確定値を watch で配る。
         let (session_id_tx, session_id_rx) = watch::channel(None::<u64>);
@@ -995,6 +1046,9 @@ impl WtClient {
         // 初期値の receiver は受け取らず必要とするタスクが `subscribe()` で作る。理由は
         // [`WtSessionState`] を参照する。
         let (session_state_tx, _) = watch::channel(WtSessionState::Active);
+        // セッション終了時に WT_SESSION_GONE で中断するアクティブストリームの台帳。
+        // ルーティングタスクと WtSession で共有し、監視タスクが終了時に走査する。
+        let stream_registry = StreamRegistry::new();
         // peer の WT_CLOSE_SESSION が運んだ終了コードと理由を、接続確立前から共有する。
         // SessionClosed を処理するタスクは複数あり、WtSession の生成前にも動くため
         // (CONNECT stream の受信タスク / datagram 受信タスク)、`WtSession` とは独立に持つ。
@@ -1007,6 +1061,7 @@ impl WtClient {
             reset_stream_at_supported,
             session_state: session_state_tx.clone(),
             peer_close: Arc::clone(&peer_close),
+            streams: stream_registry.clone(),
         };
 
         // 単方向ストリーム受信タスクを先に起動する
@@ -1069,6 +1124,15 @@ impl WtClient {
             [control_send, encoder_send, decoder_send],
         ));
 
+        // セッション終了を監視し、待機中でないストリームも含めて WT_SESSION_GONE で中断する。
+        // WtSession の drop では shutdown の sender drop で監視タスクを終了させる。
+        let stream_monitor_shutdown = spawn_session_stream_abort_monitor(
+            handle.clone(),
+            stream_registry.clone(),
+            reset_stream_at_supported,
+            &session_state_tx,
+        );
+
         Ok(WtSession {
             session_id: connect_stream_id,
             reset_stream_at_supported,
@@ -1080,6 +1144,8 @@ impl WtClient {
             state,
             session_state: session_state_tx,
             peer_close,
+            streams: stream_registry,
+            _stream_monitor_shutdown: stream_monitor_shutdown,
             _close_guard: close_guard,
         })
     }
@@ -1881,6 +1947,13 @@ pub struct WtSession {
     session_state: watch::Sender<WtSessionState>,
     /// peer の WT_CLOSE_SESSION が運んだ終了コードと理由 (観測前は `None`)
     peer_close: Arc<StdMutex<Option<PeerSessionClose>>>,
+    /// セッション終了時に WT_SESSION_GONE で中断するアクティブストリームの台帳
+    streams: StreamRegistry,
+    /// ストリーム中断の監視タスクを WtSession の drop で終了させる sender
+    ///
+    /// WtSession が drop されると sender が drop され、監視タスクが終了して接続ハンドルを
+    /// 手放す。これにより監視タスクが接続を保持し続けない。
+    _stream_monitor_shutdown: oneshot::Sender<()>,
     /// 接続の所有者が drop されたときに接続を閉じるガード
     _close_guard: ConnectionCloseGuard,
 }
@@ -1979,10 +2052,34 @@ impl WtSession {
         StreamHeader::new(self.session_id)
             .expect("session_id must be a client-initiated bidirectional stream ID")
             .encode_unidirectional(&mut header);
-        let header_len = header.len() as u64;
+        let header_len =
+            u32::try_from(header.len()).expect("WebTransport header length fits in u32");
+        // STOP_SENDING 応答と drop 時の自動 reset でも WebTransport ヘッダー長を
+        // Reliable Size にする (draft-ietf-webtrans-http3-17 §4.4)。
+        // ヘッダー送出より前に設定し、直後に STOP_SENDING が届く競合を避ける。
+        set_reliable_reset_prefix(
+            &mut send,
+            u64::from(header_len),
+            self.reset_stream_at_supported,
+        )
+        .await?;
         send.send_all_bytes(Bytes::from(header))
             .await
             .map_err(crate::quic::QuicError::from)?;
+
+        // セッション終了後に開いたストリームは台帳に登録できないため、WT_SESSION_GONE で
+        // 中断して終了として返す (draft-ietf-webtrans-http3-17 §6)。
+        let Some(send_guard) = self.streams.register_send(stream_id, u64::from(header_len)) else {
+            send.set_drop_error_code(WtErrorCode::SessionGone as u64);
+            abort_session_gone_send(
+                &self.handle,
+                stream_id,
+                u64::from(header_len),
+                self.reset_stream_at_supported,
+            )
+            .await;
+            return Err(TransportError::ConnectionClosed);
+        };
 
         Ok(WtSendStream {
             stream_id,
@@ -1991,6 +2088,7 @@ impl WtSession {
             sent_data_len: 0,
             reset_stream_at_supported: self.reset_stream_at_supported,
             session_state: self.session_state_receiver(),
+            send_guard: Some(Box::new(send_guard)),
         })
     }
 
@@ -2064,26 +2162,65 @@ impl WtSession {
             .map_err(TransportError::transport)?;
         let stream_id: u64 = stream.id();
         let (mut send, recv) = stream.split();
-        let recv = QuicRecvStream::new(recv);
+        let mut recv = QuicRecvStream::new(recv);
 
         let mut header = Vec::new();
         // session_id は CONNECT stream ID である (client 起動の双方向、session_id % 4 == 0)
         StreamHeader::new(self.session_id)
             .expect("session_id must be a client-initiated bidirectional stream ID")
             .encode_bidirectional(&mut header);
-        let header_len = header.len() as u64;
+        let header_len =
+            u32::try_from(header.len()).expect("WebTransport header length fits in u32");
+        // STOP_SENDING 応答と drop 時の自動 reset でも WebTransport ヘッダー長を
+        // Reliable Size にする (draft-ietf-webtrans-http3-17 §4.4)。
+        // ヘッダー送出より前に設定し、直後に STOP_SENDING が届く競合を避ける。
+        set_reliable_reset_prefix(
+            &mut send,
+            u64::from(header_len),
+            self.reset_stream_at_supported,
+        )
+        .await?;
         send.send_all_bytes(Bytes::from(header))
             .await
             .map_err(crate::quic::QuicError::from)?;
 
-        Ok(WtBiStream {
+        // セッション終了後に開いたストリームは台帳に登録できないため、両方向を
+        // WT_SESSION_GONE で中断して終了として返す (draft-ietf-webtrans-http3-17 §6)。
+        let Some((send_guard, recv_guard)) = self
+            .streams
+            .register_bidirectional(stream_id, u64::from(header_len))
+        else {
+            send.set_drop_error_code(WtErrorCode::SessionGone as u64);
+            recv.set_drop_error_code(WtErrorCode::SessionGone as u64);
+            abort_session_gone_send(
+                &self.handle,
+                stream_id,
+                u64::from(header_len),
+                self.reset_stream_at_supported,
+            )
+            .await;
+            abort_session_gone_recv(&self.handle, stream_id).await;
+            return Err(TransportError::ConnectionClosed);
+        };
+        let wt_send = WtSendStream {
             stream_id,
-            recv,
             send,
             header_len,
+            sent_data_len: 0,
             reset_stream_at_supported: self.reset_stream_at_supported,
-            pending: Vec::new(),
             session_state: self.session_state_receiver(),
+            send_guard: Some(Box::new(send_guard)),
+        };
+        let wt_recv = WtRecvStream::new(
+            stream_id,
+            recv,
+            Vec::new(),
+            self.session_state_receiver(),
+            Some(recv_guard),
+        );
+        Ok(WtBiStream {
+            send: wt_send,
+            recv: wt_recv,
         })
     }
 
@@ -2106,9 +2243,9 @@ impl WtSession {
     /// 接続レベルの close でも状態を終了へ移すため、新規ストリーム / datagram の拒否と
     /// 既存ストリームの中断は同じように効く。
     ///
-    /// 非対応:
-    /// - CONNECT stream の受信半への `STOP_SENDING` with `WT_SESSION_GONE` (§6 MAY)
-    /// - `WT_CLOSE_SESSION` 受信後に追加データを受信した場合の `H3_MESSAGE_ERROR` reset (§6)
+    /// 受信側の §6 の処理 (CONNECT stream の受信半への `STOP_SENDING` with `WT_SESSION_GONE`、
+    /// `WT_CLOSE_SESSION` 受信後の追加データの `H3_MESSAGE_ERROR` reset) は、この関数ではなく
+    /// CONNECT stream の受信経路が処理する。
     pub async fn close(&mut self, code: MoqtCloseCode, reason: &str) -> Result<()> {
         update_session_state(&self.session_state, WtSessionState::ClosedLocally);
         let code = match code {
@@ -2185,8 +2322,35 @@ impl WtSession {
             };
             (events, s.take_datagrams())
         };
-        let _ = process_h3_events(events, &self.session_state, &self.peer_close);
+        let _ = process_h3_events(
+            events,
+            &self.session_state,
+            &self.peer_close,
+            Some(&self.handle),
+        );
         resolve_buffered_datagrams(datagrams, self.session_state())
+    }
+
+    /// 送信可能な最大 datagram ペイロードサイズを返す
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.2: 「The application MUST be provided with the
+    /// maximum datagram size that it can send.」
+    /// QUIC の DATAGRAM ペイロード上限から HTTP/3 datagram のヘッダー長 (Quarter Stream ID
+    /// の可変長整数) を引いた値を返す。HTTP/3 datagram は空 payload でも
+    /// `send_datagram` がヘッダー付きのバイト列を返すため、その長さを overhead として求める。
+    /// datagram がネゴシエーションされていない場合や、セッションが終了・drain している
+    /// 場合は `None` を返す。
+    pub async fn max_datagram_size(&self) -> Option<usize> {
+        self.ensure_datagram_allowed().ok()?;
+        let overhead = {
+            let s = self
+                .state
+                .lock()
+                .expect("接続状態の mutex が poison されていないこと");
+            s.h3_conn.send_datagram(self.session_id, &[]).ok()?.len()
+        };
+        let quic_max = self.handle.max_datagram_size().await?;
+        Some(quic_max.saturating_sub(overhead))
     }
 
     /// datagram を送信する (publisher 側で使用)
@@ -2402,14 +2566,259 @@ fn session_gone_code() -> StreamErrorCode {
 
 /// wire の HTTP/3 エラーコードから `RequestStreamEnd::Reset` を組み立てる
 ///
-/// `reliable_size` は `RESET_STREAM_AT` を受信したときに埋まる値だが、
-/// `StreamError::Reset` の `final_size` は `RESET_STREAM` でも設定されるため、
-/// `RESET_STREAM_AT` を受信したかを区別できない。受信側では常に `None` にする。
+/// `reliable_size` は `RESET_STREAM_AT` を受信したときに埋まる値で、受信した値をそのまま
+/// `RequestStreamEnd::Reset` の `reliable_size` に渡す。`RESET_STREAM` の `final_size` からは
+/// `RESET_STREAM_AT` を受信したかを区別できないため、値の有無は呼び出し元が持つ。
 fn wt_reset_stream_end(http3_code: u64, reliable_size: Option<u64>) -> RequestStreamEnd {
     RequestStreamEnd::Reset {
         error_code: wt_reset_error_code(http3_code),
         reliable_size,
     }
+}
+
+/// ストリームの方向
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamSide {
+    /// 送信方向
+    Send,
+    /// 受信方向
+    Recv,
+}
+
+/// ストリーム ID ごとのアクティブな方向
+#[derive(Default)]
+struct ActiveStreamDirections {
+    /// 送信方向がある場合の Reliable Size (WebTransport ヘッダー長、server-initiated は 0)
+    send_reliable_size: Option<u64>,
+    /// 受信方向がアクティブか
+    recv: bool,
+}
+
+impl ActiveStreamDirections {
+    fn is_empty(&self) -> bool {
+        self.send_reliable_size.is_none() && !self.recv
+    }
+}
+
+/// セッション終了時に WT_SESSION_GONE で中断するアクティブストリームの台帳
+///
+/// draft-ietf-webtrans-http3-17 §6: 「the endpoint MUST reset the send side and abort
+/// reading on the receive side of all unidirectional and bidirectional streams associated
+/// with the session ... using the WT_SESSION_GONE error code」。
+/// ストリームは送受信を待機していなくても中断する必要があるため、WtSession が台帳を
+/// 共有し、監視タスクがセッション終了時に台帳を走査して tobi-quic の接続ハンドル経由で
+/// 中断する。ストリーム自身は方向ごとのガードを持ち、終端または drop で台帳から外れる。
+#[derive(Clone)]
+struct StreamRegistry {
+    inner: Arc<StdMutex<StreamRegistryInner>>,
+}
+
+#[derive(Default)]
+struct StreamRegistryInner {
+    /// ストリーム ID ごとのアクティブな方向
+    streams: HashMap<u64, ActiveStreamDirections>,
+    /// セッション終了の中断処理を済ませたか (以後の登録を拒否する)
+    closed: bool,
+}
+
+impl StreamRegistry {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(StreamRegistryInner::default())),
+        }
+    }
+
+    /// 送信方向を登録する。終了処理後は登録せず `None` を返す
+    fn register_send(&self, stream_id: u64, reliable_size: u64) -> Option<StreamDirectionGuard> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("ストリーム台帳の mutex が poison されていないこと");
+        if inner.closed {
+            return None;
+        }
+        inner
+            .streams
+            .entry(stream_id)
+            .or_default()
+            .send_reliable_size = Some(reliable_size);
+        Some(StreamDirectionGuard {
+            registry: self.clone(),
+            stream_id,
+            side: StreamSide::Send,
+        })
+    }
+
+    /// 受信方向を登録する。終了処理後は登録せず `None` を返す
+    fn register_recv(&self, stream_id: u64) -> Option<StreamDirectionGuard> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("ストリーム台帳の mutex が poison されていないこと");
+        if inner.closed {
+            return None;
+        }
+        inner.streams.entry(stream_id).or_default().recv = true;
+        Some(StreamDirectionGuard {
+            registry: self.clone(),
+            stream_id,
+            side: StreamSide::Recv,
+        })
+    }
+
+    /// 双方向ストリームの送受信方向をまとめて登録する
+    ///
+    /// 片方だけ登録される中途半端な状態を避けるため、同じロック保持中に行う。
+    fn register_bidirectional(
+        &self,
+        stream_id: u64,
+        send_reliable_size: u64,
+    ) -> Option<(StreamDirectionGuard, StreamDirectionGuard)> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("ストリーム台帳の mutex が poison されていないこと");
+        if inner.closed {
+            return None;
+        }
+        let entry = inner.streams.entry(stream_id).or_default();
+        entry.send_reliable_size = Some(send_reliable_size);
+        entry.recv = true;
+        Some((
+            StreamDirectionGuard {
+                registry: self.clone(),
+                stream_id,
+                side: StreamSide::Send,
+            },
+            StreamDirectionGuard {
+                registry: self.clone(),
+                stream_id,
+                side: StreamSide::Recv,
+            },
+        ))
+    }
+
+    /// 台帳を閉じて全エントリを取り出す
+    fn close_and_drain(&self) -> Vec<(u64, ActiveStreamDirections)> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("ストリーム台帳の mutex が poison されていないこと");
+        inner.closed = true;
+        inner.streams.drain().collect()
+    }
+
+    /// 指定方向の登録を解除する
+    fn unregister(&self, stream_id: u64, side: StreamSide) {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("ストリーム台帳の mutex が poison されていないこと");
+        let Some(entry) = inner.streams.get_mut(&stream_id) else {
+            return;
+        };
+        match side {
+            StreamSide::Send => entry.send_reliable_size = None,
+            StreamSide::Recv => entry.recv = false,
+        }
+        if entry.is_empty() {
+            inner.streams.remove(&stream_id);
+        }
+    }
+}
+
+/// ストリームの方向を台帳から解除するガード
+struct StreamDirectionGuard {
+    registry: StreamRegistry,
+    stream_id: u64,
+    side: StreamSide,
+}
+
+impl Drop for StreamDirectionGuard {
+    fn drop(&mut self) {
+        self.registry.unregister(self.stream_id, self.side);
+    }
+}
+
+/// セッション終了時に送信方向を WT_SESSION_GONE で中断する
+///
+/// draft-ietf-webtrans-http3-17 §6 の MUST に従う。ピアが `reset_stream_at` を
+/// 広告している場合は WebTransport ヘッダー長を Reliable Size にした RESET_STREAM_AT を
+/// 使い、未対応なら RESET_STREAM にフォールバックする (§4.4)。
+async fn abort_session_gone_send(
+    handle: &tobi_quic::Connection,
+    stream_id: u64,
+    reliable_size: u64,
+    reset_stream_at_supported: bool,
+) {
+    let error_code = WtErrorCode::SessionGone as u64;
+    let result = if reset_stream_at_supported {
+        handle
+            .reset_stream_at(stream_id, error_code, reliable_size)
+            .await
+    } else {
+        handle.reset_stream(stream_id, error_code).await
+    };
+    if let Err(error) = result {
+        tracing::debug!(
+            stream_id,
+            error = %error,
+            "Failed to reset WebTransport send stream with WT_SESSION_GONE"
+        );
+    }
+}
+
+/// セッション終了時に受信方向の読み取りを WT_SESSION_GONE で中断する
+async fn abort_session_gone_recv(handle: &tobi_quic::Connection, stream_id: u64) {
+    let error_code = WtErrorCode::SessionGone as u64;
+    if let Err(error) = handle.stop_sending(stream_id, error_code).await {
+        tracing::debug!(
+            stream_id,
+            error = %error,
+            "Failed to stop WebTransport receive stream with WT_SESSION_GONE"
+        );
+    }
+}
+
+/// 台帳の全アクティブストリームを WT_SESSION_GONE で中断する
+async fn abort_all_session_streams(
+    handle: &tobi_quic::Connection,
+    registry: &StreamRegistry,
+    reset_stream_at_supported: bool,
+) {
+    for (stream_id, directions) in registry.close_and_drain() {
+        if let Some(reliable_size) = directions.send_reliable_size {
+            abort_session_gone_send(handle, stream_id, reliable_size, reset_stream_at_supported)
+                .await;
+        }
+        if directions.recv {
+            abort_session_gone_recv(handle, stream_id).await;
+        }
+    }
+}
+
+/// セッション終了を監視してアクティブストリームを中断するタスクを起動する
+///
+/// 監視タスクは WtSession が drop されると `shutdown` の sender drop で終了する。
+/// これにより WtSession より長く接続ハンドルを保持しない。
+fn spawn_session_stream_abort_monitor(
+    handle: tobi_quic::Connection,
+    registry: StreamRegistry,
+    reset_stream_at_supported: bool,
+    session_state: &watch::Sender<WtSessionState>,
+) -> oneshot::Sender<()> {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let mut state_rx = session_state.subscribe();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx => {}
+            _ = wait_until_terminated(&mut state_rx) => {
+                abort_all_session_streams(&handle, &registry, reset_stream_at_supported).await;
+            }
+        }
+    });
+    shutdown_tx
 }
 
 // ---------------------------------------------------------------------------
@@ -2428,8 +2837,9 @@ pub struct WtSendStream {
     /// WebTransport ストリームヘッダーの長さ (バイト)
     ///
     /// `RESET_STREAM_AT` の Reliable Size にヘッダー長を加える
-    /// (draft-ietf-webtrans-http3-17 §4.4)。
-    header_len: u64,
+    /// (draft-ietf-webtrans-http3-17 §4.4)。WebTransport ヘッダーは最大 9 バイトであり、
+    /// u32 に収まる。
+    header_len: u32,
     /// この送信方向で送ったアプリケーションデータの長さ (バイト)
     ///
     /// Final Size は `header_len + sent_data_len` になる。
@@ -2437,6 +2847,12 @@ pub struct WtSendStream {
     /// ピアが `reset_stream_at` transport parameter を提示しているか
     reset_stream_at_supported: bool,
     session_state: watch::Receiver<WtSessionState>,
+    /// セッション終了時に中断する台帳の送信方向ガード
+    ///
+    /// finish / reset で送信方向が終端したら `None` にして台帳から外す。
+    /// `WtSendStream` は `transport::SendStream` に含まれ、そのサイズが
+    /// `moqt_client::BidiMessage` の variant サイズへ波及するため、ガードは Box で持つ。
+    send_guard: Option<Box<StreamDirectionGuard>>,
 }
 
 impl WtSendStream {
@@ -2476,12 +2892,17 @@ impl WtSendStream {
 
     /// ストリームの送信方向を終了する (FIN)
     pub async fn finish(&mut self) -> Result<()> {
-        self.send.finish().await.map_err(|e| {
+        let result = self.send.finish().await.map_err(|e| {
             TransportError::from_send_error(
                 crate::quic::QuicError::from(e),
                 TransportError::transport,
             )
-        })
+        });
+        if result.is_ok() {
+            // 送信方向が終端したため、セッション終了時の中断対象から外す
+            self.send_guard = None;
+        }
+        result
     }
 
     /// ストリームの送信方向を reset する
@@ -2496,7 +2917,7 @@ impl WtSendStream {
     /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
     pub async fn reset(&mut self, error_code: u64, reliable_size: Option<u64>) -> Result<()> {
         let error_code = stream_application_error(StreamErrorCode::Application(error_code))?;
-        match reliable_size {
+        let result = match reliable_size {
             Some(size) => {
                 if !self.reset_stream_at_supported {
                     return Err(TransportError::Unsupported(
@@ -2504,7 +2925,7 @@ impl WtSendStream {
                     ));
                 }
                 let reliable_size =
-                    absolute_reliable_size(self.header_len, self.sent_data_len, size)?;
+                    absolute_reliable_size(u64::from(self.header_len), self.sent_data_len, size)?;
                 self.send
                     .reset_stream_at(error_code, reliable_size)
                     .await
@@ -2519,7 +2940,9 @@ impl WtSendStream {
                 // アプリの offset 指定が無い場合も、従来どおりヘッダー長までを
                 // Reliable Size にする (ピアが対応している場合)
                 let result = if self.reset_stream_at_supported {
-                    self.send.reset_stream_at(error_code, self.header_len).await
+                    self.send
+                        .reset_stream_at(error_code, u64::from(self.header_len))
+                        .await
                 } else {
                     self.send.reset_stream(error_code).await
                 };
@@ -2530,7 +2953,12 @@ impl WtSendStream {
                     )
                 })
             }
+        };
+        if result.is_ok() {
+            // 送信方向が終端したため、セッション終了時の中断対象から外す
+            self.send_guard = None;
         }
+        result
     }
 
     /// セッション終了時の中断 (draft-ietf-webtrans-http3-16 §6)
@@ -2553,6 +2981,8 @@ impl WtSendStream {
                 );
             }
         }
+        // セッション終了の中断は済んだため、台帳から外す
+        self.send_guard = None;
     }
 
     /// エラーコードの種別を指定してストリームの送信方向を reset する
@@ -2560,7 +2990,9 @@ impl WtSendStream {
         let error_code = stream_application_error(code)?;
         // WebTransport ヘッダーの長さまでを Reliable Size にする (§4.4)
         let result = if self.reset_stream_at_supported {
-            self.send.reset_stream_at(error_code, self.header_len).await
+            self.send
+                .reset_stream_at(error_code, u64::from(self.header_len))
+                .await
         } else {
             self.send.reset_stream(error_code).await
         };
@@ -2575,6 +3007,18 @@ impl WtSendStream {
     /// ストリーム ID を返す (publisher 側で使用)
     pub fn stream_id(&self) -> u64 {
         self.stream_id
+    }
+}
+
+impl Drop for WtSendStream {
+    fn drop(&mut self) {
+        // セッション終了後に drop された送信ストリームが、監視タスクの WT_SESSION_GONE と
+        // 異なるエラーコードで自動 RESET_STREAM を送らないよう、tobi-quic の drop 時の
+        // エラーコードを合わせる。セッションが有効な間は従来どおり既定値のままにする。
+        if session_policy(*self.session_state.borrow()).abort_streams {
+            self.send
+                .set_drop_error_code(WtErrorCode::SessionGone as u64);
+        }
     }
 }
 
@@ -2603,6 +3047,73 @@ fn absolute_reliable_size(header_len: u64, sent_data_len: u64, reliable_size: u6
     Ok(absolute)
 }
 
+/// tobi-quic の自動 reset に WebTransport ヘッダー長を reliable reset prefix として設定する
+///
+/// draft-ietf-webtrans-http3-17 §4.4 は「WebTransport implementations MUST use the
+/// RESET_STREAM_AT frame ... when resetting a WebTransport data stream, with a Reliable Size set
+/// to the size of the WebTransport header on that stream plus any offset provided by the
+/// application」と定める。tobi-quic は STOP_SENDING への応答と未終端ストリームの drop で
+/// 自動的に reset するため、ストリーム作成時にヘッダー長を設定しておく。
+/// ピアが `reset_stream_at` を広告していない場合は従来どおり `RESET_STREAM` にフォールバックし、
+/// 明示的な `reset` の挙動は変えない。
+async fn set_reliable_reset_prefix(
+    send: &mut SendStream,
+    header_len: u64,
+    reset_stream_at_supported: bool,
+) -> Result<()> {
+    if reset_stream_at_supported {
+        send.set_reliable_reset_prefix(header_len)
+            .await
+            .map_err(crate::quic::QuicError::from)?;
+    }
+    Ok(())
+}
+
+/// バッファ上限を超えた WebTransport ストリームを WT_BUFFERED_STREAM_REJECTED で拒否する
+///
+/// draft-ietf-webtrans-http3-17 §4.6: 「When the number of buffered streams is exceeded, a
+/// stream MUST be closed by sending a RESET_STREAM and/or STOP_SENDING with the
+/// WT_BUFFERED_STREAM_REJECTED error code.」
+/// 受信方向は STOP_SENDING で閉じ、双方向ストリームの送信方向は RESET_STREAM で閉じる。
+/// 送信方向が無い単方向ストリームに RESET_STREAM は送れない。
+/// error_code は h3 層がイベントで渡す値をそのまま使う (通常は
+/// WT_BUFFERED_STREAM_REJECTED)。
+async fn reject_buffered_stream(
+    handle: &tobi_quic::Connection,
+    stream_id: u64,
+    bidirectional: bool,
+    error_code: u64,
+) {
+    if let Err(error) = handle.stop_sending(stream_id, error_code).await {
+        tracing::warn!(
+            stream_id,
+            error_code,
+            error = %error,
+            "Failed to send STOP_SENDING for a rejected WebTransport stream"
+        );
+    }
+    if !bidirectional {
+        return;
+    }
+    // ピアが RESET_STREAM_AT を広告していれば Reliable Size 0 の RESET_STREAM_AT を使う
+    // (draft-ietf-webtrans-http3-17 §4.4)。未対応なら RESET_STREAM にフォールバックする。
+    if let Err(error) = handle.reset_stream_at(stream_id, error_code, 0).await {
+        tracing::debug!(
+            stream_id,
+            error = %error,
+            "Falling back to RESET_STREAM for a rejected WebTransport stream"
+        );
+        if let Err(error) = handle.reset_stream(stream_id, error_code).await {
+            tracing::warn!(
+                stream_id,
+                error_code,
+                error = %error,
+                "Failed to send RESET_STREAM for a rejected WebTransport stream"
+            );
+        }
+    }
+}
+
 /// WebTransport の受信ストリーム
 ///
 /// ストリームタイプ判定で読みすぎたバイトを `pending` に保持し、
@@ -2616,6 +3127,10 @@ pub struct WtRecvStream {
     recv: QuicRecvStream,
     pending: Vec<u8>,
     session_state: watch::Receiver<WtSessionState>,
+    /// セッション終了時に中断する台帳の受信方向ガード
+    ///
+    /// FIN / reset の観測または stop_sending で受信方向が終端したら `None` にして台帳から外す。
+    recv_guard: Option<Box<StreamDirectionGuard>>,
 }
 
 /// WebTransport ストリームから取り出した 1 要素
@@ -2646,12 +3161,14 @@ impl WtRecvStream {
         recv: QuicRecvStream,
         pending: Vec<u8>,
         session_state: watch::Receiver<WtSessionState>,
+        recv_guard: Option<StreamDirectionGuard>,
     ) -> Self {
         Self {
             stream_id,
             recv,
             pending,
             session_state,
+            recv_guard: recv_guard.map(Box::new),
         }
     }
 
@@ -2669,15 +3186,27 @@ impl WtRecvStream {
         tokio::select! {
             received = self.recv.receive() => match received {
                 Ok(Some(data)) => Ok(RecvChunk::Data(data)),
-                Ok(None) => Ok(RecvChunk::End(RequestStreamEnd::Fin)),
+                Ok(None) => {
+                    // 受信方向が FIN で終端したため、セッション終了時の中断対象から外す
+                    self.recv_guard = None;
+                    Ok(RecvChunk::End(RequestStreamEnd::Fin))
+                }
                 Err(crate::quic::QuicError::Reset {
                     error_code,
                     reliable_size,
-                }) => Ok(RecvChunk::End(wt_reset_stream_end(
-                    error_code,
-                    reliable_size,
-                ))),
-                Err(e) => Err(TransportError::transport(e)),
+                }) => {
+                    // 受信方向が reset で終端したため、セッション終了時の中断対象から外す
+                    self.recv_guard = None;
+                    Ok(RecvChunk::End(wt_reset_stream_end(
+                        error_code,
+                        reliable_size,
+                    )))
+                }
+                Err(e) => {
+                    // 接続終了などの受信エラーは受信方向の終端である
+                    self.recv_guard = None;
+                    Err(TransportError::transport(e))
+                }
             },
             _ = wait_until_terminated(&mut self.session_state) => {
                 self.abort_session_gone().await;
@@ -2713,14 +3242,22 @@ impl WtRecvStream {
                 );
             }
         }
+        // セッション終了の中断は済んだため、台帳から外す
+        self.recv_guard = None;
     }
 
     /// エラーコードの種別を指定して受信方向へ STOP_SENDING を送出する
     async fn stop_sending_with(&mut self, code: StreamErrorCode) -> Result<()> {
-        self.recv
+        let result = self
+            .recv
             .stop_sending(stream_application_error(code)?)
             .await
-            .map_err(TransportError::transport)
+            .map_err(TransportError::transport);
+        if result.is_ok() {
+            // 受信方向を cancel したため、セッション終了時の中断対象から外す
+            self.recv_guard = None;
+        }
+        result
     }
 
     /// ストリーム ID を返す (subscriber 側で使用)
@@ -2729,17 +3266,22 @@ impl WtRecvStream {
     }
 }
 
+impl Drop for WtRecvStream {
+    fn drop(&mut self) {
+        // セッション終了後に drop された受信ストリームが、監視タスクの WT_SESSION_GONE と
+        // 異なるエラーコードで自動 STOP_SENDING を送らないよう、tobi-quic の drop 時の
+        // エラーコードを合わせる。セッションが有効な間は従来どおり既定値のままにする。
+        if session_policy(*self.session_state.borrow()).abort_streams {
+            self.recv
+                .set_drop_error_code(WtErrorCode::SessionGone as u64);
+        }
+    }
+}
+
 /// WebTransport の双方向ストリーム
 pub struct WtBiStream {
-    stream_id: u64,
-    recv: QuicRecvStream,
-    send: SendStream,
-    /// WebTransport ストリームヘッダーの長さ (バイト)
-    header_len: u64,
-    /// ピアが `reset_stream_at` transport parameter を提示しているか
-    reset_stream_at_supported: bool,
-    pending: Vec<u8>,
-    session_state: watch::Receiver<WtSessionState>,
+    send: WtSendStream,
+    recv: WtRecvStream,
 }
 
 impl WtBiStream {
@@ -2747,17 +3289,7 @@ impl WtBiStream {
     ///
     /// 分解後の双方がセッション終了を観測できるよう、状態の receiver は clone して渡す。
     pub fn into_parts(self) -> (WtSendStream, WtRecvStream) {
-        (
-            WtSendStream {
-                stream_id: self.stream_id,
-                send: self.send,
-                header_len: self.header_len,
-                sent_data_len: 0,
-                reset_stream_at_supported: self.reset_stream_at_supported,
-                session_state: self.session_state.clone(),
-            },
-            WtRecvStream::new(self.stream_id, self.recv, self.pending, self.session_state),
-        )
+        (self.send, self.recv)
     }
 }
 
@@ -2820,6 +3352,16 @@ enum RouteAction {
 /// sessions are not considered invalid for the purposes of this check" により接続を閉じない。
 /// 単方向は MOQT 層へ渡さず読み捨て、双方向は HTTP/3 層へ流す (従来動作)。
 ///
+/// 双方向ストリームの `InvalidFormat` は signal が 0x41 でないことを表す。
+/// draft-ietf-webtrans-http3-17 §4.3 はサーバー開始の双方向ストリームを signal 0x41 と
+/// session ID で始まると定める。RFC 9114 §6.1 は「Clients MUST treat receipt of a
+/// server-initiated bidirectional stream as a connection error of type
+/// H3_STREAM_CREATION_ERROR unless such an extension has been negotiated.」と定めるため、
+/// 双方向の `InvalidFormat` は `H3_STREAM_CREATION_ERROR` で接続を閉じる。単方向の
+/// `InvalidFormat` は `classify_uni_stream_checked` が返さない (未知のストリーム型は
+/// `Http3` として h3 層へ渡り、h3 層が `H3_STREAM_CREATION_ERROR` にする) が、
+/// 網羅性のため読み捨てを固定する。
+///
 /// datagram 経路は対象外である。依存する shiguredo_http3 は datagram の session ID 不正に
 /// H3_DATAGRAM_ERROR を返すため、H3_ID_ERROR にするには crate 側の変更が要る。
 fn decide_route(direction: StreamDirection, input: RouteInput) -> RouteAction {
@@ -2835,7 +3377,10 @@ fn decide_route(direction: StreamDirection, input: RouteInput) -> RouteAction {
         RouteInput::InvalidSessionId | RouteInput::SessionIdOutOfRange => {
             RouteAction::CloseConnection(H3ErrorCode::IdError)
         }
-        RouteInput::InvalidFormat => RouteAction::Discard,
+        RouteInput::InvalidFormat => match direction {
+            StreamDirection::Uni => RouteAction::Discard,
+            StreamDirection::Bi => RouteAction::CloseConnection(H3ErrorCode::StreamCreationError),
+        },
     }
 }
 
@@ -2870,6 +3415,8 @@ struct RouteContext {
     /// 受信タスクと同じく SessionClosed を最初に観測し得る。観測した値を
     /// `WtSession` と共有する。
     peer_close: Arc<StdMutex<Option<PeerSessionClose>>>,
+    /// セッション終了時に WT_SESSION_GONE で中断するアクティブストリームの台帳
+    streams: StreamRegistry,
 }
 
 /// 単方向ストリームをタイプで判別してルーティングする
@@ -2951,13 +3498,38 @@ async fn route_uni_stream(
         RouteAction::ForwardToMoqt => {
             let offset = data_offset.expect("WebTransport classification records a data offset");
             let pending = type_buf[offset..].to_vec();
+            // セッション終了後に届いたストリームは台帳に登録できないため、WT_SESSION_GONE で
+            // 中断する (draft-ietf-webtrans-http3-17 §6)。
+            let Some(recv_guard) = context.streams.register_recv(stream_id) else {
+                recv_stream.set_drop_error_code(WtErrorCode::SessionGone as u64);
+                abort_session_gone_recv(&context.handle, stream_id).await;
+                return;
+            };
             let wt_recv = WtRecvStream::new(
                 stream_id,
                 recv_stream,
                 pending,
                 context.session_state.subscribe(),
+                Some(recv_guard),
             );
-            let _ = uni_tx.send(wt_recv).await;
+            // draft-ietf-webtrans-http3-17 §4.6: バッファ上限を超えたストリームは
+            // WT_BUFFERED_STREAM_REJECTED で閉じる (MUST)。try_send でブロックせず、
+            // 明示的に STOP_SENDING を送ってから drop する (drop 時の自動 STOP_SENDING が
+            // 別のコードになるのを避ける)。
+            match uni_tx.try_send(wt_recv) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(wt_recv)) => {
+                    reject_buffered_stream(
+                        &context.handle,
+                        stream_id,
+                        false,
+                        WT_BUFFERED_STREAM_REJECTED,
+                    )
+                    .await;
+                    drop(wt_recv);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
         RouteAction::ForwardToH3 => {
             // 制御 / QPACK ストリームは h3 層の管轄である。feed のあとは必ず drain して
@@ -3042,6 +3614,8 @@ async fn route_uni_stream(
 /// ヘッダーを読み捨てた残りを payload として公開する。
 /// 自 session 以外の session_id を持つストリームは MOQT の request stream ではないため
 /// HTTP/3 層へ渡す。
+/// signal が 0x41 でない形式不正は RFC 9114 §6.1 に従い H3_STREAM_CREATION_ERROR で
+/// 接続を閉じる。
 async fn route_bi_stream(
     session_id: u64,
     stream_id: u64,
@@ -3049,7 +3623,7 @@ async fn route_bi_stream(
     bi_tx: mpsc::Sender<(WtSendStream, WtRecvStream)>,
     context: RouteContext,
 ) {
-    let (send_stream, recv_stream) = stream.split();
+    let (mut send_stream, recv_stream) = stream.split();
     let mut recv_stream = QuicRecvStream::new(recv_stream);
     let mut header_buf: Vec<u8> = Vec::new();
     let mut data_offset: Option<usize> = None;
@@ -3088,6 +3662,36 @@ async fn route_bi_stream(
         RouteAction::ForwardToMoqt => {
             let offset = data_offset.expect("WebTransport classification records a data offset");
             let pending = header_buf[offset..].to_vec();
+            // server 開始 bidi では自側の送信方向に WebTransport ヘッダーがないため、
+            // reliable reset prefix は 0 にする。STOP_SENDING 応答と drop 時の自動 reset を
+            // RESET_STREAM_AT にする (draft-ietf-webtrans-http3-17 §4.4)。
+            if let Err(e) =
+                set_reliable_reset_prefix(&mut send_stream, 0, context.reset_stream_at_supported)
+                    .await
+            {
+                tracing::warn!(
+                    stream_id,
+                    error = %e,
+                    "Failed to set the reliable reset prefix for a server-initiated WebTransport stream"
+                );
+            }
+            // セッション終了後に届いたストリームは台帳に登録できないため、両方向を
+            // WT_SESSION_GONE で中断する (draft-ietf-webtrans-http3-17 §6)。
+            let Some((send_guard, recv_guard)) =
+                context.streams.register_bidirectional(stream_id, 0)
+            else {
+                send_stream.set_drop_error_code(WtErrorCode::SessionGone as u64);
+                recv_stream.set_drop_error_code(WtErrorCode::SessionGone as u64);
+                abort_session_gone_send(
+                    &context.handle,
+                    stream_id,
+                    0,
+                    context.reset_stream_at_supported,
+                )
+                .await;
+                abort_session_gone_recv(&context.handle, stream_id).await;
+                return;
+            };
             let wt_send = WtSendStream {
                 stream_id,
                 send: send_stream,
@@ -3097,14 +3701,33 @@ async fn route_bi_stream(
                 sent_data_len: 0,
                 reset_stream_at_supported: context.reset_stream_at_supported,
                 session_state: context.session_state.subscribe(),
+                send_guard: Some(Box::new(send_guard)),
             };
             let wt_recv = WtRecvStream::new(
                 stream_id,
                 recv_stream,
                 pending,
                 context.session_state.subscribe(),
+                Some(recv_guard),
             );
-            let _ = bi_tx.send((wt_send, wt_recv)).await;
+            // draft-ietf-webtrans-http3-17 §4.6: バッファ上限を超えたストリームは
+            // WT_BUFFERED_STREAM_REJECTED で閉じる (MUST)。try_send でブロックせず、
+            // 明示的に STOP_SENDING / RESET_STREAM を送ってから drop する。
+            match bi_tx.try_send((wt_send, wt_recv)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full((wt_send, wt_recv))) => {
+                    reject_buffered_stream(
+                        &context.handle,
+                        stream_id,
+                        true,
+                        WT_BUFFERED_STREAM_REJECTED,
+                    )
+                    .await;
+                    drop(wt_send);
+                    drop(wt_recv);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
         RouteAction::ForwardToH3 => {
             // 他 session の双方向ストリームは HTTP/3 層の管轄である。feed のあとは必ず drain して
@@ -3126,8 +3749,8 @@ async fn route_bi_stream(
         RouteAction::CloseConnection(code) => {
             close_connection_with_h3_error(&context.handle, code.code(), "bidirectional stream");
         }
-        // 双方向の形式不正は MOQT 層へ渡さず drop する (従来動作)。追加受信待ちはループ内で
-        // 消化されるためこの時点では残らない
+        // 双方向の InvalidFormat は `decide_route` が接続エラーにするため、ここへ来る
+        // `Discard` は現状ない。追加受信待ちはループ内で消化されるため `Continue` も残らない
         RouteAction::Discard | RouteAction::Continue => {}
     }
 }

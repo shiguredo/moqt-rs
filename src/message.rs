@@ -100,9 +100,9 @@ pub(crate) const SUBSCRIBE_OK_ALLOWED_PARAMS: &[u64] = &[PARAM_EXPIRES, PARAM_LA
 /// これは codec 層が REQUEST_OK のワイヤ妥当性検証に用いる許可集合である。
 /// §9.3 は応答 context ごとの許可パラメータを列挙し、その和集合は `EXPIRES` と
 /// `LARGEST_OBJECT` の 2 型になる。本ライブラリが実装する PUBLISH_OK / FETCH_OK /
-/// REQUEST_UPDATE_OK / TRACK_STATUS_OK では EXPIRES と LARGEST_OBJECT の 2 型で和集合が
-/// 尽きる (実装しない SUBSCRIBE_NAMESPACE_OK / SUBSCRIBE_TRACKS_OK /
-/// PUBLISH_NAMESPACE_OK も EXPIRES のみ)。
+/// REQUEST_UPDATE_OK / TRACK_STATUS_OK の和集合はこの 2 型で尽き、namespace 系の初回応答
+/// (PUBLISH_NAMESPACE_OK / SUBSCRIBE_NAMESPACE_OK / SUBSCRIBE_TRACKS_OK) は EXPIRES のみ、
+/// 更新応答は EXPIRES と LARGEST_OBJECT を許す。
 ///
 /// 和集合外のパラメータの受信は §9.19.1 (Parameter Scope) の MUST により
 /// INVALID_PARAMETER で閉じる。decode 側はこの MUST に対応する検証であり、encode 側の

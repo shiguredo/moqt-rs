@@ -3,6 +3,9 @@ use super::*;
 #[test]
 fn all_optional_string_fields() {
     // parentName は cloneTracks 内でのみ許可されるため tracks には含めない
+    // draft-ietf-moq-msf-02 §5.2.4.1 (Required fields per packaging and track type):
+    // "Fields with no meaning for a given pair SHOULD NOT be included" のため、映像向けの
+    // track に channelConfig を持たせず、音声向けの track で channelConfig を確認する。
     let json = br#"{
             "version": "draft-02",
             "tracks": [{
@@ -16,9 +19,17 @@ fn all_optional_string_fields() {
                 "codec": "av01",
                 "bitrate": 1000000,
                 "mimeType": "video/mp4",
-                "channelConfig": "stereo",
                 "lang": "en",
                 "initRef": "init1"
+            }, {
+                "name": "a",
+                "packaging": "loc",
+                "isLive": true,
+                "role": "audio",
+                "codec": "opus",
+                "bitrate": 32000,
+                "samplerate": 48000,
+                "channelConfig": "stereo"
             }],
             "initDataList": [
                 {"id": "init1", "type": "inline", "data": "AAEC"}
@@ -35,10 +46,15 @@ fn all_optional_string_fields() {
     assert_eq!(t.label, Some("Main Camera".to_string()));
     assert_eq!(t.codec, Some("av01".to_string()));
     assert_eq!(t.mime_type, Some("video/mp4".to_string()));
-    assert_eq!(t.channel_config, Some("stereo".to_string()));
+    assert_eq!(t.channel_config, None);
     assert_eq!(t.lang, Some("en".to_string()));
     assert_eq!(t.parent_name, None);
     assert_eq!(t.init_ref, Some("init1".to_string()));
+    assert_eq!(
+        cat.tracks[1].channel_config,
+        Some("stereo".to_string()),
+        "音声向けの track の channelConfig を読み取ること"
+    );
     assert_eq!(cat.init_data_list.len(), 1);
     assert_eq!(cat.init_data_list[0].id, "init1");
     assert_eq!(cat.init_data_list[0].kind, MsfInitDataKind::Inline);
@@ -813,5 +829,223 @@ fn lang_tag_abnf_is_enforced() {
                 .is_err(),
             "ABNF に一致しない lang を拒否すること: {lang}"
         );
+    }
+}
+
+/// audio-only の track に映像向けのフィールドが含まれる場合は拒否すること
+///
+/// draft-ietf-moq-msf-02 §5.2.21 (Framerate): "This property SHOULD only accompany video or
+/// other frame-based content." / §5.2.25 (Maximum GOP Duration): "This property SHOULD only
+/// accompany video tracks." / §5.2.27 / §5.2.28 (Width / Height): "This property SHOULD
+/// accompany tracks which have a visual representation." / §5.2.31 / §5.2.32 (Display width /
+/// Display height): "This property SHOULD only accompany tracks which have a visual
+/// representation."
+#[test]
+fn audio_track_rejects_visual_only_fields() {
+    for (field, value) in [
+        ("framerate", "30"),
+        ("maxGopDuration", "2000"),
+        ("width", "1280"),
+        ("height", "720"),
+        ("displayWidth", "1280"),
+        ("displayHeight", "720"),
+    ] {
+        let json = format!(
+            r#"{{"version":"draft-02","tracks":[{{"name":"a","packaging":"loc","isLive":true,"role":"audio","codec":"opus","bitrate":32000,"samplerate":48000,"channelConfig":"2","{field}":{value}}}]}}"#
+        );
+        let error = MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+            .expect_err("audio track の映像向けフィールドは拒否されること");
+        assert!(
+            matches!(&error, MessageError::InvalidCatalog(message) if message.contains("SHOULD NOT specify") && message.contains(field)),
+            "audio track の {field} を拒否する理由が分かること: {error:?}"
+        );
+    }
+
+    // encode でも audio track の映像向けフィールドを拒否する
+    let mut track = MsfTrack::new("a".to_string(), MsfPackaging::Loc, true);
+    track.role = Some("audio".to_string());
+    track.codec = Some("opus".to_string());
+    track.bitrate = Some(32_000);
+    track.samplerate = Some(48_000);
+    track.channel_config = Some("2".to_string());
+    track.width = Some(1280);
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![track];
+    let error = MsfCatalogDocument::Full(catalog)
+        .encode(MsfCompression::None)
+        .expect_err("audio track の width は encode でも拒否されること");
+    assert!(
+        matches!(&error, MessageError::InvalidCatalog(message) if message.contains("SHOULD NOT specify width")),
+        "encode の width 拒否理由が分かること: {error:?}"
+    );
+}
+
+/// media 以外の packaging の track に映像向けのフィールドが含まれる場合は拒否すること
+#[test]
+fn non_media_packaging_rejects_visual_only_fields() {
+    for packaging in ["moqlog", "moqmetrics", "catalog"] {
+        let json = format!(
+            r#"{{"version":"draft-02","tracks":[{{"name":"t","packaging":"{packaging}","isLive":true,"framerate":30}}]}}"#
+        );
+        let error = MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+            .expect_err("media 以外の packaging の framerate は拒否されること");
+        assert!(
+            matches!(&error, MessageError::InvalidCatalog(message) if message.contains("SHOULD NOT specify framerate") && message.contains(packaging)),
+            "packaging {packaging} の framerate 拒否理由が分かること: {error:?}"
+        );
+    }
+    // eventtimeline は eventType を満たしたうえで拒否されることを確認する
+    let json = r#"{"version":"draft-02","tracks":[{"name":"t","packaging":"eventtimeline","isLive":true,"eventType":"com.example.cue","maxGopDuration":2000}]}"#;
+    let error = MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+        .expect_err("eventtimeline の maxGopDuration は拒否されること");
+    assert!(
+        matches!(&error, MessageError::InvalidCatalog(message) if message.contains("SHOULD NOT specify maxGopDuration")),
+        "eventtimeline の maxGopDuration 拒否理由が分かること: {error:?}"
+    );
+}
+
+/// 映像 track は映像向けフィールドを持てること
+#[test]
+fn video_track_accepts_visual_fields() {
+    let json = r#"{"version":"draft-02","tracks":[{"name":"v","packaging":"loc","isLive":true,"role":"video","codec":"av01","bitrate":500000,"framerate":30,"maxGopDuration":2000,"width":1280,"height":720,"displayWidth":1280,"displayHeight":720}]}"#;
+    MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+        .expect("video track の映像向けフィールドは受理されること");
+}
+
+/// video-only の track に音声向けのフィールドが含まれる場合は拒否すること
+///
+/// draft-ietf-moq-msf-02 §5.2.4.1 (Required fields per packaging and track type): "Fields with
+/// no meaning for a given pair SHOULD NOT be included; parsers ignore fields they do not
+/// understand." §5.2.29 (Audio sample rate) / §5.2.30 (Channel configuration) は音声 codec の
+/// track に MUST で付随するフィールドであり、映像だけの track には意味を持たない。
+#[test]
+fn video_track_rejects_audio_only_fields() {
+    for (field, value) in [("samplerate", "48000"), ("channelConfig", "\"2\"")] {
+        let json = format!(
+            r#"{{"version":"draft-02","tracks":[{{"name":"v","packaging":"loc","isLive":true,"role":"video","codec":"av01","bitrate":500000,"framerate":30,"{field}":{value}}}]}}"#
+        );
+        let error = MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+            .expect_err("video track の音声向けフィールドは拒否されること");
+        assert!(
+            matches!(&error, MessageError::InvalidCatalog(message) if message.contains("SHOULD NOT specify") && message.contains(field) && message.contains("a video-only track")),
+            "video track の {field} を拒否する理由が分かること: {error:?}"
+        );
+    }
+
+    // encode でも video-only track の音声向けフィールドを拒否する
+    let mut track = MsfTrack::new("v".to_string(), MsfPackaging::Loc, true);
+    track.role = Some("video".to_string());
+    track.codec = Some("av01".to_string());
+    track.bitrate = Some(500_000);
+    track.framerate = Some(30.0);
+    track.samplerate = Some(48_000);
+    track.channel_config = Some("2".to_string());
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![track];
+    let error = MsfCatalogDocument::Full(catalog)
+        .encode(MsfCompression::None)
+        .expect_err("video track の samplerate は encode でも拒否されること");
+    assert!(
+        matches!(&error, MessageError::InvalidCatalog(message) if message.contains("SHOULD NOT specify samplerate")),
+        "encode の samplerate 拒否理由が分かること: {error:?}"
+    );
+}
+
+/// audio-only の track は音声向けのフィールドを持てること
+///
+/// draft-ietf-moq-msf-02 §5.2.29 (Audio sample rate) / §5.2.30 (Channel configuration) は
+/// 音声 codec の track に MUST で付随する。audio-only の track では映像向けのフィールドだけを
+/// 拒否し、音声向けのフィールドは受理する。
+#[test]
+fn audio_track_accepts_audio_fields() {
+    let json = r#"{"version":"draft-02","tracks":[{"name":"a","packaging":"loc","isLive":true,"role":"audio","codec":"opus","bitrate":32000,"samplerate":48000,"channelConfig":"2"}]}"#;
+    MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+        .expect("audio track の音声向けフィールドは受理されること");
+
+    let mut track = MsfTrack::new("a".to_string(), MsfPackaging::Loc, true);
+    track.role = Some("audio".to_string());
+    track.codec = Some("opus".to_string());
+    track.bitrate = Some(32_000);
+    track.samplerate = Some(48_000);
+    track.channel_config = Some("2".to_string());
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![track];
+    MsfCatalogDocument::Full(catalog)
+        .encode(MsfCompression::None)
+        .expect("audio track の音声向けフィールドは encode でも受理されること");
+}
+
+/// media 以外の packaging の track に音声向けのフィールドが含まれる場合は拒否すること
+///
+/// draft-ietf-moq-msf-02 §5.2.4.1 (Required fields per packaging and track type): "Fields with
+/// no meaning for a given pair SHOULD NOT be included; parsers ignore fields they do not
+/// understand." media 以外の packaging の track は音声の track ではないため、音声向けの
+/// フィールドは意味を持たない。ただし §5.2.29 / §5.2.30 の MUST は §5.2.4.1 の SHOULD NOT
+/// より強い制約のため ("Where an individual field definition sets a stricter constraint (e.g.
+/// Conditional), that constraint wins.")、音声 codec を持つ track では受理する。
+#[test]
+fn non_media_packaging_rejects_audio_only_fields() {
+    for packaging in ["moqlog", "moqmetrics", "catalog"] {
+        for (field, value) in [("samplerate", "48000"), ("channelConfig", "\"2\"")] {
+            let json = format!(
+                r#"{{"version":"draft-02","tracks":[{{"name":"t","packaging":"{packaging}","isLive":true,"{field}":{value}}}]}}"#
+            );
+            let error = MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+                .expect_err("media 以外の packaging の音声向けフィールドは拒否されること");
+            assert!(
+                matches!(&error, MessageError::InvalidCatalog(message) if message.contains("SHOULD NOT specify") && message.contains(field) && message.contains(packaging)),
+                "packaging {packaging} の {field} 拒否理由が分かること: {error:?}"
+            );
+        }
+    }
+    // mediatimeline は depends 必須のため depends を満たしたうえで拒否されることを確認する
+    let json = r#"{"version":"draft-02","tracks":[{"name":"t","packaging":"mediatimeline","isLive":true,"depends":["video"],"samplerate":48000},{"name":"video","packaging":"loc","isLive":true}]}"#;
+    let error = MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+        .expect_err("mediatimeline の samplerate は拒否されること");
+    assert!(
+        matches!(&error, MessageError::InvalidCatalog(message) if message.contains("SHOULD NOT specify samplerate")),
+        "mediatimeline の samplerate 拒否理由が分かること: {error:?}"
+    );
+    // eventtimeline は eventType 必須のため eventType を満たしたうえで拒否されることを確認する
+    let json = r#"{"version":"draft-02","tracks":[{"name":"t","packaging":"eventtimeline","isLive":true,"eventType":"com.example.cue","channelConfig":"2"}]}"#;
+    let error = MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+        .expect_err("eventtimeline の channelConfig は拒否されること");
+    assert!(
+        matches!(&error, MessageError::InvalidCatalog(message) if message.contains("SHOULD NOT specify channelConfig")),
+        "eventtimeline の channelConfig 拒否理由が分かること: {error:?}"
+    );
+
+    // encode でも media 以外の packaging の音声向けフィールドを拒否する
+    let mut track = MsfTrack::new("t".to_string(), MsfPackaging::MoqLog, true);
+    track.samplerate = Some(48_000);
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![track];
+    let error = MsfCatalogDocument::Full(catalog)
+        .encode(MsfCompression::None)
+        .expect_err("moqlog の samplerate は encode でも拒否されること");
+    assert!(
+        matches!(&error, MessageError::InvalidCatalog(message) if message.contains("SHOULD NOT specify samplerate")),
+        "encode の samplerate 拒否理由が分かること: {error:?}"
+    );
+
+    // 音声 codec を持つ track では MUST が SHOULD NOT より優先するため受理する
+    let json = r#"{"version":"draft-02","tracks":[{"name":"t","packaging":"moqlog","isLive":true,"codec":"opus","bitrate":32000,"samplerate":48000,"channelConfig":"2"}]}"#;
+    MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+        .expect("音声 codec を持つ moqlog track の音声向けフィールドは受理されること");
+}
+
+/// 種別を判定できない media track は音声向けのフィールドを拒否しないこと
+///
+/// draft-ietf-moq-msf-02 §5.2.4.1 の SHOULD NOT は (packaging, role) の組に対して意味を
+/// 持たないフィールドを対象とする。登録外 codec で audio / video のどちらとも判定できない
+/// track では、samplerate / channelConfig が適用外と断定できないため拒否しない。
+#[test]
+fn undetermined_track_accepts_audio_fields() {
+    for json in [
+        r#"{"version":"draft-02","tracks":[{"name":"t","packaging":"loc","isLive":true,"codec":"custom-codec","samplerate":48000,"channelConfig":"2"}]}"#,
+        r#"{"version":"draft-02","tracks":[{"name":"t","packaging":"loc","isLive":true,"samplerate":48000}]}"#,
+    ] {
+        MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
+            .expect("種別を判定できない track の音声向けフィールドは受理されること");
     }
 }

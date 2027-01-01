@@ -112,6 +112,16 @@ impl QmuxHandle {
         &self.connection
     }
 
+    /// 送信可能な最大 datagram サイズ (MOQT メッセージ全体の長さ) を返す
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.2: 「The application MUST be provided with the
+    /// maximum datagram size that it can send.」ピアが DATAGRAM を広告していない場合
+    /// (`None` または `Some(0)`) は `None` を返す。
+    pub(crate) fn max_datagram_size(&self) -> Option<usize> {
+        let peer = self.connection().peer_transport_parameters()?;
+        max_datagram_payload(&peer)
+    }
+
     /// 接続が閉じるまで待ち、閉じた理由を返す
     ///
     /// 自側の close、ピアの CONNECTION_CLOSE、下位トランスポートの終了のいずれでも解決する。
@@ -587,5 +597,76 @@ fn datagram_frame_size(payload_len: usize) -> Option<u64> {
     Some(1 + length_size as u64 + payload)
 }
 
+/// ピアのトランスポートパラメータから送信可能な最大 datagram サイズを求める
+///
+/// draft-ietf-webtrans-overview-14 §4.2 の「get maximum datagram size」に対応する。
+/// QMux の `send_datagram` は DATAGRAM フレーム全体 (Type 1 バイト + Length + payload) を
+/// ピアの `max_datagram_frame_size` と `max_record_size` の両方と比較するため、小さい方の
+/// 上限に収まる最大の payload 長を返す。ピアが DATAGRAM を広告していない
+/// (`None` または `Some(0)`) 場合は `None`。
+fn max_datagram_payload(
+    peer: &shiguredo_qmux::transport_params::TransportParameters,
+) -> Option<usize> {
+    // RFC 9221 Section 3: パラメータなしと値 0 は DATAGRAM 非対応を表す
+    let frame_limit = peer.max_datagram_frame_size.filter(|max| *max > 0)?;
+    let limit = frame_limit.min(peer.max_record_size);
+    max_payload_for_datagram_frame(limit)
+}
+
+/// DATAGRAM フレームの上限から payload の最大長を求める
+///
+/// フレーム全体は Type 1 バイト + Length の可変長整数 + payload である
+/// ([`datagram_frame_size`] を参照)。
+fn max_payload_for_datagram_frame(frame_limit: u64) -> Option<usize> {
+    if frame_limit < 2 {
+        return None;
+    }
+    let mut payload = frame_limit - 1;
+    loop {
+        let length_size = shiguredo_qmux::codec::varint::VarInt::try_from(payload)
+            .ok()?
+            .encoded_size() as u64;
+        let header = 1 + length_size;
+        if header + payload <= frame_limit {
+            return usize::try_from(payload).ok();
+        }
+        payload = frame_limit.saturating_sub(header);
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod exporter_tests {
+    use super::*;
+    use crate::transport::StreamHandle;
+
+    /// QMux は WebTransport セッションではないため exporter は Unsupported になること
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.1 の「export keying material」は WebTransport
+    /// セッションの操作であり、QMux には定義されない。
+    #[tokio::test]
+    async fn qmux_export_keying_material_is_unsupported() {
+        let (client_io, _server_io) = tokio::io::duplex(1024);
+        let connection = Arc::new(
+            shiguredo_tokio_qmux::Connection::new(Role::Client, client_io, build_config())
+                .expect("QMux 接続を作れること"),
+        );
+        let handle = Arc::new(QmuxHandle {
+            connection: Arc::clone(&connection),
+            logged_dropped_datagrams: AtomicU64::new(0),
+            _close_guard: QmuxCloseGuard { connection },
+        });
+        let stream_handle = StreamHandle::Qmux(handle);
+        let mut output = [0u8; 16];
+        let error = stream_handle
+            .export_keying_material(b"label", b"context", &mut output)
+            .await
+            .expect_err("QMux では Unsupported になること");
+        assert!(
+            matches!(error, TransportError::Unsupported(_)),
+            "Unsupported として返ること: {error:?}"
+        );
+    }
+}

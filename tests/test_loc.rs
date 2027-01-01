@@ -1254,4 +1254,97 @@ mod immutable_properties {
             "後続の構造エラーがある場合は decode 全体を拒否すること"
         );
     }
+
+    /// builder が不変プロパティを IMMUTABLE_PROPERTIES (0x0B) の内側に置くこと
+    ///
+    /// draft-ietf-moq-loc-05 §3.1.2 (Immutable Properties): "LOC Properties that should be
+    /// immutable but visible to relays SHOULD be encoded as Immutable Properties as defined in
+    /// [MoQTransport]"。`video_object` / `audio_object` は TIMESCALE / VIDEO_CONFIG /
+    /// AUDIO_CONFIG を内側に置き、Object ごとに変わる TIMESTAMP / VIDEO_FRAME_MARKING は
+    /// 最上位に置く。`iter` / `len` は最上位リストだけを対象にする。
+    #[test]
+    fn builders_place_immutable_properties_inside_immutable_properties() {
+        let props = LocProperties::video_object(3_000, Some(90_000), true, Some(&[0x01, 0x02]));
+        let mut top_level_ids: Vec<u64> = props.iter().map(|p| p.prop_id).collect();
+        top_level_ids.sort_unstable();
+        assert_eq!(
+            top_level_ids,
+            vec![
+                PROP_VIDEO_FRAME_MARKING,
+                PROP_IMMUTABLE_PROPERTIES,
+                PROP_TIMESTAMP,
+            ],
+            "映像の最上位は VIDEO_FRAME_MARKING / IMMUTABLE_PROPERTIES / TIMESTAMP であること"
+        );
+        assert_eq!(props.len(), 3, "映像の最上位のプロパティ数は 3 であること");
+        let mut expected_inner = LocProperties::new();
+        expected_inner.push(LocProperty {
+            prop_id: PROP_TIMESCALE,
+            value: LocPropertyValue::VarInt(90_000),
+        });
+        expected_inner.push(LocProperty {
+            prop_id: PROP_VIDEO_CONFIG,
+            value: LocPropertyValue::Bytes(vec![0x01, 0x02]),
+        });
+        let inner = props
+            .iter()
+            .find(|p| p.prop_id == PROP_IMMUTABLE_PROPERTIES)
+            .and_then(|p| match &p.value {
+                LocPropertyValue::Bytes(bytes) => Some(bytes.as_slice()),
+                LocPropertyValue::VarInt(_) => None,
+            })
+            .expect("IMMUTABLE_PROPERTIES を Bytes として持つこと");
+        assert_eq!(
+            inner,
+            kvp_sequence(&expected_inner).as_slice(),
+            "TIMESCALE と VIDEO_CONFIG を内側に置くこと"
+        );
+        assert_eq!(props.timescale(), Some(90_000));
+        assert_eq!(props.video_config(), Some([0x01u8, 0x02].as_slice()));
+        assert_eq!(props.timestamp(), Some(3_000));
+
+        let props = LocProperties::audio_object(1_235, Some(48_000), Some(&[0x4F]));
+        let mut top_level_ids: Vec<u64> = props.iter().map(|p| p.prop_id).collect();
+        top_level_ids.sort_unstable();
+        assert_eq!(
+            top_level_ids,
+            vec![PROP_IMMUTABLE_PROPERTIES, PROP_TIMESTAMP],
+            "音声の最上位は IMMUTABLE_PROPERTIES と TIMESTAMP であること"
+        );
+        assert_eq!(props.len(), 2, "音声の最上位のプロパティ数は 2 であること");
+        let mut expected_inner = LocProperties::new();
+        expected_inner.push(LocProperty {
+            prop_id: PROP_TIMESCALE,
+            value: LocPropertyValue::VarInt(48_000),
+        });
+        expected_inner.push(LocProperty {
+            prop_id: PROP_AUDIO_CONFIG,
+            value: LocPropertyValue::Bytes(vec![0x4F]),
+        });
+        let inner = props
+            .iter()
+            .find(|p| p.prop_id == PROP_IMMUTABLE_PROPERTIES)
+            .and_then(|p| match &p.value {
+                LocPropertyValue::Bytes(bytes) => Some(bytes.as_slice()),
+                LocPropertyValue::VarInt(_) => None,
+            })
+            .expect("IMMUTABLE_PROPERTIES を Bytes として持つこと");
+        assert_eq!(
+            inner,
+            kvp_sequence(&expected_inner).as_slice(),
+            "TIMESCALE と AUDIO_CONFIG を内側に置くこと"
+        );
+        assert_eq!(props.timescale(), Some(48_000));
+        assert_eq!(props.audio_config(), Some([0x4Fu8].as_slice()));
+
+        // encode → decode の往復でも accessor が内側を読める
+        let wire = props
+            .encode()
+            .expect("音声 Object の LOC プロパティを encode できること");
+        let (decoded, consumed) = LocProperties::decode(&wire)
+            .expect("encode した音声 Object の LOC プロパティを decode できること");
+        assert_eq!(consumed, wire.len());
+        assert_eq!(decoded.timescale(), Some(48_000));
+        assert_eq!(decoded.audio_config(), Some([0x4Fu8].as_slice()));
+    }
 }

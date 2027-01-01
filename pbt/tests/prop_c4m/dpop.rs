@@ -1511,21 +1511,14 @@ fn sample_cwt_actx(ctx: &mut noprop::TestCaseContext) -> CwtAuthorizationContext
             .collect::<Vec<Vec<u8>>>()
     });
     let track_name = noprop::sample_bool(ctx).then(|| sample_bytes(ctx, 8));
-    // 未知のメンバーはキーの昇順に生成する (エンコード後の順序と一致させるため)
-    let raw = (0..noprop::sample_usize_in(ctx, 0..=2))
-        .map(|index| {
-            (
-                Value::integer(9 + index as i64),
-                Value::ByteString(sample_bytes(ctx, 4)),
-            )
-        })
-        .collect();
     CwtAuthorizationContext {
         context_type,
         action,
         namespace,
         track_name,
-        raw,
+        // draft-ietf-moq-c4m-02 §4.2 の moqt-actx は閉じた map であり、未知の
+        // メンバーは decode / encode で拒否する
+        raw: Vec::new(),
     }
 }
 
@@ -1583,20 +1576,23 @@ fn cwt_claims_roundtrip() -> noprop::TestResult {
 /// claim label の設定の受理 / 拒否が仕様のモデルと一致する
 #[test]
 fn cwt_codec_label_validation_matches_model() -> noprop::TestResult {
-    const LABELS: &[i64] = &[6, 7, 100, 101, -65539];
+    // 予約・登録済み claim key (0〜8) をすべて含め、受理される値も混ぜる
+    const LABELS: &[i64] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 100, 101, -65539];
     let ok_seen = std::cell::Cell::new(0usize);
     let conflict_seen = std::cell::Cell::new(0usize);
     let reserved_seen = std::cell::Cell::new(0usize);
     let mut runner = test_runner()?;
-    runner.run(256, |ctx| {
+    runner.run(512, |ctx| {
         let actx_label = noprop::sample_choice(ctx, LABELS);
         let ath_label = noprop::sample_choice(ctx, LABELS);
-        // 同じ label の衝突を先に判定し、次に iat (6) / cti (7) との衝突を判定する
+        // 同じ label の衝突を先に判定し、次に予約・登録済み claim key (0〜8) との
+        // 衝突を判定する。RFC 8392 §9.1.2 は key 0 を予約し、登録済みの claim key は
+        // 1〜8 (RFC 8747 の cnf を含む) である
         let expected = if actx_label == ath_label {
             Some(DpopError::ClaimLabelConflict)
-        } else if actx_label == 6 || actx_label == 7 {
+        } else if (0..=8).contains(&actx_label) {
             Some(DpopError::ReservedClaimLabel("actx"))
-        } else if ath_label == 6 || ath_label == 7 {
+        } else if (0..=8).contains(&ath_label) {
             Some(DpopError::ReservedClaimLabel("ath"))
         } else {
             None
@@ -1637,7 +1633,7 @@ fn cwt_codec_label_validation_matches_model() -> noprop::TestResult {
     );
     assert!(
         reserved_seen.get() > 0,
-        "iat / cti と衝突する label のケースが生成されなかった\n{runner}"
+        "予約・登録済み claim key (0〜8) と衝突する label のケースが生成されなかった\n{runner}"
     );
     Ok(())
 }

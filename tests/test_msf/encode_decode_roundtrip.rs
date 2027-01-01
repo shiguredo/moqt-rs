@@ -27,17 +27,26 @@ fn full_catalog_with_all_fields() {
     track.timescale = Some(90_000);
     track.width = Some(1920);
     track.height = Some(1080);
-    track.samplerate = Some(48_000);
-    track.channel_config = Some("stereo".to_string());
     track.display_width = Some(1280);
     track.display_height = Some(720);
     track.lang = Some("en".to_string());
+
+    // draft-ietf-moq-msf-02 §5.2.4.1 (Required fields per packaging and track type):
+    // "Fields with no meaning for a given pair SHOULD NOT be included" のため、映像向けの
+    // track に samplerate / channelConfig を持たせず、音声向けの track を別に用意する。
+    let mut audio = MsfTrack::new("audio".to_string(), MsfPackaging::Loc, true);
+    audio.role = Some("audio".to_string());
+    audio.codec = Some("opus".to_string());
+    audio.bitrate = Some(128_000);
+    audio.samplerate = Some(48_000);
+    audio.channel_config = Some("stereo".to_string());
+    audio.lang = Some("en".to_string());
 
     let doc = MsfCatalogDocument::Full(MsfCatalog {
         version: MSF_VERSION.to_string(),
         generated_at: Some(1_700_000_000_000),
         is_complete: false,
-        tracks: vec![track],
+        tracks: vec![track, audio],
         publish_tracks: Vec::new(),
         removed_tracks: Default::default(),
         content_protections: Vec::new(),

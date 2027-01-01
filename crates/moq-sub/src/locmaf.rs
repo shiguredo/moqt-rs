@@ -1705,10 +1705,15 @@ fn split_media_segments(payload: &[u8]) -> Result<Vec<std::ops::Range<usize>>, C
 
 /// 1 組の CMAF chunk の traf がすべて同じ track_ID を指すことを確かめる
 ///
-/// CMSF-02 §3.3: cmaf の Object は単一の track だけを運ぶ。`Fmp4SegmentDemuxer` は init
-/// segment で読み飛ばしたトラックの traf を黙って捨てるため、track の一致は moof を直接
-/// 読んで確かめる。traf の数は問わない (1 つの moof に同じトラックの traf を複数置くことを
-/// ISO/IEC 14496-12 が認めているため)。
+/// CMSF-02 §3.3: cmaf の Object は単一の track だけを運び、moof は mfhd と traf を
+/// 持たなければならない ("The Movie Fragment Box (moof) MUST contain a Movie Fragment
+/// Header Box (mfhd) and a Track Fragment Box (traf) whose Track Fragment Header Box
+/// (tfhd) has a track_ID matching that of a Track Box (trak) in the CMAF header.")。
+/// `Fmp4SegmentDemuxer` は init segment で読み飛ばしたトラックの traf を黙って捨てるため、
+/// track の一致は moof を直接読んで確かめる。mfhd は `MoofBox::decode` が必須フィールド
+/// として要求する。traf が 0 個の moof は track を運ばないため拒否し、traf が複数ある場合は
+/// すべての track_ID が一致することを求める (1 つの moof に同じトラックの traf を複数置く
+/// ことを ISO/IEC 14496-12 が認めているため、traf の数そのものは問わない)。
 fn check_segment_track_ids(
     segment: &[u8],
     moof_offset: usize,
@@ -1716,6 +1721,11 @@ fn check_segment_track_ids(
 ) -> Result<(), CmafTrackError> {
     let (moof, _) = MoofBox::decode(&segment[moof_offset..])
         .map_err(|e| CmafTrackError::new(format!("failed to decode a cmaf moof box: {e}")))?;
+    if moof.traf_boxes.is_empty() {
+        return Err(CmafTrackError::new(
+            "a cmaf object has a moof box without any traf box".to_string(),
+        ));
+    }
     for traf in &moof.traf_boxes {
         if traf.tfhd_box.track_id != expected_track_id {
             return Err(CmafTrackError::new(format!(

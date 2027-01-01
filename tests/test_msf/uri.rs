@@ -720,8 +720,61 @@ fn parse_uri_rejects_invalid_rfc3986_components() {
     assert_eq!(uri.path, "/a@b");
     assert_eq!(uri.query.as_deref(), Some("x=a@b"));
 
-    // 空 query (`?` の直後が fragment) は `query = *(...)` の範囲で正当
-    parse_msf_uri("moqt://host/p?#msf:ns--catalog").expect("空の query を受理すること");
+    // 空 query (`?` の直後が fragment) は RFC 3986 では正当だが、MSF §11.1 の
+    // "If the query is absent, the ? separator MUST be omitted." により拒否する。
+    assert!(
+        matches!(
+            parse_msf_uri("moqt://host/p?#msf:ns--catalog"),
+            Err(MessageError::InvalidCatalog(_))
+        ),
+        "空の query を拒否すること"
+    );
+}
+
+/// 空の query は MSF URI と MOQT endpoint URI の両方で拒否されること
+///
+/// draft-ietf-moq-msf-02 §11.1 (URL construction and interpretation): "If the query is
+/// absent, the ? separator MUST be omitted." RFC 3986 §3.4 の `query` は空文字列も許すが、
+/// MSF URI では `?` だけを残さない。`?` の後ろに値がある query は受理する。
+#[test]
+fn empty_query_is_rejected() {
+    for uri in [
+        "moqt://host/p?#msf:ns--catalog",
+        "moqt://host?#msf:ns--catalog",
+        "moqt://host/p?",
+        "moqt://host?",
+    ] {
+        let error = parse_msf_uri(uri).expect_err("空の query を含む MSF URI を拒否すること");
+        assert!(
+            matches!(&error, MessageError::InvalidCatalog(message) if message.contains("query is empty")),
+            "空 query の InvalidCatalog であること: {error:?}"
+        );
+    }
+
+    for uri in [
+        "moqt://host/p?",
+        "moqt://host?",
+        "moqt://host/p?#msf:ns--catalog",
+    ] {
+        assert!(
+            matches!(
+                validate_moqt_endpoint_uri(uri),
+                Err(MessageError::InvalidCatalog(_))
+            ),
+            "空の query を含む MOQT endpoint URI を拒否すること: {uri}"
+        );
+    }
+
+    // `?` の後ろに値がある query は受理する
+    let uri = parse_msf_uri("moqt://host/p?x=1#msf:ns--catalog")
+        .expect("値のある query を含む MSF URI を受理すること");
+    assert_eq!(uri.query.as_deref(), Some("x=1"));
+    validate_moqt_endpoint_uri("moqt://host/p?x=1")
+        .expect("値のある query を含む MOQT endpoint URI を受理すること");
+    // query 自体が `?` を含む場合も空でないため受理する
+    let uri = parse_msf_uri("moqt://host/p?x=a?b#msf:ns--catalog")
+        .expect("`?` を含む query を受理すること");
+    assert_eq!(uri.query.as_deref(), Some("x=a?b"));
 }
 
 /// userinfo を含む authority を拒否し、エラーに実値を含めないこと

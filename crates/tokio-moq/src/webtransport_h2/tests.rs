@@ -1,5 +1,9 @@
 use super::*;
 
+use crate::webtransport::{
+    MAX_BUFFERED_DATAGRAMS, MAX_BUFFERED_STREAMS, WT_BUFFERED_STREAM_REJECTED,
+};
+
 /// Extended CONNECT の必須フィールドが設定される
 #[test]
 fn build_connect_headers_sets_extended_connect_fields() {
@@ -615,6 +619,800 @@ async fn wt_h2_session_roundtrip_over_real_tls() {
     .await;
     assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
 
+    server
+        .await
+        .expect("サーバータスクの join に成功すること")
+        .expect("サーバーがエラーなく終了すること");
+}
+
+/// CONNECT を受理し、サーバー側の TLS exporter 出力を oneshot で返すテストサーバー
+///
+/// draft-ietf-webtrans-http2-16 §5.3 のラベルと WebTransport Exporter Context で
+/// サーバー側の `tokio_rustls::server::TlsStream` から exporter を実行する。
+async fn run_exporter_server(
+    listener: tokio::net::TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+    output_tx: tokio::sync::oneshot::Sender<Vec<u8>>,
+) -> std::result::Result<(), String> {
+    let (tcp, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("accept failed: {e}"))?;
+    let stream = tls
+        .accept(tcp)
+        .await
+        .map_err(|e| format!("TLS accept failed: {e}"))?;
+    let wt_config = WtConfig::default();
+    let limits = build_limits(&wt_config).map_err(|e| format!("limits failed: {e}"))?;
+    let mut io = H2Io::server(stream, limits);
+    io.send_preface()
+        .await
+        .map_err(|e| format!("failed to send server SETTINGS: {e}"))?;
+    let mut wt: Option<WtSession> = None;
+    let mut connect_stream: Option<StreamId> = None;
+    let mut sent_output = false;
+    let mut output_tx = Some(output_tx);
+    loop {
+        let event = io
+            .next_event()
+            .await
+            .map_err(|e| format!("server next_event failed: {e}"))?;
+        match event {
+            Event::HeadersReceived {
+                stream_id, headers, ..
+            } if connect_stream.is_none() => {
+                let session = accept_wt_connect(&mut io, &wt_config, stream_id, &headers).await?;
+                wt = Some(session);
+                connect_stream = Some(stream_id);
+                let exporter_context =
+                    shiguredo_http2::webtransport::exporter::serialize_exporter_context(
+                        u64::from(stream_id.as_u32()),
+                        b"test-label",
+                        b"test-context",
+                    )
+                    .map_err(|e| format!("serialize_exporter_context failed: {e}"))?;
+                let mut output = vec![0u8; 32];
+                io.stream
+                    .get_ref()
+                    .1
+                    .export_keying_material(
+                        &mut output[..],
+                        b"EXPORTER-WebTransport",
+                        Some(&exporter_context),
+                    )
+                    .map_err(|e| format!("server TLS exporter failed: {e}"))?;
+                if let Some(tx) = output_tx.take() {
+                    let _ = tx.send(output);
+                }
+                sent_output = true;
+            }
+            Event::DataReceived {
+                stream_id,
+                data,
+                end_stream,
+            } if Some(stream_id) == connect_stream => {
+                let session = wt.as_mut().ok_or("session is not established")?;
+                session
+                    .feed(&data)
+                    .map_err(|e| format!("wt feed failed: {e}"))?;
+                session
+                    .process()
+                    .map_err(|e| format!("wt process failed: {e}"))?;
+                while session.poll_event().is_some() {}
+                pump_server_output(&mut io, session, stream_id).await?;
+                if end_stream {
+                    break;
+                }
+            }
+            Event::StreamReset { stream_id, .. } | Event::StreamClosed { stream_id }
+                if Some(stream_id) == connect_stream =>
+            {
+                break;
+            }
+            Event::ConnectionError { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(sent_output, "サーバーが exporter 出力を計算すること");
+    Ok(())
+}
+
+/// 実 HTTP/2 ループバックで両端が同じ exporter 出力を得ること
+///
+/// draft-ietf-webtrans-overview-14 §4.1 の「export keying material」と
+/// draft-ietf-webtrans-http2-16 §5.3 のラベル / コンテキストに従い、クライアントと
+/// サーバーが同じ label / context で同じ出力を得ることを確認する。異なる label と
+/// context では出力が変わり、255 バイトを超える入力や空の出力は拒否される。
+#[tokio::test(flavor = "multi_thread")]
+async fn wt_h2_export_keying_material_matches_peer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind に成功すること");
+    let addr = listener
+        .local_addr()
+        .expect("local_addr の取得に成功すること");
+    let (output_tx, output_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(run_exporter_server(listener, test_server_tls(), output_tx));
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let config = ClientConfig::new(addr, "localhost")
+            .authority(format!("localhost:{}", addr.port()))
+            .insecure();
+        let mut session = WtH2Client::connect(config, "/test")
+            .await
+            .expect("WebTransport セッションの確立に成功すること");
+
+        let mut output = vec![0u8; 32];
+        session
+            .export_keying_material(b"test-label", b"test-context", &mut output)
+            .await
+            .expect("TLS exporter で鍵素材を導出できること");
+        let server_output = output_rx
+            .await
+            .expect("サーバーが exporter 出力を計算できること");
+        assert_eq!(
+            output, server_output,
+            "両端が同じ label / context で同じ exporter 出力を得ること"
+        );
+
+        // 異なる label / context では異なる出力になる
+        let mut other_label = vec![0u8; 32];
+        session
+            .export_keying_material(b"other-label", b"test-context", &mut other_label)
+            .await
+            .expect("異なる label で exporter を導出できること");
+        assert_ne!(
+            output, other_label,
+            "異なる label では異なる exporter 出力になること"
+        );
+        let mut other_context = vec![0u8; 32];
+        session
+            .export_keying_material(b"test-label", b"other-context", &mut other_context)
+            .await
+            .expect("異なる context で exporter を導出できること");
+        assert_ne!(
+            output, other_context,
+            "異なる context では異なる exporter 出力になること"
+        );
+
+        // 255 バイトを超える label / context と空の出力は拒否する
+        let error = session
+            .export_keying_material(&[0u8; 256], b"test-context", &mut other_label)
+            .await
+            .expect_err("256 バイトの label は拒否されること");
+        assert!(
+            matches!(error, TransportError::InvalidState(_)),
+            "label 長超過は InvalidState になること: {error:?}"
+        );
+        let error = session
+            .export_keying_material(b"test-label", &[0u8; 256], &mut other_label)
+            .await
+            .expect_err("256 バイトの context は拒否されること");
+        assert!(
+            matches!(error, TransportError::InvalidState(_)),
+            "context 長超過は InvalidState になること: {error:?}"
+        );
+        let error = session
+            .export_keying_material(b"test-label", b"test-context", &mut [])
+            .await
+            .expect_err("空の出力は拒否されること");
+        assert!(
+            matches!(error, TransportError::InvalidState(_)),
+            "空の出力は InvalidState になること: {error:?}"
+        );
+
+        session
+            .close(0, "done")
+            .await
+            .expect("close に成功すること");
+    })
+    .await;
+    assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
+    server
+        .await
+        .expect("サーバータスクの join に成功すること")
+        .expect("サーバーがエラーなく終了すること");
+}
+
+/// CONNECT stream の clean 終了で peer close が既定値 (code 0 / 空理由) で記録されること
+///
+/// draft-ietf-webtrans-http2-16 §3.4: 「A WebTransport session over HTTP/2 is terminated
+/// when either endpoint closes the stream associated with the CONNECT request that
+/// initiated the session.」§6.12: WT_CLOSE_SESSION が無い場合の既定値は 0 と空文字列。
+/// ローカル close と接続エラーでは記録せず、既存の WT_CLOSE_SESSION の値は上書きしない。
+#[test]
+fn record_clean_peer_close_sets_defaults_and_preserves_existing() {
+    let peer_close = StdMutex::new(None);
+    record_clean_peer_close(WtSessionState::Active, &peer_close);
+    let close = peer_close
+        .lock()
+        .expect("peer close 情報の mutex が poison されていないこと")
+        .clone()
+        .expect("clean 終了で peer close が記録されること");
+    assert_eq!(close.code, 0, "既定の終了コードは 0 であること");
+    assert_eq!(close.reason, "", "既定の理由は空文字列であること");
+
+    // 既に WT_CLOSE_SESSION で記録済みのコードと理由を保持する
+    let peer_close = StdMutex::new(Some(PeerSessionClose {
+        code: 0x1234,
+        reason: "bye".to_string(),
+    }));
+    record_clean_peer_close(WtSessionState::Active, &peer_close);
+    let close = peer_close
+        .lock()
+        .expect("peer close 情報の mutex が poison されていないこと")
+        .clone()
+        .expect("既存の peer close が残ること");
+    assert_eq!(close.code, 0x1234, "既存の終了コードを上書きしないこと");
+    assert_eq!(close.reason, "bye", "既存の理由を上書きしないこと");
+
+    // drain 中の clean 終了は記録する
+    let peer_close = StdMutex::new(None);
+    record_clean_peer_close(WtSessionState::Draining, &peer_close);
+    assert!(
+        peer_close
+            .lock()
+            .expect("peer close 情報の mutex が poison されていないこと")
+            .is_some(),
+        "drain 中の clean 終了も記録すること"
+    );
+
+    // ローカル close と接続エラーでは記録しない
+    for state in [
+        WtSessionState::ClosedLocally,
+        WtSessionState::ConnectionFailed,
+    ] {
+        let peer_close = StdMutex::new(None);
+        record_clean_peer_close(state, &peer_close);
+        assert!(
+            peer_close
+                .lock()
+                .expect("peer close 情報の mutex が poison されていないこと")
+                .is_none(),
+            "{state:?} では clean 終了を記録しないこと"
+        );
+    }
+}
+
+/// CONNECT を受理し、close 信号を受けてから WT_CLOSE_SESSION の有無にかかわらず
+/// CONNECT stream を FIN で閉じるテストサーバー
+///
+/// `close_capsule` が `Some((code, reason))` の場合は WT_CLOSE_SESSION capsule を
+/// 送ってから CONNECT stream を FIN で閉じる。`None` の場合は WT_CLOSE_SESSION を
+/// 送らずに FIN だけで閉じる (clean close)。
+async fn run_peer_close_server(
+    listener: tokio::net::TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+    close_capsule: Option<(u32, &'static str)>,
+    close_rx: tokio::sync::oneshot::Receiver<()>,
+) -> std::result::Result<(), String> {
+    let (tcp, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("accept failed: {e}"))?;
+    let stream = tls
+        .accept(tcp)
+        .await
+        .map_err(|e| format!("TLS accept failed: {e}"))?;
+    let wt_config = WtConfig::default();
+    let limits = build_limits(&wt_config).map_err(|e| format!("limits failed: {e}"))?;
+    let mut io = H2Io::server(stream, limits);
+    io.send_preface()
+        .await
+        .map_err(|e| format!("failed to send server SETTINGS: {e}"))?;
+    let mut wt: Option<WtSession> = None;
+    let mut connect_stream: Option<StreamId> = None;
+    let mut sent_close = false;
+    let mut close_rx = Some(close_rx);
+    loop {
+        let event = if let Some(rx) = close_rx.as_mut() {
+            tokio::select! {
+                _ = rx => {
+                    close_rx = None;
+                    if let (Some(session), Some(stream_id)) =
+                        (wt.as_mut(), connect_stream)
+                    {
+                        if let Some((code, reason)) = close_capsule {
+                            session
+                                .close(code, reason)
+                                .map_err(|e| format!("WT_CLOSE_SESSION failed: {e}"))?;
+                            pump_server_output(&mut io, session, stream_id).await?;
+                        }
+                        // WT_CLOSE_SESSION の有無にかかわらず CONNECT stream を FIN で閉じる
+                        io.conn
+                            .send_data(stream_id, Vec::new(), true)
+                            .map_err(|e| format!("failed to close CONNECT stream: {e}"))?;
+                        io.flush()
+                            .await
+                            .map_err(|e| format!("failed to flush CONNECT close: {e}"))?;
+                        sent_close = true;
+                    }
+                    continue;
+                }
+                event = io.next_event() => event,
+            }
+        } else {
+            io.next_event().await
+        };
+        let event = match event {
+            Ok(event) => event,
+            Err(e) => {
+                if sent_close {
+                    break;
+                }
+                return Err(format!("server next_event failed: {e}"));
+            }
+        };
+        match event {
+            Event::HeadersReceived {
+                stream_id, headers, ..
+            } if connect_stream.is_none() => {
+                let session = accept_wt_connect(&mut io, &wt_config, stream_id, &headers).await?;
+                wt = Some(session);
+                connect_stream = Some(stream_id);
+                // MOQT client の確立テストでも使えるようサーバーの制御ストリームを送る
+                let session = wt.as_mut().ok_or("session is not established")?;
+                send_server_control_setup(&mut io, session, stream_id).await?;
+            }
+            Event::DataReceived {
+                stream_id,
+                data,
+                end_stream,
+            } if Some(stream_id) == connect_stream => {
+                let session = wt.as_mut().ok_or("session is not established")?;
+                session
+                    .feed(&data)
+                    .map_err(|e| format!("wt feed failed: {e}"))?;
+                session
+                    .process()
+                    .map_err(|e| format!("wt process failed: {e}"))?;
+                while session.poll_event().is_some() {}
+                pump_server_output(&mut io, session, stream_id).await?;
+                if end_stream {
+                    break;
+                }
+            }
+            Event::StreamReset { stream_id, .. } | Event::StreamClosed { stream_id }
+                if Some(stream_id) == connect_stream =>
+            {
+                break;
+            }
+            Event::ConnectionError { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(sent_close, "close 信号を受けて CONNECT stream を閉じること");
+    Ok(())
+}
+
+/// H2 の clean close で peer_session_close が code 0 / 空理由になること
+///
+/// ピアが WT_CLOSE_SESSION を送らず CONNECT stream を FIN で閉じた場合に、
+/// WtH2Session::peer_session_close が既定値の code 0 / 空理由を返すことを確認する。
+#[tokio::test(flavor = "multi_thread")]
+async fn wt_h2_clean_close_records_default_peer_close() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind に成功すること");
+    let addr = listener
+        .local_addr()
+        .expect("local_addr の取得に成功すること");
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(run_peer_close_server(
+        listener,
+        test_server_tls(),
+        None,
+        close_rx,
+    ));
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let session = connect_wt_h2_session(addr).await;
+        let _ = close_tx.send(());
+        let mut state = session.session_state_receiver();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while *state.borrow() != WtSessionState::ClosedByPeer {
+                if state.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("clean close を観測できること");
+        let close = session
+            .peer_session_close()
+            .expect("clean close で peer close が記録されること");
+        assert_eq!(close.code, 0, "既定の終了コードが 0 であること");
+        assert_eq!(close.reason, "", "既定の理由が空文字列であること");
+    })
+    .await;
+    assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
+    server
+        .await
+        .expect("サーバータスクの join に成功すること")
+        .expect("サーバーがエラーなく終了すること");
+}
+
+/// H2 の WT_CLOSE_SESSION で記録した code / reason が FIN で上書きされないこと
+///
+/// draft-ietf-webtrans-http2-16 §6.12 の WT_CLOSE_SESSION が運んだコードと理由を
+/// 保持し、その後の CONNECT stream の終了で既定値に戻さないことを確認する。
+#[tokio::test(flavor = "multi_thread")]
+async fn wt_h2_close_session_capsule_code_is_preserved() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind に成功すること");
+    let addr = listener
+        .local_addr()
+        .expect("local_addr の取得に成功すること");
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(run_peer_close_server(
+        listener,
+        test_server_tls(),
+        Some((0x1234, "bye")),
+        close_rx,
+    ));
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let session = connect_wt_h2_session(addr).await;
+        let _ = close_tx.send(());
+        let mut state = session.session_state_receiver();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while *state.borrow() != WtSessionState::ClosedByPeer {
+                if state.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("WT_CLOSE_SESSION による終了を観測できること");
+        let close = session
+            .peer_session_close()
+            .expect("WT_CLOSE_SESSION の peer close が記録されていること");
+        assert_eq!(
+            close.code, 0x1234,
+            "WT_CLOSE_SESSION のコードが保持されること"
+        );
+        assert_eq!(
+            close.reason, "bye",
+            "WT_CLOSE_SESSION の理由が保持されること"
+        );
+    })
+    .await;
+    assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
+    server
+        .await
+        .expect("サーバータスクの join に成功すること")
+        .expect("サーバーがエラーなく終了すること");
+}
+
+/// H2 の clean close で MoqtClient が PeerClosed を通知すること
+///
+/// ピアが CONNECT stream を FIN で閉じると、WtH2Session の peer_session_close が
+/// 既定値 (code 0 / 空理由) を返し、MoqtClient のドライバが MOQT Session へ
+/// PeerClosed を通知することを確認する。
+#[tokio::test(flavor = "multi_thread")]
+async fn wt_h2_clean_close_notifies_moqt_client_peer_closed() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind に成功すること");
+    let addr = listener
+        .local_addr()
+        .expect("local_addr の取得に成功すること");
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(run_peer_close_server(
+        listener,
+        test_server_tls(),
+        None,
+        close_rx,
+    ));
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let session = connect_wt_h2_session(addr).await;
+        let (mut client, _acceptor) = crate::moqt_client::MoqtClient::establish_wt_h2(
+            session,
+            "tokio-moq test",
+            &[],
+            None,
+            &tokio_metrics::TaskMonitor::new(),
+        )
+        .await
+        .expect("MOQT セッションを確立できること");
+        let _ = close_tx.send(());
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let Some(event) = client.next_event().await.expect("イベントを取得できること")
+                else {
+                    panic!("イベントが終端しないこと");
+                };
+                if let crate::moqt_client::ClientEvent::Session(
+                    shiguredo_moqt::session::types::SessionEvent::PeerClosed(error),
+                ) = event
+                {
+                    break error;
+                }
+            }
+        })
+        .await
+        .expect("PeerClosed イベントが届くこと");
+        assert_eq!(event.code, 0, "clean close の終了コードが 0 であること");
+        assert_eq!(event.reason, "", "clean close の理由が空文字列であること");
+    })
+    .await;
+    assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
+    server
+        .await
+        .expect("サーバータスクの join に成功すること")
+        .expect("サーバーがエラーなく終了すること");
+}
+
+/// datagram を上限より多く送ってから CONNECT ストリームを閉じるテストサーバー
+async fn run_datagram_buffer_limit_server(
+    listener: tokio::net::TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+) -> std::result::Result<(), String> {
+    let (tcp, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("accept failed: {e}"))?;
+    let stream = tls
+        .accept(tcp)
+        .await
+        .map_err(|e| format!("TLS accept failed: {e}"))?;
+    let wt_config = WtConfig::default();
+    let limits = build_limits(&wt_config).map_err(|e| format!("limits failed: {e}"))?;
+    let mut io = H2Io::server(stream, limits);
+    io.send_preface()
+        .await
+        .map_err(|e| format!("failed to send server SETTINGS: {e}"))?;
+    loop {
+        let event = io
+            .next_event()
+            .await
+            .map_err(|e| format!("server next_event failed: {e}"))?;
+        if let Event::HeadersReceived {
+            stream_id, headers, ..
+        } = event
+        {
+            let mut session = accept_wt_connect(&mut io, &wt_config, stream_id, &headers).await?;
+            for _ in 0..(MAX_BUFFERED_DATAGRAMS + 4) {
+                session
+                    .send_datagram(b"d")
+                    .map_err(|e| format!("send_datagram failed: {e}"))?;
+            }
+            pump_server_output(&mut io, &mut session, stream_id).await?;
+            // セッション終了を CONNECT ストリームの END_STREAM で伝える
+            io.conn
+                .send_data(stream_id, Vec::new(), true)
+                .map_err(|e| format!("failed to close CONNECT stream: {e}"))?;
+            io.flush()
+                .await
+                .map_err(|e| format!("failed to flush CONNECT close: {e}"))?;
+            return Ok(());
+        }
+    }
+}
+
+/// 受信 datagram のバッファは上限で打ち切り、超過分を破棄する
+///
+/// draft-ietf-webtrans-http2-16 §5.1 / §6.11 はバッファできない datagram の破棄を許す。
+/// 実装では H3 と同じ防御的上限を設け、上限内の datagram は受信順に保持する。
+#[tokio::test(flavor = "multi_thread")]
+async fn wt_h2_datagram_buffer_is_capped_and_excess_is_dropped() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind に成功すること");
+    let addr = listener
+        .local_addr()
+        .expect("local_addr の取得に成功すること");
+    let server = tokio::spawn(run_datagram_buffer_limit_server(
+        listener,
+        test_server_tls(),
+    ));
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let config = ClientConfig::new(addr, "localhost")
+            .authority(format!("localhost:{}", addr.port()))
+            .insecure()
+            .receive_datagrams();
+        let session = WtH2Client::connect(config, "/test")
+            .await
+            .expect("WebTransport セッションの確立に成功すること");
+        let mut state = session.session_state_receiver();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while *state.borrow() != WtSessionState::ClosedByPeer {
+                if state.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("サーバーの終了を観測できること");
+        let datagrams = session
+            .take_buffered_datagrams()
+            .expect("バッファされた datagram を取り出せること");
+        assert_eq!(
+            datagrams.len(),
+            MAX_BUFFERED_DATAGRAMS,
+            "バッファ上限を超えた分を破棄すること"
+        );
+        assert!(
+            datagrams.iter().all(|datagram| datagram == b"d"),
+            "上限内の datagram を保持すること"
+        );
+    })
+    .await;
+    assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
+    server
+        .await
+        .expect("サーバータスクの join に成功すること")
+        .expect("サーバーがエラーなく終了すること");
+}
+
+/// 上限を超える数のストリームを開いてデータを送るテストサーバー
+///
+/// クライアントが受信チャネルを取り出さないため、上限を超えた単方向・双方向ストリームは
+/// クライアントの driver が WT_STOP_SENDING / WT_RESET_STREAM で拒否する。サーバーは
+/// その capsule を観測してから CONNECT ストリームを閉じる。
+async fn run_stream_buffer_limit_server(
+    listener: tokio::net::TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+) -> std::result::Result<(), String> {
+    let (tcp, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("accept failed: {e}"))?;
+    let stream = tls
+        .accept(tcp)
+        .await
+        .map_err(|e| format!("TLS accept failed: {e}"))?;
+    let wt_config = WtConfig::default();
+    let limits = build_limits(&wt_config).map_err(|e| format!("limits failed: {e}"))?;
+    let mut io = H2Io::server(stream, limits);
+    io.send_preface()
+        .await
+        .map_err(|e| format!("failed to send server SETTINGS: {e}"))?;
+    let mut wt: Option<WtSession> = None;
+    let mut connect_stream: Option<StreamId> = None;
+    let mut saw_stop_sending: Option<u64> = None;
+    let mut saw_stream_reset: Option<u64> = None;
+    loop {
+        let event = io
+            .next_event()
+            .await
+            .map_err(|e| format!("server next_event failed: {e}"))?;
+        match event {
+            Event::HeadersReceived {
+                stream_id, headers, ..
+            } if connect_stream.is_none() => {
+                let session = accept_wt_connect(&mut io, &wt_config, stream_id, &headers).await?;
+                wt = Some(session);
+                connect_stream = Some(stream_id);
+                let session = wt.as_mut().ok_or("session is not established")?;
+                for _ in 0..MAX_BUFFERED_STREAMS {
+                    let uni = session
+                        .open_uni_stream()
+                        .map_err(|e| format!("open_uni_stream failed: {e}"))?;
+                    session
+                        .send_stream_data(uni, b"queued", false)
+                        .map_err(|e| format!("send_stream_data failed: {e}"))?;
+                }
+                let rejected_uni = session
+                    .open_uni_stream()
+                    .map_err(|e| format!("open_uni_stream failed: {e}"))?;
+                session
+                    .send_stream_data(rejected_uni, b"rejected", false)
+                    .map_err(|e| format!("send_stream_data failed: {e}"))?;
+                for _ in 0..MAX_BUFFERED_STREAMS {
+                    let bidi = session
+                        .open_bidi_stream()
+                        .map_err(|e| format!("open_bidi_stream failed: {e}"))?;
+                    session
+                        .send_stream_data(bidi, b"queued", false)
+                        .map_err(|e| format!("send_stream_data failed: {e}"))?;
+                }
+                let rejected_bidi = session
+                    .open_bidi_stream()
+                    .map_err(|e| format!("open_bidi_stream failed: {e}"))?;
+                session
+                    .send_stream_data(rejected_bidi, b"rejected", false)
+                    .map_err(|e| format!("send_stream_data failed: {e}"))?;
+                pump_server_output(&mut io, session, stream_id).await?;
+            }
+            Event::DataReceived {
+                stream_id,
+                data,
+                end_stream,
+            } if Some(stream_id) == connect_stream => {
+                let session = wt.as_mut().ok_or("session is not established")?;
+                session
+                    .feed(&data)
+                    .map_err(|e| format!("wt feed failed: {e}"))?;
+                session
+                    .process()
+                    .map_err(|e| format!("wt process failed: {e}"))?;
+                while let Some(event) = session.poll_event() {
+                    match event {
+                        WtEvent::StopSending { error_code, .. } => {
+                            saw_stop_sending = Some(error_code);
+                        }
+                        WtEvent::StreamReset { error_code, .. } => {
+                            saw_stream_reset = Some(error_code);
+                        }
+                        _ => {}
+                    }
+                }
+                if saw_stop_sending.is_some() && saw_stream_reset.is_some() {
+                    // クライアントが拒否を観測したので、CONNECT ストリームを閉じて終える
+                    io.conn
+                        .send_data(stream_id, Vec::new(), true)
+                        .map_err(|e| format!("failed to close CONNECT stream: {e}"))?;
+                    io.flush()
+                        .await
+                        .map_err(|e| format!("failed to flush CONNECT close: {e}"))?;
+                    break;
+                }
+                if end_stream {
+                    break;
+                }
+            }
+            Event::StreamReset { stream_id, .. } | Event::StreamClosed { stream_id }
+                if Some(stream_id) == connect_stream =>
+            {
+                break;
+            }
+            Event::ConnectionError { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        saw_stop_sending,
+        Some(WT_BUFFERED_STREAM_REJECTED),
+        "WT_STOP_SENDING のコードが WT_BUFFERED_STREAM_REJECTED であること"
+    );
+    assert_eq!(
+        saw_stream_reset,
+        Some(WT_BUFFERED_STREAM_REJECTED),
+        "WT_RESET_STREAM のコードが WT_BUFFERED_STREAM_REJECTED であること"
+    );
+    Ok(())
+}
+
+/// バッファ上限を超えたストリームを WT_BUFFERED_STREAM_REJECTED で拒否する
+///
+/// draft-ietf-webtrans-http2-16 には draft-ietf-webtrans-http3-17 §4.6 に相当する節も
+/// WT_BUFFERED_STREAM_REJECTED の登録も無い。本実装は防御的上限として同じ 32 ビットの値を
+/// §6.3 の WT_STOP_SENDING と §6.2 の WT_RESET_STREAM で通知する。
+#[tokio::test(flavor = "multi_thread")]
+async fn wt_h2_rejects_buffered_streams_when_channel_is_full() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind に成功すること");
+    let addr = listener
+        .local_addr()
+        .expect("local_addr の取得に成功すること");
+    let server = tokio::spawn(run_stream_buffer_limit_server(listener, test_server_tls()));
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let config = ClientConfig::new(addr, "localhost")
+            .authority(format!("localhost:{}", addr.port()))
+            .insecure();
+        let session = WtH2Client::connect(config, "/test")
+            .await
+            .expect("WebTransport セッションの確立に成功すること");
+        // uni_rx / bi_rx を取り出さず、上限までチャネルへ滞留させる
+        let mut state = session.session_state_receiver();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while *state.borrow() != WtSessionState::ClosedByPeer {
+                if state.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("サーバーの終了を観測できること");
+    })
+    .await;
+    assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
     server
         .await
         .expect("サーバータスクの join に成功すること")
@@ -2996,4 +3794,133 @@ fn wt_application_error_code_rejects_values_beyond_32_bits() {
         );
     }
     validate_wt_application_error_code(u64::from(u32::MAX)).expect("32 ビット上限は受理すること");
+}
+
+/// DATA フレームに収まる DATAGRAM capsule の payload 最大長
+///
+/// DATAGRAM capsule は Type (0x00、1 バイト) + Length (可変長整数) + payload である
+/// (draft-ietf-webtrans-http2-16 §6.11)。SETTINGS_MAX_FRAME_SIZE からこのヘッダーを
+/// 引いた最大 payload 長を固定する。
+#[test]
+fn max_datagram_payload_for_frame_subtracts_capsule_header() {
+    // Type 1 バイト + Length (payload 16381 は 2 バイト) + payload = 16384
+    assert_eq!(max_datagram_payload_for_frame(16384), Some(16381));
+    // payload 32763 は Length が 4 バイトになり、1 + 4 + 32763 = 32768
+    assert_eq!(max_datagram_payload_for_frame(32768), Some(32763));
+    // 2 バイト未満は DATAGRAM capsule を載せられない
+    assert_eq!(max_datagram_payload_for_frame(0), None);
+    assert_eq!(max_datagram_payload_for_frame(1), None);
+    // 2 バイトなら payload 0 の capsule (Type 1 + Length 1) が収まる
+    assert_eq!(max_datagram_payload_for_frame(2), Some(0));
+}
+
+/// CONNECT を受理して 200 を返し、client が閉じるまで待つテストサーバー
+///
+/// 既定の `SETTINGS_MAX_FRAME_SIZE` (16384) を広告する。client が
+/// `max_datagram_size` を取得するためだけに使う。
+async fn run_max_datagram_size_server(
+    listener: tokio::net::TcpListener,
+    tls: tokio_rustls::TlsAcceptor,
+) -> std::result::Result<(), String> {
+    let (tcp, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("accept failed: {e}"))?;
+    let stream = tls
+        .accept(tcp)
+        .await
+        .map_err(|e| format!("TLS accept failed: {e}"))?;
+    let wt_config = WtConfig::default();
+    let limits = build_limits(&wt_config).map_err(|e| format!("limits failed: {e}"))?;
+    let mut io = H2Io::server(stream, limits);
+    io.send_preface()
+        .await
+        .map_err(|e| format!("failed to send server SETTINGS: {e}"))?;
+    let mut wt: Option<WtSession> = None;
+    let mut connect_stream: Option<StreamId> = None;
+    loop {
+        let event = io
+            .next_event()
+            .await
+            .map_err(|e| format!("server next_event failed: {e}"))?;
+        match event {
+            Event::HeadersReceived {
+                stream_id, headers, ..
+            } if connect_stream.is_none() => {
+                let session = accept_wt_connect(&mut io, &wt_config, stream_id, &headers).await?;
+                wt = Some(session);
+                connect_stream = Some(stream_id);
+            }
+            Event::DataReceived {
+                stream_id,
+                data,
+                end_stream,
+            } if Some(stream_id) == connect_stream => {
+                let session = wt.as_mut().ok_or("session is not established")?;
+                session
+                    .feed(&data)
+                    .map_err(|e| format!("wt feed failed: {e}"))?;
+                session
+                    .process()
+                    .map_err(|e| format!("wt process failed: {e}"))?;
+                while session.poll_event().is_some() {}
+                pump_server_output(&mut io, session, stream_id).await?;
+                if end_stream {
+                    break;
+                }
+            }
+            Event::StreamReset { stream_id, .. } | Event::StreamClosed { stream_id }
+                if Some(stream_id) == connect_stream =>
+            {
+                break;
+            }
+            Event::ConnectionError { .. } => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 実 HTTP/2 ループバックでピアの SETTINGS_MAX_FRAME_SIZE から最大 datagram サイズを導く
+///
+/// draft-ietf-webtrans-overview-14 §4.2 の「get maximum datagram size」に対応する。
+/// HTTP/2 には最大 datagram サイズを定める仕様が無いため、ピアの
+/// `SETTINGS_MAX_FRAME_SIZE` (既定 16384) から DATAGRAM capsule のヘッダー長を引いた
+/// 保守的な上限を返す。
+#[tokio::test(flavor = "multi_thread")]
+async fn wt_h2_max_datagram_size_uses_peer_max_frame_size() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind に成功すること");
+    let addr = listener
+        .local_addr()
+        .expect("local_addr の取得に成功すること");
+    let server = tokio::spawn(run_max_datagram_size_server(listener, test_server_tls()));
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let config = ClientConfig::new(addr, "localhost")
+            .authority(format!("localhost:{}", addr.port()))
+            .insecure();
+        let mut session = WtH2Client::connect(config, "/test")
+            .await
+            .expect("WebTransport セッションの確立に成功すること");
+        let max = session
+            .max_datagram_size()
+            .await
+            .expect("最大 datagram サイズを取得できること");
+        assert_eq!(
+            max, 16381,
+            "SETTINGS_MAX_FRAME_SIZE の既定 16384 から DATAGRAM capsule のヘッダーを引いた値になること"
+        );
+        session
+            .close(0, "done")
+            .await
+            .expect("close に成功すること");
+    })
+    .await;
+    assert!(result.is_ok(), "テストがタイムアウトしないこと: {result:?}");
+    server
+        .await
+        .expect("サーバータスクの join に成功すること")
+        .expect("サーバーがエラーなく終了すること");
 }

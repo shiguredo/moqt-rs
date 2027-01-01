@@ -893,8 +893,9 @@ impl MessageParameters {
     /// draft-ietf-moq-transport-23 §9.19.21 (SUBSCRIBE_TRACKS_ID Parameter): この
     /// パラメータは SUBSCRIBE_TRACKS の結果として送られた PUBLISH にだけ出現し、値は
     /// 元の SUBSCRIBE_TRACKS の Request ID である。本ライブラリは SUBSCRIBE_TRACKS を
-    /// 実装しないため、対応する要求が存在するかは検証しない。受信側は値を関連付け情報
-    /// として保持するだけで、要求が見つからないことを理由に PUBLISH を拒否しない。
+    /// 実装し、セッション層が送信側の prefix 一致・PUBLISH_SKIPPED 済み track・重複 PUBLISH を
+    /// 検証する。このアクセサは値を返すだけで、検証は行わない。受信側は値を関連付け情報
+    /// として保持し、要求が見つからないことを理由に PUBLISH を拒否しない。
     /// 省略時は `None` を返す。
     /// この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
     pub fn subscribe_tracks_id(&self) -> Option<u64> {

@@ -481,3 +481,191 @@ fn fetch_include_properties_zero_keeps_msf_compression() {
         Some(MsfCompression::Gzip)
     );
 }
+
+/// MSF_COMPRESSION と IMMUTABLE_PROPERTIES を含む Track Properties を構築する
+///
+/// draft-ietf-moq-msf-02 §12.1.1 の MSF_COMPRESSION (0x78) と、空化で落ちる
+/// DYNAMIC_GROUPS を併せ持つ。IMMUTABLE_PROPERTIES (0x0B) の内側には
+/// DEFAULT_PUBLISHER_PRIORITY (0x0E) を入れて、内側ごと残ることを確認できるようにする。
+fn track_properties_with_msf_compression_and_immutable() -> TrackProperties {
+    use shiguredo_moqt::track_properties::{
+        PROP_DEFAULT_PUBLISHER_PRIORITY, PROP_IMMUTABLE_PROPERTIES, PROP_MSF_COMPRESSION,
+        TrackProperty, TrackPropertyValue,
+    };
+    let mut inner = TrackProperties::new();
+    inner.push(TrackProperty {
+        prop_type: PROP_DEFAULT_PUBLISHER_PRIORITY,
+        value: TrackPropertyValue::VarInt(7),
+    });
+    let mut inner_bytes = Vec::new();
+    inner
+        .encode(&mut inner_bytes)
+        .expect("IMMUTABLE_PROPERTIES の内側は encode 可能であること");
+
+    let mut properties = non_empty_track_properties();
+    properties.push(TrackProperty {
+        prop_type: PROP_MSF_COMPRESSION,
+        value: TrackPropertyValue::VarInt(1),
+    });
+    properties.push(TrackProperty {
+        prop_type: PROP_IMMUTABLE_PROPERTIES,
+        value: TrackPropertyValue::Bytes(inner_bytes),
+    });
+    properties
+}
+
+/// INCLUDE_PROPERTIES=0 でも TRACK_STATUS_OK に MSF_COMPRESSION と IMMUTABLE_PROPERTIES を残す
+///
+/// draft-ietf-moq-transport-23 §9.12 (TRACK_STATUS): "the publisher responds with a
+/// TRACK_STATUS_OK with the same parameters and Track Properties it would have set in a
+/// SUBSCRIBE_OK." / §9.19.22 (INCLUDE_PROPERTIES Parameter): 空化は SHOULD /
+/// draft-ietf-moq-msf-02 §12.1.1 (MSF_COMPRESSION Track Property): MSF_COMPRESSION は
+/// MUST include。TRACK_STATUS_OK は SUBSCRIBE_OK と同じく MSF_COMPRESSION と
+/// IMMUTABLE_PROPERTIES を残し、他の Track Property だけを空化する。
+#[test]
+fn track_status_include_properties_zero_keeps_msf_compression() {
+    use shiguredo_moqt::track_properties::PROP_IMMUTABLE_PROPERTIES;
+
+    let (mut client, mut server) = establish_pair();
+    let rid = client
+        .send_track_status(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            include_properties_params(0),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ts_msg) = take_send_request(&mut client);
+    server
+        .recv_request(ts_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
+        server
+            .track_status_request(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .include_properties,
+        Some(0)
+    );
+    server
+        .send_request_ok(
+            rid,
+            MessageParameters::new(),
+            track_properties_with_msf_compression_and_immutable(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (send_rid, ok_msg, fin) = take_send_on_stream_with_fin(&mut server);
+    assert_eq!(send_rid, rid);
+    assert!(
+        fin,
+        "TRACK_STATUS_OK の送信後に bidi stream を FIN で閉じること"
+    );
+    match ok_msg {
+        ControlMessage::RequestOk(ref ok) => {
+            assert_eq!(
+                ok.track_properties.msf_compression(),
+                Some(1),
+                "MSF_COMPRESSION は INCLUDE_PROPERTIES=0 でも保持されること"
+            );
+            assert_eq!(
+                ok.track_properties.dynamic_groups(),
+                None,
+                "MSF_COMPRESSION と IMMUTABLE_PROPERTIES 以外の Track Property は空化されること"
+            );
+            assert!(
+                ok.track_properties
+                    .as_slice()
+                    .iter()
+                    .any(|property| property.prop_type == PROP_IMMUTABLE_PROPERTIES),
+                "IMMUTABLE_PROPERTIES は INCLUDE_PROPERTIES=0 でも保持されること"
+            );
+            assert_eq!(
+                ok.track_properties.default_publisher_priority(),
+                Some(7),
+                "IMMUTABLE_PROPERTIES の内側の値は保持されること"
+            );
+            assert_eq!(
+                ok.track_properties.len(),
+                2,
+                "空化後は MSF_COMPRESSION と IMMUTABLE_PROPERTIES の 2 件だけが残ること"
+            );
+        }
+        other => panic!("REQUEST_OK (TRACK_STATUS_OK) が期待されたが {other:?} を受け取った"),
+    }
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert!(matches!(
+        client
+            .track_status_request(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .response,
+        Some(shiguredo_moqt::session::types::TrackStatusResponse::Ok { .. })
+    ));
+    // 受信側も TRACK_STATUS_OK の Track Properties を検証・保持し、MSF_COMPRESSION を
+    // そのままイベントで渡す (draft-ietf-moq-msf-02 §12.1.1: "Subscribers MUST check for
+    // this property in the corresponding message before processing the track payload.")
+    let mut received_track_properties = None;
+    while let Some(event) = client.poll_event() {
+        if let SessionEvent::RequestOkReceived {
+            request_id,
+            track_properties,
+            ..
+        } = event
+            && request_id == rid
+        {
+            received_track_properties = Some(track_properties);
+        }
+    }
+    let received =
+        received_track_properties.expect("TRACK_STATUS_OK の RequestOkReceived が発行されること");
+    assert_eq!(
+        received.msf_compression(),
+        Some(1),
+        "受信側も TRACK_STATUS_OK の MSF_COMPRESSION を保持すること"
+    );
+}
+
+/// TRACK_STATUS の INCLUDE_PROPERTIES 省略時 (default 1) は Track Properties をすべて含む
+///
+/// draft-ietf-moq-transport-23 §9.19.22 (INCLUDE_PROPERTIES Parameter): 省略時の既定値は 1
+/// であり、TRACK_STATUS_OK の Track Properties は空化されない。
+#[test]
+fn track_status_include_properties_omitted_keeps_properties() {
+    let (mut client, mut server) = establish_pair();
+    let rid = client
+        .send_track_status(ns(&[b"live"]), b"cam".to_vec(), MessageParameters::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ts_msg) = take_send_request(&mut client);
+    server
+        .recv_request(ts_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+    assert_eq!(
+        server
+            .track_status_request(rid)
+            .expect("テストフィクスチャの前提条件を満たす")
+            .include_properties,
+        None
+    );
+    server
+        .send_request_ok(
+            rid,
+            MessageParameters::new(),
+            track_properties_with_msf_compression_and_immutable(),
+        )
+        .expect("テストフィクスチャの前提条件を満たす");
+    let (_, ok_msg) = take_send_on_stream(&mut server);
+    match ok_msg {
+        ControlMessage::RequestOk(ref ok) => {
+            assert_eq!(
+                ok.track_properties.len(),
+                3,
+                "省略時 (default 1) は Track Properties が空化されず 3 件残ること"
+            );
+            assert_eq!(ok.track_properties.msf_compression(), Some(1));
+            assert_eq!(ok.track_properties.dynamic_groups(), Some(1));
+        }
+        other => panic!("REQUEST_OK (TRACK_STATUS_OK) が期待されたが {other:?} を受け取った"),
+    }
+    client
+        .recv_stream_message(rid, ok_msg)
+        .expect("テストフィクスチャの前提条件を満たす");
+}

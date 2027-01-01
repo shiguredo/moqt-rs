@@ -55,6 +55,9 @@ pub enum MoqtUriError {
         index: usize,
     },
     /// path (query を含む) が RFC 3986 の `path-abempty [ "?" query ]` に一致しない
+    ///
+    /// `?` の後ろが空の query もここで拒否する。draft-ietf-moq-msf-02 §11.1 (URL construction
+    /// and interpretation) は "If the query is absent, the ? separator MUST be omitted." と定める。
     InvalidPath,
     /// fragment に 2 個目の `#` を含む (RFC 3986 §3.5)
     FragmentContainsHash,
@@ -293,7 +296,11 @@ impl core::fmt::Debug for ServerUrl {
 ///
 /// authority は空白 / 制御文字を含まないことを検証する (host / port としての検証は接続先を
 /// 決めるときに [`authority_parts`] が行う)。path (query を含む) の検証には SETUP の
-/// PATH option と同じ `crate::setup_uri::validate_path` を使う。fragment は
+/// PATH option と同じ `crate::setup_uri::validate_path` を使う。これに加えて、
+/// draft-ietf-moq-msf-02 §11.1 (URL construction and interpretation) の "If the query is
+/// absent, the ? separator MUST be omitted." に従い、`?` の直後が空の query を拒否する
+/// (SETUP の PATH option は RFC 3986 の規則だけを使うため `validate_path` 自体は変えない)。
+/// fragment は
 /// `:path` と PATH option には含めない。draft-ietf-moq-transport-23 §6.1.1
 /// (Fragment Identifiers) の `<type>:<value>` として解釈し、同節の文字種の MUST に
 /// 一致しない場合はエラーにする。同 draft §16.2 (Media Type Registration) は
@@ -313,6 +320,7 @@ impl core::fmt::Debug for ServerUrl {
 /// - authority の欠落 (`//` が無い、または `//` の直後の authority が空): `requires authority`
 /// - authority または path に空白 / 制御文字を含む: `invalid URL`
 /// - path (query を含む) が RFC 3986 の `path-abempty [ "?" query ]` に一致しない: `invalid URL`
+/// - query が空 (`?` の後ろが空): `invalid URL` (draft-ietf-moq-msf-02 §11.1 の MUST)
 /// - fragment が `<type>:<value>` でない / type の文字種が §6.1.1 に一致しない: `invalid moqt URI fragment`
 /// - `msf` fragment が MSF §11.1 の ABNF に一致しない: `invalid MSF fragment`
 /// - `cat` の値が Base64 でない / 空: `invalid cat parameter`
@@ -371,6 +379,16 @@ pub fn parse_url(url: &str) -> Result<ServerUrl, MoqtUriError> {
     // to RFC 3986` になる入力を URL の時点で拒否する。エラーメッセージには path の実値を
     // 含めない (query に認可トークンを含み得るため)。
     crate::setup_uri::validate_path(path.as_bytes()).map_err(|_| MoqtUriError::InvalidPath)?;
+    // draft-ietf-moq-msf-02 §11.1 (URL construction and interpretation):
+    // "If the query is absent, the ? separator MUST be omitted." RFC 3986 §3.4 の `query` は
+    // 空文字列も許すが、`--url` / `connectionURI` / GOAWAY の New Session URI は MSF URI として
+    // 解釈されるため、`?` の直後が空の query を拒否する。最初の `?` より後ろが query であり、
+    // query 自体が `?` を含む場合 (例: `?x=a?b`) は空でないため受理する。
+    if let Some((_, query)) = path.split_once('?')
+        && query.is_empty()
+    {
+        return Err(MoqtUriError::InvalidPath);
+    }
     let fragment = match raw_fragment {
         Some(fragment) => Some(parse_moqt_fragment(fragment)?),
         None => None,

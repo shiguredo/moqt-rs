@@ -29,6 +29,9 @@
 //! Properties を IMMUTABLE_PROPERTIES (0x0B) として符号化することを SHOULD とする。
 //! draft-ietf-moq-transport-23 §10.7 (Immutable Properties) は、値の取得時に mutable
 //! プロパティ列と IMMUTABLE_PROPERTIES の内側の両方を探索することを MUST とする。
+//! [`LocProperties::video_object`] / [`LocProperties::audio_object`] は、TIMESCALE /
+//! VIDEO_CONFIG / AUDIO_CONFIG をこの内側に置き、Object ごとに変わる TIMESTAMP /
+//! VIDEO_FRAME_MARKING は最上位に置く。
 //! # CODEC_STRING (0x11) の検証
 //!
 //! draft-ietf-moq-loc-05 §2.3.1.3 (Codec String) の CODEC_STRING は UTF-8 文字列であり、
@@ -320,14 +323,17 @@ impl LocProperties {
 
     /// 最上位 (mutable) リストのプロパティ数を返す
     ///
-    /// IMMUTABLE_PROPERTIES (0x0B) の内側のプロパティは数えない。
+    /// IMMUTABLE_PROPERTIES (0x0B) の内側のプロパティは数えない。IMMUTABLE_PROPERTIES 自体は
+    /// 最上位の 1 エントリとして数えるため、[`LocProperties::video_object`] /
+    /// [`LocProperties::audio_object`] が作る値は内側のプロパティを除いた件数になる。
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
     /// 最上位 (mutable) リストのプロパティエントリのイテレータを返す
     ///
-    /// IMMUTABLE_PROPERTIES (0x0B) の内側は列挙しない。内側の値が必要な場合は
+    /// IMMUTABLE_PROPERTIES (0x0B) の内側は列挙しない。IMMUTABLE_PROPERTIES 自体は最上位の
+    /// 1 エントリとして列挙する。内側の値が必要な場合は
     /// [`LocProperties::find_varint`] / [`LocProperties::find_bytes`] または既知プロパティの
     /// accessor を使う (draft-ietf-moq-transport-23 §10.7 (Immutable Properties) の
     /// "MUST search both")。
@@ -771,6 +777,36 @@ impl LocProperties {
     }
 }
 
+/// 不変プロパティ (IMMUTABLE_PROPERTIES 0x0B) の内側の KVP 列を組み立てる
+///
+/// draft-ietf-moq-loc-05 §3.1.2 (Immutable Properties): "LOC Properties that should be
+/// immutable but visible to relays SHOULD be encoded as Immutable Properties as defined in
+/// [MoQTransport] to ensure they cannot be modified by relays and are included in the
+/// authenticated associated data (AAD) during encryption."
+/// draft-ietf-moq-transport-23 §10.7 (Immutable Properties) の
+/// `Immutable Properties { Type (0xB), Length (vi64), Key-Value-Pair (..) ... }` に従い、
+/// 内側は外側の Properties Length を伴わない delta-key KVP 列にする。
+/// [`LocProperties::encode`] と同じく prop_id の昇順に並べ、ID は差分で符号化する。
+/// 値の構造・値域の検証は [`LocProperties::encode`] が 0x0B の内側を走査して行う。
+fn encode_immutable_properties(properties: &[LocProperty]) -> Vec<u8> {
+    let mut sorted: Vec<&LocProperty> = properties.iter().collect();
+    sorted.sort_by_key(|property| property.prop_id);
+    let mut bytes = Vec::new();
+    let mut prev_id = 0u64;
+    for property in sorted {
+        crate::kvp::encode_delta_key(prev_id, property.prop_id, &mut bytes);
+        prev_id = property.prop_id;
+        match &property.value {
+            LocPropertyValue::VarInt(value) => varint::encode(*value, &mut bytes),
+            LocPropertyValue::Bytes(value) => {
+                varint::encode(value.len() as u64, &mut bytes);
+                bytes.extend_from_slice(value);
+            }
+        }
+    }
+    bytes
+}
+
 /// LOC の TIMESTAMP の種類
 ///
 /// 表示時刻を時間軸から決められるかは、TIMESTAMP が壁時計の時刻かどうかで決まる。
@@ -780,9 +816,9 @@ impl LocProperties {
 pub enum TimestampKind {
     /// TIMESTAMP が無い
     None,
-    /// TIMESTAMP があり TIMESCALE が無い (Unix epoch からのマイクロ秒)
+    /// TIMESTAMP があり TIMESCALE が無いか 0 (Unix epoch からのマイクロ秒)
     WallClock,
-    /// TIMESTAMP と TIMESCALE がある (publisher のメディア時刻)
+    /// TIMESTAMP と 0 より大きい TIMESCALE がある (publisher のメディア時刻)
     MediaTime,
 }
 
@@ -790,8 +826,11 @@ pub enum TimestampKind {
 ///
 /// [`LocProperties::timestamp_us`] と同じ規則である。Properties をデコードせずに値だけを
 /// 持っている呼び出し側のために、フリー関数としても提供する。
-/// draft-ietf-moq-loc-05 §2.3.1.1 (Timestamp): Timestamp は Timescale が無いか 0 のとき
-/// Unix epoch からのマイクロ秒、Timescale があるときは publisher のメディア時刻であり、
+/// draft-ietf-moq-loc-05 §2.3.1.1 (Timestamp): "If no timescale property is present, the
+/// timestamp is interpreted as wall-clock time in microseconds since the Unix epoch."
+/// §2.3.1.2 (Timescale): "When this property is present, the Timestamp represents media time
+/// rather than wall-clock time." Timescale が無いか 0 のとき Unix epoch からのマイクロ秒、
+/// Timescale が 0 より大きいときは publisher のメディア時刻であり、
 /// `Timestamp * 1_000_000 / Timescale` でマイクロ秒へ直す。桁あふれは `i64::MAX` で飽和させる。
 pub fn timestamp_us(timestamp: Option<u64>, timescale: Option<u64>) -> Option<i64> {
     let timestamp = timestamp?;
@@ -807,15 +846,18 @@ pub fn timestamp_us(timestamp: Option<u64>, timescale: Option<u64>) -> Option<i6
 /// LOC の TIMESTAMP の種類を返す
 ///
 /// [`LocProperties::timestamp_kind`] と同じ規則である。
-/// TIMESTAMP が無ければ [`TimestampKind::None`]、TIMESCALE が無ければ TIMESTAMP は
-/// Unix epoch からのマイクロ秒 ([`TimestampKind::WallClock`])、TIMESCALE があれば
-/// publisher のメディア時刻 ([`TimestampKind::MediaTime`]) である
-/// (draft-ietf-moq-loc-05 §2.3.1.1)。TIMESCALE が 0 のときも「TIMESCALE がある」ものとして
-/// メディア時刻にする。
+/// TIMESTAMP が無ければ [`TimestampKind::None`]、TIMESCALE が無いか 0 のとき TIMESTAMP は
+/// Unix epoch からのマイクロ秒 ([`TimestampKind::WallClock`])、TIMESCALE が 0 より大きいとき
+/// publisher のメディア時刻 ([`TimestampKind::MediaTime`]) である。
+/// draft-ietf-moq-loc-05 §2.3.1.1 (Timestamp) は "If no timescale property is present, the
+/// timestamp is interpreted as wall-clock time in microseconds since the Unix epoch." と定め、
+/// §2.3.1.2 (Timescale) は "When this property is present, the Timestamp represents media time
+/// rather than wall-clock time." と定める。TIMESCALE 0 は 1 秒あたりの Timestamp 単位数が 0 で
+/// 単位を定義できないため、指定が無いものとして壁時計として扱う。
 pub fn timestamp_kind(timestamp: Option<u64>, timescale: Option<u64>) -> TimestampKind {
     match timestamp {
         None => TimestampKind::None,
-        Some(_) if timescale.is_none() => TimestampKind::WallClock,
+        Some(_) if timescale.is_none_or(|timescale| timescale == 0) => TimestampKind::WallClock,
         Some(_) => TimestampKind::MediaTime,
     }
 }
@@ -826,8 +868,13 @@ impl LocProperties {
     /// RFC 9626 §3.2 (Short Extension for Non-Scalable Streams) の 1 octet 形式の
     /// Video Frame Marking を載せる。1 Object = 1 frame のため S と E は常に 1、I は
     /// `is_keyframe` のときだけ 1、D (Discardable) は 0 である。
-    /// `TIMESCALE` はメディア時刻を送るときだけ載せる (draft-ietf-moq-loc-05 §2.3.1.1 /
-    /// §2.3.1.2)。`VIDEO_CONFIG` はデコーダの構成情報であり、キーフレームにだけ載せる。
+    /// `TIMESTAMP` と `VIDEO_FRAME_MARKING` は Object ごとに変わるため最上位に置く。
+    /// `TIMESCALE` (メディア時刻を送るときだけ載せる。draft-ietf-moq-loc-05 §2.3.1.1 /
+    /// §2.3.1.2) と `VIDEO_CONFIG` (デコーダの構成情報であり、キーフレームにだけ載せる) は
+    /// track の寿命で変わらない不変プロパティであり、IMMUTABLE_PROPERTIES (0x0B) の内側に
+    /// 置く (draft-ietf-moq-loc-05 §3.1.2 (Immutable Properties): "LOC Properties that should
+    /// be immutable but visible to relays SHOULD be encoded as Immutable Properties as defined
+    /// in [MoQTransport]")。
     pub fn video_object(
         timestamp: u64,
         timescale: Option<u64>,
@@ -844,16 +891,23 @@ impl LocProperties {
             prop_id: PROP_TIMESTAMP,
             value: LocPropertyValue::VarInt(timestamp),
         });
+        let mut immutable = Vec::new();
         if let Some(timescale) = timescale {
-            props.push(LocProperty {
+            immutable.push(LocProperty {
                 prop_id: PROP_TIMESCALE,
                 value: LocPropertyValue::VarInt(timescale),
             });
         }
         if is_keyframe && let Some(video_config) = video_config {
-            props.push(LocProperty {
+            immutable.push(LocProperty {
                 prop_id: PROP_VIDEO_CONFIG,
                 value: LocPropertyValue::Bytes(video_config.to_vec()),
+            });
+        }
+        if !immutable.is_empty() {
+            props.push(LocProperty {
+                prop_id: PROP_IMMUTABLE_PROPERTIES,
+                value: LocPropertyValue::Bytes(encode_immutable_properties(&immutable)),
             });
         }
         props
@@ -861,11 +915,12 @@ impl LocProperties {
 
     /// 音声 Object の LOC Properties を組み立てる
     ///
-    /// `TIMESCALE` は入力ファイル由来のメディア時刻を送るときだけ載せる
-    /// (draft-ietf-moq-loc-05 §2.3.1.1 の既定)。`AUDIO_CONFIG` は codec 固有の configuration
-    /// bytes (Opus は OpusHead、AAC-LC は AudioSpecificConfig) であり、Opus は全フレームが
-    /// 独立してデコード可能なため最初の Object にだけ載せればよい
-    /// (§2.3.3.1 (Audio Config))。
+    /// `TIMESTAMP` は Object ごとに変わるため最上位に置く。`TIMESCALE` (入力ファイル由来の
+    /// メディア時刻を送るときだけ載せる。draft-ietf-moq-loc-05 §2.3.1.1 の既定) と
+    /// `AUDIO_CONFIG` (codec 固有の configuration bytes。Opus は OpusHead、AAC-LC は
+    /// AudioSpecificConfig であり、Opus は全フレームが独立してデコード可能なため最初の
+    /// Object にだけ載せればよい。§2.3.3.1 (Audio Config)) は不変プロパティであり、
+    /// IMMUTABLE_PROPERTIES (0x0B) の内側に置く (§3.1.2 (Immutable Properties))。
     pub fn audio_object(
         timestamp: u64,
         timescale: Option<u64>,
@@ -876,16 +931,23 @@ impl LocProperties {
             prop_id: PROP_TIMESTAMP,
             value: LocPropertyValue::VarInt(timestamp),
         });
+        let mut immutable = Vec::new();
         if let Some(timescale) = timescale {
-            props.push(LocProperty {
+            immutable.push(LocProperty {
                 prop_id: PROP_TIMESCALE,
                 value: LocPropertyValue::VarInt(timescale),
             });
         }
         if let Some(audio_config) = audio_config {
-            props.push(LocProperty {
+            immutable.push(LocProperty {
                 prop_id: PROP_AUDIO_CONFIG,
                 value: LocPropertyValue::Bytes(audio_config.to_vec()),
+            });
+        }
+        if !immutable.is_empty() {
+            props.push(LocProperty {
+                prop_id: PROP_IMMUTABLE_PROPERTIES,
+                value: LocPropertyValue::Bytes(encode_immutable_properties(&immutable)),
             });
         }
         props
@@ -903,14 +965,13 @@ impl LocProperties {
 
     /// LOC の TIMESTAMP の種類を返す
     ///
-    /// TIMESTAMP が無ければ [`TimestampKind::None`]、TIMESCALE が無ければ TIMESTAMP は
-    /// Unix epoch からのマイクロ秒 ([`TimestampKind::WallClock`])、TIMESCALE があれば
+    /// TIMESTAMP が無ければ [`TimestampKind::None`]、TIMESCALE が無いか 0 のとき TIMESTAMP は
+    /// Unix epoch からのマイクロ秒 ([`TimestampKind::WallClock`])、TIMESCALE が 0 より大きいとき
     /// publisher のメディア時刻 ([`TimestampKind::MediaTime`]) である
-    /// (draft-ietf-moq-loc-05 §2.3.1.1)。
+    /// (draft-ietf-moq-loc-05 §2.3.1.1 / §2.3.1.2)。
     ///
-    /// TIMESCALE が 0 のときも「TIMESCALE がある」ものとしてメディア時刻にする
-    /// ([`LocProperties::timestamp_us`] は 0 をマイクロ秒として扱うが、この判定だけは
-    /// 「TIMESCALE が無い」という条件で分ける)。
+    /// TIMESCALE 0 は単位を定義できないため指定が無いものとして扱い、
+    /// [`LocProperties::timestamp_us`] が 0 をマイクロ秒として扱うのと同じ前提にする。
     pub fn timestamp_kind(&self) -> TimestampKind {
         timestamp_kind(self.timestamp(), self.timescale())
     }
@@ -1479,20 +1540,73 @@ mod timestamp_tests {
             properties(Some(1), Some(48_000)).timestamp_kind(),
             TimestampKind::MediaTime
         );
-        // Timescale 0 でも「Timescale がある」ものとしてメディア時刻にする
+        // Timescale 0 は指定が無いものとして壁時計にする
         assert_eq!(
             properties(Some(1), Some(0)).timestamp_kind(),
-            TimestampKind::MediaTime
+            TimestampKind::WallClock
         );
+    }
+
+    /// TIMESCALE 0 でも timestamp_us と timestamp_kind が同じ前提になること
+    ///
+    /// draft-ietf-moq-loc-05 §2.3.1.1 / §2.3.1.2: TIMESCALE が無い TIMESTAMP は Unix epoch の
+    /// マイクロ秒である。TIMESCALE 0 は単位を定義しないため指定が無いものとして扱い、
+    /// マイクロ秒の壁時計として解釈する。
+    #[test]
+    fn timestamp_us_and_kind_agree_on_a_zero_timescale() {
+        let zero = properties(Some(1_234), Some(0));
+        assert_eq!(zero.timestamp_kind(), TimestampKind::WallClock);
+        assert_eq!(zero.timestamp_us(), Some(1_234));
+
+        let missing = properties(Some(1_234), None);
+        assert_eq!(missing.timestamp_kind(), TimestampKind::WallClock);
+        assert_eq!(missing.timestamp_us(), Some(1_234));
+
+        let media = properties(Some(96_000), Some(48_000));
+        assert_eq!(media.timestamp_kind(), TimestampKind::MediaTime);
+        assert_eq!(media.timestamp_us(), Some(2_000_000));
     }
 
     /// 映像 Object の LOC Properties を組み立てること
     ///
     /// RFC 9626 §3.2 (Short Extension for Non-Scalable Streams) の I ビットと、
     /// Keyframe にだけ Video Config を載せる規則を固定する。
+    /// draft-ietf-moq-loc-05 §3.1.2 (Immutable Properties) に従い、TIMESCALE と
+    /// VIDEO_CONFIG は IMMUTABLE_PROPERTIES (0x0B) の内側に置き、TIMESTAMP と
+    /// VIDEO_FRAME_MARKING は最上位に置く。
     #[test]
     fn video_object_builds_the_properties() {
         let props = LocProperties::video_object(3_000, Some(90_000), true, Some(&[0x01, 0x02]));
+        // 最上位は Object ごとに変わるプロパティと IMMUTABLE_PROPERTIES だけ
+        let mut top_level_ids: Vec<u64> = props.iter().map(|p| p.prop_id).collect();
+        top_level_ids.sort_unstable();
+        assert_eq!(
+            top_level_ids,
+            vec![
+                PROP_VIDEO_FRAME_MARKING,
+                PROP_IMMUTABLE_PROPERTIES,
+                PROP_TIMESTAMP,
+            ],
+            "最上位には VIDEO_FRAME_MARKING / IMMUTABLE_PROPERTIES / TIMESTAMP だけを置くこと"
+        );
+        assert_eq!(props.len(), 3, "最上位のプロパティ数は 3 であること");
+        // 内側は TIMESCALE と VIDEO_CONFIG を昇順に並べた KVP 列である
+        let expected_immutable = vec![
+            LocProperty {
+                prop_id: PROP_TIMESCALE,
+                value: LocPropertyValue::VarInt(90_000),
+            },
+            LocProperty {
+                prop_id: PROP_VIDEO_CONFIG,
+                value: LocPropertyValue::Bytes(vec![0x01, 0x02]),
+            },
+        ];
+        assert_eq!(
+            props.immutable_properties(),
+            Some(encode_immutable_properties(&expected_immutable).as_slice()),
+            "TIMESCALE と VIDEO_CONFIG を IMMUTABLE_PROPERTIES の内側に置くこと"
+        );
+        // accessor は最上位と内側の両方を探索する
         assert_eq!(props.video_frame_marking(), Some([0xE0u8].as_slice()));
         assert_eq!(props.timestamp(), Some(3_000));
         assert_eq!(props.timescale(), Some(90_000));
@@ -1503,8 +1617,17 @@ mod timestamp_tests {
                 .expect("I ビットがあること")
         );
 
-        // 非キーフレームには Video Config を載せず、I ビットも 0 になる
+        // 非キーフレームには Video Config を載せず、I ビットも 0 になる。
+        // TIMESCALE が無いときは IMMUTABLE_PROPERTIES 自体を載せない
         let props = LocProperties::video_object(3_001, None, false, Some(&[0x01, 0x02]));
+        let mut top_level_ids: Vec<u64> = props.iter().map(|p| p.prop_id).collect();
+        top_level_ids.sort_unstable();
+        assert_eq!(
+            top_level_ids,
+            vec![PROP_VIDEO_FRAME_MARKING, PROP_TIMESTAMP],
+            "不変プロパティが無いときは IMMUTABLE_PROPERTIES を載せないこと"
+        );
+        assert_eq!(props.immutable_properties(), None);
         assert_eq!(props.video_frame_marking(), Some([0xC0u8].as_slice()));
         assert_eq!(props.video_config(), None);
         assert_eq!(props.timescale(), None);
@@ -1513,21 +1636,87 @@ mod timestamp_tests {
                 .video_frame_marking_is_keyframe()
                 .expect("I ビットがあること")
         );
+
+        // encode → decode でも accessor が内側を読める
+        let encoded = props
+            .encode()
+            .expect("映像 Object の LOC プロパティを encode できること");
+        let (decoded, consumed) = LocProperties::decode(&encoded)
+            .expect("encode した映像 Object の LOC プロパティを decode できること");
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(decoded.timestamp(), Some(3_001));
+        assert_eq!(decoded.video_frame_marking(), Some([0xC0u8].as_slice()));
     }
 
     /// 音声 Object の LOC Properties を組み立てること
     ///
     /// draft-ietf-moq-loc-05 §2.3.1.1 / §2.3.3.1。
+    /// §3.1.2 (Immutable Properties) に従い、TIMESCALE と AUDIO_CONFIG は
+    /// IMMUTABLE_PROPERTIES (0x0B) の内側に置き、TIMESTAMP は最上位に置く。
     #[test]
     fn audio_object_builds_the_properties() {
         let props = LocProperties::audio_object(1_234, None, Some(&[0x4F]));
+        let mut top_level_ids: Vec<u64> = props.iter().map(|p| p.prop_id).collect();
+        top_level_ids.sort_unstable();
+        assert_eq!(
+            top_level_ids,
+            vec![PROP_IMMUTABLE_PROPERTIES, PROP_TIMESTAMP],
+            "最上位には IMMUTABLE_PROPERTIES と TIMESTAMP だけを置くこと"
+        );
+        let expected_immutable = vec![LocProperty {
+            prop_id: PROP_AUDIO_CONFIG,
+            value: LocPropertyValue::Bytes(vec![0x4F]),
+        }];
+        assert_eq!(
+            props.immutable_properties(),
+            Some(encode_immutable_properties(&expected_immutable).as_slice()),
+            "AUDIO_CONFIG を IMMUTABLE_PROPERTIES の内側に置くこと"
+        );
         assert_eq!(props.timestamp(), Some(1_234));
         assert_eq!(props.timescale(), None);
         assert_eq!(props.audio_config(), Some([0x4Fu8].as_slice()));
 
         let props = LocProperties::audio_object(1_235, Some(48_000), None);
+        let expected_immutable = vec![LocProperty {
+            prop_id: PROP_TIMESCALE,
+            value: LocPropertyValue::VarInt(48_000),
+        }];
+        assert_eq!(
+            props.immutable_properties(),
+            Some(encode_immutable_properties(&expected_immutable).as_slice()),
+            "TIMESCALE を IMMUTABLE_PROPERTIES の内側に置くこと"
+        );
         assert_eq!(props.timescale(), Some(48_000));
         assert_eq!(props.audio_config(), None);
+
+        // TIMESCALE も AUDIO_CONFIG も無いときは IMMUTABLE_PROPERTIES を載せない
+        let props = LocProperties::audio_object(1_236, None, None);
+        assert_eq!(
+            props.iter().map(|p| p.prop_id).collect::<Vec<_>>(),
+            vec![PROP_TIMESTAMP],
+            "不変プロパティが無いときは IMMUTABLE_PROPERTIES を載せないこと"
+        );
+        assert_eq!(props.immutable_properties(), None);
+        assert_eq!(props.len(), 1);
+
+        // encode → decode でも accessor が内側を読める
+        let props = LocProperties::audio_object(1_235, Some(48_000), Some(&[0x4F]));
+        let encoded = props
+            .encode()
+            .expect("音声 Object の LOC プロパティを encode できること");
+        let (decoded, consumed) = LocProperties::decode(&encoded)
+            .expect("encode した音声 Object の LOC プロパティを decode できること");
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(decoded.timestamp(), Some(1_235));
+        assert_eq!(decoded.timescale(), Some(48_000));
+        assert_eq!(decoded.audio_config(), Some([0x4Fu8].as_slice()));
+        let mut decoded_ids: Vec<u64> = decoded.iter().map(|p| p.prop_id).collect();
+        decoded_ids.sort_unstable();
+        assert_eq!(
+            decoded_ids,
+            vec![PROP_IMMUTABLE_PROPERTIES, PROP_TIMESTAMP],
+            "decode 後も最上位のプロパティは 0x0B と TIMESTAMP だけであること"
+        );
     }
 
     /// Video Frame Marking の I ビットでキーフレームを判定すること

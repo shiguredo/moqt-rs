@@ -81,6 +81,36 @@ fn parse_url_parses_moqt_scheme_with_query() {
     assert_eq!(url.path, "/path?x=1");
 }
 
+/// 空の query は拒否する
+///
+/// draft-ietf-moq-msf-02 §11.1 (URL construction and interpretation): "If the query is
+/// absent, the ? separator MUST be omitted." RFC 3986 §3.4 の `query` は空文字列も許すが、
+/// MSF URI として `?` だけを残さない。`?` の後ろに値がある query は受理する。
+#[test]
+fn parse_url_rejects_empty_query() {
+    for url in [
+        "moqt://example.com/app?",
+        "moqt://example.com/app?#type:value",
+        "moqt://example.com/app?#msf:ns--catalog",
+        "moqt://example.com?",
+        "moqt://example.com?#type:value",
+    ] {
+        let error = parse_url(url).expect_err("空の query を含む URL を拒否すること");
+        assert_eq!(
+            error,
+            MoqtUriError::InvalidPath,
+            "空 query は InvalidPath であること: {url}"
+        );
+    }
+
+    // `?` の後ろに値がある query は受理する
+    let url = parse_url("moqt://example.com/app?x=1").expect("値のある query を受理すること");
+    assert_eq!(url.path, "/app?x=1");
+    // query 自体が `?` を含む場合も空でないため受理する
+    let url = parse_url("moqt://example.com/app?x=a?b").expect("`?` を含む query を受理すること");
+    assert_eq!(url.path, "/app?x=a?b");
+}
+
 /// authority と path に含まれる空白と制御文字は拒否する
 ///
 /// RFC 3986 §2 (Characters) は `host` と `path` に空白を含めない。受理すると

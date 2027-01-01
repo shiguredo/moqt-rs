@@ -17,8 +17,10 @@ use super::vectors::{
 };
 #[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::cat::{
-    CatClaims, CatToken, CatTokenBuilder, Confirmation, ConfirmationKey3Interpretation,
+    CatClaims, CatError, CatToken, CatTokenBuilder, Confirmation, ConfirmationKey3Interpretation,
 };
+#[cfg(feature = "aws-lc-rs")]
+use shiguredo_moqt::c4m::cbor::Value;
 #[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::crypto::{CoseCrypto, CoseKey};
 #[cfg(feature = "aws-lc-rs")]
@@ -374,6 +376,63 @@ fn key_binding_errors() {
             ConfirmationKey3Interpretation::C4mDraftJkt,
         )
         .expect("C4mDraftJkt では confirmation key 3 で検証できる");
+
+    // ckt (5) が併存する場合は、同じ proof 鍵の COSE Key Thumbprint とも一致を要求する
+    let cose_key = jwk.to_cose_key().expect("JWK を COSE_Key に変換できる");
+    let ckt = cose_key
+        .cose_key_thumbprint_sha256(&crypto)
+        .expect("ckt を計算できる");
+    proof
+        .verify_key_binding(
+            &crypto,
+            &Confirmation {
+                jwk_thumbprint: Some(thumbprint.clone()),
+                cose_key_thumbprint: Some(ckt.clone()),
+                ..Confirmation::default()
+            },
+            ConfirmationKey3Interpretation::IanaKid,
+        )
+        .expect("jkt と ckt が同じ鍵なら受理する");
+    assert_eq!(
+        proof.verify_key_binding(
+            &crypto,
+            &Confirmation {
+                jwk_thumbprint: Some(thumbprint.clone()),
+                cose_key_thumbprint: Some(vec![0xcd; 32]),
+                ..Confirmation::default()
+            },
+            ConfirmationKey3Interpretation::IanaKid,
+        ),
+        Err(DpopError::KeyBindingMismatch),
+        "jkt が一致しても ckt が不一致なら拒否する"
+    );
+
+    // COSE_Key (1) を jkt と併存させると単一鍵要件に反するため拒否する
+    assert_eq!(
+        proof.verify_key_binding(
+            &crypto,
+            &Confirmation {
+                jwk_thumbprint: Some(thumbprint.clone()),
+                raw: vec![(Value::integer(1), Value::Map(Vec::new()))],
+                ..Confirmation::default()
+            },
+            ConfirmationKey3Interpretation::IanaKid,
+        ),
+        Err(DpopError::Cat(CatError::MultipleConfirmationKeys))
+    );
+    // Encrypted_COSE_Key (2) も同様に拒否する
+    assert_eq!(
+        proof.verify_key_binding(
+            &crypto,
+            &Confirmation {
+                jwk_thumbprint: Some(thumbprint),
+                raw: vec![(Value::integer(2), Value::ByteString(vec![0x01]))],
+                ..Confirmation::default()
+            },
+            ConfirmationKey3Interpretation::IanaKid,
+        ),
+        Err(DpopError::Cat(CatError::MultipleConfirmationKeys))
+    );
 }
 
 #[cfg(feature = "aws-lc-rs")]

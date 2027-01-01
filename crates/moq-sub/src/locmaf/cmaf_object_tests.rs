@@ -374,6 +374,34 @@ fn object_with_a_traf_for_another_track_is_dropped() {
     );
 }
 
+/// traf を持たない moof を含む Object を破棄すること
+///
+/// CMSF-02 §3.3: moof は mfhd と、track_ID が一致する traf を持たなければならない。
+/// moof + mdat の組が 1 つあっても、traf が 0 個なら単一の track を運ぶ CMAF chunk では
+/// ないため破棄する。Group の先頭 Object かどうかには依存しない。
+#[test]
+fn object_with_a_moof_without_traf_is_dropped() {
+    let entry = vp8_sample_entry();
+    let track = build_cmaf_track(&entry, TrackKind::Video);
+    let (_, chunks) = build_init_and_chunks_with_entry(&entry, &[(true, KEYFRAME)]);
+    let mut receiver = CmafObjectReceiver::new(Arc::clone(&track));
+
+    let without_traf = rewrite_chunk_moof(&chunks[0], |moof| {
+        moof.traf_boxes.clear();
+    });
+    assert_eq!(
+        receiver.accept_object(0, &without_traf),
+        CmafObjectOutcome::Dropped,
+        "traf を持たない moof を含む Object を破棄すること"
+    );
+    // Group 先頭以外の Object でも同じく破棄する
+    assert_eq!(
+        receiver.accept_object(1, &without_traf),
+        CmafObjectOutcome::Dropped,
+        "Group 先頭以外でも traf を持たない moof を含む Object を破棄すること"
+    );
+}
+
 /// Group の先頭 Object の先頭 sample がキーフレームでなければ破棄すること
 ///
 /// CMSF-02 §3.4: Group の先頭 Object はキーフレーム (SAP type 1 / 2) から始まる。

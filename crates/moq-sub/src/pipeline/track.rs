@@ -298,7 +298,7 @@ pub(super) struct SapTimelineInfo {
 
 /// SAP Type timeline track の受信状態
 ///
-/// Event Timeline Object の payload を `MSF_COMPRESSION` Track Property に従って decode し、
+/// Event Timeline Object の payload を `MSF_COMPRESSION` Track / Object Property に従って decode し、
 /// [`CmsfSapTypeTimeline::apply_object`] で record を適用する。timeline Object 自身の
 /// Location (購読している timeline track の Group ID / Object ID) を使うため、複数の
 /// Subgroup stream が並行に届いても重複・逆順を判定できる。共有状態として
@@ -334,7 +334,12 @@ impl SapTimelineState {
     /// 1 つの timeline Object を decode して現在の状態へ適用する
     ///
     /// `location` は timeline track 自身の Group ID / Object ID である。Object の payload を
-    /// `MSF_COMPRESSION` に従って decode し、[`CmsfSapTypeTimeline::apply_object`] へ渡す。
+    /// Track Property と Object Property の `MSF_COMPRESSION` から解決した圧縮方式で decode し、
+    /// [`CmsfSapTypeTimeline::apply_object`] へ渡す。
+    /// draft-ietf-moq-msf-02 §12.1.2 (MSF_COMPRESSION Object Property): 購読側は Object ごとに
+    /// この property を確認し、未サポート値ならその Object の payload を処理してはならない。
+    /// Track と Object の両方に property がある場合は §12.1 の MUST NOT に反するため
+    /// `MalformedTrack` を返す。
     /// Object ID 0 は independent timeline、1 以上は incremental update として扱われる。
     /// 古い Group、重複、逆順の Object は `Ignored` として返る。
     /// 最初の Object が Object ID 0 でない場合 (Group の途中参加など) は、既存の record が
@@ -343,8 +348,24 @@ impl SapTimelineState {
         &mut self,
         location: Location,
         payload: &[u8],
+        properties_bytes: Option<&[u8]>,
     ) -> Result<CmsfSapTypeTimelineOutcome> {
-        let timeline = decode_event_timeline(payload, self.compression.unwrap_or_default())?;
+        // draft-ietf-moq-msf-02 §12.1.2 (MSF_COMPRESSION Object Property): Object Property の
+        // 値は Object ごとに変わり得るため、Track Property と合わせて毎回解決する。
+        let object_compression = match properties_bytes {
+            Some(bytes) => {
+                let (properties, _) =
+                    shiguredo_moqt::object_properties::ObjectProperties::decode(bytes)?;
+                properties
+                    .msf_compression()
+                    .map(MsfCompression::try_from)
+                    .transpose()?
+            }
+            None => None,
+        };
+        let compression =
+            shiguredo_moqt::msf::compression::resolve(self.compression, object_compression)?;
+        let timeline = decode_event_timeline(payload, compression)?;
         Ok(self.timeline.apply_object(location, &timeline)?)
     }
 

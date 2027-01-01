@@ -7235,21 +7235,52 @@ async fn run_cmaf_packaging_with_sap_timeline_publishes_catalog_objects_and_fetc
                     .expect("購読で受けた timeline payload を decode できること");
                 let records = Vec::<CmsfSapTypeRecord>::try_from(&timeline)
                     .expect("購読で受けた timeline の record に変換できること");
-                assert_eq!(
-                    records.len(),
-                    1,
-                    "購読で受けた timeline Object も 1 record を持つこと: label={label}"
-                );
-                assert_eq!(
-                    (records[0].group_id, records[0].object_id),
-                    (matched_group, *object_id),
-                    "購読で受けた record の Location が timeline Object と一致すること: label={label}"
-                );
-                assert_eq!(
-                    records[0].sap_type,
-                    if *object_id == 0 { 1 } else { 0 },
-                    "購読で受けた record の SAP type が Object の位置と一致すること: label={label}"
-                );
+                if *object_id == 0 {
+                    // Group 先頭 Object の independent timeline は、アクセス可能な過去 Group の
+                    // record も含む (draft-ietf-moq-cmsf-02 §3.8.3)
+                    assert!(
+                        records.len() > 1,
+                        "independent timeline に過去 Group の record を含むこと: records={records:?}, label={label}"
+                    );
+                    let last = records
+                        .last()
+                        .expect("independent timeline に record があること");
+                    assert_eq!(
+                        (last.group_id, last.object_id),
+                        (matched_group, 0),
+                        "independent timeline の末尾が現在の Object であること: label={label}"
+                    );
+                    assert_eq!(
+                        last.sap_type, 1,
+                        "Group 先頭 Object の SAP type が 1 であること: label={label}"
+                    );
+                    assert!(
+                        records.iter().any(|record| record.group_id == first_group_id),
+                        "cache_duration 内の最初の Group の record を含むこと: label={label}"
+                    );
+                    assert!(
+                        records.windows(2).all(|pair| {
+                            (pair[0].group_id, pair[0].object_id)
+                                < (pair[1].group_id, pair[1].object_id)
+                        }),
+                        "record が Location の昇順であること: label={label}"
+                    );
+                } else {
+                    assert_eq!(
+                        records.len(),
+                        1,
+                        "incremental update は 1 record であること: object={object_id}, label={label}"
+                    );
+                    assert_eq!(
+                        (records[0].group_id, records[0].object_id),
+                        (matched_group, *object_id),
+                        "incremental の record の Location が timeline Object と一致すること: label={label}"
+                    );
+                    assert_eq!(
+                        records[0].sap_type, 0,
+                        "Group 先頭以外の record の SAP type が 0 であること: label={label}"
+                    );
+                }
             }
 
             // FETCH で最初の Group の timeline Object を取得し、PUBLISH と同じ bytes を
@@ -7451,15 +7482,21 @@ async fn sap_timeline_request_migration_continues_on_side_session() {
             .expect("移行後の timeline payload を decode できること");
         let records = Vec::<CmsfSapTypeRecord>::try_from(&timeline)
             .expect("移行後の timeline の record に変換できること");
-        assert_eq!(records.len(), 1, "先頭 Object は 1 record を持つこと");
+        assert!(
+            records.len() > 1,
+            "移行後の independent timeline に移行前の record も含むこと: records={records:?}"
+        );
+        let last = records
+            .last()
+            .expect("移行後の timeline に record があること");
         assert_eq!(
-            (
-                records[0].group_id,
-                records[0].object_id,
-                records[0].sap_type
-            ),
+            (last.group_id, last.object_id, last.sap_type),
             (group_id, 0, 1),
-            "先頭 Object の record が移行後の Group と一致し SAP type 1 であること"
+            "先頭 Object の末尾の record が移行後の Group と一致し SAP type 1 であること"
+        );
+        assert!(
+            records.iter().any(|record| record.group_id < group_id),
+            "移行前の Group の record を含むこと"
         );
 
         // 旧 session では映像の配信が続く

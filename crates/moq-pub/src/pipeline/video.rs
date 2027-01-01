@@ -17,6 +17,8 @@ pub(super) struct VideoInputContext<'a> {
     pub(super) started_video_group_id: &'a mut Option<u64>,
     pub(super) current_video_writer: &'a mut Option<SubgroupWriter>,
     pub(super) current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
+    /// SAP Type timeline の record 履歴
+    pub(super) sap_timeline_records: &'a mut SapTimelineRecords,
     pub(super) locmaf_group_state: &'a mut Option<LocmafGroupState>,
     pub(super) video_object_id: &'a mut u64,
     pub(super) peer_subscriptions: &'a mut Vec<PeerSubscription>,
@@ -61,6 +63,7 @@ impl<'a> VideoInputContext<'a> {
             video_publish_target: &mut *state.video_publish_target,
             video_request_id: &mut *state.video_request_id,
             current_sap_timeline_writer: &mut *state.current_sap_timeline_writer,
+            sap_timeline_records: &mut *state.sap_timeline_records,
             sap_timeline_publish_target: &mut *state.sap_timeline_publish_target,
             sap_timeline_request_id: &mut *state.sap_timeline_request_id,
             data_plane: &mut *state.data_plane,

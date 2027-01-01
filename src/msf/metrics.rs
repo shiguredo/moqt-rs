@@ -205,7 +205,9 @@ pub struct MetricAttribute {
 pub struct CatalogHeader {
     /// catalog 形式 version
     ///
-    /// draft-jennings-moq-metrics-03 §5.3 (Catalog Track)。本実装は値の検証を行わない。
+    /// draft-jennings-moq-metrics-03 §5.3 (Catalog Track): "Version: The catalog format
+    /// version. This document defines version 1." 本実装は
+    /// [`CATALOG_FORMAT_VERSION`] (= 1) 以外の値を decode と encode の両方で拒否する。
     pub version: u64,
     /// resource の Attribute 列 (payload 上の出現順)
     ///
@@ -219,7 +221,13 @@ impl CatalogHeader {
     ///
     /// draft-jennings-moq-metrics-03 §5.3 (Catalog Track) のフィールド順
     /// (Version / Number of Attributes / Attribute...) で出力する。
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// - `version` が [`CATALOG_FORMAT_VERSION`] (= 1) でない:
+    ///   [`MessageError::InvalidMsfPayload`]
+    pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
+        validate_catalog_version(self.version)?;
         let mut buf = Vec::new();
         crate::varint::encode(self.version, &mut buf);
         crate::varint::encode(self.attributes.len() as u64, &mut buf);
@@ -227,7 +235,7 @@ impl CatalogHeader {
             crate::msf::encode_length_prefixed_bytes(attribute.key.as_bytes(), &mut buf);
             crate::msf::encode_length_prefixed_bytes(attribute.value.as_bytes(), &mut buf);
         }
-        buf
+        Ok(buf)
     }
 
     /// バイナリ payload から Catalog Header をデコードする
@@ -237,6 +245,8 @@ impl CatalogHeader {
     ///
     /// # Errors
     ///
+    /// - `version` が [`CATALOG_FORMAT_VERSION`] (= 1) でない:
+    ///   [`MessageError::InvalidMsfPayload`]
     /// - Attribute の key / value が UTF-8 でない: [`MessageError::InvalidMsfPayload`]
     /// - 定義済みフィールドの途中で payload が終わる: [`MessageError::InvalidMsfPayload`]
     /// - Attribute が `MAX_METRICS_CATALOG_ATTRIBUTES` 件を超える、key / value が
@@ -246,6 +256,7 @@ impl CatalogHeader {
     pub fn decode(buf: &[u8]) -> Result<Self, MessageError> {
         let mut pos = 0;
         let version = crate::msf::decode_payload_varint(buf, &mut pos)?;
+        validate_catalog_version(version)?;
         let attribute_count = crate::msf::decode_payload_varint(buf, &mut pos)?;
         // 件数の上限は Attribute を 1 件も読む前に判定する。入力長を超える件数でも
         // ループを回さずに拒否でき、管理領域の増幅を防げる。
@@ -291,6 +302,21 @@ impl CatalogHeader {
             attributes,
         })
     }
+}
+
+/// catalog 形式 version が本仕様の定義する値か検証する
+///
+/// draft-jennings-moq-metrics-03 §5.3 (Catalog Track): "Version: The catalog format version.
+/// This document defines version 1." 現行仕様は version 1 だけを定義しており、他の version の
+/// payload 形式や互換性の規則を定めない。そのため未対応 version は decode と encode の両方で
+/// 拒否し、手組みの [`CatalogHeader`] も不正な version を出力できないようにする。
+fn validate_catalog_version(version: u64) -> Result<(), MessageError> {
+    if version != CATALOG_FORMAT_VERSION {
+        return Err(MessageError::InvalidMsfPayload(format!(
+            "unsupported metrics catalog format version {version} (expected {CATALOG_FORMAT_VERSION})"
+        )));
+    }
+    Ok(())
 }
 
 /// Metric の value type

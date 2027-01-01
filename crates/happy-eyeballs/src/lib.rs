@@ -9,7 +9,8 @@
 //! 次回開始時刻を返す。
 //!
 //! - §5.3 (Sorting Destination Endpoints Within Groups): 宛先アドレスをアドレスファミリで
-//!   交互に並べる。本実装は解決器が返した順序をファミリ内の優先順として使い、先頭の
+//!   交互に並べる。その前に RFC 6724 §6 の宛先アドレス選択 (Rule 6 / 7 / 8 / 10) を
+//!   適用する。Rule 1〜5 と 9 は送信元アドレス等を必要とするため適用しない。先頭の
 //!   アドレスのファミリを優先する (Preferred Address Family Count は既定 1、設定可能)
 //! - §6 (Connection Attempts): 最初の候補を即座に開始し、以降は Connection Attempt Delay
 //!   (既定 250 ms、最小 100 ms、最大 2 s) ごとに開始する。直前に開始した試行が明示的な
@@ -28,7 +29,9 @@ extern crate alloc;
 extern crate std;
 
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::net::SocketAddr;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
 
 pub mod scheduler;
@@ -142,10 +145,161 @@ pub struct Candidate<C> {
     pub addr: SocketAddr,
 }
 
+/// RFC 6724 §2.1 の Default Policy Table
+///
+/// 各行は (プレフィックス, プレフィックス長, Precedence, Label) である。IPv4 アドレスは
+/// IPv4-mapped (::ffff:a.b.c.d) としてこのテーブルを引く (§3.2)。
+const DEFAULT_POLICY_TABLE: &[(u128, u8, u8, u8)] = &[
+    // ::1/128
+    (0x0000_0000_0000_0000_0000_0000_0000_0001, 128, 50, 0),
+    // ::/0
+    (0x0000_0000_0000_0000_0000_0000_0000_0000, 0, 40, 1),
+    // ::ffff:0:0/96
+    (0x0000_0000_0000_0000_0000_ffff_0000_0000, 96, 35, 4),
+    // 2002::/16 (6to4)
+    (0x2002_0000_0000_0000_0000_0000_0000_0000, 16, 30, 2),
+    // 2001::/32 (Teredo)
+    (0x2001_0000_0000_0000_0000_0000_0000_0000, 32, 5, 5),
+    // fc00::/7 (Unique Local)
+    (0xfc00_0000_0000_0000_0000_0000_0000_0000, 7, 3, 13),
+    // ::/96 (IPv4-compatible)
+    (0x0000_0000_0000_0000_0000_0000_0000_0000, 96, 1, 3),
+    // fec0::/10 (Site-Local)
+    (0xfec0_0000_0000_0000_0000_0000_0000_0000, 10, 1, 11),
+    // 3ffe::/16 (6bone)
+    (0x3ffe_0000_0000_0000_0000_0000_0000_0000, 16, 1, 12),
+];
+
+/// IPv6 の先頭 prefix_len ビットが一致するか
+fn ipv6_prefix_matches(addr: u128, prefix: u128, prefix_len: u8) -> bool {
+    if prefix_len == 0 {
+        return true;
+    }
+    let shift = 128 - u32::from(prefix_len);
+    (addr >> shift) == (prefix >> shift)
+}
+
+/// IPv4 アドレスを IPv4-mapped IPv6 アドレス (::ffff:a.b.c.d) に写す
+///
+/// RFC 6724 §3.2 のポリシーテーブル参照と、IPv4-mapped 入力の判定に使う。
+fn ipv4_mapped_addr(v4: Ipv4Addr) -> Ipv6Addr {
+    Ipv6Addr::from(0x0000_0000_0000_0000_0000_ffff_0000_0000_u128 | u128::from(v4.to_bits()))
+}
+
+/// RFC 6724 §2.1 のポリシーテーブルから (Precedence, Label) を引く
+///
+/// 最長一致のプレフィックスを採用する。IPv4 アドレスは IPv4-mapped として引く (§3.2)。
+fn policy_for(addr: IpAddr) -> (u8, u8) {
+    let bits = match addr {
+        IpAddr::V4(v4) => ipv4_mapped_addr(v4).to_bits(),
+        IpAddr::V6(v6) => v6.to_bits(),
+    };
+    let mut best: Option<(u8, u8, u8)> = None;
+    for &(prefix, prefix_len, precedence, label) in DEFAULT_POLICY_TABLE {
+        if !ipv6_prefix_matches(bits, prefix, prefix_len) {
+            continue;
+        }
+        match best {
+            Some((best_len, _, _)) if best_len >= prefix_len => {}
+            _ => best = Some((prefix_len, precedence, label)),
+        }
+    }
+    match best {
+        Some((_, precedence, label)) => (precedence, label),
+        None => (1, 0),
+    }
+}
+
+/// RFC 6724 §3.1〜§3.4 のスコープ値
+///
+/// 送信元アドレスや到達性を必要としない範囲で、宛先アドレスから決まるスコープだけを
+/// 実装する。Interface-Local (1) と Admin-Local (4) はこのクレートでは判定しない。
+fn scope_for(addr: IpAddr) -> u8 {
+    match addr {
+        IpAddr::V4(v4) => ipv4_scope(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => ipv4_scope(v4),
+            None => ipv6_scope(v6),
+        },
+    }
+}
+
+/// IPv4 のスコープ値
+fn ipv4_scope(v4: Ipv4Addr) -> u8 {
+    if v4.is_loopback() || v4.is_link_local() {
+        2
+    } else {
+        14
+    }
+}
+
+/// IPv6 のスコープ値
+fn ipv6_scope(v6: Ipv6Addr) -> u8 {
+    let bits = v6.to_bits();
+    if bits == 1 {
+        // ::1 (loopback) は link-local と同じスコープ
+        2
+    } else if ipv6_prefix_matches(bits, 0xfe80_0000_0000_0000_0000_0000_0000_0000, 10) {
+        2
+    } else if ipv6_prefix_matches(bits, 0xfec0_0000_0000_0000_0000_0000_0000_0000, 10) {
+        5
+    } else {
+        14
+    }
+}
+
+/// 6to4 / Teredo など、IPv4 をカプセル化した IPv6 アドレスか
+///
+/// RFC 6724 §6 Rule 7 の native transport 判定に使う。IPv4-mapped は IPv4 そのものとして
+/// 扱うため native とする。
+fn is_encapsulated(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(v6) => {
+            if v6.to_ipv4_mapped().is_some() {
+                return false;
+            }
+            let bits = v6.to_bits();
+            ipv6_prefix_matches(bits, 0x2002_0000_0000_0000_0000_0000_0000_0000, 16)
+                || ipv6_prefix_matches(bits, 0x2001_0000_0000_0000_0000_0000_0000_0000, 32)
+        }
+    }
+}
+
+/// RFC 6724 §6 の宛先アドレス選択を、送信元アドレスを必要としない規則で比較する
+///
+/// 適用する規則:
+/// - Rule 6: Prefer higher precedence (ポリシーテーブルの Precedence)
+/// - Rule 7: Prefer native transport (6to4 / Teredo をカプセル化として扱う)
+/// - Rule 8: Prefer smaller scope
+/// - Rule 10: Otherwise, leave the order unchanged (呼び出し側の安定ソートで保つ)
+///
+/// Rule 1〜5 と 9 は送信元アドレス (Source(D))・到達性・deprecation・home/temporary 状態・
+/// source label を必要とするため適用しない。OS の解決器と送信元アドレス選択に委ねる。
+fn compare_destination_addresses(a: SocketAddr, b: SocketAddr) -> Ordering {
+    let (precedence_a, _) = policy_for(a.ip());
+    let (precedence_b, _) = policy_for(b.ip());
+    precedence_b
+        .cmp(&precedence_a)
+        .then_with(|| is_encapsulated(a.ip()).cmp(&is_encapsulated(b.ip())))
+        .then_with(|| scope_for(a.ip()).cmp(&scope_for(b.ip())))
+}
+
+/// 宛先アドレスを RFC 6724 §6 の規則で安定ソートする
+///
+/// draft-ietf-happy-happyeyeballs-v3-06 §5.3: 「First, the client MUST sort the endpoints
+/// using Destination Address Selection ([RFC6724], Section 6).」
+fn sort_destination_addresses(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut sorted = addrs.to_vec();
+    sorted.sort_by(|a, b| compare_destination_addresses(*a, *b));
+    sorted
+}
+
 /// 候補グループを接続試行の順序に並べる
 ///
 /// グループの順序は呼び出し側が渡したトランスポート優先順を保つ。各グループ内では
-/// アドレスをアドレスファミリ交互の順序にし、重複したアドレスを 1 つに畳む。
+/// アドレスを RFC 6724 §6 でソートしてからアドレスファミリ交互の順序にし、重複した
+/// アドレスを 1 つに畳む。
 pub fn order_candidates<C: Copy>(
     groups: &[CandidateGroup<C>],
     config: &Config,
@@ -168,14 +322,18 @@ pub fn order_candidates<C: Copy>(
 ///
 /// 先頭のアドレスのファミリを優先し、`preferred_count` 個ずつ取り出したあと、もう一方の
 /// ファミリから 1 個取り出す。同じアドレスの重複は除く。ファミリ内の順序は解決器が
-/// 返した順序をそのまま使う (RFC 6724 の宛先アドレス選択は解決器の責務とする)。
+/// 返した順序ではなく、RFC 6724 §6 の宛先アドレス選択 (Rule 6 / 7 / 8 / 10) を適用した
+/// 順序になる。Rule 1〜5 と 9 は送信元アドレス等を必要とするため適用しない。
 pub fn interleave_address_families(
     addrs: &[SocketAddr],
     preferred_count: usize,
 ) -> Vec<SocketAddr> {
+    // draft-ietf-happy-happyeyeballs-v3-06 §5.3: RFC 6724 §6 で宛先をソートしてから
+    // アドレスファミリを交互に配置する
+    let sorted = sort_destination_addresses(addrs);
     // 同じアドレスが複数回返ることがあるため、最初の出現だけを残す
     let mut unique = Vec::new();
-    for &addr in addrs {
+    for addr in sorted {
         if !unique.contains(&addr) {
             unique.push(addr);
         }
@@ -346,12 +504,16 @@ mod tests {
     }
 
     /// 同じアドレスの重複を取り除く
+    ///
+    /// RFC 6724 §6 の Rule 6 により、IPv6 loopback (::1, precedence 50) が IPv4 loopback
+    /// (127.0.0.1, IPv4-mapped precedence 35) より先になるため、入力の先頭が IPv4 でも
+    /// 出力の先頭は IPv6 になる。
     #[test]
     fn interleave_address_families_removes_duplicates() {
         let addrs = [v4(1), v4(1), v6(2), v6(2), v4(3)];
         assert_eq!(
             interleave_address_families(&addrs, 1),
-            vec![v4(1), v6(2), v4(3)]
+            vec![v6(2), v4(1), v4(3)]
         );
     }
 
@@ -360,6 +522,250 @@ mod tests {
     fn interleave_address_families_keeps_single_family_order() {
         let addrs = [v4(1), v4(2), v4(3)];
         assert_eq!(interleave_address_families(&addrs, 1), addrs);
+    }
+
+    /// RFC 6724 §2.1 の Default Policy Table の Precedence と Label を引く
+    ///
+    /// IPv4 アドレスは IPv4-mapped としてテーブルを引く (§3.2)。最長一致のプレフィックスを
+    /// 採用する。
+    #[test]
+    fn rfc6724_policy_table_matches_default_policy_table() {
+        let cases = [
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), (50, 0), "::1/128"),
+            (
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+                (40, 1),
+                "::/0 (IPv6 global)",
+            ),
+            (
+                IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                (35, 4),
+                "IPv4 global",
+            ),
+            (
+                IpAddr::V6(ipv4_mapped_addr(Ipv4Addr::new(8, 8, 8, 8))),
+                (35, 4),
+                "IPv4-mapped global",
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 1)),
+                (30, 2),
+                "2002::/16 (6to4)",
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 1)),
+                (5, 5),
+                "2001::/32 (Teredo)",
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)),
+                (3, 13),
+                "fc00::/7",
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0xc000, 0x0201)),
+                (1, 3),
+                "::/96 (IPv4-compatible)",
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1)),
+                (1, 11),
+                "fec0::/10 (site-local)",
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::new(0x3ffe, 0, 0, 0, 0, 0, 0, 1)),
+                (1, 12),
+                "3ffe::/16",
+            ),
+        ];
+        for (addr, expected, name) in cases {
+            assert_eq!(
+                policy_for(addr),
+                expected,
+                "{name} の Precedence / Label が Default Policy Table と一致すること"
+            );
+        }
+    }
+
+    /// RFC 6724 §3.1〜§3.4 の宛先スコープ値
+    #[test]
+    fn rfc6724_scope_matches_address_families() {
+        let cases = [
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), 2, "IPv6 loopback"),
+            (
+                IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+                2,
+                "IPv6 link-local",
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1)),
+                5,
+                "IPv6 site-local",
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+                14,
+                "IPv6 global",
+            ),
+            (IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 2, "IPv4 loopback"),
+            (
+                IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+                2,
+                "IPv4 link-local",
+            ),
+            (IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 14, "IPv4 global"),
+            (
+                IpAddr::V6(ipv4_mapped_addr(Ipv4Addr::new(127, 0, 0, 1))),
+                2,
+                "IPv4-mapped loopback",
+            ),
+            (
+                IpAddr::V6(ipv4_mapped_addr(Ipv4Addr::new(8, 8, 8, 8))),
+                14,
+                "IPv4-mapped global",
+            ),
+        ];
+        for (addr, expected, name) in cases {
+            assert_eq!(
+                scope_for(addr),
+                expected,
+                "{name} のスコープ値が一致すること"
+            );
+        }
+    }
+
+    /// RFC 6724 §6 Rule 6: Precedence が高い宛先を優先する
+    #[test]
+    fn rfc6724_rule6_prefers_higher_precedence() {
+        let ipv6_global = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            1,
+        );
+        let ipv4_global = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 2);
+        assert_eq!(
+            sort_destination_addresses(&[ipv4_global, ipv6_global]),
+            vec![ipv6_global, ipv4_global],
+            "IPv6 global (precedence 40) が IPv4 global (35) より先になること"
+        );
+        assert_eq!(
+            sort_destination_addresses(&[ipv6_global, ipv4_global]),
+            vec![ipv6_global, ipv4_global],
+            "入力順が逆でも IPv6 global が先になること"
+        );
+    }
+
+    /// RFC 6724 §6 Rule 8: スコープが小さい宛先を優先する
+    #[test]
+    fn rfc6724_rule8_prefers_smaller_scope() {
+        let ipv6_global = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            1,
+        );
+        let ipv6_link_local =
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), 2);
+        assert_eq!(
+            sort_destination_addresses(&[ipv6_global, ipv6_link_local]),
+            vec![ipv6_link_local, ipv6_global],
+            "IPv6 link-local (scope 2) が global (14) より先になること"
+        );
+
+        let ipv4_global = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 3);
+        let ipv4_link_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)), 4);
+        assert_eq!(
+            sort_destination_addresses(&[ipv4_global, ipv4_link_local]),
+            vec![ipv4_link_local, ipv4_global],
+            "IPv4 link-local (scope 2) が global (14) より先になること"
+        );
+
+        let ipv4_loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5);
+        assert_eq!(
+            sort_destination_addresses(&[ipv4_global, ipv4_loopback]),
+            vec![ipv4_loopback, ipv4_global],
+            "IPv4 loopback (scope 2) が global (14) より先になること"
+        );
+
+        // ::1 は precedence 50 の Rule 6 で global より先になる (スコープも 2)
+        let ipv6_loopback = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 6);
+        assert_eq!(
+            sort_destination_addresses(&[ipv6_global, ipv6_loopback]),
+            vec![ipv6_loopback, ipv6_global],
+            "IPv6 loopback が global より先になること"
+        );
+    }
+
+    /// RFC 6724 §6 Rule 10: 同等の宛先は元の順序を保つ
+    #[test]
+    fn rfc6724_rule10_keeps_original_order_for_equivalent_addresses() {
+        let first_v6 = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)),
+            1,
+        );
+        let second_v6 = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            2,
+        );
+        assert_eq!(
+            sort_destination_addresses(&[first_v6, second_v6]),
+            vec![first_v6, second_v6],
+            "同じ precedence / scope の IPv6 は入力順を保つこと"
+        );
+
+        let first_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 3);
+        let second_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 4);
+        assert_eq!(
+            sort_destination_addresses(&[first_v4, second_v4]),
+            vec![first_v4, second_v4],
+            "同じ precedence / scope の IPv4 は入力順を保つこと"
+        );
+    }
+
+    /// RFC 6724 §6 Rule 7: 6to4 / Teredo をカプセル化として扱い、IPv4-mapped は native とする
+    #[test]
+    fn rfc6724_rule7_classifies_encapsulated_addresses() {
+        assert!(
+            is_encapsulated(IpAddr::V6(Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 1))),
+            "6to4 (2002::/16) はカプセル化であること"
+        );
+        assert!(
+            is_encapsulated(IpAddr::V6(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 1))),
+            "Teredo (2001::/32) はカプセル化であること"
+        );
+        assert!(
+            !is_encapsulated(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+            "native IPv6 はカプセル化でないこと"
+        );
+        assert!(
+            !is_encapsulated(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+            "IPv4 は native であること"
+        );
+        assert!(
+            !is_encapsulated(IpAddr::V6(ipv4_mapped_addr(Ipv4Addr::new(8, 8, 8, 8)))),
+            "IPv4-mapped は native であること"
+        );
+    }
+
+    /// IPv4-mapped の宛先は IPv4 のポリシーとスコープに従う
+    #[test]
+    fn rfc6724_ipv4_mapped_uses_ipv4_policy_and_scope() {
+        let mapped_loopback = SocketAddr::new(IpAddr::V6(ipv4_mapped_addr(Ipv4Addr::LOCALHOST)), 1);
+        let mapped_global =
+            SocketAddr::new(IpAddr::V6(ipv4_mapped_addr(Ipv4Addr::new(8, 8, 8, 8))), 2);
+        assert_eq!(
+            policy_for(mapped_loopback.ip()),
+            policy_for(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            "IPv4-mapped のポリシーが IPv4 と同じであること"
+        );
+        assert_eq!(
+            scope_for(mapped_loopback.ip()),
+            2,
+            "mapped loopback の scope"
+        );
+        assert_eq!(scope_for(mapped_global.ip()), 14, "mapped global の scope");
+        assert_eq!(
+            sort_destination_addresses(&[mapped_global, mapped_loopback]),
+            vec![mapped_loopback, mapped_global],
+            "mapped loopback が mapped global より先になること"
+        );
     }
 
     /// トランスポートの優先順ごとに候補を並べる
@@ -396,6 +802,33 @@ mod tests {
                     addr: v4(4)
                 },
             ]
+        );
+    }
+
+    /// order_candidates はグループ内のアドレスに RFC 6724 ソートを適用する
+    ///
+    /// 入力の先頭が IPv4 loopback でも、Rule 6 により IPv6 loopback (precedence 50) が
+    /// IPv4 loopback (35) より先になる。
+    #[test]
+    fn order_candidates_applies_rfc6724_sorting() {
+        let groups = vec![CandidateGroup {
+            transport: 0u8,
+            addrs: vec![v4(1), v6(2)],
+        }];
+        let candidates = order_candidates(&groups, &Config::default());
+        assert_eq!(
+            candidates,
+            vec![
+                Candidate {
+                    transport: 0,
+                    addr: v6(2),
+                },
+                Candidate {
+                    transport: 0,
+                    addr: v4(1),
+                },
+            ],
+            "RFC 6724 で IPv6 loopback が IPv4 loopback より先になること"
         );
     }
 

@@ -49,8 +49,13 @@ const KID_2: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
 /// テスト用の Widevine の systemID (CMSF-02 Table 12)
 const WIDEVINE: &str = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
+/// テスト用の PlayReady の systemID (CMSF-02 Table 12)
+const PLAYREADY: &str = "9a04f079-9840-4286-ab92-e65be0885f95";
 
 /// テスト用の Content Protection エントリを作る
+///
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH): Widevine と PlayReady は pssh を要するため、
+/// 既定で有効な Base64 の pssh を持たせる。pssh の欠落を検証するテストでは None にする。
 fn content_protection(ref_id: &str, system_id: &str) -> CmsfContentProtection {
     CmsfContentProtection {
         ref_id: ref_id.to_string(),
@@ -61,7 +66,7 @@ fn content_protection(ref_id: &str, system_id: &str) -> CmsfContentProtection {
             la_url: None,
             cert_url: None,
             authz_url: None,
-            pssh: None,
+            pssh: Some("AAEC".to_string()),
             robustness: None,
         },
     }
@@ -191,9 +196,9 @@ fn duplicate_content_protection_ref_id_is_rejected() {
     assert_decode_invalid_contains(
         r#"{"version":"draft-02","contentProtections":[
             {"refID":"cp-0","defaultKID":["11111111-2222-3333-4444-555555555555"],
-             "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"}},
+             "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed","pssh":"AAEC"}},
             {"refID":"cp-0","defaultKID":["11111111-2222-3333-4444-555555555555"],
-             "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"}}],
+             "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed","pssh":"AAEC"}}],
             "tracks":[]}"#,
         "MUST NOT be duplicated",
         "decode の refID の重複",
@@ -373,6 +378,7 @@ fn fairplay_without_cert_url_is_rejected() {
 fn fairplay_with_cert_url_is_accepted() {
     // draft-ietf-moq-cmsf-02 §6.4: FairPlay は certURL を持つ (pssh は省略できる)
     let mut entry = content_protection("cp-0", CMSF_FAIRPLAY_SYSTEM_ID);
+    entry.drm_system.pssh = None;
     entry.drm_system.cert_url = Some(CmsfDrmUrl {
         url: "https://example.com/fairplay/cert".to_string(),
         kind: None,
@@ -412,7 +418,7 @@ fn empty_content_protection_ref_ids_is_rejected_for_cmaf() {
         r#"{"version":"draft-02",
             "contentProtections":[{"refID":"cp-0",
               "defaultKID":["11111111-2222-3333-4444-555555555555"],
-              "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"}}],
+              "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed","pssh":"AAEC"}}],
             "tracks":[{"name":"v","packaging":"locmaf","isLive":true,"initRef":"i1",
               "packagingMetadata":"version=0.4","contentProtectionRefIDs":[]}],
             "initDataList":[{"id":"i1","type":"inline","data":"AAEC"}]}"#,
@@ -437,7 +443,7 @@ fn unresolvable_content_protection_ref_id_is_rejected() {
         r#"{"version":"draft-02",
             "contentProtections":[{"refID":"cp-0",
               "defaultKID":["11111111-2222-3333-4444-555555555555"],
-              "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"}}],
+              "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed","pssh":"AAEC"}}],
             "tracks":[{"name":"v","packaging":"cmaf","isLive":true,"initRef":"i1",
               "contentProtectionRefIDs":["cp-9"]}],
             "initDataList":[{"id":"i1","type":"inline","data":"AAEC"}]}"#,
@@ -943,7 +949,7 @@ fn update_fragment_with_other_packaging_drops_ref_ids() {
          "contentProtectionRefIDs":["cp-0"]}],
         "contentProtections":[{"refID":"cp-0",
           "defaultKID":["11111111-2222-3333-4444-555555555555"],
-          "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"}}],
+          "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed","pssh":"AAEC"}}],
         "initDataList":[{"id":"i1","type":"inline","data":"AAEC"}]}"#;
     let MsfCatalogDocument::Full(mut base) =
         MsfCatalogDocument::decode(json.as_bytes(), MsfCompression::None)
@@ -1034,7 +1040,7 @@ fn empty_ref_id_and_empty_drm_url_are_rejected() {
         r#"{"version":"draft-02","contentProtections":[
             {"refID":"cp-0","defaultKID":["11111111-2222-3333-4444-555555555555"],
              "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
-               "authzURL":{"url":""}}}],
+               "pssh":"AAEC","authzURL":{"url":""}}}],
             "tracks":[]}"#,
         "URL MUST NOT be empty",
         "空の authzURL (decode)",
@@ -1050,6 +1056,7 @@ fn drm_system_authz_url_and_robustness_are_parsed_and_unknown_keys_are_ignored()
     let json = r#"{"version":"draft-02","contentProtections":[
         {"refID":"cp-0","defaultKID":["11111111-2222-3333-4444-555555555555"],
          "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+           "pssh":"AAEC",
            "authzURL":{"url":"https://example.com/authz","type":"OAuth2"},
            "robustness":"HW_SECURE_ALL",
            "authorizationURL":{"url":"https://example.com/legacy"}}}],
@@ -1158,7 +1165,7 @@ fn publish_tracks_empty_ref_ids_is_rejected() {
         r#"{"version":"draft-02",
             "contentProtections":[{"refID":"cp-0",
               "defaultKID":["11111111-2222-3333-4444-555555555555"],
-              "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"}}],
+              "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed","pssh":"AAEC"}}],
             "tracks":[],
             "publishTracks":[{"name":"v","packaging":"cmaf","isLive":true,"initRef":"i1",
               "contentProtectionRefIDs":[]}],
@@ -1365,4 +1372,289 @@ fn cmsf_clearkey_system_ids_match_the_specification() {
         CMSF_CLEARKEY_SYSTEM_ID, CMSF_COMMON_SYSTEM_ID,
         "ClearKey の DRM systemID と PSSH の Common SystemID が異なること"
     );
+}
+
+/// 同じ altGroup の track が異なる content protection scheme を参照する catalog を拒否する
+///
+/// draft-ietf-moq-cmsf-02 §5.2.1.3 (Scheme): "All tracks of a switching set MUST use
+/// the same scheme." switching set は同じ altGroup を持つ track 群である (§3.2)。
+#[test]
+fn alt_group_with_mixed_content_protection_schemes_is_rejected() {
+    let mut cbcs = content_protection("cp-0", WIDEVINE);
+    cbcs.scheme = CmsfScheme::Cbcs;
+    let mut cenc = content_protection("cp-1", WIDEVINE);
+    cenc.scheme = CmsfScheme::Cenc;
+    let mut a = protected_cmaf_track("a", "i1", &["cp-0"]);
+    a.alt_group = Some(1);
+    let mut b = protected_cmaf_track("b", "i1", &["cp-1"]);
+    b.alt_group = Some(1);
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![a, b];
+    catalog.init_data_list = vec![inline_entry("i1")];
+    catalog.content_protections = vec![cbcs, cenc];
+    assert_encode_invalid_contains(
+        MsfCatalogDocument::Full(catalog).encode(MsfCompression::None),
+        "MUST use the same content protection scheme",
+        "encode の altGroup 内 scheme 不一致",
+    );
+    assert_decode_invalid_contains(
+        r#"{"version":"draft-02",
+            "contentProtections":[
+              {"refID":"cp-0","defaultKID":["11111111-2222-3333-4444-555555555555"],
+               "scheme":"cbcs","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed","pssh":"AAEC"}},
+              {"refID":"cp-1","defaultKID":["11111111-2222-3333-4444-555555555555"],
+               "scheme":"cenc","drmSystem":{"systemID":"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed","pssh":"AAEC"}}],
+            "tracks":[
+              {"name":"a","packaging":"cmaf","isLive":true,"altGroup":1,
+               "initRef":"i1","contentProtectionRefIDs":["cp-0"]},
+              {"name":"b","packaging":"cmaf","isLive":true,"altGroup":1,
+               "initRef":"i1","contentProtectionRefIDs":["cp-1"]}],
+            "initDataList":[{"id":"i1","type":"inline","data":"AAEC"}]}"#,
+        "MUST use the same content protection scheme",
+        "decode の altGroup 内 scheme 不一致",
+    );
+}
+
+/// 同じ altGroup の track が同じ scheme を参照する catalog は受理されること
+#[test]
+fn alt_group_with_same_content_protection_scheme_is_accepted() {
+    let mut a = protected_cmaf_track("a", "i1", &["cp-0"]);
+    a.alt_group = Some(1);
+    let mut b = protected_cmaf_track("b", "i1", &["cp-1"]);
+    b.alt_group = Some(1);
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![a, b];
+    catalog.init_data_list = vec![inline_entry("i1")];
+    catalog.content_protections = vec![
+        content_protection("cp-0", WIDEVINE),
+        content_protection("cp-1", WIDEVINE),
+    ];
+    let doc = MsfCatalogDocument::Full(catalog);
+    let encoded = doc
+        .encode(MsfCompression::None)
+        .expect("encode に成功すること");
+    assert_eq!(
+        MsfCatalogDocument::decode(&encoded, MsfCompression::None).expect("decode に成功すること"),
+        doc,
+        "同じ scheme の track 群が往復すること"
+    );
+}
+
+/// altGroup が同じでも、保護されていない track は scheme 比較の対象にしないこと
+#[test]
+fn alt_group_with_unprotected_track_is_accepted() {
+    let mut a = protected_cmaf_track("a", "i1", &["cp-0"]);
+    a.alt_group = Some(1);
+    let mut b = MsfTrack::new("b".to_string(), MsfPackaging::Cmaf, true);
+    b.init_ref = Some("i1".to_string());
+    b.alt_group = Some(1);
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![a, b];
+    catalog.init_data_list = vec![inline_entry("i1")];
+    catalog.content_protections = vec![content_protection("cp-0", WIDEVINE)];
+    let doc = MsfCatalogDocument::Full(catalog);
+    let encoded = doc
+        .encode(MsfCompression::None)
+        .expect("encode に成功すること");
+    MsfCatalogDocument::decode(&encoded, MsfCompression::None).expect("decode に成功すること");
+}
+
+/// tracks と publishTracks をまたいでも altGroup の scheme を比較すること
+#[test]
+fn alt_group_scheme_mismatch_across_tracks_and_publish_tracks_is_rejected() {
+    let mut a = protected_cmaf_track("a", "i1", &["cp-0"]);
+    a.alt_group = Some(1);
+    let mut b = protected_cmaf_track("b", "i1", &["cp-1"]);
+    b.alt_group = Some(1);
+    let mut cbcs = content_protection("cp-0", WIDEVINE);
+    cbcs.scheme = CmsfScheme::Cbcs;
+    let mut cenc = content_protection("cp-1", WIDEVINE);
+    cenc.scheme = CmsfScheme::Cenc;
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![a];
+    catalog.publish_tracks = vec![b];
+    catalog.init_data_list = vec![inline_entry("i1")];
+    catalog.content_protections = vec![cbcs, cenc];
+    assert_encode_invalid_contains(
+        MsfCatalogDocument::Full(catalog).encode(MsfCompression::None),
+        "MUST use the same content protection scheme",
+        "tracks と publishTracks をまたぐ altGroup の scheme 不一致",
+    );
+}
+
+/// delta 適用後の altGroup の scheme 不一致を拒否し、適用を巻き戻すこと
+#[test]
+fn delta_added_track_with_different_alt_group_scheme_is_rejected() {
+    let mut a = protected_cmaf_track("a", "i1", &["cp-0"]);
+    a.alt_group = Some(1);
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![a];
+    catalog.init_data_list = vec![inline_entry("i1")];
+    let mut cbcs = content_protection("cp-0", WIDEVINE);
+    cbcs.scheme = CmsfScheme::Cbcs;
+    let mut cenc = content_protection("cp-1", WIDEVINE);
+    cenc.scheme = CmsfScheme::Cenc;
+    catalog.content_protections = vec![cbcs, cenc];
+    let mut b = protected_cmaf_track("b", "i1", &["cp-1"]);
+    b.alt_group = Some(1);
+    let delta = MsfDeltaUpdate {
+        generated_at: 1,
+        operations: vec![MsfDeltaOperation::Add { tracks: vec![b] }],
+    };
+    let error = catalog
+        .apply_delta(&delta, None)
+        .expect_err("altGroup 内の scheme 不一致は拒否されること");
+    assert!(
+        matches!(&error, MessageError::InvalidCatalog(message) if message.contains("MUST use the same content protection scheme")),
+        "エラーメッセージが scheme 不一致を示すこと: {error:?}"
+    );
+    assert_eq!(catalog.tracks.len(), 1, "失敗時は track が追加されないこと");
+}
+
+/// delta 適用後の altGroup の scheme が一致すれば受理されること
+#[test]
+fn delta_added_track_with_same_alt_group_scheme_is_accepted() {
+    let mut a = protected_cmaf_track("a", "i1", &["cp-0"]);
+    a.alt_group = Some(1);
+    let mut catalog = MsfCatalog::new();
+    catalog.tracks = vec![a];
+    catalog.init_data_list = vec![inline_entry("i1")];
+    catalog.content_protections = vec![
+        content_protection("cp-0", WIDEVINE),
+        content_protection("cp-1", WIDEVINE),
+    ];
+    let mut b = protected_cmaf_track("b", "i1", &["cp-1"]);
+    b.alt_group = Some(1);
+    let delta = MsfDeltaUpdate {
+        generated_at: 1,
+        operations: vec![MsfDeltaOperation::Add { tracks: vec![b] }],
+    };
+    catalog
+        .apply_delta(&delta, None)
+        .expect("同じ scheme の track は追加できること");
+    assert_eq!(catalog.tracks.len(), 2, "track が追加されること");
+}
+
+/// Widevine と PlayReady の entry は pssh を必須とすること
+///
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH): "This field SHOULD be present for DRM systems
+/// that require PSSH data (e.g., Widevine, PlayReady)." 仕様が名指しする 2 種の entry で
+/// pssh の欠落と空文字列を拒否し、有効な Base64 の pssh があれば受理する。
+#[test]
+fn widevine_and_playready_require_pssh() {
+    for (system_id, label) in [(WIDEVINE, "Widevine"), (PLAYREADY, "PlayReady")] {
+        // pssh が無い entry を encode で拒否する
+        let mut entry = content_protection("cp-0", system_id);
+        entry.drm_system.pssh = None;
+        let mut catalog = MsfCatalog::new();
+        catalog.content_protections = vec![entry];
+        assert_encode_invalid_contains(
+            MsfCatalogDocument::Full(catalog).encode(MsfCompression::None),
+            "MUST have pssh",
+            &format!("{label} の pssh 欠落 (encode)"),
+        );
+
+        // pssh が空文字列の entry を encode で拒否する
+        let mut entry = content_protection("cp-0", system_id);
+        entry.drm_system.pssh = Some(String::new());
+        let mut catalog = MsfCatalog::new();
+        catalog.content_protections = vec![entry];
+        assert_encode_invalid_contains(
+            MsfCatalogDocument::Full(catalog).encode(MsfCompression::None),
+            "MUST NOT have an empty pssh",
+            &format!("{label} の空 pssh (encode)"),
+        );
+
+        // pssh が無い entry を decode で拒否する
+        let json = format!(
+            r#"{{"version":"draft-02","contentProtections":[
+                {{"refID":"cp-0","defaultKID":["{KID_1}"],
+                  "scheme":"cbcs","drmSystem":{{"systemID":"{system_id}"}}}}],
+                "tracks":[]}}"#
+        );
+        assert_decode_invalid_contains(
+            &json,
+            "MUST have pssh",
+            &format!("{label} の pssh 欠落 (decode)"),
+        );
+
+        // pssh が空文字列の entry を decode で拒否する
+        let json = format!(
+            r#"{{"version":"draft-02","contentProtections":[
+                {{"refID":"cp-0","defaultKID":["{KID_1}"],
+                  "scheme":"cbcs","drmSystem":{{"systemID":"{system_id}","pssh":""}}}}],
+                "tracks":[]}}"#
+        );
+        assert_decode_invalid_contains(
+            &json,
+            "MUST NOT have an empty pssh",
+            &format!("{label} の空 pssh (decode)"),
+        );
+
+        // systemID の大文字小文字は区別しない
+        let upper = system_id.to_ascii_uppercase();
+        let json = format!(
+            r#"{{"version":"draft-02","contentProtections":[
+                {{"refID":"cp-0","defaultKID":["{KID_1}"],
+                  "scheme":"cbcs","drmSystem":{{"systemID":"{upper}"}}}}],
+                "tracks":[]}}"#
+        );
+        assert_decode_invalid_contains(
+            &json,
+            "MUST have pssh",
+            &format!("{label} の大文字 systemID の pssh 欠落 (decode)"),
+        );
+
+        // 有効な Base64 の pssh があれば encode / decode できる
+        let mut entry = content_protection("cp-0", system_id);
+        entry.drm_system.pssh = Some("AAEC".to_string());
+        let mut catalog = MsfCatalog::new();
+        catalog.content_protections = vec![entry];
+        let doc = MsfCatalogDocument::Full(catalog);
+        let encoded = doc
+            .encode(MsfCompression::None)
+            .expect("pssh を持つ entry は encode できること");
+        assert_eq!(
+            MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+                .expect("pssh を持つ entry は decode できること"),
+            doc,
+            "{label} の entry が往復すること"
+        );
+    }
+}
+
+/// Widevine / PlayReady 以外の DRM システムは pssh を省略できること
+///
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH) は Widevine と PlayReady を "e.g." で例示する
+/// だけであり、仕様が名指ししないシステムの pssh 欠落は受理する。
+#[test]
+fn other_drm_systems_may_omit_pssh() {
+    // FairPlay は certURL があれば pssh なしで受理する
+    let mut fairplay = content_protection("cp-0", CMSF_FAIRPLAY_SYSTEM_ID);
+    fairplay.drm_system.pssh = None;
+    fairplay.drm_system.cert_url = Some(CmsfDrmUrl {
+        url: "https://example.com/fairplay/cert".to_string(),
+        kind: None,
+    });
+    let mut catalog = MsfCatalog::new();
+    catalog.content_protections = vec![fairplay];
+    let doc = MsfCatalogDocument::Full(catalog);
+    let encoded = doc
+        .encode(MsfCompression::None)
+        .expect("FairPlay は pssh なしで encode できること");
+    assert_eq!(
+        MsfCatalogDocument::decode(&encoded, MsfCompression::None)
+            .expect("FairPlay は pssh なしで decode できること"),
+        doc,
+        "FairPlay の entry が pssh なしで往復すること"
+    );
+
+    // 仕様が名指ししない DRM システムも pssh なしで受理する
+    let mut other = content_protection("cp-0", "12345678-1234-4234-8234-123456789abc");
+    other.drm_system.pssh = None;
+    let mut catalog = MsfCatalog::new();
+    catalog.content_protections = vec![other];
+    MsfCatalogDocument::Full(catalog)
+        .encode(MsfCompression::None)
+        .expect("名前指しされていない DRM システムは pssh なしで encode できること");
 }

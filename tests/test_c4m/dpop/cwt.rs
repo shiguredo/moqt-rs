@@ -108,8 +108,8 @@ fn codec_rejects_conflicting_claim_labels() {
         CwtDpopProofCodec::new(100, CLAIM_CWT_ID),
         Err(DpopError::ReservedClaimLabel("ath"))
     );
-    // CWT の登録済み claim key (1〜8) との衝突はすべて拒否する
-    for reserved in 1..=8 {
+    // CWT の予約 claim key (0) と登録済み claim key (1〜8) との衝突はすべて拒否する
+    for reserved in 0..=8 {
         assert_eq!(
             CwtDpopProofCodec::new(reserved, 100),
             Err(DpopError::ReservedClaimLabel("actx")),
@@ -138,11 +138,6 @@ fn claims_round_trip_preserves_bytes_and_unknown_claims() {
     claims.authorization_context.track_name = Some(vec![0xff, b'/', 0x00]);
     // 未知の action は整数のまま保持する
     claims.authorization_context.action = 99;
-    // actx の未知のメンバーは raw に保持する
-    claims.authorization_context.raw.push((
-        Value::integer(9),
-        Value::TextString(String::from("extension")),
-    ));
     // 未知の通常クレームは値の型を問わず raw に保持する
     claims.raw.push((
         Value::integer(200),
@@ -159,6 +154,77 @@ fn claims_round_trip_preserves_bytes_and_unknown_claims() {
         .decode_claims(&value)
         .expect("クレームをデコードできる");
     assert_eq!(decoded, claims, "クレームのラウンドトリップで値が変わる");
+}
+
+/// CWT 形式の actx は閉じた CDDL map であり、未知のメンバーを拒否すること
+///
+/// draft-ietf-moq-c4m-02 §4.2 の `moqt-actx` は閉じた map である。
+#[test]
+fn claims_reject_unknown_actx_members() {
+    let codec = codec();
+    // decode: 未知の整数メンバー
+    let mut entries = match claims_value() {
+        Value::Map(entries) => entries,
+        _ => unreachable!("クレームはマップ"),
+    };
+    for (key, value) in &mut entries {
+        if key.as_int() == Some(ACTX_LABEL) {
+            let Value::Map(actx_entries) = value else {
+                unreachable!("actx はマップ")
+            };
+            actx_entries.push((
+                Value::integer(9),
+                Value::TextString(String::from("extension")),
+            ));
+        }
+    }
+    assert_eq!(
+        codec.decode_claims(&Value::Map(entries)),
+        Err(DpopError::UnknownActxMember(9))
+    );
+
+    // decode: 非整数メンバー
+    let mut entries = match claims_value() {
+        Value::Map(entries) => entries,
+        _ => unreachable!("クレームはマップ"),
+    };
+    for (key, value) in &mut entries {
+        if key.as_int() == Some(ACTX_LABEL) {
+            let Value::Map(actx_entries) = value else {
+                unreachable!("actx はマップ")
+            };
+            actx_entries.push((
+                Value::TextString(String::from("extension")),
+                Value::TextString(String::from("value")),
+            ));
+        }
+    }
+    assert_eq!(
+        codec.decode_claims(&Value::Map(entries)),
+        Err(DpopError::UnexpectedType("actx member"))
+    );
+
+    // encode: 未知の整数メンバー
+    let mut claims_with_unknown = claims();
+    claims_with_unknown.authorization_context.raw.push((
+        Value::integer(9),
+        Value::TextString(String::from("extension")),
+    ));
+    assert_eq!(
+        codec.encode_claims(&claims_with_unknown),
+        Err(DpopError::UnknownActxMember(9))
+    );
+
+    // encode: 非整数メンバー
+    let mut claims_with_unknown = claims();
+    claims_with_unknown.authorization_context.raw.push((
+        Value::TextString(String::from("extension")),
+        Value::TextString(String::from("value")),
+    ));
+    assert_eq!(
+        codec.encode_claims(&claims_with_unknown),
+        Err(DpopError::UnexpectedType("actx member"))
+    );
 }
 
 /// namespace と track を省略した actx (SETUP など) を表現できる
@@ -378,6 +444,37 @@ fn claims_encode_rejects_raw_duplicates() {
     );
 }
 
+/// 予約された claim key 0 をデコードとエンコードの両方で拒否する
+#[test]
+fn claims_reject_reserved_claim_key_zero() {
+    let codec = codec();
+    // RFC 8392 §9.1.2 は claim key 0 を予約し、C4M draft-02 付録 A.6 は 0 を
+    // 有効な claim key としない。decode は予約キーを受理しない。
+    let mut entries = match claims_value() {
+        Value::Map(entries) => entries,
+        _ => unreachable!("クレームはマップ"),
+    };
+    entries.push((
+        Value::integer(0),
+        Value::TextString(String::from("reserved")),
+    ));
+    assert_eq!(
+        codec.decode_claims(&Value::Map(entries)),
+        Err(DpopError::ReservedClaimKey(0))
+    );
+
+    // 発行側も予約キーを raw に置いてエンコードしない
+    let mut claims = claims();
+    claims.raw.push((
+        Value::integer(0),
+        Value::TextString(String::from("reserved")),
+    ));
+    assert_eq!(
+        codec.encode_claims(&claims),
+        Err(DpopError::ReservedClaimKey(0))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ここから下は aws-lc-rs feature で実鍵を使うテスト
 // ---------------------------------------------------------------------------
@@ -390,6 +487,8 @@ use super::super::vectors::{
 };
 #[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::MoqtAction;
+#[cfg(feature = "aws-lc-rs")]
+use shiguredo_moqt::c4m::cat::CatError;
 #[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::cat::{
     CLAIM_CONFIRMATION, CONFIRMATION_COSE_KEY, CatToken, CatTokenBuilder, Confirmation,
@@ -494,10 +593,6 @@ fn es256_round_trip_preserves_bytes() {
     claims.authorization_context.namespace = Some(vec![b"cdn".to_vec(), vec![0xff, 0x00, 0x80]]);
     claims.authorization_context.track_name = Some(vec![0xff, b'/', 0x00]);
     claims.authorization_context.action = MoqtAction::Subscribe.key();
-    claims
-        .authorization_context
-        .raw
-        .push((Value::integer(9), Value::ByteString(vec![0x00, 0x01])));
 
     let bytes = codec
         .build(&crypto, &es256_private_key(), &claims)
@@ -1244,7 +1339,20 @@ fn accepts_verify_operation_and_ignores_other_confirmation_methods() {
         Value::integer(4),
         Value::Array(vec![Value::TextString(String::from("verify"))]),
     ));
-    // cnf に COSE_Key 以外の confirmation method を併記しても無視する
+    // cnf に未知の confirmation method を併記しても無視する
+    let kccs_value = Value::Map(vec![(
+        Value::integer(CLAIM_CONFIRMATION),
+        Value::Map(vec![
+            (Value::integer(1), Value::Map(key_entries.clone())),
+            (Value::integer(999), Value::ByteString(vec![0x11; 32])),
+        ]),
+    )]);
+    let protected = protected_header(Algorithm::Es256, Some(kccs_value));
+    codec
+        .decode(&sign_proof(protected, Vec::new(), claims.clone()))
+        .expect("key_ops の verify と未知の confirmation method を受理する");
+
+    // COSE_Key (1) と Encrypted_COSE_Key (2) の併存は単一鍵要件に反するため拒否する
     let kccs_value = Value::Map(vec![(
         Value::integer(CLAIM_CONFIRMATION),
         Value::Map(vec![
@@ -1253,9 +1361,13 @@ fn accepts_verify_operation_and_ignores_other_confirmation_methods() {
         ]),
     )]);
     let protected = protected_header(Algorithm::Es256, Some(kccs_value));
-    codec
-        .decode(&sign_proof(protected, Vec::new(), claims.clone()))
-        .expect("key_ops の verify と他の confirmation method を受理する");
+    assert_eq!(
+        codec
+            .decode(&sign_proof(protected, Vec::new(), claims.clone()))
+            .map(|_| ()),
+        Err(DpopError::Cat(CatError::MultipleConfirmationKeys)),
+        "kccs の cnf で COSE_Key と Encrypted_COSE_Key の併存を受理した"
+    );
 
     // 整数でもテキストでもない claim key は拒否する
     let mut entries = match claims {
@@ -1620,36 +1732,85 @@ fn eddsa_proof_binds_with_jkt() {
     );
 }
 
-/// 解釈しない confirmation method (COSE_Key) は認可の根拠にしないこと
+/// cnf が単一の proof-of-possession 鍵だけを表すことを確認すること
+///
+/// RFC 8747 §3.1 は cnf が単一の proof-of-possession 鍵だけを表すことを MUST とし、
+/// COSE_Key (1) と Encrypted_COSE_Key (2) を他の鍵表現と併存させない。未知の
+/// confirmation method は無視する。
 #[cfg(feature = "aws-lc-rs")]
 #[test]
-fn cnf_binding_ignores_uninterpreted_confirmation_methods() {
+fn cnf_binding_rejects_multiple_key_representations() {
     let crypto = AwsLcRsCrypto::new();
-    let (proof, ckt, _) = es256_proof_with_thumbprints();
-    // ckt は一致するが、別の鍵を指す COSE_Key (1) は解釈しないため無視する
+    let (proof, ckt, jkt) = es256_proof_with_thumbprints();
     let other_key = CoseKey::ec2(EcCurve::P256, vec![0x11; 32], vec![0x22; 32]);
+    let other_cose_key = other_key
+        .to_cose_key_map()
+        .expect("別の COSE_Key を組み立てられる");
+    let encrypted_cose_key = Value::ByteString(vec![0x33; 32]);
+
+    // ckt と COSE_Key (1) の併存は複数の鍵表現なので拒否する
     let confirmation = Confirmation {
-        cose_key_thumbprint: Some(ckt),
-        raw: vec![(
-            Value::integer(1),
-            other_key
-                .to_cose_key_map()
-                .expect("別の COSE_Key を組み立てられる"),
-        )],
+        cose_key_thumbprint: Some(ckt.clone()),
+        raw: vec![(Value::integer(1), other_cose_key.clone())],
         ..Confirmation::default()
     };
-    proof
-        .verify_key_binding(&crypto, &confirmation)
-        .expect("解釈しない method は束縛の判定に使わない");
+    assert_eq!(
+        proof.verify_key_binding(&crypto, &confirmation),
+        Err(DpopError::Cat(CatError::MultipleConfirmationKeys)),
+        "ckt と COSE_Key の併存を受理した"
+    );
 
-    // COSE_Key だけの cnf は解釈しないため拒否する
+    // jkt と COSE_Key (1) の併存も拒否する
     let confirmation = Confirmation {
-        raw: vec![(
-            Value::integer(1),
-            other_key
-                .to_cose_key_map()
-                .expect("別の COSE_Key を組み立てられる"),
-        )],
+        jwk_thumbprint: Some(jkt.clone()),
+        raw: vec![(Value::integer(1), other_cose_key.clone())],
+        ..Confirmation::default()
+    };
+    assert_eq!(
+        proof.verify_key_binding(&crypto, &confirmation),
+        Err(DpopError::Cat(CatError::MultipleConfirmationKeys)),
+        "jkt と COSE_Key の併存を受理した"
+    );
+
+    // ckt と Encrypted_COSE_Key (2) の併存も拒否する
+    let confirmation = Confirmation {
+        cose_key_thumbprint: Some(ckt),
+        raw: vec![(Value::integer(2), encrypted_cose_key.clone())],
+        ..Confirmation::default()
+    };
+    assert_eq!(
+        proof.verify_key_binding(&crypto, &confirmation),
+        Err(DpopError::Cat(CatError::MultipleConfirmationKeys)),
+        "ckt と Encrypted_COSE_Key の併存を受理した"
+    );
+
+    // COSE_Key と Encrypted_COSE_Key の併存も拒否する
+    let confirmation = Confirmation {
+        raw: vec![
+            (Value::integer(1), other_cose_key.clone()),
+            (Value::integer(2), encrypted_cose_key.clone()),
+        ],
+        ..Confirmation::default()
+    };
+    assert_eq!(
+        proof.verify_key_binding(&crypto, &confirmation),
+        Err(DpopError::Cat(CatError::MultipleConfirmationKeys)),
+        "COSE_Key と Encrypted_COSE_Key の併存を受理した"
+    );
+
+    // COSE_Key だけの cnf は ckt / jkt による照合ができないため拒否する
+    let confirmation = Confirmation {
+        raw: vec![(Value::integer(1), other_cose_key)],
+        ..Confirmation::default()
+    };
+    assert_eq!(
+        proof.verify_key_binding(&crypto, &confirmation),
+        Err(DpopError::MissingThumbprint)
+    );
+
+    // Encrypted_COSE_Key だけの cnf も同様に拒否する
+    let confirmation = Confirmation {
+        raw: vec![(Value::integer(2), encrypted_cose_key)],
         ..Confirmation::default()
     };
     assert_eq!(

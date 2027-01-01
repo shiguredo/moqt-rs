@@ -295,6 +295,14 @@ impl RecvStream {
     ) -> std::result::Result<(), QuicError> {
         self.inner.stop_sending(error_code).await.map_err(map_error)
     }
+
+    /// drop 時の自動 STOP_SENDING に使うエラーコードを設定する
+    ///
+    /// セッション終了時は WT_SESSION_GONE を設定し、後からストリームを drop しても
+    /// 監視タスクが送った中断と同じエラーコードになるようにする。
+    pub(crate) fn set_drop_error_code(&mut self, error_code: u64) {
+        self.inner.set_drop_error_code(error_code);
+    }
 }
 
 /// 接続の観測タスク

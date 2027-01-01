@@ -2,10 +2,11 @@
 
 use super::helpers::base64url;
 use shiguredo_moqt::c4m::cat::{
-    CAT_CONTENT_TYPE, CLAIM_CAT_REPLAY, CLAIM_CAT_VERSION, CLAIM_CONFIRMATION,
-    CONFIRMATION_COSE_KEY_THUMBPRINT, CatClaims, CatError, CatReplay, CatToken,
-    ClaimValidationError, ClaimValidationOptions, Confirmation, ConfirmationKey3Interpretation,
-    MOQT_AUTH_TOKEN_TYPE_CAT, TokenFormat,
+    CAT_CONTENT_TYPE, CLAIM_CAT_REPLAY, CLAIM_CAT_VERSION, CLAIM_CONFIRMATION, CLAIM_CWT_ID,
+    CONFIRMATION_COSE_KEY, CONFIRMATION_COSE_KEY_THUMBPRINT, CONFIRMATION_ENCRYPTED_COSE_KEY,
+    CONFIRMATION_JWK_THUMBPRINT, CatClaims, CatError, CatReplay, CatToken, ClaimValidationError,
+    ClaimValidationOptions, Confirmation, ConfirmationKey3Interpretation, MOQT_AUTH_TOKEN_TYPE_CAT,
+    TokenFormat,
 };
 use shiguredo_moqt::c4m::cbor::Value;
 use shiguredo_moqt::c4m::{
@@ -17,6 +18,7 @@ use shiguredo_moqt::c4m::crypto::{CoseKey, EcCurve};
 
 use super::helpers::{decode_hex, encode_hex};
 use super::vectors::*;
+use super::vectors_draft02::DRAFT_02_TOKEN_VECTORS;
 
 #[cfg(feature = "aws-lc-rs")]
 use super::helpers::{es256_private_key, es256_public_key};
@@ -443,16 +445,43 @@ fn base64url_wrapped_cose_token_decodes() {
 }
 
 #[test]
-fn decode_moqt_auth_token_checks_type() {
-    let token_text = TOKEN_VECTORS[0].token;
+fn decode_moqt_auth_token_accepts_only_cbor_cwt() {
+    let token_bytes = decode_hex(DRAFT_02_TOKEN_VECTORS[0].cose_hex);
     assert_eq!(
-        CatToken::decode_moqt_auth_token(MOQT_AUTH_TOKEN_TYPE_CAT, token_text.as_bytes())
+        CatToken::decode_moqt_auth_token(MOQT_AUTH_TOKEN_TYPE_CAT, &token_bytes)
             .map(|token| token.format()),
+        Ok(TokenFormat::CoseMac0)
+    );
+    assert_eq!(
+        CatToken::decode_moqt_auth_token(2, &token_bytes).map(|token| token.format()),
+        Err(CatError::InvalidAuthTokenType(2))
+    );
+    // compact 形式は Token Value として受理しない
+    let compact = TOKEN_VECTORS[0].token;
+    assert!(
+        matches!(
+            CatToken::decode_moqt_auth_token(MOQT_AUTH_TOKEN_TYPE_CAT, compact.as_bytes()),
+            Err(CatError::Cose(_))
+        ),
+        "compact 形式の Token Value を受理した"
+    );
+    // Base64 テキストも Token Value として受理しない
+    let token_b64 = DRAFT_02_TOKEN_VECTORS[0].cose_b64;
+    assert!(
+        matches!(
+            CatToken::decode_moqt_auth_token(MOQT_AUTH_TOKEN_TYPE_CAT, token_b64.as_bytes()),
+            Err(CatError::Cose(_))
+        ),
+        "Base64 テキストの Token Value を受理した"
+    );
+    // 既存の自動判別 API は compact / Base64 を引き続き受理する
+    assert_eq!(
+        CatToken::decode(compact.as_bytes()).map(|token| token.format()),
         Ok(TokenFormat::Compact)
     );
     assert_eq!(
-        CatToken::decode_moqt_auth_token(2, token_text.as_bytes()).map(|token| token.format()),
-        Err(CatError::InvalidAuthTokenType(2))
+        CatToken::decode(token_b64.as_bytes()).map(|token| token.format()),
+        Ok(TokenFormat::CoseMac0)
     );
 }
 
@@ -540,6 +569,67 @@ fn claims_duplicate_raw_key_is_rejected_on_encode() {
             shiguredo_moqt::c4m::cat::CLAIM_ISSUER
         ))
     );
+}
+
+/// 予約された claim key 0 をデコードとエンコードの両方で拒否すること
+///
+/// RFC 8392 §9.1.2 は claim key 0 を予約し、C4M draft-02 付録 A.6 は 0 を有効な
+/// claim key としない。通常のクレームと同居していても拒否する。
+#[test]
+fn claims_reject_reserved_claim_key_zero() {
+    let value = Value::Map(vec![
+        (
+            Value::integer(1),
+            Value::TextString(String::from("https://auth.example.com")),
+        ),
+        (
+            Value::integer(0),
+            Value::TextString(String::from("reserved")),
+        ),
+    ]);
+    assert_eq!(
+        CatClaims::decode(&value),
+        Err(CatError::ReservedClaimKey(0)),
+        "予約された claim key 0 を受理した"
+    );
+
+    // 発行側も raw に予約キーを置いてエンコードしない
+    let claims = CatClaims {
+        raw: vec![(
+            Value::integer(0),
+            Value::TextString(String::from("reserved")),
+        )],
+        ..CatClaims::default()
+    };
+    assert_eq!(
+        claims.encode(),
+        Err(CatError::ReservedClaimKey(0)),
+        "予約された claim key 0 を発行した"
+    );
+}
+
+/// `cti` はバイト文字列だけを受理すること
+///
+/// RFC 8392 §3.1.7: "the value is a byte string."
+#[test]
+fn claims_reject_text_cti() {
+    let value = Value::Map(vec![(
+        Value::integer(CLAIM_CWT_ID),
+        Value::TextString(String::from("id-1")),
+    )]);
+    assert_eq!(
+        CatClaims::decode(&value),
+        Err(CatError::UnexpectedType("cti")),
+        "テキスト文字列の cti を受理した"
+    );
+
+    // バイト文字列は受理する
+    let value = Value::Map(vec![(
+        Value::integer(CLAIM_CWT_ID),
+        Value::ByteString(b"id-1".to_vec()),
+    )]);
+    let claims = CatClaims::decode(&value).expect("バイト文字列の cti は受理する");
+    assert_eq!(claims.cwt_id.as_deref(), Some(&b"id-1"[..]));
 }
 
 /// テキスト文字列のクレームキーが重複する場合は拒否すること
@@ -754,6 +844,122 @@ fn confirmation_ckt_rejects_invalid_type_and_length() {
             ..Confirmation::default()
         }
     );
+}
+
+/// cnf が単一の proof-of-possession 鍵だけを表すことを検証すること
+///
+/// RFC 8747 §3.1: "The 'cnf' claim value MUST represent only a single
+/// proof-of-possession key. At most one of the 'COSE_Key' and
+/// 'Encrypted_COSE_Key' confirmation values defined in Table 1 may be present."
+#[test]
+fn confirmation_rejects_multiple_proof_of_possession_key_representations() {
+    let cose_key = Value::Map(vec![(Value::integer(1), Value::integer(2))]);
+    let encrypted_cose_key = Value::ByteString(vec![0x01, 0x02]);
+    let ckt = Value::ByteString(vec![0x11; 32]);
+    let jkt = Value::ByteString(vec![0x22; 32]);
+    let unknown = (
+        Value::integer(999),
+        Value::TextString(String::from("extension")),
+    );
+
+    // 鍵表現 (COSE_Key / Encrypted_COSE_Key / ckt / jkt) の併存は拒否する
+    let invalid = [
+        vec![
+            (Value::integer(CONFIRMATION_COSE_KEY), cose_key.clone()),
+            (
+                Value::integer(CONFIRMATION_COSE_KEY_THUMBPRINT),
+                ckt.clone(),
+            ),
+        ],
+        vec![
+            (Value::integer(CONFIRMATION_COSE_KEY), cose_key.clone()),
+            (Value::integer(CONFIRMATION_JWK_THUMBPRINT), jkt.clone()),
+        ],
+        vec![
+            (Value::integer(CONFIRMATION_COSE_KEY), cose_key.clone()),
+            (
+                Value::integer(CONFIRMATION_ENCRYPTED_COSE_KEY),
+                encrypted_cose_key.clone(),
+            ),
+        ],
+        vec![
+            (
+                Value::integer(CONFIRMATION_ENCRYPTED_COSE_KEY),
+                encrypted_cose_key.clone(),
+            ),
+            (
+                Value::integer(CONFIRMATION_COSE_KEY_THUMBPRINT),
+                ckt.clone(),
+            ),
+        ],
+        vec![
+            (
+                Value::integer(CONFIRMATION_ENCRYPTED_COSE_KEY),
+                encrypted_cose_key.clone(),
+            ),
+            (Value::integer(CONFIRMATION_JWK_THUMBPRINT), jkt.clone()),
+        ],
+    ];
+    for entries in invalid {
+        assert_eq!(
+            Confirmation::decode(&Value::Map(entries)),
+            Err(CatError::MultipleConfirmationKeys),
+            "複数の鍵表現を受理した"
+        );
+    }
+
+    // ckt と jkt の併存は同じ鍵のサムプリント表現として許可する
+    let both = Confirmation::decode(&Value::Map(vec![
+        (
+            Value::integer(CONFIRMATION_COSE_KEY_THUMBPRINT),
+            ckt.clone(),
+        ),
+        (Value::integer(CONFIRMATION_JWK_THUMBPRINT), jkt.clone()),
+    ]))
+    .expect("ckt と jkt の併存は受理する");
+    assert_eq!(both.ckt(), Some(&[0x11u8; 32][..]));
+    assert_eq!(both.jkt(), Some(&[0x22u8; 32][..]));
+
+    // 未知の confirmation method は鍵表現として数えず、無視する
+    let with_unknown = Confirmation::decode(&Value::Map(vec![
+        (Value::integer(CONFIRMATION_COSE_KEY_THUMBPRINT), ckt),
+        unknown,
+    ]))
+    .expect("未知の method が併存しても受理する");
+    assert_eq!(with_unknown.raw.len(), 1);
+
+    // 単一の COSE_Key / Encrypted_COSE_Key は decode では受理する (検証側で使えない)
+    let single_cose_key = Confirmation::decode(&Value::Map(vec![(
+        Value::integer(CONFIRMATION_COSE_KEY),
+        cose_key.clone(),
+    )]))
+    .expect("単一の COSE_Key は decode できる");
+    assert_eq!(single_cose_key.raw.len(), 1);
+    let single_encrypted = Confirmation::decode(&Value::Map(vec![(
+        Value::integer(CONFIRMATION_ENCRYPTED_COSE_KEY),
+        encrypted_cose_key,
+    )]))
+    .expect("単一の Encrypted_COSE_Key は decode できる");
+    assert_eq!(single_encrypted.raw.len(), 1);
+
+    // encode も手組みの Confirmation で複数の鍵表現を拒否する
+    let invalid_confirmation = Confirmation {
+        cose_key_thumbprint: Some(vec![0x11; 32]),
+        raw: vec![(Value::integer(CONFIRMATION_COSE_KEY), cose_key)],
+        ..Confirmation::default()
+    };
+    assert_eq!(
+        invalid_confirmation.encode(),
+        Err(CatError::MultipleConfirmationKeys)
+    );
+    let valid_confirmation = Confirmation {
+        cose_key_thumbprint: Some(vec![0x11; 32]),
+        jwk_thumbprint: Some(vec![0x22; 32]),
+        ..Confirmation::default()
+    };
+    valid_confirmation
+        .encode()
+        .expect("ckt と jkt の併存はエンコードできる");
 }
 
 #[test]

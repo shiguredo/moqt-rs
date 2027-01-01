@@ -69,6 +69,17 @@ pub const MSF_VERSION: &str = "draft-02";
 /// `certURL` を必須とする。
 pub const CMSF_FAIRPLAY_SYSTEM_ID: &str = "94ce86fb-07ff-4f43-adb8-93d2fa968ca2";
 
+/// Widevine の DRM システム ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
+///
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH) はライセンス取得に PSSH データを要する DRM
+/// システムの例として Widevine と PlayReady を名指しし、`pssh` を SHOULD とする。
+const CMSF_WIDEVINE_SYSTEM_ID: &str = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
+
+/// PlayReady の DRM システム ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12)
+///
+/// draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH) は Widevine と並べて PlayReady を名指しする。
+const CMSF_PLAYREADY_SYSTEM_ID: &str = "9a04f079-9840-4286-ab92-e65be0885f95";
+
 /// DASH-IF Clear Key の DRM システム ID (draft-ietf-moq-cmsf-02 §5.2.1.4.1 Table 12 / §5.4)
 ///
 /// draft-ietf-moq-cmsf-02 §5.4 (ClearKey content protection) は、カタログの
@@ -2738,24 +2749,25 @@ impl DisplayJson for MsfCatalog {
     }
 }
 
-/// カタログ更新をまたいだ `isComplete` / `isLive` の履歴を検証するトラッカー
+/// カタログ更新をまたいだ `isComplete` / `isLive` / `template` の履歴を検証するトラッカー
 ///
 /// draft-ietf-moq-msf-02 §5.1.3 (Is Complete) は、`isComplete` を一度 TRUE にしたら
 /// 削除してはならないと定める。§5.2.8 (Is Live) は、FALSE の後に TRUE を続けてはならないと
-/// 定める。`MsfCatalog::apply_delta` は同じカタログ内の delta 更新を検証するが、独立した
-/// Full catalog を順に受信する経路では履歴が失われるため、このトラッカーにカタログを
-/// 順に渡して検証する。
+/// 定める。§7.4.2 (Template Immutability) は、最初の Object を publish した後に template の
+/// 値を変更してはならないと定める。`MsfCatalog::apply_delta` は同じカタログ内の delta 更新を
+/// 検証するが、独立した Full catalog を順に受信する経路では履歴が失われるため、この
+/// トラッカーにカタログを順に渡して検証する。
 #[derive(Debug, Clone, Default)]
 pub struct MsfCatalogTracker {
     /// 一度でも isComplete=true を受信したか
     is_complete: bool,
-    /// これまでに観測した Full Track Name と、その終了状態
+    /// これまでに観測した Full Track Name と、その終了状態と template
     ///
     /// 観測済み (Seen) と、isLive=false または削除で終了した (Ended) を 1 つの写像で持つ。
-    /// 終了状態は一度付いたら解除しない。2 つの集合に同じキーを重複保持しないことで、
-    /// 履歴のメモリを減らす。
-    history: hashbrown::HashMap<(Option<TrackNamespace>, Vec<u8>), TrackLifecycle>,
-    /// `history` のキーが保持するバイト数の概算
+    /// 終了状態は一度付いたら解除しない。template は最初に観測した値を保持し、変更を検出する。
+    /// 2 つの集合に同じキーを重複保持しないことで、履歴のメモリを減らす。
+    history: hashbrown::HashMap<(Option<TrackNamespace>, Vec<u8>), TrackHistoryEntry>,
+    /// `history` のキーと template が保持するバイト数の概算
     history_bytes: usize,
 }
 
@@ -2766,13 +2778,23 @@ pub struct MsfCatalogTracker {
 /// 検証できなくなるためである。
 const MAX_TRACK_HISTORY_ENTRIES: usize = 65_536;
 
-/// トラッカーが保持する履歴キーの最大バイト数 (16 MiB)
+/// トラッカーが保持する履歴の最大バイト数 (16 MiB)
 ///
 /// Full Track Name は 4,096 バイト以下だが、件数上限だけではキー長の合計を抑えられない
-/// ため、概算バイト数でも制限する。防御的上限であり、仕様で規定された値ではない。
+/// ため、キーと template の概算バイト数でも制限する。防御的上限であり、仕様で規定された
+/// 値ではない。
 const MAX_TRACK_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 
 /// 履歴に記録した Full Track Name の状態
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TrackHistoryEntry {
+    /// track の終了状態
+    lifecycle: TrackLifecycle,
+    /// 最初に観測した template (None は template 属性なし)
+    template: Option<MsfTemplate>,
+}
+
+/// 履歴に記録した Full Track Name の終了状態
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrackLifecycle {
     /// 観測済みだが終了していない
@@ -2786,6 +2808,21 @@ fn track_key_retained_bytes(key: &(Option<TrackNamespace>, Vec<u8>)) -> usize {
     key.0.as_ref().map_or(0, |namespace| {
         namespace.fields().iter().map(Vec::len).sum::<usize>()
     }) + key.1.len()
+}
+
+/// 履歴に保持する template の概算バイト数
+///
+/// template 属性を持たない track は template を保持しないため 0 とする。
+fn track_template_retained_bytes(template: Option<MsfTemplate>) -> usize {
+    template.map_or(0, |_| core::mem::size_of::<MsfTemplate>())
+}
+
+/// 履歴 1 件のキーと template の保持バイト数の概算
+fn track_history_entry_retained_bytes(
+    key: &(Option<TrackNamespace>, Vec<u8>),
+    template: Option<MsfTemplate>,
+) -> usize {
+    track_key_retained_bytes(key) + track_template_retained_bytes(template)
 }
 
 impl MsfCatalogTracker {
@@ -2805,6 +2842,7 @@ impl MsfCatalogTracker {
     /// - 一度 TRUE になった `isComplete` が次のカタログで欠落 / FALSE: `InvalidCatalog`
     /// - `isComplete=true` の後に新しい track が現れた: `InvalidCatalog`
     /// - `isLive=false` だった Full Track Name が `isLive=true` で再登場した: `InvalidCatalog`
+    /// - 以前観測した Full Track Name の template が変わった: `InvalidCatalog`
     /// - track の namespace / name が §5.2.2 / §5.2.3 の制約に違反する: `InvalidCatalog`
     /// - 履歴の件数またはバイト数が実装上限を超えた: `InvalidCatalog`
     pub fn observe(
@@ -2826,11 +2864,12 @@ impl MsfCatalogTracker {
             current.push((
                 MsfCatalog::track_key(track, catalog_namespace)?,
                 track.is_live,
+                track.template,
             ));
         }
 
         if self.is_complete {
-            for (key, _) in &current {
+            for (key, _, _) in &current {
                 // delta で削除済みの track も「観測済み」として扱う (§5.2.8)
                 if !self.history.contains_key(key) && !catalog.removed_tracks.contains_key(key) {
                     return Err(MessageError::InvalidCatalog(
@@ -2842,9 +2881,10 @@ impl MsfCatalogTracker {
 
         // isLive=false だった Full Track Name は isLive=true で再登場してはならない (§5.2.8)。
         // 削除履歴の track も「削除時点で isLive=false なら終了済み」として扱う。
-        for (key, is_live) in &current {
+        for (key, is_live, _) in &current {
             if *is_live
-                && (self.history.get(key) == Some(&TrackLifecycle::Ended)
+                && (self.history.get(key).map(|entry| entry.lifecycle)
+                    == Some(TrackLifecycle::Ended)
                     || catalog
                         .removed_tracks
                         .get(key)
@@ -2856,33 +2896,62 @@ impl MsfCatalogTracker {
             }
         }
 
+        // draft-ietf-moq-msf-02 §7.4.2 (Template Immutability): "Publishers MUST NOT change
+        // the template values for a track after the first Object has been published."
+        // 同じ Full Track Name の track で、以前観測した template と異なる template が
+        // 現れたら拒否する。template 属性の有無 (None) も比較対象に含める。
+        for (key, _, template) in &current {
+            if let Some(entry) = self.history.get(key)
+                && entry.template != *template
+            {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "template MUST NOT change for track '{}' after it has been published",
+                    String::from_utf8_lossy(&key.1)
+                )));
+            }
+        }
+        // delta で削除された track の template も履歴と照合する。
+        for (key, track) in &catalog.removed_tracks {
+            if let Some(entry) = self.history.get(key)
+                && entry.template != track.template
+            {
+                return Err(MessageError::InvalidCatalog(format!(
+                    "template MUST NOT change for track '{}' after it has been published",
+                    String::from_utf8_lossy(&key.1)
+                )));
+            }
+        }
+
         // 新規に履歴へ追加するキーを集め、件数とバイト数の上限を先に検査する。
         // 上限超過時は履歴を変更せずエラーにする。
-        let mut new_keys: hashbrown::HashSet<&(Option<TrackNamespace>, Vec<u8>)> =
-            hashbrown::HashSet::new();
-        for key in catalog.removed_tracks.keys() {
+        // template の保持分もバイト数に含める。
+        let mut new_entries: hashbrown::HashMap<
+            &(Option<TrackNamespace>, Vec<u8>),
+            Option<MsfTemplate>,
+        > = hashbrown::HashMap::new();
+        for (key, track) in &catalog.removed_tracks {
             if !self.history.contains_key(key) {
-                new_keys.insert(key);
+                new_entries.insert(key, track.template);
             }
         }
-        for (key, _) in &current {
+        for (key, _, template) in &current {
             if !self.history.contains_key(key) {
-                new_keys.insert(key);
+                new_entries.insert(key, *template);
             }
         }
-        let new_bytes: usize = new_keys
+        let new_bytes: usize = new_entries
             .iter()
-            .map(|key| track_key_retained_bytes(key))
+            .map(|(key, template)| track_history_entry_retained_bytes(key, *template))
             .sum();
-        if self.history.len() + new_keys.len() > MAX_TRACK_HISTORY_ENTRIES
+        if self.history.len() + new_entries.len() > MAX_TRACK_HISTORY_ENTRIES
             || self.history_bytes + new_bytes > MAX_TRACK_HISTORY_BYTES
         {
             return Err(MessageError::InvalidCatalog(
                 "track history exceeds implementation limit".to_string(),
             ));
         }
-        // `new_keys` は `current` を借用しているため、`current` を move する前に破棄する
-        drop(new_keys);
+        // `new_entries` は `current` を借用しているため、`current` を move する前に破棄する
+        drop(new_entries);
 
         // delta で削除済みの track も履歴に含める。削除時点で isLive=false だった track は
         // 以後 isLive=true で再登場してはならない (§5.2.8)。
@@ -2892,15 +2961,15 @@ impl MsfCatalogTracker {
             } else {
                 TrackLifecycle::Ended
             };
-            self.record_lifecycle(key, lifecycle);
+            self.record_history(key, lifecycle, track.template);
         }
-        for (key, is_live) in current {
+        for (key, is_live, template) in current {
             let lifecycle = if is_live {
                 TrackLifecycle::Seen
             } else {
                 TrackLifecycle::Ended
             };
-            self.record_lifecycle(&key, lifecycle);
+            self.record_history(&key, lifecycle, template);
         }
 
         if catalog.is_complete {
@@ -2911,22 +2980,26 @@ impl MsfCatalogTracker {
 
     /// 履歴へ 1 件記録する
     ///
-    /// Ended は一度付いたら Seen へ戻さない。既存キーでは終了状態を維持し、新規キーのときだけ
-    /// バイト数の概算を加算する。
-    fn record_lifecycle(
+    /// Ended は一度付いたら Seen へ戻さない。既存キーでは終了状態と template を維持し、
+    /// 新規キーのときだけキーと template のバイト数の概算を加算する。
+    fn record_history(
         &mut self,
         key: &(Option<TrackNamespace>, Vec<u8>),
         lifecycle: TrackLifecycle,
+        template: Option<MsfTemplate>,
     ) {
         match self.history.entry(key.clone()) {
             hashbrown::hash_map::Entry::Occupied(mut entry) => {
                 if lifecycle == TrackLifecycle::Ended {
-                    *entry.get_mut() = TrackLifecycle::Ended;
+                    entry.get_mut().lifecycle = TrackLifecycle::Ended;
                 }
             }
             hashbrown::hash_map::Entry::Vacant(entry) => {
-                self.history_bytes += track_key_retained_bytes(key);
-                entry.insert(lifecycle);
+                self.history_bytes += track_history_entry_retained_bytes(key, template);
+                entry.insert(TrackHistoryEntry {
+                    lifecycle,
+                    template,
+                });
             }
         }
     }
@@ -3459,6 +3532,11 @@ impl MsfCatalog {
         validate_media_timeline_dependencies(&self.tracks, &self.publish_tracks)?;
         validate_alt_group_accessible_window_time(&self.tracks, &self.publish_tracks)?;
         validate_alt_group_stream_mapping(&self.tracks, &self.publish_tracks)?;
+        validate_alt_group_content_protection_scheme(
+            &self.tracks,
+            &self.publish_tracks,
+            &self.content_protections,
+        )?;
         // draft-ietf-moq-msf-02 §5.2.9 (Target latency) / §5.2.10 (Buffers):
         // 同一 renderGroup / altGroup 内の isLive=true トラックが宣言した値は一致しなければならない (MUST)。
         // 省略は player の裁量 (MAY) のため比較しない。この仕様は将来変更される可能性がある。
@@ -3711,6 +3789,7 @@ impl MsfCatalogDocument {
     /// - `authInfo` の値が UTF-8 でない / 単独の JSON 値でない: `InvalidCatalog`
     /// - 完全カタログが MUST に違反する (一意性、initRef 参照、フィールド整合など): `InvalidCatalog`
     /// - デルタ更新が空の operations を持つなど MUST に違反する: `InvalidCatalog`
+    /// - catalog field value に変数参照でない `%` を含む: `InvalidCatalog`
     /// - gzip 圧縮に失敗した: [`MessageError::GzipEncode`]
     pub fn encode(&self, compression: MsfCompression) -> Result<Vec<u8>, MessageError> {
         for info in self.auth_infos() {
@@ -3720,7 +3799,11 @@ impl MsfCatalogDocument {
             Self::Full(catalog) => validate_full_catalog_for_encode(catalog)?,
             Self::Delta(delta) => validate_delta_for_encode(delta)?,
         }
-        compress_json(nojson::Json(self).to_string().into_bytes(), compression)
+        let json = nojson::Json(self).to_string();
+        // draft-ietf-moq-msf-02 §5.4.1 (Variable Syntax): "The percent character (%) MUST
+        // NOT appear in catalog field values except as part of a variable reference."
+        validate_catalog_field_values(&json)?;
+        compress_json(json.into_bytes(), compression)
     }
 
     /// JSON バイト列を signal に従ってカタログドキュメントへデコードする
@@ -3735,6 +3818,7 @@ impl MsfCatalogDocument {
     /// - UTF-8 でない: `InvalidCatalog`
     /// - JSON パースエラー: `InvalidCatalog`
     /// - 必須フィールドの欠如: `InvalidCatalog`
+    /// - catalog field value に変数参照でない `%` を含む: `InvalidCatalog`
     /// - 未対応バージョン: `InvalidCatalogVersion`
     /// - `Gzip` で展開に失敗した: [`MessageError::GzipDecode`]
     pub fn decode(buf: &[u8], compression: MsfCompression) -> Result<Self, MessageError> {
@@ -3749,6 +3833,9 @@ impl MsfCatalogDocument {
     fn decode_json(buf: &[u8]) -> Result<Self, MessageError> {
         let text = core::str::from_utf8(buf)
             .map_err(|_| MessageError::InvalidCatalog("catalog is not valid UTF-8".to_string()))?;
+        // draft-ietf-moq-msf-02 §5.4.1 (Variable Syntax): catalog field value の `%` は
+        // 変数参照の一部でなければならない (MUST NOT)。変数置換を行わない decode でも検証する。
+        validate_catalog_field_values(text)?;
         let raw = nojson::RawJson::parse(text)?;
         let val = raw.value();
 
@@ -3967,7 +4054,8 @@ impl DisplayJson for MsfEventTimelineEntry {
 /// イベントタイムライントラックペイロード (draft-ietf-moq-msf-02 §8.2 (Event Timeline data format))
 ///
 /// フォーマット: `[{"T"/"L"/"M": ..., "data": ...}, ...]`。index key は大文字だけを受理し、
-/// `data` は任意の JSON 値を生バイト列のまま保持する。
+/// `data` は任意の JSON 値を生バイト列のまま保持する。record 間で index reference type が
+/// 混在する場合は decode / encode を拒否する (§8.2 の SHOULD)。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MsfEventTimeline(
     /// タイムラインのエントリ列 (JSON 配列順)
@@ -3992,6 +4080,7 @@ impl MsfEventTimeline {
     ///
     /// - `data_raw` が UTF-8 でない: `InvalidCatalog`
     /// - `data_raw` 全体が単一の JSON 値としてパース可能でない (trailing 文字を含む): `InvalidCatalog`
+    /// - record 間で index reference type (`T` / `L` / `M`) が混在する: `InvalidCatalog`
     pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
         // draft-ietf-moq-msf-02 §8.2 (Event Timeline data format): "An event timeline track is a JSON [JSON] document."
         // この仕様は将来変更される可能性がある。
@@ -4000,6 +4089,9 @@ impl MsfEventTimeline {
         for entry in &self.0 {
             validate_event_data_raw(&entry.data_raw)?;
         }
+        // draft-ietf-moq-msf-02 §8.2 (Event Timeline data format): "Event timelines SHOULD use
+        // the same index reference type for each record."
+        validate_event_index_consistency(&self.0)?;
         Ok(nojson::Json(self).to_string().into_bytes())
     }
 
@@ -4021,18 +4113,53 @@ impl MsfEventTimeline {
     ///
     /// - JSON パースエラー: `InvalidCatalog`
     /// - 必須フィールドの欠如: `InvalidCatalog`
+    /// - record 間で index reference type (`T` / `L` / `M`) が混在する: `InvalidCatalog`
     pub fn decode(buf: &[u8]) -> Result<Self, MessageError> {
         let text = core::str::from_utf8(buf).map_err(|_| {
             MessageError::InvalidCatalog("event timeline is not valid UTF-8".to_string())
         })?;
         let raw = nojson::RawJson::parse(text)?;
         let val = raw.value();
-        let entries = val
+        let entries: Vec<MsfEventTimelineEntry> = val
             .to_array()?
             .map(decode_event_entry)
             .collect::<Result<_, _>>()?;
+        // draft-ietf-moq-msf-02 §8.2 (Event Timeline data format): "Event timelines SHOULD use
+        // the same index reference type for each record."
+        validate_event_index_consistency(&entries)?;
         Ok(Self(entries))
     }
+}
+
+/// event timeline の record の index reference type を表す番号を返す
+fn event_index_kind(index: &MsfEventIndex) -> u8 {
+    match index {
+        MsfEventIndex::Location(..) => 0,
+        MsfEventIndex::WallclockMs(..) => 1,
+        MsfEventIndex::MediaPtsMs(..) => 2,
+    }
+}
+
+/// event timeline の全 record が同じ index reference type を使うことを検証する
+///
+/// draft-ietf-moq-msf-02 §8.2 (Event Timeline data format): "Event timelines SHOULD use the
+/// same index reference type for each record." index reference type は `T` (wallclock time) /
+/// `L` (Location) / `M` (Media PTS) の 3 種である。record が空または 1 件の場合は常に成立する。
+fn validate_event_index_consistency(entries: &[MsfEventTimelineEntry]) -> Result<(), MessageError> {
+    let mut expected: Option<u8> = None;
+    for entry in entries {
+        let kind = event_index_kind(&entry.index);
+        if let Some(previous) = expected {
+            if previous != kind {
+                return Err(MessageError::InvalidCatalog(
+                    "event timeline records SHOULD use the same index reference type".to_string(),
+                ));
+            }
+        } else {
+            expected = Some(kind);
+        }
+    }
+    Ok(())
 }
 
 /// CMSF の SAP Type timeline の eventType (draft-ietf-moq-cmsf-02 §3.8.1 (SAP Type timeline))
@@ -4548,6 +4675,80 @@ pub fn is_video_codec(codec: &str) -> bool {
         .any(|name| codec_matches_registry_name(codec, name, b'.'))
 }
 
+/// 適用外の track に含めてはならない SHOULD NOT のフィールドを検証する
+///
+/// draft-ietf-moq-msf-02 §5.2.4.1 (Required fields per packaging and track type):
+/// "Fields with no meaning for a given pair SHOULD NOT be included; parsers ignore fields
+/// they do not understand."
+/// 同 draft §5.2.21 (Framerate): "This property SHOULD only accompany video or other
+/// frame-based content." / §5.2.25 (Maximum GOP Duration): "This property SHOULD only
+/// accompany video tracks." / §5.2.27 / §5.2.28 (Width / Height): "This property SHOULD
+/// accompany tracks which have a visual representation." / §5.2.31 / §5.2.32 (Display width /
+/// Display height): "This property SHOULD only accompany tracks which have a visual
+/// representation." / §5.2.29 (Audio sample rate): "This property MUST accompany tracks for
+/// which audio codecs are specified." / §5.2.30 (Channel configuration): "This property MUST
+/// accompany tracks for which audio codecs are specified."
+///
+/// audio-only の track と media 以外の packaging の track では、映像向けのフィールドを
+/// 適用外と判定できるため拒否する。video-only の track と media 以外の packaging の track では
+/// 音声向けのフィールド (samplerate / channelConfig) を拒否する。
+/// ただし §5.2.29 / §5.2.30 の MUST は §5.2.4.1 の SHOULD NOT より強い制約であり
+/// ("Where an individual field definition sets a stricter constraint (e.g. Conditional), that
+/// constraint wins.")、音声 codec / role / mimeType を持つ track では音声向けのフィールドを
+/// 拒否しない。種別を判定できない media track では適用外と断定できないため、映像向け /
+/// 音声向けのいずれも拒否しない。
+fn validate_inapplicable_media_fields(
+    track: &MsfTrack,
+    audio_only: bool,
+    video_only: bool,
+    non_media_packaging: bool,
+    require_audio: bool,
+) -> Result<(), MessageError> {
+    if audio_only || non_media_packaging {
+        let present_field = [
+            ("framerate", track.framerate.is_some()),
+            ("maxGopDuration", track.max_gop_duration.is_some()),
+            ("width", track.width.is_some()),
+            ("height", track.height.is_some()),
+            ("displayWidth", track.display_width.is_some()),
+            ("displayHeight", track.display_height.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(field, present)| present.then_some(field));
+        if let Some(field) = present_field {
+            let reason = if audio_only {
+                String::from("an audio-only track")
+            } else {
+                format!("packaging '{}'", track.packaging.as_str())
+            };
+            return Err(MessageError::InvalidCatalog(format!(
+                "track '{}' SHOULD NOT specify {field} for {reason}",
+                track.name
+            )));
+        }
+    }
+    if !require_audio && (video_only || non_media_packaging) {
+        let present_field = [
+            ("samplerate", track.samplerate.is_some()),
+            ("channelConfig", track.channel_config.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(field, present)| present.then_some(field));
+        if let Some(field) = present_field {
+            let reason = if video_only {
+                String::from("a video-only track")
+            } else {
+                format!("packaging '{}'", track.packaging.as_str())
+            };
+            return Err(MessageError::InvalidCatalog(format!(
+                "track '{}' SHOULD NOT specify {field} for {reason}",
+                track.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// codec / bitrate / samplerate / channelConfig の必須フィールドを検証する
 ///
 /// draft-ietf-moq-msf-02 §5.2.19 (Codec) / §5.2.23 (Maximum Bitrate) /
@@ -4605,6 +4806,31 @@ fn validate_media_track_fields(track: &MsfTrack) -> Result<(), MessageError> {
     // role / codec / mimeType の判定が食い違う場合は、両方の要求を重ねて適用する
     let require_audio = role_audio || codec_audio || mime_audio;
     let require_video = role_video || codec_video || mime_video;
+    // draft-ietf-moq-msf-02 §5.2.21 / §5.2.25 / §5.2.27 / §5.2.28 / §5.2.31 / §5.2.32 の
+    // SHOULD NOT: audio-only の track と media 以外の packaging の track に、映像向けの
+    // フィールドが含まれていないことを検証する。同 §5.2.4.1 の SHOULD NOT に従い、
+    // video-only の track と media 以外の packaging の track では音声向けのフィールド
+    // (samplerate / channelConfig) も含まれていないことを検証する (§5.2.29 / §5.2.30 の
+    // MUST が適用される音声の track は除く)。
+    let audio_only = require_audio && !require_video;
+    let video_only = require_video && !require_audio;
+    let non_media_packaging = matches!(
+        track.packaging,
+        MsfPackaging::MediaTimeline
+            | MsfPackaging::EventTimeline
+            | MsfPackaging::MoqLog
+            | MsfPackaging::MoqMetrics
+            | MsfPackaging::Catalog
+    );
+    if audio_only || video_only || non_media_packaging {
+        validate_inapplicable_media_fields(
+            track,
+            audio_only,
+            video_only,
+            non_media_packaging,
+            require_audio,
+        )?;
+    }
     if !require_audio && !require_video {
         return Ok(());
     }
@@ -5084,6 +5310,56 @@ fn validate_alt_group_stream_mapping(
     Ok(())
 }
 
+/// 同じ altGroup の track が参照する contentProtection の scheme を一致させる
+///
+/// draft-ietf-moq-cmsf-02 §5.2.1.3 (Scheme): "All tracks of a switching set MUST use
+/// the same scheme." switching set は同じ altGroup を持つ track 群である (§3.2)。
+/// track の contentProtectionRefIDs が参照する contentProtections entry の scheme を
+/// altGroup ごとに比較し、異なる scheme が現れたら拒否する。
+/// contentProtectionRefIDs を持たない track は scheme を持たないため比較対象にしない。
+/// tracks と publishTracks は validate_alt_group_stream_mapping と同じく合わせて
+/// 1 つの altGroup として扱う。
+///
+/// altGroup に属する 1 つの track が異なる scheme の entry を複数参照する場合も、
+/// その track は単一の scheme を持たないため同じ規則で拒否する。
+fn validate_alt_group_content_protection_scheme(
+    tracks: &[MsfTrack],
+    publish_tracks: &[MsfTrack],
+    entries: &[CmsfContentProtection],
+) -> Result<(), MessageError> {
+    let schemes_by_ref: hashbrown::HashMap<&str, CmsfScheme> = entries
+        .iter()
+        .map(|entry| (entry.ref_id.as_str(), entry.scheme))
+        .collect();
+    let mut group_scheme: hashbrown::HashMap<u64, CmsfScheme> = hashbrown::HashMap::new();
+    for track in tracks.iter().chain(publish_tracks.iter()) {
+        let Some(group) = track.alt_group else {
+            continue;
+        };
+        let Some(ref ids) = track.content_protection_ref_ids else {
+            continue;
+        };
+        for id in ids {
+            // 解決できない refID は validate_content_protection_refs が拒否する。
+            let Some(&scheme) = schemes_by_ref.get(id.as_str()) else {
+                continue;
+            };
+            match group_scheme.get(&group) {
+                Some(&previous) if previous != scheme => {
+                    return Err(MessageError::InvalidCatalog(format!(
+                        "tracks in altGroup {group} MUST use the same content protection scheme"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    group_scheme.insert(group, scheme);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// altGroup ごとの accessibleWindowTime 集計
 #[derive(Debug, Default)]
 struct AltGroupWindow {
@@ -5238,56 +5514,130 @@ fn validate_media_timeline_dependencies(
     Ok(())
 }
 
-/// Event Timeline の index が参照する Media Timeline の depends を検証する
+/// Event Timeline の index が MediaPtsMs (M) を使うか返す
 ///
-/// draft-ietf-moq-msf-02 §8.3 (Event Timeline Catalog requirements): index が MediaPtsMs を
-/// 参照する場合、対応する Media Timeline track を event timeline の `depends` に列挙しなければ
-/// ならない。catalog だけでは event timeline payload の index と track の対応を判定できないため、
-/// 本関数は catalog 内の eventtimeline track のうち少なくとも 1 つが media timeline を参照して
-/// いることを確認する。複数の event timeline track がある場合の対応付けは呼び出し側の責務である。
-pub fn validate_event_timeline_depends(
-    catalog: &MsfCatalog,
-    timeline: &MsfEventTimeline,
-) -> Result<(), MessageError> {
-    let uses_media_pts = timeline
+/// draft-ietf-moq-msf-02 §8.2 (Event Timeline data format): index reference type は
+/// T (wallclock) / L (Location) / M (media presentation time) の 3 種である。このうち
+/// Media Timeline track を参照するのは M だけであり (§8.3)、T と L は Media Timeline track を
+/// 参照しない。
+fn event_timeline_uses_media_pts(timeline: &MsfEventTimeline) -> bool {
+    timeline
         .0
         .iter()
-        .any(|entry| matches!(entry.index, MsfEventIndex::MediaPtsMs(_)));
-    if !uses_media_pts {
-        return Ok(());
-    }
+        .any(|entry| matches!(entry.index, MsfEventIndex::MediaPtsMs(_)))
+}
 
-    let media_tracks = catalog
+/// catalog 内の media timeline track を列挙する
+///
+/// draft-ietf-moq-msf-02 §8.3 (Event Timeline Catalog requirements) の depends が参照する
+/// Media Timeline track は tracks と publishTracks の両方を対象にする。
+fn media_timeline_tracks(catalog: &MsfCatalog) -> Vec<&MsfTrack> {
+    catalog
         .tracks
         .iter()
         .chain(catalog.publish_tracks.iter())
         .filter(|track| track.packaging == MsfPackaging::MediaTimeline)
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// `depends` が catalog 内の media timeline track を 1 つ以上参照するか返す
+///
+/// draft-ietf-moq-msf-02 §8.3 (Event Timeline Catalog requirements): "If an Event Timeline
+/// track has an index reference which refers to one or more Media Timeline tracks, then those
+/// Media Timeline tracks MUST be listed in a 'depends' Section 5.2.15 field within the Event
+/// Timeline track definition." track name と renderGroup のどちらの参照も、参照先が
+/// packaging `mediatimeline` の track である場合だけ満たす。
+fn depends_reference_media_timeline(media_tracks: &[&MsfTrack], depends: &[MsfDependency]) -> bool {
+    depends.iter().any(|dependency| match dependency {
+        MsfDependency::TrackName(name) => media_tracks.iter().any(|track| track.name == *name),
+        MsfDependency::RenderGroup(group) => media_tracks
+            .iter()
+            .any(|track| track.render_group == Some(*group)),
+    })
+}
+
+/// Event Timeline の index が参照する Media Timeline の depends を、指定した track に対して
+/// 検証する
+///
+/// draft-ietf-moq-msf-02 §8.3 (Event Timeline Catalog requirements): "If an Event Timeline
+/// track has an index reference which refers to one or more Media Timeline tracks, then those
+/// Media Timeline tracks MUST be listed in a 'depends' Section 5.2.15 field within the Event
+/// Timeline track definition."
+///
+/// `timeline` が MediaPtsMs (M) index を使う場合、`track` が packaging `eventtimeline` であり、
+/// `track.depends` が catalog 内の media timeline track (track name または renderGroup) を
+/// 1 つ以上参照することを検証する。T (wallclock) / L (Location) index は Media Timeline track を
+/// 参照しないため、M を使わない payload では depends を要求しない。
+///
+/// catalog 全体で 1 つでも依存があれば通す [`validate_event_timeline_depends`] と違い、複数の
+/// event timeline track がある場合に track ごとの depends を検証できる。
+///
+/// # Errors
+///
+/// - `timeline` が MediaPtsMs index を使い、`track` が packaging `eventtimeline` でない:
+///   [`MessageError::InvalidCatalog`]
+/// - `timeline` が MediaPtsMs index を使い、catalog に media timeline track が無い、または
+///   `track.depends` が media timeline track を参照しない: [`MessageError::InvalidCatalog`]
+pub fn validate_event_timeline_depends_for_track(
+    catalog: &MsfCatalog,
+    track: &MsfTrack,
+    timeline: &MsfEventTimeline,
+) -> Result<(), MessageError> {
+    if !event_timeline_uses_media_pts(timeline) {
+        return Ok(());
+    }
+    // draft-ietf-moq-msf-02 §8.3 は event timeline track の定義に depends を列挙する MUST を
+    // 課す。eventtimeline 以外の track は event timeline の payload を持たないため拒否する。
+    if track.packaging != MsfPackaging::EventTimeline {
+        return Err(MessageError::InvalidCatalog(format!(
+            "track '{}' with MediaPtsMs index MUST have packaging 'eventtimeline'",
+            track.name
+        )));
+    }
+    let media_tracks = media_timeline_tracks(catalog);
     if media_tracks.is_empty() {
         return Err(MessageError::InvalidCatalog(
             "event timeline with MediaPtsMs index requires a media timeline track".to_string(),
         ));
     }
-    let media_names = media_tracks
-        .iter()
-        .map(|track| track.name.as_str())
-        .collect::<Vec<_>>();
-    let media_groups = media_tracks
-        .iter()
-        .filter_map(|track| track.render_group)
-        .collect::<Vec<_>>();
+    if !depends_reference_media_timeline(&media_tracks, &track.depends) {
+        return Err(MessageError::InvalidCatalog(format!(
+            "event timeline track '{}' with MediaPtsMs index MUST depend on a media timeline track",
+            track.name
+        )));
+    }
+    Ok(())
+}
+
+/// Event Timeline の index が参照する Media Timeline の depends を catalog 全体で検証する
+///
+/// draft-ietf-moq-msf-02 §8.3 (Event Timeline Catalog requirements): index が MediaPtsMs を
+/// 参照する場合、対応する Media Timeline track を event timeline の `depends` に列挙しなければ
+/// ならない。catalog だけでは event timeline payload の index と track の対応を判定できないため、
+/// 本関数は catalog 内の eventtimeline track のうち少なくとも 1 つが media timeline を参照して
+/// いることを確認する。複数の event timeline track がある場合は、track ごとに
+/// [`validate_event_timeline_depends_for_track`] で検証する。
+pub fn validate_event_timeline_depends(
+    catalog: &MsfCatalog,
+    timeline: &MsfEventTimeline,
+) -> Result<(), MessageError> {
+    if !event_timeline_uses_media_pts(timeline) {
+        return Ok(());
+    }
+
+    let media_tracks = media_timeline_tracks(catalog);
+    if media_tracks.is_empty() {
+        return Err(MessageError::InvalidCatalog(
+            "event timeline with MediaPtsMs index requires a media timeline track".to_string(),
+        ));
+    }
 
     let referenced = catalog
         .tracks
         .iter()
         .chain(catalog.publish_tracks.iter())
         .filter(|track| track.packaging == MsfPackaging::EventTimeline)
-        .any(|track| {
-            track.depends.iter().any(|dependency| match dependency {
-                MsfDependency::TrackName(name) => media_names.contains(&name.as_str()),
-                MsfDependency::RenderGroup(group) => media_groups.contains(group),
-            })
-        });
+        .any(|track| depends_reference_media_timeline(&media_tracks, &track.depends));
     if referenced {
         Ok(())
     } else {
@@ -5785,6 +6135,11 @@ fn validate_full_catalog_for_encode(catalog: &MsfCatalog) -> Result<(), MessageE
     validate_media_timeline_dependencies(&catalog.tracks, &catalog.publish_tracks)?;
     validate_alt_group_accessible_window_time(&catalog.tracks, &catalog.publish_tracks)?;
     validate_alt_group_stream_mapping(&catalog.tracks, &catalog.publish_tracks)?;
+    validate_alt_group_content_protection_scheme(
+        &catalog.tracks,
+        &catalog.publish_tracks,
+        &catalog.content_protections,
+    )?;
     // tracks と publishTracks は方向が異なるため group 検証は分離する
     // (draft-ietf-moq-msf-02 §5.1.5 の reverse direction による本実装の解釈)
     validate_group_target_latency(&catalog.tracks, "renderGroup", |t| t.render_group)?;
@@ -6174,6 +6529,7 @@ fn decode_full_catalog(
     validate_media_timeline_dependencies(&tracks, &publish_tracks)?;
     validate_alt_group_accessible_window_time(&tracks, &publish_tracks)?;
     validate_alt_group_stream_mapping(&tracks, &publish_tracks)?;
+    validate_alt_group_content_protection_scheme(&tracks, &publish_tracks, &content_protections)?;
 
     let catalog = MsfCatalog {
         version,
@@ -7175,9 +7531,9 @@ fn validate_cmsf_sap_timeline_track(track: &MsfTrack) -> Result<(), MessageError
 ///
 /// draft-ietf-moq-cmsf-02 §5.2.1.3 (Scheme) の許容値、§5.2.1.2 (Default KIDs) の必須と
 /// UUID 表記、§5.2.1.4.1 (System ID) の UUID 表記、§5.2.1.4.2〜§5.2.1.4.4 の URL の
-/// 空文字列禁止、§5.2.1.4.5 (PSSH) の Base64、§5.2.1.4.3 (Certificate URL) の FairPlay での
-/// 必須を検証する。§5.2.1.4.6 (Robustness) は DRM 固有の文字列であり、値の制約がないため
-/// 検証しない。
+/// 空文字列禁止、§5.2.1.4.5 (PSSH) の Base64 と Widevine / PlayReady での必須、
+/// §5.2.1.4.3 (Certificate URL) の FairPlay での必須を検証する。§5.2.1.4.6 (Robustness) は
+/// DRM 固有の文字列であり、値の制約がないため検証しない。
 fn validate_content_protections(entries: &[CmsfContentProtection]) -> Result<(), MessageError> {
     let mut seen: hashbrown::HashSet<&str> = hashbrown::HashSet::new();
     for entry in entries {
@@ -7218,6 +7574,37 @@ fn validate_content_protections(entries: &[CmsfContentProtection]) -> Result<(),
                     entry.ref_id
                 ))
             })?;
+        }
+        // draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH): "This field SHOULD be present for DRM
+        // systems that require PSSH data (e.g., Widevine, PlayReady)." 仕様が名指しする
+        // Widevine と PlayReady の entry では pssh を必須とし、欠落と空文字列を拒否する。
+        // 空文字列は Base64 としては有効 (空バイト列) なので、ここで明示的に拒否する。
+        // 仕様は "e.g." で例示しているだけなので、名前付きの 2 種だけを検査し、FairPlay など
+        // 他の DRM システムの pssh 欠落は受理する。
+        let pssh_required = entry
+            .drm_system
+            .system_id
+            .eq_ignore_ascii_case(CMSF_WIDEVINE_SYSTEM_ID)
+            || entry
+                .drm_system
+                .system_id
+                .eq_ignore_ascii_case(CMSF_PLAYREADY_SYSTEM_ID);
+        if pssh_required {
+            match entry.drm_system.pssh.as_deref() {
+                None => {
+                    return Err(MessageError::InvalidCatalog(format!(
+                        "contentProtections entry '{}' with the Widevine or PlayReady systemID MUST have pssh",
+                        entry.ref_id
+                    )));
+                }
+                Some("") => {
+                    return Err(MessageError::InvalidCatalog(format!(
+                        "contentProtections entry '{}' with the Widevine or PlayReady systemID MUST NOT have an empty pssh",
+                        entry.ref_id
+                    )));
+                }
+                Some(_) => {}
+            }
         }
         // draft-ietf-moq-cmsf-02 §5.2.1.4.3 (Certificate URL): サーバー証明書を要求する
         // DRM システムでは certURL が REQUIRED。CMSF は対象を "e.g." で示すだけなので、
@@ -8039,7 +8426,7 @@ pub fn decode_event_timeline(
 
 // ─── 変数置換 (draft-ietf-moq-msf-02 §5.4 (Variable Substitution)) ─────────────
 //
-// カタログ decode の前処理として使う。decode 層自体は `%` を検証しない。
+// カタログ decode の前処理と、encode / decode 単体での `%` 検証に使う。
 
 /// 変数名として有効な文字か (draft-ietf-moq-msf-02 §5.4.1 (Variable Syntax))
 ///
@@ -8141,9 +8528,9 @@ fn split_fragment_pairs_unchecked(fragment: &str) -> Vec<(String, String)> {
 /// catalog JSON の変数参照 (`%name%`) を解決する
 ///
 /// draft-ietf-moq-msf-02 §5.4 (Variable Substitution) に準拠する。
-/// 置換は decode 前の生 JSON に対して行い、`decode_json` は変数参照を解釈しない。
-/// 未定義変数の参照は保持する (§5.4.2 に未定義時の規定がないため。decode 層は
-/// `%` を検証しないため、そのまま通過する)。閉じない `%`・空名・
+/// 置換は decode 前の生 JSON に対して行う。未定義変数の参照は保持する (§5.4.2 に
+/// 未定義時の規定がないため)。`MsfCatalogDocument::encode` / `decode` 単体でも
+/// 同じ規則で `%` を検証する (`validate_catalog_field_values`)。閉じない `%`・空名・
 /// fragment の param-name として表現できない名前 (`pct-encoded` を除く)・リテラル `%` は
 /// reject する。名前は `pchar` に `=` を含むが、fragment の key は最初の `=` で分割される
 /// ため key に `=` を含む参照は一致せず、未定義参照として保持される。呼出層が URI から `#` 以降全体
@@ -8174,6 +8561,31 @@ pub fn resolve_catalog_variables(json: &[u8], fragment: &str) -> Result<Vec<u8>,
         ));
     }
     let pairs = split_fragment_pairs_unchecked(fragment);
+    scan_catalog_field_values(text, &pairs)
+}
+
+/// catalog JSON の field value に現れる `%` を検証する
+///
+/// draft-ietf-moq-msf-02 §5.4.1 (Variable Syntax): "The percent character (%) MUST NOT
+/// appear in catalog field values except as part of a variable reference. Literal percent
+/// characters are not permitted." `encode` / `decode` 単体でもこの MUST を適用する。
+fn validate_catalog_field_values(text: &str) -> Result<(), MessageError> {
+    scan_catalog_field_values(text, &[])?;
+    Ok(())
+}
+
+/// catalog JSON の field value を走査し、必要なら変数参照 (`%name%`) を置換する
+///
+/// draft-ietf-moq-msf-02 §5.4 (Variable Substitution) に準拠する。`pairs` が空のときは
+/// 検証だけを行う (置換は起きず、入力と同じ JSON を返す)。
+/// 置換は JSON の文字列リテラルの内側だけで行う。オブジェクトのキー (member name) や
+/// 文字列の外に現れた `%` は catalog field value ではないため拒否し、JSON エスケープの
+/// `\u0025` もリテラル `%` として拒否する (§5.4.1 の MUST)。`%` は ASCII のため subslice が
+/// 文字境界を割ることはない。percent-decode は行わず、値をそのまま使う。
+fn scan_catalog_field_values(
+    text: &str,
+    pairs: &[(String, String)],
+) -> Result<Vec<u8>, MessageError> {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::new();
     let mut pos = 0;

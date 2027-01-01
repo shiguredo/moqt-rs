@@ -122,6 +122,12 @@ pub const CONFIRMATION_JWK_THUMBPRINT: i64 = 323;
 /// `kccs` の `cnf` にこの confirmation method でクライアントの公開鍵を入れる。
 pub const CONFIRMATION_COSE_KEY: i64 = 1;
 
+/// `cnf` の `Encrypted_COSE_Key` (暗号化された確認用の鍵) の confirmation key
+///
+/// RFC 8747 §3.1 Table 1 の値 (2)。RFC 8747 §3.1 は `COSE_Key` と
+/// `Encrypted_COSE_Key` を同時に 2 つ以上含めてはならないと定める。
+pub const CONFIRMATION_ENCRYPTED_COSE_KEY: i64 = 2;
+
 /// `cnf` の `ckt` (COSE Key Thumbprint) の confirmation key
 ///
 /// RFC 8747 §7.2 が確立した IANA の CWT Confirmation Methods レジストリに RFC 9679
@@ -217,6 +223,8 @@ impl Confirmation {
     ///
     /// `ckt` (5) は bstr で、SHA-256 のサムプリント長 (32 バイト) でなければ拒否する。
     /// それ以外の長さは [`CatError::InvalidCoseKeyThumbprintLength`] を返す。
+    /// `cnf` が単一の proof-of-possession 鍵だけを表さない場合は
+    /// [`CatError::MultipleConfirmationKeys`] を返す (RFC 8747 §3.1)。
     pub fn decode(value: &Value) -> Result<Self, CatError> {
         let entries = value.as_map().ok_or(CatError::UnexpectedType("cnf"))?;
         let mut confirmation = Self::default();
@@ -251,6 +259,7 @@ impl Confirmation {
                 _ => confirmation.raw.push((key.clone(), entry.clone())),
             }
         }
+        confirmation.validate_single_proof_of_possession_key()?;
         Ok(confirmation)
     }
 
@@ -259,7 +268,10 @@ impl Confirmation {
     /// `ckt` は RFC 9679 §3 の SHA-256 サムプリントとして 32 バイトでなければならない
     /// (§8 の登録は COSE Key SHA-256 Thumbprint)。不正な長さの値を持つ `Confirmation`
     /// はエラーを返す。
+    /// `cnf` が単一の proof-of-possession 鍵だけを表さない場合は
+    /// [`CatError::MultipleConfirmationKeys`] を返す (RFC 8747 §3.1)。
     pub fn encode(&self) -> Result<Value, CatError> {
+        self.validate_single_proof_of_possession_key()?;
         if let Some(ckt) = &self.cose_key_thumbprint
             && ckt.len() != COSE_KEY_THUMBPRINT_SHA256_LENGTH
         {
@@ -353,6 +365,98 @@ impl Confirmation {
     pub fn ckt(&self) -> Option<&[u8]> {
         self.cose_key_thumbprint.as_deref()
     }
+
+    /// `cnf` が単一の proof-of-possession 鍵だけを表すことを検証する
+    ///
+    /// RFC 8747 §3.1: "The 'cnf' claim value MUST represent only a single
+    /// proof-of-possession key. At most one of the 'COSE_Key' and
+    /// 'Encrypted_COSE_Key' confirmation values defined in Table 1 may be present."
+    ///
+    /// 鍵表現として数えるのは `COSE_Key` (1)、`Encrypted_COSE_Key` (2)、`ckt` (5)、
+    /// `jkt` (323) である。`ckt` と `jkt` は同じ proof 鍵のサムプリント表現であり、
+    /// `verify_key_binding` が両方の一致を要求するため、両者の併存は単一鍵として扱う。
+    /// `COSE_Key` / `Encrypted_COSE_Key` は他の鍵表現と併存させず、互いの併存も拒否する。
+    /// 未知の confirmation method は RFC 8747 §3.1 の「理解しない confirmation member は
+    /// 無視する」に従って数えない。confirmation key 3 は IANA では `kid` であり、
+    /// 鍵表現として数えない。
+    pub(crate) fn validate_single_proof_of_possession_key(&self) -> Result<(), CatError> {
+        let mut cose_key_count = 0usize;
+        let mut encrypted_cose_key_count = 0usize;
+        let mut ckt_count = usize::from(self.cose_key_thumbprint.is_some());
+        let mut jkt_count = usize::from(self.jwk_thumbprint.is_some());
+        for (key, _) in &self.raw {
+            match key.as_int() {
+                Some(CONFIRMATION_COSE_KEY) => cose_key_count += 1,
+                Some(CONFIRMATION_ENCRYPTED_COSE_KEY) => encrypted_cose_key_count += 1,
+                Some(CONFIRMATION_COSE_KEY_THUMBPRINT) => ckt_count += 1,
+                Some(CONFIRMATION_JWK_THUMBPRINT) => jkt_count += 1,
+                _ => {}
+            }
+        }
+        validate_key_representation_counts(
+            cose_key_count,
+            encrypted_cose_key_count,
+            ckt_count,
+            jkt_count,
+        )
+    }
+}
+
+/// `cnf` の鍵表現の数が単一の proof-of-possession 鍵の要件を満たすか検証する
+///
+/// RFC 8747 §3.1: "The 'cnf' claim value MUST represent only a single
+/// proof-of-possession key. At most one of the 'COSE_Key' and
+/// 'Encrypted_COSE_Key' confirmation values defined in Table 1 may be present."
+///
+/// `COSE_Key` / `Encrypted_COSE_Key` は他の鍵表現と併存させず、互いの併存も拒否する。
+/// `ckt` と `jkt` は同じ proof 鍵のサムプリント表現であり、`verify_key_binding` が
+/// 両方の一致を要求するため、両者の併存は単一鍵として許可する。
+fn validate_key_representation_counts(
+    cose_key_count: usize,
+    encrypted_cose_key_count: usize,
+    ckt_count: usize,
+    jkt_count: usize,
+) -> Result<(), CatError> {
+    let total_key_representations =
+        cose_key_count + encrypted_cose_key_count + ckt_count + jkt_count;
+    if cose_key_count > 1
+        || encrypted_cose_key_count > 1
+        || (cose_key_count + encrypted_cose_key_count > 0 && total_key_representations > 1)
+        || ckt_count > 1
+        || jkt_count > 1
+    {
+        return Err(CatError::MultipleConfirmationKeys);
+    }
+    Ok(())
+}
+
+/// CBOR の `cnf` マップに含まれる鍵表現が単一の proof-of-possession 鍵の要件を満たすか検証する
+///
+/// `kccs` の `cnf` のように型付きの [`Confirmation`] を経由しない `cnf` を検証する。
+/// 未知の confirmation method は RFC 8747 §3.1 の「理解しない confirmation member は
+/// 無視する」に従って数えない。
+pub(crate) fn validate_confirmation_key_representations(
+    entries: &[(Value, Value)],
+) -> Result<(), CatError> {
+    let mut cose_key_count = 0usize;
+    let mut encrypted_cose_key_count = 0usize;
+    let mut ckt_count = 0usize;
+    let mut jkt_count = 0usize;
+    for (key, _) in entries {
+        match key.as_int() {
+            Some(CONFIRMATION_COSE_KEY) => cose_key_count += 1,
+            Some(CONFIRMATION_ENCRYPTED_COSE_KEY) => encrypted_cose_key_count += 1,
+            Some(CONFIRMATION_COSE_KEY_THUMBPRINT) => ckt_count += 1,
+            Some(CONFIRMATION_JWK_THUMBPRINT) => jkt_count += 1,
+            _ => {}
+        }
+    }
+    validate_key_representation_counts(
+        cose_key_count,
+        encrypted_cose_key_count,
+        ckt_count,
+        jkt_count,
+    )
 }
 
 /// CAT の `catreplay` クレームの値 (CTA-5007-B)
@@ -414,7 +518,7 @@ pub struct CatClaims {
     pub not_before: Option<f64>,
     /// `iat` (UNIX 秒)
     pub issued_at: Option<f64>,
-    /// `cti`。バイト文字列とテキスト文字列の両方を受ける
+    /// `cti`。バイト文字列 (RFC 8392 §3.1.7)
     pub cwt_id: Option<Vec<u8>>,
     /// `cnf` (確認用の公開鍵)
     pub confirmation: Option<Confirmation>,
@@ -497,6 +601,9 @@ impl CatClaims {
     /// 未知のクレームとして raw に保持し、型付きフィールドへは写さない。
     /// `catreplay` は整数の 0 / 1 / 2 だけを型付きで解釈し、整数でない値とそれ以外の
     /// 整数はエラーにする。
+    /// claim key 0 は RFC 8392 §9.1.2 で予約されており、C4M draft-02 付録 A.6 も
+    /// 「0 is not a valid claim key, so a verifier fails to parse these claims.」と
+    /// 定めるため、[`CatError::ReservedClaimKey`] で拒否する。
     /// 整数キーとテキスト文字列キーの重複は、どちらを採用するかで意味が変わるため拒否する。
     pub fn decode(value: &Value) -> Result<Self, CatError> {
         let entries = value.as_map().ok_or(CatError::UnexpectedType("claims"))?;
@@ -534,6 +641,10 @@ impl CatClaims {
                 return Err(CatError::UnexpectedType("claim key"));
             };
             match key_int {
+                // RFC 8392 §9.1.2: "Claim Name: (RESERVED) ... This registration reserves
+                // the key value 0." C4M draft-02 付録 A.6 も 0 は有効な claim key では
+                // なく検証側は解析に失敗すると定める
+                0 => return Err(CatError::ReservedClaimKey(0)),
                 CLAIM_ISSUER => {
                     claims.issuer = Some(
                         entry
@@ -576,8 +687,7 @@ impl CatClaims {
                 CLAIM_CWT_ID => {
                     claims.cwt_id = Some(match entry {
                         Value::ByteString(id) => id.clone(),
-                        // 付録 A.2 / A.3 のベクタはテキスト文字列を使う
-                        Value::TextString(id) => id.as_bytes().to_vec(),
+                        // RFC 8392 §3.1.7: "the value is a byte string."
                         _ => return Err(CatError::UnexpectedType("cti")),
                     });
                 }
@@ -617,10 +727,11 @@ impl CatClaims {
     ///
     /// 型付きフィールドを持つ claim key を [`CatClaims::raw`] に置いた場合は、型付き
     /// フィールドが未設定でもエラーを返す。非有限値の数値クレームもエラーを返す。
+    /// claim key 0 は RFC 8392 §9.1.2 で予約されているため、`raw` に置いた場合も
+    /// [`CatError::ReservedClaimKey`] で拒否する。
     ///
     /// デコードしたクレームを再エンコードすると表現が正規化される (`aud` の単一
-    /// テキストは配列になり、`cti` のテキストはバイト文字列になり、整数値の浮動
-    /// 小数点数は整数になる)。
+    /// テキストは配列になり、整数値の浮動小数点数は整数になる)。
     pub fn encode(&self) -> Result<Value, CatError> {
         let mut entries = Vec::new();
         if let Some(issuer) = &self.issuer {
@@ -692,6 +803,10 @@ impl CatClaims {
             ));
         }
         for (key, value) in &self.raw {
+            // RFC 8392 §9.1.2: 0 は予約された claim key であり、発行してはならない
+            if key.as_int() == Some(0) {
+                return Err(CatError::ReservedClaimKey(0));
+            }
             // 型付きフィールドを持つ claim key を raw に置くと、デコード時に型付き
             // フィールドと raw のどちらが使われるかが曖昧になる。値の型も検証できない
             // ため、設定の有無にかかわらず拒否する
@@ -1386,13 +1501,19 @@ impl CatToken {
 
     /// MOQT の Auth Token Type と Token Value からデコードする
     ///
-    /// draft-ietf-moq-c4m-02 §8.2.1 の Token Type が 0x01 (CAT) 以外の場合はエラーを
-    /// 返す。
+    /// draft-ietf-moq-c4m-02 §8.2.1: "When the Auth Token Type is set to 0x01, the
+    /// Token Payload field contains a Common Access Token (CAT) [CAT] serialized as a
+    /// CBOR-encoded CWT (CBOR Web Token)."
+    ///
+    /// Token Type が 0x01 (CAT) 以外の場合はエラーを返す。Token Value は CBOR の
+    /// COSE 構造 (CWT) だけを受理し、旧 draft-01 の compact 形式や Base64 テキストは
+    /// 受理しない。URL 埋め込みや旧形式の自動判別が必要な場合は [`CatToken::decode`]
+    /// を使う。
     pub fn decode_moqt_auth_token(token_type: u64, value: &[u8]) -> Result<Self, CatError> {
         if token_type != MOQT_AUTH_TOKEN_TYPE_CAT {
             return Err(CatError::InvalidAuthTokenType(token_type));
         }
-        Self::decode(value)
+        Self::decode_cose(value)
     }
 
     /// 直列化の形式を返す
@@ -1862,6 +1983,10 @@ pub enum CatError {
     UnexpectedType(&'static str),
     /// 同じ claim key が型付きフィールドと raw の両方にある
     DuplicateClaim(i64),
+    /// RFC 8392 §9.1.2 で予約された claim key が使われている
+    ReservedClaimKey(i64),
+    /// `cnf` が複数の proof-of-possession 鍵表現を含む (RFC 8747 §3.1)
+    MultipleConfirmationKeys,
     /// テキスト文字列の claim key が重複している
     DuplicateTextClaim,
     /// COSE ヘッダに `alg` が無い
@@ -1910,6 +2035,13 @@ impl fmt::Display for CatError {
             Self::InvalidTokenFormat => write!(f, "invalid CAT token format"),
             Self::UnexpectedType(expected) => write!(f, "expected {expected}"),
             Self::DuplicateClaim(key) => write!(f, "duplicate claim key: {key}"),
+            Self::ReservedClaimKey(key) => write!(f, "claim key {key} is reserved"),
+            Self::MultipleConfirmationKeys => {
+                write!(
+                    f,
+                    "cnf must represent only a single proof-of-possession key"
+                )
+            }
             Self::DuplicateTextClaim => write!(f, "duplicate text claim key"),
             Self::MissingAlgorithm => write!(f, "COSE header has no alg parameter"),
             Self::TypeMismatch => write!(f, "token typ does not match the expected type"),

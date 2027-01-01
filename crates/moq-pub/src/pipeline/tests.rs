@@ -2203,10 +2203,12 @@ mod side_session_key_tests {
                 "表示に実値を含めないこと: {secret}"
             );
         }
-        // query の有無と空 query は区別する
-        assert_ne!(
-            side_session_key(&url("moqt://relay.example:443/live")),
-            side_session_key(&url("moqt://relay.example:443/live?"))
+        // draft-ietf-moq-msf-02 §11.1 (URL construction and interpretation): "If the query is
+        // absent, the ? separator MUST be omitted." 空の query (`?` の直後が空) は URL として
+        // 不正であり、parse_url が InvalidPath で拒否する。
+        assert!(
+            parse_url("moqt://relay.example:443/live?").is_err(),
+            "空の query の URL を拒否すること"
         );
     }
 
@@ -4646,6 +4648,124 @@ fn sap_timeline_time_ms_converts_and_checks_range() {
     assert!(
         sap_timeline_time_ms(u64::MAX, 1).is_err(),
         "i64::MAX を超える時刻を拒否すること"
+    );
+}
+
+/// Group をまたいだ independent timeline にアクセス可能な全 record が含まれること
+///
+/// draft-ietf-moq-cmsf-02 §3.8.3: "The independent timeline SHOULD contain the records for
+/// all Objects of the media track that are accessible at that point." Group 先頭 Object では
+/// 過去 Group の record も含め、Object ID 1 以降の incremental update は 1 件だけを返す。
+#[test]
+fn sap_timeline_records_independent_contains_accessible_records_across_groups() {
+    let record = |group_id: u64, object_id: u64, time_ms: i64| CmsfSapTypeRecord {
+        group_id,
+        object_id,
+        sap_type: if object_id == 0 { 1 } else { 0 },
+        time_ms,
+    };
+    let mut records = SapTimelineRecords::new();
+
+    // Group 0: Object ID 0 の independent はまだ 1 件、以降の incremental は 1 件
+    assert_eq!(
+        records.push(record(0, 0, 0), None, 5_000),
+        vec![record(0, 0, 0)],
+        "最初の Group の independent timeline は現在の record 1 件であること"
+    );
+    assert_eq!(
+        records.push(record(0, 1, 33), None, 5_000),
+        vec![record(0, 1, 33)],
+        "incremental update はその Object の record 1 件であること"
+    );
+    assert_eq!(
+        records.push(record(0, 2, 66), None, 5_000),
+        vec![record(0, 2, 66)],
+        "2 番目以降の incremental update も 1 件であること"
+    );
+
+    // Group 1: Object ID 0 の independent に Group 0 の record も含まれる
+    assert_eq!(
+        records.push(record(1, 0, 100), None, 5_000),
+        vec![
+            record(0, 0, 0),
+            record(0, 1, 33),
+            record(0, 2, 66),
+            record(1, 0, 100),
+        ],
+        "Group をまたいだ independent timeline は過去 Group の record を含むこと"
+    );
+    assert_eq!(
+        records.push(record(1, 1, 133), None, 5_000),
+        vec![record(1, 1, 133)],
+        "Group 1 の incremental update も 1 件であること"
+    );
+}
+
+/// アクセス可能な窓の外の record を含めないこと
+///
+/// draft-ietf-moq-cmsf-02 §3.8.3: "If the media track carries an accessibleWindowTime field
+/// (MSF Section 5.2.45), the publisher SHOULD NOT include records for Objects outside that
+/// window"。accessibleWindowTime が無い場合は media_cache の保持窓を上限にする。
+#[test]
+fn sap_timeline_records_prune_records_outside_the_accessible_window() {
+    let record = |group_id: u64, time_ms: i64| CmsfSapTypeRecord {
+        group_id,
+        object_id: 0,
+        sap_type: 1,
+        time_ms,
+    };
+    let mut records = SapTimelineRecords::new();
+    for group_id in 0..4 {
+        let _ = records.push(
+            record(
+                group_id,
+                i64::try_from(group_id).expect("Group ID が i64 に収まること") * 100,
+            ),
+            None,
+            10_000,
+        );
+    }
+    // accessibleWindowTime 150 ms: 最新 (group 4, 400 ms) から 150 ms より古い record を捨てる
+    assert_eq!(
+        records.push(record(4, 400), Some(150), 10_000),
+        vec![record(3, 300), record(4, 400)],
+        "accessibleWindowTime の窓の外の record を含めないこと"
+    );
+
+    // accessibleWindowTime が無い場合は media_cache の保持窓 (cache_duration_ms) で刈る
+    let mut cache_only = SapTimelineRecords::new();
+    for group_id in 0..4 {
+        let _ = cache_only.push(
+            record(
+                group_id,
+                i64::try_from(group_id).expect("Group ID が i64 に収まること") * 100,
+            ),
+            None,
+            10_000,
+        );
+    }
+    assert_eq!(
+        cache_only.push(record(4, 400), None, 150),
+        vec![record(3, 300), record(4, 400)],
+        "accessibleWindowTime が無いときは media_cache の保持窓で刈ること"
+    );
+
+    // 両方あるときは小さい方の窓を使う
+    let mut both = SapTimelineRecords::new();
+    for group_id in 0..4 {
+        let _ = both.push(
+            record(
+                group_id,
+                i64::try_from(group_id).expect("Group ID が i64 に収まること") * 100,
+            ),
+            Some(50),
+            1_000,
+        );
+    }
+    assert_eq!(
+        both.push(record(4, 400), Some(50), 1_000),
+        vec![record(4, 400)],
+        "accessibleWindowTime と media_cache の保持窓の小さい方で刈ること"
     );
 }
 

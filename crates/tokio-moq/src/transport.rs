@@ -19,8 +19,7 @@ use tokio::sync::watch;
 use crate::error::TransportError;
 use crate::webtransport::{MoqtCloseCode, WtSessionState, moqt_close_code, wait_until_terminated};
 use crate::webtransport_h2::{WtH2RecvStream, WtH2SendStream, WtH2Session};
-// WebTransport over HTTP/3 は tobi-quic を使うため、tobi-quic 非対応の Windows では
-// webtransport_h3 をコンパイルしない。それに合わせて以下の WtH3 variant も Windows では持たない。
+// WebTransport over HTTP/3 のストリーム型 (全プラットフォームでコンパイルする)。
 use crate::webtransport_h3::{WtRecvStream, WtSendStream, WtSession};
 
 /// 受信ストリームから取り出した 1 要素
@@ -698,6 +697,80 @@ impl StreamHandle {
         }
     }
 
+    /// 送信可能な最大 datagram サイズ (MOQT メッセージ全体の長さ) を返す
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.2: 「The application MUST be provided with the
+    /// maximum datagram size that it can send.」トランスポートごとに下位のフレーミングで
+    /// 送れる上限を返す。DATAGRAM が使えない場合やセッションが送信できない状態の場合は
+    /// `None` を返す。
+    pub async fn max_datagram_size(&self) -> Option<usize> {
+        match self {
+            StreamHandle::Quic(handle) => handle.max_datagram_size().await,
+            StreamHandle::WtH3(session) => {
+                let session = session.lock().await;
+                session.max_datagram_size().await
+            }
+            StreamHandle::WtH2(session) => {
+                let session = session.lock().await;
+                session.max_datagram_size().await
+            }
+            StreamHandle::Qmux(handle) => handle.max_datagram_size(),
+        }
+    }
+
+    /// TLS keying material exporter で WebTransport セッション用の鍵素材を導出する
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.1: 「export keying material  Derive a TLS
+    /// keying material exporter (Section 7.5 of [RFC8446]) to provide keying material
+    /// specific to the WebTransport session.」
+    ///
+    /// label と context はそれぞれ 255 バイト以下、output は 0 バイトより長い必要がある。
+    /// 対応するトランスポートは WebTransport over HTTP/2 だけである。
+    /// - WebTransport over HTTP/2: CONNECT stream ID を Session ID として
+    ///   draft-ietf-webtrans-http2-16 §5.3 のコンテキストを組み立て、TLS exporter を実行する
+    /// - WebTransport over HTTP/3: tobi-quic が TLS exporter を公開していないため
+    ///   `Unsupported` を返す
+    /// - native QUIC / QMux: WebTransport セッションではないため `Unsupported` を返す
+    pub async fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        output: &mut [u8],
+    ) -> Result<(), TransportError> {
+        if label.len() > 255 {
+            return Err(TransportError::InvalidState(format!(
+                "WebTransport exporter label length {} exceeds 255 bytes",
+                label.len()
+            )));
+        }
+        if context.len() > 255 {
+            return Err(TransportError::InvalidState(format!(
+                "WebTransport exporter context length {} exceeds 255 bytes",
+                context.len()
+            )));
+        }
+        if output.is_empty() {
+            return Err(TransportError::InvalidState(
+                "WebTransport exporter output length must not be zero".to_string(),
+            ));
+        }
+        match self {
+            StreamHandle::Quic(_) => Err(TransportError::Unsupported(
+                "TLS keying material exporter is only defined for WebTransport sessions; native QUIC is not a WebTransport session".to_string(),
+            )),
+            StreamHandle::WtH3(_) => Err(TransportError::Unsupported(
+                "WebTransport over HTTP/3 exporter is unavailable: tobi-quic does not expose a TLS keying material exporter; an upstream tobi-quic API such as Connection::export_keying_material is required".to_string(),
+            )),
+            StreamHandle::WtH2(session) => {
+                let session = session.lock().await;
+                session.export_keying_material(label, context, output).await
+            }
+            StreamHandle::Qmux(_) => Err(TransportError::Unsupported(
+                "TLS keying material exporter is only defined for WebTransport sessions; QMux is not a WebTransport session".to_string(),
+            )),
+        }
+    }
+
     /// datagram を受信する (subscriber 側で使用)
     ///
     /// QUIC では接続の DATAGRAM 受信キューから、WebTransport では
@@ -1091,5 +1164,78 @@ mod tests {
             data.capacity() >= data.len() && data.capacity() <= original_capacity,
             "余剰容量を元の容量より大きくしないこと"
         );
+    }
+
+    /// native QUIC は WebTransport セッションではないため exporter は Unsupported になること
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.1 の「export keying material」は WebTransport
+    /// セッションの操作であり、native QUIC には定義されない。255 バイトを超える
+    /// label / context と空の出力は transport 種別より先に InvalidState で拒否する。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_quic_export_keying_material_is_unsupported() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+                .expect("自己署名証明書を生成できること");
+            let tls = crate::quic::ServerTls {
+                cert_der: certified.cert.der().to_vec(),
+                key_der: certified.signing_key.serialize_der(),
+                alpn: vec![crate::MOQT_PROTOCOL.as_bytes().to_vec()],
+            };
+            let mut server = crate::quic::start_server(
+                tls,
+                "127.0.0.1:0"
+                    .parse()
+                    .expect("ループバックアドレスのリテラルを解析できること"),
+            )
+            .await
+            .expect("QUIC サーバーを起動できること");
+            let addr = server.local_addr();
+            let options = crate::multipath::MultipathOptions::default();
+            let (client, accepted) = tokio::join!(
+                crate::quic::connect(addr, "localhost", None, true, &options),
+                server.accept(),
+            );
+            let (client, _stop_sending_rx) = client.expect("クライアントが接続できること");
+            let _accepted = accepted.expect("サーバーが接続を受理できること");
+            let (connection, _acceptor) = client.split();
+            let handle = StreamHandle::Quic(connection);
+
+            let mut output = [0u8; 16];
+            let error = handle
+                .export_keying_material(&[0u8; 256], b"context", &mut output)
+                .await
+                .expect_err("256 バイトの label は拒否されること");
+            assert!(
+                matches!(error, TransportError::InvalidState(_)),
+                "label 長超過は InvalidState になること: {error:?}"
+            );
+            let error = handle
+                .export_keying_material(b"label", &[0u8; 256], &mut output)
+                .await
+                .expect_err("256 バイトの context は拒否されること");
+            assert!(
+                matches!(error, TransportError::InvalidState(_)),
+                "context 長超過は InvalidState になること: {error:?}"
+            );
+            let error = handle
+                .export_keying_material(b"label", b"context", &mut [])
+                .await
+                .expect_err("空の出力は拒否されること");
+            assert!(
+                matches!(error, TransportError::InvalidState(_)),
+                "空の出力は InvalidState になること: {error:?}"
+            );
+
+            let error = handle
+                .export_keying_material(b"label", b"context", &mut output)
+                .await
+                .expect_err("native QUIC では Unsupported になること");
+            assert!(
+                matches!(error, TransportError::Unsupported(_)),
+                "Unsupported として返ること: {error:?}"
+            );
+        })
+        .await
+        .expect("native QUIC の Unsupported 確認が制限時間内に完了すること");
     }
 }

@@ -567,13 +567,12 @@ fn side_session_url_key_hides_query_tokens() {
         key.starts_with("moqt://relay.example:443/live?q="),
         "path は `?` より前を使うこと: {key}"
     );
-    // 空の query と query 無しは別の接続先として扱う
-    let empty_query =
-        parse_url("moqt://relay.example:443/live?").expect("空 query の URL をパースできること");
-    assert_ne!(
-        side_session_url_key(&empty_query),
-        side_session_url_key(&no_query),
-        "空の query と query 無しを区別すること"
+    // draft-ietf-moq-msf-02 §11.1 (URL construction and interpretation): "If the query is
+    // absent, the ? separator MUST be omitted." 空の query (`?` の直後が空) は URL として
+    // 不正であり、parse_url が InvalidPath で拒否する。
+    assert!(
+        parse_url("moqt://relay.example:443/live?").is_err(),
+        "空の query の URL を拒否すること"
     );
 }
 
@@ -9880,6 +9879,20 @@ mod sap_timeline_tests {
         track
     }
 
+    /// MSF_COMPRESSION Object Property だけを持つ Object Properties を encode する
+    fn object_properties_with_compression(value: u64) -> Vec<u8> {
+        let mut properties = shiguredo_moqt::object_properties::ObjectProperties::new();
+        properties.push(shiguredo_moqt::object_properties::ObjectProperty {
+            prop_type: shiguredo_moqt::track_properties::PROP_MSF_COMPRESSION,
+            value: shiguredo_moqt::object_properties::ObjectPropertyValue::VarInt(value),
+        });
+        let mut bytes = Vec::new();
+        properties
+            .encode(&mut bytes)
+            .expect("テスト用の Object Properties を encode できること");
+        bytes
+    }
+
     /// 選択した映像 track に対応する SAP Type timeline track を選ぶこと
     #[test]
     fn selects_the_sap_timeline_for_the_selected_video() {
@@ -9965,6 +9978,7 @@ mod sap_timeline_tests {
                         object_id: 0,
                     },
                     independent,
+                    None,
                 )
                 .expect("独立 timeline を適用できること"),
             CmsfSapTypeTimelineOutcome::Replaced,
@@ -9986,6 +10000,7 @@ mod sap_timeline_tests {
                         object_id: 1,
                     },
                     incremental,
+                    None,
                 )
                 .expect("incremental update を適用できること"),
             CmsfSapTypeTimelineOutcome::IncrementalApplied,
@@ -10012,6 +10027,7 @@ mod sap_timeline_tests {
                     object_id: 0,
                 },
                 independent,
+                None,
             )
             .expect("独立 timeline を適用できること");
         let records = state.records().to_vec();
@@ -10024,6 +10040,7 @@ mod sap_timeline_tests {
                         object_id: 0,
                     },
                     independent,
+                    None,
                 ),
                 Ok(CmsfSapTypeTimelineOutcome::Ignored(_))
             ),
@@ -10037,6 +10054,7 @@ mod sap_timeline_tests {
                         object_id: 0,
                     },
                     independent,
+                    None,
                 ),
                 Ok(CmsfSapTypeTimelineOutcome::Ignored(_))
             ),
@@ -10056,6 +10074,7 @@ mod sap_timeline_tests {
                         object_id: 0,
                     },
                     b"not json",
+                    None,
                 )
                 .is_err(),
             "JSON として不正な payload はエラーにすること"
@@ -10068,6 +10087,7 @@ mod sap_timeline_tests {
                         object_id: 0,
                     },
                     br#"[{"L":[0,0],"data":[9,0]}]"#,
+                    None,
                 )
                 .is_err(),
             "SAP type が範囲外の record はエラーにすること"
@@ -10085,6 +10105,7 @@ mod sap_timeline_tests {
                     object_id: 0,
                 },
                 br#"[{"L":[5,0],"data":[1,5000]}]"#,
+                None,
             )
             .expect("新しい Group の独立 timeline を適用できること");
         assert_eq!(
@@ -10113,6 +10134,7 @@ mod sap_timeline_tests {
                         object_id: 0,
                     },
                     &compressed,
+                    None,
                 )
                 .expect("gzip の timeline を適用できること"),
             CmsfSapTypeTimelineOutcome::Replaced
@@ -10126,6 +10148,7 @@ mod sap_timeline_tests {
                         object_id: 1,
                     },
                     &compressed,
+                    None,
                 )
                 .is_err(),
             "MSF_COMPRESSION が無い場合は gzip の payload を受理しないこと"
@@ -10135,6 +10158,100 @@ mod sap_timeline_tests {
             1,
             "失敗した適用は record を変更しないこと"
         );
+    }
+
+    /// MSF_COMPRESSION Object Property に従って payload を decode すること
+    ///
+    /// draft-ietf-moq-msf-02 §12.1.2 (MSF_COMPRESSION Object Property): Track Property が
+    /// 無く、Object Property だけで gzip が指定された Object を処理できること。
+    #[test]
+    fn decodes_sap_timeline_payload_with_object_property_compression() {
+        let timeline = MsfEventTimeline::decode(br#"[{"L":[0,0],"data":[1,0]}]"#)
+            .expect("テスト用の SAP timeline を decode できること");
+        let compressed =
+            encode_event_timeline(&timeline, MsfCompression::Gzip).expect("gzip にできること");
+        let properties = object_properties_with_compression(MsfCompression::Gzip.value());
+        let mut state = SapTimelineState::new();
+        assert_eq!(
+            state
+                .apply_object(
+                    Location {
+                        group_id: 10,
+                        object_id: 0,
+                    },
+                    &compressed,
+                    Some(&properties),
+                )
+                .expect("Object Property の gzip 指定で timeline を適用できること"),
+            CmsfSapTypeTimelineOutcome::Replaced
+        );
+        assert_eq!(state.records().len(), 1);
+    }
+
+    /// Track と Object の両方に MSF_COMPRESSION がある場合は MalformedTrack にすること
+    ///
+    /// draft-ietf-moq-msf-02 §12.1 (Compression Signaling) の MUST NOT。
+    #[test]
+    fn rejects_sap_timeline_with_track_and_object_compression() {
+        let timeline = MsfEventTimeline::decode(br#"[{"L":[0,0],"data":[1,0]}]"#)
+            .expect("テスト用の SAP timeline を decode できること");
+        let compressed =
+            encode_event_timeline(&timeline, MsfCompression::Gzip).expect("gzip にできること");
+        let properties = object_properties_with_compression(MsfCompression::Gzip.value());
+        let mut state = SapTimelineState::new();
+        state.set_compression(Some(MsfCompression::Gzip));
+        let error = state
+            .apply_object(
+                Location {
+                    group_id: 10,
+                    object_id: 0,
+                },
+                &compressed,
+                Some(&properties),
+            )
+            .expect_err("Track と Object の併用は拒否すること");
+        assert!(
+            matches!(
+                error,
+                Error::Transport(TransportErrorKind::Moqt(MessageError::MalformedTrack(_)))
+            ),
+            "MalformedTrack として返すこと: {error:?}"
+        );
+        assert!(state.records().is_empty());
+    }
+
+    /// 未サポートの MSF_COMPRESSION Object Property は payload を処理しないこと
+    ///
+    /// draft-ietf-moq-msf-02 §12.1.2: 未サポートの値を持つ Object の payload を処理しては
+    /// ならない。
+    #[test]
+    fn rejects_sap_timeline_with_unsupported_object_property_compression() {
+        let timeline = MsfEventTimeline::decode(br#"[{"L":[0,0],"data":[1,0]}]"#)
+            .expect("テスト用の SAP timeline を decode できること");
+        let payload = encode_event_timeline(&timeline, MsfCompression::None)
+            .expect("非圧縮の timeline を作れること");
+        let properties = object_properties_with_compression(2);
+        let mut state = SapTimelineState::new();
+        let error = state
+            .apply_object(
+                Location {
+                    group_id: 10,
+                    object_id: 0,
+                },
+                &payload,
+                Some(&properties),
+            )
+            .expect_err("未サポート値は拒否すること");
+        assert!(
+            matches!(
+                error,
+                Error::Transport(TransportErrorKind::Moqt(
+                    MessageError::UnsupportedCompression(2)
+                ))
+            ),
+            "UnsupportedCompression(2) として返すこと: {error:?}"
+        );
+        assert!(state.records().is_empty());
     }
 }
 

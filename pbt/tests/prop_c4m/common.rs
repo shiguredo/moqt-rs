@@ -4,7 +4,7 @@ use pbt::common::sample_bytes;
 use shiguredo_moqt::c4m::cat::CatReplay;
 use shiguredo_moqt::c4m::{CatDpop, Match, MoqtAction, MoqtClaim, MoqtScope, NamespaceMatch};
 
-/// 仕様 (draft-ietf-moq-c4m-01 §2.1) のマッチ規則をそのまま実装したモデル
+/// 仕様 (draft-ietf-moq-c4m-02 §2.1) のマッチ規則をそのまま実装したモデル
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelMatch {
     /// 完全一致

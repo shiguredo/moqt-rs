@@ -262,8 +262,15 @@ pub struct Header {
     /// 鍵識別子 (`kid`)
     pub key_id: Option<KeyId>,
     /// 完全な COSE オブジェクトのコンテンツタイプ (`typ`、ラベル 16)
+    ///
+    /// RFC 9596 §2 は値の構文を `content type` と同じにし、RFC 9052 §3.1 Table 3 は
+    /// `content type` の値型を `tstr / uint` と定める。decode / encode の両方で
+    /// `tstr` と `uint` 以外の値は拒否する。
     pub typ: Option<Value>,
     /// ペイロードのコンテンツタイプ (`content type`、ラベル 3)
+    ///
+    /// RFC 9052 §3.1 Table 3 は値型を `tstr / uint` と定める。decode / encode の
+    /// 両方で `tstr` と `uint` 以外の値は拒否する。
     pub content_type: Option<Value>,
     /// 鍵確認用の CWT Claims Set (`kccs`、ラベル 14、RFC 9528 §3.5.3.1)
     ///
@@ -312,6 +319,20 @@ fn header_label(key: &Value) -> Result<HeaderLabel, CoseError> {
     match key {
         Value::TextString(text) => Ok(HeaderLabel::Text(text.clone())),
         _ => Ok(HeaderLabel::Other(cbor::encode(key)?)),
+    }
+}
+
+/// COSE ヘッダの `typ` / `content type` の値型を検証する
+///
+/// RFC 9052 §3.1 Table 3 は `content type` (ラベル 3) の値型を `tstr / uint` と
+/// 定める。RFC 9596 §2 は `typ` (ラベル 16) の構文を `content type` と同じに
+/// する。そのため、テキスト文字列と符号なし整数以外の値は受理しない。
+/// この規則は将来の仕様改訂で変わる可能性がある。
+fn validate_header_value_type(name: &'static str, value: &Value) -> Result<(), CoseError> {
+    if matches!(value, Value::TextString(_) | Value::Unsigned(_)) {
+        Ok(())
+    } else {
+        Err(CoseError::UnexpectedType(name))
     }
 }
 
@@ -444,6 +465,7 @@ impl Header {
                     if bucket == HeaderBucket::Unprotected {
                         return Err(CoseError::UnprotectedTypeHeader);
                     }
+                    validate_header_value_type("typ", entry)?;
                     header.typ = Some(entry.clone());
                 }
                 Some(HEADER_KCCS) => {
@@ -455,7 +477,10 @@ impl Header {
                     }
                     header.kccs = Some(entry.clone());
                 }
-                Some(HEADER_CONTENT_TYPE) => header.content_type = Some(entry.clone()),
+                Some(HEADER_CONTENT_TYPE) => {
+                    validate_header_value_type("content type", entry)?;
+                    header.content_type = Some(entry.clone());
+                }
                 _ => header.raw.push((key.clone(), entry.clone())),
             }
         }
@@ -477,15 +502,27 @@ impl Header {
             entries.push((Value::integer(HEADER_KEY_ID), value));
         }
         if let Some(typ) = &self.typ {
+            validate_header_value_type("typ", typ)?;
             entries.push((Value::integer(HEADER_TYPE), typ.clone()));
         }
         if let Some(content_type) = &self.content_type {
+            validate_header_value_type("content type", content_type)?;
             entries.push((Value::integer(HEADER_CONTENT_TYPE), content_type.clone()));
         }
         if let Some(kccs) = &self.kccs {
             entries.push((Value::integer(HEADER_KCCS), kccs.clone()));
         }
         entries.extend(self.raw.iter().cloned());
+        // `raw` に `typ` / `content type` のラベルを置いた場合も、decode と同じ
+        // 値型の規則を encode で適用する。型付きフィールドと `raw` の両方に同じ
+        // ラベルがある場合は、この後の CBOR エンコードで重複キーとして拒否される。
+        for (key, value) in &entries {
+            match key.as_int() {
+                Some(HEADER_TYPE) => validate_header_value_type("typ", value)?,
+                Some(HEADER_CONTENT_TYPE) => validate_header_value_type("content type", value)?,
+                _ => {}
+            }
+        }
         // decode と同じく、crit を含めたヘッダパラメータの数に上限を設ける
         let critical_count = if self.critical.is_empty() { 0 } else { 1 };
         if entries.len() + critical_count > MAX_HEADER_PARAMETERS {

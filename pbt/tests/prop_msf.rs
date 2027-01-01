@@ -8,7 +8,7 @@ use shiguredo_moqt::msf::{
     MsfEventTimeline, MsfEventTimelineEntry, MsfInitData, MsfInitDataKind, MsfMediaTimeline,
     MsfMediaTimelineEntry, MsfPackaging, MsfRemoveTrack, MsfTemplate, MsfTrack, StreamMapping,
     decode_event_timeline, decode_media_timeline, encode_event_timeline, encode_media_timeline,
-    parse_catalog_namespace, serialize_catalog_namespace,
+    is_audio_codec, is_video_codec, parse_catalog_namespace, serialize_catalog_namespace,
 };
 
 // ─── 生成ヘルパー ─────────────────────────────────────────────────────────────
@@ -297,13 +297,56 @@ fn sample_track(ctx: &mut noprop::TestCaseContext) -> MsfTrack {
     if t.role.is_some() && t.codec.is_none() {
         t.codec = Some("custom-codec".to_string());
     }
-    if t.codec.is_some() || t.role.is_some() {
+    // draft-ietf-moq-msf-02 §5.2.21 (Framerate) / §5.2.25 (Maximum GOP Duration) /
+    // §5.2.27 / §5.2.28 (Width / Height) / §5.2.31 / §5.2.32 (Display width / Display height):
+    // 適用外の track に含めない SHOULD NOT。生成器は audio-only の track と media 以外の
+    // packaging の track に framerate / maxGopDuration を付けない。
+    let role_audio = matches!(t.role.as_deref(), Some("audio" | "audiodescription"));
+    let role_video = matches!(t.role.as_deref(), Some("video" | "signlanguage"));
+    let codec_audio = t.codec.as_deref().is_some_and(is_audio_codec);
+    let codec_video = t.codec.as_deref().is_some_and(is_video_codec);
+    let mime_audio = t
+        .mime_type
+        .as_deref()
+        .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("audio/"));
+    let mime_video = t
+        .mime_type
+        .as_deref()
+        .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("video/"));
+    let require_audio = role_audio || codec_audio || mime_audio;
+    let require_video = role_video || codec_video || mime_video;
+    let audio_only = require_audio && !require_video;
+    let video_only = require_video && !require_audio;
+    let non_media_packaging = matches!(
+        packaging,
+        MsfPackaging::MediaTimeline
+            | MsfPackaging::EventTimeline
+            | MsfPackaging::MoqLog
+            | MsfPackaging::MoqMetrics
+            | MsfPackaging::Catalog
+    );
+    let media_fields = t.codec.is_some() || t.role.is_some();
+    if media_fields {
         t.bitrate = Some(u64::from(noprop::sample_u32(ctx)).max(1));
-        t.samplerate = Some(u64::from(noprop::sample_u32(ctx)).max(1));
-        t.channel_config = Some("2".to_string());
+        // draft-ietf-moq-msf-02 §5.2.4.1 (Required fields per packaging and track type):
+        // "Fields with no meaning for a given pair SHOULD NOT be included" と、同 §5.2.29
+        // (Audio sample rate) / §5.2.30 (Channel configuration) の音声 codec の track への
+        // MUST。video-only の track と media 以外の packaging の track には音声向けの
+        // フィールドを付けない。ただし音声 codec / role / mimeType を持つ track は MUST が
+        // SHOULD NOT より優先するため付け、種別を判定できない media track にも付ける。
+        let audio_fields_applicable = require_audio || (!video_only && !non_media_packaging);
+        if audio_fields_applicable {
+            t.samplerate = Some(u64::from(noprop::sample_u32(ctx)).max(1));
+            t.channel_config = Some("2".to_string());
+        }
     }
-    if matches!(t.role.as_deref(), Some("video" | "signlanguage")) {
+    if audio_only || non_media_packaging {
+        t.max_gop_duration = None;
+    }
+    if role_video && !non_media_packaging {
         t.framerate = Some(30.0);
+    } else {
+        t.framerate = None;
     }
     // draft-ietf-moq-cmsf-02 §3.7.5.1 (Inband event messages): cmaf の track だけで生成する
     if matches!(packaging, MsfPackaging::Cmaf) {
@@ -413,7 +456,12 @@ fn sample_content_protection(
     } else {
         None
     };
-    let pssh = if noprop::sample_bool(ctx) {
+    // draft-ietf-moq-cmsf-02 §5.2.1.4.5 (PSSH): "This field SHOULD be present for DRM systems
+    // that require PSSH data (e.g., Widevine, PlayReady)." 生成器は Widevine と PlayReady に
+    // pssh を必須とし、他の DRM システムは pssh の有無を混ぜる。
+    let pssh_required = system_id == "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
+        || system_id == "9a04f079-9840-4286-ab92-e65be0885f95";
+    let pssh = if pssh_required || noprop::sample_bool(ctx) {
         Some("AAEC".to_string())
     } else {
         None
@@ -746,9 +794,18 @@ fn sample_media_timeline_entry(ctx: &mut noprop::TestCaseContext) -> MsfMediaTim
     }
 }
 
-/// MsfEventIndex を生成する
-fn sample_event_index(ctx: &mut noprop::TestCaseContext) -> MsfEventIndex {
-    match noprop::sample_weighted_index(ctx, &[1, 1, 1]) {
+/// MsfEventIndex の種別 (0 = Location, 1 = WallclockMs, 2 = MediaPtsMs) を生成する
+///
+/// draft-ietf-moq-msf-02 §8.2 (Event Timeline data format): "Event timelines SHOULD use the
+/// same index reference type for each record." 1 つの timeline の全 record で同じ種別を使う。
+fn sample_event_index_kind(ctx: &mut noprop::TestCaseContext) -> u8 {
+    let kind = noprop::sample_usize_in(ctx, 0..=2);
+    u8::try_from(kind).expect("0..=2 は u8 に収まる")
+}
+
+/// 指定した種別の MsfEventIndex を生成する
+fn sample_event_index(ctx: &mut noprop::TestCaseContext, kind: u8) -> MsfEventIndex {
+    match kind {
         0 => MsfEventIndex::Location(
             noprop::sample_u32(ctx) as u64,
             noprop::sample_u32(ctx) as u64,
@@ -758,11 +815,14 @@ fn sample_event_index(ctx: &mut noprop::TestCaseContext) -> MsfEventIndex {
     }
 }
 
-/// MsfEventTimelineEntry を生成する
+/// 指定した index 種別の MsfEventTimelineEntry を生成する
 ///
 /// draft-ietf-moq-msf-02 §8.2 (Event Timeline data format): data は任意の JSON 値。
-fn sample_event_timeline_entry(ctx: &mut noprop::TestCaseContext) -> MsfEventTimelineEntry {
-    let index = sample_event_index(ctx);
+fn sample_event_timeline_entry(
+    ctx: &mut noprop::TestCaseContext,
+    index_kind: u8,
+) -> MsfEventTimelineEntry {
+    let index = sample_event_index(ctx, index_kind);
     let data_raw = match noprop::sample_usize_in(ctx, 0..=5) {
         0 => {
             let v = noprop::sample_u32(ctx);
@@ -1019,6 +1079,62 @@ fn normalize_cmaf_stream_mapping(tracks: &mut [MsfTrack], publish_tracks: &mut [
     }
 }
 
+/// 同じ altGroup の track が参照する contentProtection の scheme を揃える
+///
+/// draft-ietf-moq-cmsf-02 §5.2.1.3 (Scheme): "All tracks of a switching set MUST use
+/// the same scheme." PBT の生成器は track ごとに独立して refID を選ぶため、カタログ全体が
+/// できた後に altGroup ごとに最初の scheme へ揃える。scheme が合わない refID は外し、
+/// 1 つも残らなければ保護されていない track として contentProtectionRefIDs を None にする。
+fn normalize_alt_group_content_protection_scheme(
+    tracks: &mut [MsfTrack],
+    publish_tracks: &mut [MsfTrack],
+    entries: &[CmsfContentProtection],
+) {
+    let mut group_scheme: std::collections::HashMap<u64, CmsfScheme> =
+        std::collections::HashMap::new();
+    for track in tracks.iter().chain(publish_tracks.iter()) {
+        let Some(group) = track.alt_group else {
+            continue;
+        };
+        let Some(ref ids) = track.content_protection_ref_ids else {
+            continue;
+        };
+        for id in ids {
+            if let Some(entry) = entries
+                .iter()
+                .find(|entry| entry.ref_id.as_str() == id.as_str())
+            {
+                group_scheme.entry(group).or_insert(entry.scheme);
+            }
+        }
+    }
+    for track in tracks.iter_mut().chain(publish_tracks.iter_mut()) {
+        let Some(group) = track.alt_group else {
+            continue;
+        };
+        let Some(scheme) = group_scheme.get(&group).copied() else {
+            continue;
+        };
+        let Some(ref ids) = track.content_protection_ref_ids else {
+            continue;
+        };
+        let filtered: Vec<String> = ids
+            .iter()
+            .filter(|id| {
+                entries
+                    .iter()
+                    .any(|entry| entry.ref_id.as_str() == id.as_str() && entry.scheme == scheme)
+            })
+            .cloned()
+            .collect();
+        track.content_protection_ref_ids = if filtered.is_empty() {
+            None
+        } else {
+            Some(filtered)
+        };
+    }
+}
+
 /// グループの宣言値が異なるカタログを JSON で組み立てる
 fn conflicting_group_catalog_json(group_field: &str, buffers_form: bool, publish: bool) -> Vec<u8> {
     let value_a = if buffers_form {
@@ -1217,6 +1333,13 @@ fn full_catalog_roundtrip() -> noprop::TestResult {
             &mut publish_tracks,
             &content_protections,
             ctx,
+        );
+        // draft-ietf-moq-cmsf-02 §5.2.1.3 (Scheme): altGroup が同じ track 群は同じ
+        // content protection scheme を使わなければならない。
+        normalize_alt_group_content_protection_scheme(
+            &mut unique_tracks,
+            &mut publish_tracks,
+            &content_protections,
         );
         if unique_tracks
             .iter()
@@ -1449,8 +1572,9 @@ fn event_timeline_roundtrip() -> noprop::TestResult {
     let mut runner = test_runner()?;
     runner.run(256, |ctx| {
         let entry_count = noprop::sample_usize_in(ctx, 0..=20);
+        let index_kind = sample_event_index_kind(ctx);
         let entries = (0..entry_count)
-            .map(|_| sample_event_timeline_entry(ctx))
+            .map(|_| sample_event_timeline_entry(ctx, index_kind))
             .collect();
         let tl = MsfEventTimeline(entries);
         let encoded = tl.encode().expect("テストフィクスチャの前提条件を満たす");
@@ -1493,8 +1617,9 @@ fn event_timeline_gzip_roundtrip() -> noprop::TestResult {
     let mut runner = test_runner()?;
     runner.run(256, |ctx| {
         let entry_count = noprop::sample_usize_in(ctx, 0..=20);
+        let index_kind = sample_event_index_kind(ctx);
         let entries = (0..entry_count)
-            .map(|_| sample_event_timeline_entry(ctx))
+            .map(|_| sample_event_timeline_entry(ctx, index_kind))
             .collect();
         let tl = MsfEventTimeline(entries);
         let encoded = encode_event_timeline(&tl, MsfCompression::Gzip)

@@ -6,7 +6,9 @@ use shiguredo_moqt::msf::catalog_builder::{
     VideoTrackParams, build_catalog_json_with_event_timelines,
     build_catalog_json_with_event_timelines_and_emsg,
 };
-use shiguredo_moqt::msf::{CmsfSapTypeTimeline, CmsfSapTypeTimelineOutcome};
+use shiguredo_moqt::msf::{
+    CmsfSapTypeTimeline, CmsfSapTypeTimelineOutcome, validate_event_timeline_depends_for_track,
+};
 
 #[test]
 fn empty() {
@@ -386,25 +388,174 @@ fn event_timeline_depends_validation_requires_media_timeline_dependency() {
     );
 }
 
+/// Event Timeline の depends を track 単位で検証すること
+///
+/// draft-ietf-moq-msf-02 §8.3 (Event Timeline Catalog requirements): "If an Event Timeline
+/// track has an index reference which refers to one or more Media Timeline tracks, then those
+/// Media Timeline tracks MUST be listed in a 'depends' Section 5.2.15 field within the Event
+/// Timeline track definition." catalog 全体の検証では depends を持たない track の payload が
+/// 通ってしまうため、指定した track の depends を検証する。
+#[test]
+fn event_timeline_depends_for_track_checks_the_given_track() {
+    let mut catalog = MsfCatalog::new();
+    let media = MsfTrack::new("media".to_string(), MsfPackaging::MediaTimeline, true);
+    let mut with_depends = MsfTrack::new("event-a".to_string(), MsfPackaging::EventTimeline, true);
+    with_depends.event_type = Some("com.example.cue".to_string());
+    with_depends.depends = vec![MsfDependency::TrackName("media".to_string())];
+    let mut without_depends =
+        MsfTrack::new("event-b".to_string(), MsfPackaging::EventTimeline, true);
+    without_depends.event_type = Some("com.example.cue".to_string());
+    catalog.tracks.push(media);
+    catalog.tracks.push(with_depends);
+    catalog.tracks.push(without_depends);
+
+    let media_pts = MsfEventTimeline(vec![MsfEventTimelineEntry {
+        index: MsfEventIndex::MediaPtsMs(1),
+        data_raw: b"{}".to_vec(),
+    }]);
+
+    // depends に media timeline track を列挙した track は受理する
+    assert!(
+        validate_event_timeline_depends_for_track(&catalog, &catalog.tracks[1], &media_pts).is_ok(),
+        "media timeline を depends に持つ track は M index の payload を受理すること"
+    );
+    // もう一方の track は depends を持たないため、同じ payload でも拒否する
+    let error = validate_event_timeline_depends_for_track(&catalog, &catalog.tracks[2], &media_pts)
+        .expect_err("depends を持たない track は M index の payload を拒否すること");
+    assert!(
+        matches!(&error, MessageError::InvalidCatalog(message) if message.contains("MUST depend on a media timeline track")),
+        "depends 不足の InvalidCatalog であること: {error:?}"
+    );
+
+    // T (wallclock) と L (Location) index は Media Timeline track を参照しないため、depends が
+    // 無い track でも受理する
+    for index in [MsfEventIndex::WallclockMs(1), MsfEventIndex::Location(0, 0)] {
+        let timeline = MsfEventTimeline(vec![MsfEventTimelineEntry {
+            index,
+            data_raw: b"{}".to_vec(),
+        }]);
+        assert!(
+            validate_event_timeline_depends_for_track(&catalog, &catalog.tracks[2], &timeline)
+                .is_ok(),
+            "T / L index の payload は depends を要求しないこと"
+        );
+    }
+
+    // eventtimeline でない track は M index の payload を扱えないため拒否する
+    let error = validate_event_timeline_depends_for_track(&catalog, &catalog.tracks[0], &media_pts)
+        .expect_err("eventtimeline でない track は M index で拒否されること");
+    assert!(
+        matches!(&error, MessageError::InvalidCatalog(message) if message.contains("MUST have packaging 'eventtimeline'")),
+        "eventtimeline 以外を示す InvalidCatalog であること: {error:?}"
+    );
+
+    // renderGroup 参照でも media timeline track を depends にできる
+    let mut media_with_group =
+        MsfTrack::new("media-g".to_string(), MsfPackaging::MediaTimeline, true);
+    media_with_group.render_group = Some(7);
+    let mut by_group = MsfTrack::new("event-c".to_string(), MsfPackaging::EventTimeline, true);
+    by_group.event_type = Some("com.example.cue".to_string());
+    by_group.depends = vec![MsfDependency::RenderGroup(7)];
+    catalog.tracks.push(media_with_group);
+    catalog.tracks.push(by_group);
+    assert!(
+        validate_event_timeline_depends_for_track(&catalog, &catalog.tracks[4], &media_pts).is_ok(),
+        "renderGroup で media timeline track を参照する track は受理すること"
+    );
+
+    // media timeline 以外の track 名を depends にしても満たさない
+    let mut by_other_name = MsfTrack::new("event-d".to_string(), MsfPackaging::EventTimeline, true);
+    by_other_name.event_type = Some("com.example.cue".to_string());
+    by_other_name.depends = vec![MsfDependency::TrackName("event-a".to_string())];
+    catalog.tracks.push(by_other_name);
+    assert!(
+        matches!(
+            validate_event_timeline_depends_for_track(&catalog, &catalog.tracks[5], &media_pts),
+            Err(MessageError::InvalidCatalog(_))
+        ),
+        "media timeline 以外の track 名への depends は満たさないこと"
+    );
+}
+
 /// v02 の大文字 index key と任意 JSON 値の data が往復すること
 #[test]
 fn v02_index_keys_and_any_data_roundtrip() {
-    let json = br#"[{"T":1000,"data":{"status":"ok"}},{"L":[0,0],"data":"text"},{"M":2000,"data":[1,2,3]}]"#;
-    let timeline = MsfEventTimeline::decode(json).expect("v02 の index key を受理すること");
-    assert_eq!(timeline.0[0].index, MsfEventIndex::WallclockMs(1000));
-    assert_eq!(timeline.0[1].index, MsfEventIndex::Location(0, 0));
-    assert_eq!(timeline.0[2].index, MsfEventIndex::MediaPtsMs(2000));
+    // draft-ietf-moq-msf-02 §8.2 (Event Timeline data format): index reference type は
+    // T / L / M の 3 種で、1 つの timeline の全 record が同じ種別を使う (SHOULD)。
+    for (json, expected_index, expected_key) in [
+        (
+            br#"[{"T":1000,"data":{"status":"ok"}}]"#.as_slice(),
+            MsfEventIndex::WallclockMs(1000),
+            "\"T\":1000",
+        ),
+        (
+            br#"[{"L":[0,0],"data":"text"}]"#.as_slice(),
+            MsfEventIndex::Location(0, 0),
+            "\"L\":[0,0]",
+        ),
+        (
+            br#"[{"M":2000,"data":[1,2,3]}]"#.as_slice(),
+            MsfEventIndex::MediaPtsMs(2000),
+            "\"M\":2000",
+        ),
+    ] {
+        let timeline = MsfEventTimeline::decode(json).expect("v02 の index key を受理すること");
+        assert_eq!(timeline.0[0].index, expected_index);
+        let encoded = timeline.encode().expect("encode に成功すること");
+        let decoded = MsfEventTimeline::decode(&encoded).expect("roundtrip できること");
+        assert_eq!(decoded, timeline);
+        let text = String::from_utf8(encoded).expect("JSON は UTF-8 であること");
+        assert!(text.contains(expected_key));
+        assert!(!text.contains("\"t\":"));
+        assert!(!text.contains("\"l\":"));
+        assert!(!text.contains("\"m\":"));
+    }
+}
 
-    let encoded = timeline.encode().expect("encode に成功すること");
-    let decoded = MsfEventTimeline::decode(&encoded).expect("roundtrip できること");
-    assert_eq!(decoded, timeline);
-    let text = String::from_utf8(encoded).expect("JSON は UTF-8 であること");
-    assert!(text.contains("\"T\":1000"));
-    assert!(text.contains("\"L\":[0,0]"));
-    assert!(text.contains("\"M\":2000"));
-    assert!(!text.contains("\"t\":"));
-    assert!(!text.contains("\"l\":"));
-    assert!(!text.contains("\"m\":"));
+/// record 間で index reference type が混在する event timeline を拒否すること
+///
+/// draft-ietf-moq-msf-02 §8.2 (Event Timeline data format): "Event timelines SHOULD use the
+/// same index reference type for each record."
+#[test]
+fn mixed_index_reference_types_are_rejected() {
+    for json in [
+        br#"[{"T":1000,"data":{}},{"L":[0,0],"data":{}}]"#.as_slice(),
+        br#"[{"L":[0,0],"data":{}},{"M":2000,"data":{}}]"#.as_slice(),
+        br#"[{"T":1000,"data":{}},{"M":2000,"data":{}}]"#.as_slice(),
+        br#"[{"T":1000,"data":{}},{"T":2000,"data":{}},{"L":[0,0],"data":{}}]"#.as_slice(),
+    ] {
+        let error = MsfEventTimeline::decode(json).expect_err("混在した index 種は拒否されること");
+        assert!(
+            matches!(&error, MessageError::InvalidCatalog(message) if message.contains("same index reference type")),
+            "index 種の混在を示す InvalidCatalog であること: {error:?}"
+        );
+    }
+    // 同じ index 種が複数あれば受理される
+    MsfEventTimeline::decode(br#"[{"T":1000,"data":{}},{"T":2000,"data":{}}]"#)
+        .expect("同じ index 種の record は受理されること");
+    // 空配列と 1 件は受理される
+    MsfEventTimeline::decode(br#"[]"#).expect("空の timeline は受理されること");
+    MsfEventTimeline::decode(br#"[{"L":[0,0],"data":{}}]"#)
+        .expect("1 件の timeline は受理されること");
+
+    // encode でも混在した index 種を拒否する
+    let mixed = MsfEventTimeline(vec![
+        MsfEventTimelineEntry {
+            index: MsfEventIndex::WallclockMs(1000),
+            data_raw: b"{}".to_vec(),
+        },
+        MsfEventTimelineEntry {
+            index: MsfEventIndex::Location(0, 0),
+            data_raw: b"{}".to_vec(),
+        },
+    ]);
+    let error = mixed
+        .encode()
+        .expect_err("encode でも混在した index 種は拒否されること");
+    assert!(
+        matches!(&error, MessageError::InvalidCatalog(message) if message.contains("same index reference type")),
+        "encode の index 種の混在を示す InvalidCatalog であること: {error:?}"
+    );
 }
 
 /// header data 付き decode が entry 列を返し、header の有無で失敗しないこと

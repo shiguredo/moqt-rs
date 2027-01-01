@@ -39,11 +39,14 @@ fn interleave_preserves_the_unique_addresses() -> noprop::TestResult {
             actual.len(),
             "同じアドレスを重複して出力しないこと"
         );
-        if let Some(first) = addrs.first() {
+        // RFC 6724 §6 の Rule 6 により、IPv6 loopback (::1, precedence 50) が
+        // IPv4 loopback (127.0.0.1, IPv4-mapped precedence 35) より先になる。
+        // 入力に IPv6 が含まれる場合は、入力の先頭ファミリに関係なく先頭が IPv6 になる。
+        if let Some(first) = ordered.first() {
             assert_eq!(
-                ordered.first(),
-                Some(first),
-                "先頭のアドレスファミリを優先すること"
+                first.is_ipv6(),
+                addrs.iter().any(SocketAddr::is_ipv6),
+                "RFC 6724 の precedence で先頭のアドレスファミリが決まること"
             );
         }
         Ok(())

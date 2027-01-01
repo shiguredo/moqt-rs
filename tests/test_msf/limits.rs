@@ -335,6 +335,52 @@ fn tracker_history_limit_is_enforced() {
         .expect("失敗した観測の後も既存 track のカタログは受理されること");
 }
 
+/// 4096 バイトの track 名に template 属性を付けた track 配列 JSON を作る
+fn long_named_tracks_with_template_json(prefix: &str, count: usize) -> String {
+    let mut json = String::new();
+    for index in 0..count {
+        if index > 0 {
+            json.push(',');
+        }
+        let unique = format!("{prefix}{index}");
+        let padding_len = 4096 - unique.len();
+        json.push_str(&format!(
+            r#"{{"name":"{unique}{}","packaging":"loc","isLive":true,"template":[0,2002,[0,0],[1,0],1000,2002]}}"#,
+            "x".repeat(padding_len)
+        ));
+    }
+    json
+}
+
+/// トラッカーの履歴バイト数上限に template の保持分も含めること
+///
+/// draft-ietf-moq-msf-02 §7.4.2 (Template Immutability): 最初に観測した template を履歴に
+/// 保持するため、その分も MAX_TRACK_HISTORY_BYTES の上限に含める。template 属性のない
+/// track と同じ 4096 件 × 4096 バイトのキーでも、template 属性があれば上限を超える。
+#[test]
+fn tracker_history_byte_limit_counts_template_bytes() {
+    let mut tracker = MsfCatalogTracker::new();
+    // 1 カタログあたり 1024 件 × (4096 バイトのキー + template の保持分)
+    for batch in 0..4 {
+        let tracks = long_named_tracks_with_template_json(&format!("t{batch}_"), 1024);
+        let json = format!(r#"{{"version":"draft-02","tracks":[{tracks}]}}"#);
+        let catalog = decode_full(&json);
+        if batch < 3 {
+            tracker
+                .observe(&catalog, None)
+                .expect("template 込みでも上限内のカタログは受理されること");
+        } else {
+            let error = tracker
+                .observe(&catalog, None)
+                .expect_err("template の保持分を含めると上限を超える観測は拒否されること");
+            assert!(
+                matches!(error, MessageError::InvalidCatalog(_)),
+                "template 込みのバイト数上限超過は InvalidCatalog になること: got {error:?}"
+            );
+        }
+    }
+}
+
 /// track 名を 4096 バイト (Full Track Name の上限ちょうど) にした最小 track の JSON 配列を作る
 ///
 /// `prefix` と index で一意な名前を作り、残りを `x` で埋めて 4096 バイトにする。

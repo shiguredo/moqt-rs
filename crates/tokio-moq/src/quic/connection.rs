@@ -149,6 +149,16 @@ impl Connection {
             .map_err(tobi::map_error)
     }
 
+    /// 送信可能な最大 DATAGRAM ペイロードサイズを返す
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.2: 「The application MUST be provided with the
+    /// maximum datagram size that it can send.」tobi-quic はピアの
+    /// `max_datagram_frame_size` と PMTU から求めた DATAGRAM ペイロード上限を返す。
+    /// ピアが DATAGRAM を広告していない場合や接続が終了している場合は `None`。
+    pub async fn max_datagram_size(&self) -> Option<usize> {
+        self.inner.max_datagram_size().await
+    }
+
     /// datagram を 1 つ受信する
     pub(crate) async fn receive_datagram(&self) -> std::result::Result<Bytes, QuicError> {
         self.inner.receive_datagram().await.map_err(tobi::map_error)
@@ -286,10 +296,11 @@ const EXPLICIT_PATH_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 明示パスの開設を待って再試行すべきエラーかを返す
 ///
-/// RFC 10069 Section 7.2 は、パスの起動間隔を 1 PTO 以上空けることを求める。
-/// tobi-quic はこの制限に違反する開設を拒否する。また、同時に検証できるパス数の
-/// 上限に達した場合も、既存の検証が完了すれば開設できる。どちらも待てば解消する
-/// ため、同じ要求を再試行する。
+/// draft-ietf-quic-multipath-21 §7.2 (Security Considerations) はパスの起動間隔や
+/// 同時検証数の制限を「検討してよい」と助言するだけであり、1 PTO 以上空ける制限と
+/// 同時検証数の上限は tobi-quic 独自の制限である。tobi-quic はこの制限に違反する
+/// 開設を拒否し、上限に達した場合は既存の検証が完了すれば開設できる。どちらも待てば
+/// 解消するため、同じ要求を再試行する。
 fn is_retryable_explicit_path_open_error(error: &tobi_quic::Error) -> bool {
     matches!(
         error,
@@ -1028,5 +1039,64 @@ mod tests {
         })
         .await
         .expect("Multipath を無効にした接続が制限時間内に確立すること");
+    }
+
+    /// 実 QUIC 接続で DATAGRAM ペイロード上限を取得でき、上限ちょうどまで送れること
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.2 はアプリに送信可能な最大 datagram サイズを
+    /// 提供することを MUST とする。tobi-quic の `max_datagram_size` はピアの
+    /// `max_datagram_frame_size` と PMTU から求めた DATAGRAM ペイロード上限を返す。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn max_datagram_size_is_available_over_loopback() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut server = start_server(test_server_tls(), SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("QUIC サーバーを起動できること");
+            let addr = server.local_addr();
+            let options = MultipathOptions::default();
+            let (client, accepted) = tokio::join!(
+                connect(addr, "localhost", None, true, &options),
+                server.accept(),
+            );
+            let (client, _stop_sending_rx) = client.expect("クライアントが接続できること");
+            let accepted = accepted.expect("サーバーが接続を受理できること");
+            let (client_handle, _client_acceptor) = client.split();
+            let (server_handle, _server_acceptor) = accepted.split();
+
+            let max = client_handle
+                .max_datagram_size()
+                .await
+                .expect("DATAGRAM のペイロード上限を取得できること");
+            assert!(max > 0, "上限が正の値であること: {max}");
+
+            // 上限ちょうどの datagram は送信でき、受信側で同じ長さで観測できる
+            client_handle
+                .send_datagram_wait(Bytes::from(vec![0x5a; max]))
+                .await
+                .expect("上限ちょうどの datagram を送れること");
+            let received =
+                tokio::time::timeout(Duration::from_secs(5), server_handle.receive_datagram())
+                    .await
+                    .expect("datagram が届くこと")
+                    .expect("datagram を受信できること");
+            assert_eq!(
+                received.len(),
+                max,
+                "上限ちょうどの payload が欠けずに届くこと"
+            );
+
+            // ピアの max_datagram_frame_size (既定 65535) を超える大きさは、PMTU の
+            // 変化に関係なく送信 API が拒否する
+            let error = client_handle
+                .send_datagram_wait(Bytes::from(vec![0x5a; 65536]))
+                .await
+                .expect_err("ピアの上限を超える datagram は拒否されること");
+            assert!(
+                matches!(error, QuicError::Other(_)),
+                "上限を超える datagram の送信エラーが Other として返ること: {error:?}"
+            );
+        })
+        .await
+        .expect("DATAGRAM 上限のループバックテストが制限時間内に完了すること");
     }
 }

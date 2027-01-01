@@ -432,6 +432,8 @@ struct PublisherPipelineState<'a> {
     current_audio_writer: &'a mut Option<SubgroupWriter>,
     /// 開いている SAP Type timeline の Subgroup writer
     current_sap_timeline_writer: &'a mut Option<SubgroupWriter>,
+    /// SAP Type timeline の record 履歴
+    sap_timeline_records: &'a mut SapTimelineRecords,
     locmaf_audio_group_state: &'a mut Option<LocmafGroupState>,
     locmaf_audio_grouping: &'a mut LocmafAudioGrouping,
     video_object_id: &'a mut u64,

@@ -53,14 +53,17 @@ impl OpusHead {
 
     /// OpusHead をパースする
     ///
-    /// magic "OpusHead"・version 1・19 バイト以上・Channel Count > 0 を検証する。
-    /// パース失敗 (magic 不一致・version ≠ 1・19 バイト未満・Channel Count = 0 等) は
-    /// `None` を返す。
+    /// magic "OpusHead"・version 1〜15・19 バイト以上・Channel Count > 0 を検証する。
+    /// パース失敗 (magic 不一致・version 0 または 16 以上・19 バイト未満・
+    /// Channel Count = 0 等) は `None` を返す。
     ///
-    /// RFC 7845 §5.1 は "SHOULD accept any stream with a version number of '15' or less" と
-    /// 後方互換受理を推奨するが、本実装は version 1 だけを受理する (厳格化)。
+    /// RFC 7845 §5.1 は version を "The version number MUST always be '1' for this version of
+    /// the encapsulation specification." としつつ、"SHOULD accept any stream with a version
+    /// number of '15' or less" と "SHOULD assume any stream with a version number '16' or
+    /// greater is incompatible." と後方互換受理を推奨するため、version 1〜15 を受理し、
+    /// version 0 と 16 以上を拒否する。
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 19 || &bytes[0..8] != b"OpusHead" || bytes[8] != 1 {
+        if bytes.len() < 19 || &bytes[0..8] != b"OpusHead" || !(1..=15).contains(&bytes[8]) {
             return None;
         }
         let channel_count = bytes[9];
@@ -127,12 +130,38 @@ mod tests {
         assert_eq!(OpusHead::parse(&head), None);
     }
 
-    /// version 1 以外を拒否すること
+    /// version 1〜15 を受理すること
+    ///
+    /// RFC 7845 §5.1 は "SHOULD accept any stream with a version number of '15' or less" と
+    /// 定めるため、minor version が進んだストリームも後方互換として受理する。
     #[test]
-    fn parse_rejects_a_different_version() {
-        let mut head = OpusHead::new(48_000, 1).encode();
-        head[8] = 2;
-        assert_eq!(OpusHead::parse(&head), None);
+    fn parse_accepts_versions_up_to_15() {
+        for version in 1..=15u8 {
+            let mut head = OpusHead::new(48_000, 1).encode();
+            head[8] = version;
+            assert_eq!(
+                OpusHead::parse(&head),
+                Some(OpusHead::new(48_000, 1)),
+                "version {version} を受理すること"
+            );
+        }
+    }
+
+    /// version 0 と 16 以上を拒否すること
+    ///
+    /// RFC 7845 §5.1 は version 16 以上を非互換とみなす SHOULD であり、version 0 は
+    /// 定義された版ではないため受理しない。
+    #[test]
+    fn parse_rejects_version_0_and_16_or_greater() {
+        for version in [0u8, 16, 17, 255] {
+            let mut head = OpusHead::new(48_000, 1).encode();
+            head[8] = version;
+            assert_eq!(
+                OpusHead::parse(&head),
+                None,
+                "version {version} を拒否すること"
+            );
+        }
     }
 
     /// Channel Count 0 を拒否すること

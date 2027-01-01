@@ -7,6 +7,32 @@
 
 use tokio::sync::watch;
 
+/// アプリへ引き渡すまでバッファする WebTransport datagram の最大件数
+///
+/// draft-ietf-webtrans-http3-17 §4.6: 「To avoid resource exhaustion, endpoints MUST limit the
+/// number of buffered streams and datagrams. ... When the number of buffered datagrams is
+/// exceeded, a datagram MUST be dropped.」
+/// 通常の受信ループは直ちに取り出すため、これは異常時にメモリを抑える防御的上限である。
+/// HTTP/2 では §5.1 / §6.11 がバッファできない datagram の破棄を許す。
+pub(crate) const MAX_BUFFERED_DATAGRAMS: usize = 256;
+
+/// アプリへ引き渡すまでバッファする WebTransport stream の最大件数
+///
+/// draft-ietf-webtrans-http3-17 §4.6: 「When the number of buffered streams is exceeded, a
+/// stream MUST be closed by sending a RESET_STREAM and/or STOP_SENDING with the
+/// WT_BUFFERED_STREAM_REJECTED error code.」
+/// H3 の受信チャネル容量と、H2 の driver が受信チャネルへ積む件数の上限に使う防御的上限である。
+pub(crate) const MAX_BUFFERED_STREAMS: usize = 16;
+
+/// バッファ上限超過でストリームを拒否するときのエラーコード
+///
+/// draft-ietf-webtrans-http3-17 §9.5 の `WT_BUFFERED_STREAM_REJECTED` (0x3994bd84)。
+/// 値は依存 crate の定義を使う。HTTP/2 には同名の登録が無いが、`WT_RESET_STREAM` /
+/// `WT_STOP_SENDING` の Application Protocol Error Code は 32 ビットの値を運べるため、
+/// 同じ値で通知する。
+pub(crate) const WT_BUFFERED_STREAM_REJECTED: u64 =
+    shiguredo_http3::webtransport::ErrorCode::BufferedStreamRejected as u64;
+
 /// WebTransport セッションの状態 (draft-ietf-webtrans-http3-16 §6 / §4.7、draft-ietf-webtrans-http2-16 §6.12 / §6.13)
 ///
 /// `tokio::sync::watch` で各タスクへ配る値であり、セッション状態の唯一の置き場所である。

@@ -2388,6 +2388,47 @@ impl MoqtClient {
         self.handle.clone()
     }
 
+    /// 送信可能な最大 datagram サイズ (MOQT メッセージ全体の長さ) を返す
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.2: 「The application MUST be provided with the
+    /// maximum datagram size that it can send.」`send_object_datagram` で送る Object Datagram
+    /// は MOQT のヘッダーと payload を連結したメッセージであり、その長さをこの値以下にする。
+    /// DATAGRAM が使えない場合やセッションが送信できない状態の場合は `None` を返す。
+    ///
+    /// トランスポートごとの値は次のとおりである。
+    /// - native QUIC: ピアの `max_datagram_frame_size` と PMTU から求めた DATAGRAM ペイロード上限
+    /// - WebTransport over HTTP/3: QUIC の上限から HTTP/3 datagram のヘッダー長を引いた値
+    /// - WebTransport over HTTP/2: ピアの `SETTINGS_MAX_FRAME_SIZE` から DATAGRAM capsule の
+    ///   ヘッダー長を引いた値
+    /// - QMux: ピアの `max_datagram_frame_size` と `max_record_size` から DATAGRAM フレームの
+    ///   ヘッダー長を引いた値
+    pub async fn max_datagram_size(&self) -> Option<usize> {
+        self.handle.max_datagram_size().await
+    }
+
+    /// TLS keying material exporter で WebTransport セッション用の鍵素材を導出する
+    ///
+    /// draft-ietf-webtrans-overview-14 §4.1: 「export keying material  Derive a TLS
+    /// keying material exporter (Section 7.5 of [RFC8446]) to provide keying material
+    /// specific to the WebTransport session.」
+    /// WebTransport over HTTP/2 は draft-ietf-webtrans-http2-16 §5.3 に従い、ラベル
+    /// `EXPORTER-WebTransport` と WebTransport Exporter Context で TLS exporter を実行する。
+    /// label と context はそれぞれ 255 バイト以下、output は 0 バイトより長い必要がある。
+    ///
+    /// WebTransport over HTTP/3 は依存する tobi-quic が TLS exporter を公開していないため
+    /// `TransportError::Unsupported` を返す。native QUIC と QMux は WebTransport セッション
+    /// ではないため同じく `Unsupported` を返す。
+    pub async fn export_keying_material(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        output: &mut [u8],
+    ) -> Result<()> {
+        self.handle
+            .export_keying_material(label, context, output)
+            .await
+    }
+
     /// WebTransport セッションの drain 状態を購読する receiver を返す
     ///
     /// draft-ietf-webtrans-http3-16 §4.7 / draft-ietf-webtrans-http2-16 §6.13: HTTP/3 /

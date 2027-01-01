@@ -76,7 +76,9 @@ fn catalog_header_roundtrip() {
             },
         ],
     };
-    let encoded = header.encode();
+    let encoded = header
+        .encode()
+        .expect("version 1 の Catalog Header はエンコードできること");
     assert_eq!(
         CatalogHeader::decode(&encoded).expect("エンコード結果をデコードできること"),
         header,
@@ -89,10 +91,53 @@ fn catalog_header_roundtrip() {
         attributes: Vec::new(),
     };
     assert_eq!(
-        empty.encode(),
+        empty
+            .encode()
+            .expect("version 1 の Catalog Header はエンコードできること"),
         vec![0x01, 0x00],
         "属性なしの Catalog Header"
     );
+}
+
+/// Catalog Header の version が 1 以外なら decode と encode の両方で拒否すること
+///
+/// draft-jennings-moq-metrics-03 §5.3 (Catalog Track): "Version: The catalog format version.
+/// This document defines version 1." 現行仕様は version 1 だけを定義するため、未対応 version は
+/// decode と encode の両方で InvalidMsfPayload として拒否する。
+#[test]
+fn catalog_header_rejects_unsupported_version() {
+    // version 1 は受理する
+    let valid = catalog_header_wire(CATALOG_FORMAT_VERSION, &[]);
+    let decoded =
+        CatalogHeader::decode(&valid).expect("version 1 の Catalog Header は受理されること");
+    assert_eq!(decoded.version, CATALOG_FORMAT_VERSION);
+
+    // version 0 / 2 / 大きな値は decode で拒否する
+    for version in [0u64, 2, 3, 1 << 40, u64::MAX] {
+        let invalid = catalog_header_wire(version, &[(b"k", b"v")]);
+        assert!(
+            matches!(
+                CatalogHeader::decode(&invalid),
+                Err(MessageError::InvalidMsfPayload(_))
+            ),
+            "未対応 version {version} の Catalog Header は decode で拒否されること"
+        );
+    }
+
+    // 手組みの CatalogHeader も encode で拒否する
+    for version in [0u64, 2, 3, 1 << 40, u64::MAX] {
+        let header = CatalogHeader {
+            version,
+            attributes: vec![MetricAttribute {
+                key: String::from("k"),
+                value: String::from("v"),
+            }],
+        };
+        assert!(
+            matches!(header.encode(), Err(MessageError::InvalidMsfPayload(_))),
+            "未対応 version {version} の CatalogHeader は encode で拒否されること"
+        );
+    }
 }
 
 /// Catalog Header の属性が UTF-8 でない payload を拒否する

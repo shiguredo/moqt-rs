@@ -2854,4 +2854,54 @@ mod tests {
             AudioSampleData::Vec(_) => panic!("CMAF / LOCMAF 音声は Bytes を共有すること"),
         }
     }
+
+    /// moq-pub の builder が IMMUTABLE_PROPERTIES に置いた LOC プロパティを受信側が読めること
+    ///
+    /// draft-ietf-moq-loc-05 §3.1.2 (Immutable Properties) は relay から見える不変の LOC
+    /// Properties を IMMUTABLE_PROPERTIES (0x0B) の内側に置くことを SHOULD とする。
+    /// moq-sub の受信・録画経路は `LocProperties` の accessor で最上位と内側の両方を探索する
+    /// (draft-ietf-moq-transport-23 §10.7 (Immutable Properties) の "MUST search both")。
+    #[test]
+    fn builder_immutable_properties_are_read_by_the_receiver() {
+        let video_config = vec![0x01u8, 0x02];
+        let props = shiguredo_moqt::loc::LocProperties::video_object(
+            1_700_000_000_000_000,
+            Some(1_000_000),
+            true,
+            Some(&video_config),
+        );
+        let encoded = props
+            .encode()
+            .expect("映像 Object の LOC プロパティを encode できること");
+        let (timestamp, timescale) = extract_timestamp_timescale(Some(&encoded))
+            .expect("受信した LOC プロパティを decode できること");
+        assert_eq!(timestamp, Some(1_700_000_000_000_000));
+        assert_eq!(timescale, Some(1_000_000));
+        assert_eq!(
+            extract_video_config(Some(&encoded)).expect("Video Config を取得できること"),
+            Some(video_config.clone()),
+            "IMMUTABLE_PROPERTIES の内側の Video Config を取得できること"
+        );
+        assert_eq!(
+            extract_video_keyframe(Some(&encoded)).expect("キーフレーム判定ができること"),
+            Some(true),
+            "IMMUTABLE_PROPERTIES の内側の Video Frame Marking からキーフレームを判定できること"
+        );
+
+        let opus_head = shiguredo_moqt::loc::audio_config::OpusHead::new(48_000, 1).encode();
+        let props =
+            shiguredo_moqt::loc::LocProperties::audio_object(960, Some(48_000), Some(&opus_head));
+        let encoded = props
+            .encode()
+            .expect("音声 Object の LOC プロパティを encode できること");
+        let (timestamp, timescale) = extract_timestamp_timescale(Some(&encoded))
+            .expect("受信した LOC プロパティを decode できること");
+        assert_eq!(timestamp, Some(960));
+        assert_eq!(timescale, Some(48_000));
+        assert_eq!(
+            extract_audio_config(Some(&encoded)).expect("Audio Config を取得できること"),
+            Some(opus_head),
+            "IMMUTABLE_PROPERTIES の内側の Audio Config を取得できること"
+        );
+    }
 }

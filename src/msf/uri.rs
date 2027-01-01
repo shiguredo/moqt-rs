@@ -330,6 +330,9 @@ struct MoqtUriComponents<'a> {
 /// draft-ietf-moq-transport-23 §6.1 (MOQT URI Scheme) の
 /// `moqt-URI = "moqt" "://" authority path-abempty [ "?" query ]` に従う。
 /// fragment は §6.1.1 (Fragment Identifiers) のとおり optional として返す。
+/// draft-ietf-moq-msf-02 §11.1 (URL construction and interpretation) は
+/// "If the query is absent, the ? separator MUST be omitted." と定めるため、
+/// `?` の後ろが空の query は受理しない。
 fn split_moqt_uri(uri: &str) -> Result<MoqtUriComponents<'_>, MessageError> {
     // バイト境界を跨ぐ slice で panic しないよう get で前方一致を確認する。
     const SCHEME: &str = "moqt://";
@@ -383,6 +386,14 @@ fn split_moqt_uri(uri: &str) -> Result<MoqtUriComponents<'_>, MessageError> {
         MessageError::InvalidCatalog("MOQT URI path is not a valid RFC 3986 path".to_string())
     })?;
     if let Some(query) = query {
+        // draft-ietf-moq-msf-02 §11.1 (URL construction and interpretation):
+        // "If the query is absent, the ? separator MUST be omitted."
+        // RFC 3986 §3.4 の `query` は空文字列も許すが、MSF URI では `?` だけを残さない。
+        if query.is_empty() {
+            return Err(MessageError::InvalidCatalog(
+                "MOQT URI MUST omit the '?' separator when the query is empty".to_string(),
+            ));
+        }
         crate::setup_uri::validate_query(query.as_bytes()).map_err(|_| {
             MessageError::InvalidCatalog("MOQT URI query is not a valid RFC 3986 query".to_string())
         })?;
@@ -406,6 +417,7 @@ fn split_moqt_uri(uri: &str) -> Result<MoqtUriComponents<'_>, MessageError> {
 ///
 /// - scheme が `moqt://` でない / authority が空 / userinfo を含む
 /// - authority / path / query が RFC 3986 に違反する
+/// - query が空 (`?` の後ろが空): draft-ietf-moq-msf-02 §11.1 が `?` の省略を MUST とする
 /// - fragment が `type:value` の構文を満たさない
 pub fn validate_moqt_endpoint_uri(uri: &str) -> Result<(), MessageError> {
     let components = split_moqt_uri(uri)?;
@@ -453,6 +465,9 @@ fn validate_moqt_fragment_syntax(fragment: &str) -> Result<(), MessageError> {
 /// - authority に userinfo (`@`) を含む: `InvalidCatalog`
 ///   (RFC 3986 §3.2.1 (User Information) は `user:password` 形式を deprecated とし、
 ///   受け取った reference 中の userinfo を拒否する選択を許す)
+/// - query が空 (`?` の後ろが空): `InvalidCatalog`
+///   (draft-ietf-moq-msf-02 §11.1 (URL construction and interpretation): "If the query is
+///   absent, the ? separator MUST be omitted.")
 /// - fragment が `msf:` で始まらない / 形式不正: `InvalidCatalog`
 pub fn parse_msf_uri(uri: &str) -> Result<MsfUri, MessageError> {
     let components = split_moqt_uri(uri)?;
