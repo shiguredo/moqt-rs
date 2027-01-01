@@ -234,9 +234,9 @@ async fn connect_connection(
         None
     } else {
         match cert {
-            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
-                TransportError::Internal(format!("failed to read certificate '{path}': {e}"))
-            })?),
+            Some(path) => {
+                Some(crate::tls::read_ca_cert_pem(path).map_err(TransportError::Internal)?)
+            }
             None => None,
         }
     };

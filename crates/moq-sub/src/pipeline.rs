@@ -208,14 +208,14 @@ const SIDE_SESSION_COMMAND_CHANNEL_SIZE: usize = 8;
 /// デコードが CPU を使い切り、同じ runtime で動く QUIC エンドポイントの I/O が
 /// 飢えて受信パケットが落ちる。
 const MAX_CONCURRENT_STREAMS: usize = 4;
-use shiguredo_moqt::error::{PublishDoneKind, publish_done_kind};
+use shiguredo_moqt::error::{PublishDoneKind, normalize_publish_done_code, publish_done_kind};
 use tokio_moq::MigrationDeadline;
 use tokio_moq::MigrationLimiter;
 use tokio_moq::MigrationScope;
 use tokio_moq::RetryPolicy;
 use tokio_moq::Transport;
 use tokio_moq::error::TransportError;
-use tokio_moq::error::{normalize_publish_done_code, session_error_code};
+use tokio_moq::error::session_error_code;
 use tokio_moq::moqt_client::{
     ClientEvent, DataPlaneHandle, FetchHeaderRegistration, FetchHeaderResolution, MoqtClient,
     StreamRead, SubscribeResult,

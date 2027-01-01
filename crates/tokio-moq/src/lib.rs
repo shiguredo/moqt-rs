@@ -296,16 +296,7 @@ pub fn resolve_transport(
     explicit: Option<Transport>,
     url: &ServerUrl,
 ) -> Result<Transport, String> {
-    let mut requires_quic = false;
-    let mut requires_webtransport = false;
-    if let Some(msf) = url.msf.as_ref() {
-        for connection in msf.connection_types().map_err(|e| e.to_string())? {
-            match connection {
-                MsfConnectionType::Quic => requires_quic = true,
-                MsfConnectionType::WebTransport => requires_webtransport = true,
-            }
-        }
-    }
+    let (requires_quic, requires_webtransport) = connection_flags(url)?;
     if requires_quic && requires_webtransport {
         return Err(
             "'connection=q' and 'connection=wt' cannot be used together: draft-ietf-moq-msf-02 \
@@ -346,6 +337,27 @@ pub fn resolve_transport(
             explicit.as_str()
         )),
     }
+}
+
+/// URL の `msf` fragment の `connection` から q / wt の要求を集める
+///
+/// 戻り値は (`connection=q` があるか, `connection=wt` があるか)。`connection` が無い場合は
+/// `(false, false)`。値の検証は
+/// [`shiguredo_moqt::msf::uri::MsfFragment::connection_types`] に委ね、そのエラー文字列を
+/// そのまま返す。両方が指定されている場合の拒否は呼び出し側が文脈に合わせたエラーで行う。
+fn connection_flags(url: &ServerUrl) -> Result<(bool, bool), String> {
+    let Some(msf) = url.msf.as_ref() else {
+        return Ok((false, false));
+    };
+    let mut requires_quic = false;
+    let mut requires_webtransport = false;
+    for connection in msf.connection_types().map_err(|e| e.to_string())? {
+        match connection {
+            MsfConnectionType::Quic => requires_quic = true,
+            MsfConnectionType::WebTransport => requires_webtransport = true,
+        }
+    }
+    Ok((requires_quic, requires_webtransport))
 }
 
 /// 名前解決 (`getaddrinfo`) の待ち時間の上限
@@ -1024,20 +1036,9 @@ struct AttemptContext {
 /// `(false, false)`。両方が指定されている場合と値が不正な場合はエラーになる
 /// (draft-ietf-moq-msf-02 §11.1.1)。
 fn connection_requirements(url: &ServerUrl) -> Result<(bool, bool), TransportError> {
-    let Some(msf) = url.msf.as_ref() else {
-        return Ok((false, false));
-    };
-    let mut requires_quic = false;
-    let mut requires_webtransport = false;
-    for connection in msf
-        .connection_types()
-        .map_err(|e| TransportError::InvalidState(format!("invalid 'connection' parameter: {e}")))?
-    {
-        match connection {
-            MsfConnectionType::Quic => requires_quic = true,
-            MsfConnectionType::WebTransport => requires_webtransport = true,
-        }
-    }
+    let (requires_quic, requires_webtransport) = connection_flags(url).map_err(|e| {
+        TransportError::InvalidState(format!("invalid 'connection' parameter: {e}"))
+    })?;
     if requires_quic && requires_webtransport {
         return Err(TransportError::InvalidState(
             "'connection=q' and 'connection=wt' cannot be used together: \
@@ -1240,8 +1241,13 @@ async fn connect_transport(
                 // subscriber は datagram を継続受信するためバックグラウンドタスクを起動する。
                 client_config = client_config.receive_datagrams();
             }
-            client_config =
-                apply_tls_config_h3(client_config, context.cert.as_deref(), context.insecure)?;
+            client_config = apply_wt_tls_config(
+                client_config,
+                context.cert.as_deref(),
+                context.insecure,
+                |config| config.insecure(),
+                |config, pem| config.ca_cert(pem),
+            )?;
             let session =
                 crate::webtransport_h3::WtClient::connect(client_config, &url.path).await?;
             Ok(ConnectedTransport::WtH3(Box::new(session)))
@@ -1256,8 +1262,13 @@ async fn connect_transport(
                 // subscriber は datagram を継続受信するためバックグラウンドタスクを起動する。
                 client_config = client_config.receive_datagrams();
             }
-            client_config =
-                apply_tls_config_h2(client_config, context.cert.as_deref(), context.insecure)?;
+            client_config = apply_wt_tls_config(
+                client_config,
+                context.cert.as_deref(),
+                context.insecure,
+                |config| config.insecure(),
+                |config, pem| config.ca_cert(pem),
+            )?;
             let session =
                 crate::webtransport_h2::WtH2Client::connect(client_config, &url.path).await?;
             Ok(ConnectedTransport::WtH2(session))
@@ -1280,56 +1291,30 @@ async fn connect_transport(
     }
 }
 
-/// WebTransport over HTTP/3 の TLS 設定に CA 証明書または検証のスキップを適用する
+/// WebTransport のクライアント設定に CA 証明書または検証のスキップを適用する
 ///
-/// `cert` が指定された場合はその CA 証明書で検証する。`insecure` が true の場合は
-/// 証明書検証をスキップする (開発用)。どちらも指定されない場合は WebTransport over
-/// HTTP/3 の connect が既定の方法で検証する。両方が指定された場合は
-/// [`connect`] が事前にエラーにするため、ここでは `insecure` を優先する。
-fn apply_tls_config_h3(
-    client_config: crate::webtransport_h3::ClientConfig,
+/// WebTransport over HTTP/3 と HTTP/2 では `ClientConfig` の型が異なるため、設定の適用は
+/// クロージャで受け取る。`cert` が指定された場合はその CA 証明書で検証する。
+/// `insecure` が true の場合は証明書検証をスキップする (開発用)。どちらも指定されない
+/// 場合は connect が既定の方法で検証する。両方が指定された場合は [`connect`] が事前に
+/// エラーにするため、ここでは `insecure` を優先する。
+fn apply_wt_tls_config<T>(
+    client_config: T,
     cert: Option<&str>,
     insecure: bool,
-) -> Result<crate::webtransport_h3::ClientConfig, TransportError> {
+    set_insecure: impl FnOnce(T) -> T,
+    set_ca_cert: impl FnOnce(T, String) -> T,
+) -> Result<T, TransportError> {
     if insecure {
         // 検証をスキップした旨の警告は、TLS の設定を組み立てるときに一箇所で出す
-        return Ok(client_config.insecure());
+        return Ok(set_insecure(client_config));
     }
     match cert {
         Some(cert) => {
-            let pem = std::fs::read_to_string(cert).map_err(|e| {
-                TransportError::Internal(format!("failed to read certificate '{cert}': {e}"))
-            })?;
-            Ok(client_config.ca_cert(pem))
+            let pem = crate::tls::read_ca_cert_pem(cert).map_err(TransportError::Internal)?;
+            Ok(set_ca_cert(client_config, pem))
         }
         // CA 証明書が無い場合は connect が既定の方法で検証する。
-        None => Ok(client_config),
-    }
-}
-
-/// WebTransport over HTTP/2 の TLS 設定に CA 証明書または検証のスキップを適用する
-///
-/// `cert` が指定された場合はその CA 証明書で検証する。`insecure` が true の場合は
-/// 証明書検証をスキップする (開発用)。どちらも指定されない場合は既定の方法で検証する。
-/// 両方が指定された場合は [`connect`] が事前にエラーにするため、
-/// ここでは `insecure` を優先する。
-fn apply_tls_config_h2(
-    client_config: crate::webtransport_h2::ClientConfig,
-    cert: Option<&str>,
-    insecure: bool,
-) -> Result<crate::webtransport_h2::ClientConfig, TransportError> {
-    if insecure {
-        // 検証をスキップした旨の警告は、TLS の設定を組み立てるときに一箇所で出す
-        return Ok(client_config.insecure());
-    }
-    match cert {
-        Some(cert) => {
-            let pem = std::fs::read_to_string(cert).map_err(|e| {
-                TransportError::Internal(format!("failed to read certificate '{cert}': {e}"))
-            })?;
-            Ok(client_config.ca_cert(pem))
-        }
-        // CA 証明書が無い場合は WtH2Client::connect が既定の方法で検証する。
         None => Ok(client_config),
     }
 }

@@ -343,14 +343,7 @@ fn find_private_member(
 
 /// 必須の文字列メンバーを取り出す
 fn required_string(value: RawJsonValue<'_, '_>, name: &'static str) -> Result<String, JwkError> {
-    let text: String = value
-        .to_member(name)
-        .map_err(json_error)?
-        .required()
-        .map_err(json_error)?
-        .try_into()
-        .map_err(json_error)?;
-    Ok(text)
+    super::json::required_string(value, name, &json_error)
 }
 
 /// base64url をデコードする

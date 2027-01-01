@@ -23,7 +23,6 @@ use crate::message_parameter::{
     LocationFilterContext, LocationFilterUpdate, MessageParameters, PARAM_FILL_PARAMETERS,
 };
 use crate::track_properties::TrackProperties;
-use alloc::collections::{BTreeMap, VecDeque};
 use hashbrown::HashMap;
 
 use super::super::core::{
@@ -32,8 +31,7 @@ use super::super::core::{
 use super::super::types::{
     DeadlineTimer, DeliveryTimeoutState, DynamicGroupsSupport, MAX_PENDING_UPDATE_GROUPS,
     PendingUpdateGroup, PendingUpdateRejection, RequestKind, SessionError, SessionEvent,
-    StreamCountState, Subscription, SubscriptionInitiator, SubscriptionState, TerminationReason,
-    TrackRole,
+    Subscription, SubscriptionInitiator, SubscriptionState, TerminationReason, TrackRole,
 };
 use super::delivery::{
     compute_effective_delivery_timeout_ms, record_publish_done, set_subscription_expires,
@@ -272,32 +270,7 @@ impl Session {
             }
         }
         let subscription = Subscription {
-            request_id,
-            initiator: SubscriptionInitiator::Subscriber,
-            my_role: TrackRole::Publisher,
-            track_namespace: subscribe.track_namespace,
-            track_name: subscribe.track_name,
-            track_alias: None,
-            state: SubscriptionState::Pending,
             paused,
-            largest_location: None,
-            largest_received_location: None,
-            delivery_timeouts: DeliveryTimeoutState {
-                subscriber_object_ms: subscriber_object_delivery_timeout_ms,
-                subscriber_subgroup_ms: subscriber_subgroup_delivery_timeout_ms,
-                publisher_object_ms: None,
-                publisher_subgroup_ms: None,
-                effective_object_ms: compute_effective_delivery_timeout_ms(
-                    subscriber_object_delivery_timeout_ms,
-                    None,
-                ),
-                effective_subgroup_ms: compute_effective_delivery_timeout_ms(
-                    subscriber_subgroup_delivery_timeout_ms,
-                    None,
-                ),
-                subgroup_overrides: HashMap::new(),
-            },
-            expires: None,
             // SUBSCRIBE には TrackProperties は含まれない。Publisher である自側が
             // send_subscribe_ok で TrackProperties を発行するタイミングで対応状況を確定する。
             // 確定するまでは未判明である。
@@ -309,14 +282,6 @@ impl Session {
             // publisher が send_subscribe_ok で発行する値は自側の値であり、peer が送った値
             // ではないため、peer の Track Properties は空のままにする。
             peer_track_properties: TrackProperties::new(),
-            stream_counts: StreamCountState {
-                published_count: 0,
-                incoming_subgroup_count: 0,
-                open_incoming_subgroup_count: 0,
-            },
-            publish_done: None,
-            pending_publish_done: None,
-            local_publish_done_sent: false,
             filter,
             subscriber_priority,
             group_order,
@@ -329,11 +294,29 @@ impl Session {
             filter_start,
             filter_end,
             range_filters,
-            ended_groups: BTreeMap::new(),
-            end_of_track: None,
-            pending_update_params: VecDeque::new(),
-            pending_outgoing_update_filters: VecDeque::new(),
-            pending_outgoing_update_fill_ids: VecDeque::new(),
+            ..Subscription::new_pending(
+                request_id,
+                SubscriptionInitiator::Subscriber,
+                TrackRole::Publisher,
+                subscribe.track_namespace,
+                subscribe.track_name,
+                None,
+                DeliveryTimeoutState {
+                    subscriber_object_ms: subscriber_object_delivery_timeout_ms,
+                    subscriber_subgroup_ms: subscriber_subgroup_delivery_timeout_ms,
+                    publisher_object_ms: None,
+                    publisher_subgroup_ms: None,
+                    effective_object_ms: compute_effective_delivery_timeout_ms(
+                        subscriber_object_delivery_timeout_ms,
+                        None,
+                    ),
+                    effective_subgroup_ms: compute_effective_delivery_timeout_ms(
+                        subscriber_subgroup_delivery_timeout_ms,
+                        None,
+                    ),
+                    subgroup_overrides: HashMap::new(),
+                },
+            )
         };
         self.register_subscription(request_id, subscription);
         self.request_streams
@@ -617,31 +600,7 @@ impl Session {
         // 受信した PUBLISH の GROUP_ORDER は本処理で値域検証済みであり、初期状態として保持する。
         // この節番号・規則は draft 由来であり将来の draft 改版で変わる可能性がある。
         let subscription = Subscription {
-            request_id,
-            initiator: SubscriptionInitiator::Publisher,
-            my_role: TrackRole::Subscriber,
-            track_namespace: publish.track_namespace,
-            track_name: publish.track_name,
-            track_alias: Some(publish.track_alias),
-            state: SubscriptionState::Pending,
             paused,
-            largest_location: None,
-            largest_received_location: None,
-            delivery_timeouts: DeliveryTimeoutState {
-                subscriber_object_ms: subscriber_object_delivery_timeout_ms,
-                subscriber_subgroup_ms: subscriber_subgroup_delivery_timeout_ms,
-                publisher_object_ms: publisher_object_delivery_timeout_ms,
-                publisher_subgroup_ms: publisher_subgroup_delivery_timeout_ms,
-                effective_object_ms: compute_effective_delivery_timeout_ms(
-                    subscriber_object_delivery_timeout_ms,
-                    publisher_object_delivery_timeout_ms,
-                ),
-                effective_subgroup_ms: compute_effective_delivery_timeout_ms(
-                    subscriber_subgroup_delivery_timeout_ms,
-                    publisher_subgroup_delivery_timeout_ms,
-                ),
-                subgroup_overrides: HashMap::new(),
-            },
             expires,
             dynamic_groups,
             default_publisher_priority,
@@ -650,14 +609,6 @@ impl Session {
             // (draft-ietf-moq-transport-23 §8.4 (Track and Object Properties): Track
             // Properties はメッセージの最終フィールド)。
             peer_track_properties: publish.track_properties,
-            stream_counts: StreamCountState {
-                published_count: 0,
-                incoming_subgroup_count: 0,
-                open_incoming_subgroup_count: 0,
-            },
-            publish_done: None,
-            pending_publish_done: None,
-            local_publish_done_sent: false,
             filter,
             subscriber_priority,
             group_order,
@@ -667,11 +618,29 @@ impl Session {
             filter_start,
             filter_end,
             range_filters,
-            ended_groups: BTreeMap::new(),
-            end_of_track: None,
-            pending_update_params: VecDeque::new(),
-            pending_outgoing_update_filters: VecDeque::new(),
-            pending_outgoing_update_fill_ids: VecDeque::new(),
+            ..Subscription::new_pending(
+                request_id,
+                SubscriptionInitiator::Publisher,
+                TrackRole::Subscriber,
+                publish.track_namespace,
+                publish.track_name,
+                Some(publish.track_alias),
+                DeliveryTimeoutState {
+                    subscriber_object_ms: subscriber_object_delivery_timeout_ms,
+                    subscriber_subgroup_ms: subscriber_subgroup_delivery_timeout_ms,
+                    publisher_object_ms: publisher_object_delivery_timeout_ms,
+                    publisher_subgroup_ms: publisher_subgroup_delivery_timeout_ms,
+                    effective_object_ms: compute_effective_delivery_timeout_ms(
+                        subscriber_object_delivery_timeout_ms,
+                        publisher_object_delivery_timeout_ms,
+                    ),
+                    effective_subgroup_ms: compute_effective_delivery_timeout_ms(
+                        subscriber_subgroup_delivery_timeout_ms,
+                        publisher_subgroup_delivery_timeout_ms,
+                    ),
+                    subgroup_overrides: HashMap::new(),
+                },
+            )
         };
         self.register_subscription(request_id, subscription);
         self.request_streams

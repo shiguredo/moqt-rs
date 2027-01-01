@@ -407,28 +407,20 @@ async fn end_dynamic_track_on_request_goaway(
         catalog_emsg_params(context.config),
         context.config.sap_timeline,
     )?;
-    if context.catalog.publication.can_republish() {
-        let result = republish_catalog_at_next_group(
-            context.client,
-            catalog_sink(
-                context.client,
-                context.catalog_publish_target.as_ref(),
-                context.handle,
-                context.data_plane,
-                *context.catalog_request_id,
-            ),
-            context.handle,
-            context.data_plane,
-            *context.catalog_request_id,
-            context.catalog,
-            context.peer_subscriptions,
-        )
-        .await;
-        if let Some(e) = result.publish_error {
-            tracing::warn!(
-                "Failed to send the catalog after a dynamic track ended on request GOAWAY: {e}"
-            );
-        }
+    if let Some(e) = republish_catalog_if_ready(
+        context.client,
+        context.catalog_publish_target.as_ref(),
+        context.handle,
+        context.data_plane,
+        *context.catalog_request_id,
+        context.catalog,
+        context.peer_subscriptions,
+    )
+    .await
+    {
+        tracing::warn!(
+            "Failed to send the catalog after a dynamic track ended on request GOAWAY: {e}"
+        );
     }
     tracing::info!(
         "Ended a dynamic track on request GOAWAY: request_id={request_id}, track={}",
@@ -469,29 +461,19 @@ pub(super) async fn handle_publisher_request_event(
         // 新しい Group で送り直す (draft-ietf-moq-msf-02 §5: 独立した
         // カタログは新しい Group の先頭に置く MUST)。次の定周期の
         // republish を待つと購読直後の相手にカタログが届かない
-        if accepted.track == PublishedTrack::Catalog && context.catalog.publication.can_republish()
-        {
-            let result = republish_catalog_at_next_group(
+        if accepted.track == PublishedTrack::Catalog
+            && let Some(e) = republish_catalog_if_ready(
                 context.client,
-                catalog_sink(
-                    context.client,
-                    context.catalog_publish_target.as_ref(),
-                    context.handle,
-                    context.data_plane,
-                    *context.catalog_request_id,
-                ),
+                context.catalog_publish_target.as_ref(),
                 context.handle,
                 context.data_plane,
                 *context.catalog_request_id,
                 context.catalog,
                 context.peer_subscriptions,
             )
-            .await;
-            if let Some(e) = result.publish_error {
-                tracing::warn!(
-                    "Failed to send the catalog to a newly accepted peer subscription: {e}"
-                );
-            }
+            .await
+        {
+            tracing::warn!("Failed to send the catalog to a newly accepted peer subscription: {e}");
         }
     }
     Ok(false)
@@ -709,28 +691,21 @@ pub(super) async fn handle_publisher_session_event(
                 // 新しい Group で送り直す (draft-ietf-moq-msf-02 §5: 独立したカタログは
                 // 新しい Group の先頭に置く MUST)。定周期の republish を待つと購読直後の
                 // 相手にカタログが届かない
-                if track == PublishedTrack::Catalog && context.catalog.publication.can_republish() {
-                    let result = republish_catalog_at_next_group(
+                if track == PublishedTrack::Catalog
+                    && let Some(e) = republish_catalog_if_ready(
                         context.client,
-                        catalog_sink(
-                            context.client,
-                            context.catalog_publish_target.as_ref(),
-                            context.handle,
-                            context.data_plane,
-                            *context.catalog_request_id,
-                        ),
+                        context.catalog_publish_target.as_ref(),
                         context.handle,
                         context.data_plane,
                         *context.catalog_request_id,
                         context.catalog,
                         context.peer_subscriptions,
                     )
-                    .await;
-                    if let Some(e) = result.publish_error {
-                        tracing::warn!(
-                            "Failed to send the catalog to a newly accepted derived subscription: {e}"
-                        );
-                    }
+                    .await
+                {
+                    tracing::warn!(
+                        "Failed to send the catalog to a newly accepted derived subscription: {e}"
+                    );
                 }
             }
             if let Some(track) = context.dynamic_tracks.iter_mut().find(|track| {
@@ -756,28 +731,20 @@ pub(super) async fn handle_publisher_session_event(
                     audio_config_sent: false,
                     ended: false,
                 });
-                if context.catalog.publication.can_republish() {
-                    let result = republish_catalog_at_next_group(
-                        context.client,
-                        catalog_sink(
-                            context.client,
-                            context.catalog_publish_target.as_ref(),
-                            context.handle,
-                            context.data_plane,
-                            *context.catalog_request_id,
-                        ),
-                        context.handle,
-                        context.data_plane,
-                        *context.catalog_request_id,
-                        context.catalog,
-                        context.peer_subscriptions,
-                    )
-                    .await;
-                    if let Some(e) = result.publish_error {
-                        tracing::warn!(
-                            "Failed to send the catalog after a dynamic track was established: {e}"
-                        );
-                    }
+                if let Some(e) = republish_catalog_if_ready(
+                    context.client,
+                    context.catalog_publish_target.as_ref(),
+                    context.handle,
+                    context.data_plane,
+                    *context.catalog_request_id,
+                    context.catalog,
+                    context.peer_subscriptions,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        "Failed to send the catalog after a dynamic track was established: {e}"
+                    );
                 }
                 tracing::info!(
                     "Established a dynamic track: request_id={request_id}, track={}",

@@ -39,6 +39,7 @@ use super::cose::{Algorithm, CoseEncodingOptions, CoseError, CoseMessage, CoseSi
 use super::crypto::{CoseCrypto, CoseKey, CryptoError, DigestAlgorithm, default_signing_algorithm};
 use super::jwk::{Jwk, JwkError};
 use super::jwt::{JwsCompact, JwtError};
+use super::replay::{Deadline, evict_expired};
 use crate::message::common::TrackNamespace;
 use crate::name;
 
@@ -806,27 +807,6 @@ impl DpopProof {
     }
 }
 
-/// 期限の昇順で比較するための `f64` ラッパー
-///
-/// 期限は検証済みの有限値だけを格納する。`f64` は `Ord` を実装しないため
-/// `total_cmp` で全順序を与え、`BTreeMap` のキーに使う。
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Deadline(f64);
-
-impl Eq for Deadline {}
-
-impl Ord for Deadline {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-impl PartialOrd for Deadline {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// jti によるリプレイ保護のキャッシュ
 ///
 /// アプリケーションが 1 つの主体 (トークンの有効期間や検証主体) ごとに保持する。
@@ -956,19 +936,9 @@ impl DpopReplayCache {
         // 参照時刻が保持期限と等しい間は記録を保持し、超えた後だけ解放する。現在の
         // proof のウィンドウではなく、キャッシュに固定した最大ウィンドウで判定する
         // 期限の昇順索引の先頭から、保持期限を過ぎた記録だけを pop する
-        loop {
-            let expired = match self.deadlines.first_key_value() {
-                Some(((deadline, _), _)) => reference_time_seconds > deadline.0,
-                None => false,
-            };
-            if !expired {
-                break;
-            }
-            let Some(((_, expired_jti), _)) = self.deadlines.pop_first() else {
-                break;
-            };
+        evict_expired(&mut self.deadlines, reference_time_seconds, |expired_jti| {
             self.entries.remove(&expired_jti);
-        }
+        });
         if self.entries.contains_key(jti) {
             return Err(DpopError::Replayed);
         }
@@ -1438,19 +1408,9 @@ impl CwtDpopReplayCache {
         // 参照時刻が保持期限と等しい間は記録を保持し、超えた後だけ解放する。現在の
         // proof のウィンドウではなく、キャッシュに固定した最大ウィンドウで判定する
         // 期限の昇順索引の先頭から、保持期限を過ぎた記録だけを pop する
-        loop {
-            let expired = match self.deadlines.first_key_value() {
-                Some(((deadline, _), _)) => reference_time_seconds > deadline.0,
-                None => false,
-            };
-            if !expired {
-                break;
-            }
-            let Some(((_, expired_cti), _)) = self.deadlines.pop_first() else {
-                break;
-            };
+        evict_expired(&mut self.deadlines, reference_time_seconds, |expired_cti| {
             self.entries.remove(&expired_cti);
-        }
+        });
         if self.entries.contains_key(cti) {
             return Err(DpopError::Replayed);
         }
@@ -2494,14 +2454,7 @@ fn json_error(error: nojson::JsonParseError) -> DpopError {
 
 /// 必須の文字列メンバーを取り出す
 fn required_string(value: RawJsonValue<'_, '_>, name: &'static str) -> Result<String, DpopError> {
-    let text: String = value
-        .to_member(name)
-        .map_err(json_error)?
-        .required()
-        .map_err(json_error)?
-        .try_into()
-        .map_err(json_error)?;
-    Ok(text)
+    super::json::required_string(value, name, &json_error)
 }
 
 /// 任意の文字列メンバーを取り出す
@@ -2509,11 +2462,7 @@ fn optional_string(
     value: RawJsonValue<'_, '_>,
     name: &'static str,
 ) -> Result<Option<String>, DpopError> {
-    let Some(member) = value.to_member(name).map_err(json_error)?.optional() else {
-        return Ok(None);
-    };
-    let text: String = member.try_into().map_err(json_error)?;
-    Ok(Some(text))
+    super::json::optional_string(value, name, &json_error)
 }
 
 /// 必須の数値メンバーを取り出す

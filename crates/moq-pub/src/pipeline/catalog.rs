@@ -579,23 +579,13 @@ pub(super) async fn handle_catalog_republish(
         peer_subscriptions,
         session_ended,
     } = context;
-    // cmaf ではカタログが確定するまで送り直さない
-    if !catalog.publication.can_republish() {
-        return Ok(LoopFlow::Continue);
-    }
     // 独立したカタログを新しい Group の先頭に置き直す
     // (draft-ietf-moq-msf-02 §5 (Catalog) / §6.1 (Group numbering))。
     // relay の cache から落ちる前に送り直すことで、配信開始後に購読を始めた相手も
     // cache のカタログを FETCH で取得できる。
-    let mut result = republish_catalog_at_next_group(
+    let publish_error = republish_catalog_if_ready(
         client,
-        catalog_sink(
-            client,
-            catalog_publish_target.as_ref(),
-            handle,
-            data_plane,
-            *catalog_request_id,
-        ),
+        catalog_publish_target.as_ref(),
         handle,
         data_plane,
         *catalog_request_id,
@@ -603,7 +593,7 @@ pub(super) async fn handle_catalog_republish(
         peer_subscriptions,
     )
     .await;
-    handle_catalog_publish_error(client, session_ended, result.publish_error.take()).await
+    handle_catalog_publish_error(client, session_ended, publish_error).await
 }
 
 /// カタログ送出のエラーの扱い
@@ -996,6 +986,44 @@ pub(super) fn catalog_sink<'a>(
         data_plane,
         start_location: publish_start_location(client, migrated, catalog_request_id),
     }
+}
+
+/// カタログが確定していれば、現在の送信先へ次の Group で送り直す
+///
+/// カタログ未確定 (cmaf の確定前) のときは送らずに `None` を返す。送信を試みた場合は
+/// 送出の失敗を返すので、呼び出し側は文脈に合った warn ログを出す。
+///
+/// 送信先の session は [`catalog_sink`] が `catalog_publish_target` から選ぶ。
+pub(super) async fn republish_catalog_if_ready(
+    client: &MoqtClient,
+    catalog_publish_target: Option<&PublishTarget>,
+    handle: &StreamHandle,
+    data_plane: &DataPlaneHandle,
+    catalog_request_id: u64,
+    catalog: &mut CatalogState,
+    peer_subscriptions: &[PeerSubscription],
+) -> Option<Error> {
+    // カタログ未確定 (cmaf の確定前) は送出を飛ばす
+    if !catalog.publication.can_republish() {
+        return None;
+    }
+    let result = republish_catalog_at_next_group(
+        client,
+        catalog_sink(
+            client,
+            catalog_publish_target,
+            handle,
+            data_plane,
+            catalog_request_id,
+        ),
+        handle,
+        data_plane,
+        catalog_request_id,
+        catalog,
+        peer_subscriptions,
+    )
+    .await;
+    result.publish_error
 }
 
 /// カタログを指定 Group で送り直す

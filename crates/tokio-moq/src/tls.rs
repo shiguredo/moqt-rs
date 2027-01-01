@@ -74,6 +74,15 @@ pub(crate) fn build_client_config(
     Ok(Arc::new(tls_config))
 }
 
+/// CA 証明書の PEM をファイルから読み込む
+///
+/// 読み込みに失敗した場合は `Err` にファイルパスと OS のエラーを含むメッセージを返す。
+/// トランスポート種別ごとに [`TransportError`] の variant が異なるため、variant への
+/// 変換は呼び出し側で行う。
+pub(crate) fn read_ca_cert_pem(path: &str) -> std::result::Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("failed to read certificate '{path}': {e}"))
+}
+
 /// QUIC 用の rustls クライアント設定を構築する
 ///
 /// `cert_path` が指定された場合は、そのファイルを CA 証明書として読み込んで検証を行う。
@@ -90,9 +99,7 @@ pub(crate) fn build_quic_client_config(
     }
     match cert_path {
         Some(path) => {
-            let pem = std::fs::read_to_string(path).map_err(|e| {
-                TransportError::Quic(format!("failed to read certificate '{path}': {e}"))
-            })?;
+            let pem = read_ca_cert_pem(path).map_err(TransportError::Quic)?;
             build_client_config(Some(&pem), false, alpn)
         }
         None => build_client_config(None, false, alpn),

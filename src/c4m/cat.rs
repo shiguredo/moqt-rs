@@ -36,6 +36,7 @@ use super::cose::{
     HEADER_KEY_ID, HEADER_TYPE, Header, KeyId,
 };
 use super::crypto::{CoseCrypto, CoseKey, CryptoError};
+use super::replay::{Deadline, evict_expired};
 use super::{C4mError, CLAIM_MOQT, CLAIM_MOQT_REVAL, CatDpop, MoqtAction, MoqtClaim, number_value};
 
 /// CWT の `iss` (RFC 8392 §3.1.1)
@@ -1021,27 +1022,6 @@ struct BearerReplayBinding {
     retain_until: f64,
 }
 
-/// 期限の昇順で比較するための `f64` ラッパー
-///
-/// 期限は検証済みの有限値だけを格納する。`f64` は `Ord` を実装しないため
-/// `total_cmp` で全順序を与え、`BTreeMap` のキーに使う。
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Deadline(f64);
-
-impl Eq for Deadline {}
-
-impl Ord for Deadline {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-impl PartialOrd for Deadline {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// bearer トークンの cti を接続に束縛するリプレイキャッシュ
 ///
 /// draft-ietf-moq-c4m-02 §3 の `catreplay` 1 を「単一接続」の意味で扱うための、
@@ -1175,19 +1155,9 @@ impl BearerReplayCache {
         // ここから先は束縛が成功する経路である。参照時刻が保持期限を超えた記録だけを
         // 解放する (等しい間は保持する)。期限の昇順索引の先頭から、保持期限を過ぎた
         // 記録だけを pop する。
-        loop {
-            let expired = match self.deadlines.first_key_value() {
-                Some(((deadline, _), _)) => reference_time_seconds > deadline.0,
-                None => false,
-            };
-            if !expired {
-                break;
-            }
-            let Some(((_, expired_cti), _)) = self.deadlines.pop_first() else {
-                break;
-            };
+        evict_expired(&mut self.deadlines, reference_time_seconds, |expired_cti| {
             self.bindings.remove(&expired_cti);
-        }
+        });
         match self.bindings.get_mut(cti) {
             // 期限切れの記録は上の解放処理で消えているため、残っているのは同じ接続の
             // 記録だけである

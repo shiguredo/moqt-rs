@@ -193,14 +193,7 @@ fn decode_segment(text: &str) -> Result<Vec<u8>, JwtError> {
 
 /// 必須の文字列メンバーを取り出す
 fn required_string(value: RawJsonValue<'_, '_>, name: &'static str) -> Result<String, JwtError> {
-    let text: String = value
-        .to_member(name)
-        .map_err(json_error)?
-        .required()
-        .map_err(json_error)?
-        .try_into()
-        .map_err(json_error)?;
-    Ok(text)
+    super::json::required_string(value, name, &json_error)
 }
 
 /// 任意の文字列メンバーを取り出す
@@ -208,9 +201,5 @@ fn optional_string(
     value: RawJsonValue<'_, '_>,
     name: &'static str,
 ) -> Result<Option<String>, JwtError> {
-    let Some(member) = value.to_member(name).map_err(json_error)?.optional() else {
-        return Ok(None);
-    };
-    let text: String = member.try_into().map_err(json_error)?;
-    Ok(Some(text))
+    super::json::optional_string(value, name, &json_error)
 }

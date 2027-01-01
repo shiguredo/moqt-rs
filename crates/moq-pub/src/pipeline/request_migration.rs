@@ -257,31 +257,22 @@ pub(super) async fn handle_migrated_catalog(
     });
     // 新しい session でカタログを次の Group で送り直す
     // (draft-ietf-moq-msf-02 §5 (Catalog) / §6.1 (Group numbering))
-    let sink = catalog_sink(
+    // カタログ未確定 (cmaf の確定前) は side session でも未確定のまま続け、確定した時点で
+    // その時点の送り先へ送る (helper が can_republish を判定する)
+    if let Some(e) = republish_catalog_if_ready(
         context.client,
         context.catalog_publish_target.as_ref(),
         context.handle,
         context.data_plane,
         *context.catalog_request_id,
-    );
-    // カタログ未確定 (cmaf の確定前) は side session でも未確定のまま続け、確定した時点で
-    // その時点の送り先へ送る
-    if context.catalog.publication.can_republish() {
-        let result = republish_catalog_at_next_group(
-            context.client,
-            sink,
-            context.handle,
-            context.data_plane,
-            *context.catalog_request_id,
-            context.catalog,
-            context.peer_subscriptions,
-        )
-        .await;
-        if let Some(e) = result.publish_error {
-            tracing::warn!(
-                "Failed to republish the catalog on the request migration side session: {e}"
-            );
-        }
+        context.catalog,
+        context.peer_subscriptions,
+    )
+    .await
+    {
+        tracing::warn!(
+            "Failed to republish the catalog on the request migration side session: {e}"
+        );
     }
 }
 

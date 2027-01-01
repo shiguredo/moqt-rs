@@ -2049,62 +2049,9 @@ impl MsfCloneTrack {
             (None, None)
         };
 
-        // draft-ietf-moq-msf-02 §5.2.9 (Target latency) / §5.2.10 (Buffers):
-        // 継承解決後に targetLatency と buffers が共存してはならない。
-        // clone 側と親側で別々に指定された場合もここで検出する。
-        validate_target_latency_buffers_exclusive(target_latency, buffers.as_ref())?;
-
-        // draft-ietf-moq-msf-02 §5.2.36 (Track duration): isLive=true なら trackDuration は禁止
-        if is_live && track_duration.is_some() {
-            return Err(MessageError::InvalidCatalog(
-                "trackDuration MUST NOT be included when isLive is true".to_string(),
-            ));
-        }
-
-        // draft-ietf-moq-msf-02 §5.2.6 (Event timeline type): eventtimeline なら eventType 必須、それ以外では禁止
-        let is_event_timeline = matches!(packaging, MsfPackaging::EventTimeline);
-        if is_event_timeline && event_type.is_none() {
-            return Err(MessageError::InvalidCatalog(
-                "eventType is required when packaging is 'eventtimeline'".to_string(),
-            ));
-        }
-        validate_event_type_not_set_when_not_event_timeline(
-            Some(&packaging),
-            event_type.as_deref(),
-        )?;
-
-        // draft-ietf-moq-msf-02 §7.2 (Media Timeline Catalog requirements) / §8.3 (Event Timeline Catalog requirements):
-        // timeline は depends 必須、mimeType=application/json 必須
-        let is_media_timeline = matches!(packaging, MsfPackaging::MediaTimeline);
-        if is_media_timeline && depends.is_empty() {
-            return Err(MessageError::InvalidCatalog(
-                "mediatimeline track MUST have a 'depends' attribute".to_string(),
-            ));
-        }
-
-        // draft-ietf-moq-msf-02 §5.2.39 (Cipher suite) / §4.4.3 (Recommended encryption scheme):
-        // cipherSuite は encryptionScheme が moq-secure-objects のときだけ必須。
-        if encryption_scheme.as_deref() == Some("moq-secure-objects") && cipher_suite.is_none() {
-            return Err(MessageError::InvalidCatalog(
-                "cipherSuite MUST be present with moq-secure-objects".to_string(),
-            ));
-        }
-        if encryption_scheme.as_deref() == Some("moq-secure-objects")
-            && let Some(ref suite) = cipher_suite
-            && !SUPPORTED_CIPHER_SUITES.contains(&suite.as_str())
-        {
-            return Err(MessageError::InvalidCatalog(format!(
-                "unsupported cipherSuite '{suite}' with moq-secure-objects"
-            )));
-        }
-        if encryption_scheme.as_deref() == Some("moq-secure-objects")
-            && (key_id.is_none() || track_base_key.is_none())
-        {
-            return Err(MessageError::InvalidCatalog(
-                "keyId and trackBaseKey MUST be present with moq-secure-objects".to_string(),
-            ));
-        }
-
+        // 個別の検証はこの直後に構築する track へ validate_full_track を適用して行う。
+        // clone の継承結果に対して同じ規則を二重に持つと、片側だけ更新されて食い違うため、
+        // ここでは検証せず validate_full_track に一本化する。
         let track = MsfTrack {
             name: self.name,
             namespace,

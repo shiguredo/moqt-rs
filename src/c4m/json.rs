@@ -25,3 +25,35 @@ pub(crate) fn find_duplicate_member(
     }
     Ok(None)
 }
+
+/// 必須の文字列メンバーを取り出す
+///
+/// `parse_error` は [`nojson::JsonParseError`] を呼び出し側のエラー型へ写す関数である。
+/// 各モジュールのエラー型が異なるため、写像だけを呼び出し側から受け取る。
+pub(crate) fn required_string<E>(
+    value: RawJsonValue<'_, '_>,
+    name: &'static str,
+    parse_error: &impl Fn(nojson::JsonParseError) -> E,
+) -> Result<String, E> {
+    let text: String = value
+        .to_member(name)
+        .map_err(parse_error)?
+        .required()
+        .map_err(parse_error)?
+        .try_into()
+        .map_err(parse_error)?;
+    Ok(text)
+}
+
+/// 任意の文字列メンバーを取り出す
+pub(crate) fn optional_string<E>(
+    value: RawJsonValue<'_, '_>,
+    name: &'static str,
+    parse_error: &impl Fn(nojson::JsonParseError) -> E,
+) -> Result<Option<String>, E> {
+    let Some(member) = value.to_member(name).map_err(parse_error)?.optional() else {
+        return Ok(None);
+    };
+    let text: String = member.try_into().map_err(parse_error)?;
+    Ok(Some(text))
+}

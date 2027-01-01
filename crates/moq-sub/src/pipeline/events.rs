@@ -227,17 +227,20 @@ pub(super) fn handle_catalog_object(
 /// control stream の GOAWAY では session 全体の移行を、request stream の GOAWAY では
 /// 当該 request だけの移行をバックグラウンドで開始する。移行を行わない場合は
 /// `goaway_received` を立てて、購読の終了 (STOP_SENDING) を送る経路へ乗せる。
-/// control stream の GOAWAY による session 全体の移行を開始する
+/// 移行リクエストを組み立ててバックグラウンドの移行タスクを起動する
 ///
-/// 移行の連鎖を抑え、移行中は二重に移行しない。移行を開始したらバックグラウンドの
-/// タスクへ委ね、main ループは旧 session の受信を続ける。
-pub(super) async fn handle_session_goaway(
+/// 二重移行や rate limit の判定は呼び出し側が済ませていること。`timeout` は GOAWAY の
+/// Timeout (drain では 0)、`use_url_auth_tokens` が true のときは選択済みの認可トークンを
+/// 移行先へ送らず、移行先 URL の cat_tokens を使う。
+///
+/// 戻り値は開始に使った期限と、開始ログに使う last_locations である。
+fn start_migration_task(
     state: &mut PipelineState,
-    target: tokio_moq::MigrationTarget,
+    target_url: ServerUrl,
     timeout: u64,
-) -> Result<bool> {
+    use_url_auth_tokens: bool,
+) -> (MigrationDeadline, LastReceivedLocations) {
     let PipelineState {
-        url,
         transport,
         cert,
         insecure,
@@ -247,16 +250,65 @@ pub(super) async fn handle_session_goaway(
         permanently_ended_tracks,
         resubscribe_plan,
         last_received_locations,
-        goaway_received,
         migration_rx,
         migration_in_progress,
         migration_task,
         migration_boundary_snapshot,
-        migration_limiter,
         ..
     } = state;
+    let deadline = MigrationDeadline::after_goaway(Instant::now(), timeout);
+    let last_locations = *last_received_locations
+        .lock()
+        .expect("last locations の lock が poison されていないこと");
+    let request = MigrationRequest {
+        url: target_url,
+        transport: *transport,
+        cert: cert.clone(),
+        insecure: *insecure,
+        multipath: multipath.clone(),
+        plan: {
+            let (mut plan, resolve_as_ended) = plan_for_migration(
+                resubscribe_plan,
+                permanently_ended_tracks,
+                publish_done_pending,
+            );
+            if use_url_auth_tokens {
+                plan.use_url_auth_tokens();
+            }
+            for (request_id, kind) in resolve_as_ended {
+                // 移行開始時点で恒久終了扱いに切り替える
+                // (cleanup 完了を待たずに plan から外す)
+                publish_done_pending.remove(&request_id);
+                permanently_ended_tracks.insert(kind);
+            }
+            plan
+        },
+        last_locations,
+        deadline,
+    };
+    *migration_boundary_snapshot = Some(last_locations);
+    let (task, receiver) = spawn_migration(task_monitor, request);
+    *migration_task = Some(task);
+    *migration_rx = Some(receiver);
+    *migration_in_progress = true;
+    (deadline, last_locations)
+}
+
+/// control stream の GOAWAY による session 全体の移行を開始する
+///
+/// 移行の連鎖を抑え、移行中は二重に移行しない。移行を開始したらバックグラウンドの
+/// タスクへ委ね、main ループは旧 session の受信を続ける。
+pub(super) async fn handle_session_goaway(
+    state: &mut PipelineState,
+    target: tokio_moq::MigrationTarget,
+    timeout: u64,
+) -> Result<bool> {
     // 移行の連鎖を抑え、移行中は二重に移行しない
-    match begin_migration(*migration_in_progress, migration_limiter, Instant::now()) {
+    match begin_migration(
+        state.migration_in_progress,
+        &mut state.migration_limiter,
+        Instant::now(),
+    ) {
         MigrationStart::AlreadyInProgress => {
             tracing::debug!("Ignoring a GOAWAY received while a migration is in progress");
             return Ok(false);
@@ -266,7 +318,7 @@ pub(super) async fn handle_session_goaway(
                 "Refusing to migrate the session: too many migrations within {:?}",
                 MIGRATION_LIMIT_WINDOW,
             );
-            *goaway_received = true;
+            state.goaway_received = true;
             return Ok(true);
         }
         MigrationStart::Start => {}
@@ -274,65 +326,30 @@ pub(super) async fn handle_session_goaway(
     // 移行先 URI の msf fragment の connection が現在の
     // 接続経路と矛盾する場合は移行しない
     // (draft-ietf-moq-msf-02 §11.1.1)
-    if let Err(e) = tokio_moq::resolve_transport(Some(*transport), &target.url) {
+    if let Err(e) = tokio_moq::resolve_transport(Some(state.transport), &target.url) {
         tracing::warn!("GOAWAY migration target conflicts with the current transport: {e}");
         // GOAWAY を受けた後に終了するため、購読の終了
         // (STOP_SENDING) を送る経路に乗せる
-        *goaway_received = true;
+        state.goaway_received = true;
         return Ok(true);
     }
-    {
-        // control stream の GOAWAY: 移行先の確立と購読の
-        // 張り直しはバックグラウンドのタスクへ移す。main
-        // ループは旧 session の受信、catalog の適用、stream
-        // の accept を続ける (§6.6.1)
-        let deadline = MigrationDeadline::after_goaway(Instant::now(), timeout);
-        let last_locations = *last_received_locations
-            .lock()
-            .expect("last locations の lock が poison されていないこと");
-        // 別 origin へ移行するときは選択済みの認可トークンを送らない。
-        // 移行先 URL の cat_tokens を使う (credential の漏洩を避ける)。authInfo が無い
-        // track は空のままにする
-        let use_url_auth_tokens = !same_origin(url, &target.url);
-        let request = MigrationRequest {
-            url: target.url,
-            transport: *transport,
-            cert: cert.clone(),
-            insecure: *insecure,
-            multipath: multipath.clone(),
-            plan: {
-                let (mut plan, resolve_as_ended) = plan_for_migration(
-                    resubscribe_plan,
-                    permanently_ended_tracks,
-                    publish_done_pending,
-                );
-                if use_url_auth_tokens {
-                    plan.use_url_auth_tokens();
-                }
-                for (request_id, kind) in resolve_as_ended {
-                    // 移行開始時点で恒久終了扱いに切り替える
-                    // (cleanup 完了を待たずに plan から外す)
-                    publish_done_pending.remove(&request_id);
-                    permanently_ended_tracks.insert(kind);
-                }
-                plan
-            },
-            last_locations,
-            deadline,
-        };
-        *migration_boundary_snapshot = Some(last_locations);
-        let (task, receiver) = spawn_migration(task_monitor, request);
-        *migration_task = Some(task);
-        *migration_rx = Some(receiver);
-        *migration_in_progress = true;
-        tracing::info!(
-            "Started a background migration: timeout={}ms, local_default={}, last_locations={:?}",
-            timeout,
-            deadline.uses_local_default(),
-            last_locations,
-        );
-        Ok(false)
-    }
+    // control stream の GOAWAY: 移行先の確立と購読の
+    // 張り直しはバックグラウンドのタスクへ移す。main
+    // ループは旧 session の受信、catalog の適用、stream
+    // の accept を続ける (§6.6.1)
+    // 別 origin へ移行するときは選択済みの認可トークンを送らない。
+    // 移行先 URL の cat_tokens を使う (credential の漏洩を避ける)。authInfo が無い
+    // track は空のままにする
+    let use_url_auth_tokens = !same_origin(&state.url, &target.url);
+    let (deadline, last_locations) =
+        start_migration_task(state, target.url, timeout, use_url_auth_tokens);
+    tracing::info!(
+        "Started a background migration: timeout={}ms, local_default={}, last_locations={:?}",
+        timeout,
+        deadline.uses_local_default(),
+        last_locations,
+    );
+    Ok(false)
 }
 
 /// request stream の GOAWAY による request 単位の移行を行う
@@ -2974,25 +2991,11 @@ pub(super) fn handle_webtransport_state_change(
 /// drain だけが届いた場合は GOAWAY がまだ届いていないため、Timeout 0 (ローカルの既定値) を
 /// 使う。既に移行中か、短期間に移行しすぎている場合は移行を始めない。
 pub(super) fn start_transport_drain_migration(state: &mut PipelineState) {
-    let PipelineState {
-        url,
-        transport,
-        cert,
-        insecure,
-        multipath,
-        task_monitor,
-        publish_done_pending,
-        permanently_ended_tracks,
-        resubscribe_plan,
-        last_received_locations,
-        migration_rx,
-        migration_in_progress,
-        migration_task,
-        migration_boundary_snapshot,
-        migration_limiter,
-        ..
-    } = state;
-    match begin_migration(*migration_in_progress, migration_limiter, Instant::now()) {
+    match begin_migration(
+        state.migration_in_progress,
+        &mut state.migration_limiter,
+        Instant::now(),
+    ) {
         MigrationStart::AlreadyInProgress => {
             tracing::debug!("Ignoring a transport drain while a migration is in progress");
         }
@@ -3005,38 +3008,9 @@ pub(super) fn start_transport_drain_migration(state: &mut PipelineState) {
             );
         }
         MigrationStart::Start => {
-            let deadline = MigrationDeadline::after_goaway(Instant::now(), 0);
-            let last_locations = *last_received_locations
-                .lock()
-                .expect("last locations の lock が poison されていないこと");
-            let request = MigrationRequest {
-                url: url.clone(),
-                transport: *transport,
-                cert: cert.clone(),
-                insecure: *insecure,
-                multipath: multipath.clone(),
-                plan: {
-                    let (plan, resolve_as_ended) = plan_for_migration(
-                        resubscribe_plan,
-                        permanently_ended_tracks,
-                        publish_done_pending,
-                    );
-                    for (request_id, kind) in resolve_as_ended {
-                        // 移行開始時点で恒久終了扱いに切り替える
-                        // (cleanup 完了を待たずに plan から外す)
-                        publish_done_pending.remove(&request_id);
-                        permanently_ended_tracks.insert(kind);
-                    }
-                    plan
-                },
-                last_locations,
-                deadline,
-            };
-            *migration_boundary_snapshot = Some(last_locations);
-            let (task, receiver) = spawn_migration(task_monitor, request);
-            *migration_task = Some(task);
-            *migration_rx = Some(receiver);
-            *migration_in_progress = true;
+            // drain では移行先は現在の URL のまま、GOAWAY の Timeout も持たない
+            let target_url = state.url.clone();
+            let (deadline, last_locations) = start_migration_task(state, target_url, 0, false);
             tracing::info!(
                 "Started a background migration on transport drain: local_default={}, last_locations={:?}",
                 deadline.uses_local_default(),

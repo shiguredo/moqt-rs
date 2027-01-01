@@ -86,29 +86,18 @@ pub(super) async fn apply_republished_request(
             // (draft-ietf-moq-msf-02 §5 (Catalog) /
             // §6.1 (Group numbering))
             // カタログ未確定 (cmaf の確定前) は送出を飛ばし、PUBLISH の張り直しだけを行う
-            if context.catalog.publication.can_republish() {
-                let sink = catalog_sink(
-                    context.client,
-                    context.catalog_publish_target.as_ref(),
-                    context.handle,
-                    context.data_plane,
-                    *context.catalog_request_id,
-                );
-                let result = republish_catalog_at_next_group(
-                    context.client,
-                    sink,
-                    context.handle,
-                    context.data_plane,
-                    *context.catalog_request_id,
-                    context.catalog,
-                    context.peer_subscriptions,
-                )
-                .await;
-                if let Some(e) = result.publish_error {
-                    tracing::warn!(
-                        "Failed to republish the catalog after re-issuing its PUBLISH: {e}"
-                    );
-                }
+            if let Some(e) = republish_catalog_if_ready(
+                context.client,
+                context.catalog_publish_target.as_ref(),
+                context.handle,
+                context.data_plane,
+                *context.catalog_request_id,
+                context.catalog,
+                context.peer_subscriptions,
+            )
+            .await
+            {
+                tracing::warn!("Failed to republish the catalog after re-issuing its PUBLISH: {e}");
             }
         }
         Ok(PublishTrack::Audio) => {
@@ -778,27 +767,18 @@ pub(super) async fn republish_catalog_on_migrated_session(
     context: &mut MigrationResultContext<'_>,
 ) {
     // カタログ未確定 (cmaf の確定前) はセッション移行後も未確定のまま続け、確定した時点で
-    // カタログを送る
-    if !context.catalog.publication.can_republish() {
-        return;
-    }
-    let result = republish_catalog_at_next_group(
+    // カタログを送る (helper が can_republish を判定する)
+    if let Some(e) = republish_catalog_if_ready(
         context.client,
-        catalog_sink(
-            context.client,
-            context.catalog_publish_target.as_ref(),
-            context.handle,
-            context.data_plane,
-            *context.catalog_request_id,
-        ),
+        context.catalog_publish_target.as_ref(),
         context.handle,
         context.data_plane,
         *context.catalog_request_id,
         context.catalog,
         context.peer_subscriptions,
     )
-    .await;
-    if let Some(e) = result.publish_error {
+    .await
+    {
         tracing::warn!("Failed to republish the catalog on the new session: {e}");
     }
 }

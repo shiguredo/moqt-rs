@@ -30,6 +30,7 @@ pub mod jwt;
 
 pub(crate) mod base64url;
 pub(crate) mod json;
+pub(crate) mod replay;
 
 use alloc::vec;
 use alloc::vec::Vec;

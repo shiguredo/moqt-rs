@@ -342,7 +342,6 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use alloc::collections::VecDeque;
     use alloc::vec::Vec;
 
     use super::{
@@ -351,25 +350,17 @@ mod tests {
     };
     use crate::message::common::TrackNamespace;
     use crate::message_parameter::{MessageParameter, MessageParameterValue, PARAM_EXPIRES};
-    use crate::session::types::{
-        DeliveryTimeoutState, DynamicGroupsSupport, StreamCountState, SubscriptionInitiator,
-        SubscriptionRangeFilters, SubscriptionState, TrackRole,
-    };
-    use crate::track_properties::TrackProperties;
+    use crate::session::types::{DeliveryTimeoutState, SubscriptionInitiator, TrackRole};
 
     fn empty_subscription() -> Subscription {
-        Subscription {
-            request_id: 0,
-            initiator: SubscriptionInitiator::Subscriber,
-            my_role: TrackRole::Subscriber,
-            track_namespace: TrackNamespace::new(Vec::new()).expect("空のトラック名前空間は有効"),
-            track_name: Vec::new(),
-            track_alias: None,
-            state: SubscriptionState::Pending,
-            paused: false,
-            largest_location: None,
-            largest_received_location: None,
-            delivery_timeouts: DeliveryTimeoutState {
+        Subscription::new_pending(
+            0,
+            SubscriptionInitiator::Subscriber,
+            TrackRole::Subscriber,
+            TrackNamespace::new(Vec::new()).expect("空のトラック名前空間は有効"),
+            Vec::new(),
+            None,
+            DeliveryTimeoutState {
                 subscriber_object_ms: None,
                 subscriber_subgroup_ms: None,
                 publisher_object_ms: None,
@@ -378,34 +369,7 @@ mod tests {
                 effective_subgroup_ms: None,
                 subgroup_overrides: hashbrown::HashMap::new(),
             },
-            expires: None,
-            dynamic_groups: DynamicGroupsSupport::Unknown,
-            default_publisher_priority: None,
-            default_publisher_group_order: None,
-            peer_track_properties: TrackProperties::new(),
-            stream_counts: StreamCountState {
-                published_count: 0,
-                incoming_subgroup_count: 0,
-                open_incoming_subgroup_count: 0,
-            },
-            publish_done: None,
-            pending_publish_done: None,
-            local_publish_done_sent: false,
-            filter: None,
-            subscriber_priority: None,
-            group_order: None,
-            subscribe_tracks_id: None,
-            // PUBLISH に INCLUDE_PROPERTIES は出現しない (draft-ietf-moq-transport-23 §9.19.22)
-            include_properties: None,
-            filter_start: None,
-            filter_end: None,
-            range_filters: SubscriptionRangeFilters::default(),
-            ended_groups: alloc::collections::BTreeMap::new(),
-            end_of_track: None,
-            pending_update_params: VecDeque::new(),
-            pending_outgoing_update_filters: VecDeque::new(),
-            pending_outgoing_update_fill_ids: VecDeque::new(),
-        }
+        )
     }
 
     #[test]

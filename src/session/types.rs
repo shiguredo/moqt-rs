@@ -1885,14 +1885,12 @@ impl DeadlineTimer {
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, BoundedSuffixSet, DeadlineTimer, DeliveryTimeoutState, DynamicGroupsSupport,
-        HashMap, MAX_ENDED_GROUPS_PER_SUBSCRIPTION, ReceivedNamespaceSet, StreamCountState,
-        Subscription, SubscriptionInitiator, SubscriptionPublishDone, SubscriptionRangeFilters,
-        SubscriptionState, TrackKeySet, TrackNamespace, TrackRole,
+        BoundedSuffixSet, DeadlineTimer, DeliveryTimeoutState, HashMap,
+        MAX_ENDED_GROUPS_PER_SUBSCRIPTION, ReceivedNamespaceSet, StreamCountState, Subscription,
+        SubscriptionInitiator, SubscriptionPublishDone, SubscriptionState, TrackKeySet,
+        TrackNamespace, TrackRole,
     };
     use crate::message::ReasonPhrase;
-    use crate::track_properties::TrackProperties;
-    use alloc::collections::VecDeque;
     use alloc::vec;
 
     /// 最小限のフィールドだけ埋めた Subscription を作る (cleanup_ready 専用)
@@ -1902,31 +1900,7 @@ mod tests {
         open_incoming_subgroup_stream_count: u64,
     ) -> Subscription {
         let mut sub = Subscription {
-            request_id: 1,
-            initiator: SubscriptionInitiator::Subscriber,
-            my_role: TrackRole::Subscriber,
-            track_namespace: TrackNamespace::new(vec![b"live".to_vec()])
-                .expect("正当な namespace である"),
-            track_name: b"cam".to_vec(),
-            track_alias: Some(1),
             state: SubscriptionState::Terminated,
-            paused: false,
-            largest_location: None,
-            largest_received_location: None,
-            delivery_timeouts: DeliveryTimeoutState {
-                subscriber_object_ms: None,
-                subscriber_subgroup_ms: None,
-                publisher_object_ms: None,
-                publisher_subgroup_ms: None,
-                effective_object_ms: None,
-                effective_subgroup_ms: None,
-                subgroup_overrides: HashMap::new(),
-            },
-            expires: None,
-            dynamic_groups: DynamicGroupsSupport::Unknown,
-            default_publisher_priority: None,
-            default_publisher_group_order: None,
-            peer_track_properties: TrackProperties::new(),
             stream_counts: StreamCountState {
                 published_count: 0,
                 incoming_subgroup_count: 0,
@@ -1939,21 +1913,23 @@ mod tests {
                 drain: DeadlineTimer::new(100, Some(0)),
                 stream_count_overrun,
             }),
-            filter: None,
-            subscriber_priority: None,
-            group_order: None,
-            subscribe_tracks_id: None,
-            include_properties: None,
-            filter_start: None,
-            filter_end: None,
-            range_filters: SubscriptionRangeFilters::default(),
-            ended_groups: BTreeMap::new(),
-            end_of_track: None,
-            pending_update_params: VecDeque::new(),
-            pending_outgoing_update_filters: VecDeque::new(),
-            pending_outgoing_update_fill_ids: VecDeque::new(),
-            pending_publish_done: None,
-            local_publish_done_sent: false,
+            ..Subscription::new_pending(
+                1,
+                SubscriptionInitiator::Subscriber,
+                TrackRole::Subscriber,
+                TrackNamespace::new(vec![b"live".to_vec()]).expect("正当な namespace である"),
+                b"cam".to_vec(),
+                Some(1),
+                DeliveryTimeoutState {
+                    subscriber_object_ms: None,
+                    subscriber_subgroup_ms: None,
+                    publisher_object_ms: None,
+                    publisher_subgroup_ms: None,
+                    effective_object_ms: None,
+                    effective_subgroup_ms: None,
+                    subgroup_overrides: HashMap::new(),
+                },
+            )
         };
         sub.publish_done
             .as_mut()
@@ -2915,6 +2891,68 @@ const MAX_ENDED_GROUPS_PER_SUBSCRIPTION: usize = 100_000;
 pub const DEFAULT_PUBLISHER_GROUP_ORDER_ASCENDING: u8 = 0x1;
 
 impl Subscription {
+    /// Pending 状態の購読を共通の初期値で作る
+    ///
+    /// SUBSCRIBE / PUBLISH の送受信の 4 経路で `Subscription` を組み立てるため、
+    /// 経路に依存しない初期値 (Pending、観測 Location なし、stream count 0、終端情報なし、
+    /// 未応答 REQUEST_UPDATE なし) と空の集合を 1 箇所で埋める。経路ごとに決まる値は
+    /// 呼び出し側が構造体更新構文で上書きする。
+    ///
+    /// `track_alias` は SUBSCRIBE では `None`、PUBLISH では送信時点 (または受信した) alias を渡す。
+    pub(super) fn new_pending(
+        request_id: u64,
+        initiator: SubscriptionInitiator,
+        my_role: TrackRole,
+        track_namespace: TrackNamespace,
+        track_name: Vec<u8>,
+        track_alias: Option<u64>,
+        delivery_timeouts: DeliveryTimeoutState,
+    ) -> Self {
+        Self {
+            request_id,
+            initiator,
+            my_role,
+            track_namespace,
+            track_name,
+            track_alias,
+            state: SubscriptionState::Pending,
+            paused: false,
+            largest_location: None,
+            largest_received_location: None,
+            delivery_timeouts,
+            expires: None,
+            // Track Properties をまだ受け取っていない経路の初期値である。
+            // SUBSCRIBE_OK / PUBLISH 受信時や自側発行時に呼び出し側が上書きする。
+            dynamic_groups: DynamicGroupsSupport::Unknown,
+            default_publisher_priority: None,
+            default_publisher_group_order: None,
+            // peer の Track Properties は SUBSCRIBE 送信直後と自側 publisher では空、
+            // PUBLISH 受信時は受信値で呼び出し側が上書きする。
+            peer_track_properties: TrackProperties::new(),
+            stream_counts: StreamCountState {
+                published_count: 0,
+                incoming_subgroup_count: 0,
+                open_incoming_subgroup_count: 0,
+            },
+            publish_done: None,
+            pending_publish_done: None,
+            local_publish_done_sent: false,
+            filter: None,
+            subscriber_priority: None,
+            group_order: None,
+            subscribe_tracks_id: None,
+            include_properties: None,
+            filter_start: None,
+            filter_end: None,
+            range_filters: SubscriptionRangeFilters::default(),
+            ended_groups: BTreeMap::new(),
+            end_of_track: None,
+            pending_update_params: VecDeque::new(),
+            pending_outgoing_update_filters: VecDeque::new(),
+            pending_outgoing_update_fill_ids: VecDeque::new(),
+        }
+    }
+
     /// Group の終端位置 (存在しない最小の Object ID) を記録する
     ///
     /// 同じ Group に複数の終端宣言があれば、より手前の終端 (小さい Object ID) を残す。
