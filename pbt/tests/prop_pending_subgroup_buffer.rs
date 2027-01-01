@@ -25,7 +25,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 use bytes::Bytes;
-use pbt::common::test_runner;
+use pbt::common::{boundary_ratio, test_runner};
 use shiguredo_moqt::pending_subgroup_buffer::{
     PendingNotifyReason, PendingSubgroupBuffer, PendingSubgroupBufferOptions,
     PendingSubgroupEntryId, PendingSubgroupReady,
@@ -76,11 +76,6 @@ const REASON_NAMES: [&str; REASON_COUNT] = [
     "SessionClose",
     "EndOfStream",
 ];
-
-/// 境界値から選ぶ確率 (1/4)
-fn boundary_ratio() -> noprop::Ratio {
-    noprop::Ratio::one_nth(4)
-}
 
 /// 到達を数えるゲートを 1 増やす
 fn bump(cell: &Cell<usize>) {

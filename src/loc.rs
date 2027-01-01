@@ -1445,10 +1445,32 @@ mod timestamp_tests {
         );
     }
 
+    /// 巨大な Timescale でも符号ラップせずに換算すること
+    #[test]
+    fn timestamp_us_does_not_wrap_on_a_huge_timescale() {
+        assert_eq!(
+            properties(Some(u64::MAX), Some(u64::MAX)).timestamp_us(),
+            Some(1_000_000)
+        );
+    }
+
+    /// i64 に収まる大きな Timestamp は飽和させずにそのまま返すこと
+    #[test]
+    fn timestamp_us_keeps_a_large_value_within_i64() {
+        assert_eq!(
+            properties(Some(9_000_000_000_000), Some(1)).timestamp_us(),
+            Some(9_000_000_000_000_000_000)
+        );
+    }
+
     /// TIMESTAMP の種類を Timescale の有無で分けること
     #[test]
     fn timestamp_kind_uses_the_timescale_presence() {
         assert_eq!(properties(None, None).timestamp_kind(), TimestampKind::None);
+        assert_eq!(
+            properties(None, Some(48_000)).timestamp_kind(),
+            TimestampKind::None
+        );
         assert_eq!(
             properties(Some(1), None).timestamp_kind(),
             TimestampKind::WallClock

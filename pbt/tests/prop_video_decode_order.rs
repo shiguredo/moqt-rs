@@ -29,7 +29,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use pbt::common::{sample_varint, test_runner};
+use pbt::common::{boundary_ratio, sample_varint, test_runner};
 use shiguredo_moqt::loc::PROP_VIDEO_CONFIG;
 use shiguredo_moqt::object_properties::{
     ObjectProperties, ObjectProperty, ObjectPropertyValue, PROP_PRIOR_OBJECT_ID_GAP,
@@ -51,11 +51,6 @@ const OBJECT_COUNT_BOUNDARIES: [usize; 3] = [0, 1, 8];
 
 /// 生成する Group 数の境界
 const GROUP_COUNT_BOUNDARIES: [usize; 3] = [1, 2, 5];
-
-/// 境界値を選ぶ確率 (1/4)。残りは一様に生成する
-fn boundary_ratio() -> noprop::Ratio {
-    noprop::Ratio::one_nth(4)
-}
 
 /// Object を 1 つ受信する確率 (損失は 1/5)
 const RECEIVE_RATIO: noprop::Ratio = noprop::Ratio::new(4, 5);

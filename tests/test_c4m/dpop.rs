@@ -1,6 +1,6 @@
 //! DPoP proof (draft-nandakumar-moq-generic-dpop-proof) のテスト
 
-use base64ct::{Base64UrlUnpadded, Encoding};
+use super::helpers::base64url;
 use shiguredo_moqt::c4m::MoqtAction;
 use shiguredo_moqt::c4m::dpop::{
     AuthorizationContext, DEFAULT_MAX_WINDOW_SECONDS, DpopError, DpopProof, DpopReplayCache,
@@ -27,11 +27,6 @@ use shiguredo_moqt::c4m::dpop::{DPOP_PROOF_JWT_TYPE, DpopProofBuilder, DpopVerif
 use shiguredo_moqt::c4m::jwk::Jwk;
 #[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::{MoqtClaim, MoqtScope};
-
-/// パディング無しの base64url でエンコードする
-fn base64url(bytes: &[u8]) -> String {
-    Base64UrlUnpadded::encode_string(bytes)
-}
 
 /// テスト用の ES256 公開鍵 JWK
 #[cfg(feature = "aws-lc-rs")]

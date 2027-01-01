@@ -665,4 +665,176 @@ mod tests {
             Err(Error::AlreadyStarted)
         );
     }
+
+    /// まだ開始していない候補への成功・失敗は NotInFlight にする
+    ///
+    /// 候補 1 はタイマー満了まで Pending のままである。Pending の候補への結果は
+    /// `ensure_in_flight` が拒否し、試行状態やタイマーを変化させない。拒否後も
+    /// タイマーで候補 1 を開始できることを確認する。
+    #[test]
+    fn result_for_a_pending_candidate_is_rejected() {
+        let mut scheduler = Scheduler::new(&groups(2), config());
+        scheduler
+            .start(Timestamp::from_millis(0))
+            .expect("start の呼び出しに成功すること");
+
+        assert_eq!(
+            scheduler.handle(Event::Succeeded { index: 1 }),
+            Err(Error::NotInFlight),
+            "Pending の候補への成功は NotInFlight になること"
+        );
+        assert_eq!(
+            scheduler.handle(Event::Failed {
+                index: 1,
+                now: Timestamp::from_millis(10),
+            }),
+            Err(Error::NotInFlight),
+            "Pending の候補への失敗は NotInFlight になること"
+        );
+        // 拒否されたイベントで試行状態やタイマーが変わっていないこと
+        assert_eq!(scheduler.next_deadline(), Some(Timestamp::from_millis(250)));
+        assert_eq!(
+            scheduler
+                .handle(Event::Timer {
+                    now: Timestamp::from_millis(250),
+                })
+                .expect("timer イベントの処理に成功すること"),
+            Action::Start {
+                index: 1,
+                candidate: Candidate {
+                    transport: 0,
+                    addr: addr(2)
+                }
+            },
+            "拒否後もタイマーで候補 1 を開始すること"
+        );
+    }
+
+    /// 失敗済みの候補への成功・失敗は NotInFlight にする
+    ///
+    /// 候補 0 の失敗で候補 1 が開始した後も状態機械は Running である。失敗済みの
+    /// 候補 0 への結果は `ensure_in_flight` が拒否し、進行中の候補 1 に影響しない。
+    /// 候補が成功済み (Won) や全滅済み (Failed) の場合は `handle` が先に
+    /// AlreadyFinished を返すため、NotInFlight は Running 中にだけ発生する。
+    #[test]
+    fn result_for_a_failed_candidate_is_rejected() {
+        let mut scheduler = Scheduler::new(&groups(2), config());
+        scheduler
+            .start(Timestamp::from_millis(0))
+            .expect("start の呼び出しに成功すること");
+        scheduler
+            .handle(Event::Failed {
+                index: 0,
+                now: Timestamp::from_millis(20),
+            })
+            .expect("failed イベントの処理に成功すること");
+
+        assert_eq!(
+            scheduler.handle(Event::Succeeded { index: 0 }),
+            Err(Error::NotInFlight),
+            "Failed の候補への成功は NotInFlight になること"
+        );
+        assert_eq!(
+            scheduler.handle(Event::Failed {
+                index: 0,
+                now: Timestamp::from_millis(30),
+            }),
+            Err(Error::NotInFlight),
+            "Failed の候補への失敗は NotInFlight になること"
+        );
+        // 拒否されたイベントで進行中の候補 1 が壊れないこと
+        assert_eq!(
+            scheduler
+                .handle(Event::Succeeded { index: 1 })
+                .expect("succeeded イベントの処理に成功すること"),
+            Action::Winner {
+                index: 1,
+                candidate: Candidate {
+                    transport: 0,
+                    addr: addr(2)
+                }
+            },
+            "進行中の候補 1 は引き続き成功できること"
+        );
+    }
+
+    /// 候補をすべて開始した後のタイマーは None を返す
+    ///
+    /// 最後の候補を開始すると `next_start_at` は None になる。この状態でタイマーが
+    /// 満了しても開始する候補が無いため、`on_timer` は Action::None を返して
+    /// 進行中の試行の結果を待つ。
+    #[test]
+    fn timer_after_the_last_candidate_returns_none() {
+        let mut scheduler = Scheduler::new(&groups(2), config());
+        scheduler
+            .start(Timestamp::from_millis(0))
+            .expect("start の呼び出しに成功すること");
+        scheduler
+            .handle(Event::Timer {
+                now: Timestamp::from_millis(250),
+            })
+            .expect("timer イベントの処理に成功すること");
+        assert_eq!(scheduler.next_deadline(), None);
+
+        assert_eq!(
+            scheduler
+                .handle(Event::Timer {
+                    now: Timestamp::from_millis(500),
+                })
+                .expect("timer イベントの処理に成功すること"),
+            Action::None,
+            "次に開始する候補が無いタイマーは None を返すこと"
+        );
+        assert_eq!(scheduler.next_deadline(), None);
+    }
+
+    /// 失敗の到着が逆順でも、全滅時は候補順で先頭の失敗を返す
+    ///
+    /// `best_failure` は到着順ではなく候補のインデックスの最小値で更新する。
+    /// 候補 1 が先に失敗してから候補 0 が失敗しても、返すのは候補 0 である。
+    #[test]
+    fn all_failed_returns_preferred_failure_in_reverse_order() {
+        let mut scheduler = Scheduler::new(&groups(2), config());
+        scheduler
+            .start(Timestamp::from_millis(0))
+            .expect("start の呼び出しに成功すること");
+        scheduler
+            .handle(Event::Timer {
+                now: Timestamp::from_millis(250),
+            })
+            .expect("timer イベントの処理に成功すること");
+
+        // 直前の開始である候補 1 の失敗では、候補が残っていないため次を開始しない
+        let action = scheduler
+            .handle(Event::Failed {
+                index: 1,
+                now: Timestamp::from_millis(260),
+            })
+            .expect("failed イベントの処理に成功すること");
+        assert_eq!(
+            action,
+            Action::None,
+            "最後の候補の失敗では進行中の候補を待つこと"
+        );
+
+        // 候補 0 の失敗で全滅し、候補順で先頭の候補 0 が返る
+        let action = scheduler
+            .handle(Event::Failed {
+                index: 0,
+                now: Timestamp::from_millis(270),
+            })
+            .expect("failed イベントの処理に成功すること");
+        assert_eq!(
+            action,
+            Action::Failed {
+                index: 0,
+                candidate: Candidate {
+                    transport: 0,
+                    addr: addr(1)
+                }
+            },
+            "失敗の到着が逆順でも候補順で先頭の失敗を返すこと"
+        );
+        assert_eq!(scheduler.next_deadline(), None);
+    }
 }

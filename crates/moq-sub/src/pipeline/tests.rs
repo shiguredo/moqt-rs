@@ -993,74 +993,6 @@ fn audio_track_selection_skips_unsupported_channel_config() {
     assert_eq!(info.channel_config, "2");
 }
 
-/// LOC 以外の packaging は media として選ばないこと
-#[test]
-fn catalog_track_selection_requires_loc_packaging() {
-    let mut track = track_with_namespace("av01.0.04M.08", None);
-    track.width = Some(1920);
-    track.height = Some(1080);
-    assert!(
-        shiguredo_moqt::msf::selection::is_loc_packaging(&track),
-        "既定の loc は選べること"
-    );
-    track.packaging = MsfPackaging::MediaTimeline;
-    assert!(
-        !shiguredo_moqt::msf::selection::is_loc_packaging(&track),
-        "timeline は LOC として選ばないこと"
-    );
-    track.packaging = MsfPackaging::Catalog;
-    assert!(
-        !shiguredo_moqt::msf::selection::is_loc_packaging(&track),
-        "catalog は LOC として選ばないこと"
-    );
-}
-
-/// 予約 role がメディア種別と合わない track を選ばないこと
-#[test]
-fn catalog_track_selection_respects_reserved_roles() {
-    let mut track = track_with_namespace("av01.0.04M.08", None);
-    // role 無しと予約外の custom role は codec と packaging で選ぶ
-    assert!(
-        shiguredo_moqt::msf::selection::role_allows_video(&track)
-            && shiguredo_moqt::msf::selection::role_allows_audio(&track)
-    );
-    track.role = Some("custom-role".to_string());
-    assert!(
-        shiguredo_moqt::msf::selection::role_allows_video(&track)
-            && shiguredo_moqt::msf::selection::role_allows_audio(&track)
-    );
-    // 映像の予約 role
-    for role in ["video", "signlanguage"] {
-        track.role = Some(role.to_string());
-        assert!(
-            shiguredo_moqt::msf::selection::role_allows_video(&track),
-            "映像として選ぶこと: {role}"
-        );
-        assert!(
-            !shiguredo_moqt::msf::selection::role_allows_audio(&track),
-            "音声として選ばないこと: {role}"
-        );
-    }
-    // 音声の予約 role
-    for role in ["audio", "audiodescription"] {
-        track.role = Some(role.to_string());
-        assert!(
-            shiguredo_moqt::msf::selection::role_allows_audio(&track),
-            "音声として選ぶこと: {role}"
-        );
-        assert!(
-            !shiguredo_moqt::msf::selection::role_allows_video(&track),
-            "映像として選ばないこと: {role}"
-        );
-    }
-    // data はどちらでもない
-    track.role = Some("data".to_string());
-    assert!(
-        !shiguredo_moqt::msf::selection::role_allows_video(&track)
-            && !shiguredo_moqt::msf::selection::role_allows_audio(&track)
-    );
-}
-
 /// 映像の width / height が u32 の範囲外ならエラーにすること
 #[test]
 fn video_track_info_rejects_out_of_range_dimensions() {
@@ -1465,137 +1397,25 @@ fn catalog_target_latency_falls_back_to_all_tracks_without_render_group() {
 }
 
 // timestamp が None なら時刻は決まらない
-#[test]
-fn loc_timestamp_us_returns_none_when_timestamp_is_none() {
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_us(None, Some(48_000)),
-        None,
-        "timestamp が None なら時刻は決まらない"
-    );
-}
 
 // timescale が 0 のときは Timescale が無いものとして扱い、Timestamp をマイクロ秒とする
-#[test]
-fn loc_timestamp_us_treats_zero_timescale_as_microseconds() {
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_us(Some(100), Some(0)),
-        Some(100),
-        "timescale が 0 なら Timestamp をそのままマイクロ秒として扱う"
-    );
-}
 
 // TIMESTAMP が無ければ種類も無い
-#[test]
-fn timestamp_kind_of_returns_none_without_a_timestamp() {
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_kind(None, None),
-        TimestampKind::None,
-        "TIMESTAMP が無ければ種類は無い"
-    );
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_kind(None, Some(48_000)),
-        TimestampKind::None,
-        "TIMESTAMP が無ければ TIMESCALE があっても種類は無い"
-    );
-}
 
 // TIMESCALE が無い TIMESTAMP は壁時計の時刻である
-#[test]
-fn timestamp_kind_of_returns_wall_clock_without_a_timescale() {
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_kind(Some(1_700_000_000_000_000), None),
-        TimestampKind::WallClock,
-        "TIMESCALE が無ければ TIMESTAMP は Unix epoch からのマイクロ秒である"
-    );
-}
 
 // TIMESCALE がある TIMESTAMP は publisher のメディア時刻である
-#[test]
-fn timestamp_kind_of_returns_media_time_with_a_timescale() {
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_kind(Some(48_000), Some(48_000)),
-        TimestampKind::MediaTime,
-        "TIMESCALE があれば TIMESTAMP はメディア時刻である"
-    );
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_kind(Some(100), Some(0)),
-        TimestampKind::MediaTime,
-        "TIMESCALE が 0 でも TIMESCALE があるものとしてメディア時刻にする"
-    );
-}
 
 // timescale が None のときは Timestamp を Unix epoch からのマイクロ秒として扱う
 // (draft-ietf-moq-loc-05 §2.3.1.1)
-#[test]
-fn loc_timestamp_us_treats_missing_timescale_as_microseconds() {
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_us(Some(1_700_000_000_000_000), None),
-        Some(1_700_000_000_000_000),
-        "timescale が None なら Timestamp は epoch マイクロ秒である"
-    );
-}
 
 // 通常の値で正しくマイクロ秒に変換する
-#[test]
-fn loc_timestamp_us_converts_normal_values() {
-    // 1_000_000 / 1_000_000 * 1_000_000 = 1_000_000
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_us(Some(1_000_000), Some(1_000_000)),
-        Some(1_000_000),
-        "timestamp と timescale が等しければ 1 秒 (1_000_000 us)"
-    );
-    // 音声のサンプル数として解釈される例: 48_000 / 48_000 = 1 秒
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_us(Some(48_000), Some(48_000)),
-        Some(1_000_000),
-        "Timescale があるときはその時間軸の値として換算する"
-    );
-}
 
 // 巨大な Timestamp でもオーバーフローせず i64::MAX に飽和する (旧実装は debug で panic した)
-#[test]
-fn loc_timestamp_us_saturates_on_huge_timestamp() {
-    // 1e13 * 1_000_000 = 1e19 > i64::MAX (約 9.2e18) なので飽和する
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_us(Some(10_000_000_000_000), Some(1)),
-        Some(i64::MAX),
-        "巨大な Timestamp は i64::MAX に飽和する"
-    );
-    // u64::MAX でも panic せず飽和する
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_us(Some(u64::MAX), Some(1)),
-        Some(i64::MAX),
-        "u64::MAX でも panic せず飽和する"
-    );
-    // Timescale が無いときは換算しないため、そのまま飽和する
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_us(Some(u64::MAX), None),
-        Some(i64::MAX),
-        "Timescale が無いときも i64::MAX に飽和する"
-    );
-}
 
 // 巨大な Timescale でも符号ラップせず正しく計算する
-#[test]
-fn loc_timestamp_us_does_not_wrap_on_huge_timescale() {
-    // u64::MAX * 1_000_000 / u64::MAX = 1_000_000 (u128 中間計算でオーバーフローしない)
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_us(Some(u64::MAX), Some(u64::MAX)),
-        Some(1_000_000),
-        "巨大な Timescale でも符号ラップせず正しく計算する"
-    );
-}
 
 // i64 範囲に収まる大きな値は飽和せずそのまま返す
-#[test]
-fn loc_timestamp_us_returns_large_value_without_saturation() {
-    // 9e12 * 1_000_000 = 9e18 < i64::MAX (約 9.223e18) なので飽和しない
-    assert_eq!(
-        shiguredo_moqt::loc::timestamp_us(Some(9_000_000_000_000), Some(1)),
-        Some(9_000_000_000_000_000_000),
-        "i64 に収まる大きな値は飽和せずそのまま返す"
-    );
-}
 
 // 壁時計の TIMESTAMP (Timescale が無い) では、到着と TIMESTAMP の差を入力の遅れとする
 //

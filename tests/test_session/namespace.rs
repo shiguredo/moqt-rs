@@ -3071,3 +3071,82 @@ fn publish_without_msf_compression_allows_object_property_compression() {
         .send_subgroup_object(stream, 0, Some(&encoded))
         .expect("Track Property がなければ Object Property を送信できること");
 }
+
+/// clear_subscribe_tracks_sent_published は対象 Track の送信済み記録だけを外す
+///
+/// 動的 Track の終了後に同じ Full Track Name を再 PUBLISH できるよう、PUBLISH と
+/// PUBLISH_SKIPPED の記録を消し、要求自体と他の Track の記録は残すことを固定する。
+#[test]
+fn clear_subscribe_tracks_sent_published_allows_republish() {
+    let (_client, mut server, rid) = establish_publisher_subscribe_tracks(MessageParameters::new());
+    let params = params_with(
+        PARAM_SUBSCRIBE_TRACKS_ID,
+        MessageParameterValue::VarInt(rid),
+    );
+    server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            1,
+            params.clone(),
+            TrackProperties::new(),
+        )
+        .expect("最初の PUBLISH を送信できること");
+    let _ = drain_events(&mut server);
+    server
+        .send_publish_skipped(rid, ns(&[]), b"stay".to_vec())
+        .expect("PUBLISH_SKIPPED を送信できること");
+    let _ = drain_events(&mut server);
+
+    // 対象外の Track の記録は残り、指定した Track の記録だけが消える
+    server.clear_subscribe_tracks_sent_published(ns(&[b"live"]).fields(), b"stay");
+    {
+        let entry = server
+            .track_subscription(rid)
+            .expect("SUBSCRIBE_TRACKS が存在すること");
+        assert!(
+            entry
+                .sent_published
+                .contains(&(ns(&[b"live"]).fields().to_vec(), b"cam".to_vec())),
+            "対象外の Track の sent_published は残ること"
+        );
+        assert!(
+            !entry
+                .sent_skipped
+                .contains(&(ns(&[b"live"]).fields().to_vec(), b"stay".to_vec())),
+            "指定した Track の sent_skipped は消えること"
+        );
+    }
+
+    server.clear_subscribe_tracks_sent_published(ns(&[b"live"]).fields(), b"cam");
+    {
+        let entry = server.track_subscription(rid).expect("要求自体は残ること");
+        assert!(
+            entry.sent_published.is_empty(),
+            "指定した Track の sent_published は消えること"
+        );
+        assert!(
+            entry.sent_skipped.is_empty(),
+            "指定した Track の sent_skipped も消えたままであること"
+        );
+    }
+
+    // 同じ Full Track Name を再 PUBLISH できる
+    server
+        .send_publish(
+            ns(&[b"live"]),
+            b"cam".to_vec(),
+            2,
+            params,
+            TrackProperties::new(),
+        )
+        .expect("記録を消した後の再 PUBLISH は受理されること");
+    assert!(
+        server
+            .track_subscription(rid)
+            .expect("SUBSCRIBE_TRACKS が存在すること")
+            .sent_published
+            .contains(&(ns(&[b"live"]).fields().to_vec(), b"cam".to_vec())),
+        "再 PUBLISH が新しい記録として残ること"
+    );
+}

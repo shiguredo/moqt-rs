@@ -2073,4 +2073,55 @@ mod tests {
         let other_host = parse_url("moqt://other.example/live").expect("URL をパースできること");
         assert!(!same_origin(&a, &other_host), "host が違えば別 origin");
     }
+
+    /// session の同一性は authority / path / fragment のすべてで判定すること
+    ///
+    /// fragment に含まれる認可トークンも session の同一性の一部であり、トークンだけが
+    /// 異なる URL を同じ session とみなさないことを固定する。
+    #[test]
+    fn same_session_url_compares_authority_path_and_fragment() {
+        let base = parse_url("moqt://relay.example/live#msf:ns--track&cat=AQID")
+            .expect("URL をパースできること");
+        let same = parse_url("moqt://relay.example/live#msf:ns--track&cat=AQID")
+            .expect("URL をパースできること");
+        assert!(
+            same_session_url(&base, &same),
+            "同じ URL は同じ session と判定すること"
+        );
+        assert!(same_session_url(&same, &base), "判定が対称であること");
+
+        let other_authority = parse_url("moqt://other.example/live#msf:ns--track&cat=AQID")
+            .expect("URL をパースできること");
+        assert!(
+            !same_session_url(&base, &other_authority),
+            "authority が違えば別 session と判定すること"
+        );
+
+        let other_path = parse_url("moqt://relay.example/other#msf:ns--track&cat=AQID")
+            .expect("URL をパースできること");
+        assert!(
+            !same_session_url(&base, &other_path),
+            "path が違えば別 session と判定すること"
+        );
+
+        let other_fragment = parse_url("moqt://relay.example/live#msf:ns--other&cat=AQID")
+            .expect("URL をパースできること");
+        assert!(
+            !same_session_url(&base, &other_fragment),
+            "fragment の track identifier が違えば別 session と判定すること"
+        );
+
+        let other_token = parse_url("moqt://relay.example/live#msf:ns--track&cat=AQ")
+            .expect("URL をパースできること");
+        assert!(
+            !same_session_url(&base, &other_token),
+            "認可トークンだけが違う URL も別 session と判定すること"
+        );
+
+        let no_fragment = parse_url("moqt://relay.example/live").expect("URL をパースできること");
+        assert!(
+            !same_session_url(&base, &no_fragment),
+            "fragment の有無が違えば別 session と判定すること"
+        );
+    }
 }

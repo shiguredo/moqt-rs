@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use pbt::common::test_runner;
+use pbt::common::{boundary_ratio, test_runner};
 use shiguredo_moqt::group_switch_gate::{
     GROUP_SWITCH_HOLD_US, GroupSwitchDecision, GroupSwitchGate,
 };
@@ -37,11 +37,6 @@ const STREAM_COUNT_BOUNDARIES: [usize; 2] = [1, 2];
 ///
 /// 保留の期限 (50 ms) の前後をまたぐように、刻みを 0〜30 ms で生成する。
 const MAX_TIME_STEP_US: u64 = 30_000;
-
-/// 境界値を選ぶ確率 (1/4)。残りは一様に生成する
-fn boundary_ratio() -> noprop::Ratio {
-    noprop::Ratio::one_nth(4)
-}
 
 /// gate に与える 1 つの事象
 #[derive(Debug, Clone, Copy)]

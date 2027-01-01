@@ -334,3 +334,62 @@ fn tracker_history_limit_is_enforced() {
         .observe(&catalog, None)
         .expect("失敗した観測の後も既存 track のカタログは受理されること");
 }
+
+/// track 名を 4096 バイト (Full Track Name の上限ちょうど) にした最小 track の JSON 配列を作る
+///
+/// `prefix` と index で一意な名前を作り、残りを `x` で埋めて 4096 バイトにする。
+fn long_named_tracks_json(prefix: &str, count: usize) -> String {
+    let mut json = String::new();
+    for index in 0..count {
+        if index > 0 {
+            json.push(',');
+        }
+        let unique = format!("{prefix}{index}");
+        let padding_len = 4096 - unique.len();
+        json.push_str(&format!(
+            r#"{{"name":"{unique}{}","packaging":"loc","isLive":true}}"#,
+            "x".repeat(padding_len)
+        ));
+    }
+    json
+}
+
+/// トラッカーの履歴がバイト数の実装上限を超える場合は拒否し、履歴を変更しないこと
+///
+/// 件数上限 (65,536) には届かなくても、キー長の合計が 16 MiB を超える観測を拒否する。
+/// 1 カタログの payload 上限 (16 MiB) に収まるよう 4 MiB (1024 件 × 4096 バイト) ずつ
+/// 4 回に分けて観測する。合計が上限ちょうどの 16 MiB なら受理し、1 件追加で拒否される
+/// 境界の `>` 判定を固定する。
+#[test]
+fn tracker_history_byte_limit_is_enforced() {
+    let mut tracker = MsfCatalogTracker::new();
+    // 1 カタログあたり 1024 件 × 4096 バイト = 4 MiB
+    for batch in 0..4 {
+        let tracks = long_named_tracks_json(&format!("b{batch}_"), 1024);
+        let json = format!(r#"{{"version":"draft-02","tracks":[{tracks}]}}"#);
+        let catalog = decode_full(&json);
+        tracker
+            .observe(&catalog, None)
+            .expect("履歴バイト数が上限内のカタログは受理されること");
+    }
+
+    // 4096 バイトの新しい track を 1 件追加すると上限を超える
+    let new_tracks = long_named_tracks_json("c", 1);
+    let json = format!(r#"{{"version":"draft-02","tracks":[{new_tracks}]}}"#);
+    let catalog = decode_full(&json);
+    let error = tracker
+        .observe(&catalog, None)
+        .expect_err("履歴バイト数の上限を超える観測は拒否されること");
+    assert!(
+        matches!(error, MessageError::InvalidCatalog(_)),
+        "バイト数上限超過は InvalidCatalog になること: got {error:?}"
+    );
+
+    // 失敗した観測の後も既存 track だけのカタログは受理される
+    let tracks = long_named_tracks_json("b0_", 1024);
+    let json = format!(r#"{{"version":"draft-02","tracks":[{tracks}]}}"#);
+    let catalog = decode_full(&json);
+    tracker
+        .observe(&catalog, None)
+        .expect("失敗した観測の後も既存 track のカタログは受理されること");
+}

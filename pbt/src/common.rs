@@ -420,3 +420,18 @@ pub fn has_property_type_field(param_type: u64) -> bool {
         PARAM_OBJECT_PROPERTY_FILTER | PARAM_TRACK_PROPERTY_FILTER
     )
 }
+
+/// 境界値の出現比率 (4 回に 1 回を境界値にする)
+pub fn boundary_ratio() -> noprop::Ratio {
+    noprop::Ratio::one_nth(4)
+}
+
+/// playout の PBT で使う送信側の壁時計 (Unix epoch マイクロ秒)
+///
+/// メディア時刻 0 のフレームの TIMESTAMP にする。
+pub const PLAYOUT_EPOCH_US: i64 = 1_790_263_445_000_000;
+
+/// メディア時刻 (マイクロ秒) のフレームの TIMESTAMP (Unix epoch マイクロ秒) を返す
+pub fn timestamp_of(media_us: i64) -> i64 {
+    PLAYOUT_EPOCH_US + media_us
+}

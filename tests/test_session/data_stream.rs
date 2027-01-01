@@ -3893,6 +3893,51 @@ fn reset_with_raw_code_is_supported() {
     assert_eq!(codes, vec![0xABCD]);
 }
 
+/// ローカル専用コードは wire に流さず STREAM_INTERNAL_ERROR に置換される
+///
+/// SESSION_LOCAL_FILTER_MISMATCH / SESSION_LOCAL_DATAGRAM_TIMEOUT を error_code に渡しても
+/// RESET_STREAM には STREAM_INTERNAL_ERROR を載せる。reliable_size の有無もそのままイベントへ
+/// 反映されることを固定する。
+#[test]
+fn reset_at_with_code_replaces_local_error_code() {
+    use shiguredo_moqt::error::{
+        SESSION_LOCAL_DATAGRAM_TIMEOUT, SESSION_LOCAL_FILTER_MISMATCH, STREAM_INTERNAL_ERROR,
+    };
+
+    for (index, (local_code, reliable_size)) in [
+        (SESSION_LOCAL_FILTER_MISMATCH, Some(42)),
+        (SESSION_LOCAL_DATAGRAM_TIMEOUT, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let alias = 805 + index as u64;
+        let (_client, mut server, rid) = establish_subscribe_track(alias);
+        let stream_id = DataStreamId(100 + index as u64);
+        open_outgoing_subgroup(&mut server, rid, stream_id, alias, 3, 0);
+        while server.poll_event().is_some() {}
+
+        server
+            .reset_outgoing_data_stream_at_with_code(stream_id, local_code, reliable_size)
+            .expect("ローカル専用コードでも reset できること");
+        let events = drain_events(&mut server);
+        let reset = events.iter().find_map(|event| match event {
+            SessionEvent::ResetDataStream {
+                stream_id: id,
+                error_code,
+                reliable_size: size,
+                ..
+            } if *id == stream_id => Some((*error_code, *size)),
+            _ => None,
+        });
+        assert_eq!(
+            reset,
+            Some((STREAM_INTERNAL_ERROR, reliable_size)),
+            "ローカル専用コードは STREAM_INTERNAL_ERROR に置換され reliable_size は維持されること"
+        );
+    }
+}
+
 /// 未知の stream id を reset しようとするとエラーになる
 #[test]
 fn reset_unknown_stream_is_rejected() {

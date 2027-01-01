@@ -148,28 +148,26 @@ pub(super) fn mark_video_group_started(
     Ok(())
 }
 
-pub(super) async fn begin_video_group(
+/// 映像の Group を開始する共通の writer 操作
+///
+/// 現在の自側 writer を閉じ、受信 SUBSCRIBE の購読者向け writer を同じ Group 境界で
+/// 閉じて開き直し、自側の writer を開く。CMAF / LOCMAF は Properties を載せないため
+/// `has_properties` は false、LOC は true になる。
+///
+/// `reopen_in_object_mode` が true の場合は Object モードでも writer を開き直す。
+/// LOCMAF は 1 segment = 1 Group の全 Object を単一 subgroup に載せるため、Group 開始時に
+/// 必ず writer を開く。LOC の Object モードは Object ごとに Subgroup を開くため開かない。
+async fn begin_video_group_streams(
     context: &mut VideoInputContext<'_>,
-    observed_group_durations_us: &mut std::vec::IntoIter<Option<u64>>,
+    has_properties: bool,
+    reopen_in_object_mode: bool,
 ) -> Result<()> {
-    // writer の作成と終端で同じ値を使うため、ここで request_id を
-    // 確定させる (`.expect()` の重複も避ける)
     let video_request_id = context.video_request_id.expect("video request_id enabled");
-    // request 単位移行で side session へ移した track は、その session
-    // の context.handle / data plane で Object を送る ([`publish_sink`])
     let (video_handle, video_data_plane) = publish_sink(
         context.video_publish_target.as_ref(),
         context.handle,
         context.data_plane,
     );
-    // cmaf の Object は Properties を載せない実装判断である (draft-ietf-moq-cmsf-02 §3.3 は
-    // payload が moof + mdat を含むことを定める)。SUBGROUP_HEADER の PROPERTIES ビットを
-    // 立てない (draft-ietf-moq-transport-23 §11.3.1)
-    let has_properties = !is_deferred_packaging(context.config.packaging);
-    // 映像は 1 group = 1 unidirectional stream で送る
-    // (draft-ietf-moq-loc-05 §4.2)。datagram 配送は音声トラックだけに
-    // 指定でき、キーフレーム (IDR) が 1 QUIC datagram に収まらない
-    // 映像では使わない。
     if let Some(writer) = context.current_video_writer.take() {
         close_video_writer(
             context.client,
@@ -184,6 +182,8 @@ pub(super) async fn begin_video_group(
     // 先頭から配信するため。Group の途中で受理した購読は次の Group
     // から届く)。PUBLISH 済みの購読と同じ Object を送る
     // (draft-ietf-moq-transport-23 §3.1 の MUST)
+    let reopen_peer_writers =
+        reopen_in_object_mode || context.config.stream_mapping == StreamMapping::Group;
     for peer in context.peer_subscriptions.iter_mut() {
         if peer.track != PublishedTrack::Video || peer.ended {
             continue;
@@ -198,7 +198,7 @@ pub(super) async fn begin_video_group(
                 peer.request_id
             );
         }
-        if !peer.ended && context.config.stream_mapping == StreamMapping::Group {
+        if !peer.ended && reopen_peer_writers {
             let writer = SubgroupWriter::new(
                 context.handle,
                 context.data_plane,
@@ -216,15 +216,10 @@ pub(super) async fn begin_video_group(
         }
     }
     // object モードは Object ごとに Subgroup を開くため、Group の
-    // 開始時点では開かない。Object ID は Group の先頭から数え直す
-    if context.config.stream_mapping == StreamMapping::Object {
-        *context.video_object_id = 0;
-    }
-    // has_properties は SUBGROUP_HEADER の PROPERTIES ビットに対応し、
-    // ヘッダと全オブジェクトで一致が必須 (draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header))
-    // LOC の映像ストリームには毎フレーム LOC プロパティを付与するため true を渡す。
-    // cmaf は Properties を載せないため false になる
-    if context.config.stream_mapping == StreamMapping::Group {
+    // 開始時点では開かない (LOCMAF は `reopen_in_object_mode` で開く)
+    if reopen_peer_writers {
+        // has_properties は SUBGROUP_HEADER の PROPERTIES ビットに対応し、
+        // ヘッダと全オブジェクトで一致が必須 (draft-ietf-moq-transport-23 §11.3.1 (Subgroup Header))
         *context.current_video_writer = Some(
             SubgroupWriter::new(
                 video_handle,
@@ -244,6 +239,27 @@ pub(super) async fn begin_video_group(
             )
             .await?,
         );
+    }
+    Ok(())
+}
+
+pub(super) async fn begin_video_group(
+    context: &mut VideoInputContext<'_>,
+    observed_group_durations_us: &mut std::vec::IntoIter<Option<u64>>,
+) -> Result<()> {
+    // cmaf の Object は Properties を載せない実装判断である (draft-ietf-moq-cmsf-02 §3.3 は
+    // payload が moof + mdat を含むことを定める)。SUBGROUP_HEADER の PROPERTIES ビットを
+    // 立てない (draft-ietf-moq-transport-23 §11.3.1)
+    let has_properties = !is_deferred_packaging(context.config.packaging);
+    // 映像は 1 group = 1 unidirectional stream で送る
+    // (draft-ietf-moq-loc-05 §4.2)。datagram 配送は音声トラックだけに
+    // 指定でき、キーフレーム (IDR) が 1 QUIC datagram に収まらない
+    // 映像では使わない。
+    begin_video_group_streams(context, has_properties, false).await?;
+    // object モードは Object ごとに Subgroup を開くため、Group の
+    // 開始時点では開かない。Object ID は Group の先頭から数え直す
+    if context.config.stream_mapping == StreamMapping::Object {
+        *context.video_object_id = 0;
     }
     // 「現在の Group ID」は Session へ登録できた Group を記録する。
     // writer の作成前に記録すると、直前の Group の終端 (peer の
@@ -871,73 +887,9 @@ pub(super) fn ensure_cmaf_sample_entry_unchanged(
 /// (draft-einarsson-moq-locmaf-02 §3)。LOCMAF の Object は Properties を載せないため、
 /// `SubgroupWriter` には `has_properties: false` を渡す。
 pub(super) async fn begin_locmaf_group(context: &mut VideoInputContext<'_>) -> Result<()> {
-    let video_request_id = context.video_request_id.expect("video request_id enabled");
-    let (video_handle, video_data_plane) = publish_sink(
-        context.video_publish_target.as_ref(),
-        context.handle,
-        context.data_plane,
-    );
-    if let Some(writer) = context.current_video_writer.take() {
-        close_video_writer(
-            context.client,
-            context.video_publish_target,
-            video_request_id,
-            writer,
-        )
-        .await?;
-    }
-    // 受信 SUBSCRIBE の購読も同じ group 境界で writer を閉じて開き直す。
-    // Group の途中で受理した購読は次の Group から届く
-    for peer in context.peer_subscriptions.iter_mut() {
-        if peer.track != PublishedTrack::Video || peer.ended {
-            continue;
-        }
-        if let Some(writer) = peer.writer.take()
-            && let Err(e) = writer
-                .finish(context.client.subscription_filter_start(peer.request_id))
-                .await
-        {
-            tracing::debug!(
-                "Failed to finish a peer video stream: request_id={}, {e}",
-                peer.request_id
-            );
-        }
-        if !peer.ended {
-            let writer = SubgroupWriter::new(
-                context.handle,
-                context.data_plane,
-                peer.request_id,
-                peer.alias,
-                *context.video_group_id,
-                SubgroupIdMode::Zero,
-                0,
-                DEFAULT_PUBLISHER_PRIORITY,
-                false,
-                context.client.subscription_filter_start(peer.request_id),
-            )
-            .await?;
-            peer.writer = Some(writer);
-        }
-    }
-    *context.current_video_writer = Some(
-        SubgroupWriter::new(
-            video_handle,
-            video_data_plane,
-            video_request_id,
-            VIDEO_TRACK_ALIAS,
-            *context.video_group_id,
-            SubgroupIdMode::Zero,
-            0,
-            DEFAULT_PUBLISHER_PRIORITY,
-            false,
-            publish_start_location(
-                context.client,
-                context.video_publish_target.as_ref(),
-                video_request_id,
-            ),
-        )
-        .await?,
-    );
+    // LOCMAF の Object は Properties を載せない。1 segment = 1 Group の全 Object を
+    // 単一 subgroup に載せる (draft-einarsson-moq-locmaf-02 §3)
+    begin_video_group_streams(context, false, true).await?;
     // 送信した group を記録してから次の group id へ進める
     *context.started_video_group_id = Some(*context.video_group_id);
     tracing::debug!("Started new CMAF group {}", context.video_group_id);

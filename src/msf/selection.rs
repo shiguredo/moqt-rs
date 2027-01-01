@@ -426,6 +426,21 @@ mod tests {
         assert!(!role_allows_video(&audio));
         assert!(!role_allows_video(&data));
         assert!(!role_allows_audio(&data));
+
+        // 予約外の custom role は種別を制限しない
+        let custom = track("c", MsfPackaging::Loc, Some("custom-role"), None);
+        assert!(role_allows_video(&custom));
+        assert!(role_allows_audio(&custom));
+
+        // 映像の予約 role (signlanguage) は音声として選ばない
+        let sign = track("s", MsfPackaging::Loc, Some("signlanguage"), None);
+        assert!(role_allows_video(&sign));
+        assert!(!role_allows_audio(&sign));
+
+        // 音声の予約 role (audiodescription) は映像として選ばない
+        let described = track("ad", MsfPackaging::Loc, Some("audiodescription"), None);
+        assert!(!role_allows_video(&described));
+        assert!(role_allows_audio(&described));
     }
 
     /// role が無い track は codec 次第でどちらにも選べること
@@ -439,19 +454,31 @@ mod tests {
     /// LOC packaging 以外を選ばないこと
     #[test]
     fn selection_skips_non_loc_packaging() {
-        let mut catalog = MsfCatalog::new();
-        catalog.tracks.push(track(
+        let mut timeline = track(
             "timeline",
             MsfPackaging::MediaTimeline,
             Some("video"),
             Some("av01.0.08M.08"),
-        ));
-        catalog.tracks.push(track(
+        );
+        assert!(
+            !is_loc_packaging(&timeline),
+            "timeline は LOC とみなさないこと"
+        );
+        timeline.packaging = MsfPackaging::Catalog;
+        assert!(
+            !is_loc_packaging(&timeline),
+            "catalog は LOC とみなさないこと"
+        );
+        let loc = track(
             "video",
             MsfPackaging::Loc,
             Some("video"),
             Some("av01.0.08M.08"),
-        ));
+        );
+        assert!(is_loc_packaging(&loc), "loc は LOC とみなすこと");
+        let mut catalog = MsfCatalog::new();
+        catalog.tracks.push(timeline);
+        catalog.tracks.push(loc);
         let selected =
             select_track(&catalog, TrackRole::Video, |_| true).expect("video を選ぶこと");
         assert_eq!(selected.name, "video");

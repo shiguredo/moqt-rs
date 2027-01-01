@@ -698,6 +698,79 @@ mod tests {
         }
     }
 
+    /// `--mp4` を省略した場合は保存せず、指定した場合はパスを設定へ入れる
+    ///
+    /// 受信した映像 / 音声の保存先を指定するオプションであり、省略時は保存しない。
+    #[test]
+    fn mp4_option_sets_the_output_path() {
+        let config = parse_args(BASE_ARGS)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert!(
+            config.mp4.is_none(),
+            "既定では MP4 を保存しないこと (None であること)"
+        );
+
+        let mut args = BASE_ARGS.to_vec();
+        args.extend(["--mp4", "received.mp4"]);
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(
+            config.mp4.as_deref(),
+            Some("received.mp4"),
+            "指定した MP4 の保存先がそのまま設定されること"
+        );
+    }
+
+    /// `--mp4` の空文字はエラーになる
+    ///
+    /// 空文字を保存先にすると書き込み先が決まらないため、起動時に拒否する。
+    #[test]
+    fn mp4_rejects_an_empty_path() {
+        let mut args = BASE_ARGS.to_vec();
+        args.extend(["--mp4", ""]);
+        let error = match parse_args(&args) {
+            Ok(_) => panic!("空の --mp4 を受理しないこと"),
+            Err(error) => error,
+        };
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("--mp4 must not be empty"),
+            "空のパスであることが理由として分かること: {message}"
+        );
+    }
+
+    /// `--no-play` は既定で無効である
+    ///
+    /// 指定しない限り再生を行い、SDL の初期化とデコードを有効にすることを固定する。
+    #[test]
+    fn no_play_defaults_to_disabled() {
+        let config = parse_args(BASE_ARGS)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert!(
+            !config.no_play,
+            "--no-play を指定しない場合は再生を無効にしないこと"
+        );
+    }
+
+    /// `--no-play` を指定すると再生を無効にする
+    ///
+    /// 値を持たないフラグであり、指定だけで再生の無効化が有効になることを固定する。
+    #[test]
+    fn no_play_flag_disables_playback() {
+        let mut args = BASE_ARGS.to_vec();
+        args.push("--no-play");
+        let config = parse_args(&args)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert!(
+            config.no_play,
+            "--no-play を指定した場合は再生を無効にすること"
+        );
+    }
+
     /// `--clear-key` は指定しない限り鍵を持たない
     #[test]
     fn clear_key_defaults_to_empty() {
@@ -1266,6 +1339,63 @@ mod tests {
             assert!(
                 err.contains("unsupported audio output device"),
                 "エラーに理由が含まれること: {err}"
+            );
+        }
+    }
+
+    /// `--audio-output-device` の既定は `default` である
+    ///
+    /// 音声トラックの受信とデコードは指定にかかわらず行い、出力先だけを切り替える。
+    #[test]
+    fn audio_output_device_defaults_to_default() {
+        let config = parse_args(BASE_ARGS)
+            .expect("オプションの解析に成功すること")
+            .expect("設定が返ること");
+        assert_eq!(
+            config.audio_output_device,
+            AudioOutputDevice::Default,
+            "既定の出力先は SDL のデフォルト出力デバイスであること"
+        );
+    }
+
+    /// `--audio-output-device` の対応値が設定へ反映される
+    ///
+    /// 値の解釈は [`AudioOutputDevice::parse`] に任せ、CLI の指定がそのまま
+    /// 設定へ届くことを固定する。
+    #[test]
+    fn audio_output_device_option_accepts_supported_values() {
+        for (value, expected) in [
+            ("default", AudioOutputDevice::Default),
+            ("none", AudioOutputDevice::None),
+        ] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend(["--audio-output-device", value]);
+            let config = parse_args(&args)
+                .expect("オプションの解析に成功すること")
+                .expect("設定が返ること");
+            assert_eq!(
+                config.audio_output_device, expected,
+                "--audio-output-device {value} がそのまま設定されること"
+            );
+        }
+    }
+
+    /// `--audio-output-device` の未対応値はエラーになる
+    ///
+    /// 未対応のデバイス名を黙って既定へ読み替えず、起動時に拒否することを固定する。
+    #[test]
+    fn audio_output_device_option_rejects_unsupported_values() {
+        for value in ["coreaudio", ""] {
+            let mut args = BASE_ARGS.to_vec();
+            args.extend(["--audio-output-device", value]);
+            let error = match parse_args(&args) {
+                Ok(_) => panic!("--audio-output-device {value:?} を受理しないこと"),
+                Err(error) => error,
+            };
+            let message = format!("{error:?}");
+            assert!(
+                message.contains("unsupported audio output device"),
+                "未対応の出力先であることが理由として分かること: {message}"
             );
         }
     }

@@ -13,7 +13,7 @@
 //!   `audioOutputSync.prop.ts` の映像選択の性質)
 //! - 揺らぎの p95 が最大の到着列でも、表示間隔が半分にならない
 
-use pbt::common::test_runner;
+use pbt::common::{PLAYOUT_EPOCH_US as EPOCH_US, test_runner, timestamp_of};
 use shiguredo_moqt::playout::buffer::{MAX_PRESENTATION_LAG_US, PlayoutBuffer};
 use shiguredo_moqt::playout::timeline::{PlayoutTimeline, TimelineConfig, Track};
 
@@ -22,19 +22,11 @@ fn max_queued_frames() -> usize {
     TimelineConfig::default().video_queue_limit
 }
 
-/// 送信側の壁時計 (Unix epoch マイクロ秒)。メディア時刻 0 のフレームの TIMESTAMP にする
-const EPOCH_US: i64 = 1_790_263_445_000_000;
-
 /// 受信側の観測の原点。メディア時刻 0 のフレームが揺らぎ無しで復号の出力へ出る時刻
 const LOCAL_ORIGIN_US: i64 = 1_000_000;
 
 /// 30 fps のフレーム間隔 (マイクロ秒)
 const FRAME_US: i64 = 1_000_000 / 30;
-
-/// メディア時刻 (マイクロ秒) のフレームの TIMESTAMP (Unix epoch マイクロ秒)
-fn timestamp_of(media_us: i64) -> i64 {
-    EPOCH_US + media_us
-}
 
 /// 同期補正後の選択目標を作る
 ///

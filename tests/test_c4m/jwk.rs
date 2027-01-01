@@ -2,6 +2,7 @@
 //!
 //! COSE_Key から等価な JWK への変換 (`Jwk::from_cose_key`) も含む。
 
+use super::helpers::base64url;
 use shiguredo_moqt::c4m::crypto::{CoseKey, EcCurve};
 use shiguredo_moqt::c4m::jwk::{Jwk, JwkError};
 
@@ -13,12 +14,6 @@ use super::vectors::DPOP_VECTORS;
 
 #[cfg(feature = "aws-lc-rs")]
 use shiguredo_moqt::c4m::crypto::aws_lc_rs::AwsLcRsCrypto;
-
-/// パディング無しの base64url でエンコードする
-fn base64url(bytes: &[u8]) -> String {
-    use base64ct::{Base64UrlUnpadded, Encoding};
-    Base64UrlUnpadded::encode_string(bytes)
-}
 
 #[test]
 fn decode_ec_jwk_and_convert_to_cose_key() {

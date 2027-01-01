@@ -9,7 +9,7 @@
 //! 切り下げの計器、TIMESTAMP の飛び、失効から戻ったトラックの確かめ直し) は
 //! `tests/test_playout/timeline.rs` の単体テストが固定する。
 
-use pbt::common::test_runner;
+use pbt::common::{PLAYOUT_EPOCH_US as EPOCH_US, test_runner, timestamp_of};
 use shiguredo_moqt::playout::jitter_estimator::AUDIO_JITTER_STEP_US;
 use shiguredo_moqt::playout::timeline::{
     PlayoutTimeline, TIMELINE_ARRIVAL_DELAY_US, TIMELINE_AUDIO_DELAY_FLOOR_US,
@@ -23,8 +23,6 @@ use shiguredo_moqt::playout::timeline::{
 };
 
 /// 送信側の壁時計 (Unix epoch マイクロ秒)。メディア時刻 0 の TIMESTAMP にする
-const EPOCH_US: i64 = 1_790_263_445_000_000;
-
 /// 30 fps のフレーム間隔 (マイクロ秒)
 const FRAME_US: i64 = 1_000_000 / 30;
 
@@ -36,11 +34,6 @@ const MAX_QUEUED_FRAMES: usize = 24;
 /// moqt-js はミリ秒の浮動小数で計算するため 0.01 ms。本実装はマイクロ秒の整数であり、
 /// テストが与えたフレーム間隔と実装が測った間隔の差だけを許す。
 const TOLERANCE_US: i64 = 10;
-
-/// メディア時刻のフレームの TIMESTAMP (Unix epoch マイクロ秒)
-fn timestamp_of(media_us: i64) -> i64 {
-    EPOCH_US + media_us
-}
 
 /// 2 つのトラックの素の表示の遅れ (基準の遅れ + jitter buffer の遅延) の差 (マイクロ秒)
 ///

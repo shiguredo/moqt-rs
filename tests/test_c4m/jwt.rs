@@ -16,7 +16,7 @@ use shiguredo_moqt::c4m::crypto::{CoseCrypto, CoseKey};
 
 /// パディング無しの base64url で文字列をエンコードする
 fn base64url(text: &str) -> String {
-    Base64UrlUnpadded::encode_string(text.as_bytes())
+    super::helpers::base64url(text.as_bytes())
 }
 
 /// JWS compact のトークンを組み立てる

@@ -1,5 +1,6 @@
 //! CAT (CTA-5007-B / draft-ietf-moq-c4m-01 / draft-ietf-moq-c4m-02) のテスト
 
+use super::helpers::base64url;
 use shiguredo_moqt::c4m::cat::{
     CAT_CONTENT_TYPE, CLAIM_CAT_REPLAY, CLAIM_CAT_VERSION, CLAIM_CONFIRMATION,
     CONFIRMATION_COSE_KEY_THUMBPRINT, CatClaims, CatError, CatReplay, CatToken,
@@ -540,12 +541,6 @@ fn tokens_without_algorithm_are_rejected() {
         CatToken::decode(&bytes).map(|_| ()),
         Err(CatError::MissingAlgorithm)
     );
-}
-
-/// パディング無しの base64url でエンコードする
-fn base64url(bytes: &[u8]) -> String {
-    use base64ct::{Base64UrlUnpadded, Encoding};
-    Base64UrlUnpadded::encode_string(bytes)
 }
 
 #[test]

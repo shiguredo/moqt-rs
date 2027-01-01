@@ -40,6 +40,20 @@ pub(crate) fn object_compression(
         .transpose()
 }
 
+/// Track Properties と Object Properties から payload の圧縮方式を決める
+///
+/// track と object の両方に MSF_COMPRESSION があると §12.1 の MUST NOT に反するため
+/// [`MessageError::MalformedTrack`] を返す。両方とも無ければ [`MsfCompression::None`]
+/// (非圧縮) を返す。Track Property だけを解決する処理は [`track_compression`] に委ねる。
+pub(crate) fn compression_for_object(
+    track_properties: &TrackProperties,
+    object_properties: &ObjectProperties,
+) -> Result<MsfCompression, MessageError> {
+    let track = track_compression(track_properties)?;
+    let object = object_compression(object_properties)?;
+    crate::msf::compression::resolve(track, object)
+}
+
 /// `INCLUDE_PROPERTIES=0` の応答でも保持する property だけを残す
 ///
 /// draft-ietf-moq-msf-02 §12.1.1 は MSF_COMPRESSION Track Property を PUBLISH /

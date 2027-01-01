@@ -889,6 +889,8 @@ mod fetch;
 mod goaway;
 #[path = "test_session/include_properties.rs"]
 mod include_properties;
+#[path = "test_session/msf_compression.rs"]
+mod msf_compression;
 #[path = "test_session/multi_track.rs"]
 mod multi_track;
 #[path = "test_session/namespace.rs"]
@@ -903,6 +905,8 @@ mod parameter_rules;
 mod peer_subscribe_serving;
 #[path = "test_session/peer_track_properties.rs"]
 mod peer_track_properties;
+#[path = "test_session/poll_event.rs"]
+mod poll_event;
 #[path = "test_session/property_duplicates.rs"]
 mod property_duplicates;
 #[path = "test_session/property_scope.rs"]

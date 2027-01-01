@@ -6,6 +6,7 @@ use shiguredo_moqt::c4m::{CLAIM_MOQT, MoqtAction, MoqtClaim, MoqtScope, cbor};
 use shiguredo_moqt::error::{SESSION_CONTROL_MESSAGE_TIMEOUT, SESSION_PROTOCOL_VIOLATION};
 use shiguredo_moqt::session::types::RequestKind;
 use shiguredo_moqt::session::types::SessionError;
+use shiguredo_moqt::stream::decoder::{DecodedFetchEntry, FetchStreamDecoder};
 
 /// 共通ヘルパが、渡したトークンをすべて入力順に付与すること
 ///
@@ -884,4 +885,262 @@ async fn pending_fetch_header_insert_and_notify_race_keeps_fill() {
         SessionState::Established,
         "fill の受理でセッションが終了しないこと"
     );
+}
+
+// ─── FetchResponseWriter の End of Range ─────────────────────
+
+/// 実 QUIC を使うテストの上限時間 (ハングを失敗として観測する)
+const FETCH_RESPONSE_WRITER_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// テスト本体を上限時間で実行する
+async fn run_fetch_response_writer_test(future: impl std::future::Future<Output = ()>) {
+    tokio::time::timeout(FETCH_RESPONSE_WRITER_TEST_TIMEOUT, future)
+        .await
+        .expect("上限時間以内に完了すること");
+}
+
+/// publisher 役の Session と実 QUIC の送信ストリームから FetchResponseWriter を組み立てる
+///
+/// FetchResponseWriter は送信ストリームを保持するため、transport をモックせず
+/// peer_harness の in-process QUIC サーバーへ接続してクライアント側の uni stream を
+/// 1 本開く。Session は peer からの SUBSCRIBE を受理した publisher 役を用意し、
+/// その stream を fill fetch stream として登録する。`write_end_of_*` は登録済みの
+/// stream を要求するため、この登録が前提になる。FETCH_HEADER を書いた直後の状態の
+/// writer を返す。
+async fn test_fill_fetch_response_writer() -> (
+    crate::peer_harness::TestPeer,
+    crate::quic::Connection,
+    FetchResponseWriter,
+) {
+    use shiguredo_moqt::message::{Setup, Subscribe};
+    use shiguredo_moqt::parameter::SetupOptions;
+
+    // 実 transport の送信ストリームを得る。QUIC のハンドシェイクは client と server の
+    // 両方を並行に poll しないと進まないため tokio::join! で同時に待つ
+    let mut server = crate::peer_harness::TestPeerServer::start()
+        .await
+        .expect("テスト用の QUIC サーバーを起動できること");
+    let addr = server.local_addr();
+    let multipath = crate::multipath::MultipathOptions::default();
+    let (connection, peer) = tokio::join!(
+        crate::quic::connect(addr, "localhost", None, true, &multipath),
+        server.accept(),
+    );
+    let (connection, _stop_sending_rx) =
+        connection.expect("テスト用の QUIC サーバーへ接続できること");
+    let peer = peer.expect("テスト用の QUIC サーバーが接続を受理できること");
+    // 接続の close guard を生かすため Connection を保持したままにする
+    let (connection, _acceptor) = connection.split();
+    let stream = crate::transport::SendStream::Quic(
+        connection
+            .open_send_stream_wait()
+            .await
+            .expect("テスト用の uni stream を開けること"),
+    );
+    let stream_id = DataStreamId(stream.stream_id());
+
+    // publisher 役の Session を確立し、peer からの SUBSCRIBE を受理して
+    // fill fetch stream を登録する
+    let mut publisher = Session::new_server(MoqtTransport::WebTransport, SetupOptions::new())
+        .expect("テストフィクスチャの前提条件を満たす");
+    publisher
+        .recv_control(ControlMessage::Setup(Setup {
+            options: SetupOptions::new(),
+        }))
+        .expect("テストフィクスチャの前提条件を満たす");
+    publisher
+        .recv_request(ControlMessage::Subscribe(Subscribe {
+            request_id: 0,
+            track_namespace: TrackNamespace::new(vec![b"live".to_vec()])
+                .expect("テストフィクスチャの前提条件を満たす"),
+            track_name: b"video".to_vec(),
+            parameters: MessageParameters::new(),
+        }))
+        .expect("テストフィクスチャの前提条件を満たす");
+    publisher
+        .send_fill_fetch_header(stream_id, 0)
+        .expect("テストフィクスチャの前提条件を満たす");
+
+    let data_plane = DataPlaneHandle::new(
+        Arc::new(StdMutex::new(publisher)),
+        Arc::new(StopSendingSignals::default()),
+        Arc::new(StdMutex::new(PendingFillHeaders::new())),
+    );
+    let mut writer = FetchResponseWriter {
+        stream,
+        data_plane,
+        stream_id,
+        encoder: FetchStreamEncoder::new(0),
+    };
+    // open_fill_fetch_response と同じ順序で FETCH_HEADER を先に書く
+    let header = writer.encoder.encode_header();
+    writer
+        .stream
+        .send(header)
+        .await
+        .expect("FETCH_HEADER を書けること");
+    (peer, connection, writer)
+}
+
+/// FETCH 応答 stream のバイト列を header と entry 列にデコードする
+fn decode_fetch_response_entries(bytes: &[u8]) -> Vec<DecodedFetchEntry> {
+    let mut decoder = FetchStreamDecoder::new();
+    decoder.push(bytes);
+    let header = decoder
+        .try_decode_header()
+        .expect("FETCH_HEADER を decode できること")
+        .expect("FETCH_HEADER があること");
+    assert_eq!(
+        header.request_id, 0,
+        "FETCH_HEADER の Request ID が一致すること"
+    );
+    let mut entries = Vec::new();
+    while let Some(entry) = decoder
+        .try_decode_entry()
+        .expect("entry を decode できること")
+    {
+        entries.push(entry);
+    }
+    entries
+}
+
+/// End of Gone Range が種類と Location を保ってデコードされることを検証する
+fn assert_end_of_gone_range_entry(bytes: &[u8], location: Location) {
+    assert_eq!(
+        decode_fetch_response_entries(bytes),
+        vec![DecodedFetchEntry::EndOfGoneRange {
+            group_id: location.group_id,
+            object_id: location.object_id,
+        }],
+        "End of Gone Range が書かれること"
+    );
+}
+
+/// 3 種の End of Range が書かれ、peer がそれぞれの種類と Location にデコードできること
+///
+/// End of Range は直前の entry からの区間を示すため、最初の entry として書いた
+/// Location がそのまま絶対値として復号されることを固定する。
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_response_writer_writes_end_of_range_variants() {
+    run_fetch_response_writer_test(async {
+        let location = Location {
+            group_id: 1,
+            object_id: 2,
+        };
+
+        // End of Non-Existent Range
+        let (mut peer, _connection, mut writer) = test_fill_fetch_response_writer().await;
+        writer
+            .write_end_of_non_existent_range(location)
+            .await
+            .expect("End of Non-Existent Range を書けること");
+        writer.finish().await.expect("応答を FIN で閉じられること");
+        let bytes = peer
+            .recv_uni_data_stream()
+            .await
+            .expect("応答 stream を読めること");
+        assert_eq!(
+            decode_fetch_response_entries(&bytes),
+            vec![DecodedFetchEntry::EndOfNonExistentRange {
+                group_id: location.group_id,
+                object_id: location.object_id,
+            }],
+            "End of Non-Existent Range が書かれること"
+        );
+
+        // End of Unknown Range
+        let (mut peer, _connection, mut writer) = test_fill_fetch_response_writer().await;
+        writer
+            .write_end_of_unknown_range(location)
+            .await
+            .expect("End of Unknown Range を書けること");
+        writer.finish().await.expect("応答を FIN で閉じられること");
+        let bytes = peer
+            .recv_uni_data_stream()
+            .await
+            .expect("応答 stream を読めること");
+        assert_eq!(
+            decode_fetch_response_entries(&bytes),
+            vec![DecodedFetchEntry::EndOfUnknownRange {
+                group_id: location.group_id,
+                object_id: location.object_id,
+            }],
+            "End of Unknown Range が書かれること"
+        );
+
+        // End of Gone Range
+        let (mut peer, _connection, mut writer) = test_fill_fetch_response_writer().await;
+        writer
+            .write_end_of_gone_range(location)
+            .await
+            .expect("End of Gone Range を書けること");
+        writer.finish().await.expect("応答を FIN で閉じられること");
+        let bytes = peer
+            .recv_uni_data_stream()
+            .await
+            .expect("応答 stream を読めること");
+        assert_end_of_gone_range_entry(&bytes, location);
+    })
+    .await;
+}
+
+/// 直前の Location 以前を指す End of Range は 3 種とも拒否され、stream へ書かないこと
+///
+/// 同一 Group で直前の Location と同じ Object ID を指す End of Range は表現できない
+/// (draft-ietf-moq-transport-23 §11.4.2.1 (ID Decoding))。3 種すべてでエンコード違反が
+/// エラーとして返り、失敗した呼び出しがバイト列を追加しないことを固定する。
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_response_writer_rejects_end_of_range_in_the_past() {
+    run_fetch_response_writer_test(async {
+        let location = Location {
+            group_id: 1,
+            object_id: 2,
+        };
+        let (mut peer, _connection, mut writer) = test_fill_fetch_response_writer().await;
+        // 最初の End of Range は直前の entry が無いため成功する
+        writer
+            .write_end_of_gone_range(location)
+            .await
+            .expect("最初の End of Gone Range を書けること");
+
+        // 直前と同じ Location を指す 3 種の End of Range は順序違反で拒否される
+        let non_existent = writer
+            .write_end_of_non_existent_range(location)
+            .await
+            .expect_err("直前と同じ Location の End of Non-Existent Range を拒否すること");
+        let unknown = writer
+            .write_end_of_unknown_range(location)
+            .await
+            .expect_err("直前と同じ Location の End of Unknown Range を拒否すること");
+        let gone = writer
+            .write_end_of_gone_range(location)
+            .await
+            .expect_err("直前と同じ Location の End of Gone Range を拒否すること");
+        for (label, error) in [
+            ("non-existent", non_existent),
+            ("unknown", unknown),
+            ("gone", gone),
+        ] {
+            let TransportError::Internal(message) = &error else {
+                panic!("{label}: エンコード失敗は TransportError::Internal であること: {error:?}");
+            };
+            assert!(
+                message.contains("fetch end of range encode"),
+                "{label}: End of Range のエンコード失敗であることが分かること: {message}"
+            );
+            assert!(
+                message.contains("must be after the prior location within the same group"),
+                "{label}: 順序違反の理由が含まれること: {message}"
+            );
+        }
+
+        // 失敗した 3 回は stream へバイト列を書かない。FIN 後に読めるのは最初の 1 件だけ
+        writer.finish().await.expect("応答を FIN で閉じられること");
+        let bytes = peer
+            .recv_uni_data_stream()
+            .await
+            .expect("応答 stream を読めること");
+        assert_end_of_gone_range_entry(&bytes, location);
+    })
+    .await;
 }

@@ -36,3 +36,9 @@ pub const ES384_PUBLIC_KEY_Y_HEX: &str = "8a69f5b6b5bdb0200d39bf760420a3da5bf091
 /// テスト専用に生成した固定の ES384 秘密鍵 (hex)
 #[cfg(feature = "aws-lc-rs")]
 pub const ES384_PRIVATE_KEY_HEX: &str = "e3129db6c869a183e6ed6abc233723f7339b94e38c38bdde7c19d4674c5c2730eca7680ac6afa8d660810a8adead31e2";
+
+/// パディング無しの base64url でバイト列をエンコードする
+pub fn base64url(bytes: &[u8]) -> String {
+    use base64ct::{Base64UrlUnpadded, Encoding};
+    Base64UrlUnpadded::encode_string(bytes)
+}

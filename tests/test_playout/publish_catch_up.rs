@@ -7,6 +7,7 @@
 use shiguredo_moqt::playout::publish_catch_up::{
     AUDIO_PUBLISH_CATCH_UP_COOLDOWN_MS, AUDIO_PUBLISH_CATCH_UP_MIN_MS, AudioPublishCatchUp,
     AudioPublishCatchUpChunk, AudioPublishCatchUpFrame, AudioPublishCatchUpPolicy,
+    AudioPublishCatchUpSendComplete, AudioPublishCatchUpSendStart,
 };
 
 /// TIMESTAMP に足している補正 (マイクロ秒)
@@ -225,4 +226,181 @@ fn reset_clears_the_records_and_the_accumulation() {
     assert!(!stats.catching_up, "追いつきが終わること");
     assert_eq!(stats.lag_ms, None, "遅れの観測が消えること");
     assert_eq!(stats.floor_ms, None, "床が消えること");
+}
+
+/// 同じ TIMESTAMP の送信記録は古い方から完了へ対応づけられる
+///
+/// 送信完了が順不同でも TIMESTAMP で対応づけ、同じ TIMESTAMP が続く場合は先に入れた
+/// 記録から消す契約を固定する。送信キューの残量と遅れの集計も確認する。
+#[test]
+fn send_start_and_complete_match_fifo_per_timestamp() {
+    let mut catch_up = AudioPublishCatchUp::new();
+    catch_up.record_send_start(AudioPublishCatchUpSendStart {
+        now_ms: 100,
+        timestamp_us: 20_000,
+        captured_wall_clock_ms: 1_000,
+        duration_ms: 20,
+    });
+    catch_up.record_send_start(AudioPublishCatchUpSendStart {
+        now_ms: 120,
+        timestamp_us: 20_000,
+        captured_wall_clock_ms: 1_100,
+        duration_ms: 30,
+    });
+    let stats = catch_up.snapshot();
+    assert_eq!(stats.send_queue_frames, 2, "2 件が送信待ちであること");
+    assert_eq!(stats.send_queue_ms, 50, "送信待ちの長さを合計すること");
+
+    catch_up.record_send_complete(AudioPublishCatchUpSendComplete {
+        now_ms: 130,
+        timestamp_us: 20_000,
+        completed_wall_clock_ms: 1_050,
+    });
+    let stats = catch_up.snapshot();
+    assert_eq!(stats.send_queue_frames, 1, "古い方から 1 件消費すること");
+    assert_eq!(stats.send_queue_ms, 30, "消費した古い方の長さを引くこと");
+    assert_eq!(
+        stats.send_lag_ms,
+        Some(50),
+        "古い方 (読んだ時刻 1000) の遅れを記録すること"
+    );
+    assert_eq!(stats.max_send_lag_ms, Some(50), "最大の遅れを記録すること");
+
+    catch_up.record_send_complete(AudioPublishCatchUpSendComplete {
+        now_ms: 150,
+        timestamp_us: 20_000,
+        completed_wall_clock_ms: 1_105,
+    });
+    let stats = catch_up.snapshot();
+    assert_eq!(stats.send_queue_frames, 0, "2 件目の完了で空になること");
+    assert_eq!(stats.send_queue_ms, 0, "送信待ちの長さが 0 になること");
+    assert_eq!(
+        stats.send_lag_ms,
+        Some(5),
+        "直近の遅れは新しい方 (読んだ時刻 1100) の 5 ms になること"
+    );
+    assert_eq!(
+        stats.max_send_lag_ms,
+        Some(50),
+        "最大の遅れは単調に保持されること"
+    );
+}
+
+/// TIMESTAMP が異なる送信の完了は順不同でも正しく対応づけられる
+#[test]
+fn send_complete_out_of_order_matches_by_timestamp() {
+    let mut catch_up = AudioPublishCatchUp::new();
+    catch_up.record_send_start(AudioPublishCatchUpSendStart {
+        now_ms: 100,
+        timestamp_us: 0,
+        captured_wall_clock_ms: 1_000,
+        duration_ms: 10,
+    });
+    catch_up.record_send_start(AudioPublishCatchUpSendStart {
+        now_ms: 110,
+        timestamp_us: 20_000,
+        captured_wall_clock_ms: 1_010,
+        duration_ms: 20,
+    });
+    // 後のフレームを先に完了する
+    catch_up.record_send_complete(AudioPublishCatchUpSendComplete {
+        now_ms: 120,
+        timestamp_us: 20_000,
+        completed_wall_clock_ms: 1_040,
+    });
+    assert_eq!(
+        catch_up.snapshot().send_lag_ms,
+        Some(30),
+        "TIMESTAMP 20000 の遅れは 30 ms になること"
+    );
+    assert_eq!(
+        catch_up.snapshot().send_queue_frames,
+        1,
+        "先のフレームは残っていること"
+    );
+
+    catch_up.record_send_complete(AudioPublishCatchUpSendComplete {
+        now_ms: 130,
+        timestamp_us: 0,
+        completed_wall_clock_ms: 1_005,
+    });
+    let stats = catch_up.snapshot();
+    assert_eq!(
+        stats.send_lag_ms,
+        Some(5),
+        "TIMESTAMP 0 の遅れは 5 ms になること"
+    );
+    assert_eq!(stats.send_queue_frames, 0, "送信待ちが空になること");
+    assert_eq!(
+        stats.max_send_lag_ms,
+        Some(30),
+        "最大の遅れは 30 ms のままであること"
+    );
+}
+
+/// 記録の無い TIMESTAMP の完了は状態を変えない
+///
+/// 送信 API の失敗や重複した完了通知で未登録の完了が届いても、キューと観測値を
+/// 壊さない契約を固定する。
+#[test]
+fn send_complete_for_unknown_timestamp_is_noop() {
+    let mut catch_up = AudioPublishCatchUp::new();
+    catch_up.record_send_start(AudioPublishCatchUpSendStart {
+        now_ms: 100,
+        timestamp_us: 20_000,
+        captured_wall_clock_ms: 1_000,
+        duration_ms: 20,
+    });
+    let before = catch_up.snapshot();
+    catch_up.record_send_complete(AudioPublishCatchUpSendComplete {
+        now_ms: 110,
+        timestamp_us: 40_000,
+        completed_wall_clock_ms: 1_050,
+    });
+    assert_eq!(
+        catch_up.snapshot(),
+        before,
+        "未登録の TIMESTAMP の完了では何も変わらないこと"
+    );
+
+    // 登録済みの完了を取り出した後の 2 回目の完了も no-op になる
+    catch_up.record_send_complete(AudioPublishCatchUpSendComplete {
+        now_ms: 120,
+        timestamp_us: 20_000,
+        completed_wall_clock_ms: 1_010,
+    });
+    let after_first = catch_up.snapshot();
+    catch_up.record_send_complete(AudioPublishCatchUpSendComplete {
+        now_ms: 130,
+        timestamp_us: 20_000,
+        completed_wall_clock_ms: 1_200,
+    });
+    assert_eq!(
+        catch_up.snapshot(),
+        after_first,
+        "2 回目の完了では遅れも残量も変わらないこと"
+    );
+}
+
+/// reset は送信キューと送信遅れの観測値を消す
+#[test]
+fn reset_clears_pending_sends_and_send_lag() {
+    let mut catch_up = AudioPublishCatchUp::new();
+    catch_up.record_send_start(AudioPublishCatchUpSendStart {
+        now_ms: 100,
+        timestamp_us: 20_000,
+        captured_wall_clock_ms: 1_000,
+        duration_ms: 20,
+    });
+    catch_up.record_send_complete(AudioPublishCatchUpSendComplete {
+        now_ms: 130,
+        timestamp_us: 20_000,
+        completed_wall_clock_ms: 1_050,
+    });
+    catch_up.reset();
+    let stats = catch_up.snapshot();
+    assert_eq!(stats.send_queue_frames, 0, "送信待ちの件数が 0 になること");
+    assert_eq!(stats.send_queue_ms, 0, "送信待ちの長さが 0 になること");
+    assert_eq!(stats.send_lag_ms, None, "直近の送信遅れが消えること");
+    assert_eq!(stats.max_send_lag_ms, None, "最大の送信遅れが消えること");
 }

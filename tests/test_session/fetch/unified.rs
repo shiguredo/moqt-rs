@@ -2289,6 +2289,28 @@ fn fetch_end_of_range_is_accepted_without_location_validation() {
         .expect("テストフィクスチャの前提条件を満たす");
 }
 
+/// FETCH_HEADER を送っていない stream への End of Range は PROTOCOL_VIOLATION になる
+///
+/// draft-ietf-moq-transport-23 §11.4.2 (End of Range): End of Range は FETCH 応答の stream
+/// 上でしか送れないため、登録済みの outgoing fetch / fill stream でなければ拒否する。
+#[test]
+fn fetch_end_of_range_rejects_unregistered_stream() {
+    let (_client, mut server, _rid) = establish_fetch();
+    let stream_id = DataStreamId(153);
+    let err = server
+        .send_fetch_end_of_range(stream_id)
+        .expect_err("FETCH_HEADER を送っていない stream への End of Range は拒否されること");
+    assert_eq!(
+        err.code, SESSION_PROTOCOL_VIOLATION,
+        "未登録の stream への End of Range は PROTOCOL_VIOLATION になること"
+    );
+    assert_eq!(
+        server.state(),
+        SessionState::Established,
+        "拒否してもセッションを閉じないこと"
+    );
+}
+
 // ─── 初回応答 (REQUEST_OK、別名 FETCH_OK) の応答範囲と dispatch ─────────
 //
 // draft-ietf-moq-transport-23 §3.2 (Fetch) / §3.2.2 (Gaps in a Fetch Stream) /

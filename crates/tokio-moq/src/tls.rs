@@ -191,6 +191,36 @@ mod tests {
 
     use super::*;
 
+    /// CA 証明書ファイルの読み込みに失敗したら、パスと OS のエラーを含むメッセージを返す
+    ///
+    /// 存在しない固定名のパスを渡して失敗経路を固定する。テストの並列実行で他のテストと
+    /// 衝突しないよう、このテスト専用のディレクトリ名とファイル名を使う (ファイルも
+    /// ディレクトリも作らないため、常に読み込みに失敗する)。
+    #[test]
+    fn read_ca_cert_pem_reports_a_missing_file() {
+        let path = std::env::temp_dir()
+            .join("shiguredo-moqt-rs-read-ca-cert-pem-missing-test")
+            .join("missing-ca-cert.pem");
+        assert!(
+            !path.exists(),
+            "テストの前提として、パスが存在しないこと: {}",
+            path.display()
+        );
+        let path_text = path
+            .to_str()
+            .expect("一時ディレクトリ配下のパスは UTF-8 であること");
+        let error =
+            read_ca_cert_pem(path_text).expect_err("存在しないファイルの読み込みは失敗すること");
+        assert!(
+            error.contains(path_text),
+            "エラーに読み込めなかったファイルのパスが含まれること: {error}"
+        );
+        assert!(
+            error.starts_with("failed to read certificate"),
+            "読み込み失敗のエラーであることが分かること: {error}"
+        );
+    }
+
     /// 信頼ストアにない自己署名証明書を既定で拒否する
     ///
     /// OS の信頼ストアに追加していない自己署名証明書を提示し、三つの経路を実際の

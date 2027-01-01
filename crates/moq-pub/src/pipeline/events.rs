@@ -24,6 +24,47 @@ pub(super) fn reset_targets_open_subgroup(
         || current_sap_timeline_writer.is_some_and(|writer| writer.stream_id() == stream_id)
 }
 
+/// Session が指示した stream の reset を実行し、結果を分類する
+///
+/// transport のセッション終了は publish ループを抜ける (`Ok(true)`)、peer による既存の
+/// ストリーム終端は該当ストリームだけの終端なので継続する (`Ok(false)`)、その他のエラーは
+/// 呼び出し元へ伝播させる。`reset_label` は成功ログの対象名、`already_reset_label` は
+/// peer 起点で既に終端済みだった場合のログの対象名である。
+async fn reset_writer_on_session(
+    writer: SubgroupWriter,
+    stream_id: DataStreamId,
+    error_code: u64,
+    reliable_size: Option<u64>,
+    tracking: shiguredo_moqt::session::types::ResetTracking,
+    reset_label: &str,
+    already_reset_label: &str,
+) -> Result<bool> {
+    match writer
+        .reset_by_session(error_code, reliable_size, tracking)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                "Reset {reset_label} stream on session request: stream_id={}, error_code={:#x}",
+                stream_id.0,
+                error_code
+            );
+            Ok(false)
+        }
+        Err(e) if is_transport_session_end(&e) => {
+            tracing::info!("Session closed by transport");
+            Ok(true)
+        }
+        Err(e) if is_peer_stream_reset(&e) => {
+            // peer が既に当該ストリームを cancel している。該当ストリームは終端済みであり
+            // セッションは継続するため、後始末を続ける
+            tracing::info!("{already_reset_label} stream was already reset by peer");
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Session が指示した data stream の reset を I/O 層として実施する
 ///
 /// この example が保持する subgroup stream のうち `stream_id` に一致するものを
@@ -73,30 +114,16 @@ pub(super) async fn reset_open_subgroup_stream(
         current_sap_timeline_writer.take()
     }
     .expect("applies is true only when an open subgroup stream matches");
-    match writer
-        .reset_by_session(error_code, reliable_size, tracking)
-        .await
-    {
-        Ok(()) => {
-            tracing::info!(
-                "Reset subgroup stream on session request: stream_id={}, error_code={:#x}",
-                stream_id.0,
-                error_code
-            );
-            Ok(false)
-        }
-        Err(e) if is_transport_session_end(&e) => {
-            tracing::info!("Session closed by transport");
-            Ok(true)
-        }
-        Err(e) if is_peer_stream_reset(&e) => {
-            // peer が既に当該ストリームを cancel している。該当ストリームは終端済みであり
-            // セッションは継続するため、後始末を続ける
-            tracing::info!("Subgroup stream was already reset by peer");
-            Ok(false)
-        }
-        Err(e) => Err(e),
-    }
+    reset_writer_on_session(
+        writer,
+        stream_id,
+        error_code,
+        reliable_size,
+        tracking,
+        "subgroup",
+        "Subgroup",
+    )
+    .await
 }
 
 pub(super) struct WtSessionContext<'a> {
@@ -563,28 +590,16 @@ pub(super) async fn handle_publisher_session_event(
                 ) {
                     peer.ended = true;
                 }
-                match writer
-                    .reset_by_session(error_code, reliable_size, tracking)
-                    .await
-                {
-                    Ok(()) => {
-                        tracing::info!(
-                            "Reset peer subscription stream on session request: stream_id={}, error_code={:#x}",
-                            stream_id.0,
-                            error_code
-                        );
-                        return Ok(false);
-                    }
-                    Err(e) if is_transport_session_end(&e) => {
-                        tracing::info!("Session closed by transport");
-                        return Ok(true);
-                    }
-                    Err(e) if is_peer_stream_reset(&e) => {
-                        tracing::info!("Peer subscription stream was already reset by peer");
-                        return Ok(false);
-                    }
-                    Err(e) => return Err(e),
-                }
+                return reset_writer_on_session(
+                    writer,
+                    stream_id,
+                    error_code,
+                    reliable_size,
+                    tracking,
+                    "peer subscription",
+                    "Peer subscription",
+                )
+                .await;
             }
             reset_open_subgroup_stream(
                 context.current_video_writer,

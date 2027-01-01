@@ -283,6 +283,40 @@ fn recv_control_stream_type_unknown_stream_type_rejected() {
     assert_eq!(err.code, SESSION_INVALID_STREAM_HEADER);
 }
 
+/// 未知の単方向ストリーム型は INVALID_STREAM_HEADER でセッションを閉じる
+///
+/// draft-ietf-moq-transport-23 §6.4.1 (Unidirectional Streams): 未知のストリーム型を受信した
+/// peer は INVALID_STREAM_HEADER (0x200) でセッションを閉じる MUST。クローズ処理中の再呼び出しは
+/// no-op になることも固定する。
+#[test]
+fn recv_unknown_unidirectional_stream_type_closes_with_invalid_stream_header() {
+    let (mut client, _server) = establish_pair();
+    let err = client
+        .recv_unknown_unidirectional_stream_type(0x1234)
+        .expect_err("未知の単方向ストリーム型は拒否されること");
+    assert_eq!(
+        err.code, SESSION_INVALID_STREAM_HEADER,
+        "未知の単方向ストリーム型は INVALID_STREAM_HEADER (0x200) であること"
+    );
+    assert_eq!(
+        client.state(),
+        SessionState::Closing,
+        "エラーでクローズ処理に入ること"
+    );
+    match drain_until_close(&mut client) {
+        SessionEvent::CloseSession(close) => {
+            assert_eq!(
+                close.code, SESSION_INVALID_STREAM_HEADER,
+                "CloseSession も同じ終了コードを運ぶこと"
+            );
+        }
+        other => panic!("CloseSession が期待されたが {other:?}"),
+    }
+    client
+        .recv_unknown_unidirectional_stream_type(0x5678)
+        .expect("クローズ処理中は no-op であること");
+}
+
 /// control_message_timeout_ms の set/get ラウンドトリップ
 #[test]
 fn control_message_timeout_ms_get_set_roundtrip() {

@@ -4,23 +4,10 @@
 //! 正しさを固定する。CAT / COSE / DPoP の公開 API 経由のテストは同じ
 //! `tests/test_c4m/` の各モジュールが担当する。
 
+use super::helpers::decode_hex;
 use shiguredo_moqt::c4m::cose::Algorithm;
 use shiguredo_moqt::c4m::crypto::aws_lc_rs::AwsLcRsCrypto;
 use shiguredo_moqt::c4m::crypto::{CoseCrypto, CoseKey, CryptoError, DigestAlgorithm, EcCurve};
-
-/// hex 文字列をバイト列に変換する
-fn decode_hex(text: &str) -> Vec<u8> {
-    assert!(
-        text.len().is_multiple_of(2),
-        "hex 文字列の長さが偶数ではない: {text}"
-    );
-    (0..text.len() / 2)
-        .map(|index| {
-            u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
-                .expect("hex 文字列として不正なバイトがある")
-        })
-        .collect()
-}
 
 /// 付録 A.1 の ES256 鍵 (秘密鍵付き)
 fn es256_private_key() -> CoseKey {
