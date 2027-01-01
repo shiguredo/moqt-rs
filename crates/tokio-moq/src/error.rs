@@ -9,6 +9,7 @@
 //!
 //! MOQT メッセージの encode / decode 失敗をどのセッション終了コードで閉じるかも、この層の
 //! [`session_error_code`] に集約する (`moq-pub` / `moq-sub` / 確立前の `MoqtClient` が共有する)。
+//! セッション終了に伴う失敗のログレベルも [`log_failure`] に集約する。
 
 use shiguredo_moqt::error::{MessageError, SESSION_PROTOCOL_VIOLATION};
 
@@ -32,6 +33,22 @@ pub fn session_error_code(error: &MessageError) -> u64 {
     error
         .session_termination_code()
         .unwrap_or(SESSION_PROTOCOL_VIOLATION)
+}
+
+/// セッション終了に伴う失敗を `info!`、それ以外を `warn!` で出す
+///
+/// WebTransport のセッション終了 (draft-ietf-webtrans-http3-16 §6) は異常ではないため、
+/// 終了に伴う失敗を warn として出すとログから実際の異常を区別できない。
+///
+/// `expected` はセッション終了に伴う失敗かどうか。セッション終了後の後始末では `close` の
+/// 送信失敗がセッション終了以外のエラーに畳まれる経路もあるため、呼び出し側が「セッション終了を
+/// 観測して後始末に入った」ことも含めて渡す。
+pub fn log_failure(message: std::fmt::Arguments<'_>, expected: bool) {
+    if expected {
+        tracing::info!("{message}");
+    } else {
+        tracing::warn!("{message}");
+    }
 }
 
 /// 共有トランスポート層のエラー型
@@ -163,6 +180,16 @@ impl TransportError {
             e => Self::Qmux(e),
         }
     }
+
+    /// 接続がクローズ済みか
+    ///
+    /// 送信 API や後始末 API が返す [`Self::ConnectionClosed`] だけを真とする。
+    /// peer 起点のセッション終了 ([`Self::PeerSessionClosed`]) は受信 API が返すものであり、
+    /// 送信 API の接続クローズとは区別する。セッション終了として扱うかどうかは
+    /// [`TransportErrorKind::is_session_end`] で判定する。
+    pub fn is_connection_closed(&self) -> bool {
+        matches!(self, Self::ConnectionClosed)
+    }
 }
 
 impl std::fmt::Display for TransportError {
@@ -293,6 +320,26 @@ impl std::fmt::Display for TransportErrorKind {
 }
 
 impl std::error::Error for TransportErrorKind {}
+
+impl TransportErrorKind {
+    /// トランスポートがセッション終了を検知したか
+    ///
+    /// [`TransportError::ConnectionClosed`] と [`TransportError::PeerSessionClosed`] のどちらも
+    /// [`Self::ConnectionClosed`] に写るため、peer 起点のセッション終了もここで真になる。
+    /// 表示文字列ではなく variant で判定するために使う。
+    pub fn is_session_end(&self) -> bool {
+        matches!(self, Self::ConnectionClosed)
+    }
+
+    /// peer がこのストリームの送信方向を終端した (STOP_SENDING) か
+    ///
+    /// 該当ストリームだけの終端でありセッションは継続するため、pipeline は致命エラーに
+    /// しない (draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection))。
+    /// 表示文字列ではなく variant で判定するために使う。
+    pub fn is_peer_stream_reset(&self) -> bool {
+        matches!(self, Self::StreamReset { .. })
+    }
+}
 
 impl From<shiguredo_http3::Error> for TransportError {
     fn from(e: shiguredo_http3::Error) -> Self {
@@ -635,6 +682,105 @@ mod tests {
             assert!(
                 kind.to_string().starts_with("WebTransport: "),
                 "エラー: {kind}"
+            );
+        }
+    }
+
+    /// `TransportError` の接続クローズだけをセッション終了として扱う
+    ///
+    /// MoqtClient の後始末 API は `Error` ではなく `TransportError` を返すため、送信 API の
+    /// 接続クローズ (`ConnectionClosed`) だけを真とする。接続クローズ以外は異常として warn で
+    /// 出す。peer 起点のセッション終了 (`PeerSessionClosed`) は受信 API が返すものであり、
+    /// 送信 API の接続クローズとは区別する。
+    #[test]
+    fn transport_error_is_connection_closed_only_matches_connection_closed() {
+        assert!(
+            TransportError::ConnectionClosed.is_connection_closed(),
+            "接続クローズはセッション終了として扱うこと"
+        );
+
+        for error in [
+            TransportError::StreamClosed,
+            TransportError::Quic("connection failed".to_string()),
+            TransportError::ConnectFailed { status: Some(404) },
+            TransportError::ProtocolNegotiationFailed {
+                error_code: shiguredo_http3::webtransport::ErrorCode::AlpnError as u64,
+            },
+            TransportError::InvalidState("invalid state".to_string()),
+            TransportError::Internal("internal".to_string()),
+            TransportError::PeerSessionClosed { error_code: 0x1 },
+        ] {
+            assert!(
+                !error.is_connection_closed(),
+                "接続クローズ以外はセッション終了として扱わないこと: {error}"
+            );
+        }
+    }
+
+    /// `TransportErrorKind` のセッション終了判定は `ConnectionClosed` だけを真とする
+    ///
+    /// `From<TransportError> for TransportErrorKind` は `TransportError::ConnectionClosed` と
+    /// `TransportError::PeerSessionClosed` のどちらも `TransportErrorKind::ConnectionClosed` に
+    /// 写すため、peer 起点のセッション終了も同じ判定になる。
+    #[test]
+    fn transport_error_kind_is_session_end_only_matches_connection_closed() {
+        for case in [
+            TransportError::ConnectionClosed,
+            TransportError::PeerSessionClosed {
+                error_code: shiguredo_moqt::error::SESSION_CONTROL_MESSAGE_TIMEOUT,
+            },
+        ] {
+            let kind = TransportErrorKind::from(case);
+            assert!(
+                kind.is_session_end(),
+                "セッション終了として扱うこと: {kind}"
+            );
+        }
+
+        for case in [
+            TransportError::StreamClosed,
+            TransportError::Quic("connection failed".to_string()),
+            TransportError::ConnectFailed { status: Some(404) },
+            // プロトコル交渉の失敗は通信の前提が揃わなかった異常終了であり、セッション終了ではない
+            TransportError::ProtocolNegotiationFailed {
+                error_code: shiguredo_http3::webtransport::ErrorCode::AlpnError as u64,
+            },
+            TransportError::StreamReset { error_code: 0x1 },
+            TransportError::Moqt(MessageError::UnexpectedEof),
+            TransportError::InvalidState("invalid state".to_string()),
+            TransportError::Internal("internal".to_string()),
+        ] {
+            let kind = TransportErrorKind::from(case);
+            assert!(
+                !kind.is_session_end(),
+                "セッション終了以外は扱わないこと: {kind}"
+            );
+        }
+    }
+
+    /// `TransportErrorKind` の peer ストリーム終端判定は `StreamReset` だけを真とする
+    ///
+    /// 該当ストリームだけの終端でありセッションは継続するため、pipeline は致命エラーに
+    /// しない。セッション終了 (`ConnectionClosed`) は別扱いのままであることも固定する。
+    #[test]
+    fn transport_error_kind_is_peer_stream_reset_only_matches_stream_reset() {
+        let reset = TransportErrorKind::from(TransportError::StreamReset { error_code: 0x1 });
+        assert!(
+            reset.is_peer_stream_reset(),
+            "peer のストリーム終端は真とすること: {reset}"
+        );
+
+        for kind in [
+            TransportErrorKind::from(TransportError::ConnectionClosed),
+            TransportErrorKind::from(TransportError::PeerSessionClosed { error_code: 0x1 }),
+            TransportErrorKind::from(TransportError::Quic("connection failed".to_string())),
+            TransportErrorKind::from(TransportError::StreamClosed),
+            TransportErrorKind::from(TransportError::Moqt(MessageError::UnexpectedEof)),
+            TransportErrorKind::Other("other".to_string()),
+        ] {
+            assert!(
+                !kind.is_peer_stream_reset(),
+                "ストリーム終端以外は偽とすること: {kind}"
             );
         }
     }

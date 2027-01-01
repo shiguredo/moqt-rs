@@ -139,9 +139,9 @@ pub(super) fn handle_accepted_stream(
             // WebTransport のセッション終了 (§6 の CONNECT stream の close /
             // WT_CLOSE_SESSION) と接続クローズは期待される終了であるため、
             // QUIC の `Ok(None)` ("No more data streams") と同じ info に揃える。
-            // この分岐は変換前の `TransportError` を持つため、variant で直接判定して
+            // この分岐は変換前の `TransportError` を持つため、`is_connection_closed` で判定して
             // 他の accept 失敗のエラーメッセージを変えない
-            if matches!(e, TransportError::ConnectionClosed) {
+            if e.is_connection_closed() {
                 tracing::info!("Session closed by transport");
             } else {
                 tracing::error!("Failed to accept data stream: {e}");
@@ -1881,14 +1881,14 @@ pub(super) async fn apply_client_event_outcome(
         // 終了コード付きで閉じることを MUST で要求する。decode は codec 層で完結し
         // Session はこの違反を観測できないため、I/O 層である main ループが終了コードを
         // 決めて閉じる
-        Err(Error::Moqt(e)) => {
+        Err(Error::Transport(TransportErrorKind::Moqt(e))) => {
             let code = session_error_code(&e);
             tracing::warn!("Closing session on MOQT message error: {code:#x} {e}");
             close_session(client, SessionError::new(code, e.reason())).await;
             *session_terminated = true;
             // 終了コード付きで閉じた後も `run` の戻り値はエラーとして返す
             // (moq-pub と同じ扱い。閉じた理由を呼び出し側が観測できるようにする)
-            *fatal_error = Some(Error::Moqt(e));
+            *fatal_error = Some(Error::from(e));
             return LoopFlow::Break;
         }
         // peer が bidi request stream を cancel した (§6.4.2.3)。該当 request

@@ -1,16 +1,19 @@
 //! publisher のアプリケーションエラー型
 //!
 //! 各依存クレートのエラーを [`Error`] に集約し、`?` で伝播できるようにする。
+//! トランスポート由来の失敗は [`tokio_moq::error::TransportErrorKind`] を [`Error::Transport`]
+//! に包んで保持し、分類と文言をトランスポート層に委譲する。
 
 use std::fmt;
 
 /// アプリケーションエラー型
 #[derive(Debug)]
 pub enum Error {
-    /// QUIC 接続エラー
-    Quic(String),
-    /// MOQT プロトコルエラー
-    Moqt(shiguredo_moqt::error::MessageError),
+    /// トランスポート層のエラー
+    ///
+    /// トランスポート由来の分類と文言は [`tokio_moq::error::TransportErrorKind`] に委譲する。
+    /// トランスポート種別に依存しない失敗は [`Self::Other`] に写る。
+    Transport(tokio_moq::error::TransportErrorKind),
     /// カメラキャプチャエラー
     Capture(shiguredo_video_device::Error),
     /// AV1 エンコードエラー
@@ -31,18 +34,6 @@ pub enum Error {
     AudioCapture(shiguredo_audio_device::Error),
     /// I/O エラー
     Io(std::io::Error),
-    /// WebTransport エラー
-    WebTransport(String),
-    /// トランスポートがセッション終了を検知した
-    ConnectionClosed,
-    /// peer がこのストリームの送信方向を終端した (STOP_SENDING)
-    ///
-    /// セッションは継続し該当ストリームだけが終端するため、pipeline は致命エラーにしない
-    /// (draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection))。
-    StreamReset {
-        /// peer が載せた wire のエラーコード
-        error_code: u64,
-    },
     /// object datagram が上限サイズを超えた
     DatagramTooLarge {
         /// MOQT の OBJECT_DATAGRAM (ヘッダ + Properties + payload) の実サイズ (bytes)
@@ -57,18 +48,12 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Quic(msg) => write!(f, "QUIC: {msg}"),
-            Self::WebTransport(msg) => write!(f, "WebTransport: {msg}"),
-            Self::ConnectionClosed => write!(f, "session closed"),
-            Self::StreamReset { error_code } => {
-                write!(f, "stream reset by peer (error code {error_code:#x})")
-            }
+            Self::Transport(kind) => write!(f, "{kind}"),
             Self::DatagramTooLarge { size, max_size } => write!(
                 f,
                 "object datagram is too large: {size} bytes (limit {max_size} bytes). \
                  Use --audio-subgroup or increase --datagram-max-size"
             ),
-            Self::Moqt(e) => write!(f, "MOQT: {e}"),
             Self::Capture(e) => write!(f, "capture: {e:?}"),
             Self::Encode(e) => write!(f, "encode: {e}"),
             Self::Decode(e) => write!(f, "decode: {e}"),
@@ -89,7 +74,9 @@ impl std::error::Error for Error {}
 
 impl From<shiguredo_moqt::error::MessageError> for Error {
     fn from(e: shiguredo_moqt::error::MessageError) -> Self {
-        Self::Moqt(e)
+        // encode / decode 失敗は TransportErrorKind::Moqt を経由させ、表示 (MOQT: ...) と
+        // variant の分類をトランスポート層に揃える
+        Self::from(tokio_moq::error::TransportErrorKind::Moqt(e))
     }
 }
 
@@ -179,16 +166,11 @@ impl From<tokio_moq::error::TransportError> for Error {
 
 impl From<tokio_moq::error::TransportErrorKind> for Error {
     fn from(kind: tokio_moq::error::TransportErrorKind) -> Self {
-        // トランスポート層で分類と文言を確定したものを variant へ写す。
+        // トランスポート層で分類と文言を確定したものはそのまま Transport に包む。
+        // トランスポート種別に依存しない失敗 (Other) だけは従来どおり Other に写す。
         match kind {
-            tokio_moq::error::TransportErrorKind::Quic(msg) => Self::Quic(msg),
-            tokio_moq::error::TransportErrorKind::WebTransport(msg) => Self::WebTransport(msg),
-            tokio_moq::error::TransportErrorKind::ConnectionClosed => Self::ConnectionClosed,
-            tokio_moq::error::TransportErrorKind::StreamReset { error_code } => {
-                Self::StreamReset { error_code }
-            }
-            tokio_moq::error::TransportErrorKind::Moqt(e) => Self::Moqt(e),
             tokio_moq::error::TransportErrorKind::Other(msg) => Self::Other(msg),
+            kind => Self::Transport(kind),
         }
     }
 }
@@ -219,33 +201,61 @@ mod tests {
         );
     }
 
-    /// トランスポート層の分類がアプリケーションのエラー variant へ写ること
+    /// トランスポート層の分類がアプリケーションの `Transport` variant へ写ること
+    ///
+    /// 分類と文言はトランスポート層に委譲し、`Other` だけはアプリケーションの `Other` へ
+    /// 写す。`MessageError` と `TransportError` からの変換も `TransportErrorKind` を経由する。
     #[test]
     fn transport_error_kind_maps_to_error_variants() {
+        use tokio_moq::error::TransportError;
         use tokio_moq::error::TransportErrorKind;
 
         let quic = Error::from(TransportErrorKind::Quic("connection failed".to_string()));
-        assert!(matches!(quic, Error::Quic(_)));
+        assert!(
+            matches!(quic, Error::Transport(TransportErrorKind::Quic(_))),
+            "QUIC は Transport に包まれること: {quic:?}"
+        );
         assert_eq!(quic.to_string(), "QUIC: connection failed");
 
         let webtransport = Error::from(TransportErrorKind::WebTransport(
             "stream closed".to_string(),
         ));
-        assert!(matches!(webtransport, Error::WebTransport(_)));
+        assert!(
+            matches!(
+                webtransport,
+                Error::Transport(TransportErrorKind::WebTransport(_))
+            ),
+            "WebTransport は Transport に包まれること: {webtransport:?}"
+        );
         assert_eq!(webtransport.to_string(), "WebTransport: stream closed");
 
         let closed = Error::from(TransportErrorKind::ConnectionClosed);
-        assert!(matches!(closed, Error::ConnectionClosed));
+        assert!(
+            matches!(
+                closed,
+                Error::Transport(TransportErrorKind::ConnectionClosed)
+            ),
+            "ConnectionClosed は Transport に包まれること: {closed:?}"
+        );
         assert_eq!(closed.to_string(), "session closed");
 
         let reset = Error::from(TransportErrorKind::StreamReset { error_code: 0x1 });
-        assert!(matches!(reset, Error::StreamReset { error_code } if error_code == 0x1));
+        assert!(
+            matches!(
+                reset,
+                Error::Transport(TransportErrorKind::StreamReset { error_code }) if error_code == 0x1
+            ),
+            "StreamReset は Transport に包まれること: {reset:?}"
+        );
         assert_eq!(reset.to_string(), "stream reset by peer (error code 0x1)");
 
         let moqt = Error::from(TransportErrorKind::Moqt(
             shiguredo_moqt::error::MessageError::ProtocolViolation("out of scope parameter"),
         ));
-        assert!(matches!(moqt, Error::Moqt(_)));
+        assert!(
+            matches!(moqt, Error::Transport(TransportErrorKind::Moqt(_))),
+            "Moqt は Transport に包まれること: {moqt:?}"
+        );
         assert_eq!(
             moqt.to_string(),
             "MOQT: protocol violation: out of scope parameter"
@@ -254,5 +264,29 @@ mod tests {
         let other = Error::from(TransportErrorKind::Other("not supported".to_string()));
         assert!(matches!(other, Error::Other(_)));
         assert_eq!(other.to_string(), "not supported");
+
+        // MessageError からの変換は TransportErrorKind::Moqt を経由する
+        let from_message = Error::from(shiguredo_moqt::error::MessageError::ProtocolViolation(
+            "out of scope parameter",
+        ));
+        assert!(
+            matches!(from_message, Error::Transport(TransportErrorKind::Moqt(_))),
+            "MessageError は TransportErrorKind::Moqt を経由すること: {from_message:?}"
+        );
+        assert_eq!(
+            from_message.to_string(),
+            "MOQT: protocol violation: out of scope parameter"
+        );
+
+        // TransportError からの変換は TransportErrorKind::from を経由する
+        let from_transport = Error::from(TransportError::ConnectionClosed);
+        assert!(
+            matches!(
+                from_transport,
+                Error::Transport(TransportErrorKind::ConnectionClosed)
+            ),
+            "TransportError は TransportErrorKind を経由すること: {from_transport:?}"
+        );
+        assert_eq!(from_transport.to_string(), "session closed");
     }
 }

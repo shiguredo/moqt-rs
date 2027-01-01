@@ -447,7 +447,12 @@ fn catalog_track_compression_rejects_unsupported_value() {
     });
     let error = catalog_track_compression(&properties).expect_err("未サポート値はエラーになること");
     assert!(
-        matches!(error, Error::Moqt(MessageError::UnsupportedCompression(2))),
+        matches!(
+            error,
+            Error::Transport(TransportErrorKind::Moqt(
+                MessageError::UnsupportedCompression(2)
+            ))
+        ),
         "未サポート値が UnsupportedCompression になること: {error:?}"
     );
 }
@@ -2347,110 +2352,6 @@ fn reissue_request_target_and_send_stop_sending_follow_states() {
         !reissue_send_stop_sending(None, &ended, &empty, TrackKind::Video),
         "恒久終了済みの購読へ STOP_SENDING を送らないこと"
     );
-}
-
-/// `TransportError` の接続クローズだけをセッション終了として扱う
-///
-/// MoqtClient の後始末 API は `Error` ではなく `TransportError` を返すため、`Error` 側の
-/// 判定 (`is_transport_session_end`) とは別に variant を固定する。接続クローズ以外は
-/// 異常として warn で出す。
-#[test]
-fn is_connection_closed_only_matches_connection_closed() {
-    assert!(
-        is_connection_closed(&TransportError::ConnectionClosed),
-        "接続クローズはセッション終了として扱うこと"
-    );
-
-    for error in [
-        TransportError::StreamClosed,
-        TransportError::Quic("connection failed".to_string()),
-        TransportError::ConnectFailed { status: Some(404) },
-        TransportError::ProtocolNegotiationFailed {
-            error_code: shiguredo_http3::webtransport::ErrorCode::AlpnError as u64,
-        },
-        TransportError::InvalidState("invalid state".to_string()),
-        TransportError::Internal("internal".to_string()),
-    ] {
-        assert!(
-            !is_connection_closed(&error),
-            "接続クローズ以外はセッション終了として扱わないこと: {error}"
-        );
-    }
-}
-
-/// 接続クローズだけをセッション終了として扱い、他のエラーは異常として扱う
-///
-/// セッション終了として扱わないエラーは後始末 (stream task の join と録画の finalize) を
-/// 終えてから `run` の戻り値として返る (終了コード 1)。
-/// 判定は `Error` の variant で行うため、`WebTransport` に畳まれる他の transport エラーが
-/// 混ざらないことを固定する。
-#[test]
-fn is_transport_session_end_only_matches_connection_closed() {
-    assert!(
-        is_transport_session_end(&Error::from(TransportError::ConnectionClosed)),
-        "接続クローズはセッション終了として扱うこと"
-    );
-    assert!(
-        is_transport_session_end(&Error::from(TransportError::PeerSessionClosed {
-            error_code: shiguredo_moqt::error::SESSION_CONTROL_MESSAGE_TIMEOUT,
-        })),
-        "peer 起点のセッション終了もセッション終了として扱うこと"
-    );
-
-    for error in [
-        TransportError::StreamClosed,
-        TransportError::Quic("connection failed".to_string()),
-        TransportError::ConnectFailed { status: Some(404) },
-        // プロトコル交渉の失敗は通信の前提が揃わなかった異常終了であり、セッション終了ではない
-        TransportError::ProtocolNegotiationFailed {
-            error_code: shiguredo_http3::webtransport::ErrorCode::AlpnError as u64,
-        },
-        TransportError::InvalidState("invalid state".to_string()),
-        TransportError::Internal("internal".to_string()),
-    ] {
-        let error = Error::from(error);
-        assert!(
-            !is_transport_session_end(&error),
-            "transport の他のエラーはセッション終了として扱わないこと: {error}"
-        );
-    }
-
-    for error in [
-        // `WebTransport` に畳まれるエラーはセッション終了ではない
-        Error::WebTransport("stream closed".to_string()),
-        Error::Other("other".to_string()),
-        Error::Io(std::io::Error::other("io failed")),
-        Error::Moqt(MessageError::UnexpectedEof),
-    ] {
-        assert!(
-            !is_transport_session_end(&error),
-            "transport 以外のエラーはセッション終了として扱わないこと: {error}"
-        );
-    }
-}
-
-/// peer のストリーム終端だけを `is_peer_stream_reset` が真とする
-///
-/// 該当ストリームだけの終端でありセッションは継続するため、pipeline は致命エラーに
-/// しない。セッション終了 (`ConnectionClosed`) は別扱いのままであることも固定する。
-#[test]
-fn is_peer_stream_reset_only_matches_stream_reset() {
-    assert!(
-        is_peer_stream_reset(&Error::from(TransportError::StreamReset {
-            error_code: 0x1
-        })),
-        "peer のストリーム終端は真とすること"
-    );
-    for error in [
-        Error::from(TransportError::ConnectionClosed),
-        Error::from(TransportError::Quic("connection failed".to_string())),
-        Error::Other("other".to_string()),
-    ] {
-        assert!(
-            !is_peer_stream_reset(&error),
-            "ストリーム終端以外は偽とすること: {error}"
-        );
-    }
 }
 
 /// 検出した書式違反が main ループへ終了依頼として届くこと

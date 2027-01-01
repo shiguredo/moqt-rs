@@ -12,20 +12,20 @@ use super::*;
 /// §6 が求めるのは `close(0, "")` が送る CONNECT stream の FIN であり、終了検知後の GOAWAY は
 /// 失敗しうる (warn ログになる)。
 ///
-/// `From<TransportError> for Error` が `TransportError::ConnectionClosed` を
-/// `Error::ConnectionClosed` に振り分けるため、variant だけで判定できる (表示文字列には
-/// 依存しない)。
+/// `From<TransportError> for Error` が `TransportErrorKind::ConnectionClosed` を
+/// [`Error::Transport`] に包むため、[`tokio_moq::error::TransportErrorKind::is_session_end`] で
+/// variant だけで判定できる (表示文字列には依存しない)。
 pub(super) fn is_transport_session_end(error: &Error) -> bool {
-    matches!(error, Error::ConnectionClosed)
+    matches!(error, Error::Transport(kind) if kind.is_session_end())
 }
 
 /// transport エラーが peer によるストリーム終端 (送信方向への STOP_SENDING) を表すかどうか
 ///
 /// peer の STOP_SENDING を受信したストリームの送信 API は失敗し、I/O 層はそれを
-/// [`Error::StreamReset`] に写す (QUIC 直接接続は `tobi-quic` の `StreamError::Stopped`、
-/// QMux は `Error::Stopped`)。これは該当ストリームだけの終端でありセッションは継続するため
-/// (draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection))、
-/// pipeline は致命エラーにしない。
+/// [`tokio_moq::error::TransportErrorKind::StreamReset`] に写す (QUIC 直接接続は
+/// `tobi-quic` の `StreamError::Stopped`、QMux は `Error::Stopped`)。これは該当ストリーム
+/// だけの終端でありセッションは継続するため (draft-ietf-moq-transport-23 §6.4.2.3
+/// (Request Cancellation and Rejection))、pipeline は致命エラーにしない。
 ///
 /// WebTransport over HTTP/2 も driver が受領した `WT_STOP_SENDING` のエラーコードを
 /// `StreamReset` として返すため本判定の対象になる (draft-ietf-webtrans-http2-16 §6.3)。
@@ -33,30 +33,15 @@ pub(super) fn is_transport_session_end(error: &Error) -> bool {
 /// code space のままで、MOQT のコードへ写すのは観測経路だけである)。
 /// 本判定は variant のみを見るため、コードの空間に依存しない。
 pub(super) fn is_peer_stream_reset(error: &Error) -> bool {
-    matches!(error, Error::StreamReset { .. })
+    matches!(error, Error::Transport(kind) if kind.is_peer_stream_reset())
 }
 
 /// transport エラーがセッション終了 (接続クローズ) を表すかどうか
 ///
 /// MoqtClient の API は `Error` ではなく `TransportError` を直接返すものがある。
-/// セッション終了の判別は `Error::ConnectionClosed` と同じ variant で行う。
+/// 接続クローズの判別は [`TransportError::is_connection_closed`] に委譲する。
 pub(super) fn is_connection_closed(error: &TransportError) -> bool {
-    matches!(error, TransportError::ConnectionClosed)
-}
-
-/// セッション終了に伴う失敗を `info!`、それ以外を `warn!` で出す
-///
-/// WebTransport のセッション終了 (draft-ietf-webtrans-http3-16 §6) は異常ではないため、
-/// 終了に伴う失敗を warn として出すとログから実際の異常を区別できない。受信ループの
-/// accept / datagram 経路と同じ扱いに揃える。`expected` はセッション終了に伴う失敗かどうかで、
-/// 後始末では `close` の送信失敗が接続クローズ以外に畳まれる経路もあるため、呼び出し側が
-/// 「セッション終了を観測して後始末に入った」ことも含めて渡す。
-pub(super) fn log_failure(message: std::fmt::Arguments<'_>, expected: bool) {
-    if expected {
-        tracing::info!("{message}");
-    } else {
-        tracing::warn!("{message}");
-    }
+    error.is_connection_closed()
 }
 
 /// 受信 data stream から次のチャンクを読む

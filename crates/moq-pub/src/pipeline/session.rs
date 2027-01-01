@@ -253,7 +253,7 @@ pub(super) async fn close_session_after_failed_publish(client: &mut MoqtClient) 
 /// 同じコードで繰り返しても再発するため再試行しない。draft 由来の規則であり将来の draft
 /// 改版で変わる可能性がある。
 pub(super) fn migration_publish_failure_is_retryable(error: &Error) -> bool {
-    !matches!(error, Error::Moqt(_))
+    !matches!(error, Error::Transport(TransportErrorKind::Moqt(_)))
 }
 
 /// 移行の PUBLISH 失敗後に接続からやり直すまでの待ち時間
@@ -452,7 +452,7 @@ pub(super) async fn finish_peer_subscriptions(
                 .await
         {
             // 終端に伴う失敗と接続クローズだけを info に落とす (`cleanup_finish_is_expected`
-            // と `Error::ConnectionClosed` の判定)
+            // と `TransportErrorKind::ConnectionClosed` の判定)
             log_failure(
                 format_args!(
                     "Failed to finish peer subscription stream (request_id={}): {e}",

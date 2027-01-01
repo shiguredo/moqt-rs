@@ -215,6 +215,8 @@ use tokio_moq::MigrationScope;
 use tokio_moq::RetryPolicy;
 use tokio_moq::Transport;
 use tokio_moq::error::TransportError;
+use tokio_moq::error::TransportErrorKind;
+use tokio_moq::error::log_failure;
 use tokio_moq::error::session_error_code;
 use tokio_moq::moqt_client::{
     ClientEvent, DataPlaneHandle, FetchHeaderRegistration, FetchHeaderResolution, MoqtClient,

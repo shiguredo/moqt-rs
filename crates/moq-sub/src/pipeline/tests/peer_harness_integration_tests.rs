@@ -30,6 +30,7 @@ use shiguredo_moqt::message_parameter::{AuthorizationToken, PARAM_SUBSCRIBE_TRAC
 use shiguredo_moqt::stream::encoder::{FetchObjectInput, FetchStreamEncoder};
 use shiguredo_moqt::track_properties::{TrackProperties, TrackProperty, TrackPropertyValue};
 use tokio_moq::Transport;
+use tokio_moq::error::TransportErrorKind;
 use tokio_moq::moqt_client::MoqtClient;
 use tokio_moq::peer_harness::{RequestStreamRead, TestPeer, TestPeerServer};
 use tokio_moq::transport::StreamAcceptor;
@@ -1783,8 +1784,9 @@ mod catalog_receive_variable_substitution_tests {
         assert!(
             matches!(
                 &error,
-                Error::Moqt(shiguredo_moqt::error::MessageError::InvalidCatalog(reason))
-                    if reason.contains("unclosed variable reference")
+                Error::Transport(TransportErrorKind::Moqt(
+                    shiguredo_moqt::error::MessageError::InvalidCatalog(reason)
+                )) if reason.contains("unclosed variable reference")
             ),
             "変数参照の誤りが InvalidCatalog として返ること: {error:?}"
         );
@@ -3926,7 +3928,9 @@ mod catalog_migration_variable_substitution_tests {
             assert!(
                 matches!(
                     result,
-                    Err(Error::Moqt(MessageError::UnsupportedCompression(2)))
+                    Err(Error::Transport(TransportErrorKind::Moqt(
+                        MessageError::UnsupportedCompression(2)
+                    )))
                 ),
                 "未サポートの catalog 圧縮方式では移行先の再購読が失敗すること"
             );

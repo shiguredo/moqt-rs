@@ -438,7 +438,7 @@ pub(super) async fn deliver_catalog_fetch_response(
             }
         }
         Err(e) => {
-            if let Error::Moqt(error) = &e {
+            if let Error::Transport(TransportErrorKind::Moqt(error)) = &e {
                 request_session_termination_for_decode_error(&ctx.termination_tx, error);
             }
             tracing::warn!(
@@ -947,7 +947,7 @@ pub(super) async fn handle_subgroup_catalog_stream(
             }
         }
         Err(e) => {
-            if let Error::Moqt(error) = &e {
+            if let Error::Transport(TransportErrorKind::Moqt(error)) = &e {
                 request_session_termination_for_decode_error(&ctx.termination_tx, error);
             }
             tracing::warn!(

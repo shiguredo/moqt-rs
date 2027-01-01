@@ -620,7 +620,8 @@ pub(super) struct PublisherLoopState {
     /// セッション終了を観測してループを抜けたかどうか
     ///
     /// 後始末の失敗をセッション終了に伴う失敗として扱うために使う。セッション終了後の
-    /// `close` は CONNECT stream の送信失敗として `Error::WebTransport` に畳まれる経路が
+    /// `close` は CONNECT stream の送信失敗として
+    /// `Error::Transport(TransportErrorKind::WebTransport(..))` に写される経路が
     /// あり、エラーの variant だけでは判別できない。
     pub(super) session_ended: bool,
     /// 符号化前の音声 PCM のバッファ

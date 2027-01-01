@@ -3131,7 +3131,7 @@ mod cmaf_publication_tests {
             11,
             &publish_result(
                 Some(ObjectFilterOutcome::Pass),
-                Some(Error::ConnectionClosed),
+                Some(Error::from(TransportError::ConnectionClosed)),
                 false,
                 false,
             ),
@@ -3218,7 +3218,7 @@ mod cmaf_publication_tests {
             6,
             &publish_result(
                 Some(ObjectFilterOutcome::Pass),
-                Some(Error::ConnectionClosed),
+                Some(Error::from(TransportError::ConnectionClosed)),
                 false,
                 false,
             ),
@@ -3693,7 +3693,7 @@ mod migration_retry_tests {
     #[test]
     fn migration_publish_failure_retryability() {
         assert!(
-            migration_publish_failure_is_retryable(&Error::ConnectionClosed),
+            migration_publish_failure_is_retryable(&Error::from(TransportError::ConnectionClosed)),
             "セッション終了は新しい接続で再試行すること"
         );
         assert!(
@@ -3703,7 +3703,7 @@ mod migration_retry_tests {
             "REQUEST_ERROR による拒否は新しい接続で再試行すること"
         );
         assert!(
-            !migration_publish_failure_is_retryable(&Error::Moqt(
+            !migration_publish_failure_is_retryable(&Error::from(
                 shiguredo_moqt::error::MessageError::ProtocolViolation("invalid catalog")
             )),
             "プロトコル違反は同じコードで再発するため再試行しないこと"
@@ -3714,7 +3714,8 @@ mod migration_retry_tests {
 use shiguredo_moqt::message_parameter::{
     MessageParameter, MessageParameterValue, PARAM_NEW_GROUP_REQUEST,
 };
-// セッション終了の判定は `Error` の variant で行うため、`TransportError` はテストでのみ使う
+// セッション終了の判定は `Error::Transport` が包む `TransportErrorKind` で行うため、
+// `TransportError` はテストでのみ使う
 use tokio_moq::error::TransportError;
 
 /// 音声の配信の遅れの内訳が、段ごとの値をすべて出すこと
@@ -4758,85 +4759,6 @@ fn audio_timeline_follows_wall_clock_across_dropped_frames() {
     );
 }
 
-/// `TransportError` の接続クローズだけをセッション終了として扱う
-///
-/// MoqtClient の後始末 API は `Error` ではなく `TransportError` を返すため、`Error` 側の
-/// 判定 (`is_transport_session_end`) とは別に variant を固定する。接続クローズ以外は
-/// 異常として warn で出す。
-#[test]
-fn is_connection_closed_only_matches_connection_closed() {
-    assert!(
-        is_connection_closed(&TransportError::ConnectionClosed),
-        "接続クローズはセッション終了として扱うこと"
-    );
-
-    for error in [
-        TransportError::StreamClosed,
-        TransportError::Quic("connection failed".to_string()),
-        TransportError::ConnectFailed { status: Some(404) },
-        TransportError::ProtocolNegotiationFailed {
-            error_code: shiguredo_http3::webtransport::ErrorCode::AlpnError as u64,
-        },
-        TransportError::InvalidState("invalid state".to_string()),
-        TransportError::Internal("internal".to_string()),
-    ] {
-        assert!(
-            !is_connection_closed(&error),
-            "接続クローズ以外はセッション終了として扱わないこと: {error}"
-        );
-    }
-}
-
-/// 接続クローズだけをセッション終了として扱い、他のエラーは異常として扱う
-///
-/// セッション終了として扱わないエラーは `?` で `run` を抜ける (終了コード 1)。
-/// 判定は `Error` の variant で行うため、`WebTransport` に畳まれる他の transport エラーが
-/// 混ざらないことを固定する。
-#[test]
-fn is_transport_session_end_only_matches_connection_closed() {
-    assert!(
-        is_transport_session_end(&Error::from(TransportError::ConnectionClosed)),
-        "接続クローズはセッション終了として扱うこと"
-    );
-    assert!(
-        is_transport_session_end(&Error::from(TransportError::PeerSessionClosed {
-            error_code: shiguredo_moqt::error::SESSION_CONTROL_MESSAGE_TIMEOUT,
-        })),
-        "peer 起点のセッション終了もセッション終了として扱うこと"
-    );
-
-    for error in [
-        TransportError::StreamClosed,
-        TransportError::Quic("connection failed".to_string()),
-        TransportError::ConnectFailed { status: Some(404) },
-        // プロトコル交渉の失敗は通信の前提が揃わなかった異常終了であり、セッション終了ではない
-        TransportError::ProtocolNegotiationFailed {
-            error_code: shiguredo_http3::webtransport::ErrorCode::AlpnError as u64,
-        },
-        TransportError::InvalidState("invalid state".to_string()),
-        TransportError::Internal("internal".to_string()),
-    ] {
-        let error = Error::from(error);
-        assert!(
-            !is_transport_session_end(&error),
-            "transport の他のエラーはセッション終了として扱わないこと: {error}"
-        );
-    }
-
-    for error in [
-        // `WebTransport` に畳まれるエラーはセッション終了ではない
-        Error::WebTransport("stream closed".to_string()),
-        Error::Other("other".to_string()),
-        Error::Io(std::io::Error::other("io failed")),
-        Error::Moqt(shiguredo_moqt::error::MessageError::UnexpectedEof),
-    ] {
-        assert!(
-            !is_transport_session_end(&error),
-            "transport 以外のエラーはセッション終了として扱わないこと: {error}"
-        );
-    }
-}
-
 /// カタログ送出のエラーを 3 分類へ写すこと
 ///
 /// draft-ietf-moq-transport-23 §6.4.2.3 (Request Cancellation and Rejection): peer の
@@ -4854,7 +4776,9 @@ fn classify_catalog_send_error_maps_each_kind() {
         "接続クローズはセッション終了として扱うこと"
     );
     assert_eq!(
-        classify_catalog_send_error(Some(&Error::StreamReset { error_code: 0 })),
+        classify_catalog_send_error(Some(&Error::from(TransportError::StreamReset {
+            error_code: 0,
+        }))),
         CatalogSendErrorKind::PeerStreamReset,
         "STOP_SENDING は peer のストリーム終端として扱うこと"
     );
@@ -4865,35 +4789,12 @@ fn classify_catalog_send_error_maps_each_kind() {
     );
 }
 
-/// peer のストリーム終端だけを `is_peer_stream_reset` が真とする
-///
-/// 該当ストリームだけの終端でありセッションは継続するため、pipeline は致命エラーに
-/// しない。セッション終了 (`ConnectionClosed`) は別扱いのままであることも固定する。
-#[test]
-fn is_peer_stream_reset_only_matches_stream_reset() {
-    assert!(
-        is_peer_stream_reset(&Error::from(TransportError::StreamReset {
-            error_code: 0x1
-        })),
-        "peer のストリーム終端は真とすること"
-    );
-    for error in [
-        Error::from(TransportError::ConnectionClosed),
-        Error::from(TransportError::Quic("connection failed".to_string())),
-        Error::Other("other".to_string()),
-    ] {
-        assert!(
-            !is_peer_stream_reset(&error),
-            "ストリーム終端以外は偽とすること: {error}"
-        );
-    }
-}
-
 /// 後始末の `finish` の失敗を info にする条件 (真理値表)
 ///
 /// 期待される失敗はセッション終了・ transport によるセッション終了・ peer の cancel であり、
 /// それ以外は warn にする。FIN / RESET 送信済みのストリームが返す
-/// `TransportError::StreamClosed` は `Error` に variant が無いため warn のままになる。
+/// `TransportError::StreamClosed` は `Error::Transport(TransportErrorKind::WebTransport(..))`
+/// に写るが、セッション終了にも peer の cancel にも該当しないため warn のままになる。
 ///
 /// 呼び出し側 (`run` の後始末) は実 relay が必要なため本テストでは観測できず、レビューで
 /// 確認する (`session_ended` を渡していること、真 = `info!` の写像)。

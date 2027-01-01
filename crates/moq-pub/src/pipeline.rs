@@ -116,6 +116,8 @@ use crate::group_id;
 use crate::mp4;
 use crate::stream_writer::SubgroupWriter;
 use tokio_moq::error::TransportError;
+use tokio_moq::error::TransportErrorKind;
+use tokio_moq::error::log_failure;
 use tokio_moq::error::session_error_code;
 use tokio_moq::moqt_client::{
     ClientEvent, DataPlaneHandle, FetchResponseWriter, IncomingRequest, MoqtClient,
