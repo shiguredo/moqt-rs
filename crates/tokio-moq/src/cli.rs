@@ -42,11 +42,87 @@ pub struct ConnectionOptions {
     pub multipath: MultipathOptions,
 }
 
+/// 接続先 URL とトランスポート種別の解析結果
+struct EndpointOptions {
+    /// 接続先 URL
+    url: ServerUrl,
+    /// トランスポート種別
+    transport: Transport,
+}
+
+/// TLS 検証の解析結果
+struct TlsOptions {
+    /// TLS CA 証明書パス
+    cert: Option<String>,
+    /// 証明書検証をスキップするかどうか
+    insecure: bool,
+}
+
+/// multipath オプションの生の解析結果
+///
+/// オプションの解析と検証を分けるため、まず値をそのまま保持し、その後
+/// [`build_multipath_options`] で [`MultipathOptions`] を組み立てる。
+struct MultipathCliOptions {
+    /// Multipath QUIC モード
+    mode: MultipathMode,
+    /// 初期 QUIC ソケットのローカルバインド先
+    bind: Option<SocketAddr>,
+    /// 新規データに使うスケジューラー
+    data_scheduler: Option<DataScheduler>,
+    /// 冗長スケジューラーの最大パス数
+    redundant_paths: Option<u8>,
+    /// ACK 返送パスの方針
+    ack_path: Option<AckPathPolicy>,
+    /// 再送パスの方針
+    retransmission: Option<RetransmissionPolicy>,
+    /// パケット損失検出モード
+    loss_detection: Option<LossDetection>,
+    /// 輻輳制御アルゴリズム
+    congestion_control: Option<CongestionControl>,
+    /// 自動パス管理に使うインターフェース名
+    interface: Option<Vec<String>>,
+    /// 自動パス管理から除外するインターフェース名
+    interface_deny: Option<Vec<String>>,
+    /// 初期パスを含む最大パス数
+    max_paths: Option<usize>,
+    /// ピアへ広告する最大 Path ID
+    initial_max_path_id: Option<u32>,
+    /// 同時に検証するパス数の上限
+    max_concurrent_validations: Option<usize>,
+    /// ネットワークインターフェースの監視間隔 (ms)
+    network_monitor_ms: Option<u64>,
+    /// standby パスへ keep-alive を送る間隔 (ms)
+    keep_alive_ms: Option<u64>,
+    /// 接続後に明示的に開く追加パス
+    open_path: Option<Vec<ExplicitPath>>,
+    /// パスごとの統計をログに出す間隔 (ms)
+    stats_ms: Option<u64>,
+}
+
 /// 接続系の共通オプションを解析する
 ///
 /// `--url` / `--transport` / `--cert` / `--insecure` / `--multipath*` を消費し、
 /// 解析結果を返す。残りの引数は呼び出し側が解析する。
 pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<ConnectionOptions> {
+    let endpoint = parse_endpoint_options(args)?;
+    let tls = parse_tls_options(args)?;
+    let multipath_cli = parse_multipath_options(args)?;
+    let multipath = build_multipath_options(args, endpoint.transport, multipath_cli)?;
+
+    Ok(ConnectionOptions {
+        url: endpoint.url,
+        transport: endpoint.transport,
+        cert: tls.cert,
+        insecure: tls.insecure,
+        multipath,
+    })
+}
+
+/// `--url` と `--transport` を解析する
+///
+/// `--transport` が省略された場合は `--url` の msf fragment の `connection` を使う
+/// (draft-ietf-moq-msf-02 §11.1.1)。解決の規則は `tokio_moq::resolve_transport` を参照。
+fn parse_endpoint_options(args: &mut noargs::RawArgs) -> noargs::Result<EndpointOptions> {
     let url_value: String = noargs::opt("url")
         .ty("URL")
         .doc("Server URL (moqt://host[:port]/path; '#msf:ns--track&cat=BASE64' sends a C4M token in SETUP)")
@@ -64,8 +140,6 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
     let url: ServerUrl =
         parse_url(&url_value).map_err(|e| noargs::Error::other(args, format!("--url: {e}")))?;
 
-    // `--transport` が省略された場合は `--url` の msf fragment の `connection` を使う
-    // (draft-ietf-moq-msf-02 §11.1.1)。解決の規則は `tokio_moq::resolve_transport` を参照
     let transport_doc: &'static str = "Transport (quic | wt-h3 | wt-h2 | qmux | auto; qmux (QMux over TCP+TLS) is \
          experimental; wt-h2 depends on relay support for WT_RESET_STREAM capsules). \
          auto races the available routes with Happy Eyeballs v3 \
@@ -83,6 +157,13 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
     let transport =
         crate::resolve_transport(transport_opt, &url).map_err(|e| noargs::Error::other(args, e))?;
 
+    Ok(EndpointOptions { url, transport })
+}
+
+/// `--cert` と `--insecure` を解析する
+///
+/// `--cert` と `--insecure` の同時指定はエラーにする。
+fn parse_tls_options(args: &mut noargs::RawArgs) -> noargs::Result<TlsOptions> {
     let cert: Option<String> = noargs::opt("cert")
         .ty("PATH")
         .doc("TLS CA certificate path (default: the OS system root store)")
@@ -99,15 +180,23 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
         ));
     }
 
+    Ok(TlsOptions { cert, insecure })
+}
+
+/// multipath オプションを解析する
+///
+/// 解析順序と、インターフェースの許可 / 拒否の排他検査の位置は従来どおりに保つ。
+/// 値の検証と [`MultipathOptions`] の組み立ては [`build_multipath_options`] が行う。
+fn parse_multipath_options(args: &mut noargs::RawArgs) -> noargs::Result<MultipathCliOptions> {
     // Multipath QUIC (RFC 10069) は tobi-quic のネイティブ QUIC 経路だけで使える。
     // 既定は無効であり、--multipath を指定したときだけ有効にする。
-    let multipath_mode: MultipathMode = noargs::opt("multipath")
+    let mode: MultipathMode = noargs::opt("multipath")
         .ty("MODE")
         .doc("Multipath QUIC mode (off | handover | aggregate | backup; default off; aggregate uses WeightedRoundRobin and BBRv3; requires --transport quic)")
         .default("off")
         .take(args)
         .then(|o| MultipathMode::parse(o.value()))?;
-    let multipath_bind: Option<SocketAddr> = noargs::opt("multipath-bind")
+    let bind: Option<SocketAddr> = noargs::opt("multipath-bind")
         .ty("ADDR")
         .doc("Bind the initial QUIC socket to this local address (requires --multipath; e.g. 192.0.2.10:0)")
         .take(args)
@@ -119,12 +208,12 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
                 )
             })
         })?;
-    let multipath_data_scheduler: Option<DataScheduler> = noargs::opt("multipath-data-scheduler")
+    let data_scheduler: Option<DataScheduler> = noargs::opt("multipath-data-scheduler")
         .ty("SCHEDULER")
         .doc("Override the Multipath QUIC scheduler for new data (min-rtt | min-completion-time | blest-like | round-robin | rate-aware | weighted-round-robin | weighted-round-robin-delivery-rate | blest | redundant; requires enabled --multipath)")
         .take(args)
         .present_and_then(|o| DataScheduler::parse(o.value()))?;
-    let multipath_redundant_paths: Option<u8> = noargs::opt("multipath-redundant-paths")
+    let redundant_paths: Option<u8> = noargs::opt("multipath-redundant-paths")
         .ty("N")
         .doc("Number of paths used by the redundant data scheduler (1-8, default 2; requires --multipath-data-scheduler redundant)")
         .take(args)
@@ -142,44 +231,44 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
             }
             Ok(value)
         })?;
-    let multipath_ack_path: Option<AckPathPolicy> = noargs::opt("multipath-ack-path")
+    let ack_path: Option<AckPathPolicy> = noargs::opt("multipath-ack-path")
         .ty("POLICY")
         .doc("Override the Multipath QUIC ACK path policy (shortest-path | same-path | sticky; requires enabled --multipath)")
         .take(args)
         .present_and_then(|o| AckPathPolicy::parse(o.value()))?;
-    let multipath_retransmission: Option<RetransmissionPolicy> = noargs::opt("multipath-retransmission")
+    let retransmission: Option<RetransmissionPolicy> = noargs::opt("multipath-retransmission")
         .ty("POLICY")
         .doc("Override the Multipath QUIC retransmission path policy (same-path-then-cross-path | cross-path-immediate | earliest-recovery-path | selective-duplicate; requires enabled --multipath)")
         .take(args)
         .present_and_then(|o| RetransmissionPolicy::parse(o.value()))?;
-    let multipath_loss_detection: Option<LossDetection> = noargs::opt("multipath-loss-detection")
+    let loss_detection: Option<LossDetection> = noargs::opt("multipath-loss-detection")
         .ty("MODE")
         .doc("Multipath QUIC packet loss detection (tolerant | rfc9002; default: tolerant; requires enabled --multipath)")
         .take(args)
         .present_and_then(|o| LossDetection::parse(o.value()))?;
-    let multipath_congestion_control: Option<CongestionControl> =
+    let congestion_control: Option<CongestionControl> =
         noargs::opt("multipath-congestion-control")
             .ty("ALGORITHM")
             .doc("Override the Multipath QUIC congestion control (newreno | cubic | bbrv2 | bbrv3 | cuback | balm | lia; requires enabled --multipath)")
             .take(args)
             .present_and_then(|o| CongestionControl::parse(o.value()))?;
-    let multipath_interface: Option<Vec<String>> = noargs::opt("multipath-interface")
+    let interface: Option<Vec<String>> = noargs::opt("multipath-interface")
         .ty("NAMES")
         .doc("Comma-separated network interface names to use for automatic multipath path management (default: all interfaces)")
         .take(args)
         .present_and_then(|o| parse_interface_names(o.value()))?;
-    let multipath_interface_deny: Option<Vec<String>> = noargs::opt("multipath-interface-deny")
+    let interface_deny: Option<Vec<String>> = noargs::opt("multipath-interface-deny")
         .ty("NAMES")
         .doc("Comma-separated network interface names to exclude from automatic multipath path management")
         .take(args)
         .present_and_then(|o| parse_interface_names(o.value()))?;
-    if multipath_interface.is_some() && multipath_interface_deny.is_some() {
+    if interface.is_some() && interface_deny.is_some() {
         return Err(noargs::Error::other(
             args,
             "--multipath-interface and --multipath-interface-deny cannot be used together",
         ));
     }
-    let multipath_max_paths: Option<usize> = noargs::opt("multipath-max-paths")
+    let max_paths: Option<usize> = noargs::opt("multipath-max-paths")
         .ty("N")
         .doc(
             "Maximum number of active multipath paths including the initial path (1-64, default 2)",
@@ -195,7 +284,7 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
             }
             Ok(value)
         })?;
-    let multipath_initial_max_path_id: Option<u32> =
+    let initial_max_path_id: Option<u32> =
         noargs::opt("multipath-initial-max-path-id")
             .ty("ID")
             .doc("Maximum Path ID advertised to the peer (1-64; default: max(4, max_paths - 1 + explicit paths); requires enabled --multipath)")
@@ -214,7 +303,7 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
                 }
                 Ok(value)
             })?;
-    let multipath_max_concurrent_validations: Option<usize> =
+    let max_concurrent_validations: Option<usize> =
         noargs::opt("multipath-max-concurrent-validations")
             .ty("N")
             .doc("Maximum number of concurrent multipath path validations (default 4, greater than zero; requires enabled --multipath)")
@@ -234,7 +323,7 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
                 }
                 Ok(value)
             })?;
-    let multipath_network_monitor_ms: Option<u64> = noargs::opt("multipath-network-monitor-ms")
+    let network_monitor_ms: Option<u64> = noargs::opt("multipath-network-monitor-ms")
         .ty("MS")
         .doc("Poll the network interfaces every MS milliseconds and open or close multipath paths automatically (requires --multipath)")
         .take(args)
@@ -252,7 +341,7 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
             }
             Ok(value)
         })?;
-    let multipath_keep_alive_ms: Option<u64> = noargs::opt("multipath-keep-alive-ms")
+    let keep_alive_ms: Option<u64> = noargs::opt("multipath-keep-alive-ms")
         .ty("MS")
         .doc("Send keep-alives on multipath standby paths every MS milliseconds (requires --multipath)")
         .take(args)
@@ -268,12 +357,12 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
             }
             Ok(value)
         })?;
-    let multipath_open_path: Option<Vec<ExplicitPath>> = noargs::opt("multipath-open-path")
+    let open_path: Option<Vec<ExplicitPath>> = noargs::opt("multipath-open-path")
         .ty("PATHS")
         .doc("Comma-separated explicit additional paths to open after connecting (LOCAL or LOCAL=REMOTE; IPv6 addresses require brackets; requires --multipath)")
         .take(args)
         .present_and_then(|o| parse_explicit_paths(o.value()))?;
-    let multipath_stats_ms: Option<u64> = noargs::opt("multipath-stats-ms")
+    let stats_ms: Option<u64> = noargs::opt("multipath-stats-ms")
         .ty("MS")
         .doc("Log per-path multipath statistics every MS milliseconds (requires --multipath)")
         .take(args)
@@ -287,30 +376,81 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
             }
             Ok(value)
         })?;
-    if !multipath_mode.is_enabled()
-        && (multipath_bind.is_some()
-            || multipath_interface.is_some()
-            || multipath_interface_deny.is_some()
-            || multipath_max_paths.is_some()
-            || multipath_initial_max_path_id.is_some()
-            || multipath_max_concurrent_validations.is_some()
-            || multipath_network_monitor_ms.is_some()
-            || multipath_keep_alive_ms.is_some()
-            || multipath_open_path.is_some()
-            || multipath_stats_ms.is_some()
-            || multipath_data_scheduler.is_some()
-            || multipath_redundant_paths.is_some()
-            || multipath_ack_path.is_some()
-            || multipath_retransmission.is_some()
-            || multipath_loss_detection.is_some()
-            || multipath_congestion_control.is_some())
+
+    Ok(MultipathCliOptions {
+        mode,
+        bind,
+        data_scheduler,
+        redundant_paths,
+        ack_path,
+        retransmission,
+        loss_detection,
+        congestion_control,
+        interface,
+        interface_deny,
+        max_paths,
+        initial_max_path_id,
+        max_concurrent_validations,
+        network_monitor_ms,
+        keep_alive_ms,
+        open_path,
+        stats_ms,
+    })
+}
+
+/// multipath オプションを検証して [`MultipathOptions`] を組み立てる
+///
+/// 付随オプションが有効なモードを必要とすること、スケジューラーと再送方針の整合、
+/// Path ID の下限、Multipath QUIC を利用できる経路であることを検証する。
+fn build_multipath_options(
+    args: &noargs::RawArgs,
+    transport: Transport,
+    cli: MultipathCliOptions,
+) -> noargs::Result<MultipathOptions> {
+    let MultipathCliOptions {
+        mode,
+        bind,
+        data_scheduler,
+        redundant_paths,
+        ack_path,
+        retransmission,
+        loss_detection,
+        congestion_control,
+        interface,
+        interface_deny,
+        max_paths,
+        initial_max_path_id,
+        max_concurrent_validations,
+        network_monitor_ms,
+        keep_alive_ms,
+        open_path,
+        stats_ms,
+    } = cli;
+
+    if !mode.is_enabled()
+        && (bind.is_some()
+            || interface.is_some()
+            || interface_deny.is_some()
+            || max_paths.is_some()
+            || initial_max_path_id.is_some()
+            || max_concurrent_validations.is_some()
+            || network_monitor_ms.is_some()
+            || keep_alive_ms.is_some()
+            || open_path.is_some()
+            || stats_ms.is_some()
+            || data_scheduler.is_some()
+            || redundant_paths.is_some()
+            || ack_path.is_some()
+            || retransmission.is_some()
+            || loss_detection.is_some()
+            || congestion_control.is_some())
     {
         return Err(noargs::Error::other(
             args,
             "multipath options require --multipath <handover|aggregate|backup>",
         ));
     }
-    let multipath_data_scheduler = match (multipath_data_scheduler, multipath_redundant_paths) {
+    let data_scheduler = match (data_scheduler, redundant_paths) {
         (Some(DataScheduler::Redundant { .. }), Some(max_paths)) => {
             Some(DataScheduler::Redundant { max_paths })
         }
@@ -323,7 +463,7 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
             ));
         }
     };
-    let interface_filter = match (multipath_interface, multipath_interface_deny) {
+    let interface_filter = match (interface, interface_deny) {
         (Some(names), None) => InterfaceFilter::Allow(names),
         (None, Some(names)) => InterfaceFilter::Deny(names),
         (None, None) => InterfaceFilter::All,
@@ -337,15 +477,15 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
     // 自動開設は初期パスを含めて max_paths 本まで行われるため、追加の Path ID は
     // max_paths - 1 本あればよい。明示パスはそれとは別に開かれるので、両方を
     // 合わせた本数を Path ID の下限にする。既定では従来の下限 4 も維持する。
-    let max_paths = multipath_max_paths.unwrap_or(2);
-    let explicit_paths = multipath_open_path.unwrap_or_default();
+    let max_paths = max_paths.unwrap_or(2);
+    let explicit_paths = open_path.unwrap_or_default();
     let required_path_id_limit = u32::try_from(
         max_paths
             .saturating_sub(1)
             .saturating_add(explicit_paths.len()),
     )
     .unwrap_or(u32::MAX);
-    let initial_max_path_id = match multipath_initial_max_path_id {
+    let initial_max_path_id = match initial_max_path_id {
         Some(value) if required_path_id_limit <= 64 && value < required_path_id_limit => {
             return Err(noargs::Error::other(
                 args,
@@ -359,21 +499,21 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
         None => required_path_id_limit.max(4),
     };
     let multipath = MultipathOptions {
-        mode: multipath_mode,
-        local_bind: multipath_bind,
+        mode,
+        local_bind: bind,
         interface_filter,
         max_paths,
         initial_max_path_id,
-        max_concurrent_validations: multipath_max_concurrent_validations.unwrap_or(4),
-        network_monitor_interval: multipath_network_monitor_ms.map(Duration::from_millis),
-        keep_alive_interval: multipath_keep_alive_ms.map(Duration::from_millis),
-        data_scheduler: multipath_data_scheduler,
-        ack_path: multipath_ack_path,
-        retransmission: multipath_retransmission,
-        loss_detection: multipath_loss_detection,
-        congestion_control: multipath_congestion_control,
+        max_concurrent_validations: max_concurrent_validations.unwrap_or(4),
+        network_monitor_interval: network_monitor_ms.map(Duration::from_millis),
+        keep_alive_interval: keep_alive_ms.map(Duration::from_millis),
+        data_scheduler,
+        ack_path,
+        retransmission,
+        loss_detection,
+        congestion_control,
         explicit_paths,
-        stats_interval: multipath_stats_ms.map(Duration::from_millis),
+        stats_interval: stats_ms.map(Duration::from_millis),
     };
     if multipath.mode.is_enabled() {
         if let Some(reason) = crate::multipath_unavailable_reason() {
@@ -390,13 +530,7 @@ pub fn parse_connection_options(args: &mut noargs::RawArgs) -> noargs::Result<Co
             .map_err(|e| noargs::Error::other(args, e))?;
     }
 
-    Ok(ConnectionOptions {
-        url,
-        transport,
-        cert,
-        insecure,
-        multipath,
-    })
+    Ok(multipath)
 }
 
 /// `--namespace` を解析する
