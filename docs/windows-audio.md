@@ -2,7 +2,7 @@
 
 - 調査日: 2026-10-19
 - 対象: moqt-rs develop (f297e07)、moqt-js (8c7d3d21)、shiguredo_audio_device 2026.4.0-canary.1
-- 症状: Windows の moq-pub から送信した実マイク音声を moqt-devtools で受信 / 再生すると、定期的に途切れ、音のピッチが下がる。macOS の moq-pub では問題ない。
+- 症状: Windows の moq-pub から送信した実マイク音声を受信側ツールで受信 / 再生すると、定期的に途切れ、音のピッチが下がる。macOS の moq-pub では問題ない。
 
 ## 1. 結論
 
@@ -10,8 +10,8 @@
 
 1. 主原因: Windows の WASAPI キャプチャは `AudioCaptureConfig` の `sample_rate` / `channels` を無視し、共有モードの mix format (デバイスの Default Format のチャンネル数とサンプルレート) をそのまま返す。moq-pub は実測値を検証せず 48 kHz 1ch 前提で Opus 符号化、カタログ、OpusHead を作るため、実フォーマットが 48 kHz 1ch 以外だとピッチと実時間がずれる。2ch 48 kHz または 96 kHz 1ch なら 1 オクターブ下がる。
 2. 副原因: Windows の `timestamp_us` は `GetBuffer` 直後の `QueryPerformanceCounter` (読み出し時刻) であり、デバイスが記録した先頭フレームの時刻 (`pu64QPCPosition`) ではない。読み出しの burst で Timestamp が圧縮され、moq-pub の `AudioCaptureTimeline` がフレームごとに基準を取り直すため、Timestamp の揺れ、同一時刻化、逆行が起きる。これは A/V 同期と再生タイミングの揺らぎを作るが、ピッチは変えない。
-3. 受信側 (moqt-devtools) にはピッチを変える処理が無い。`AudioBufferSourceNode.start(when)` だけで再生し、時間圧縮は NetEq accelerate の移植でピッチを保つ。したがってピッチ低下は配信側の PCM の解釈に由来する。
-4. 「定期的に途切れる」は、1 つの Opus フレームの実音声長 (D) が LOC Timestamp の刻み (T) より長くなること (D > T) で起きる。moqt-devtools が到着基準で再生する経路 (音声だけ購読、または jitter buffer 無効) では backlog drop がほぼ 1 フレームおきに発生する。映像と音声を同時に購読する時間軸経路では drop せず、再生の遅れ (lateness) が増え続ける。
+3. 受信側ツールにはピッチを変える処理が無い。`AudioBufferSourceNode.start(when)` だけで再生し、時間圧縮は NetEq accelerate の移植でピッチを保つ。したがってピッチ低下は配信側の PCM の解釈に由来する。
+4. 「定期的に途切れる」は、1 つの Opus フレームの実音声長 (D) が LOC Timestamp の刻み (T) より長くなること (D > T) で起きる。受信側ツールが到着基準で再生する経路 (音声だけ購読、または jitter buffer 無効) では backlog drop がほぼ 1 フレームおきに発生する。映像と音声を同時に購読する時間軸経路では drop せず、再生の遅れ (lateness) が増え続ける。
 
 ## 2. 根拠: Windows のキャプチャは要求フォーマットを守らない
 
@@ -42,12 +42,12 @@
 - encoder/opus.rs:26-32 は 48 kHz / 1ch / 20 ms 固定であり、`samples_per_frame()` は 960 である (`encoder/opus.rs:53-56`)。`encoder/opus.rs:77-87` の OpusHead も 48 kHz / 1ch を書く。
 - 配信側の追いつき (`AudioPublishCatchUp`) は `read_wall_clock_us - timestamp_us` で判定する。timestamp が読み出し時刻由来で lag がほぼ 0 になるため、この問題では発動しない。
 
-## 4. 根拠: 受信側 (moqt-devtools) はピッチを変えない
+## 4. 根拠: 受信側ツールはピッチを変えない
 
 - `playbackRate` / `detune` / `preservesPitch` は moqt-js のリポジトリ全体で 0 件である。音声の予約は `AudioBufferSourceNode.start(whenSeconds)` だけ (`src/playout/audioPlayoutSession.ts:597-613`)。
 - AudioBuffer は復号結果の `numberOfChannels` / `numberOfFrames` / `sampleRate` をそのまま使う (`src/playout/audioPlayoutSession.ts:257-260`, `:605`)。Web Audio がバッファのサンプルレートを AudioContext のレートへ変換するのは等価な波形変換であり、速度 / ピッチを変える指定ではない。
 - 時間方向の加工は 2 つだけである。時間圧縮 (`src/playout/audioTimeStretch.ts:281-328`) はピッチ周期 1 つ分を削る NetEq accelerate の移植で、ピッチを保つ。補間 (`audioTimeStretch.ts:411` 以降) は末尾の周期を繰り返す。どちらもピッチを変えない。
-- moqt-devtools はライブラリと同じ `AudioPlayoutSession` を使う (`devtools/src/hooks/useSubscriber.ts:77`, `:1241`)。
+- 受信側ツールはライブラリと同じ `AudioPlayoutSession` を使う。
 
 ## 5. 症状との対応
 
@@ -80,7 +80,7 @@
 
 48 kHz 2ch のキャプチャでは、10 ms のパケット (480 frames × 2ch = 960 interleaved) がちょうど 1 Opus フレームになる。配信される Object は 10 ms 間隔で、復号後の長さは 20 ms である。つまり D = 20 ms、T = 10 ms となり、音声の内容が Timestamp の刻みより 2 倍長い。
 
-moqt-devtools の再生経路によって挙動が変わる。
+受信側ツールの再生経路によって挙動が変わる。
 
 - 到着基準の経路 (音声だけ購読、または jitter buffer 無効、または TIMESTAMP に TIMESCALE がある): `src/playout/audioPlayout.ts:587-628` の `scheduleByArrival` が前の音の終端に並べる。
   20 ms の音を 10 ms 間隔で並べることはできないため、バッファが溜まって backlog drop になる (`audioPlayout.ts:103-107`, `:609-619`)。
@@ -88,7 +88,7 @@ moqt-devtools の再生経路によって挙動が変わる。
 - 時間軸経路 (映像と音声を購読、jitter buffer 有効): 前の音の終端より前に置かず (`audioPlayout.ts:432-434`)、時間圧縮の上限は `min(lateness, durationSeconds/2, queueSlack)` (`:478-482`)。20 ms フレームで 1 回に削れるのはピッチ周期 1 つ (周期探索の上限から最大 7.25 ms) のため、10 ms の超過を削りきれず、lateness が毎フレーム 2.75 ms 以上ずつ増える。drop はせず、遅延の増大と圧縮による粗さになる。
 - TIMESTAMP の段差が 2 秒以上になると `src/playout/timeline.ts:121` の `PLAYOUT_DISCONTINUITY_MS` で時間軸が reset され、音声は到着基準へフォールバックする。読み出し時刻由来の揺れがここに達する場合は、reset のたびに隙間が出る。
 
-### 5.3 moqt-devtools で確認できる統計
+### 5.3 受信側ツールで確認できる統計
 
 Copy for LLM の JSON で次の値を見ると、どの経路かを切り分けられる。
 
@@ -101,7 +101,7 @@ Copy for LLM の JSON で次の値を見ると、どの経路かを切り分け�
 1. Windows のマイクの Default Format を確認する (設定 > システム > サウンド > 録音 > マイクのプロパティ > 詳細)。1ch 48000 Hz 以外なら、この問題の条件を満たす。
 2. moq-pub を `--fake-capture-device` で実行する。疑似キャプチャは 48 kHz / 1ch / S16 を生成するため、実マイク経路の問題かを切り分けられる。疑似キャプチャで症状が消えれば、キャプチャのフォーマット不一致が原因である。
 3. 実測フォーマットをログに出す。未実装だが、`audio_capture.rs` で `capture.sample_rate()` / `capture.channels()` を起動時にログするのが最短である。audio-device-rs の `device_info` example (`cargo run --example device_info`) でもデバイスの mix format を確認できる。
-4. moqt-devtools の Copy for LLM で 5.3 の統計を確認する。
+4. 受信側ツールで 5.3 の統計を確認する。
 
 ## 7. 修正案
 
@@ -126,12 +126,12 @@ Copy for LLM の JSON で次の値を見ると、どの経路かを切り分け�
 ### 7.3 検証
 
 - Windows の CI はコンパイル確認のみで、実デバイスの実行をしない (`ci-client.yml` の `build-clients` ジョブ)。実マイクを使う手動 E2E の手順を用意する。
-- 修正後は `--fake-capture-device` と実マイクの両方で、moqt-devtools の 5.3 の統計が正常値に戻ることを確認する。
+- 修正後は `--fake-capture-device` と実マイクの両方で、受信側ツールの 5.3 の統計が正常値に戻ることを確認する。
 
 ## 8. 未確定点
 
 - 実機の mix format が 2ch 48 kHz なのか 96 kHz 1ch なのかは実測ログが無いため不明である。どちらも「1 オクターブ下」の症状と一致する。
-- 途切れが到着基準経路の backlog drop なのか、時間軸経路の遅延増大なのかは、moqt-devtools の統計で確定できる。
+- 途切れが到着基準経路の backlog drop なのか、時間軸経路の遅延増大なのかは、受信側ツールの統計で確定できる。
 - `AUTOCONVERTPCM` 併用時の追加レイテンシと CPU 負荷は一次資料に記載が無く不明である。
 - 無音パケットのスキップが実際にどの程度起きるかは実測が必要である。
 

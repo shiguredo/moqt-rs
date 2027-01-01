@@ -2,7 +2,7 @@
 
 ## 目的
 
-前回の検証で残した次の項目を、moq-pub / moq-sub と test-moq の検証用 relay で確認する。
+前回の検証で残した次の項目を、moq-pub / moq-sub と検証用 relay で確認する。
 
 - 実際のパケット損失、経路断、migration 中の挙動
 - network monitor によるパスの自動開設とインターフェースフィルター
@@ -11,8 +11,8 @@
 
 ## 検証環境
 
-- この端末の 2 インターフェース (enp3s0 / enp4s0) から test-moq の relay へ接続した
-- relay は sora-moq 2026.0 の一時コピーで、`quic_initial_max_path_id = 64` を設定した
+- 検証環境の 2 つの物理インターフェースから検証用 relay へ接続した
+- relay は検証用の一時コピーで、`quic_initial_max_path_id = 64` を設定した
 - クライアントは最終リリースビルドの moq-pub / moq-sub を使った
 - 経路断とパケット損失は、relay 側の UDP 4433 に対して iptables と tc で注入した
 - migration は tokio-moq の公開 API と CLI に存在しないため、検証用の一時的な環境変数フックで tobi-quic の `Connection::migrate` を呼び、検証後にフックを削除した
@@ -21,16 +21,16 @@
 
 `--multipath-network-monitor-ms 500` を指定し、明示パスを指定せずに自動開設を確認した。
 
-- `--multipath-interface enp4s0` では、path 1 が 192.168.0.240 で自動開設され検証された
-- `--multipath-interface enp3s0` では追加パスは開かなかった
-- フィルター未指定 (All) は `--multipath-max-paths` 2〜4 の範囲で enp4s0 のみを開設した
-- `--multipath-interface-deny enp4s0,tailscale0` では、lo の 127.0.0.1 が自動開設対象になり、直後に接続が I/O error (os error 22) で閉じた
+- 1 つ目の物理インターフェースを指定したところ、path 1 が自動開設され検証された
+- 2 つ目の物理インターフェースを指定した場合は追加パスは開かなかった
+- フィルター未指定 (All) は `--multipath-max-paths` 2〜4 の範囲で 1 つ目の物理インターフェースのみを開設した
+- `--multipath-interface-deny` で物理インターフェースと VPN インターフェースを除外すると、ループバック (`lo`) が自動開設対象になり、直後に接続が I/O error (os error 22) で閉じた
 
 フィルター自体は物理インターフェースに対して期待どおり動いた。一方、ループバックを候補に残すと、リモートへのパス検証が成立せず接続が切れる。`docs/multipath.md` に、使う物理インターフェースを `--multipath-interface` で明示するか、`lo` を deny する注意を追加した。
 
 ## 2. 64 Path ID 近辺
 
-- 複数の明示パスを指定すると、2 本目の開設が `path open rate limited: wait at least one PTO` (RFC 10069 Section 7.2) で失敗していた
+- 複数の明示パスを指定すると、2 本目の開設が `path open rate limited: wait at least one PTO` (tobi-quic 独自の制限) で失敗していた
 - tokio-moq の接続処理で、パス起動のレート制限と同時検証上限のエラーを待って再試行するように修正した
 - 修正後、明示パス 8 本、63 本、64 本の各ケースで、moq-pub / moq-sub とも指定本数のパスが検証され、最大 Path ID は 64 だった
 - 明示パス 65 本は CLI で `require Path IDs beyond 64` として拒否され、`--multipath-initial-max-path-id 65` も拒否された
@@ -56,7 +56,7 @@ relay の入力に 5% のランダム損失を約 8 秒間注入した。
 - 購読側の下りは停止したままになり、path 0 の復旧後に受信が再開した。MP4 のサンプル数は損失試験の 1020 に対して、経路断の aggregate で 552、handover で 420、backup で 462 だった
 - 購読側の path 1 受信はほぼ増えず、relay から購読側への下りも path 0 のままだった
 
-sora-moq 側は multipath のパス管理と障害時の経路選択が未配線であり、ドキュメントにも既知の未完了項目として記載されている。今回の結果はその制限と整合する。tobi-quic 側も、黙ってパケットが消える経路を Active のまま使い続け、パス状態を変更しない挙動を示した。
+検証用 relay は multipath のパス管理と障害時の経路選択を実装していなかった。今回の結果はその制限と整合する。tobi-quic 側も、黙ってパケットが消える経路を Active のまま使い続け、パス状態を変更しない挙動を示した。
 
 経路断の注入で iptables の OUTPUT DROP を使うと、relay の `sendto` が EPERM になり relay が接続を閉じる。出力側の遮断には tc の egress フィルターを使う必要がある。
 
@@ -74,7 +74,7 @@ relay 側の multipath migration は、4-tuple の変更と path ID の対応付
 
 ## 5. MP4 のプレイヤー再生
 
-この端末にはプレイヤーがないため、検証サーバの ffplay 8.0.1 を SDL の dummy video / audio ドライバで使った。
+検証環境にはプレイヤーがないため、検証用の ffplay を SDL の dummy video / audio ドライバで使った。
 
 - ベースラインとインターフェース入れ替えの MP4 は、どちらも ffplay の終了コード 0
 - ffprobe では AV1 映像と Opus 音声を確認できた
@@ -90,4 +90,4 @@ relay 側の multipath migration は、4-tuple の変更と path ID の対応付
 - migration はパス検証自体は成功するケースがあるが、DATAGRAM の PMTU と relay の CID 上限で接続が閉じるケースを確認した
 - MP4 は実プレイヤーで最後まで再生できた
 
-検証ログと qlog は `/tmp/mp-live-verify-20261215/` に残している。
+検証ログと qlog は作業環境の一時ディレクトリに残している。

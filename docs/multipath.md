@@ -63,7 +63,7 @@ moq-pub と moq-sub で同じオプションを使う。
 ```bash
 moq-pub --url moqt://127.0.0.1:4443 --namespace moq-example \
   --multipath aggregate \
-  --multipath-open-path '192.168.0.240:0=203.0.113.10:443' \
+  --multipath-open-path '192.0.2.1:0=203.0.113.10:443' \
   --multipath-stats-ms 1000
 ```
 
