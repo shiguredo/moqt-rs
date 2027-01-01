@@ -1312,7 +1312,7 @@ async fn write_published_subgroup_for_test(
     .await
     .expect("テスト用の Subgroup stream を開けること");
     for (payload, properties) in objects {
-        let outcome = wait_for(writer.write_object(payload, properties))
+        let outcome = wait_for(writer.write_object(&Bytes::copy_from_slice(payload), properties))
             .await
             .expect("テスト用の Subgroup Object を書けること");
         assert_eq!(
@@ -4200,14 +4200,14 @@ async fn filtered_and_paused_subscriptions_are_accepted_and_objects_are_filtered
         expect_subscribe_ok(response);
         let mut writer = open_video_writer(&client, &accepted, 100).await;
         assert_eq!(
-            wait_for(writer.write_object(b"filtered-out", &object_properties))
+            wait_for(writer.write_object(&Bytes::from_static(b"filtered-out"), &object_properties))
                 .await
                 .expect("Object の送信判定ができること"),
             ObjectFilterOutcome::Skip,
             "Start Location より前の Object は送らないこと"
         );
         assert_eq!(
-            wait_for(writer.write_object(b"kept", &object_properties))
+            wait_for(writer.write_object(&Bytes::from_static(b"kept"), &object_properties))
                 .await
                 .expect("Object の送信判定ができること"),
             ObjectFilterOutcome::Pass,
@@ -4244,7 +4244,7 @@ async fn filtered_and_paused_subscriptions_are_accepted_and_objects_are_filtered
         expect_subscribe_ok(response);
         let mut writer = open_video_writer(&client, &accepted, 101).await;
         assert_eq!(
-            wait_for(writer.write_object(b"paused", &object_properties))
+            wait_for(writer.write_object(&Bytes::from_static(b"paused"), &object_properties))
                 .await
                 .expect("Object の送信判定ができること"),
             ObjectFilterOutcome::Skip,

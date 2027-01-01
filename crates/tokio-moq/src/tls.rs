@@ -17,7 +17,7 @@ use crate::error::{Result, TransportError};
 /// `TlsServerConfig::new` は rustls 設定の provider がこれと同一の `Arc` で
 /// あることを要求する。
 pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    tobi_rustls::aws_lc::crypto_provider().rustls_provider()
+    tobi_quic::tobi_rustls::aws_lc::crypto_provider().rustls_provider()
 }
 
 /// rustls のクライアント設定を tobi-quic の TLS 設定へ包む
@@ -27,11 +27,13 @@ pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 pub(crate) fn wrap_quic_client_tls_config(
     rustls: Arc<rustls::ClientConfig>,
 ) -> Result<tobi_quic::ClientTlsConfig> {
-    let inner =
-        tobi_rustls::crypto::TlsClientConfig::new(tobi_rustls::aws_lc::crypto_provider(), rustls)
-            .map_err(|e| {
-            TransportError::Internal(format!("failed to configure the QUIC client TLS: {e}"))
-        })?;
+    let inner = tobi_quic::tobi_rustls::crypto::TlsClientConfig::new(
+        tobi_quic::tobi_rustls::aws_lc::crypto_provider(),
+        rustls,
+    )
+    .map_err(|e| {
+        TransportError::Internal(format!("failed to configure the QUIC client TLS: {e}"))
+    })?;
     Ok(tobi_quic::ClientTlsConfig::new(Arc::new(inner)))
 }
 
@@ -43,11 +45,13 @@ pub(crate) fn wrap_quic_client_tls_config(
 pub(crate) fn wrap_quic_server_tls_config(
     rustls: Arc<rustls::ServerConfig>,
 ) -> Result<tobi_quic::ServerTlsConfig> {
-    let inner =
-        tobi_rustls::crypto::TlsServerConfig::new(tobi_rustls::aws_lc::crypto_provider(), rustls)
-            .map_err(|e| {
-            TransportError::Internal(format!("failed to configure the QUIC server TLS: {e}"))
-        })?;
+    let inner = tobi_quic::tobi_rustls::crypto::TlsServerConfig::new(
+        tobi_quic::tobi_rustls::aws_lc::crypto_provider(),
+        rustls,
+    )
+    .map_err(|e| {
+        TransportError::Internal(format!("failed to configure the QUIC server TLS: {e}"))
+    })?;
     Ok(tobi_quic::ServerTlsConfig::new(Arc::new(inner)))
 }
 

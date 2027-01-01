@@ -59,6 +59,9 @@ pub(super) async fn send_sap_timeline_object(
     let records = [record];
     let timeline = MsfEventTimeline::try_from(records.as_slice())?;
     let payload = encode_event_timeline(&timeline, MsfCompression::None)?;
+    // SAP timeline の JSON は小さいため `Vec` で組み立て、送信と `MediaCache` の
+    // 1 回だけ `Bytes` へ写して共有する (小さい JSON を `Bytes` で組み立てる利点はない)。
+    let payload_bytes = Bytes::copy_from_slice(&payload);
     let properties = LocProperties::new();
 
     if location.object_id == 0 {
@@ -144,13 +147,13 @@ pub(super) async fn send_sap_timeline_object(
     let Some(writer) = context.current_sap_timeline_writer.as_mut() else {
         return Ok(());
     };
-    let outcome = writer.write_object(&payload, &properties).await?;
+    let outcome = writer.write_object(&payload_bytes, &properties).await?;
     if outcome == ObjectFilterOutcome::Pass {
         context.media_cache.insert_without_properties(
             context.namespace,
             SAP_TIMELINE_TRACK_NAME.as_bytes(),
             location,
-            Bytes::copy_from_slice(&payload),
+            payload_bytes.clone(),
         );
     }
 
@@ -162,7 +165,7 @@ pub(super) async fn send_sap_timeline_object(
         let Some(writer) = peer.writer.as_mut() else {
             continue;
         };
-        if let Err(e) = writer.write_object(&payload, &properties).await {
+        if let Err(e) = writer.write_object(&payload_bytes, &properties).await {
             if is_peer_stream_reset(&e) {
                 tracing::info!(
                     "Peer SAP Type timeline stream was reset by peer; dropping the subscription: request_id={}",

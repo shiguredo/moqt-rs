@@ -56,6 +56,19 @@ fn bytes_from_receive_vec(data: Vec<u8>) -> Bytes {
     }
 }
 
+/// チャンク列を 1 つの `Vec<u8>` へ連結する
+///
+/// WebTransport over HTTP/2 と QMux は下位 API が単一のスライスを要求するため、
+/// チャンク列を渡されたときに連結する。合計長は渡された `Bytes` の長さの和である。
+fn concat_chunks(chunks: &[Bytes]) -> Vec<u8> {
+    let len = chunks.iter().map(Bytes::len).sum();
+    let mut data = Vec::with_capacity(len);
+    for chunk in chunks {
+        data.extend_from_slice(chunk);
+    }
+    data
+}
+
 /// peer が transport 層でセッションを終了したときに観測した終了コードと理由
 ///
 /// WebTransport の `WT_CLOSE_SESSION` は application error code と UTF-8 の理由を運ぶ。
@@ -97,6 +110,47 @@ impl SendStream {
                 // shiguredo_tokio_qmux の `write` は渡したデータをすべて受け付けるまで待つ
                 // (フロー制御の調整はドライバが行う)。戻り値は常に `data.len()` になる
                 s.write(&data)
+                    .await
+                    .map(|_| ())
+                    .map_err(TransportError::from_qmux)
+            }
+        }
+    }
+
+    /// 所有 `Bytes` のチャンク列を送信する
+    ///
+    /// チャンクを連結せずに transport へ渡す。QUIC と WebTransport over HTTP/3 は
+    /// チャンクの割り当てを共有したまま送信バッファへ渡す。WebTransport over HTTP/2 と
+    /// QMux は下位 API が単一のスライスを要求するため、複数チャンクのときだけ連結する。
+    pub async fn send_chunks(&mut self, chunks: &[Bytes]) -> Result<(), TransportError> {
+        match self {
+            SendStream::Quic(s) => s.send_all_bytes_vectored(chunks).await.map_err(|e| {
+                TransportError::from_send_error(e, |e| TransportError::Quic(format!("{e}")))
+            }),
+            SendStream::WtH3(s) => s.send_chunks(chunks).await,
+            SendStream::WtH2(s) => {
+                let joined;
+                let data: &[u8] = match chunks {
+                    [only] => &only[..],
+                    _ => {
+                        joined = concat_chunks(chunks);
+                        &joined
+                    }
+                };
+                s.send(data).await
+            }
+            SendStream::Qmux(s) => {
+                let joined;
+                let data: &[u8] = match chunks {
+                    [only] => &only[..],
+                    _ => {
+                        joined = concat_chunks(chunks);
+                        &joined
+                    }
+                };
+                // shiguredo_tokio_qmux の `write` は渡したデータをすべて受け付けるまで待つ
+                // (フロー制御の調整はドライバが行う)。戻り値は常に `data.len()` になる
+                s.write(data)
                     .await
                     .map(|_| ())
                     .map_err(TransportError::from_qmux)

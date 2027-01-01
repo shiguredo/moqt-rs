@@ -122,7 +122,7 @@ pub(super) async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()
     // 同じ音声 track の組み立て状態 (sequence_number と直前の tfdt) の続きから組む
     let (payload, properties) = if config.packaging == Packaging::Cmaf {
         let payload = build_cmaf_audio_chunk(cmaf, &encoded, timestamp)?;
-        (payload, LocProperties::new())
+        (Bytes::from(payload), LocProperties::new())
     } else {
         let audio_config = if *audio_config_sent {
             None
@@ -130,7 +130,7 @@ pub(super) async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()
             audio_config.as_deref()
         };
         (
-            encoded,
+            Bytes::from(encoded),
             build_audio_loc_properties(timestamp, *audio_timescale, audio_config),
         )
     };
@@ -159,7 +159,7 @@ pub(super) async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()
                 AUDIO_TRACK_NAME.as_bytes(),
                 object_location,
                 &properties,
-                payload.into(),
+                payload,
             )?;
         }
     } else {
@@ -187,14 +187,14 @@ pub(super) async fn flush_audio_fade(context: AudioFadeContext<'_>) -> Result<()
                     AUDIO_TRACK_NAME.as_bytes(),
                     object_location,
                     &properties,
-                    payload.into(),
+                    payload,
                 )?;
             } else {
                 media_cache.insert_without_properties(
                     namespace,
                     AUDIO_TRACK_NAME.as_bytes(),
                     object_location,
-                    payload.into(),
+                    payload,
                 );
             }
         }
@@ -450,7 +450,7 @@ pub(super) struct AudioPeerStreamContext<'a> {
 
 pub(super) async fn send_audio_to_peer_stream(
     context: AudioPeerStreamContext<'_>,
-    encoded: &[u8],
+    encoded: &Bytes,
 ) -> Result<()> {
     let AudioPeerStreamContext {
         handle,
@@ -519,7 +519,7 @@ pub(super) async fn send_audio_to_peer_subscriptions(
     timestamp: u64,
     audio_config: Option<&[u8]>,
     _properties: &LocProperties,
-    encoded: &[u8],
+    encoded: &Bytes,
 ) -> Result<()> {
     let AudioPeerContext {
         config,
@@ -554,7 +554,7 @@ pub(super) async fn send_audio_to_peer_subscriptions(
                 data_plane,
                 audio_group_id,
                 peer,
-                encoded,
+                &encoded[..],
                 &peer_properties,
             )
             .await?;

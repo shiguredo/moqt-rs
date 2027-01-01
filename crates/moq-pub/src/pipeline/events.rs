@@ -1552,6 +1552,8 @@ pub(super) async fn handle_track_object(
             }
         }
     };
+    // payload は Object ごとに 1 回だけ `Bytes` へ移し、購読者ごとの送信と datagram で共有する
+    let payload = Bytes::from(object.payload);
     let request_ids: Vec<u64> = state
         .peer_subscriptions
         .iter()
@@ -1639,7 +1641,7 @@ pub(super) async fn handle_track_object(
                     continue;
                 };
                 if let Err(e) = writer
-                    .write_object_at(object.object_id, &object.payload, &properties)
+                    .write_object_at(object.object_id, &payload, &properties)
                     .await
                 {
                     if is_peer_stream_reset(&e) {
@@ -1720,7 +1722,7 @@ pub(super) async fn handle_track_object(
                 };
                 let mut buf = Vec::new();
                 buf.extend_from_slice(&header);
-                buf.extend_from_slice(&object.payload);
+                buf.extend_from_slice(&payload);
                 let buf = Bytes::from(buf);
                 if let Err(e) = crate::datagram_writer::check_datagram_size(
                     buf.len(),

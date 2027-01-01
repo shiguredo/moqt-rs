@@ -2079,7 +2079,7 @@ dependencies = [
 [[package]]
 name = "tobi_core"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#ba52687c960d6767f15e993f19c86d97b2499570"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#5704fe5270cc94088224eba781c9c469d755ce8d"
 dependencies = [
  "bytes",
  "hashbrown 0.17.2",
@@ -2090,7 +2090,7 @@ dependencies = [
 [[package]]
 name = "tobi_crypto"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#ba52687c960d6767f15e993f19c86d97b2499570"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#5704fe5270cc94088224eba781c9c469d755ce8d"
 dependencies = [
  "subtle",
  "tobi_core",
@@ -2100,7 +2100,7 @@ dependencies = [
 [[package]]
 name = "tobi_crypto_aws_lc"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#ba52687c960d6767f15e993f19c86d97b2499570"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#5704fe5270cc94088224eba781c9c469d755ce8d"
 dependencies = [
  "aws-lc-rs",
  "tobi_core",
@@ -2110,7 +2110,7 @@ dependencies = [
 [[package]]
 name = "tobi_platform"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#ba52687c960d6767f15e993f19c86d97b2499570"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#5704fe5270cc94088224eba781c9c469d755ce8d"
 dependencies = [
  "bytes",
  "libc",
@@ -2130,7 +2130,7 @@ dependencies = [
 [[package]]
 name = "tobi_qlog"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#ba52687c960d6767f15e993f19c86d97b2499570"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#5704fe5270cc94088224eba781c9c469d755ce8d"
 dependencies = [
  "nojson",
  "tobi_core",
@@ -2139,7 +2139,7 @@ dependencies = [
 [[package]]
 name = "tobi_quic"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#ba52687c960d6767f15e993f19c86d97b2499570"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#5704fe5270cc94088224eba781c9c469d755ce8d"
 dependencies = [
  "bytes",
  "nojson",
@@ -2157,7 +2157,7 @@ dependencies = [
 [[package]]
 name = "tobi_rustls"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#ba52687c960d6767f15e993f19c86d97b2499570"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#5704fe5270cc94088224eba781c9c469d755ce8d"
 dependencies = [
  "rustls",
  "tobi_core",
@@ -2169,7 +2169,7 @@ dependencies = [
 [[package]]
 name = "tobi_transport"
 version = "2026.0.0"
-source = "git+https://github.com/shiguredo/tobi-quic?branch=main#ba52687c960d6767f15e993f19c86d97b2499570"
+source = "git+https://github.com/shiguredo/tobi-quic?branch=main#5704fe5270cc94088224eba781c9c469d755ce8d"
 dependencies = [
  "bytes",
  "tobi_core",
@@ -2236,7 +2236,6 @@ dependencies = [
  "shiguredo_qmux",
  "shiguredo_tokio_qmux",
  "tobi_quic",
- "tobi_rustls",
  "tokio",
  "tokio-metrics",
  "tokio-rustls",

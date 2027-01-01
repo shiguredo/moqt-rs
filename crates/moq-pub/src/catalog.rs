@@ -16,6 +16,7 @@ use shiguredo_moqt::stream::subgroup::SubgroupIdMode;
 
 use crate::error::{Error, Result};
 use crate::stream_writer::{SubgroupWriter, WriteObjectResult};
+use bytes::Bytes;
 use tokio_moq::moqt_client::{DataPlaneHandle, ObjectFilterOutcome};
 use tokio_moq::transport;
 
@@ -155,8 +156,11 @@ pub async fn publish_catalog_object(
         }
     };
     let empty_props = LocProperties::new();
+    // カタログ JSON は小さく、送信ごとに `Bytes` へ写す。SubgroupWriter 側で
+    // 連結していたコピーをここへ移しただけで、コピー回数は変わらない。
+    let catalog_bytes = Bytes::copy_from_slice(catalog_json);
     let write_result: WriteObjectResult = writer
-        .write_object_with_result(catalog_json, &empty_props)
+        .write_object_with_result(&catalog_bytes, &empty_props)
         .await;
     // 書き込みが成功した場合だけ `finish` する (従来の挙動と同じ)。書き込みに失敗した
     // stream は Session へ終端を通知済みであり、ここで `finish` を呼ぶと別の失敗が重なる

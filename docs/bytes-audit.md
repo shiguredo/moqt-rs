@@ -31,8 +31,8 @@
 - 対象: `crates/moq-pub/src/pipeline.rs` の `TrackObject::payload`
 - 現在: `Vec<u8>`
 - 判断: 計測の結果、`Vec<u8>` のままにする。
-- 理由: 送信側の `SubgroupWriter::write_object_at` と datagram 組み立てが payload を内部バッファへコピーするため、`Bytes` にしてもこのコピーは消えない。実際に分割送信を計測したが、8〜64 KiB では遅くなり、80 KiB 以上も安定した改善は得られなかった。
-- 注意: `EncodedFrame` や `MediaCache` と役割は同じだが、`moq-pub` の公開 API なので変更範囲は限定的で、テストの追従も比較的少ない。送信側のゼロコピーは、header を payload の前に差し込む送信 API か vectored send が必要である。
+- 理由: `TrackObject` は `handle_track_object` で 1 Object ごとに `Bytes::from` でゼロコピーに移してから送るため、`SubgroupWriter` は Object ヘッダと payload を別々の `Bytes` のまま vectored send で送れる。`TrackObject::payload` 自体を `Bytes` にしても、この 1 回の変換 (約 5 ns) がなくなるだけである。datagram 組み立ては datagram フレーム全体を 1 つの `Bytes` にする必要があり、payload を内部バッファへコピーする処理は残る。
+- 注意: `TrackObject` は `moq-pub` の公開 API であり、`Bytes` にすると利用側の変更範囲が広がる。`SubgroupWriter` は `SendStream::send_chunks` で Object ヘッダと payload を連結せずに送る。
 
 ### 2. datagram 経路
 
@@ -112,7 +112,11 @@
 
 ## Vec のままにするもの
 
-- `src/stream/encoder.rs`、`src/stream/subgroup.rs`、`src/stream/fetch.rs`、`src/message.rs` の `&mut Vec<u8>` と `Result<Vec<u8>, _>`: wire エンコードの構築バッファ。`SendStream::send` は `Vec<u8>` を受け取り、QUIC / WebTransport over HTTP/3 の境界で `Bytes::from` により割り当てを引き継いで `Bytes` にする。
+- `src/stream/encoder.rs`、`src/stream/subgroup.rs`、`src/stream/fetch.rs`、`src/message.rs` の
+  `&mut Vec<u8>` と `Result<Vec<u8>, _>`: wire エンコードの構築バッファ。`SendStream::send` は
+  `Vec<u8>` を受け取り、QUIC / WebTransport over HTTP/3 の境界で `Bytes::from` により割り当てを
+  引き継いで `Bytes` にする。`SubgroupWriter` は Object ヘッダと payload を別々の `Bytes` のまま
+  `SendStream::send_chunks` へ渡す。
 - `src/stream/subgroup.rs` の `SubgroupObject::decode` と `src/stream/fetch.rs` の `FetchStreamObject::decode` が返す properties の `Option<Vec<u8>>`: 低レベルのワイヤパーサ。上位の `SubgroupStreamDecoder` / `FetchStreamDecoder` も `Option<Vec<u8>>` のまま保持する。
 - `crates/moq-pub/src/mp4.rs` の `Mp4VideoReader::data`、`crates/moq-pub/src/mp4/reencode.rs` の `Mp4ReencodeReader::data`、`crates/moq-pub/src/cmaf.rs` の `CmafReader::data`: ファイル全体の入力バッファ。所有権を読者側に持つ。
 - `crates/moq-pub/src/mp4.rs` の `VideoSample::data`: ファイルから demux した sample。`EncodedFrame::data` へ移すときに `Vec` から `Bytes` へゼロコピーで変換している。
@@ -182,18 +186,23 @@ tobi-quic の `receive_datagram` は `Bytes` を返し、`send_datagram_wait` �
 アロケーション回数と割当バイト数も、カウンティングアロケータで計測した。8 KiB では旧方式が 1 オブジェクトあたり約 377.7 回、約 314,766 バイト、新方式が約 474.8 回、約 506,372 バイトだった。80 KiB では旧方式が約 3,362.2 回、約 1,768,799 バイト、新方式が約 3,138.9 回、約 1,455,494 バイトだったが、64 KiB から 96 KiB の範囲では実行ごとに大小が入れ替わった。数値には受信側の reader と transport のアロケーションも含まれる。
 
 この計測時点の tobi-quic の `SendStream::send_all(&[u8])` は、内部で `Arc<[u8]>` へデータをコピーしていた。
-現在の tobi-quic は `send_all_bytes(Bytes)` を持ち、`tokio-moq` の `SendStream::send` は `Vec<u8>` を
-`Bytes::from` で割り当てごと渡すため、transport のコピーはなくなった。`send_vectored` は複数バッファを
-1 つの `Vec` に連結してから送るため、分割しても vectored 経路ではコピーが残る。`SubgroupWriter` の分割だけでは
-性能改善も安定しないため、この変更は実装しなかった。
+現在の tobi-quic は `send_all_bytes(Bytes)` に加えて `send_all_bytes_vectored(&[Bytes])` を持ち、
+チャンクを連結せずに 1 回の送信で渡せる。`tokio-moq` の `SendStream::send` は `Vec<u8>` を
+`Bytes::from` で割り当てごと渡し、`SubgroupWriter` は Object ヘッダと payload を別々の `Bytes` のまま
+`SendStream::send_chunks` へ渡すため、header と payload を連結するコピーはなくなった。
+1 KiB 未満のチャンクは transport の staging へコピーされ、1 KiB 以上のチャンクは `Bytes` の確保を共有する。
+header と payload を 2 回の送信 API 呼び出しに分ける方式は、上記のとおり小さい payload で遅くなるため採用していない。
 
 ### `SendStream::send` の型
 
 `SendStream::send` は `Vec<u8>` を受け取るままにし、QUIC と WebTransport over HTTP/3 の内部で
-`Bytes::from(data)` により割り当てごと `Bytes` にする。tobi-quic の `send_all_bytes(Bytes)` は入力を
-複製しないため、transport の送信コピーはなくなった。受信側の `RecvChunk::Data` も `Bytes` で、tobi-quic の
-`receive_bytes` が返す `Bytes` をそのまま渡す。`DecodeBuffer::push_bytes` が所有権ごと保持する経路で
-コピーを減らす。
+`Bytes::from(data)` により割り当てごと `Bytes` にする。`SubgroupWriter` のように複数の `Bytes` を
+連結せずに送る経路は `SendStream::send_chunks` を使い、QUIC と WebTransport over HTTP/3 では
+tobi-quic の `send_all_bytes_vectored` へそのまま渡す。WebTransport over HTTP/2 と QMux は下位 API が
+単一のスライスを要求するため、チャンク列を 1 つの `Vec<u8>` に連結する。tobi-quic の
+`send_all_bytes` / `send_all_bytes_vectored` は入力を複製しないため、transport の送信コピーはなくなった。
+受信側の `RecvChunk::Data` も `Bytes` で、tobi-quic の `receive_bytes` が返す `Bytes` をそのまま渡す。
+`DecodeBuffer::push_bytes` が所有権ごと保持する経路でコピーを減らす。
 
 ### properties_data と properties_bytes
 
@@ -263,8 +272,8 @@ payload へ move するようにした。削除した `Bytes` clone はない。
 
 ## 推奨する進め方
 
-1. `moq-pub` の `TrackObject::payload` は `Vec<u8>` のままにする。型だけ `Bytes` にしても送信側のコピーは減らず、送信バッファの分割も安定した改善にならなかった。
+1. `moq-pub` の `TrackObject::payload` は `Vec<u8>` のままにする。`handle_track_object` が Object ごとに 1 回 `Bytes::from` で移すため、`Bytes` にしても変換 1 回分が減るだけである。
 2. datagram 経路は tobi-quic の Bytes 化に追従して `Bytes` にした。prefetched prefix は小さい payload で性能が下がるため `Vec` のままにする。大きな payload が多いと分かった場合だけ再検討する。
 3. 認可トークン、track name、property 値、MSF、C4M は、小さいデータでは `Vec` の方が速いため、現時点では `Bytes` にしない。実データのサイズと clone 回数を計測してから個別に判断する。
-4. tobi-quic の `send_all_bytes(Bytes)` と `receive_bytes` への追従により、transport の送受信コピーはなくなった。次の実質的な削減は header を payload の前に差し込む送信 API か vectored send で、分割送信は小さい payload で遅くなるため採用していない。
+4. tobi-quic の `send_all_bytes` / `send_all_bytes_vectored` と `receive_bytes` への追従により、transport の送受信コピーはなくなった。`SubgroupWriter` は Object ヘッダと payload を `send_chunks` で別々の `Bytes` のまま渡す。WebTransport over HTTP/2 と QMux は下位 API の都合でチャンク列を連結する。
 5. wire エンコード、ファイル入力、復号プレーン、transport の内部バッファは `Vec<u8>` のままにする。

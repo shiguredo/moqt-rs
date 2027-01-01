@@ -37,13 +37,9 @@ shiguredo_tokio_qmux = { git = "https://github.com/shiguredo/qmux-rs", rev = "ae
 # crates.io に公開されていないため git で参照する。このリポジトリの main は
 # 公開のたびに 1 コミットへ作り直される (履歴を積まない) ため、rev ではなく
 # branch を指定する。
-tobi_quic = { git = "https://github.com/shiguredo/tobi-quic", branch = "main" }
-# QUIC の TLS 設定 (tobi_quic の TLS 設定型が要求する provider と rustls 設定の束)
-#
-# tobi_quic と同じ git リポジトリの同じ branch を指す。Cargo が同一パッケージとして
-# 解決するため、tobi_quic が要求する型と一致する。aws-lc-rs feature を有効にして
-# tobi_rustls::aws_lc::crypto_provider を使う。
-tobi_rustls = { git = "https://github.com/shiguredo/tobi-quic", branch = "main" }
+# aws-lc-rs feature は TLS の暗号バックエンドを有効にし、tobi_quic が再エクスポートする
+# tobi_quic::tobi_rustls::aws_lc::crypto_provider を使えるようにする。
+tobi_quic = { git = "https://github.com/shiguredo/tobi-quic", branch = "main", features = ["aws-lc-rs"] }
 # 外部クレート
 
 # Base64 デコード (MSF fragment の cat パラメータ)

@@ -12,6 +12,7 @@ use shiguredo_moqt::{
 };
 
 use crate::error::{Error, Result};
+use bytes::Bytes;
 use tokio_moq::error::TransportError;
 use tokio_moq::moqt_client::{DataPlaneHandle, ObjectFilterOutcome};
 use tokio_moq::transport;
@@ -218,7 +219,7 @@ impl SubgroupWriter {
     /// 改変が必要である。
     pub async fn write_object(
         &mut self,
-        payload: &[u8],
+        payload: &Bytes,
         properties: &LocProperties,
     ) -> Result<ObjectFilterOutcome> {
         let result = self.write_object_with_result(payload, properties).await;
@@ -239,7 +240,7 @@ impl SubgroupWriter {
     /// 事実と実際に送れた事実の両方が要るためである。
     pub async fn write_object_with_result(
         &mut self,
-        payload: &[u8],
+        payload: &Bytes,
         properties: &LocProperties,
     ) -> WriteObjectResult {
         let object_id = self.object_state.current_object_id();
@@ -323,16 +324,19 @@ impl SubgroupWriter {
             status: None,
         };
 
-        let mut buf = Vec::new();
-        if let Err(e) = obj.encode(self.has_properties, properties_data.as_deref(), &mut buf) {
+        // Object ヘッダと payload を別の `Bytes` のまま渡し、連結したバッファを作らない。
+        // 1 KiB 未満のチャンクは transport の staging へ複製されるが、payload が大きい
+        // 場合は `Bytes` の割り当てを共有したまま送信バッファへ渡せる。
+        let mut header = Vec::new();
+        if let Err(e) = obj.encode(self.has_properties, properties_data.as_deref(), &mut header) {
             return WriteObjectResult {
                 outcome: Some(ObjectFilterOutcome::Pass),
                 error: Some(e.into()),
             };
         }
-        buf.extend_from_slice(payload);
+        let header = Bytes::from(header);
 
-        if let Err(e) = self.stream.send(buf).await {
+        if let Err(e) = self.stream.send_chunks(&[header, payload.clone()]).await {
             return WriteObjectResult {
                 outcome: Some(ObjectFilterOutcome::Pass),
                 error: Some(self.stream_operation_error(e)),
@@ -353,7 +357,7 @@ impl SubgroupWriter {
     pub async fn write_object_at(
         &mut self,
         object_id: u64,
-        payload: &[u8],
+        payload: &Bytes,
         properties: &LocProperties,
     ) -> Result<ObjectFilterOutcome> {
         self.object_state

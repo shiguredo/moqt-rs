@@ -208,6 +208,19 @@ impl SendStream {
         self.inner.finish().await.map_err(tobi::map_error)
     }
 
+    /// 所有 `Bytes` のチャンク列を複製せずにすべて送信する
+    ///
+    /// チャンクを連結したバッファは作らず、`Bytes` の割り当てを共有したまま送る。
+    pub(crate) async fn send_all_bytes_vectored(
+        &mut self,
+        chunks: &[Bytes],
+    ) -> std::result::Result<(), QuicError> {
+        self.inner
+            .send_all_bytes_vectored(chunks)
+            .await
+            .map_err(tobi::map_error)
+    }
+
     /// 送信方向を reset する (RESET_STREAM)
     pub(crate) async fn reset(&mut self, error_code: u64) -> std::result::Result<(), QuicError> {
         self.inner

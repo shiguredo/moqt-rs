@@ -2447,9 +2447,18 @@ impl WtSendStream {
     ///
     /// 所有 `Bytes` を受け取り、複製せずに QUIC の送信キューへ渡す。
     pub async fn send(&mut self, data: Bytes) -> Result<()> {
-        let len = data.len() as u64;
+        self.send_chunks(&[data]).await
+    }
+
+    /// 所有 `Bytes` のチャンク列を送信する
+    ///
+    /// チャンクを連結せずに QUIC の送信キューへ渡す。セッション終了 (§6) を観測した
+    /// 場合は送信を待たずに送信方向を `WT_SESSION_GONE` で中断し、MOQT 層へ
+    /// `ConnectionClosed` を返す (受信経路と同じ扱い)。
+    pub async fn send_chunks(&mut self, chunks: &[Bytes]) -> Result<()> {
+        let len = chunks.iter().map(Bytes::len).sum::<usize>() as u64;
         let result = tokio::select! {
-            sent = self.send.send_all_bytes(data) => {
+            sent = self.send.send_all_bytes_vectored(chunks) => {
                 sent.map_err(|e| {
                     TransportError::from_send_error(crate::quic::QuicError::from(e), TransportError::transport)
                 })
